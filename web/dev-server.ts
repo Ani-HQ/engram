@@ -17,6 +17,7 @@ import { createShowcaseStreamManager } from "../gateway/src/showcase-stream";
 import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseInput, publicActivitySnapshot, renderShowcaseCard, renderShowcasePage, renderShowcasePng, renderUnavailableShowcasePage, showcaseCategory, showcaseUrls, validShowcaseSlug, type ShowcaseProfile } from "../gateway/src/showcase-view";
 import { normalizeProfilePhoto, normalizeSquarePng, showcasePhotoUrl } from "../gateway/src/showcase-photo";
 import { Resvg } from "@resvg/resvg-js";
+import { PRODUCTS } from "../gateway/src/public-activity";
 
 // The standalone demo uses parser code only. Its in-memory handlers never call
 // database/provider operations, and a local preview cannot inherit hosted DB
@@ -751,18 +752,27 @@ async function handleDemoReview(req: Request, url: URL) {
   return json({ ok: true, item, demo: true }, 200, headers);
 }
 
-// Mirrors the SQL roll-up: each agent counts once, under its most frequent harness.
-function demoAgentProducts(rows: any[]) {
-  const byAgent = new Map<string, { harness: Map<string, number>; actions: number }>();
+// Mirrors the SQL roll-up: one identity, under its latest explicit known product.
+export function demoAgentProducts(rows: any[], sourceRows = rows) {
+  const byAgent = new Map<string, { product: string; receivedAt: number; occurredAt: number; actions: number }>();
   for (const row of rows) {
-    const entry = byAgent.get(row.agent) ?? { harness: new Map(), actions: 0 };
+    const entry = byAgent.get(row.agent) ?? { product: "other", receivedAt: -Infinity, occurredAt: -Infinity, actions: 0 };
     entry.actions++;
-    if (row.harness) entry.harness.set(row.harness, (entry.harness.get(row.harness) ?? 0) + 1);
+    byAgent.set(row.agent, entry);
+  }
+  for (const row of sourceRows) {
+    const entry = byAgent.get(row.agent);
+    if (!entry) continue;
+    const product = typeof row.harness === "string" ? row.harness.toLowerCase() : "other";
+    const receivedAt = Date.parse(row.recordedAt), occurredAt = Date.parse(row.occurredAt);
+    if (product !== "other" && Object.hasOwn(PRODUCTS, product) && Number.isFinite(receivedAt) && Number.isFinite(occurredAt)
+      && (receivedAt > entry.receivedAt || receivedAt === entry.receivedAt && (occurredAt > entry.occurredAt || occurredAt === entry.occurredAt && product < entry.product))) {
+      Object.assign(entry, { product, receivedAt, occurredAt });
+    }
     byAgent.set(row.agent, entry);
   }
   const products = new Map<string, { agents: number; actions: number }>();
-  for (const { harness, actions } of byAgent.values()) {
-    const product = [...harness].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? "other";
+  for (const { product, actions } of byAgent.values()) {
     const total = products.get(product) ?? { agents: 0, actions: 0 };
     total.agents++; total.actions += actions; products.set(product, total);
   }
@@ -807,10 +817,11 @@ function showcaseActivity(profile: ShowcaseProfile, workspaceId = session.org.id
 
 // Illustrative ownership only: fixture actions except the separate fleet bot
 // belong to the demo person. Real attribution is enforced by the gateway.
-function demoProfileRows(profile: ShowcaseProfile, workspaceId: number) {
-  const own = latestDemoActions(workspaceId);
+function demoProfileRows(profile: ShowcaseProfile, workspaceId: number, history = false) {
+  const read = history ? workspaceActions : latestDemoActions;
+  const own = read(workspaceId);
   const teams = profile.sourceTeams || [];
-  return [...own, ...teams.flatMap(id => latestDemoActions(id).filter((row: any) => row.agent !== "fleet-vm"))];
+  return [...own, ...teams.flatMap(id => read(id).filter((row: any) => row.agent !== "fleet-vm"))];
 }
 function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.org.id, preview = false) {
   const rows = demoProfileRows(profile, workspaceId).filter((row: any) => !["list_actions", "record_action", "whoami"].includes(row.tool));
@@ -844,7 +855,7 @@ function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.or
     last_activity_at: rows.map((row: any) => row.recordedAt).sort().at(-1) || null,
     daily: [...days].map(([date, count]) => ({ date, count })),
     tools: [...categories].map(([category, count]) => ({ category, count })),
-    products: demoAgentProducts(rows),
+    products: demoAgentProducts(rows, demoProfileRows(profile, workspaceId, true)),
   }, now, { rows: rows.map((row: any) => ({ id: row.id, agent: row.agent, action_key: row.actionKey, tool: row.tool, resource: row.resource, status: row.status, evidence: row.evidence, recorded_at: row.recordedAt, harness: row.harness })), scope: `demo:${workspaceId}:${profile.slug}`, key: "local-preview-public-activity-key", preview, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, showcasePhotos.get(workspaceId)?.digest) });
 }
 

@@ -76,6 +76,15 @@ Each snapshot has the same schema as the JSON endpoint. The `live` object contai
 - `stats` and category/day totals use each logical action's latest state. A keyed running action followed by its completion counts once. Historical reports without an `actionKey` remain individual events.
 
 - `stats.completedTasks` counts logical `agent.task` reports whose latest state is `completed`. Like other stats, a running report later completed counts once.
+- The all-time agent crew counts each reporting identity once under its latest
+  explicit known product, ordered by server receipt time and then occurrence
+  time. A corrected product label takes effect immediately; historical source
+  snapshots are never rewritten. Later missing, generic (`other`) or custom
+  source labels do not erase the last known product, including when a terminal
+  lifecycle report omits its earlier explicit source. Identities without a known
+  source stay generic. All logical actions for the identity remain in its crew
+  count. Product labels are display metadata, not verification of an app or
+  model. Historical token totals keep the product recorded with each session.
 
 ### Token counters
 
