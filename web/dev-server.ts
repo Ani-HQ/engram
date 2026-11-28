@@ -475,6 +475,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         if (!Object.hasOwn(input as object, "layout")) profile.layout = previous?.layout ?? "studio";
         if (!Object.hasOwn(input as object, "highlights")) profile.highlights = previous?.highlights ?? [];
         if (!Object.hasOwn(input as object, "photo")) profile.photo = previous?.photo ?? null;
+        const kind = session.org.kind === "personal" ? "personal" : "team";
+        const availableTeams = session.orgs.filter((org: any) => org.kind === "team").map((org: any) => org.id);
+        if (!Object.hasOwn(input as object, "sourceTeams")) profile.sourceTeams = previous?.sourceTeams || [];
+        if ((profile.sourceTeams || []).some(id => kind !== "personal" || !availableTeams.includes(id))) throw new ShowcaseError("Choose teams you currently belong to");
         const photo = typeof profile.photo === "string" ? await normalizeProfilePhoto(profile.photo) : null;
         profile.photo = photo?.dataUrl ?? null;
         if ([...showcaseProfiles].some(([orgId, value]) => orgId !== workspaceId && value.slug === profile.slug)) {
@@ -487,8 +491,9 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         await demoStreams.refresh();
       }
       const stored = showcaseProfiles.get(workspaceId) ?? { slug: "", displayName: "", bio: "", published: false, showActivity: false, layout: "studio", highlights: [], photo: null };
-      const profile = { ...stored, showTokens: showcaseTokens.get(workspaceId) !== false };
-      return json({ profile, urls: showcaseUrls(profile, url.origin), preview: showcaseActivity(profile, workspaceId, true) }, 200, { "Cache-Control": "no-store" });
+      const profile = { ...stored, sourceTeams: stored.sourceTeams || [], showTokens: showcaseTokens.get(workspaceId) !== false };
+      const scope = { kind: session.org.kind, teams: session.org.kind === "personal" ? session.orgs.filter((org: any) => org.kind === "team").map(({id, name, slug}: any) => ({id, name, slug})) : [] };
+      return json({ scope, profile, urls: showcaseUrls(profile, url.origin), preview: showcaseActivity(profile, workspaceId, true) }, 200, { "Cache-Control": "no-store" });
     } catch (error) {
       if (error instanceof ShowcaseError) return json({ error: error.message }, error.status);
       return json({ error: "Profile could not be saved" }, 400);
@@ -773,7 +778,7 @@ const demoTokenShare = { input: .05, output: .03, cacheRead: .82, cacheWrite: .1
 const demoTokenBase = { input: 61_204_118, output: 23_940_552, cacheRead: 1_612_877_903, cacheWrite: 143_519_224 };
 const demoTokenDays = [0.62, 1.1, 0.94, 1.38, 0.71, 0, 0.18, 0.88, 1.27, 1.04, 1.52, 0.9, 0.12, 0, 0.74, 1.18, 1.41, 0.97, 1.63, 0.3, 0.08];
 function demoTokens(enabled: boolean, now = new Date()) {
-  if (!enabled) return { enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, daily: [], agents: [], updatedAt: null, source: "local-session-logs" };
+  if (!enabled) return { enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, lastTwoHours: null, todayComplete: false, windowStartedAt: null, daily: [], agents: [], updatedAt: null, source: "local-session-logs" };
   const step = Math.floor(Math.max(0, now.getTime() - demoTokenEpoch) / 5000);
   const burn = step * 38_400 + (step % 4) * 9_150;
   const parts = Object.fromEntries(Object.entries(demoTokenBase).map(([key, value]) => [key, value + Math.floor(burn * demoTokenShare[key as keyof typeof demoTokenShare])])) as typeof demoTokenBase;
@@ -786,7 +791,7 @@ function demoTokens(enabled: boolean, now = new Date()) {
   });
   const agents = [["claude-code", "Claude Code", .61], ["codex", "Codex", .27], ["cursor", "Cursor", .09], ["other", "Agent", .03]] as const;
   return {
-    enabled: true, total, ...parts, today, lastHour: 1_284_550 + burn, daily,
+    enabled: true, total, ...parts, today, lastHour: 1_284_550 + burn, lastTwoHours: 1_284_550 + burn, todayComplete: true, windowStartedAt: new Date(now.getTime() - 86_400_000).toISOString(), daily,
     agents: agents.map(([product, label, share]) => ({ product, label, tokens: Math.floor(total * share) })),
     updatedAt: now.toISOString(), source: "local-session-logs",
   };
@@ -794,14 +799,21 @@ function demoTokens(enabled: boolean, now = new Date()) {
 
 function showcaseActivity(profile: ShowcaseProfile, workspaceId = session.org.id, preview = false) {
   const snapshot = demoShowcaseActivity(profile, workspaceId, preview);
-  const rows = latestDemoActions(workspaceId).filter((row: any) => row.tool === "agent.task" || row.evidence === "reported");
-  return { ...snapshot, stats: { ...snapshot.stats, completedTasks: rows.filter((row: any) => row.status === "completed").length },
+  const rows = demoProfileRows(profile, workspaceId).filter((row: any) => row.tool === "agent.task");
+  return { ...snapshot, profile: { ...snapshot.profile, kind: session.orgs.find((org: any) => org.id === workspaceId)?.kind === "personal" ? "personal" : "team" }, stats: { ...snapshot.stats, completedTasks: rows.filter((row: any) => row.status === "completed").length },
     // The owner preview always carries counts so the draft switch can show them; the public view follows the saved switch.
     tokens: demoTokens(preview || showcaseTokens.get(workspaceId) !== false) };
 }
 
+// Illustrative ownership only: fixture actions except the separate fleet bot
+// belong to the demo person. Real attribution is enforced by the gateway.
+function demoProfileRows(profile: ShowcaseProfile, workspaceId: number) {
+  const own = latestDemoActions(workspaceId);
+  const teams = profile.sourceTeams || [];
+  return [...own, ...teams.flatMap(id => latestDemoActions(id).filter((row: any) => row.agent !== "fleet-vm"))];
+}
 function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.org.id, preview = false) {
-  const rows = latestDemoActions(workspaceId).filter((row: any) => !["list_actions", "record_action", "whoami"].includes(row.tool));
+  const rows = demoProfileRows(profile, workspaceId).filter((row: any) => !["list_actions", "record_action", "whoami"].includes(row.tool));
   const now = new Date();
   const cutoff = now.getTime() - 15 * 60_000;
   const recent = (row: any) => new Date(row.recordedAt).getTime() >= cutoff;
@@ -825,6 +837,8 @@ function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.or
     recently_active_agents: new Set(rows.filter(recent).map((row: any) => row.agent)).size,
     completed_agents: new Set(rows.filter((row: any) => row.status === "completed").map((row: any) => row.agent)).size,
     failed_agents: new Set(rows.filter((row: any) => row.status === "failed").map((row: any) => row.agent)).size,
+    oldest_working_at: rows.filter((row: any) => row.status === "running" && recent(row)).map((row: any) => row.recordedAt).sort()[0] || null,
+    working_products: demoAgentProducts(rows.filter((row: any) => row.status === "running" && recent(row))),
     working_actions: rows.filter((row: any) => row.status === "running" && recent(row)).length,
     stale_actions: rows.filter((row: any) => row.status === "running" && !recent(row)).length,
     last_activity_at: rows.map((row: any) => row.recordedAt).sort().at(-1) || null,

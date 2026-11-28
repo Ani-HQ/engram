@@ -375,7 +375,7 @@ describe("local activity demo", () => {
 
   test("previews real aggregate counts privately before explicit publication", async () => {
     const settings = await (await request("/api/showcase")).json();
-    expect(settings.profile).toEqual({ slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null });
+    expect(settings.profile).toEqual({ slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] });
     expect(settings.urls.page).toBeNull();
     const data = await (await request("/api/actions?limit=100")).json();
     const expected = data.actions.filter((row: any) => !["list_actions", "record_action", "whoami"].includes(row.tool));
@@ -392,7 +392,7 @@ describe("local activity demo", () => {
     const invalid = await request("/api/showcase", { method: "PUT", body: JSON.stringify({ ...profile, slug: "../private" }) });
     expect(invalid.status).toBe(400);
     const saved = await (await request("/api/showcase", { method: "PUT", body: JSON.stringify(profile) })).json();
-    expect(saved.profile).toEqual({ ...profile, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null });
+    expect(saved.profile).toEqual({ ...profile, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] });
     expect(saved.urls.card).toBe("http://localhost:8099/api/public/activity/demo-agents/card.png");
     const dataResponse = await request("/api/public/activity/demo-agents", { headers: { Cookie: "engram_dev=0" } });
     expect(dataResponse.status).toBe(200);
@@ -400,7 +400,7 @@ describe("local activity demo", () => {
     expect(dataResponse.headers.get("cache-control")).toBe("no-store");
     const data = await dataResponse.json();
     expect(data.stats.totalActions).toBe(saved.preview.stats.totalActions);
-    expect(data.profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, layout: "studio", highlights: [], photoUrl: null });
+    expect(data.profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, layout: "studio", highlights: [], photoUrl: null, kind: "team" });
     expect(data).not.toHaveProperty("actions");
     // Agents appear only as product summaries, never by name.
     for (const item of data.agents) expect(Object.keys(item).sort()).toEqual(["actions", "agents", "label", "product"]);
@@ -431,8 +431,8 @@ describe("local activity demo", () => {
     const put = (value: unknown) => request("/api/showcase", { method: "PUT", body: JSON.stringify(value) });
     try {
       const result = await (await put(profile)).json();
-      expect(result.profile).toEqual({ ...profile, showActivity: false, showTokens: true, photo: null });
-      expect((await (await request("/api/public/activity/layout-demo")).json()).profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, layout: profile.layout, highlights: profile.highlights, photoUrl: null });
+      expect(result.profile).toEqual({ ...profile, showActivity: false, showTokens: true, photo: null, sourceTeams: [] });
+      expect((await (await request("/api/public/activity/layout-demo")).json()).profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, layout: profile.layout, highlights: profile.highlights, photoUrl: null, kind: "team" });
       const stream = await request("/api/public/activity/layout-demo/stream"), reader = stream.body!.getReader();
       try { expect(JSON.parse(new TextDecoder().decode((await reader.read()).value).split("data: ")[1].trim()).profile.highlights).toEqual(profile.highlights); }
       finally { await reader.cancel(); }

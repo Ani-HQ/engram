@@ -504,6 +504,8 @@ try {
   checks += await checkMemoryUsage(sql);
   const { checkTokenUsage } = await import("./integration-token-usage");
   checks += await checkTokenUsage(sql);
+  const { checkProfileSources } = await import("./integration-profile-sources");
+  checks += await checkProfileSources(sql);
   const { checkConnectionLifecycle } = await import("./integration-connection-lifecycle");
   checks += await checkConnectionLifecycle(sql);
   const { checkComplimentaryAccess } = await import("./integration-complimentary");

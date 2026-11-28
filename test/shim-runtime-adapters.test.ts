@@ -89,6 +89,84 @@ describe("native runtime contracts", () => {
 });
 
 describe("native hook behavior", () => {
+  test("real tool results refresh known long-running tasks with one throttled factual receipt", async () => {
+    let now = Date.now();
+    const fixture = gateway({ now: () => now });
+    for (const runtime of ["codex", "claude-code"]) {
+      now = Date.now();
+      const deps = { binding: fixture.binding, now: () => now };
+      const base = { session_id: `${runtime}-heartbeat`, cwd: fixture.project };
+      const hook = (name: string, extra: any = {}) => runtime === "claude-code"
+        ? memory.claudeHook({ ...base, hook_event_name: name, ...extra }, deps)
+        : adapters.nativeHook(runtime, { ...base, hook_event_name: name, ...extra }, undefined, deps);
+      const start = await hook("UserPromptSubmit", { prompt: "Engram task: Implement retry receipt handling" });
+      const runId = /Lifecycle run: (em_[a-f0-9]{64})/.exec(start.hookSpecificOutput.additionalContext)![1];
+      const previous = fixture.reports().length;
+      expect(await hook("PostToolUse", { tool_input: { command: "DO_NOT_SEND_TOOL_INPUT" }, tool_response: "DO_NOT_SEND_TOOL_RESULT" })).toEqual({});
+      expect(fixture.reports()).toHaveLength(previous);
+      // A task with no hook activity is not kept fresh by Stop or elapsed time.
+      now += 16 * 60_000;
+      await hook("Stop");
+      expect(fixture.reports()).toHaveLength(previous);
+      expect(await hook("PostToolUse", { tool_input: "DO_NOT_SEND_TOOL_INPUT", tool_response: "DO_NOT_SEND_TOOL_RESULT" })).toEqual({});
+      const heartbeat = fixture.reports().at(-1);
+      expect(heartbeat).toMatchObject({ tool: "agent.task", status: "running", runId, actionKey: runId, currentStep: "Received a tool result for this task", occurredAt: new Date(now).toISOString() });
+      expect(heartbeat.eventId).not.toBe(fixture.reports()[previous - 1].eventId);
+      expect(fixture.reports()).toHaveLength(previous + 1);
+      await Promise.all(Array.from({ length: 8 }, () => hook("PostToolUse")));
+      now += 5 * 60_000 - 1;
+      await hook("PostToolUse");
+      expect(fixture.reports()).toHaveLength(previous + 1);
+      now++;
+      await Promise.all(Array.from({ length: 8 }, () => hook("PostToolUse")));
+      expect(fixture.reports()).toHaveLength(previous + 2);
+      await memory.lifecycle("task-end", { runId, status: "completed", outcome: "Validated the requested implementation." }, { binding: fixture.binding });
+      const ended = fixture.reports().length;
+      now += 20 * 60_000;
+      await hook("PostToolUse");
+      expect(fixture.reports()).toHaveLength(ended);
+    }
+    expect(JSON.stringify(fixture.calls)).not.toContain("DO_NOT_SEND");
+  });
+
+  test("tool hooks cannot start tasks and skip prefetched, blocked or write-denied runs", async () => {
+    let now = Date.now() + 60 * 60_000;
+    const fixture = gateway();
+    const deps = { binding: fixture.binding, now: () => now };
+    expect(await adapters.nativeHook("codex", { session_id: "unknown", cwd: fixture.project, hook_event_name: "PostToolUse" }, undefined, deps)).toEqual({});
+    expect(await memory.claudeHook({ session_id: "unknown-claude", cwd: fixture.project, hook_event_name: "PostToolUse" }, deps)).toEqual({});
+    await adapters.nativeHook("cursor", { session_id: "prefetched", cwd: fixture.project }, "sessionStart", deps);
+    await adapters.nativeHook("cursor", { session_id: "prefetched", cwd: fixture.project }, "postToolUse", deps);
+    expect(fixture.reports()).toHaveLength(0);
+    const started = await memory.lifecycle("task-start", { runtime: "codex", sessionId: "blocked", taskId: "known", title: "Known fixture task", recall: false }, { binding: fixture.binding });
+    const stateFile = path.join(memory.stateRoot(), fixture.binding.scope, `${started.runId}.json`);
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    for (const changes of [{ blocked: true }, { writeDenied: true }, { started: false }, { ended: true }]) {
+      memory.internals.writePrivate(stateFile, { ...state, ...changes });
+      expect((await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps)).status).toBe("skipped");
+    }
+    memory.internals.writePrivate(stateFile, state);
+    expect((await memory.reportTaskHeartbeat({ ...fixture.binding, reportAvailable: false }, started.runId, deps)).status).toBe("skipped");
+    expect(fixture.reports()).toHaveLength(1);
+  });
+
+  test("offline tool heartbeats share the throttle and retain only bounded retry state", async () => {
+    const fixture = gateway();
+    const started = await memory.lifecycle("task-start", { runtime: "codex", sessionId: "offline", taskId: "known", title: "Known fixture task", recall: false }, { binding: fixture.binding });
+    let now = Date.now() + 16 * 60_000;
+    const calls: any[] = [];
+    const deps = { now: () => now, fetchImpl: async (_url: string, init: any) => { calls.push(JSON.parse(init.body)); return new Response("offline", { status: 503 }); } };
+    expect((await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps)).status).toBe("rejected");
+    for (let i = 0; i < 8; i++) await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps);
+    expect(calls).toHaveLength(1);
+    now += 5 * 60_000;
+    await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps);
+    expect(calls).toHaveLength(2);
+    const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), fixture.binding.scope, `${started.runId}.json`), "utf8"));
+    expect(state.pending.filter((entry: any) => entry.eventKey === "tool-heartbeat")).toHaveLength(1);
+    expect(Object.keys(state.events).filter(key => key.startsWith("tool-heartbeat"))).toEqual(["tool-heartbeat"]);
+  });
+
   test("read-only credentials still retrieve bounded context and do not repeat denied writes", async () => {
     const fixture = gateway({ readOnly: true });
     const start = await memory.lifecycle("task-start", { runtime: "codex", sessionId: "read-only", taskId: "retry-policy", query: "retry policy" }, { binding: fixture.binding });

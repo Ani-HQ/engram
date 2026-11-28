@@ -124,8 +124,8 @@ describe("shared action queries", () => {
     expect(reports.query).toContain("recorded_at DESC, (status <> 'running') DESC, id DESC");
     expect(ledger.query).toContain("WHERE audit_log.org_id");
     expect(ledger.query).toContain("registered_source.org_id = audit_log.org_id");
-    expect(reports.values.at(-1)).toBe(7);
-    expect(ledger.values.at(-1)).toBe(7);
+    expect(reports.values.filter(value => !value?.fragment).at(-1)).toBe(7);
+    expect(ledger.values.filter(value => !value?.fragment).at(-1)).toBe(7);
     expect(ledger.query).toContain("'observed'");
     expect(ledger.query).toContain("ELSE 'failed'");
     expect(ledger.query).toContain("'list_actions', 'record_action', 'whoami'");

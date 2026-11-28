@@ -10,7 +10,7 @@ import { DEFAULT_POLICIES, normalizeToken } from "../gateway/src/policies";
 
 const owner = normalizeToken({ name: "private-owner@example.com", role: "owner", orgId: 7 });
 const now = new Date("2026-10-22T00:03:00Z");
-const profile: ShowcaseProfile = { slug: "my-agents", displayName: "Ada", bio: "Building with agents", published: true, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null };
+const profile: ShowcaseProfile = { slug: "my-agents", displayName: "Ada", bio: "Building with agents", published: true, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] };
 // Use the driver's real typed JSON helper without executing a connection.
 const jsonParameter = postgres().json;
 const aggregate = {
@@ -36,6 +36,7 @@ function database(initial: ShowcaseProfile | null = profile) {
   function execute(query: string, values: any[]) {
     calls.push({ query, values });
     if (unavailable) throw new Error("private connection details");
+    if (query.includes("SELECT id, kind FROM orgs")) return [{ id: values[0], kind: "team" }];
     if (query.includes("INSERT INTO action_profiles")) {
       if ([...profiles].some(([id, value]) => id !== values[0] && value.slug === values[1])) throw Object.assign(new Error("duplicate"), { code: "23505" });
       const highlights = values[7];
@@ -43,13 +44,13 @@ function database(initial: ShowcaseProfile | null = profile) {
       // jsonb. Require the typed array binding that the real constraint accepts.
       if (highlights?.type !== 3802 || !Array.isArray(highlights.value)) throw Object.assign(new Error("highlights must be a JSON array"), { code: "23514" });
       const existing = profiles.get(values[0]);
-      const saved = { slug: values[1], displayName: values[2], bio: values[3], published: values[4], showActivity: values[5] === true, showTokens: existing && !values[15] ? existing.showTokens !== false : values[10] !== false, layout: existing && !values[11] ? existing.layout : values[6], highlights: existing && !values[12] ? existing.highlights : structuredClone(highlights.value), photo: existing && !values[13] ? existing.photo ?? null : values[8] ? "data:image/png;base64," + Buffer.from(values[8]).toString("base64") : null };
-      if (!existing || values[13]) {
+      const saved = { slug: values[1], displayName: values[2], bio: values[3], published: values[4], showActivity: values[5] === true, showTokens: existing && !values[17] ? existing.showTokens !== false : values[10] !== false, layout: existing && !values[13] ? existing.layout : values[6], highlights: existing && !values[14] ? existing.highlights : structuredClone(highlights.value), photo: existing && !values[15] ? existing.photo ?? null : values[8] ? "data:image/png;base64," + Buffer.from(values[8]).toString("base64") : null, sourceTeams: existing && !values[18] ? existing.sourceTeams ?? [] : values[11].value };
+      if (!existing || values[15]) {
         if (values[8]) photos.set(values[0], { bytes: values[8], digest: values[9] });
         else photos.delete(values[0]);
       }
       profiles.set(values[0], saved);
-      return [{ slug: saved.slug, display_name: saved.displayName, bio: saved.bio, published: saved.published, show_activity: saved.showActivity, show_tokens: saved.showTokens, layout: saved.layout, highlights: saved.highlights, photo_png: photos.get(values[0])?.bytes ?? null }];
+      return [{ slug: saved.slug, display_name: saved.displayName, bio: saved.bio, published: saved.published, show_activity: saved.showActivity, show_tokens: saved.showTokens, layout: saved.layout, highlights: saved.highlights, photo_png: photos.get(values[0])?.bytes ?? null, source_teams: saved.sourceTeams }];
     }
     if (query.includes("FROM action_profiles")) {
       const entry = query.includes("published = true")
@@ -63,7 +64,7 @@ function database(initial: ShowcaseProfile | null = profile) {
         photoHook?.();
         return [{ photo_png: photo.bytes }];
       }
-      return [{ org_id: orgId, slug: value.slug, display_name: value.displayName, bio: value.bio, published: value.published, show_activity: value.showActivity === true, show_tokens: value.showTokens !== false, layout: value.layout, highlights: value.highlights, photo_digest: photos.get(orgId)?.digest ?? null, ...(query.includes("photo_png") ? { photo_png: photos.get(orgId)?.bytes ?? null } : {}), email: "private@example.com" }];
+      return [{ org_id: orgId, slug: value.slug, display_name: value.displayName, bio: value.bio, published: value.published, show_activity: value.showActivity === true, show_tokens: value.showTokens !== false, layout: value.layout, highlights: value.highlights, source_teams: value.sourceTeams, photo_digest: photos.get(orgId)?.digest ?? null, ...(query.includes("photo_png") ? { photo_png: photos.get(orgId)?.bytes ?? null } : {}), email: "private@example.com" }];
     }
     if (query.includes("WITH latest_reports")) return eventRows;
     if (query.includes("FROM token_usage_sessions")) { tokenHook?.(); return [tokenRow]; }
@@ -89,11 +90,11 @@ describe("showcase control", () => {
   test("starts private with no implicit identity, but gives the owner an aggregate preview", async () => {
     const { db, calls } = database(null);
     const settings = await getShowcaseSettings(owner, "https://engram.example", db);
-    expect(settings.profile).toEqual({ slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null });
+    expect(settings.profile).toEqual({ slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] });
     expect(settings.urls).toEqual({ page: null, json: null, card: null, stream: null });
     expect(settings.preview.stats.totalActions).toBe(17);
     expect(calls[0].values).toEqual([7]);
-    expect(calls[1].values.slice(0, 2)).toEqual([7, 7]);
+    expect(calls.find(call => call.query.includes("WITH ledger"))?.values.slice(0, 3)).toEqual(["7:", 7, 7]);
     expect(JSON.stringify(settings)).not.toContain(owner.name);
   });
 
@@ -106,6 +107,9 @@ describe("showcase control", () => {
     }
     expect(parseShowcaseInput({ ...profile, displayName: " Ada ", bio: " Hello " })).toMatchObject({ displayName: "Ada", bio: "Hello" });
     expect(parseShowcaseInput({ ...profile, slug: "a-1" }).slug).toBe("a-1");
+    for (const sourceTeams of [null, "all", [0], [-1], [1.2], ["7"], [7, 7], Array.from({ length: 17 }, (_, i) => i + 1)]) expect(() => parseShowcaseInput({ ...profile, sourceTeams })).toThrow();
+    expect(parseShowcaseInput({ ...profile, sourceTeams: [8, 2] }).sourceTeams).toEqual([2, 8]);
+    expect(() => parseShowcaseInput({ ...profile, kind: "personal" })).toThrow("Unknown profile field");
   });
 
   test("allows only owners, honors token scopes and denies mismatched workspace contexts", async () => {
@@ -127,8 +131,9 @@ describe("showcase control", () => {
     const result = await updateShowcaseSettings(owner, profile, "https://engram.example/", db);
     expect(result.profile).toEqual(profile);
     expect(result.urls).toEqual({ page: "https://engram.example/u/my-agents", json: "https://engram.example/api/public/activity/my-agents", card: "https://engram.example/api/public/activity/my-agents/card.png", stream: "https://engram.example/api/public/activity/my-agents/stream" });
-    expect(calls[0].query).toContain("ON CONFLICT (org_id)");
-    expect(calls[0].values).toEqual([7, profile.slug, profile.displayName, profile.bio, true, false, "studio", expect.objectContaining({ type: 3802, value: [] }), null, null, true, true, true, true, true, true]);
+    const write = calls.find(call => call.query.includes("INSERT INTO action_profiles"))!;
+    expect(write.query).toContain("ON CONFLICT (org_id)");
+    expect(write.values).toEqual([7, profile.slug, profile.displayName, profile.bio, true, false, "studio", expect.objectContaining({ type: 3802, value: [] }), null, null, true, expect.objectContaining({ type: 3802, value: [] }), null, true, true, true, true, true, true, true]);
     expect(result.preview.stats.totalActions).toBe(17);
     await expect(updateShowcaseSettings(normalizeToken({ ...owner, orgId: 8 }), profile, "https://engram.example", db)).rejects.toMatchObject({ status: 409 });
   });
@@ -153,8 +158,9 @@ describe("owner-written profile presentation", () => {
     for (const selected of [[], highlights]) {
       const store = database(null);
       const saved = await updateShowcaseSettings(owner, { ...profile, highlights: selected }, "https://engram.example", store.db);
-      expect(store.calls[0].values[7]).toMatchObject({ type: 3802, value: selected });
-      expect(Array.isArray(store.calls[0].values[7].value)).toBe(true);
+      const write = store.calls.find(call => call.query.includes("INSERT INTO action_profiles"))!;
+      expect(write.values[7]).toMatchObject({ type: 3802, value: selected });
+      expect(Array.isArray(write.values[7].value)).toBe(true);
       expect(store.profiles.get(owner.orgId)?.highlights).toEqual(selected);
       expect(saved.profile.highlights).toEqual(selected);
     }
@@ -171,13 +177,14 @@ describe("owner-written profile presentation", () => {
   test("defaults old rows and preserves presentation on legacy updates while permitting explicit clearing", async () => {
     const legacy = { slug: profile.slug, displayName: profile.displayName, bio: profile.bio, published: true, showActivity: false };
     const old = database(legacy);
-    expect((await getShowcaseSettings(owner, "https://engram.example", old.db)).profile).toEqual({ ...legacy, showTokens: true, layout: "studio", highlights: [], photo: null });
+    expect((await getShowcaseSettings(owner, "https://engram.example", old.db)).profile).toEqual({ ...legacy, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] });
     const store = database({ ...profile, layout: "field-notes", highlights });
     const saved = await updateShowcaseSettings(owner, { ...legacy, bio: "Updated by an old client" }, "https://engram.example", store.db);
     expect(saved.profile).toMatchObject({ layout: "field-notes", highlights });
     expect(saved.preview.profile).toMatchObject({ layout: "field-notes", highlights });
-    expect(store.calls[0].query).toContain("ELSE action_profiles.highlights END");
-    expect(store.calls[0].values.slice(-4)).toEqual([false, false, false, false]);
+    const write = store.calls.find(call => call.query.includes("INSERT INTO action_profiles"))!;
+    expect(write.query).toContain("ELSE action_profiles.highlights END");
+    expect(write.values.slice(-6)).toEqual([false, false, false, false, false, false]);
     const cleared = await updateShowcaseSettings(owner, { ...legacy, layout: "studio", highlights: [] }, "https://engram.example", store.db);
     expect(cleared.profile).toMatchObject({ layout: "studio", highlights: [] });
   });
@@ -185,7 +192,7 @@ describe("owner-written profile presentation", () => {
   test("projects only the owner's presentation into JSON and SSE and retires it on unpublish", async () => {
     const store = database({ ...profile, layout: "field-notes", highlights });
     const publicValue = await getPublicActivity(profile.slug, store.db, now);
-    expect(publicValue?.profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, layout: "field-notes", highlights, photoUrl: null });
+    expect(publicValue?.profile).toEqual({ slug: profile.slug, displayName: profile.displayName, bio: profile.bio, kind: "team", layout: "field-notes", highlights, photoUrl: null });
     expect(JSON.stringify(publicValue)).not.toMatch(/private task text|private-agent-name|secret-run-id|private@example/);
     const response = await handlePublicShowcase(new Request(`https://engram.example/api/public/activity/${profile.slug}/stream`), store.db);
     const reader = response!.body!.getReader();
@@ -358,6 +365,15 @@ describe("owner-uploaded profile photos", () => {
 });
 
 describe("public activity projection", () => {
+  test("publishes closed working product groups and the earliest receipt's freshness deadline", () => {
+    const value = publicActivitySnapshot(profile, { working_agents: 3, oldest_working_at: "2026-10-21T23:59:00Z", working_products: [
+      { product: "codex", agents: "2", label: "private owner" }, { product: "private-source", agents: 1 },
+    ] }, now);
+    expect(value.live.workingProducts).toEqual([{ product: "codex", label: "Codex", agents: 2 }, { product: "other", label: "Agent", agents: 1 }]);
+    expect(value.live.workingUntil).toBe("2026-10-22T00:14:00.000Z");
+    expect(JSON.stringify(value)).not.toContain("private");
+    for (const oldest_working_at of [null, "invalid", "2026-10-22T01:00:00Z", "2026-10-21T23:00:00Z"]) expect(publicActivitySnapshot(profile, { oldest_working_at }, now).live.workingUntil).toBeNull();
+  });
   test("observes runtime receipts after awaited reads while preserving explicitly injected clocks", async () => {
     const before = new Date("2026-10-25T12:00:00Z"), after = new Date("2026-10-25T12:00:02Z");
     try {
@@ -428,10 +444,10 @@ describe("public activity projection", () => {
     expect(query.query).toContain("'list_actions', 'record_action', 'whoami'");
     expect(query.query).toContain("count(*) FILTER (WHERE tool = 'agent.task' AND status = 'completed') AS completed_tasks");
     expect(query.query).toContain("AT TIME ZONE 'UTC'");
-    expect(query.values).toEqual([7, 7, "2026-10-21T23:48:00.000Z", "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z"]);
+    expect(query.values).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z", "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z"]);
     expect(query.query).toContain("row_number() OVER");
     expect(query.query).toContain("recorded_at >= bounds.recent_cutoff");
-    expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900 });
+    expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900, workingProducts: [], workingUntil: null });
     // harness is read only to group agents by product; it leaves through the allowlist below.
     for (const privateColumn of ["summary", "resource", "detail", "approach", "run_id", "arg_summary", "task_title", "current_step", "source_label"]) expect(query.query).not.toContain(privateColumn);
     expect(query.query).toContain("mode() WITHIN GROUP (ORDER BY lower(harness))");
@@ -593,8 +609,9 @@ describe("owner token counter switch", () => {
     const { showTokens: _, ...legacy } = profile;
     const saved = await updateShowcaseSettings(owner, { ...legacy, bio: "Updated by an old client" }, "https://engram.example", store.db);
     expect(saved.profile.showTokens).toBe(false);
-    expect(store.calls[0].query).toContain("ELSE action_profiles.show_tokens END");
-    expect(store.calls[0].values.at(-1)).toBe(false);
+    const write = store.calls.find(call => call.query.includes("INSERT INTO action_profiles"))!;
+    expect(write.query).toContain("ELSE action_profiles.show_tokens END");
+    expect(write.values.at(-3)).toBe(false);
     expect((await updateShowcaseSettings(owner, { ...profile, showTokens: true }, "https://engram.example", store.db)).profile.showTokens).toBe(true);
     expect((await getShowcaseSettings(owner, "https://engram.example", database(null).db)).profile.showTokens).toBe(true);
   });
@@ -608,7 +625,7 @@ describe("owner token counter switch", () => {
     const settings = await getShowcaseSettings(owner, "https://engram.example", store.db);
     expect(settings.preview.tokens).toMatchObject({ enabled: false, total: 1000, today: 1000, lastHour: 10, source: "local-session-logs" });
     const token = store.calls.find(call => call.query.includes("FROM token_usage_sessions"))!;
-    expect(token.values.slice(0, 2)).toEqual([7, 7]);
+    expect(token.values.filter(value => typeof value === "number")).toEqual([7, 7, 7, 7]);
   });
 
   test("shown counters reach JSON and a toggle retires an in-flight projection", async () => {
@@ -616,7 +633,10 @@ describe("owner token counter switch", () => {
     store.tokens(tokenRow);
     const token = (await getPublicActivity(profile.slug, store.db, now))?.tokens;
     expect(token).toMatchObject({ enabled: true, total: 1000, agents: [{ product: "codex", label: "Codex", tokens: 1000 }] });
-    expect(store.calls.find(call => call.query.includes("FROM token_usage_sessions"))?.values).toEqual([7, 7, "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z", "2026-10-22T00:00:00.000Z", "2026-10-21T23:00:00.000Z"]);
+    const query = store.calls.find(call => call.query.includes("FROM token_usage_sessions"))!;
+    expect(query.values.filter(value => typeof value === "number")).toEqual([7, 7, 7, 7]);
+    expect(query.values).toContain("2026-10-21T22:03:00.000Z");
+    expect(query.query).toContain("received_at >=");
     store.onTokens(() => store.profiles.set(7, { ...profile, showTokens: false }));
     expect(await getPublicActivity(profile.slug, store.db, now)).toBeNull();
   });

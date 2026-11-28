@@ -1421,9 +1421,17 @@ function showcaseView() {
   if (!state.showcase) return [heading("Public profile", "A live window into your agents’ work, with private details left out."), state.error ? notice(state.error, loadShowcase) : profileSkeleton()];
   const draft = state.showcaseDraft;
   const saved = state.showcase.profile;
+  const scope = state.showcase.scope;
+  const personal = (scope?.kind || state.session.org.kind) === "personal";
+  const profileTitle = personal ? "Personal public profile" : "Team public profile";
+  const sourceIds = value => [...(value?.sourceTeams || [])].sort((a, b) => a - b).join(",");
+  const sourceChoices = (scope?.teams || []).map(team => {
+    const input = el("input", { type: "checkbox", class: "ds-switch", role: "switch", checked: (draft.sourceTeams || []).includes(team.id), "aria-label": `Include my activity in ${team.name}` });
+    return { team, input };
+  });
   // Older servers neither return nor accept showTokens; the switch appears only when this one does.
   const tokensSupported = showcaseTokensSupported();
-  const hasChanges = value => ["slug", "displayName", "bio"].some(key => value[key] !== saved[key]) || Boolean(value.showActivity) !== Boolean(saved.showActivity) || (tokensSupported && showsTokens(value) !== showsTokens(saved)) || profilePhotoChanged(value, saved) || profilePresentationChanged(value, saved);
+  const hasChanges = value => sourceIds(value) !== sourceIds(saved) || ["slug", "displayName", "bio"].some(key => value[key] !== saved[key]) || Boolean(value.showActivity) !== Boolean(saved.showActivity) || (tokensSupported && showsTokens(value) !== showsTokens(saved)) || profilePhotoChanged(value, saved) || profilePresentationChanged(value, saved);
   const workspaceId = state.session.org.id, epoch = authEpoch;
   const publicUrl = saved.published ? state.showcase.urls.page : `${location.origin}/u/${draft.slug || "your-name"}`;
   const nameError = el("p", { id: "showcase-name-error", class: "ds-field-error", hidden: true });
@@ -1474,35 +1482,40 @@ function showcaseView() {
     await persistShowcase(!saved.published, publish, feedback, saved.published ? saved : state.showcaseDraft, controller);
     if (publishState.isConnected) publishState.replaceChildren(saved.published ? "Published" : "Unpublished");
   });
-  const preview = el("div", { class: "profile-preview-content" }, showcasePreview());
+  const preview = el("div", { class: "profile-preview-content", hidden: sourceIds(draft) !== sourceIds(saved) }, showcasePreview());
   const presentation = createProfilePresentationEditor({ profile: draft, isCurrent, onChange: () => { setFeedback(""); update(); } });
   const photo = profilePhotoEditor = createProfilePhotoEditor({ photo: draft.photo ?? null, isCurrent, onChange: () => { setFeedback(""); update(); } });
   const update = () => {
     if (!isCurrent() || pending) return;
-    state.showcaseDraft = { ...draft, displayName: name.value, slug: slug.value, bio: bio.value, showActivity: showActivity.checked, ...(tokensSupported ? { showTokens: showTokens.checked } : {}), photo: photo.read(), ...presentation.read() };
+    state.showcaseDraft = { ...draft, displayName: name.value, slug: slug.value, bio: bio.value, showActivity: showActivity.checked, ...(tokensSupported ? { showTokens: showTokens.checked } : {}), photo: photo.read(), ...presentation.read(), ...(scope ? { sourceTeams: sourceChoices.filter(choice => choice.input.checked).map(choice => choice.team.id) } : {}) };
     const card = preview.querySelector('.public-profile');
     if (card && state.showcase?.preview) updateProfileCard(card, showcasePreviewData(state.showcase.preview));
     else preview.replaceChildren(showcasePreview());
     const count = document.querySelector("#bio-hint"); if (count) count.textContent = `${bio.value.length} / 160`;
     const changedAddress = document.querySelector("#slug-change-hint"); if (changedAddress) changedAddress.hidden = !(saved.published && slug.value !== saved.slug);
     const permalink = document.querySelector("#profile-permalink"); if (permalink && !saved.published) permalink.textContent = `${location.origin}/u/${slug.value || "your-name"}`;
-    const previewStatus = document.querySelector(".showcase-preview-status"); if (previewStatus) previewStatus.textContent = Boolean(showActivity.checked) !== Boolean(saved.showActivity) ? "Unsaved sharing preview" : hasChanges(state.showcaseDraft) ? "Unsaved preview" : "What others will see";
+    preview.hidden = sourceIds(state.showcaseDraft) !== sourceIds(saved);
+    const previewStatus = document.querySelector(".showcase-preview-status"); if (previewStatus) previewStatus.textContent = sourceIds(state.showcaseDraft) !== sourceIds(saved) ? "Save sources to recalculate the preview" : Boolean(showActivity.checked) !== Boolean(saved.showActivity) ? "Unsaved sharing preview" : hasChanges(state.showcaseDraft) ? "Unsaved preview" : "What others will see";
     save.disabled = photo.isBusy() || !hasChanges(state.showcaseDraft);
     cancel.disabled = !hasChanges(state.showcaseDraft);
   };
   for (const [control, errorNode] of [[name, nameError], [slug, slugError], [bio, bioError]]) control.addEventListener("input", () => { if (!pending && isCurrent()) { setFieldError(control, errorNode); setFeedback(""); } });
-  [name, slug, bio, showActivity, showTokens].forEach(node => node.addEventListener("input", update));
+  [name, slug, bio, showActivity, showTokens, ...sourceChoices.map(choice => choice.input)].forEach(node => node.addEventListener("input", update));
   save.disabled = !hasChanges(draft); cancel.disabled = !hasChanges(draft);
   const controller = {
     workspaceId, epoch, isCurrent,
-    setPending(value) { if (pending === value) return; pending = value; form.setAttribute("aria-busy", String(value)); for (const control of [name, slug, bio, showActivity, showTokens, save, cancel, publish]) control.disabled = value; presentation.setPending(value); photo.setPending(value); if (!value) update(); },
+    setPending(value) { if (pending === value) return; pending = value; form.setAttribute("aria-busy", String(value)); for (const control of [name, slug, bio, showActivity, showTokens, save, cancel, publish, ...sourceChoices.map(choice => choice.input)]) control.disabled = value; presentation.setPending(value); photo.setPending(value); if (!value) update(); },
     error(message, focus = true) { setFeedback(message, true); if (message === "That showcase address is already taken") { setFieldError(slug, slugError, "This profile address is already taken. Choose another address."); if (focus) slug.focus(); } else if (focus) feedback.focus(); },
   };
   const sectionCard = (id, title, description, ...body) => el("section", { class: "ds-settings-card", "aria-labelledby": id }, el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id }, title), el("p", {}, description))), body);
   const settingRow = (label, help, control, forId) => el("div", { class: "ds-settings-row" }, el("div", { class: "ds-settings-label" }, forId ? el("label", { for: forId }, label) : el("span", {}, label), help), el("div", { class: "ds-settings-control" }, control));
   name.id = "showcase-display-name"; slug.id = "showcase-slug"; bio.id = "showcase-bio";
   const form = el("form", { class: "showcase-form ds-settings", novalidate: true, onsubmit: async event => { event.preventDefault(); if (pending || !isCurrent()) return; update(); if (validate()) await persistShowcase(saved.published, save, feedback, state.showcaseDraft, controller); } },
-    sectionCard("showcase-profile-title", "Profile", "How you appear on your public page.",
+    sectionCard("showcase-scope-title", personal ? "Your activity" : "Team activity", personal ? "Your personal workspace, plus your own attributable activity in any teams you select below. An activity can appear on both your personal page and its team page." : "Everyone’s activity in this team workspace. Your personal profile is managed separately.",
+      personal && sourceChoices.map(({ team, input }) => settingRow(team.name, el("p", { class: "ds-settings-help" }, "Include only activity attributable to your credentials in this team."), input)),
+      personal && !sourceChoices.length && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "No team workspaces available. This profile shows your personal workspace.")),
+      personal && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "Older activity without a recorded owner cannot be attributed to you. Save source changes to recalculate the preview."))),
+    sectionCard("showcase-profile-title", "Profile", personal ? "How you appear on your public page." : "How your team appears on its public page.",
       el("div", { class: "ds-settings-row-full" }, photo.element),
       settingRow("Display name", null, [name, nameError], "showcase-display-name"),
       settingRow("Profile URL", el("p", { id: "slug-hint", class: "ds-settings-help" }, "3–48 lowercase letters or numbers, with single hyphens between them."), [el("div", { class: "slug-field" }, el("span", {}, "/u/"), slug), slugError, el("p", { id: "slug-change-hint", class: "field-hint", hidden: true }, "Changing this address makes the old link unavailable.")], "showcase-slug"),
@@ -1517,14 +1530,15 @@ function showcaseView() {
       el("div", { class: "ds-settings-foot" }, feedback, el("span", { class: "ds-settings-note showcase-save-hint" }, saved.published ? "Changes update your public page." : "Saving keeps your profile private."), cancel, save)));
   const urls = state.showcase.urls;
   return [
-    heading("Public profile", "A live window into your agents’ work, with private details left out.", pill(saved.published ? "Published" : "Unpublished", { tone: saved.published ? "success" : "neutral" })),
+    heading(profileTitle, personal ? "Your work across agents and selected teams." : "A shared view of the whole team’s agents and activity.", pill(saved.published ? "Published" : "Unpublished", { tone: saved.published ? "success" : "neutral" })),
+    el("nav", { class: "ds-row", "aria-label": "Public profiles" }, (state.session.orgs || []).filter(org => org.role === "owner").map(org => button(org.kind === "personal" ? "My personal profile" : `${org.name} · Team profile`, () => switchOrg(String(org.id)), { class: "small", disabled: org.id === workspaceId }))),
     state.error && notice(state.error),
     el("div", { class: "showcase-layout" },
       el("div", { class: "showcase-controls ds-settings" },
         el("section", { class: "ds-settings-card visibility-panel", "aria-labelledby": "showcase-visibility-title" },
           el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id: "showcase-visibility-title" }, "Visibility"), el("p", {}, saved.published ? "Anyone with the link can see this profile." : "Only you can see this profile."))),
           el("div", { class: "ds-settings-row" },
-            el("div", { class: "ds-settings-label" }, el("label", { for: "showcase-published" }, "Publish profile"), el("p", { class: "ds-settings-help", id: "showcase-visibility-note" }, `Shows recorded activity from ${state.session.org.name}. ${saved.showActivity ? "Agent products and broad action labels are included." : "The activity stream is off; counts and broad categories can appear."} ${saved.highlights?.length ? "Your saved highlights are included when published. " : ""}Private task text and resource names are never added automatically.`)),
+            el("div", { class: "ds-settings-label" }, el("label", { for: "showcase-published" }, "Publish profile"), el("p", { class: "ds-settings-help", id: "showcase-visibility-note" }, `Shows ${personal ? "your personal workspace and your attributable activity in selected teams" : `everyone’s recorded activity in ${state.session.org.name}`}. ${saved.showActivity ? "Agent products and broad action labels are included." : "The activity stream is off; counts and broad categories can appear."} ${saved.highlights?.length ? "Your saved highlights are included when published. " : ""}Private task text and resource names are never added automatically.`)),
             el("div", { class: "ds-settings-control" }, el("span", { class: "ds-settings-switch" }, publish, publishState)))),
         form,
         el("section", { class: "ds-settings-card share-links", "aria-labelledby": "showcase-share-title" }, el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id: "showcase-share-title" }, "Share anywhere"), el("p", {}, "Share the live profile link, or connect the same updates to your website."))), el("div", { class: "ds-settings-row-full share-links-body" },
@@ -1536,7 +1550,7 @@ function showcaseView() {
           saved.published && el("details", {}, el("summary", {}, "Live website embed"), el("p", { class: "detail-note" }, "Paste this into your website for live counts, or use EventSource in your own design. JSON and the stream follow the sharing scope saved above."), el("pre", {}, liveEmbed(urls.stream || `${urls.json}/stream`)), copyButton("Copy live embed", liveEmbed(urls.stream || `${urls.json}/stream`))),
           saved.published && el("details", {}, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages that do not run JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Engram" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Engram" /></a>`))))),
       el("aside", { class: "showcase-preview ds-preview-panel", "aria-label": "Public preview" },
-        el("div", { class: "ds-panel-head" }, el("span", { class: "preview-label" }, icon("eye", { size: 13 }), "Preview"), el("span", { class: "showcase-preview-status" }, "What others will see")),
+        el("div", { class: "ds-panel-head" }, el("span", { class: "preview-label" }, icon("eye", { size: 13 }), "Preview"), el("span", { class: "showcase-preview-status" }, sourceIds(draft) !== sourceIds(saved) ? "Save sources to recalculate the preview" : "What others will see")),
         el("div", { class: "ds-preview-body" }, preview))),
   ];
 }
@@ -1613,14 +1627,14 @@ async function persistShowcase(published, submit, feedback, profile, controller)
   const focusKey = submit.dataset.showcaseFocus;
   // Revoking publication never saves an unreviewed draft or discards its edits.
   const revoking = !published && state.showcase.profile.published;
-  const retainedDraft = revoking && (["slug", "displayName", "bio", "showActivity"].some(key => state.showcaseDraft[key] !== state.showcase.profile[key]) || (showcaseTokensSupported() && showsTokens(state.showcaseDraft) !== showsTokens(state.showcase.profile)) || profilePhotoChanged(state.showcaseDraft, state.showcase.profile) || profilePresentationChanged(state.showcaseDraft, state.showcase.profile)) ? { ...state.showcaseDraft, published: false } : null;
+  const retainedDraft = revoking && (JSON.stringify(state.showcaseDraft.sourceTeams || []) !== JSON.stringify(state.showcase.profile.sourceTeams || []) || ["slug", "displayName", "bio", "showActivity"].some(key => state.showcaseDraft[key] !== state.showcase.profile[key]) || (showcaseTokensSupported() && showsTokens(state.showcaseDraft) !== showsTokens(state.showcase.profile)) || profilePhotoChanged(state.showcaseDraft, state.showcase.profile) || profilePresentationChanged(state.showcaseDraft, state.showcase.profile)) ? { ...state.showcaseDraft, published: false } : null;
   controller.setPending(true);
   busy(submit, published ? "Saving…" : "Updating…", true);
   feedback.setAttribute("role", "status"); feedback.setAttribute("aria-live", "polite");
   feedback.textContent = published ? "Saving public profile…" : "Saving private profile…";
   try {
     const presentation = profilePresentationValue(profile);
-    const data = await api.saveShowcase({ slug: profile.slug, displayName: profile.displayName.trim(), bio: profile.bio.trim(), showActivity: profile.showActivity === true, layout: presentation.layout, highlights: presentation.highlights.map(item => ({ title: item.title.trim(), body: item.body.trim(), url: item.url.trim() })), ...(showcaseTokensSupported() ? { showTokens: showsTokens(profile) } : {}), ...profilePhotoUpdate(profile, state.showcase.profile), published }, currentOrg);
+    const data = await api.saveShowcase({ slug: profile.slug, displayName: profile.displayName.trim(), bio: profile.bio.trim(), showActivity: profile.showActivity === true, layout: presentation.layout, highlights: presentation.highlights.map(item => ({ title: item.title.trim(), body: item.body.trim(), url: item.url.trim() })), ...(showcaseTokensSupported() ? { showTokens: showsTokens(profile) } : {}), ...profilePhotoUpdate(profile, state.showcase.profile), ...(state.showcase.scope ? { sourceTeams: profile.sourceTeams || [] } : {}), published }, currentOrg);
     if (!controller.isCurrent() || showcaseSaving !== request) return;
     const restoreFocus = document.activeElement === submit || document.activeElement === document.body;
     state.showcase = data; state.showcaseDraft = retainedDraft || { ...data.profile };

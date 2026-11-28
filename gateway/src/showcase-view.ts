@@ -21,10 +21,14 @@ export interface ShowcaseProfile {
   layout?: ShowcaseLayout;
   highlights?: ShowcaseHighlight[];
   photo?: string | null;
+  /** Explicit team sources for the personal owner's activity. Never public. */
+  sourceTeams?: number[];
+  /** Derived from the workspace, never accepted as an input field. */
+  kind?: "personal" | "team";
 }
 
 export interface PublicActivity {
-  profile: Pick<ShowcaseProfile, "slug" | "displayName" | "bio"> & { layout: ShowcaseLayout; highlights: ShowcaseHighlight[]; photoUrl: string | null };
+  profile: Pick<ShowcaseProfile, "slug" | "displayName" | "bio"> & { kind: "personal" | "team"; layout: ShowcaseLayout; highlights: ShowcaseHighlight[]; photoUrl: string | null };
   stats: {
     totalActions: number;
     completedActions: number;
@@ -51,6 +55,9 @@ export interface PublicActivity {
     lastActivityAt: string | null;
     checkedAt: string;
     freshnessSeconds: 900;
+    workingProducts: { product: string; label: string; agents: number }[];
+    /** Earliest running receipt's freshness deadline; revalidate after it. */
+    workingUntil: string | null;
   };
 }
 
@@ -65,6 +72,9 @@ export interface PublicTokens {
   cacheWrite: number;
   today: number;
   lastHour: number;
+  lastTwoHours: number | null;
+  todayComplete: boolean;
+  windowStartedAt: string | null;
   daily: { date: string; count: number }[];
   agents: { product: string; label: string; tokens: number }[];
   updatedAt: string | null;
@@ -75,7 +85,7 @@ export class ShowcaseError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
 
-const PROFILE_FIELDS = new Set(["slug", "displayName", "bio", "published", "showActivity", "showTokens", "layout", "highlights", "photo"]);
+const PROFILE_FIELDS = new Set(["slug", "displayName", "bio", "published", "showActivity", "showTokens", "layout", "highlights", "photo", "sourceTeams"]);
 const HIGHLIGHT_FIELDS = new Set(["title", "body", "url"]);
 // Text/presentation budget plus one bounded 512 KiB PNG encoded as base64.
 export const SHOWCASE_PAYLOAD_LIMIT = 32_768 + Math.ceil(512 * 1024 / 3) * 4 + 64;
@@ -140,10 +150,11 @@ export function parseShowcaseInput(value: unknown): ShowcaseProfile {
   if (typeof input.published !== "boolean") throw new ShowcaseError("published must be true or false");
   if (input.showActivity !== undefined && typeof input.showActivity !== "boolean") throw new ShowcaseError("showActivity must be true or false");
   if (input.showTokens !== undefined && typeof input.showTokens !== "boolean") throw new ShowcaseError("showTokens must be true or false");
+  if (Object.hasOwn(input, "sourceTeams") && (!Array.isArray(input.sourceTeams) || input.sourceTeams.length > 16 || input.sourceTeams.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(input.sourceTeams).size !== input.sourceTeams.length)) throw new ShowcaseError("Choose up to 16 different teams for your personal profile");
   if (Object.hasOwn(input, "layout") && !["studio", "field-notes"].includes(input.layout as string)) throw new ShowcaseError("Choose the Studio or Field notes profile layout");
   const highlights = Object.hasOwn(input, "highlights") ? parseHighlights(input.highlights) : [];
   if (Object.hasOwn(input, "photo") && input.photo !== null && (typeof input.photo !== "string" || !input.photo.startsWith("data:image/png;base64,") || input.photo.length > Math.ceil(512 * 1024 / 3) * 4 + 22)) throw new ShowcaseError("Choose a PNG profile photo, up to 512 KB");
-  return { slug: input.slug, displayName: input.displayName.trim(), bio: input.bio.trim(), published: input.published, showActivity: input.showActivity === true, ...(Object.hasOwn(input, "showTokens") ? { showTokens: input.showTokens as boolean } : {}), layout: input.layout === "field-notes" ? "field-notes" : "studio", highlights, ...(Object.hasOwn(input, "photo") ? { photo: input.photo as string | null } : {}) };
+  return { slug: input.slug, displayName: input.displayName.trim(), bio: input.bio.trim(), published: input.published, showActivity: input.showActivity === true, ...(Object.hasOwn(input, "showTokens") ? { showTokens: input.showTokens as boolean } : {}), layout: input.layout === "field-notes" ? "field-notes" : "studio", highlights, ...(Object.hasOwn(input, "photo") ? { photo: input.photo as string | null } : {}), ...(Object.hasOwn(input, "sourceTeams") ? { sourceTeams: [...input.sourceTeams as number[]].sort((a, b) => a - b) } : {}) };
 }
 
 export function showcaseUrls(profile: ShowcaseProfile, origin: string) {
@@ -189,11 +200,15 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
     products.set(key, (products.get(key) ?? 0) + tokenCount(item?.tokens));
   }
   const updated = source.updated_at ? new Date(source.updated_at) : null;
+  const windowStarted = source.window_started_at ? new Date(source.window_started_at) : null;
   return {
     enabled,
     total: Math.min(Number.MAX_SAFE_INTEGER, counts.input + counts.output + counts.cacheRead + counts.cacheWrite),
     ...counts,
     today: tokenCount(source.today), lastHour: tokenCount(source.last_hour),
+    lastTwoHours: source.last_two_hours == null ? null : tokenCount(source.last_two_hours),
+    todayComplete: row ? source.today_complete !== false : false,
+    windowStartedAt: windowStarted && Number.isFinite(windowStarted.getTime()) ? windowStarted.toISOString() : null,
     daily: row ? dailySeries(source.daily, today, tokenCount) : [],
     agents: [...products].filter(([, tokens]) => tokens > 0).map(([product, tokens]) => ({ product, label: PRODUCTS[product], tokens }))
       .sort((a, b) => Number(a.product === "other") - Number(b.product === "other") || b.tokens - a.tokens || a.product.localeCompare(b.product)),
@@ -222,8 +237,15 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
   }
   const last = row.updated_at ? new Date(row.updated_at) : null;
   const received = row.last_activity_at ? new Date(row.last_activity_at) : null;
+  const oldestWorking = row.oldest_working_at ? new Date(row.oldest_working_at) : null;
+  const workingDeadline = oldestWorking && Number.isFinite(oldestWorking.getTime()) && oldestWorking.getTime() <= now.getTime() && oldestWorking.getTime() + 900_000 > now.getTime() ? new Date(oldestWorking.getTime() + 900_000).toISOString() : null;
+  const workingProducts = new Map<string, number>();
+  for (const item of Array.isArray(row.working_products) ? row.working_products : []) {
+    const product = typeof item?.product === "string" && Object.hasOwn(PRODUCTS, item.product) ? item.product : "other";
+    workingProducts.set(product, (workingProducts.get(product) ?? 0) + count(item?.agents));
+  }
   return {
-    profile: { slug: profile.slug, displayName: profile.displayName, bio: profile.bio, ...showcasePresentation(profile), photoUrl: eventSource.photoUrl ?? null },
+    profile: { slug: profile.slug, displayName: profile.displayName, bio: profile.bio, kind: profile.kind === "personal" ? "personal" : "team", ...showcasePresentation(profile), photoUrl: eventSource.photoUrl ?? null },
     stats: {
       totalActions: count(row.total_actions), completedActions: count(row.completed_actions),
       failedActions: count(row.failed_actions), runningActions: count(row.running_actions),
@@ -245,6 +267,10 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
       workingActions: count(row.working_actions), staleActions: count(row.stale_actions),
       lastActivityAt: received && Number.isFinite(received.getTime()) ? received.toISOString() : null,
       checkedAt: now.toISOString(), freshnessSeconds: 900,
+      workingUntil: workingDeadline,
+      workingProducts: [...workingProducts].filter(([, agents]) => agents > 0)
+        .map(([product, agents]) => ({ product, label: PRODUCTS[product], agents }))
+        .sort((a, b) => b.agents - a.agents || a.product.localeCompare(b.product)),
     },
   };
 }

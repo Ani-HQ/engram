@@ -70,7 +70,7 @@ describe("public activity profile", () => {
 
   test("renders canonical product/service identities and only safe projected fields", () => {
     const card = profileCard(sample) as unknown as Element;
-    expect(card.textContent).not.toContain("Codex"); expect(card.textContent).toContain("GitHub activity");
+    expect(card.textContent).toContain("Codex"); expect(card.textContent).toContain("GitHub activity");
     expect(card.textContent).not.toContain("Agent reported"); expect(card.textContent).toContain("In progress");
     expect(all(card).some(node => node.getAttribute("role") === "img" && node.getAttribute("aria-label") === "Codex")).toBe(true);
     expect(card.querySelector("[data-public-event]")!.getAttribute("aria-description")).toContain("Agent-reported activity");
@@ -151,7 +151,7 @@ describe("public activity profile", () => {
   test("timestamps age quietly and stale reports have an explicit state", () => {
     const card = profileCard({ ...sample, activity: { enabled: true, events: [{ ...event, status: "stale", evidence: "observed" }] } }) as unknown as Element;
     updateProfileTimes(card, Date.parse(event.updatedAt) + 120_000);
-    expect(card.textContent).toContain("Update overdue"); expect(card.textContent).not.toContain("Observed by Engram");
+    expect(card.textContent).toContain("Update overdue"); expect(card.textContent).toContain("Observed by Engram");
     expect(card.querySelector("[data-public-event]")!.getAttribute("aria-description")).toBe("Observed by Engram");
     expect(card.querySelector("[data-public-time]")!.textContent).toBe("2 minutes ago");
   });
@@ -251,7 +251,7 @@ describe("public activity profile", () => {
     expect(card.querySelector("[data-stage-event]")!.querySelector(".ds-status-text")!.getAttribute("data-active")).toBe("false");
     updateProfileCard(card, { ...data, live: { ...data.live, checkedAt: "2026-10-25T10:16:00Z" }, activity: { enabled: true, events: [{ ...event, updatedAt: "2026-10-25T10:16:00Z" }] } });
     expect(receipt(event.id).getAttribute("data-active")).toBe("true");
-    expect(card.textContent).not.toContain("Codex");
+    expect(card.textContent).toContain("Codex");
     expect(card.querySelector("[data-stage-event]")!.getAttribute("aria-description")).toContain("Agent-reported activity");
   });
 
@@ -393,7 +393,7 @@ describe("public activity profile", () => {
 
 describe("token flex", () => {
   const tokenDays = daily.map((day, index) => ({ date: day.date, count: (index + 1) * 1_000_000 }));
-  const tokens = { enabled: true, total: 1_842_000_000, input: 60_000_000, output: 24_000_000, cacheRead: 1_612_000_000, cacheWrite: 146_000_000, today: 18_400_000, lastHour: 48_000, daily: tokenDays,
+  const tokens = { enabled: true, total: 1_842_000_000, input: 60_000_000, output: 24_000_000, cacheRead: 1_612_000_000, cacheWrite: 146_000_000, today: 18_400_000, lastHour: 48_000, lastTwoHours: 48_000, todayComplete: true, daily: tokenDays,
     agents: [{ product: "codex", label: "Codex", tokens: 500_000_000 }, { product: "claude-code", label: "Claude Code", tokens: 1_200_000_000 }, { product: "unknown-x", label: "X", tokens: 0 }], updatedAt: "2026-10-25T10:00:00Z", source: "local-session-logs" };
   const withTokens = { ...sample, stats: { ...sample.stats, completedTasks: 1284 }, tokens };
   const digits = (node: Element) => node.querySelector("[data-counter-digits]")!.textContent;
@@ -417,7 +417,7 @@ describe("token flex", () => {
     expect(hero.getAttribute("data-emphasis")).toBe("primary");
     expect(digits(hero)).toBe("1,842,000,000");
     expect(hero.querySelector(".ds-stat-hero-value")!.getAttribute("title")).toBe("1,842,000,000 tokens");
-    expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("+48K in the past 2 hours · 18.4M today");
+    expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("+48K in the past 2 hours · 18.4M reported today (UTC)");
     expect(hero.querySelector(".ds-live-dot")!.getAttribute("data-active")).toBe("true");
     expect(hero.querySelector(".ds-live-words")!.textContent).toBe("1 working now");
     expect(stat(card, "completedTasks")).toBe("1,284");
@@ -435,17 +435,49 @@ describe("token flex", () => {
   test("updates replace numbers in place, and switching tokens off hides every token surface", () => {
     const card = profileCard(withTokens) as unknown as Element;
     const hero = card.querySelector(".profile-flex-hero")!;
-    updateProfileCard(card, { ...withTokens, tokens: { ...tokens, total: 1_842_500_000, lastHour: 0 }, live: { ...sample.live, workingAgents: 0 } });
+    updateProfileCard(card, { ...withTokens, tokens: { ...tokens, total: 1_842_500_000, lastHour: 0, lastTwoHours: 0 }, live: { ...sample.live, workingAgents: 0 } });
     expect(card.querySelector(".profile-flex-hero")).toBe(hero);
     expect(digits(hero)).toBe("1,842,500,000");
     expect(hero.querySelector(".ds-live-tag")!.hidden).toBe(true);
-    expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("18.4M today");
+    expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("18.4M reported today (UTC)");
     updateProfileCard(card, { ...withTokens, tokens: { ...tokens, enabled: false, total: 0 } });
     expect(hero.hidden).toBe(true);
     expect(card.querySelector(".profile-tokens")!.hidden).toBe(true);
     updateProfileCard(card, sample);
     expect(card.querySelector('[data-public-stat="completedTasks"]')!.hidden).toBe(true);
     expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
+  });
+
+  test("unknown rolling windows stay unavailable and active logos follow aggregate running reports", () => {
+    const data = { ...withTokens, profile: { ...sample.profile, kind: "team" }, tokens: { ...tokens, lastTwoHours: null, todayComplete: false }, activity: { enabled: false, events: [] }, live: { ...sample.live, workingProducts: [{ product: "codex", agents: 1 }] } };
+    const card = profileCard(data) as unknown as Element;
+    expect(card.querySelector(".profile-crew")).toBeNull();
+    expect(card.textContent).not.toContain("Recently building with");
+    expect(card.querySelector(".profile-scope")!.textContent).toBe("Team profile");
+    const recent = card.querySelector('[data-token-moment="lastTwoHours"]')!;
+    expect(recent.querySelector(".ds-stat-hero-value")!.hidden).toBe(true);
+    expect(recent.textContent).toContain("Not available yet");
+    expect(card.querySelector('[data-token-moment="today"]')!.textContent).toContain("Partial reporting window");
+    const marks = card.querySelector(".profile-flex-hero .ds-live-marks")!;
+    expect(marks.children).toHaveLength(1);
+    expect(marks.children[0].getAttribute("aria-label")).toContain("Codex");
+    updateProfileCard(card, { ...data, live: { ...data.live, workingAgents: 0, workingProducts: [] } });
+    expect(marks.children).toHaveLength(0);
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(true);
+  });
+
+  test("working claims expire at the underlying receipt deadline during a stream outage", () => {
+    const receivedAt = Date.now();
+    const data = { ...withTokens, live: { ...sample.live, checkedAt: "2026-10-25T10:14:00Z", workingUntil: "2026-10-25T10:15:00Z", workingProducts: [{ product: "codex", agents: 1 }] } };
+    const card = profileCard(data) as unknown as Element;
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(false);
+    updateProfileTimes(card, receivedAt + 120_000);
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(true);
+    expect(card.querySelector(".profile-presence")!.textContent).toContain("Awaiting a fresh activity signal");
+    expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("—");
+    updateProfileCard(card, { ...data, live: { ...data.live, checkedAt: "2026-10-25T10:16:00Z", workingUntil: "2026-10-25T10:30:00Z" } });
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(false);
+    expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("1");
   });
 
   test("the twelve-week chart switches to reported tokens and back without fake values", () => {

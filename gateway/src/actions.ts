@@ -248,7 +248,9 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
 // Both the private history and public aggregates consume the latest logical
 // action, while the underlying lifecycle events remain append-only. The boolean
 // partition flag keeps a legacy event ID distinct from an identical action key.
-export function actionLedger(db: postgres.Sql, orgId: number, options: { aggregate?: boolean } = {}) {
+export function actionLedger(db: postgres.Sql, orgId: number, options: { aggregate?: boolean; agents?: string[] } = {}) {
+  const reportedScope = options.agents ? db`AND agent = ANY(${options.agents}::text[])` : db``;
+  const observedScope = options.agents ? db`AND audit_log.token_name = ANY(${options.agents}::text[])` : db``;
   const privateHistory = options.aggregate ? db`` : db`,
     first_value(nullif(approach, '')) OVER (
       PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
@@ -282,7 +284,7 @@ export function actionLedger(db: postgres.Sql, orgId: number, options: { aggrega
       ) AS action_version, min(occurred_at) OVER (
         PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
       ) AS started_at ${privateHistory}
-      FROM action_events WHERE org_id = ${orgId}
+      FROM action_events WHERE org_id = ${orgId} ${reportedScope}
     ) latest_reports WHERE action_version = 1`;
   if (options.aggregate) return db`
     SELECT agent, lower(tool) AS tool, status, occurred_at, recorded_at, harness FROM (${reports}) reports
@@ -291,7 +293,7 @@ export function actionLedger(db: postgres.Sql, orgId: number, options: { aggrega
     SELECT token_name, lower(tool), CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, ts, ts, registered_source.harness
     FROM audit_log LEFT JOIN tokens registered_source
       ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
-    WHERE audit_log.org_id = ${orgId} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
+    WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
   return db`
     SELECT id, agent, tool, summary, resource, status, evidence, run_id, occurred_at, recorded_at, detail, action_key, event_id, effective_approach AS approach, started_at, first_summary,
            effective_task_title AS task_title, effective_outcome AS outcome,
@@ -308,7 +310,7 @@ export function actionLedger(db: postgres.Sql, orgId: number, options: { aggrega
            CASE WHEN registered_source.harness IS NOT NULL THEN 'registered' ELSE NULL END
     FROM audit_log LEFT JOIN tokens registered_source
       ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
-    WHERE audit_log.org_id = ${orgId} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
+    WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
 }
 
 export async function listActions(token: TokenRecord, raw: unknown = {}, db: postgres.Sql = sql): Promise<{

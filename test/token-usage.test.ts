@@ -19,11 +19,22 @@ function usageDatabase() {
   type Row = { harness: string; model: string | null; input: number; output: number; cache_read: number; cache_write: number; first_seen_at: string; updated_at: string };
   let sessions = new Map<string, Row>();
   let hourly = new Map<string, { input: number; output: number; cache_read: number; cache_write: number }>();
+  let receipts: { orgId: number; agent: string; receivedAt: string; total: number }[] = [];
+  let windows = new Map<number, string>();
   const queries: { query: string; values: any[] }[] = [];
   const tag = ((strings: TemplateStringsArray, ...values: any[]) => {
     const query = strings.join("?");
     queries.push({ query, values });
     const key = (v: any[]) => JSON.stringify(v.slice(0, 3));
+    if (query.includes("INSERT INTO token_usage_windows")) {
+      if (!windows.has(values[0])) windows.set(values[0], values[1]);
+      return Promise.resolve([]);
+    }
+    if (query.includes("DELETE FROM token_usage_receipts")) return Promise.resolve([]);
+    if (query.includes("INSERT INTO token_usage_receipts")) {
+      receipts.push({ orgId: values[0], agent: values[1], receivedAt: values[2], total: values.slice(3).reduce((a, b) => a + b, 0) });
+      return Promise.resolve([]);
+    }
     if (query.includes("FROM token_usage_sessions") && query.includes("FOR UPDATE")) {
       const row = sessions.get(key(values));
       return Promise.resolve(row ? [{ ...row }] : []);
@@ -59,10 +70,10 @@ function usageDatabase() {
     return Promise.reject(new Error("Unexpected test query"));
   }) as any;
   tag.begin = async (fn: (tx: any) => Promise<unknown>) => {
-    const saved = [structuredClone(sessions), structuredClone(hourly)] as const;
-    try { return await fn(tag); } catch (error) { [sessions, hourly] = [saved[0], saved[1]]; throw error; }
+    const saved = [structuredClone(sessions), structuredClone(hourly), structuredClone(receipts), structuredClone(windows)] as const;
+    try { return await fn(tag); } catch (error) { [sessions, hourly, receipts, windows] = [saved[0], saved[1], saved[2], saved[3]]; throw error; }
   };
-  return { db: tag as postgres.Sql, queries, sessions: () => sessions, hourly: () => hourly };
+  return { db: tag as postgres.Sql, queries, sessions: () => sessions, hourly: () => hourly, receipts: () => receipts, windows: () => windows };
 }
 
 describe("token usage reports", () => {
@@ -107,6 +118,13 @@ describe("token usage reports", () => {
     await recordTokenUsage(agent, parseTokenUsage({ ...report, harness: "codex", input: 170 }, now), { db: store.db, now: next });
     expect(store.hourly().has(JSON.stringify([7, "2026-11-16T11:00:00.000Z", "codex"]))).toBe(false);
     expect([...store.sessions().keys()]).toEqual([JSON.stringify([7, "laptop-claude", session])]);
+    expect(store.receipts()).toEqual([
+      { orgId: 7, agent: "laptop-claude", receivedAt: now.toISOString(), total: 3160 },
+      { orgId: 7, agent: "laptop-claude", receivedAt: next.toISOString(), total: 560 },
+      { orgId: 7, agent: "laptop-claude", receivedAt: next.toISOString(), total: 5 },
+      { orgId: 7, agent: "laptop-claude", receivedAt: next.toISOString(), total: 10 },
+    ]);
+    expect(store.windows().get(7)).toBe(now.toISOString());
   });
 
   test("rejects a report whose total growth exceeds the cap without storing anything", async () => {
@@ -114,6 +132,8 @@ describe("token usage reports", () => {
     await expect(recordTokenUsage(agent, parseTokenUsage({ ...report, input: 25e9, output: 25e9, cacheRead: 1, cacheWrite: 0 }, now), { db: store.db, now })).rejects.toThrow("invalid_usage");
     expect(store.sessions().size).toBe(0);
     expect(store.hourly().size).toBe(0);
+    expect(store.receipts()).toEqual([]);
+    expect(store.windows().size).toBe(0);
     await recordTokenUsage(agent, parseTokenUsage({ ...report, input: 25e9, output: 25e9, cacheRead: 0, cacheWrite: 0 }, now), { db: store.db, now });
     await expect(recordTokenUsage(agent, parseTokenUsage({ ...report, input: 75e9 + 1, output: 25e9, cacheRead: 0, cacheWrite: 0 }, now), { db: store.db, now })).rejects.toThrow("invalid_usage");
     expect([...store.sessions().values()][0].input).toBe(25e9);
@@ -213,7 +233,7 @@ describe("public token counters", () => {
     expect(snapshot.stats.completedTasks).toBe(12);
     const { daily, ...tokens } = snapshot.tokens;
     expect(tokens).toEqual({
-      enabled: true, total: 1_200_000_001, input: 1_000_000_000, output: 200_000_000, cacheRead: 1, cacheWrite: 0, today: 5000, lastHour: 1200,
+      enabled: true, total: 1_200_000_001, input: 1_000_000_000, output: 200_000_000, cacheRead: 1, cacheWrite: 0, today: 5000, lastHour: 1200, lastTwoHours: null, todayComplete: true, windowStartedAt: null,
       agents: [{ product: "claude-code", label: "Claude Code", tokens: 900_000_000 }, { product: "codex", label: "Codex", tokens: 300_000_000 }, { product: "other", label: "Agent", tokens: 1 }],
       updatedAt: "2026-11-16T10:19:00.000Z", source: "local-session-logs",
     });
@@ -224,13 +244,20 @@ describe("public token counters", () => {
 
   test("publishes zeros and empty arrays when the owner hides tokens, but previews what would show", () => {
     const hidden = publicActivitySnapshot({ ...profile, showTokens: false }, {}, now, { tokens: tokenRow });
-    expect(hidden.tokens).toEqual({ enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, daily: [], agents: [], updatedAt: null, source: "local-session-logs" });
+    expect(hidden.tokens).toEqual({ enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, lastTwoHours: null, todayComplete: false, windowStartedAt: null, daily: [], agents: [], updatedAt: null, source: "local-session-logs" });
     const preview = publicActivitySnapshot({ ...profile, showTokens: false }, {}, now, { tokens: tokenRow, preview: true });
     expect([preview.tokens.enabled, preview.tokens.total]).toEqual([false, 1_200_000_001]);
     // Legacy profiles without the field show tokens by default.
     const { showTokens: _, ...legacy } = profile;
     expect(publicActivitySnapshot(legacy, {}, now, { tokens: tokenRow }).tokens.enabled).toBe(true);
     expect(publicTokens(true, {}, new Date("2026-11-16T00:00:00Z")).daily).toHaveLength(84);
+  });
+
+  test("keeps incomplete receipt windows unknown and projects complete zeroes", () => {
+    const partial = publicTokens(true, { ...tokenRow, last_two_hours: null, today_complete: false, window_started_at: "2026-11-16T10:00:00Z" }, now);
+    expect([partial.lastTwoHours, partial.todayComplete, partial.windowStartedAt]).toEqual([null, false, "2026-11-16T10:00:00.000Z"]);
+    const complete = publicTokens(true, { ...tokenRow, last_two_hours: "0", today_complete: true }, now);
+    expect([complete.lastTwoHours, complete.todayComplete]).toEqual([0, true]);
   });
 
   test("puts a compact total in the page text, description and share card only when enabled", () => {

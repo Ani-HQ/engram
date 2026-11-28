@@ -682,7 +682,8 @@ export function statHero({ label = '', value = 0, format = 'exact', unit = '', s
     const tag = document.createElement('span'); tag.setAttribute('class', 'ds-live-tag');
     const dot = document.createElement('span'); dot.setAttribute('class', 'ds-live-dot'); dot.setAttribute('aria-hidden', 'true');
     const words = document.createElement('span'); words.setAttribute('class', 'ds-live-words');
-    tag.append(dot, words); head.append(tag);
+    const marks = document.createElement('span'); marks.setAttribute('class', 'ds-live-marks');
+    tag.append(dot, words, marks); head.append(tag);
   }
   const number = document.createElement('strong'); number.setAttribute('class', 'ds-stat-hero-value');
   const digits = document.createElement('span'); digits.setAttribute('data-counter-digits', ''); digits.setAttribute('aria-hidden', 'true');
@@ -711,6 +712,8 @@ export function updateStatHero(root, { value, label, sublabel, live, animate = t
     tag.hidden = !live || !live.text;
     if (live?.title) tag.setAttribute('title', live.title); else tag.removeAttribute('title');
     tag.querySelector('.ds-live-dot')?.setAttribute('data-active', String(active));
+    const marks = tag.querySelector('.ds-live-marks');
+    if (marks && live?.marks !== undefined) { marks.replaceChildren(...[live.marks].flat().filter(item => item instanceof Node)); marks.hidden = !marks.children.length; }
     const words = tag.querySelector('.ds-live-words');
     if (words && words.textContent !== String(live?.text || '')) words.textContent = String(live?.text || '');
   }

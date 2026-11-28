@@ -128,7 +128,7 @@ sent (see [Token counts for your profile](#token-counts-for-your-profile)):
 | SessionStart (startup/resume/compact/clear) | Brief workflow guidance, no memory request. |
 | UserPromptSubmit | The first substantive prompt per session in a bound project gets one targeted recall and a factual running report. Ordinary follow-up messages do not recall again. A recorded task-end allows a later substantive prompt to begin a fresh run. |
 | Explicit `Engram task: <name>` or `/engram-task <name>` | Starts a distinct named task in the current session. Reusing a running name reuses its stable run; after an explicit task-end, the same name starts a fresh run. |
-| PostToolUse | Runs in the background and returns nothing to the agent. At most once per 20 seconds per session, sends the session's token counts if they changed. |
+| PostToolUse | Runs in the background and returns nothing to the agent. At most once per 20 seconds per session, sends changed token counts. At most once per five minutes, a real tool result refreshes an already started, unended lifecycle task with a fixed factual step. |
 | Stop | At most one request to save a meaningful delta or record no-change, only after retrieval and a live access check. `stop_hook_active` suppresses recursion. Offline/denied checks fail open. Also sends changed token counts. **Never marks work completed.** |
 
 An explicitly named task should describe the project decision or task, not contain
@@ -323,8 +323,13 @@ engram-mcp memory task-progress --run em_<run-digest> < progress.json
 Each real progress event needs a stable ID and a factual current step. The bridge
 keeps the task’s action key and creates a fresh event ID per new stage. Repeating
 the same progress ID is deduplicated; changing its payload is rejected. Up to 64
-meaningful stages are permitted per task. There are no heartbeat timers or
-background progress reports.
+meaningful explicit stages are permitted per task. Actual post-tool hooks may
+also refresh a known running task at most once per five minutes with the fixed
+step “Received a tool result for this task.” They use the same task/action key,
+a fresh event ID, and a single bounded local heartbeat record; they do not use
+the explicit stage limit. Unstarted, ended, blocked and read-only tasks are
+excluded. No tool input/output is copied, and no timer or idle notification
+creates freshness or infers a task start/outcome.
 
 Record a model/user-selected durable delta:
 
