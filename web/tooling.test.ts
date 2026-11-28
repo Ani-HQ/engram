@@ -131,17 +131,18 @@ describe("local tooling identity", () => {
     expect(agentSources.some(([id]) => id === "hermes")).toBe(true);
   });
 
-  test("Antigravity keeps its product label with the shared local fallback face", () => withDocument(() => {
+  test("Antigravity uses its own unchanged official mark without inheriting private labels", () => withDocument(() => {
     expect(agentSources).toContainEqual(["antigravity", "Antigravity"]);
     const options = { harness: "antigravity", publicSafe: true };
     const visual = agentVisual("Codex private laptop", { ...options, sourceLabel: "Private source label" });
-    expect(visual).toMatchObject({ label: "Antigravity", icon: "bot", initials: "AG", brand: null, avatar: { style: "beam" } });
+    expect(visual).toMatchObject({ label: "Antigravity", icon: "bot", initials: "AG", brand: "antigravity" });
     expect(visual).toEqual(agentVisual("Gemini private laptop", options));
     expect(JSON.stringify(visual)).not.toMatch(/Codex|Gemini|private|Private/);
     const mark = visualIcon(visual) as unknown as TestElement;
-    expect(mark.getAttribute("data-avatar")).toBe("beam");
-    expect(mark.getAttribute("data-brand")).toBeUndefined();
-    expect(mark.src).toBe("");
+    expect(visual.avatar).toBeUndefined();
+    expect(mark.getAttribute("data-avatar")).toBeUndefined();
+    expect(mark.getAttribute("data-brand")).toBe("antigravity");
+    expect(mark.src).toBe("/vendor/brands/antigravity.png");
   }));
 
   test("empty identifiers have useful generic fallbacks", () => {

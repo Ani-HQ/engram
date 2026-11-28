@@ -27,6 +27,7 @@ test('additional official product marks retain their recorded original bytes', (
     ['aider.png', '6efbd1fc700f455630b59d233aa37bfc764cffb0bcb255a42e73837f12497a2b'],
     ['muse.svg', '6373d89d274258a38432f3c3729cd716498b8ded849b174a7998683dcf4aaba5'],
     ['instinct.png', '0b666ba5c89408ca2b9c790ce7bf65da063645ca60a5e06426461924b0c1fd08'],
+    ['antigravity.png', '33c5e92d0637cf66a19ea13077cb12f0e95291c0f74d0fc4d88bfb3c4d818917'],
   ]) {
     const data = readFileSync(new URL(`./vendor/brands/${file}`, import.meta.url));
     expect(createHash('sha256').update(data).digest('hex')).toBe(expected);

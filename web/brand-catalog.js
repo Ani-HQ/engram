@@ -11,6 +11,11 @@ export const brandCatalog = Object.freeze({
     "tone": "color",
     "label": "Amp"
   },
+  "antigravity": {
+    "file": "antigravity.png",
+    "tone": "color",
+    "label": "Antigravity"
+  },
   "augment": {
     "file": "augment.svg",
     "tone": "mono",

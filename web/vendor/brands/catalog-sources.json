@@ -21,6 +21,15 @@
       "sha256": "20ff06af0f8384465a1014689db060a1db3a0ea1a58178eaae7ea1d2b16bc42f"
     },
     {
+      "id": "antigravity",
+      "file": "antigravity.png",
+      "tone": "color",
+      "label": "Antigravity",
+      "source": "https://antigravity.google/download",
+      "license": "Google trademark; official Antigravity 2.35.2 app icon, no license grant",
+      "sha256": "33c5e92d0637cf66a19ea13077cb12f0e95291c0f74d0fc4d88bfb3c4d818917"
+    },
+    {
       "id": "augment",
       "file": "augment.svg",
       "tone": "mono",

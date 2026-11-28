@@ -13,6 +13,7 @@ export const publicAgentCatalog = Object.freeze([
   ['openclaw', 'OpenClaw', '/vendor/brands/openclaw.svg', 'color'],
   ['hermes', 'Hermes Agent', '/vendor/brands/hermesagent.svg', 'mono'],
   ['gemini-cli', 'Gemini CLI', '/vendor/brands/gemini.svg', 'color'],
+  ['antigravity', 'Antigravity', '/vendor/brands/antigravity.png', 'color'],
   ['opencode', 'OpenCode', '/vendor/brands/opencode.svg', 'mono'],
   ['cline', 'Cline', '/vendor/brands/cline.svg', 'mono'],
   ['goose', 'Goose', '/vendor/brands/goose.svg', 'mono'],
