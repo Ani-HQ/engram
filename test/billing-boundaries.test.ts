@@ -22,6 +22,11 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       if (query.includes("INSERT INTO action_profiles") || query.includes("INSERT INTO audit_log")) return [];
       if (query.includes("WITH ledger")) return [{}];
       if (query.includes("FROM token_usage_sessions")) return [{}];
+      // Read-only source metadata used by the public preview after unpublishing.
+      if (query.trim().replace(/\\s+/g, " ") === "SELECT ? || agent AS agent, harness, recorded_at, occurred_at FROM action_events WHERE org_id = ? ?") {
+        if (values[0] !== "7:" || values[1] !== 7) throw new Error("Source history must stay pinned to the expired workspace");
+        return [];
+      }
       // SQL fragments for the public aggregate used by a permitted unpublish.
       if (!query.trim() || query.includes("AS action_version") || query.includes("SELECT agent, lower(tool) AS tool") || query.includes("source_activity")) return [];
       if (query.includes("UPDATE tokens")) return Object.assign([], { count: 1 });
