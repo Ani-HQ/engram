@@ -1537,3 +1537,7 @@ li[data-fresh='true'] > .ds-check > .icon path { stroke-dasharray: 24; stroke-da
 @media (max-width: 600px) { .ds-action-bar { bottom: 0; } .ds-action-bar-actions { width: 100%; justify-content: flex-end; } }
 @media (prefers-reduced-motion: reduce) { .ds-steps > li::before { transition: none; } }
 @media (forced-colors: active) { .ds-action-bar { border-color: CanvasText; } .ds-steps > li[data-state='current']::before { border-color: Highlight; } }
+
+/* Optional real product marks beside a live counter. */
+.ds-live-marks { display: inline-flex; align-items: center; }
+.ds-live-marks[hidden] { display: none; }

@@ -17,6 +17,7 @@ import { ensureShareRuleExpirySchema } from "./share-rule-expiry-schema";
 import { ensureTokenUsageSchema } from "./token-usage-schema";
 import { ensureSiteAnalyticsSchema } from "./site-analytics-schema";
 import { ensureDeviceAuthSchema } from "./device-auth-schema";
+import { ensureShowcaseScopeSchema } from "./showcase-schema";
 import { assertRuntimeSchema, ensureProvisioningSchema, markSchemaReady } from "./provisioning-schema";
 import { migrateContinuationTables } from "./continuation-schema";
 
@@ -413,6 +414,7 @@ export async function migrate() {
       created_at  timestamptz NOT NULL DEFAULT now(),
       UNIQUE (org_id, email)
     )`;
+  await ensureShowcaseScopeSchema(sql);
 
   await sql`
     CREATE TABLE IF NOT EXISTS sessions (

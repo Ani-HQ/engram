@@ -149,13 +149,14 @@ function relativeTime(value, now = Date.now()) {
   return new Intl.RelativeTimeFormat(undefined, { numeric: "auto" }).format(-Math.floor(age / duration), unit);
 }
 function publicEvent(event) {
-  const service = providerVisual(event.service);
+  const service = event.service === "tasks" ? { label: "Tasks" } : providerVisual(event.service);
   const [label, tone] = eventStates[event.status] || eventStates.stale;
   return h("li", { class: "public-event", "data-public-event": event.id, "data-event-status": event.status, title: eventEvidence(event), "aria-description": eventEvidence(event) },
     eventMark(event, "public-event-mark"),
     h("div", { class: "public-event-content" },
       h("div", { class: "public-event-heading" }, h("h3", {}, statusText(event.action || "Agent activity")), statusLabel(label, { tone })),
-      h("div", { class: "public-event-meta" }, h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
+      event.description && h("p", { class: "ds-hint" }, event.description),
+      h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Engram" : "Agent-reported"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
         h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
 }
 function streamEvents(activity) {
@@ -166,7 +167,7 @@ function streamEvents(activity) {
 function activityStream(activity, { headingTag = "h2" } = {}) {
   const section = h("section", { class: "public-stream", "aria-label": "Public activity stream" },
     h("div", { class: "profile-section-heading public-stream-heading" }, h(headingTag, {}, "The live thread."), h("span", {}, "Safe labels only")),
-    h("p", { class: "public-stream-intro" }, "Which agents are working, and the kind of work they share."),
+    h("p", { class: "public-stream-intro" }, "Agent products, specific operations and their source. Memory titles, queries, contents and private task details stay private."),
     h("p", { class: "public-stream-state" }),
     h("section", { class: "public-stream-active", "aria-label": "Work in progress" }, h("p", { class: "public-stream-label" }, "In progress"), h("ol", { class: "public-event-list", role: "list", "data-public-events": "running" })),
     h("section", { class: "public-stream-recent", "aria-label": "Recent activity" }, h("p", { class: "public-stream-label" }, "Recent activity"), h("ol", { class: "public-event-list", role: "list", "data-public-events": "recent" })));
@@ -187,7 +188,7 @@ function updateActivityStream(section, activity, timing = { now: Date.now(), fre
     const selected = events.filter(event => (event.status === "running") === (group === "running"));
     list.parentElement.hidden = !selected.length;
     selected.forEach((event, index) => {
-      const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.status, event.evidence, event.updatedAt]);
+      const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.status, event.evidence, event.updatedAt]);
       let row = rows.get(event.id);
       if (!row) row = publicEvent(event);
       else if (eventSignatures.get(row) !== signature) {
@@ -212,8 +213,25 @@ export function updateProfileTimes(card, now = Date.now()) {
   });
   const clock = profileClocks.get(card);
   const freshnessNow = clock ? clock.serverNow + Math.max(0, now - clock.receivedAt) : now;
+  const deadline = Date.parse(cardData.get(card)?.live?.workingUntil);
+  if (clock && (Number.isFinite(deadline) ? freshnessNow >= deadline : freshnessNow - clock.serverNow >= 900_000)) {
+    const tag = card.querySelector(".profile-flex-hero .ds-live-tag");
+    if (tag) { tag.hidden = true; tag.querySelector(".ds-live-marks")?.replaceChildren(); }
+    const working = card.querySelector('[data-public-live="workingAgents"]');
+    if (working) working.textContent = "—";
+    const explanation = card.querySelector(".live-explanation");
+    if (explanation) explanation.textContent = "Awaiting a fresh activity signal. The last running count is no longer current.";
+    const presence = card.querySelector(".profile-presence");
+    if (presence?.dataset.state === "working") { presence.dataset.state = "quiet"; presence.dataset.signature = "expired"; presence.replaceChildren(document.createTextNode("Awaiting a fresh activity signal")); }
+  }
   card.querySelectorAll("[data-active-until]").forEach(node => {
-    if (freshnessNow >= Number(node.getAttribute("data-active-until"))) node.setAttribute("data-active", "false");
+    if (freshnessNow >= Number(node.getAttribute("data-active-until"))) {
+      node.setAttribute("data-active", "false");
+      const stage = node.closest(".profile-stage-event");
+      if (stage) stage.hidden = true;
+      const row = node.closest(".public-event"), status = row?.querySelector(".status-label");
+      if (status) { status.textContent = "Update overdue"; status.dataset.tone = "warning"; }
+    }
   });
 }
 
@@ -225,9 +243,8 @@ export function profileCard(data, { compact = false } = {}) {
       h("div", { class: "profile-identity-top" }, h("div", { class: "profile-identity-photo" }),
         h("div", { class: "profile-identity-copy ds-heading-group" },
           h(compact ? "h2" : "h1", {}, profile.displayName || "Your public profile"),
-          h("div", { class: "profile-handle" }, h("span", { class: "profile-slug" }), h("span", { class: "profile-presence", "data-state": "quiet" })))),
+          h("div", { class: "profile-handle" }, h("span", { class: "profile-slug" }), h("span", { class: "profile-scope ds-hint" }), h("span", { class: "profile-presence", "data-state": "quiet" })))),
       h("p", {}, profile.bio || "A small window into the work across my agents."),
-      h("div", { class: "profile-crew", hidden: true }, h("span", { class: "profile-crew-label" }, "Recently building with"), h("span", { class: "profile-crew-marks" })),
       h("div", { class: "profile-actions" })),
     h("div", { class: "profile-main" },
       profileFlex(data),
@@ -267,20 +284,19 @@ export function publicTokens(data) {
 const count = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.floor(Number(value)) : 0;
 const completedTasks = stats => Number.isFinite(stats?.completedTasks) && stats.completedTasks >= 0 ? stats.completedTasks : null;
 const plural = (value, one, many) => value === 1 ? one : many;
-// lastHour is the current plus the previous UTC clock hour, so the copy says
-// "past 2 hours": every counted token falls inside that window.
+// Rolling windows are supplied only when the server has complete receipt coverage.
 const RECENT_WINDOW = "past 2 hours";
 function tokenSublabel(tokens) {
-  const recent = count(tokens.lastHour), today = count(tokens.today), parts = [];
+  const recent = count(tokens.lastTwoHours), today = count(tokens.today), parts = [];
   if (recent) parts.push(h("strong", {}, `+${formatCount(recent, "compact")}`), ` in the ${RECENT_WINDOW}`);
-  if (today) parts.push(recent ? " · " : "", `${formatCount(today, "compact")} today`);
+  if (today) parts.push(recent ? " · " : "", `${formatCount(today, "compact")} reported today (UTC)`);
   return parts.length ? parts.filter(Boolean).map(part => part instanceof Node ? part : document.createTextNode(part)) : "";
 }
 function tokenLive(data, tokens) {
   const working = count(data.live?.workingAgents);
-  if (working) return { active: true, text: `${number(working)} working now`, title: "Agents with a fresh running report" };
-  if (tokens && count(tokens.lastHour)) return { active: true, text: "Live", title: "Tokens were reported in the current or previous UTC hour" };
-  return { active: false, text: "" };
+  if (working) return { active: true, text: `${number(working)} working now`, title: "Agents with a running report received in the last 15 minutes", marks: activeProductMarks(data) };
+  if (tokens && count(tokens.lastTwoHours)) return { active: false, text: "Recently reported", title: "Token counts were received in the past two hours", marks: [] };
+  return { active: false, text: "", marks: [] };
 }
 const flexStats = [
   ["completedTasks", stats => completedTasks(stats), value => plural(value, "Task completed", "Tasks completed")],
@@ -319,7 +335,7 @@ function updateFlex(section, data) {
 
 const tokenParts = [["input", "Input"], ["output", "Output"], ["cacheRead", "Cache read"], ["cacheWrite", "Cache write"]];
 function tokenSummary(data, headingTag) {
-  const moments = [["today", "Today (UTC)"], ["lastHour", `In the ${RECENT_WINDOW}`]].map(([key, label]) => {
+  const moments = [["today", "Reported today (UTC)"], ["lastTwoHours", `Reported in the ${RECENT_WINDOW}`]].map(([key, label]) => {
     const stat = statHero({ label, value: 0, format: "compact", unit: "tokens", className: "profile-token-moment" });
     stat.setAttribute("data-token-moment", key);
     return stat;
@@ -335,6 +351,7 @@ function tokenSummary(data, headingTag) {
         h("p", { class: "profile-token-board-title" }, "By agent"),
         h("ol", { class: "profile-token-agents", role: "list", "aria-label": "Tokens by agent product" }),
         h("p", { class: "profile-empty-note profile-token-agents-empty", hidden: true }, "No per-agent counts yet."))),
+    h("p", { class: "profile-token-freshness ds-hint" }),
     h("p", { class: "profile-token-note" }, "Token counts are read from each agent’s local session log and sent by the Engram connector. Engram does not observe them directly. Counts only."));
   updateTokens(section, data, { animate: false });
   return section;
@@ -346,7 +363,14 @@ function updateTokens(section, data, { animate = true } = {}) {
   section.hidden = !tokens;
   if (!tokens) return;
   const motion = animate && !wasHidden;
-  for (const key of ["today", "lastHour"]) updateStatHero(section.querySelector(`[data-token-moment="${key}"]`), { value: count(tokens[key]), animate: motion });
+  for (const key of ["today", "lastTwoHours"]) {
+    const stat = section.querySelector(`[data-token-moment="${key}"]`);
+    const known = key === "today" || Number.isFinite(tokens.lastTwoHours);
+    updateStatHero(stat, { value: count(tokens[key]), sublabel: !known ? "Not available yet" : key === "today" && tokens.todayComplete === false ? "Partial reporting window" : "", animate: motion });
+    stat.querySelector(".ds-stat-hero-value").hidden = !known;
+  }
+  const received = tokens.updatedAt ? `Last token increase: ${exactTime(tokens.updatedAt)}.` : "No token counts received yet.";
+  setText(section.querySelector(".profile-token-freshness"), `${received} Counts reflect reports received, not live usage. ${Number.isFinite(tokens.lastTwoHours) ? "" : "The two-hour count appears once a full window is available."}`.trim());
   const parts = tokenParts.map(([key, label]) => [key, label, count(tokens[key])]);
   const total = parts.reduce((sum, [, , value]) => sum + value, 0);
   const share = value => total ? value / total * 100 : 0;
@@ -503,26 +527,32 @@ function updateDesk(section, data) {
   const list = section.querySelector(".profile-stage-list");
   const rows = new Map([...list.children].map(row => [row.dataset.stageEvent, row]));
   events.forEach((event, index) => {
-    const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.status, event.evidence, event.updatedAt]);
+    const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.status, event.evidence, event.updatedAt]);
     let row = rows.get(event.id);
     if (!row || eventSignatures.get(row) !== signature) {
       const content = h("li", { class: "ds-focus-row profile-stage-event", "data-stage-event": event.id, title: eventEvidence(event), "aria-description": eventEvidence(event) },
         eventMark(event, "ds-focus-mark"),
         h("div", { class: "ds-focus-content" }, h("div", { class: "profile-event-line" },
           h("h3", { class: "ds-focus-title" }, statusText(event.action || "Agent activity")), statusLabel("In progress")),
-          h("div", { class: "ds-focus-meta" }, h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
+          event.description && h("p", { class: "ds-hint" }, event.description),
+          h("div", { class: "ds-focus-meta" }, h("span", {}, eventEvidence(event)), h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
       if (row) row.replaceChildren(...content.childNodes); else row = content;
       eventSignatures.set(row, signature);
     }
     row.setAttribute("title", eventEvidence(event)); row.setAttribute("aria-description", eventEvidence(event));
+    row.hidden = false;
     updateEventMotion(row, event, { now: checkedAt, freshness });
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     rows.delete(event.id);
   });
   for (const row of rows.values()) row.remove();
 }
-// The crew shows product marks from the public event stream only, so it stays
-// empty when the owner has not shared activity. Marks are labels, not proof.
+// Live product counts are aggregate server data, independent of private event details.
+function activeProductMarks(data) {
+  const products = (Array.isArray(data.live?.workingProducts) ? data.live.workingProducts : []).filter(item => item?.agents > 0);
+  const visuals = products.map(item => agentVisual("", { harness: item.product, publicSafe: true }));
+  return visuals.length ? [markStack(visuals.map(visual => identityMark(visualIcon(visual, { size: 16 }), { size: "sm", label: visual.label })), { max: 5, label: `Fresh running reports: ${visuals.map(visual => visual.label).join(", ")}` })] : [];
+}
 function updateIdentityExtras(card, data) {
   const slug = card.querySelector(".profile-slug");
   setText(slug, data.profile?.slug ? `@${data.profile.slug}` : "");
@@ -539,18 +569,7 @@ function updateIdentityExtras(card, data) {
     else if (state === "quiet") presence.replaceChildren(dot, words("Last active "), h("time", { datetime: live.lastActivityAt, title: exactTime(live.lastActivityAt), "data-public-time": live.lastActivityAt }, relativeTime(live.lastActivityAt, Date.parse(live.checkedAt) || Date.now()).toLowerCase()));
     else presence.replaceChildren();
   }
-  const products = [];
-  for (const event of streamEvents(data.activity)) {
-    const product = event.agent?.product;
-    if (product && product !== "other" && !products.includes(product)) products.push(product);
-  }
-  const crew = card.querySelector(".profile-crew"), marks = crew.querySelector(".profile-crew-marks");
-  if (marks.dataset.products !== products.join(",")) {
-    marks.dataset.products = products.join(",");
-    const visuals = products.map(product => agentVisual("", { harness: product, publicSafe: true }));
-    marks.replaceChildren(...(visuals.length ? [markStack(visuals.map(visual => identityMark(visualIcon(visual, { size: 20 }), { size: "md", label: visual.label })), { max: 6, label: `Recently active agents: ${visuals.map(visual => visual.label).join(", ")}` })] : []));
-  }
-  crew.hidden = !products.length;
+  setText(card.querySelector(".profile-scope"), data.profile?.kind === "team" ? "Team profile" : data.profile?.kind === "personal" ? "Personal profile" : "");
 }
 function updatePresentation(card, data) {
   const layout = data.profile.layout === "field-notes" ? "field-notes" : "studio";
@@ -600,7 +619,6 @@ export function updateProfileCard(card, data) {
   updateActivityStream(card.querySelector(".public-stream"), data.activity, eventTiming(data));
   updatePresentation(card, data);
   updateIdentityExtras(card, data);
-  updateProfileTimes(card);
   card.querySelector(".profile-footnote p").textContent = privacyText(data.activity?.enabled === true, profileHighlights(profile).length > 0);
   const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
   updateFlex(card.querySelector(".profile-flex"), data);
@@ -612,6 +630,7 @@ export function updateProfileCard(card, data) {
   updateProfilePhoto(card, profile);
   text(identity.querySelector("h1, h2"), profile.displayName || "Your public profile");
   text(identity.querySelector("p"), profile.bio || "A small window into the work across my agents.");
+  setText(card.querySelector(".live-explanation"), "Signals received in the last 15 minutes.");
   updateChart(card, data);
   updateAgents(card.querySelector(".profile-agents"), data.agents);
   const tools = JSON.stringify(data.tools || []);
@@ -620,6 +639,7 @@ export function updateProfileCard(card, data) {
     card.querySelector(".profile-tools").replaceWith(updatedTools); card.dataset.tools = tools;
     updateCategories(card.querySelector(".profile-category-summary"), data.tools || []);
   }
+  updateProfileTimes(card);
 }
 
 function updateChart(card, data) {

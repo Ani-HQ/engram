@@ -2,6 +2,26 @@
 
 Owners publish a workspace's public activity profile from **Public profile** in the app. A visitor can open the profile link without an account. A website can use the same published data through JSON or a live server-sent event stream. All three require publication; there is no public access token to leak or embed in a website.
 
+## Team and personal profiles
+
+Each workspace has its own public address and independent publication settings.
+The public `profile.kind` is `team` or `personal`. A team profile includes the
+whole team's workspace activity. A personal profile starts with its personal
+workspace; its owner can explicitly select up to 16 current teams through the
+private settings field `sourceTeams`. Only that owner's attributable token,
+OAuth and observed Engram activity from selected teams is added. The same work
+can appear in both profiles. Unassigned legacy/operator credentials are never
+assumed to belong to a person.
+
+Settings expose `scope: { kind, teams: [{ id, name, slug }] }` for the signed-in
+owner's available selections. Source team IDs and ownership emails do not enter
+public JSON or SSE. Membership and credential-issuing membership IDs are checked
+on every public read and rechecked after aggregation. Removal retires the team
+contributions; rejoining does not reattribute old credentials. These source
+bindings also retire cached stream hubs, preventing a new viewer from receiving
+the prior membership's cached snapshot. The additive schema marker is
+`showcase_scope_version = 2026112801`; existing profiles keep empty selections.
+
 | Route | Use |
 | --- | --- |
 | `GET /u/:slug` | Shareable profile page with live counts and an optional redacted activity stream. |
@@ -37,11 +57,19 @@ Each snapshot has the same schema as the JSON endpoint. The `live` object contai
   "staleActions": 1,
   "lastActivityAt": "2026-10-22T10:00:00.000Z",
   "checkedAt": "2026-10-22T10:00:05.000Z",
-  "freshnessSeconds": 900
+  "freshnessSeconds": 900,
+  "workingUntil": "2026-10-22T10:14:00.000Z",
+  "workingProducts": [{ "product": "codex", "label": "Codex", "agents": 2 }]
 }
 ```
 
 - Working counts require the latest logical action to be running, with a report received by the server in the last 15 minutes. This is reported activity, not proof that an external process is online.
+- `workingProducts` groups only these fresh running identities by their latest
+  known product, independently of the optional activity stream. Unknown products
+  remain generic. `workingUntil` is the earliest included receipt's 15-minute
+  deadline, or `null` when unavailable; clients must stop claiming the aggregate
+  is current at that boundary and revalidate it. Active logos sit beside the
+  working count, and the former “Recently building with” row is removed.
 - Recently active counts identities that reported activity or called an observed Engram tool in that receipt window, regardless of the result.
 - Completed/failed agent counts are all-time distinct reporting identities with a terminal action of that result. They can overlap with working/recent identities and with each other.
 - Stale actions are still recorded as running but have no recent report. They are excluded from working now. A new running heartbeat with a fresh `eventId` refreshes them; retrying the same report does not.
@@ -60,6 +88,8 @@ Snapshots include a `tokens` object:
   "input": 2100000, "output": 900000, "cacheRead": 1270000000, "cacheWrite": 11000000,
   "today": 5400000,
   "lastHour": 320000,
+  "lastTwoHours": 360000, "todayComplete": true,
+  "windowStartedAt": "2026-11-28T00:00:00.000Z",
   "daily": [{ "date": "2026-08-25", "count": 0 }, "... 84 UTC days, the same range as daily ..."],
   "agents": [{ "product": "claude-code", "label": "Claude Code", "tokens": 1100000000 }, { "product": "codex", "label": "Codex", "tokens": 184000000 }],
   "updatedAt": "2026-11-16T10:19:00.000Z",
@@ -70,10 +100,10 @@ Snapshots include a `tokens` object:
 These numbers come from agents' local session logs, sent by the Engram memory connector. Engram does not observe them, and they are not a provider bill. The connector reads token **counts only** from the session log on the agent's machine and posts cumulative totals per session to `POST /api/usage`; prompts, outputs and file content never leave the machine.
 
 - `total` is `input + output + cacheRead + cacheWrite`, all time, across the workspace's reporting credentials. Cache reads usually dominate for coding agents.
-- `today` is the current UTC day so far. `lastHour` is a rolling figure: the sum of the current and previous UTC hour buckets, so it covers between 60 and 120 minutes.
+- `today` counts growth reported in the current UTC day. `lastTwoHours` counts receipts in the exact preceding two hours, inclusive at the lower boundary. It is `null` until the receipt ledger covers that whole interval; an incomplete interval must not render as zero. `windowStartedAt` is the receipt-ledger cutover time. For a personal profile including attributed team activity, `todayComplete` is false until that ledger covers the UTC day. The older `lastHour` field remains the sum of current and previous UTC hour buckets for compatibility and must not be labeled as an exact duration.
 - Usage is bucketed by the hour the server **received** growth, not the hour the agent used the tokens. A connector installed mid-session reports that session's earlier tokens in its first hour.
 - `agents` groups totals by known agent product key; anything else is grouped as `other` (label "Agent"). Session identifiers, model names and credential names are never public.
-- `updatedAt` is the latest time any session's totals grew.
+- `updatedAt` is the latest time any session's totals grew. Zero reports today do not prove zero provider use; display the report time so a quiet connector is distinguishable from current reporting.
 - The owner's **Show token usage** switch (`showTokens`, default on, including for existing profiles) hides them. Hidden counters return `enabled: false`, zeros, empty arrays and `updatedAt: null`, and the public snapshot does not read usage rows at all. The owner's private settings preview still computes the numbers with `enabled: false`, showing what would be published. Toggling changes the publication revision, so open streams pick up the change on the next refresh.
 - The page and share card add a compact total (for example "1.2B tokens · 3,400 actions · 12 agents") only when counters are enabled and non-zero. Compact numbers truncate rather than round up.
 
@@ -90,7 +120,7 @@ The existing five-second stream poll delivers new totals within about five secon
 
 Unknown fields are rejected. `session` is a SHA-256 of the runtime and its session id, computed by the connector. Counts are non-negative safe integers up to 10^12 and cumulative for the session. `model` and `occurredAt` are optional; `occurredAt` is informational and may not be more than a day ahead. The agent identity is the authenticated credential, never a body field, and `harness` is kept only if it is a known product key (otherwise `other`). A session keeps the harness it was first reported with.
 
-The server locks the session row, takes the per-column growth over the stored maximum, stores the maximum, and adds the growth to the current UTC hour bucket, all in one transaction. Retries and out-of-order reports therefore add nothing. A single report whose total growth exceeds 2,000,000,000 tokens is rejected. A credential can start at most 240 new sessions per hour; known sessions can always report.
+The server locks the session row, takes the per-column growth over the stored maximum, stores the maximum, and adds the growth to the current UTC hour bucket and a timestamped, agent-attributed receipt, all in one transaction. Retries and out-of-order reports therefore add nothing. A single report whose total growth exceeds 50,000,000,000 tokens is rejected. A credential can start at most 240 new sessions per hour; known sessions can always report.
 
 | Status | Body | Meaning |
 | --- | --- | --- |
@@ -100,7 +130,7 @@ The server locks the session row, takes the per-column growth over the stored ma
 | 403 | `{"ok":false,"error":"forbidden"}` or `"subscription_required"` | Read-only credential, agent writes disabled by policy, OAuth sign-in without write scope, or a workspace that cannot add content (for example an ended trial). Same rule as `record_action`. |
 | 429 / 503 | `{"ok":false,...}` with `Retry-After` | Retry later. |
 
-Storage is additive: `token_usage_sessions`, `token_usage_hourly`, and `action_profiles.show_tokens` (non-null, default `true`), with a separate `token_usage_version` readiness marker of `2026111601`. All predecessor markers are unchanged, so older runtime revisions still cold-start after the migration. Apply the provisioner migration before starting runtime instances that require the new marker.
+Storage is additive: `token_usage_sessions`, `token_usage_hourly`, and `action_profiles.show_tokens` (non-null, default `true`), with a separate `token_usage_version` readiness marker of `2026111601`. Exact windows add `token_usage_receipts`, `token_usage_windows`, and the independent `token_usage_window_version` marker `2026112801`. Historical hourly data is preserved and never backfilled with invented receipt times or member attribution. All predecessor markers are unchanged, so older runtime revisions still cold-start after the migration. Apply the provisioner migration before starting runtime instances that require the new marker.
 
 The profile's chosen name/bio is public. Counts refer to authenticated reporting identities, which need not correspond one-to-one to a physical agent process. Raw tool identifiers, private agent aliases, task summaries, resources, details, run IDs, action/event keys, and transcripts are excluded.
 
@@ -149,13 +179,14 @@ When enabled, `activity.events` contains at most 20 latest logical actions, newe
   "agent": { "product": "codex", "label": "Codex" },
   "service": "github",
   "action": "Reviewing a pull request",
+  "description": "The operation is shown without private resource names or contents.",
   "status": "running",
   "evidence": "reported",
   "updatedAt": "2026-10-25T10:00:00.000Z"
 }
 ```
 
-Agent products and services come from fixed allowlists; unknown products are labeled Agent. Action descriptions are fixed templates derived from operation types. They never reuse or redact a private task's free text. Repository owners/names, document titles, URL paths/query strings, memory queries, personal aliases, and custom source labels are omitted. Public identifiers are keyed projections scoped to the profile, not private action IDs. A running action without a receipt in the last 15 minutes becomes `stale`; it does not claim the agent is still working. `observed` identifies Engram operations, while external work remains `reported`.
+Agent products and services come from fixed allowlists; unknown products are labeled Agent. Exact memory-page reads can name a coarse context kind from six literal path prefixes (projects, decisions, notes, meetings, people and companies), for example “Read project context”. Unknown or malformed paths stay generic. The path and page name never enter the public projection. Action descriptions are fixed templates derived from operation types. They never reuse or redact a private task's free text. Repository owners/names, document titles, URL paths/query strings, memory queries, personal aliases, and custom source labels are omitted. Public identifiers are keyed projections scoped to the profile, not private action IDs. A running action without a receipt in the last 15 minutes becomes `stale`; it does not claim the agent is still working. `observed` identifies Engram operations, while external work remains `reported`.
 
 The private owner-settings response can include these same safe events for a prospective preview before opt-in. That authenticated preview is never evidence that the events are already public. Social image cards retain aggregate counts.
 

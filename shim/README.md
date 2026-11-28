@@ -143,6 +143,13 @@ notification never marks a task completed. Operational failures do not block wor
 Later task boundaries need an explicit `Engram task: <name>` prompt or a recorded
 task-end; arbitrary natural-language task changes are not reliably inferred.
 
+A real post-tool hook refreshes an already started, unended task report at most
+once every five minutes. It sends the fixed step “Received a tool result for this
+task” under the existing task identity. It never reads tool inputs/results,
+starts a task, infers completion, or runs a heartbeat timer. Idle sessions receive
+no freshness refresh. The per-run lock and throttle also bound concurrent or
+offline hooks.
+
 Native opt-in installers also cover `codex`, `cursor` (desktop), `gemini`,
 `copilot` (the VS Code Copilot runtime/CLI), `opencode`, `openclaw`, and `windsurf`.
 Run `engram-mcp memory capabilities <runtime>` to inspect the exact surface and

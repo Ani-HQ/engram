@@ -33,8 +33,6 @@
 /* Pulses only while an agent has a fresh running report. */
 .profile-presence[data-state='working'] .profile-presence-dot::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 1px solid var(--ds-accent); animation: profile-presence-pulse 1.8s var(--ds-ease-out) infinite; }
 @keyframes profile-presence-pulse { from { opacity: .9; transform: scale(.6); } to { opacity: 0; transform: scale(1.6); } }
-.profile-crew { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-3); color: var(--ds-muted); font-size: var(--ds-text-sm); }
-.profile-crew[hidden] { display: none; }
 .profile-actions { display: flex; flex-wrap: wrap; gap: var(--ds-space-3); }
 .profile-actions:empty { display: none; }
 .profile-actions .ds-button { gap: var(--ds-space-2); min-height: 40px; padding-inline: var(--ds-space-4); }

@@ -35,8 +35,10 @@ async function nativeHook(runtime, input, eventName, dependencies = {}) {
   try { binding = dependencies.binding || memory.bindingFor(normalized.cwd, normalized.runtime); } catch { return {}; }
   const file = sessionFile(binding, normalized.sessionId, normalized.runtime);
   const active = readPrivate(file, {});
+  if (normalized.event === 'tool-result') await memory.reportTaskHeartbeat(binding, active.runId, dependencies);
   // Codex: token counts from its local session log (numbers only), on every
-  // turn end and, throttled, after tool calls. Its PostToolUse does nothing else.
+  // turn end and, throttled, after tool calls. Tool results also refresh only
+  // an already known running lifecycle task above.
   if (normalized.runtime === 'codex' && ['tool-result', 'stop', 'session-end'].includes(normalized.event)) {
     await memory.reportTokenUsage(binding, 'codex', normalized.sessionId, input.transcript_path, normalized.event === 'tool-result' ? 'tool' : 'stop', active.runId, dependencies);
     if (normalized.event === 'tool-result') return {};

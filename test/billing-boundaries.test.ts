@@ -16,12 +16,14 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       const query = strings.join("?");
       if (query.includes("INSERT INTO workspace_billing")) return [];
       if (query.includes("FROM workspace_billing")) return [{ org_id: 7, trial_ends_at: "2020-01-15T00:00:00Z", status: "trial" }];
+      if (query.includes("SELECT id, kind FROM orgs")) return [{ id: 7, kind: "personal" }];
+      if (query.includes("SELECT o.id, o.name, o.slug")) return [];
       if (query.includes("FROM action_profiles")) return [];
       if (query.includes("INSERT INTO action_profiles") || query.includes("INSERT INTO audit_log")) return [];
       if (query.includes("WITH ledger")) return [{}];
       if (query.includes("FROM token_usage_sessions")) return [{}];
       // SQL fragments for the public aggregate used by a permitted unpublish.
-      if (!query.trim() || query.includes("AS action_version") || query.includes("SELECT agent, lower(tool) AS tool")) return [];
+      if (!query.trim() || query.includes("AS action_version") || query.includes("SELECT agent, lower(tool) AS tool") || query.includes("source_activity")) return [];
       if (query.includes("UPDATE tokens")) return Object.assign([], { count: 1 });
       throw new Error("Unexpected data query after payment boundary: " + query);
     }, { json: value => value });

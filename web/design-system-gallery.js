@@ -356,7 +356,8 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
   if (heroSlot) {
     let total = 1_284_113_908, recent = 48_200, live = true;
     const sub = () => { const strong = document.createElement('strong'); strong.textContent = `+${formatCount(recent, 'compact')}`; return [strong, document.createTextNode(' in the past 2 hours (sample)')]; };
-    const hero = statHero({ label: 'Tokens burned', value: total, unit: 'tokens', emphasis: 'primary', live: { active: true, text: 'Live' }, sublabel: sub() });
+    const marks = () => [markStack(['codex', 'claude-code'].map(product => { const visual = agentVisual('', { harness: product, publicSafe: true }); return identityMark(visualIcon(visual, { size: 16 }), { size: 'sm', label: visual.label }); }), { label: 'Sample active agent products' })];
+    const hero = statHero({ label: 'Tokens burned', value: total, unit: 'tokens', emphasis: 'primary', live: { active: true, text: '2 working now (sample)', marks: marks() }, sublabel: sub() });
     heroSlot.append(hero);
     const stats = [['Tasks completed', 1284], ['Agent actions', 41_920], ['Agents', 6], ['Active days', 73]].map(([label, value]) => statHero({ label, value, format: 'compact' }));
     document.getElementById('flex-stat-examples')?.append(...stats);
@@ -369,6 +370,6 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       updateStatHero(reduced, { value: Number(reduced.querySelector('.ds-stat-hero-value').dataset.value) + step });
       updateStatHero(stats[1], { value: Number(stats[1].querySelector('.ds-stat-hero-value').dataset.value) + 3 });
     });
-    document.getElementById('flex-live')?.addEventListener('click', () => { live = !live; updateStatHero(hero, { live: live ? { active: true, text: 'Live' } : { active: false, text: 'Quiet' } }); });
+    document.getElementById('flex-live')?.addEventListener('click', () => { live = !live; updateStatHero(hero, { live: live ? { active: true, text: '2 working now (sample)', marks: marks() } : { active: false, text: 'No fresh running reports', marks: [] } }); });
   }
 }

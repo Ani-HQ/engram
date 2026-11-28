@@ -11,6 +11,7 @@ import { createShowcaseStreamManager } from "./showcase-stream";
 import { publicActivityLedger } from "./public-activity";
 import { tokenUsageRow } from "./token-usage";
 import { normalizeProfilePhoto, PROFILE_PHOTO_DATA_PREFIX, showcasePhotoUrl } from "./showcase-photo";
+import { combineTokenUsage, profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
 export { normalizeProfilePhoto, PROFILE_PHOTO_MAX_BYTES, PROFILE_PHOTO_SIZE, showcasePhotoUrl } from "./showcase-photo";
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -27,15 +28,16 @@ function owner(token: TokenRecord, write = false): TokenRecord {
 
 function mapProfile(row: any): ShowcaseProfile {
   // Avoid publishing the workspace name or token identity as implicit defaults.
-  if (!row) return { slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null };
-  return { slug: String(row.slug), displayName: String(row.display_name), bio: String(row.bio), photo: row.photo_png ? PROFILE_PHOTO_DATA_PREFIX + Buffer.from(row.photo_png).toString("base64") : null, published: row.published === true, showActivity: row.show_activity === true, showTokens: row.show_tokens !== false, ...showcasePresentation({ layout: row.layout, highlights: row.highlights }) };
+  if (!row) return { slug: "", displayName: "", bio: "", published: false, showActivity: false, showTokens: true, layout: "studio", highlights: [], photo: null, sourceTeams: [] };
+  return { slug: String(row.slug), displayName: String(row.display_name), bio: String(row.bio), photo: row.photo_png ? PROFILE_PHOTO_DATA_PREFIX + Buffer.from(row.photo_png).toString("base64") : null, published: row.published === true, showActivity: row.show_activity === true, showTokens: row.show_tokens !== false, sourceTeams: storedSourceTeams(row.source_teams), ...showcasePresentation({ layout: row.layout, highlights: row.highlights }) };
 }
 
 export async function getShowcaseSettings(token: TokenRecord, origin: string, db: postgres.Sql = sql) {
   const actor = owner(token);
-  const rows = await db`SELECT slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_png FROM action_profiles WHERE org_id = ${actor.orgId}`;
+  const rows = await db`SELECT slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_png, source_teams, source_owner_email FROM action_profiles WHERE org_id = ${actor.orgId}`;
   const profile = mapProfile(rows[0]);
-  return { profile, urls: showcaseUrls(profile, config.publicUrl || origin), preview: await getOrgActivitySnapshot(profile, actor.orgId, db, undefined, true) };
+  const scope = await showcaseScope(db, actor.orgId, actor.email);
+  return { profile, scope, urls: showcaseUrls(profile, config.publicUrl || origin), preview: await getOrgActivitySnapshot({ ...profile, kind: scope.kind }, actor.orgId, db, undefined, true, undefined, rows[0]?.source_owner_email) };
 }
 
 export async function updateShowcaseSettings(token: TokenRecord, raw: unknown, origin: string, db: postgres.Sql = sql) {
@@ -44,10 +46,12 @@ export async function updateShowcaseSettings(token: TokenRecord, raw: unknown, o
   const input = raw as Record<string, unknown>;
   if (profile.published) await requireHostedWriteAccess(actor);
   const photo = typeof profile.photo === "string" ? await normalizeProfilePhoto(profile.photo) : null;
+  const scope = await showcaseScope(db, actor.orgId, actor.email);
+  if (profile.sourceTeams?.length && (scope.kind !== "personal" || actor.kind !== "session" || !actor.email || profile.sourceTeams.some(id => !scope.teams.some(team => team.id === id)))) throw new ShowcaseError("Choose teams you belong to from your personal workspace", 403);
   try {
     const rows = await db`
-      INSERT INTO action_profiles (org_id, slug, display_name, bio, published, show_activity, layout, highlights, photo_png, photo_digest, show_tokens)
-      VALUES (${actor.orgId}, ${profile.slug}, ${profile.displayName}, ${profile.bio}, ${profile.published}, ${profile.showActivity === true}, ${profile.layout}, ${db.json(profile.highlights as postgres.JSONValue)}, ${photo?.bytes ?? null}, ${photo?.digest ?? null}, ${profile.showTokens !== false})
+      INSERT INTO action_profiles (org_id, slug, display_name, bio, published, show_activity, layout, highlights, photo_png, photo_digest, show_tokens, source_teams, source_owner_email)
+      VALUES (${actor.orgId}, ${profile.slug}, ${profile.displayName}, ${profile.bio}, ${profile.published}, ${profile.showActivity === true}, ${profile.layout}, ${db.json(profile.highlights as postgres.JSONValue)}, ${photo?.bytes ?? null}, ${photo?.digest ?? null}, ${profile.showTokens !== false}, ${db.json(profile.sourceTeams ?? [])}, ${scope.kind === "personal" ? actor.email : null})
       ON CONFLICT (org_id) DO UPDATE SET slug = EXCLUDED.slug, display_name = EXCLUDED.display_name,
         bio = EXCLUDED.bio, published = EXCLUDED.published, show_activity = EXCLUDED.show_activity,
         layout = CASE WHEN ${Object.hasOwn(input, "layout")} THEN EXCLUDED.layout ELSE action_profiles.layout END,
@@ -55,14 +59,17 @@ export async function updateShowcaseSettings(token: TokenRecord, raw: unknown, o
         photo_png = CASE WHEN ${Object.hasOwn(input, "photo")} THEN EXCLUDED.photo_png ELSE action_profiles.photo_png END,
         photo_digest = CASE WHEN ${Object.hasOwn(input, "photo")} THEN EXCLUDED.photo_digest ELSE action_profiles.photo_digest END,
         show_tokens = CASE WHEN ${Object.hasOwn(input, "showTokens")} THEN EXCLUDED.show_tokens ELSE action_profiles.show_tokens END,
+        source_teams = CASE WHEN ${Object.hasOwn(input, "sourceTeams")} THEN EXCLUDED.source_teams ELSE action_profiles.source_teams END,
+        source_owner_email = CASE WHEN ${Object.hasOwn(input, "sourceTeams")} THEN EXCLUDED.source_owner_email ELSE action_profiles.source_owner_email END,
         updated_at = now()
-      RETURNING slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_png`;
+      RETURNING slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_png, source_teams, source_owner_email`;
     if (rows[0]) profile = mapProfile(rows[0]);
   } catch (error: any) {
     if (error?.code === "23505") throw new ShowcaseError("That showcase address is already taken", 409);
     throw error;
   }
-  return { profile, urls: showcaseUrls(profile, config.publicUrl || origin), preview: await getOrgActivitySnapshot(profile, actor.orgId, db, undefined, true) };
+  // Read the persisted source owner when an old client omits the new field.
+  return getShowcaseSettings(actor, origin, db);
 }
 
 export async function getPublicActivity(slug: string, db: postgres.Sql = sql, now?: Date): Promise<PublicActivity | null> {
@@ -73,18 +80,23 @@ export async function getPublicActivity(slug: string, db: postgres.Sql = sql, no
 async function publishedSnapshot(slug: string, db: postgres.Sql, now?: Date, expectedPublication?: string): Promise<PublicActivity | null> {
   const published = await publishedProfile(slug, db);
   if (!published) return null;
-  const binding = publicationKey(published);
+  const profile = { ...mapProfile(published), kind: published.profile_kind === "personal" ? "personal" as const : "team" as const };
+  const sources = await profileSources(db, Number(published.org_id), profile.kind, profile.sourceTeams ?? [], published.source_owner_email);
+  const binding = sourcePublicationKey(published, sources);
   if (expectedPublication && binding !== expectedPublication) return null;
-  const activity = await getOrgActivitySnapshot(mapProfile(published), Number(published.org_id), db, now, false, published.photo_digest);
+  const activity = await getOrgActivitySnapshot(profile, Number(published.org_id), db, now, false, published.photo_digest, published.source_owner_email, sources);
   // Aggregation can outlive a publication change in another request/instance.
   // Do not return counts read after revocation or from a reassigned public slug.
   const current = await publishedProfile(slug, db);
-  return current && publicationKey(current) === binding ? activity : null;
+  if (!current || publicationKey(current) !== publicationKey(published)) return null;
+  const currentSources = await profileSources(db, Number(current.org_id), profile.kind, profile.sourceTeams ?? [], current.source_owner_email);
+  return sourcePublicationKey(current, currentSources) === binding && JSON.stringify(currentSources) === JSON.stringify(sources) ? activity : null;
 }
 
 async function publishedProfile(slug: string, db: postgres.Sql) {
   const profiles = await db`
-    SELECT org_id, slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_digest, updated_at::text AS publication_revision FROM action_profiles
+    SELECT org_id, slug, display_name, bio, published, show_activity, show_tokens, layout, highlights, photo_digest, source_teams, source_owner_email,
+      (SELECT kind FROM orgs WHERE id = org_id) AS profile_kind, updated_at::text AS publication_revision FROM action_profiles
     WHERE slug = ${slug} AND published = true`;
   return profiles[0] ?? null;
 }
@@ -93,7 +105,12 @@ const streamManagers = new WeakMap<postgres.Sql, ReturnType<typeof createShowcas
 function publicationKey(row: any): string {
   // This internal binding never enters the public projection or SSE frames.
   // Keep PostgreSQL's full timestamp precision instead of truncating to JS ms.
-  return JSON.stringify([row.org_id, row.publication_revision, row.slug, row.display_name, row.bio, row.photo_digest ?? null, row.show_activity === true, showcasePresentation({ layout: row.layout, highlights: row.highlights }), row.show_tokens !== false]);
+  return JSON.stringify([row.org_id, row.publication_revision, row.slug, row.display_name, row.bio, row.photo_digest ?? null, row.show_activity === true, showcasePresentation({ layout: row.layout, highlights: row.highlights }), row.show_tokens !== false, row.profile_kind, row.source_teams, row.source_owner_email]);
+}
+function sourcePublicationKey(row: any, sources: ProfileSource[]): string {
+  // A removed/rejoined membership retires cached stream hubs. New credentials
+  // within the same authorized membership can arrive through normal snapshots.
+  return JSON.stringify([publicationKey(row), sources.map(source => [source.orgId, source.membershipId ?? null])]);
 }
 function streams(db: postgres.Sql) {
   let manager = streamManagers.get(db);
@@ -101,7 +118,10 @@ function streams(db: postgres.Sql) {
     manager = createShowcaseStreamManager({
       publication: async slug => {
         const published = await publishedProfile(slug, db);
-        return published ? publicationKey(published) : null;
+        if (!published) return null;
+        const kind = published.profile_kind === "personal" ? "personal" : "team";
+        const sources = await profileSources(db, Number(published.org_id), kind, storedSourceTeams(published.source_teams), published.source_owner_email);
+        return sourcePublicationKey(published, sources);
       },
       snapshot: (slug, expected) => publishedSnapshot(slug, db, undefined, expected),
     });
@@ -110,12 +130,18 @@ function streams(db: postgres.Sql) {
   return manager;
 }
 
-async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, db: postgres.Sql, now?: Date, preview = false, photoDigest?: string): Promise<PublicActivity> {
+async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, db: postgres.Sql, now?: Date, preview = false, photoDigest?: string, sourceOwnerEmail?: string | null, resolvedSources?: ProfileSource[]): Promise<PublicActivity> {
   const queryAt = now ?? new Date();
   const start = new Date(Date.UTC(queryAt.getUTCFullYear(), queryAt.getUTCMonth(), queryAt.getUTCDate()) - 83 * 86_400_000).toISOString();
   const end = new Date(Date.UTC(queryAt.getUTCFullYear(), queryAt.getUTCMonth(), queryAt.getUTCDate()) + 86_400_000).toISOString();
   const recent = new Date(queryAt.getTime() - 15 * 60_000).toISOString();
-  const ledger = actionLedger(db, orgId, { aggregate: true });
+  const sources = resolvedSources ?? await profileSources(db, orgId, profile.kind === "personal" ? "personal" : "team", profile.sourceTeams ?? [], sourceOwnerEmail);
+  let ledger: any;
+  for (const source of sources) {
+    const part = actionLedger(db, source.orgId, { aggregate: true, agents: source.agents });
+    const scoped = db`SELECT ${String(source.orgId) + ":"} || agent AS agent, tool, status, occurred_at, recorded_at, harness FROM (${part}) source_activity`;
+    ledger = ledger ? db`${ledger} UNION ALL ${scoped}` : scoped;
+  }
   // This query returns aggregates. The optional ledger below passes through a
   // separate closed projection before any event enters a public response.
   const rows = await db`
@@ -142,6 +168,12 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
       -- Agent names stay private; only the product key leaves this query.
       SELECT agent, mode() WITHIN GROUP (ORDER BY lower(harness)) AS product, count(*) AS actions
       FROM ledger GROUP BY agent
+    ), working_agent_products AS (
+      SELECT DISTINCT ON (agent) agent, lower(harness) AS product
+      FROM ledger CROSS JOIN bounds WHERE status = 'running' AND recorded_at >= bounds.recent_cutoff
+      ORDER BY agent, recorded_at DESC, occurred_at DESC
+    ), working_products AS (
+      SELECT coalesce(product, 'other') AS product, count(*) AS agents FROM working_agent_products GROUP BY 1
     ), products AS (
       SELECT coalesce(product, 'other') AS product, count(*) AS agents, sum(actions) AS actions
       FROM agent_products GROUP BY 1
@@ -160,13 +192,16 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
       count(*) FILTER (WHERE status = 'running' AND recorded_at >= bounds.recent_cutoff) AS working_actions,
       count(*) FILTER (WHERE status = 'running' AND recorded_at < bounds.recent_cutoff) AS stale_actions,
       max(recorded_at) AS last_activity_at,
+      min(recorded_at) FILTER (WHERE status = 'running' AND recorded_at >= bounds.recent_cutoff) AS oldest_working_at,
       (SELECT coalesce(json_agg(days ORDER BY date), '[]'::json) FROM days) AS daily,
       (SELECT coalesce(json_agg(categories), '[]'::json) FROM categories) AS tools,
-      (SELECT coalesce(json_agg(products), '[]'::json) FROM products) AS products
+      (SELECT coalesce(json_agg(products), '[]'::json) FROM products) AS products,
+      (SELECT coalesce(json_agg(working_products), '[]'::json) FROM working_products) AS working_products
     FROM ledger CROSS JOIN bounds`;
-  const events = profile.showActivity === true || preview ? await publicActivityLedger(db, orgId) : [];
+  const events = profile.showActivity === true || preview ? (await Promise.all(sources.map(async source => (await publicActivityLedger(db, source.orgId, source.agents)).map(row => ({ ...row, agent: `${source.orgId}:${row.agent}` }))))).flat() : [];
   // Hidden token counters are never read for a public snapshot.
-  const tokens = profile.showTokens !== false || preview ? await tokenUsageRow(db, orgId, queryAt) : null;
+  const tokenRows = profile.showTokens !== false || preview ? await Promise.all(sources.map(source => tokenUsageRow(db, source.orgId, queryAt, source.agents))) : [];
+  const tokens = tokenRows.length === 1 ? tokenRows[0] : combineTokenUsage(tokenRows);
   // Receipts may arrive while these reads are pending. Observe after the reads
   // so a newly received running event is not mistaken for a future timestamp.
   // An explicitly supplied clock remains fixed for deterministic callers.

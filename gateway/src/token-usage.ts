@@ -92,6 +92,7 @@ export async function recordTokenUsage(token: TokenRecord, report: TokenUsageRep
   const hour = usageHour(at).toISOString();
   const now = at.toISOString();
   return db.begin(async tx => {
+    await tx`INSERT INTO token_usage_windows (org_id, coverage_started_at) VALUES (${actor.orgId}, ${now}::timestamptz) ON CONFLICT (org_id) DO NOTHING`;
     const lock = () => tx`
       SELECT harness, input, output, cache_read, cache_write FROM token_usage_sessions
       WHERE org_id = ${actor.orgId} AND agent = ${actor.name} AND session_hash = ${report.session} FOR UPDATE`;
@@ -107,6 +108,7 @@ export async function recordTokenUsage(token: TokenRecord, report: TokenUsageRep
         ON CONFLICT (org_id, agent, session_hash) DO NOTHING`;
       [row] = await lock();
       await tx`DELETE FROM token_usage_hourly WHERE org_id = ${actor.orgId} AND hour < ${hour}::timestamptz - make_interval(days => ${TOKEN_USAGE_HOURLY_RETENTION_DAYS}::int)`;
+      await tx`DELETE FROM token_usage_receipts WHERE org_id = ${actor.orgId} AND received_at < ${hour}::timestamptz - make_interval(days => ${TOKEN_USAGE_HOURLY_RETENTION_DAYS}::int)`;
     }
     if (!row) throw new Error("token usage session was not stored");
     const delta = tokenUsageDeltas(stored(row), report);
@@ -128,6 +130,8 @@ export async function recordTokenUsage(token: TokenRecord, report: TokenUsageRep
       ON CONFLICT (org_id, hour, harness) DO UPDATE SET
         input = token_usage_hourly.input + EXCLUDED.input, output = token_usage_hourly.output + EXCLUDED.output,
         cache_read = token_usage_hourly.cache_read + EXCLUDED.cache_read, cache_write = token_usage_hourly.cache_write + EXCLUDED.cache_write`;
+    await tx`INSERT INTO token_usage_receipts (org_id, agent, received_at, input, output, cache_read, cache_write)
+      VALUES (${actor.orgId}, ${actor.name}, ${now}::timestamptz, ${delta.input}, ${delta.output}, ${delta.cacheRead}, ${delta.cacheWrite})`;
     return { added: delta.total };
   }) as Promise<{ added: number }>;
 }
@@ -198,18 +202,33 @@ export async function handleTokenUsageRequest(req: Request, deps: TokenUsageHttp
 
 // One cheap aggregate over the workspace's usage rows. The 84-day window
 // matches the activity series: UTC days, today inclusive.
-export async function tokenUsageRow(db: postgres.Sql, orgId: number, at: Date): Promise<any> {
+export async function tokenUsageRow(db: postgres.Sql, orgId: number, at: Date, agents?: string[]): Promise<any> {
   const today = Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate());
   const start = new Date(today - 83 * 86_400_000).toISOString();
   const end = new Date(today + 86_400_000).toISOString();
   const previousHour = new Date(usageHour(at).getTime() - 3_600_000).toISOString();
+  const cutoff = new Date(at.getTime() - 2 * 3_600_000).toISOString();
+  // Unscoped daily history already lives in compact hourly rows; do not scan
+  // 84 days of individual receipts on every five-second public refresh.
+  const receiptStart = agents === undefined ? cutoff : start;
+  const selected = agents ?? null;
   const rows = await db`
     WITH sessions AS (
       SELECT harness, sum(input) AS input, sum(output) AS output, sum(cache_read) AS cache_read, sum(cache_write) AS cache_write, max(updated_at) AS updated_at
-      FROM token_usage_sessions WHERE org_id = ${orgId} GROUP BY harness
+      FROM token_usage_sessions WHERE org_id = ${orgId}
+        AND (${selected}::text[] IS NULL OR agent = ANY(${selected}::text[])) GROUP BY harness
+    ), coverage AS (
+      SELECT coverage_started_at FROM token_usage_windows WHERE org_id = ${orgId}
+    ), receipts AS (
+      SELECT received_at, input + output + cache_read + cache_write AS tokens FROM token_usage_receipts
+      WHERE org_id = ${orgId} AND received_at >= ${receiptStart}::timestamptz AND received_at <= ${at.toISOString()}::timestamptz
+        AND (${selected}::text[] IS NULL OR agent = ANY(${selected}::text[]))
     ), hours AS (
       SELECT hour, input + output + cache_read + cache_write AS tokens
       FROM token_usage_hourly WHERE org_id = ${orgId} AND hour >= ${start}::timestamptz AND hour < ${end}::timestamptz
+        AND ${agents === undefined}
+      UNION ALL
+      SELECT date_trunc('hour', received_at, 'UTC') AS hour, tokens FROM receipts WHERE ${agents !== undefined}
     ), days AS (
       SELECT to_char(hour AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date, sum(tokens)::text AS count FROM hours GROUP BY 1
     ) SELECT
@@ -221,6 +240,11 @@ export async function tokenUsageRow(db: postgres.Sql, orgId: number, at: Date): 
       (SELECT coalesce(json_agg(json_build_object('product', harness, 'tokens', (input + output + cache_read + cache_write)::text)), '[]'::json) FROM sessions) AS products,
       (SELECT coalesce(json_agg(days ORDER BY date), '[]'::json) FROM days) AS daily,
       (SELECT coalesce(sum(tokens), 0)::text FROM hours WHERE hour >= ${new Date(today).toISOString()}::timestamptz) AS today,
-      (SELECT coalesce(sum(tokens), 0)::text FROM hours WHERE hour >= ${previousHour}::timestamptz) AS last_hour`;
+      (SELECT coalesce(sum(tokens), 0)::text FROM hours WHERE hour >= ${previousHour}::timestamptz) AS last_hour,
+      (SELECT CASE WHEN coverage_started_at <= ${cutoff}::timestamptz
+        THEN (SELECT coalesce(sum(tokens), 0)::text FROM receipts WHERE received_at >= ${cutoff}::timestamptz)
+        ELSE NULL END FROM coverage) AS last_two_hours,
+      (${agents === undefined} OR coalesce((SELECT coverage_started_at <= ${new Date(today).toISOString()}::timestamptz FROM coverage), false)) AS today_complete,
+      (SELECT coverage_started_at FROM coverage) AS window_started_at`;
   return rows[0] ?? {};
 }

@@ -31,7 +31,8 @@ describe("connection evidence and activity defaults",()=>{
   expect(connectionState({kind:"token",status:"authorized"},now).label).toBe("Key issued");
   expect(connectionState({kind:"oauth",status:"authorized"},now).label).toBe("Signed in");
   expect(connectionState({status:"authorized",lastContactAt:"2026-10-24T09:58:00Z"},now).state).toBe("recent");
-  expect(connectionState({status:"authorized",lastMemoryAt:"2026-10-23T09:58:00Z"},now).state).toBe("quiet");
+  const silent = connectionState({status:"authorized",lastMemoryAt:"2026-10-23T09:58:00Z"},now);
+  expect(silent.state).toBe("quiet"); expect(silent.label).toBe("No recent Engram contact"); expect(silent.explanation).toContain("uptime is not monitored");
   expect(connectionState({status:"authorized",lastContactAt:"2099-01-01T00:00:00Z"},now).state).toBe("ready");
   for(const status of ["revoked","expired","membership_removed"])expect(connectionState({status,lastContactAt:"2026-10-24T09:59:00Z"},now).state).toBe("reconnect");
   expect(connectionState({},now).state).toBe("unknown");

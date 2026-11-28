@@ -7,6 +7,8 @@ export interface PublicActivityEvent {
   agent: { product: string; label: string };
   service: string;
   action: string;
+  /** Fixed operation context, never a summary or other source-written text. */
+  description: string;
   status: "running" | "completed" | "failed" | "stale";
   evidence: "observed" | "reported";
   updatedAt: string;
@@ -26,18 +28,28 @@ const ACTIONS: Record<string, string> = {
   googlecalendar: "Google Calendar activity", microsoftoutlook: "Outlook activity", dropbox: "Dropbox activity",
   postgresql: "PostgreSQL activity", supabase: "Supabase activity", vercel: "Vercel activity",
   git: "Git activity", code: "Code activity", cloud: "Cloud activity", data: "Data activity", browser: "Browser activity",
-  calendar: "Calendar activity", email: "Email activity", memory: "Memory activity", files: "File activity", other: "Agent activity",
+  calendar: "Calendar activity", email: "Email activity", memory: "Memory activity", files: "File activity", tasks: "Task activity", other: "Agent activity",
 };
 const MEMORY_TOOLS = new Set(["search", "get_page", "list_pages", "put_page", "remember", "recall", "add_tag", "add_link", "add_timeline_entry"]);
-type Operation = { category: string; running: string; completed: string; failed: string };
+type Operation = { category: string; running: string; completed: string; failed: string; description?: string };
 const OPERATIONS = new Map<string, Operation>();
-function operation(namespaces: string[], names: string[], category: string, running: string, completed: string, failed: string) {
-  const template = { category, running, completed, failed };
+function operation(namespaces: string[], names: string[], category: string, running: string, completed: string, failed: string, description?: string) {
+  const template = { category, running, completed, failed, description };
   for (const namespace of namespaces) for (const name of names) OPERATIONS.set(`${namespace}.${name}`, template);
 }
-operation(["memory", "engram", ""], ["search", "recall"], "memory", "Searching memory", "Searched memory", "Attempted to search memory");
-operation(["memory", "engram", ""], ["get_page", "list_pages"], "memory", "Reading memory", "Read memory", "Attempted to read memory");
-operation(["memory", "engram", ""], ["remember", "put_page", "add_tag", "add_link", "add_timeline_entry"], "memory", "Saving memory", "Saved memory", "Attempted to save memory");
+operation(["memory", "engram", ""], ["search"], "memory", "Searching memory", "Searched memory", "Attempted to search memory", "A search for saved context. Search terms and results are private.");
+operation(["memory", "engram", ""], ["recall"], "memory", "Recalling saved context", "Recalled saved context", "Attempted to recall saved context", "A lookup of relevant saved context. The query and returned memories are private.");
+operation(["memory", "engram", ""], ["get_page"], "memory", "Reading a memory page", "Read a memory page", "Attempted to read a memory page", "A saved memory page. Its title and contents are private.");
+operation(["memory", "engram", ""], ["list_pages"], "memory", "Listing memory pages", "Listed memory pages", "Attempted to list memory pages", "A list of saved memory pages. Page titles and contents are private.");
+operation(["memory", "engram", ""], ["remember"], "memory", "Saving a decision or note", "Saved a decision or note", "Attempted to save a decision or note", "A decision, correction or note for future work. Its contents are private.");
+operation(["memory", "engram", ""], ["put_page"], "memory", "Updating a memory page", "Updated a memory page", "Attempted to update a memory page", "A memory page update. Its title and contents are private.");
+operation(["memory", "engram", ""], ["add_tag"], "memory", "Tagging a memory page", "Tagged a memory page", "Attempted to tag a memory page", "Organization of saved context with a tag. The tag and page are private.");
+operation(["memory", "engram", ""], ["add_link"], "memory", "Linking memory pages", "Linked memory pages", "Attempted to link memory pages", "A relationship between saved memory pages. The pages and link details are private.");
+operation(["memory", "engram", ""], ["add_timeline_entry"], "memory", "Adding a timeline entry", "Added a timeline entry", "Attempted to add a timeline entry", "A dated entry on a memory page. Its contents are private.");
+operation(["agent"], ["task"], "tasks", "Working on a task", "Completed a task", "Task needs attention", "A task status update. Its title, steps and results are private.");
+operation(["memory", "engram", ""], ["checkpoint_task"], "tasks", "Saving a task handoff", "Saved a task handoff", "Attempted to save a task handoff", "A continuation record for another agent or session. The task details and next steps are private.");
+operation(["memory", "engram", ""], ["find_tasks"], "tasks", "Searching task handoffs", "Searched task handoffs", "Attempted to search task handoffs", "A search for saved task handoffs. Search terms and matching tasks are private.");
+operation(["memory", "engram", ""], ["resume_task"], "tasks", "Loading a task handoff", "Loaded a task handoff", "Attempted to load a task handoff", "A saved task record retrieved to continue work. Its contents are private.");
 operation(["files", "file", "filesystem", "fs"], ["read", "read_file", "read_text", "read_text_file"], "files", "Reading a file", "Read a file", "Attempted to read a file");
 operation(["files", "file", "filesystem", "fs"], ["write", "write_file", "write_text", "write_text_file", "edit_file"], "files", "Writing a file", "Wrote a file", "Attempted to write a file");
 operation(["browser", "playwright"], ["navigate", "open", "goto"], "browser", "Browsing a page", "Browsed a page", "Attempted to browse a page");
@@ -71,6 +83,24 @@ function knownOperation(tool: unknown): Operation | undefined {
   const match = /^([a-z][a-z0-9_-]*)[.:/]([a-z][a-z0-9_]*)$/.exec(name);
   return match ? OPERATIONS.get(`${match[1]}.${match[2]}`) : undefined;
 }
+const MEMORY_CONTEXT_KINDS = new Map([
+  ["projects", "project context"], ["decisions", "saved decisions"], ["notes", "notes"],
+  ["meetings", "meeting notes"], ["people", "people context"], ["companies", "company context"],
+]);
+/** Publish only a closed context kind, never a page name or decoded path. */
+function memoryReadOperation(template: Operation | undefined, resource: string): Operation | undefined {
+  if (template !== OPERATIONS.get(".get_page") || resource.length > 4096) return template;
+  // Match the canonical Engram resource before decoding. URL normalization
+  // must not turn a traversal, encoded separator or lookalike into a kind.
+  const match = /^engram:\/\/([a-z]+)\/(.+)$/.exec(resource);
+  const kind = match && MEMORY_CONTEXT_KINDS.get(match[1]);
+  if (!kind || /[\u0000-\u0020\u007f-\u009f\\?#]/.test(resource)) return template;
+  try {
+    const parts = match[2].split("/").map(part => decodeURIComponent(part));
+    if (!parts.every(part => /^[\p{L}\p{N}_.~-]+$/u.test(part) && part !== "." && part !== "..")) return template;
+  } catch { return template; }
+  return { category: "memory", running: `Reading ${kind}`, completed: `Read ${kind}`, failed: `Attempted to read ${kind}`, description: `A saved page of ${kind}. Its title and contents are private.` };
+}
 function genericToolService(tool: unknown): string {
   if (typeof tool !== "string") return "other";
   const name = tool.toLowerCase();
@@ -99,13 +129,14 @@ export function publicActivityEvents(rows: unknown, { enabled, scope, key, now =
     const classified = resourceService(resource, typeof row.tool === "string" ? row.tool : "");
     const known = SERVICES.has(classified) ? classified : "other";
     const service = ({ deployment: "cloud", database: "data" } as Record<string, string>)[known] || known;
-    const template = knownOperation(row.tool);
+    const template = memoryReadOperation(knownOperation(row.tool), resource);
     const publicService = service === "other" ? template?.category || genericToolService(row.tool) : service;
     const age = now.getTime() - timestamp.getTime();
     const status = row.status === "running" ? age >= 0 && age <= 900_000 ? "running" : "stale" : row.status as "completed" | "failed";
     const publicId = createHmac("sha256", key).update(JSON.stringify(["engram-public-activity-v1", scope, row.evidence, identity, actionKey ? "action" : "event", actionKey || id])).digest("hex").slice(0, 32);
     const action = template ? template[status === "stale" ? "running" : status] : ACTIONS[publicService] || ACTIONS.other;
-    events.push({ id: publicId, agent: { product, label: PRODUCTS[product] }, service: Object.hasOwn(ACTIONS, publicService) ? publicService : "other", action, status, evidence: row.evidence as "observed" | "reported", updatedAt: timestamp.toISOString() });
+    const description = template?.description || (template ? "The operation is shown without private resource names or contents." : "An activity update. Operation details and private resources are not shared.");
+    events.push({ id: publicId, agent: { product, label: PRODUCTS[product] }, service: Object.hasOwn(ACTIONS, publicService) ? publicService : "other", action, description, status, evidence: row.evidence as "observed" | "reported", updatedAt: timestamp.toISOString() });
   }
   const unique = new Map<string, PublicActivityEvent>();
   for (const event of events.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))) if (!unique.has(event.id)) unique.set(event.id, event);
@@ -113,7 +144,9 @@ export function publicActivityEvents(rows: unknown, { enabled, scope, key, now =
 }
 
 /** Latest logical reports plus observed calls; intentionally never select free-form content. */
-export function publicActivityLedger(db: postgres.Sql, orgId: number) {
+export function publicActivityLedger(db: postgres.Sql, orgId: number, agents?: string[]) {
+  const reportedScope = agents ? db`AND agent = ANY(${agents}::text[])` : db``;
+  const observedScope = agents ? db`AND audit_log.token_name = ANY(${agents}::text[])` : db``;
   return db`
     WITH latest_reports AS (
       SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at,
@@ -125,7 +158,7 @@ export function publicActivityLedger(db: postgres.Sql, orgId: number) {
           PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
           ORDER BY occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC
         ) AS action_version
-      FROM action_events WHERE org_id = ${orgId}
+      FROM action_events WHERE org_id = ${orgId} ${reportedScope}
     ), report_events AS (
       SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, effective_harness AS harness
       FROM latest_reports WHERE action_version = 1 AND tool NOT IN ('list_actions', 'record_action', 'whoami')
@@ -136,7 +169,7 @@ export function publicActivityLedger(db: postgres.Sql, orgId: number) {
         CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, 'observed', ts, registered_source.harness
       FROM audit_log LEFT JOIN tokens registered_source
         ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
-      WHERE audit_log.org_id = ${orgId} AND tool NOT IN ('list_actions', 'record_action', 'whoami')
+      WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')
       ORDER BY audit_log.ts DESC, audit_log.id DESC LIMIT 20
     ), events AS (
       SELECT * FROM report_events UNION ALL SELECT * FROM observed_events

@@ -40,7 +40,7 @@ export function connectionState(connection = {}, now = Date.now(), recentWindowS
   if (!lastContactAt) return { state: "ready", label: connection.kind === "oauth" ? "Signed in" : "Key issued", lastContactAt, explanation: "Access is authorized. No agent contact has been recorded yet." };
   const age = now - Date.parse(lastContactAt), window = Number.isFinite(recentWindowSeconds) && recentWindowSeconds > 0 ? recentWindowSeconds : 900;
   if (age <= window * 1000) return { state: "recent", label: "Seen recently", lastContactAt, explanation: "Engram received contact in the last 15 minutes. This does not mean the agent is currently working." };
-  return { state: "quiet", label: "Quiet", lastContactAt, explanation: "Access is authorized. The agent has not contacted Engram recently." };
+  return { state: "quiet", label: "No recent Engram contact", lastContactAt, explanation: "Access is authorized. Engram has not received contact in the last 15 minutes. The server or agent may still be running; its uptime is not monitored." };
 }
 
 export function connectionSummary(connections = [], now = Date.now(), recentWindowSeconds = 900) {

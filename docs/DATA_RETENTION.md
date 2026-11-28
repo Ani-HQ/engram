@@ -33,6 +33,7 @@ in [PRIVACY.md](PRIVACY.md).
 - Token usage reports keep one row per reporting credential and agent session in
   `token_usage_sessions` (hashed session id, product, model name, cumulative
   counts) with no age-based deletion, since public all-time totals read it.
+  `token_usage_receipts` holds count deltas attributed to the reporting agent and server receipt timestamp, and `token_usage_windows` records when precise-window coverage began. Receipts use the same 120-day retention cleanup as hourly sums.
   `token_usage_hourly` holds hourly sums per product; the ingest path deletes a
   workspace's hourly rows older than 120 days. Neither table holds prompts,
   outputs or file content. An expired session/token/grant is unusable;
@@ -108,7 +109,7 @@ credentials, exports, or support correspondence to this repository.
    Remove the approved tenant memory/derived data and engine-home artifacts, then
    remove or minimize matching central rows according to the approved scope.
    Review `audit_log`, `action_events`, `token_usage_sessions`,
-   `token_usage_hourly`, member/credential/invite/OAuth records,
+   `token_usage_hourly`, `token_usage_receipts`, `token_usage_windows`, member/credential/invite/OAuth records,
    `action_profiles`, insight jobs/cursors/budgets, sharing rules/copies, billing,
    and complimentary-access records. The runtime identity intentionally lacks
    database/role administration authority.
