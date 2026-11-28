@@ -134,7 +134,7 @@ function projectPath(value) {
 // least specific match: a binding for an exact project folder always wins.
 const EVERYWHERE = '*';
 // Runtimes with user-level hooks or plugins, so one install covers every repository.
-const EVERYWHERE_RUNTIMES = ['claude', 'codex', 'cursor', 'openclaw', 'hermes', 'amp', 'devin'];
+const EVERYWHERE_RUNTIMES = ['claude', 'codex', 'cursor', 'openclaw', 'hermes', 'amp', 'devin', 'antigravity'];
 
 /** The git repository containing a folder, or the folder itself. */
 function repoRoot(dir) {
@@ -716,7 +716,7 @@ async function prepareInstall(runtime, options, dependencies = {}) {
   if (!contract?.installable) throw new Error('This runtime uses portable MCP instructions or an owned generic bridge. Export its skill instead of claiming a native install.');
   if (!options.portable && contract.kind !== 'guidance' && !contract.platforms.includes(process.platform)) throw new Error('Native installers currently support macOS and Linux; choose --portable on this platform.');
   const everywhere = options.everywhere === true;
-  if (everywhere && (options.portable || !EVERYWHERE_RUNTIMES.includes(runtime))) throw new Error('Computer-wide setup supports Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI. Use --project for other runtimes.');
+  if (everywhere && (options.portable || !EVERYWHERE_RUNTIMES.includes(runtime))) throw new Error('Computer-wide setup supports Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp, Devin CLI and Antigravity. Use --project for other runtimes.');
   if (!everywhere && (!options.project || !options.topic)) throw new Error('Installation requires --project <directory> and --topic <project or recurring topic>.');
   const project = everywhere ? EVERYWHERE : projectPath(options.project);
   const target = endpointForHost(options.host || process.env.ENGRAM_HOST || 'https://engram.ani.computer');

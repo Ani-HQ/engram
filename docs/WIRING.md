@@ -15,6 +15,35 @@ Tokens identify callers and bind them to one workspace and a permission set.
 The gateway exposes twelve tools, subject to that connection's scopes and the
 workspace's policies. Access to memory does not automatically report tasks.
 
+## Antigravity
+
+Use `engram-mcp setup antigravity --project <directory>` with a separate access
+key attributed to your workspace membership. This installs native HTTP MCP in
+`~/.gemini/config/mcp_config.json` and an `engram-memory` group in the shared
+`~/.gemini/config/hooks.json`, used by Antigravity App, IDE and CLI. Existing
+servers, unrelated hooks and legacy symlinks remain intact; disabled Engram
+hooks require an explicit change in Antigravity before setup can proceed.
+
+The adapter uses the documented `conversationId`, first `workspacePaths` entry
+and `lastUserInput` fields. It admits substantive work or an explicit
+`Engram task:` directive at `PreInvocation`, returns bounded context through
+`injectSteps`, and refreshes known running work after real `PostToolUse` events.
+Repeated model invocations for the same prompt cannot create another task.
+`Stop` never marks a task completed. Prompt text is used only to recognize a
+task boundary; saved task text comes from the bound topic or explicit task
+directive. Tool payloads and transcripts are not stored or uploaded, and token
+counts are unavailable for this runtime. Reload the MCP connection and start a
+normal new conversation to load the workflow; configuration alone does not
+prove a live agent connection.
+
+App chats with a valid empty workspace list use the computer-wide General
+scope when one is installed. A project-only binding is never borrowed for an
+unrelated chat without a workspace.
+
+The contracts are documented by Google: [MCP](https://antigravity.google/docs/mcp)
+and [lifecycle hooks](https://antigravity.google/docs/hooks), checked 28 November
+2026. Unknown artwork uses the existing generic agent avatar.
+
 ## Primary Path
 
 Connect every Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin

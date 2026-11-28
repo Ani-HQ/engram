@@ -2,6 +2,15 @@
 
 One-command MCP harness connector and stdio-to-HTTP proxy for engram.
 
+Antigravity App, IDE and CLI support uses
+`engram-mcp setup antigravity --project <directory>` with a separate workspace
+access key. It writes the shared `~/.gemini/config/mcp_config.json` and a named
+`engram-memory` group in `~/.gemini/config/hooks.json`, preserving other servers
+and hooks. Native `SessionStart` / `PreInvocation` hooks provide bounded memory
+context, and real `PostToolUse` events refresh known running tasks. `Stop` does
+not imply task completion. This adapter does not read transcripts or report
+token usage. See the [wiring guide](../docs/WIRING.md#antigravity).
+
 ## Connect this computer
 
 Run this in your terminal:

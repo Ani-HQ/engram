@@ -20,6 +20,8 @@ function database() {
 describe("connection source registration",()=>{
   test("accepts explicit product IDs without treating an arbitrary label as a model or URL",()=>{
     for(const harness of COMMON_HARNESSES) expect(parseReportedSource(harness,null).harness).toBe(harness);
+    expect(COMMON_HARNESSES).toContain("antigravity");
+    expect(parseReportedSource(" Antigravity ", "Local app")).toEqual({harness:"antigravity",sourceLabel:"Local app"});
     expect(parseReportedSource(" future-agent ","Laptop")).toEqual({harness:"future-agent",sourceLabel:"Laptop"});
     for(const value of ["https://example.com/icon", "with spaces", [], "x".repeat(81)]) expect(()=>parseReportedSource(value,null)).toThrow();
   });

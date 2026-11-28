@@ -56,6 +56,17 @@ function gateway(options: { readOnly?: boolean; mcpWriteDenied?: boolean; now?: 
 }
 
 describe("native runtime contracts", () => {
+  test("Antigravity normalizes only documented camelCase fields and injects system-message steps", () => {
+    const input = { conversationId: "conversation-1", workspacePaths: ["/project"], lastUserInput: "Fix the retry path", transcriptPath: "/private/transcript.jsonl" };
+    const prompt = registry.normalizeRuntimeEvent("antigravity", input, "PreInvocation");
+    expect(prompt).toMatchObject({ runtime: "antigravity", event: "prompt", sessionId: "conversation-1", cwd: "/project", prompt: "Fix the retry path", canInject: true, outputShape: "injectSteps" });
+    expect(adapters.outputFor(prompt, "Saved reference context")).toEqual({ injectSteps: [{ systemMessage: { systemMessage: "Saved reference context" } }] });
+    expect(registry.normalizeRuntimeEvent("antigravity", { session_id: "not-antigravity", cwd: "/project" }, "PreInvocation")).toBeNull();
+    expect(registry.normalizeRuntimeEvent("antigravity", { ...input, workspacePaths: [] }, "PreInvocation")).toMatchObject({ cwd: root });
+    expect(registry.normalizeRuntimeEvent("antigravity", { ...input, workspacePaths: undefined }, "PreInvocation")).toBeNull();
+    expect(registry.normalizeRuntimeEvent("antigravity", input, "PostInvocation")).toBeNull();
+    expect(registry.runtimeCapabilities("antigravity").limits.join(" ")).toContain("transcripts are never read");
+  });
   test("registry records supported injection events and runtime-specific limitations without universal claims", () => {
     for (const id of ["claude", "codex", "cursor", "gemini", "copilot", "opencode", "openclaw", "windsurf"]) {
       const row = registry.runtimeCapabilities(id); expect(row.installable).toBe(true); expect(row.platforms).toContain(process.platform); expect(row.docs.length).toBeGreaterThan(0);
@@ -89,6 +100,77 @@ describe("native runtime contracts", () => {
 });
 
 describe("native hook behavior", () => {
+  test("Antigravity reports known work from native events without reading transcripts or inferring completion", async () => {
+    let now = Date.now();
+    const fixture = gateway({ now: () => now });
+    const deps = { binding: fixture.binding, now: () => now };
+    const base = { conversationId: "anti-1", workspacePaths: [fixture.project], lastUserInput: "Engram task: Fix retry handling", transcriptPath: "/private/DO_NOT_OPEN_TRANSCRIPT.jsonl" };
+    const hook = (event: string, fields: any = {}) => adapters.nativeHook("antigravity", { ...base, ...fields }, event, deps);
+    expect((await hook("SessionStart")).injectSteps[0].systemMessage.systemMessage).toContain("Engram memory lifecycle");
+    expect(await hook("PostToolUse", { toolCall: { name: "run_command", args: "DO_NOT_SEND_TOOL_ARGS" } })).toEqual({});
+    expect(fixture.reports()).toHaveLength(0);
+    const first = await hook("PreInvocation", { invocationNum: 0 });
+    expect(first.injectSteps[0].systemMessage.systemMessage).toContain("Keep request IDs stable");
+    const runId = fixture.reports()[0].runId;
+    expect(fixture.reports()[0]).toMatchObject({ harness: "antigravity", status: "running" });
+    expect(await hook("PreInvocation", { invocationNum: 1 })).toEqual({});
+    expect(fixture.calls.filter(call => call.params?.name === "recall")).toHaveLength(1);
+    now += 16 * 60_000;
+    await hook("PostToolUse", { toolCall: { name: "run_command", args: "DO_NOT_SEND_TOOL_ARGS" }, error: "DO_NOT_SEND_TOOL_ERROR" });
+    expect(fixture.reports()).toHaveLength(2);
+    expect(fixture.reports()[1]).toMatchObject({ runId, status: "running", currentStep: "Received a tool result for this task" });
+    expect(await hook("Stop", { fullyIdle: false, terminationReason: "model_stop" })).toEqual({});
+    expect(fixture.reports()).toHaveLength(2);
+    expect(fixture.reports().every((report: any) => report.status === "running")).toBe(true);
+    const sent = JSON.stringify(fixture.calls);
+    expect(sent).not.toContain("DO_NOT_"); expect(sent).not.toContain("transcriptPath");
+    await memory.lifecycle("task-end", { runId, status: "completed", outcome: "Verified requested retry handling." }, { binding: fixture.binding });
+    expect(await hook("PreInvocation", { invocationNum: 2 })).toEqual({});
+    expect(fixture.reports()).toHaveLength(3);
+    expect(await hook("Stop", { fullyIdle: true })).toEqual({});
+    now += 16 * 60_000; await hook("PostToolUse");
+    expect(fixture.reports()).toHaveLength(3);
+  });
+
+  test("Antigravity installs named hook groups without changing unrelated or explicitly disabled hooks", async () => {
+    const fixture = gateway();
+    const file = path.join(root, ".gemini", "config", "hooks.json"); mkdirSync(path.dirname(file), { recursive: true });
+    const unrelated = { enabled: true, PostToolUse: [{ matcher: "run_command", hooks: [{ command: "existing-linter" }] }] };
+    writeFileSync(file, JSON.stringify({ linter: unrelated }));
+    const options = { project: fixture.project, topic: "Retry handling", host: fixture.host, token: fixture.token };
+    await memory.install("antigravity", options);
+    const configured = JSON.parse(readFileSync(file, "utf8"));
+    expect(configured.linter).toEqual(unrelated);
+    expect(configured["engram-memory"].SessionStart[0].command).toContain("memory hook antigravity SessionStart");
+    expect(configured["engram-memory"].PreInvocation[0].command).toContain("PreInvocation");
+    expect(configured["engram-memory"].PostToolUse[0]).toMatchObject({ matcher: "*", hooks: [{ type: "command", timeout: 6 }] });
+    const installed = readFileSync(file, "utf8"); await memory.install("antigravity", options);
+    expect(readFileSync(file, "utf8")).toBe(installed);
+    const mixed = JSON.parse(installed);
+    mixed["engram-memory"].PostToolUse[0].hooks.push({ type: "command", command: "keep-my-existing-linter" });
+    writeFileSync(file, JSON.stringify(mixed));
+    const mixedBefore = readFileSync(file, "utf8");
+    await expect(memory.install("antigravity", options)).rejects.toThrow("unrelated Antigravity hook");
+    expect(readFileSync(file, "utf8")).toBe(mixedBefore);
+    writeFileSync(file, JSON.stringify({ linter: unrelated, "engram-memory": { enabled: false } }));
+    const disabled = readFileSync(file, "utf8");
+    await expect(memory.install("antigravity", options)).rejects.toThrow("explicitly disabled");
+    expect(readFileSync(file, "utf8")).toBe(disabled);
+  });
+
+  test("Antigravity app chats use an explicit computer-wide General binding and never borrow a project", async () => {
+    const fixture = gateway();
+    const options = { project: fixture.project, topic: "Private project", host: fixture.host, token: fixture.token };
+    await memory.install("antigravity", options);
+    const input = { conversationId: "general-chat", workspacePaths: [], lastUserInput: "Engram task: Review general context" };
+    expect(await adapters.nativeHook("antigravity", input, "PreInvocation")).toEqual({});
+    expect(fixture.reports()).toHaveLength(0);
+    await memory.install("antigravity", { everywhere: true, host: fixture.host, token: fixture.token });
+    const result = await adapters.nativeHook("antigravity", input, "PreInvocation");
+    expect(result.injectSteps[0].systemMessage.systemMessage).toContain("Engram");
+    expect(fixture.reports()).toHaveLength(1);
+    expect(fixture.reports()[0]).toMatchObject({ harness: "antigravity", taskTitle: "Review general context" });
+  });
   test("real tool results refresh known long-running tasks with one throttled factual receipt", async () => {
     let now = Date.now();
     const fixture = gateway({ now: () => now });

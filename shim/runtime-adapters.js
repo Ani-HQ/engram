@@ -22,6 +22,7 @@ function removeFile(file) { try { fs.unlinkSync(file); } catch (error) { if (err
 function outputFor(normalized, context) {
   if (!context || !normalized.canInject) return {};
   if (normalized.outputShape === 'hookSpecificOutput') return { hookSpecificOutput: { hookEventName: normalized.hookEventName, additionalContext: context } };
+  if (normalized.outputShape === 'injectSteps') return { injectSteps: [{ systemMessage: { systemMessage: context } }] };
   return { [normalized.outputShape]: context };
 }
 
@@ -43,7 +44,12 @@ async function nativeHook(runtime, input, eventName, dependencies = {}) {
     await memory.reportTokenUsage(binding, 'codex', normalized.sessionId, input.transcript_path, normalized.event === 'tool-result' ? 'tool' : 'stop', active.runId, dependencies);
     if (normalized.event === 'tool-result') return {};
   }
-  if (normalized.event === 'stop') return {};
+  if (normalized.event === 'stop') {
+    // A fully idle execution is a turn boundary, never a task outcome. The
+    // next real user turn may admit the same named task again.
+    if (normalized.runtime === 'antigravity' && input.fullyIdle === true) removeFile(path.join(memory.stateRoot(), binding.scope, `admissions-${hash(`${normalized.runtime}\n${normalized.sessionId}`)}.json`));
+    return {};
+  }
   if (normalized.event === 'session-end') {
     if (active.runId) removeFile(activeFile(binding, active.runId));
     removeFile(pendingFile(binding, normalized.runtime, normalized.sessionId));
