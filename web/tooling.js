@@ -12,6 +12,7 @@ const brands = {
 export const agentSources = Object.freeze([
   ['grok-bot', 'Grok Bot'], ['grok', 'Grok'], ['codex', 'Codex'], ['claude-code', 'Claude Code'],
   ['claude', 'Claude'], ['cursor', 'Cursor'], ['chatgpt', 'ChatGPT'], ['gemini-cli', 'Gemini CLI'],
+  ['antigravity', 'Antigravity'],
   ['opencode', 'OpenCode'], ['cline', 'Cline'], ['windsurf', 'Windsurf'], ['goose', 'Goose'],
   ['amp', 'Amp'], ['github-copilot', 'GitHub Copilot'], ['openclaw', 'OpenClaw'],
   ['hermes', 'Hermes Agent'], ['other', 'Custom agent'],

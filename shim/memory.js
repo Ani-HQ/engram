@@ -182,8 +182,8 @@ function bindingCandidates(project, config = readPrivate(configFile(), { version
   });
 }
 
-function bindingFor(project, runtime) {
-  const candidates = bindingCandidates(project);
+function bindingFor(project, runtime, { everywhereOnly = false } = {}) {
+  const candidates = bindingCandidates(project).filter(item => !everywhereOnly || item.everywhere === true);
   const canonical = require('./runtime-contracts').runtimeId;
   // Legacy unlabeled bindings were created for Claude. Only explicitly generic
   // bindings opt into portable use by another runtime. A nearer eligible generic

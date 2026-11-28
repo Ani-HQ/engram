@@ -160,16 +160,19 @@ describe("native hook behavior", () => {
 
   test("Antigravity app chats use an explicit computer-wide General binding and never borrow a project", async () => {
     const fixture = gateway();
-    const options = { project: fixture.project, topic: "Private project", host: fixture.host, token: fixture.token };
+    const options = { project: root, topic: "PRIVATE_HOME_PROJECT", host: fixture.host, token: "fixture-private-home-key" };
     await memory.install("antigravity", options);
-    const input = { conversationId: "general-chat", workspacePaths: [], lastUserInput: "Engram task: Review general context" };
+    const input = { conversationId: "general-chat", workspacePaths: [], lastUserInput: "Review PRIVATE_USER_PROMPT and check saved context without accessing another project." };
     expect(await adapters.nativeHook("antigravity", input, "PreInvocation")).toEqual({});
     expect(fixture.reports()).toHaveLength(0);
     await memory.install("antigravity", { everywhere: true, host: fixture.host, token: fixture.token });
     const result = await adapters.nativeHook("antigravity", input, "PreInvocation");
     expect(result.injectSteps[0].systemMessage.systemMessage).toContain("Engram");
     expect(fixture.reports()).toHaveLength(1);
-    expect(fixture.reports()[0]).toMatchObject({ harness: "antigravity", taskTitle: "Review general context" });
+    expect(fixture.reports()[0]).toMatchObject({ harness: "antigravity", taskTitle: "General" });
+    expect(fixture.calls.filter(call => call.params?.name === "record_action").at(-1).fixtureAuth).toBe(`Bearer ${fixture.token}`);
+    expect(JSON.stringify(fixture.calls)).not.toContain("PRIVATE_USER_PROMPT");
+    expect(JSON.stringify(fixture.reports())).not.toContain("PRIVATE_HOME_PROJECT");
   });
   test("real tool results refresh known long-running tasks with one throttled factual receipt", async () => {
     let now = Date.now();
