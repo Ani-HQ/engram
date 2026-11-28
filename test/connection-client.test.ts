@@ -27,6 +27,15 @@ describe("client-declared connection labels", () => {
     expect(declaredConnectionClient("Codex-compatible client")).toEqual({ label: "Codex-compatible client", harness: null });
     expect(declaredConnectionClient("constructor")).toEqual({ label: "constructor", harness: null });
   });
+  test("keeps Antigravity surfaces under their own product without borrowing Gemini or Codex identity", () => {
+    const aliases = ["Antigravity", "Antigravity App", "Antigravity IDE", "Antigravity CLI"];
+    for (const label of aliases) expect(declaredConnectionClient(label)).toEqual({ label: "Antigravity", harness: "antigravity" });
+    expect(connectionClient(aliases)).toEqual({ state: "identified", label: "Antigravity", harness: "antigravity" });
+    expect(mcpConnectionClients("initialize", { ...modern("Antigravity App"), clientInfo: { name: "Antigravity IDE" } })).toEqual(["Antigravity"]);
+    expect(declaredConnectionClient("Antigravity-compatible client")).toEqual({ label: "Antigravity-compatible client", harness: null });
+    expect(connectionClient(["Antigravity", "Gemini CLI"])).toEqual({ state: "multiple", label: "Multiple clients", harness: null });
+    expect(connectionClient(["Antigravity", "Codex"])).toEqual({ state: "multiple", label: "Multiple clients", harness: null });
+  });
   test("drops generic bridges, malformed names and credentials instead of persisting redacted strings", () => {
     for (const value of [undefined, null, {}, [], 3, "", "client", "connector", "mcp-client", "mcp-client 1.0", "mcp-remote", "mcp proxy", "engram-mcp", "engram-mcp-shim", "python-mcp-client", "fastmcp", "mcp-remote bridge", "https://private.test/client", "private@example.test", "secret\nCodex", "secret\tCodex", "C\u200bodex", "x".repeat(81), "eng_" + "a".repeat(43), "sk-ant-api03-" + "b".repeat(30), "Bearer abc", "<script>evil</script>"]) {
       expect(declaredConnectionClient(value)).toBeNull();

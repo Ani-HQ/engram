@@ -8,7 +8,7 @@ import { hasOauthScope, normalizeToken, type TokenRecord } from "./policies";
 import { BillingError, requireHostedWriteAccess } from "./billing";
 import { actionLedger } from "./actions";
 import { createShowcaseStreamManager } from "./showcase-stream";
-import { publicActivityLedger } from "./public-activity";
+import { PRODUCTS, publicActivityLedger } from "./public-activity";
 import { tokenUsageRow } from "./token-usage";
 import { normalizeProfilePhoto, PROFILE_PHOTO_DATA_PREFIX, showcasePhotoUrl } from "./showcase-photo";
 import { combineTokenUsage, profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
@@ -137,10 +137,17 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   const recent = new Date(queryAt.getTime() - 15 * 60_000).toISOString();
   const sources = resolvedSources ?? await profileSources(db, orgId, profile.kind === "personal" ? "personal" : "team", profile.sourceTeams ?? [], sourceOwnerEmail);
   let ledger: any;
+  let sourceHistory: any;
   for (const source of sources) {
     const part = actionLedger(db, source.orgId, { aggregate: true, agents: source.agents });
     const scoped = db`SELECT ${String(source.orgId) + ":"} || agent AS agent, tool, status, occurred_at, recorded_at, harness FROM (${part}) source_activity`;
     ledger = ledger ? db`${ledger} UNION ALL ${scoped}` : scoped;
+    // Optional source metadata can be omitted on a lifecycle's terminal row.
+    // Read its append-only history without adding it to the logical counts.
+    const sourceScope = source.agents ? db`AND agent = ANY(${source.agents}::text[])` : db``;
+    const history = db`SELECT ${String(source.orgId) + ":"} || agent AS agent, harness, recorded_at, occurred_at
+      FROM action_events WHERE org_id = ${source.orgId} ${sourceScope}`;
+    sourceHistory = sourceHistory ? db`${sourceHistory} UNION ALL ${history}` : history;
   }
   // This query returns aggregates. The optional ledger below passes through a
   // separate closed projection before any event enters a public response.
@@ -163,11 +170,18 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
       GROUP BY 1
     ), categories AS (
       SELECT category, count(*) AS count FROM categorized GROUP BY category
+    ), latest_products AS (
+      -- A connection can correct an old product label without outvoting its
+      -- history. Unidentified receipts never erase its last known product.
+      SELECT DISTINCT ON (agent) agent, lower(harness) AS product
+      FROM (SELECT agent, harness, recorded_at, occurred_at FROM ledger UNION ALL ${sourceHistory}) source_history
+      WHERE lower(harness) = ANY(${Object.keys(PRODUCTS).filter(product => product !== "other")}::text[])
+      ORDER BY agent, recorded_at DESC, occurred_at DESC, lower(harness) COLLATE "C"
     ), agent_products AS (
-      -- Each agent counts once, under the product it reports most often.
-      -- Agent names stay private; only the product key leaves this query.
-      SELECT agent, mode() WITHIN GROUP (ORDER BY lower(harness)) AS product, count(*) AS actions
-      FROM ledger GROUP BY agent
+      -- Source-history rows never change the logical action count.
+      SELECT ledger.agent, latest_products.product, count(*) AS actions
+      FROM ledger LEFT JOIN latest_products ON latest_products.agent = ledger.agent
+      GROUP BY ledger.agent, latest_products.product
     ), working_agent_products AS (
       SELECT DISTINCT ON (agent) agent, lower(harness) AS product
       FROM ledger CROSS JOIN bounds WHERE status = 'running' AND recorded_at >= bounds.recent_cutoff

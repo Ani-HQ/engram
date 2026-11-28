@@ -1,8 +1,33 @@
 import { describe, expect, test } from "bun:test";
-import { devFetch } from "./dev-server";
+import { demoAgentProducts, devFetch } from "./dev-server";
 import { renderAsync } from "@resvg/resvg-js";
 
 const request = (path: string, options?: RequestInit) => devFetch(new Request(`http://localhost:8099${path}`, options));
+
+describe("current public agent product", () => {
+  const receipt = (harness: unknown, recordedAt: string, occurredAt = recordedAt, agent = "private-connection") => ({ agent, harness, recordedAt, occurredAt });
+  test("uses a corrected product without outvoting history or splitting an identity", () => {
+    const old = Array.from({ length: 20 }, () => receipt("cursor", "2026-11-01T12:00:00Z"));
+    const rows = [...old, receipt("GROK-BOT", "2026-11-28T12:00:00Z"),
+      receipt(null, "2026-11-28T12:01:00Z"), receipt("other", "2026-11-28T12:02:00Z"), receipt("private-custom-source", "2026-11-28T12:03:00Z")];
+    const expected = [{ product: "grok-bot", agents: 1, actions: 24 }];
+    expect(demoAgentProducts(rows)).toEqual(expected);
+    expect(demoAgentProducts(rows.reverse())).toEqual(expected);
+    expect(JSON.stringify(demoAgentProducts(rows))).not.toContain("private-");
+    expect(demoAgentProducts([receipt("private-source", "2026-11-28T12:00:00Z"), receipt("constructor", "2026-11-28T12:01:00Z")])).toEqual([{ product: "other", agents: 1, actions: 2 }]);
+    const start = receipt("grok-bot", "2026-11-28T12:00:00Z");
+    const end = receipt(null, "2026-11-28T12:01:00Z");
+    expect(demoAgentProducts([end], [start, end])).toEqual([{ product: "grok-bot", agents: 1, actions: 1 }]);
+  });
+  test("orders by receipt time, then occurrence time, with deterministic known-product ties", () => {
+    expect(demoAgentProducts([receipt("grok-bot", "2026-11-28T12:01:00Z", "2026-11-27T12:00:00Z"), receipt("cursor", "2026-11-28T12:00:00Z", "2026-11-28T12:00:00Z")])).toEqual([{ product: "grok-bot", agents: 1, actions: 2 }]);
+    const sameReceipt = [receipt("cursor", "2026-11-28T12:00:00Z", "2026-11-28T11:00:00Z"), receipt("grok-bot", "2026-11-28T12:00:00Z")];
+    expect(demoAgentProducts(sameReceipt)).toEqual([{ product: "grok-bot", agents: 1, actions: 2 }]);
+    const tied = [receipt("grok-bot", "2026-11-28T12:00:00Z"), receipt("cursor", "2026-11-28T12:00:00Z")];
+    expect(demoAgentProducts(tied)).toEqual([{ product: "cursor", agents: 1, actions: 2 }]);
+    expect(demoAgentProducts(tied.reverse())).toEqual([{ product: "cursor", agents: 1, actions: 2 }]);
+  });
+});
 
 describe("local static branding", () => {
   test("matches public asset MIME and empty HEAD semantics without cross-origin app access", async () => {

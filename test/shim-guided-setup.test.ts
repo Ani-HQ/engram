@@ -37,7 +37,7 @@ function server(status = 200) {
   return { service, calls, host: service.url.origin };
 }
 function configFile(harness: string, f: ReturnType<typeof fixture>) {
-  const paths: Record<string, string> = { claude: '.claude.json', codex: '.codex/config.toml', cursor: '.cursor/mcp.json', gemini: '.gemini/settings.json', copilot: '.copilot/mcp-config.json', opencode: '.config/opencode/opencode.json', openclaw: '.openclaw/openclaw.json', windsurf: '.codeium/windsurf/mcp_config.json' };
+  const paths: Record<string, string> = { claude: '.claude.json', codex: '.codex/config.toml', cursor: '.cursor/mcp.json', gemini: '.gemini/settings.json', copilot: '.copilot/mcp-config.json', opencode: '.config/opencode/opencode.json', openclaw: '.openclaw/openclaw.json', windsurf: '.codeium/windsurf/mcp_config.json', antigravity: '.gemini/config/mcp_config.json' };
   return path.join(f.home, paths[harness]);
 }
 
@@ -45,7 +45,7 @@ describe('one-command project onboarding', () => {
   test('each supported local target installs MCP and memory together without config or Markdown edits', async () => {
     const upstream = server();
     try {
-      for (const harness of ['claude', 'codex', 'cursor', 'gemini', 'copilot', 'opencode', 'openclaw', 'windsurf']) {
+      for (const harness of ['claude', 'codex', 'cursor', 'gemini', 'copilot', 'opencode', 'openclaw', 'windsurf', 'antigravity']) {
         const f = fixture();
         const result = await run(['setup', harness, '--host', upstream.host, '--project', '.', '--token-stdin'], f, {}, secret);
         expect(result.code, result.stderr).toBe(0);
@@ -76,8 +76,28 @@ describe('one-command project onboarding', () => {
           expect(result.stdout).not.toContain('4096 bytes per task through this adapter');
         }
       }
-      expect(upstream.calls).toHaveLength(16);
+      expect(upstream.calls).toHaveLength(18);
       expect(upstream.calls.every(call => call.method === 'tools/list' || call.params?.name === 'whoami')).toBe(true);
+    } finally { upstream.service.stop(true); }
+  });
+
+  test('Antigravity preserves the legacy config symlink and other servers while using its native HTTP format', async () => {
+    const upstream = server(), f = fixture();
+    try {
+      const file = configFile('antigravity', f); mkdirSync(path.dirname(file), { recursive: true });
+      const existing = { mcpServers: { docs: { serverUrl: 'https://docs.example/mcp' } }, customSetting: true };
+      writeFileSync(file, JSON.stringify(existing));
+      const legacy = path.join(f.home, '.gemini/antigravity/mcp_config.json'); mkdirSync(path.dirname(legacy), { recursive: true }); symlinkSync(file, legacy);
+      const result = await run(['setup', 'antigravity', '--host', upstream.host, '--project', '.', '--token-stdin'], f, {}, secret);
+      expect(result.code, result.stderr).toBe(0);
+      const config = JSON.parse(readFileSync(file, 'utf8'));
+      expect(config.mcpServers.docs).toEqual(existing.mcpServers.docs); expect(config.customSetting).toBe(true);
+      expect(config.mcpServers.engram).toEqual({ serverUrl: upstream.host + '/mcp', headers: { Authorization: `Bearer ${secret}` } });
+      expect(realpathSync(legacy)).toBe(file);
+      const hooks = JSON.parse(readFileSync(path.join(f.home, '.gemini/config/hooks.json'), 'utf8'));
+      expect(hooks['engram-memory'].PreInvocation).toHaveLength(1);
+      const backups = readdirSync(path.dirname(file)).filter(name => name.startsWith('mcp_config.json.engram-backup-'));
+      expect(backups).toHaveLength(1); expect(statSync(path.join(path.dirname(file), backups[0])).mode & 0o777).toBe(0o600);
     } finally { upstream.service.stop(true); }
   });
 

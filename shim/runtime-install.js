@@ -100,6 +100,29 @@ function planInstall(runtime, options, helpers) {
     writes.push({ file, kind: 'text', value: content });
   };
   if (runtime === 'codex') hookFile(path.join(home, '.codex', 'hooks.json'), 'nested', contract.events);
+  if (runtime === 'antigravity') {
+    const file = path.join(home, '.gemini', 'config', 'hooks.json');
+    const value = object(readPrivate(file, {}), 'Antigravity hooks');
+    const prior = value['engram-memory'];
+    if (prior !== undefined && (!prior || Array.isArray(prior) || typeof prior !== 'object')) throw new Error('The Antigravity Engram hook must be an object. Existing settings were preserved.');
+    if (prior?.enabled === false) throw new Error('The Antigravity Engram hook is explicitly disabled. Enable it in Antigravity before installing.');
+    const managedHandler = handler => handler && typeof handler === 'object' && !Array.isArray(handler)
+      && Object.keys(handler).every(key => ['type', 'command', 'timeout'].includes(key))
+      && (handler.type === undefined || handler.type === 'command')
+      && typeof handler.command === 'string' && handler.command.includes(' memory hook antigravity ');
+    const managedEntry = entry => entry && typeof entry === 'object' && !Array.isArray(entry)
+      && (Array.isArray(entry.hooks)
+        ? Object.keys(entry).every(key => ['matcher', 'hooks'].includes(key)) && entry.hooks.length > 0 && entry.hooks.every(managedHandler)
+        : managedHandler(entry));
+    if (prior && Object.entries(prior).some(([key, entries]) => key !== 'enabled' && (!contract.events.includes(key) || !Array.isArray(entries) || entries.some(entry => !managedEntry(entry))))) throw new Error('An unrelated Antigravity hook uses the Engram name. Existing settings were preserved.');
+    const definition = {};
+    for (const event of contract.events) {
+      const handler = { type: 'command', command: command(event), timeout: 6 };
+      definition[event] = event === 'PostToolUse' ? [{ matcher: '*', hooks: [handler] }] : [handler];
+    }
+    value['engram-memory'] = definition;
+    writes.push({ file, kind: 'json', value }); settings = file;
+  }
   if (runtime === 'cursor') hookFile(path.join(home, '.cursor', 'hooks.json'), 'flat', contract.events, { version: 1 });
   if (runtime === 'gemini') hookFile(path.join(home, '.gemini', 'settings.json'), 'nested', contract.events);
   if (runtime === 'copilot') hookFile(path.join(options.project, '.github', 'hooks', 'engram-memory.json'), 'copilot', contract.events, { version: 1 });

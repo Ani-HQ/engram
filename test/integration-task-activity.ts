@@ -4,7 +4,7 @@ import { issueToken, authenticateStoredSecret, listTokens, setTokenSource } from
 import { recordAction, listActions } from "../gateway/src/actions";
 import { getActivity, listActivities } from "../gateway/src/activities";
 import { audit } from "../gateway/src/audit";
-import { normalizeToken } from "../gateway/src/policies";
+import { DEFAULT_POLICIES, normalizeToken } from "../gateway/src/policies";
 import { getOrg, withOrg } from "../gateway/src/orgs";
 import { getShowcaseSettings, getPublicActivity, updateShowcaseSettings } from "../gateway/src/showcase";
 import { PROFILE_PRESENTATION_SCHEMA_VERSION, SHOWCASE_SCHEMA_VERSION } from "../gateway/src/showcase-schema";
@@ -91,6 +91,41 @@ export async function checkTaskActivity(db: postgres.Sql): Promise<number> {
     equal((await getPublicActivity(previousProfile.slug, db))?.activity, { enabled: false, events: [] }, "Opting out removes events while preserving published aggregates");
   } finally {
     await updateShowcaseSettings(human, previousProfile, "https://integration.example", db);
+  }
+  checks += await checkCurrentAgentProducts(db);
+  return checks;
+}
+
+// The public product describes a connection's current known source. Its old
+// labels remain append-only history, rather than votes against a correction.
+export async function checkCurrentAgentProducts(db: postgres.Sql): Promise<number> {
+  let checks = 0;
+  const equal = (actual: unknown, expected: unknown, message: string) => { assert.deepEqual(actual, expected, message); checks++; };
+  const orgId = 2101;
+  const actor = normalizeToken({ name: "private-crew-connection", orgId, kind: "token", role: "agent" });
+  await db`INSERT INTO orgs (id, name, slug, kind, brain_db, data_db, home_dir, policies, provisioning_status)
+    VALUES (${orgId}, 'Crew fixture', 'crew-source-fixture', 'team', 'brain_org_2101', 'brain_org_2101', 'org-2101', ${db.json(DEFAULT_POLICIES)}, 'ready')`;
+  try {
+    await db`INSERT INTO action_profiles (org_id, slug, display_name, bio, published, show_tokens)
+      VALUES (${orgId}, 'crew-source-fixture', 'Crew fixture', '', true, false)`;
+    for (let index = 0; index < 6; index++) await recordAction(actor, { tool: "agent.task", summary: "Historical fixture", status: "completed", harness: "cursor", actionKey: `crew-old-${index}`, occurredAt: new Date(Date.now() - 86_400_000).toISOString() }, db);
+    const history = (await db`SELECT id, harness FROM action_events WHERE org_id = ${orgId} ORDER BY id`).map(row => ({ ...row }));
+    equal((await getPublicActivity('crew-source-fixture', db))!.agents, [{ product: 'cursor', label: 'Cursor', agents: 1, actions: 6 }], "The predecessor source has one identity and six logical actions");
+    const task = { tool: "agent.task", summary: "Current source fixture", harness: "grok-bot", actionKey: "crew-corrected-source" };
+    await recordAction(actor, { ...task, status: "running", eventId: "crew-source-start" }, db);
+    await recordAction(actor, { ...task, harness: undefined, status: "completed", eventId: "crew-source-end" }, db);
+    const corrected = (await getPublicActivity('crew-source-fixture', db))!;
+    equal(corrected.agents, [{ product: 'grok-bot', label: 'Grok Bot', agents: 1, actions: 7 }], "A current Grok Bot report corrects a dominant old Cursor label without splitting the agent or double-counting its lifecycle");
+    equal([corrected.stats.activeAgents, corrected.stats.totalActions], [1, 7], "Correcting a product preserves one reporting identity and its all-time logical action count");
+    for (const [index, harness] of [null, "other", "private-custom-source"].entries()) await recordAction(actor, { tool: "agent.task", summary: "Unidentified fixture", status: "completed", harness, actionKey: `crew-unknown-${index}` }, db);
+    const after = (await getPublicActivity('crew-source-fixture', db))!;
+    equal(after.agents, [{ product: 'grok-bot', label: 'Grok Bot', agents: 1, actions: 10 }], "Later untyped, generic and custom reports add actions without erasing the last explicit known product");
+    equal((await db`SELECT id, harness FROM action_events WHERE org_id = ${orgId} AND id = ANY(${history.map(row => row.id)}::text[]) ORDER BY id`).map(row => ({ ...row })), history, "The crew correction never rewrites historical source snapshots");
+    for (const secret of [actor.name, "private-custom-source", "Historical fixture", "Current source fixture", "crew-corrected-source"]) equal(JSON.stringify(after).includes(secret), false, "The public crew reveals only closed product labels and aggregate counts");
+  } finally {
+    await db`DELETE FROM action_events WHERE org_id = ${orgId}`;
+    await db`DELETE FROM action_profiles WHERE org_id = ${orgId}`;
+    await db`DELETE FROM orgs WHERE id = ${orgId}`;
   }
   return checks;
 }

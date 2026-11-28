@@ -364,6 +364,13 @@
       "label": "Google Calendar",
       "source": "https://unpkg.com/simple-icons@16.36.0/icons/googlecalendar.svg",
       "license": "CC0-1.0 (Simple Icons)"
+    },
+    "antigravity": {
+      "file": "antigravity.png",
+      "tone": "color",
+      "label": "Antigravity",
+      "source": "https://antigravity.google/download",
+      "license": "Google trademark; official Antigravity 2.35.2 app icon, no license grant"
     }
   }
 }

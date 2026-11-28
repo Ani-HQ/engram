@@ -185,3 +185,21 @@ SVG mark). Claude and Cursor now also have `claude.svg` and `cursor.svg` here;
 the older files in ../simple-icons/ stay for existing references.
 `catalog-sources.json` still records the hashes of the previous files and needs
 regenerating for the refreshed marks.
+
+## Antigravity: official installed product icon
+
+Retrieved on 28 November 2026 from the official installed **Antigravity App
+2.35.2** (`com.google.antigravity`, signing team `EQHXZ8M8AV`). Product and
+download reference: https://antigravity.google/download . The original 128×128
+PNG payload (`ic07`) was extracted byte-for-byte from
+`Antigravity.app/Contents/Resources/icon.icns`; it was not redrawn, recolored,
+resized or re-encoded. The original app backplate and colors are preserved.
+
+- Source ICNS SHA-256:
+  `3a68b731a558ce48a41bffd24ff48b0ec2f7b344bb78b6151df287f61efc9133`.
+- Vendored `antigravity.png` SHA-256:
+  `33c5e92d0637cf66a19ea13077cb12f0e95291c0f74d0fc4d88bfb3c4d818917`.
+
+Google retains copyright and trademark rights; no open-source license or
+trademark grant is claimed. This local mark identifies Antigravity separately
+from Gemini CLI and does not imply an endorsement or verify a connected client.

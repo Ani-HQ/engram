@@ -16,7 +16,7 @@ export interface PublicActivityEvent {
 
 export const PRODUCTS: Record<string, string> = {
   codex: "Codex", "claude-code": "Claude Code", claude: "Claude", cursor: "Cursor", chatgpt: "ChatGPT",
-  "grok-bot": "Grok Bot", grok: "Grok", "gemini-cli": "Gemini CLI", opencode: "OpenCode", cline: "Cline",
+  "grok-bot": "Grok Bot", grok: "Grok", "gemini-cli": "Gemini CLI", antigravity: "Antigravity", opencode: "OpenCode", cline: "Cline",
   windsurf: "Windsurf", aider: "Aider", goose: "Goose", amp: "Amp", "github-copilot": "GitHub Copilot",
   openclaw: "OpenClaw", hermes: "Hermes", other: "Agent",
 };

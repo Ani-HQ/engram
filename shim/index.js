@@ -270,6 +270,7 @@ function configPathForList(harness) {
   if (harness === 'vscode') return vscodeConfigPath();
   if (harness === 'windsurf') return windsurfConfigPath();
   if (harness === 'gemini') return path.join(homeDir(), '.gemini', 'settings.json');
+  if (harness === 'antigravity') return path.join(homeDir(), '.gemini', 'config', 'mcp_config.json');
   if (harness === 'copilot') return path.join(homeDir(), '.copilot', 'mcp-config.json');
   if (harness === 'opencode') return path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir(), '.config'), 'opencode', 'opencode.json');
   if (harness === 'openclaw') return path.join(homeDir(), '.openclaw', 'openclaw.json');
@@ -283,7 +284,7 @@ function configPathForList(harness) {
 // Guided setup writes native HTTP entries directly: a secret never needs to be
 // passed through a child process's argv, including when Claude Code is absent.
 function configureHarness(harness, endpoint, token) {
-  if (['gemini', 'copilot', 'opencode', 'openclaw'].includes(harness)) {
+  if (['gemini', 'copilot', 'opencode', 'openclaw', 'antigravity'].includes(harness)) {
     const plan = planHarnessConnection(harness, endpoint, token);
     backupAndWrite(plan.file, plan.kind === 'json' ? JSON.stringify(plan.value, null, 2) + '\n' : plan.value);
     console.log(`Configured engram for ${harness} at ${plan.file}`);
@@ -321,6 +322,7 @@ function planHarnessConnection(harness, endpoint, token, priorWrites = []) {
   if (root[key].engram?.enabled === false || root[key].engram?.disabled === true) throw new Error('This Engram connection is explicitly disabled. Setup preserved that choice; enable it through the runtime controls before trying again.');
   if (harness === 'gemini' && (config.mcp?.enabled === false || (Array.isArray(config.mcp?.allowed) && !config.mcp.allowed.includes('engram')) || config.mcp?.excluded?.includes('engram'))) throw new Error('Gemini MCP policy does not allow Engram. Setup preserved that policy.');
   root[key].engram = harness === 'gemini' ? { httpUrl: endpoint, headers: { Authorization: `Bearer ${token}` } }
+    : harness === 'antigravity' ? { serverUrl: endpoint, headers: { Authorization: `Bearer ${token}` } }
     : harness === 'opencode' ? { type: 'remote', url: endpoint, headers: { Authorization: `Bearer ${token}` } }
     : harness === 'openclaw' ? { url: endpoint, transport: 'streamable-http', headers: { Authorization: `Bearer ${token}` } }
     : harness === 'devin' ? { url: endpoint, transport: 'http', headers: { Authorization: `Bearer ${token}` } }
@@ -362,7 +364,7 @@ function readHarnessConnection(harness) {
   if (harness !== 'codex') {
     const config = readJsonObject(file);
     const entry = harness === 'openclaw' ? config.mcp?.servers?.engram : config[mcpServersKey(harness)]?.engram;
-    const host = harness === 'gemini' ? entry?.httpUrl : entry?.url;
+    const host = harness === 'gemini' ? entry?.httpUrl : harness === 'antigravity' ? entry?.serverUrl : entry?.url;
     if (!entry || typeof host !== 'string') throw new Error(`No native Engram connection in ${file}. Run engram-mcp setup ${harness}, or use doctor --host with ENGRAM_TOKEN.`);
     const token = /^Bearer (.+)$/i.exec(entry.headers?.Authorization || '')?.[1];
     return { host, token, authentication: token ? 'bearer' : 'runtime-managed' };

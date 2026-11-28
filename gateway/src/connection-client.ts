@@ -19,6 +19,7 @@ for (const [label, harness, aliases] of [
   ["Grok Bot", "grok-bot", ["grok bot", "grok-bot", "grokbot"]],
   ["Cursor", "cursor", ["cursor"]],
   ["Gemini CLI", "gemini-cli", ["gemini cli", "gemini-cli"]],
+  ["Antigravity", "antigravity", ["antigravity", "antigravity app", "antigravity ide", "antigravity cli"]],
   ["GitHub Copilot", "github-copilot", ["github copilot", "github copilot cli", "github-copilot", "github-copilot-cli"]],
   ["OpenCode", "opencode", ["opencode", "open code"]],
   ["OpenClaw", "openclaw", ["openclaw", "openclaw gateway"]],

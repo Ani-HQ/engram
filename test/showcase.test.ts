@@ -444,13 +444,19 @@ describe("public activity projection", () => {
     expect(query.query).toContain("'list_actions', 'record_action', 'whoami'");
     expect(query.query).toContain("count(*) FILTER (WHERE tool = 'agent.task' AND status = 'completed') AS completed_tasks");
     expect(query.query).toContain("AT TIME ZONE 'UTC'");
-    expect(query.values).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z", "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z"]);
+    expect(query.values.slice(0, 6)).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z", "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z"]);
     expect(query.query).toContain("row_number() OVER");
     expect(query.query).toContain("recorded_at >= bounds.recent_cutoff");
     expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900, workingProducts: [], workingUntil: null });
     // harness is read only to group agents by product; it leaves through the allowlist below.
     for (const privateColumn of ["summary", "resource", "detail", "approach", "run_id", "arg_summary", "task_title", "current_step", "source_label"]) expect(query.query).not.toContain(privateColumn);
-    expect(query.query).toContain("mode() WITHIN GROUP (ORDER BY lower(harness))");
+    expect(query.query).toContain('ORDER BY agent, recorded_at DESC, occurred_at DESC, lower(harness) COLLATE "C"');
+    expect(query.query).toContain("WHERE lower(harness) = ANY(");
+    expect(query.query).toContain("FROM ledger LEFT JOIN latest_products ON latest_products.agent = ledger.agent");
+    const knownProducts = query.values.find(Array.isArray) as string[];
+    expect(knownProducts).toContain("grok-bot");
+    expect(knownProducts).toContain("cursor");
+    for (const unknown of ["other", "private-harness-name", "constructor"]) expect(knownProducts).not.toContain(unknown);
     for (const secret of ["private task", "private-agent", "private.example", "private-method-secret", "secret-run", "email", "published", "org_id"]) {
       if (secret === "email") continue; // "email" is an intentionally broad tool category.
       expect(JSON.stringify(result)).not.toContain(secret);

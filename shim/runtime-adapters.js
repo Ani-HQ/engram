@@ -22,6 +22,7 @@ function removeFile(file) { try { fs.unlinkSync(file); } catch (error) { if (err
 function outputFor(normalized, context) {
   if (!context || !normalized.canInject) return {};
   if (normalized.outputShape === 'hookSpecificOutput') return { hookSpecificOutput: { hookEventName: normalized.hookEventName, additionalContext: context } };
+  if (normalized.outputShape === 'injectSteps') return { injectSteps: [{ systemMessage: { systemMessage: context } }] };
   return { [normalized.outputShape]: context };
 }
 
@@ -31,8 +32,10 @@ async function nativeHook(runtime, input, eventName, dependencies = {}) {
   // A desktop configuration is not an implicit install on a cloud agent host.
   if (normalized.runtime === 'cursor' && input.is_background_agent === true) return {};
   const contract = runtimeCapabilities(normalized.runtime);
+  const generalChat = normalized.runtime === 'antigravity' && Array.isArray(input.workspacePaths) && input.workspacePaths.length === 0;
   let binding;
-  try { binding = dependencies.binding || memory.bindingFor(normalized.cwd, normalized.runtime); } catch { return {}; }
+  try { binding = dependencies.binding || memory.bindingFor(normalized.cwd, normalized.runtime, { everywhereOnly: generalChat }); } catch { return {}; }
+  if (generalChat && binding.everywhere !== true) return {};
   const file = sessionFile(binding, normalized.sessionId, normalized.runtime);
   const active = readPrivate(file, {});
   if (normalized.event === 'tool-result') await memory.reportTaskHeartbeat(binding, active.runId, dependencies);
@@ -43,7 +46,12 @@ async function nativeHook(runtime, input, eventName, dependencies = {}) {
     await memory.reportTokenUsage(binding, 'codex', normalized.sessionId, input.transcript_path, normalized.event === 'tool-result' ? 'tool' : 'stop', active.runId, dependencies);
     if (normalized.event === 'tool-result') return {};
   }
-  if (normalized.event === 'stop') return {};
+  if (normalized.event === 'stop') {
+    // A fully idle execution is a turn boundary, never a task outcome. The
+    // next real user turn may admit the same named task again.
+    if (normalized.runtime === 'antigravity' && input.fullyIdle === true) removeFile(path.join(memory.stateRoot(), binding.scope, `admissions-${hash(`${normalized.runtime}\n${normalized.sessionId}`)}.json`));
+    return {};
+  }
   if (normalized.event === 'session-end') {
     if (active.runId) removeFile(activeFile(binding, active.runId));
     removeFile(pendingFile(binding, normalized.runtime, normalized.sessionId));

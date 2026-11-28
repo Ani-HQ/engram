@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const HOSTED_URL = 'https://engram.ani.computer';
-const HARNESSES = ['claude', 'codex', 'cursor', 'vscode', 'gemini', 'copilot', 'opencode', 'openclaw', 'windsurf'];
-const LABELS = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', vscode: 'VS Code', gemini: 'Gemini CLI', copilot: 'GitHub Copilot CLI', opencode: 'OpenCode', openclaw: 'OpenClaw Gateway', windsurf: 'Windsurf' };
+const HARNESSES = ['claude', 'codex', 'cursor', 'vscode', 'gemini', 'copilot', 'opencode', 'openclaw', 'windsurf', 'antigravity'];
+const LABELS = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', vscode: 'VS Code', gemini: 'Gemini CLI', copilot: 'GitHub Copilot CLI', opencode: 'OpenCode', openclaw: 'OpenClaw Gateway', windsurf: 'Windsurf', antigravity: 'Antigravity' };
 const TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 256_000;
 

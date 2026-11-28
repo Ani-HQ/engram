@@ -16,6 +16,21 @@ describe("closed public activity projection", () => {
     expect(publicActivityEvents([row], { ...options, key: "different-server-key" })[0].id).not.toBe(event.id);
   });
 
+  test("publishes Antigravity as its own fixed product while private aliases and lookalikes remain excluded", () => {
+    const source = { ...row, harness: "antigravity", source_label: "Private Antigravity machine", tool: "agent.task", resource: null };
+    const [event] = publicActivityEvents([source], options);
+    expect(event.agent).toEqual({ product: "antigravity", label: "Antigravity" });
+    expect(JSON.stringify(event)).not.toContain("Private Antigravity machine");
+    for (const harness of ["antigravity-compatible", "antigravity-private-machine"]) {
+      expect(publicActivityEvents([{ ...source, harness, source_label: "Antigravity" }], options)[0].agent).toEqual({ product: "other", label: "Agent" });
+    }
+    const profile = { slug: "public-page", displayName: "Ada", bio: "", published: true, showActivity: true };
+    const snapshot = publicActivitySnapshot(profile, { products: [{ product: "antigravity", agents: 1, actions: 7 }], working_products: [{ product: "antigravity", agents: 1 }] }, now, { rows: [source], scope: options.scope, key: options.key, tokens: { products: [{ product: "antigravity", tokens: 12 }] } });
+    expect(snapshot.agents).toEqual([{ product: "antigravity", label: "Antigravity", agents: 1, actions: 7 }]);
+    expect(snapshot.live.workingProducts).toEqual([{ product: "antigravity", label: "Antigravity", agents: 1 }]);
+    expect(snapshot.tokens.agents).toEqual([{ product: "antigravity", label: "Antigravity", tokens: 12 }]);
+  });
+
   test("unknown products and provider lookalikes stay generic without inheriting private labels", () => {
     for (const resource of ["https://github.com.evil.example/private-repo", "https://github-example.com/private-repo", "mcp://github-lookalike/private-repo"]) {
       const [event] = publicActivityEvents([{ ...row, harness: "private-agent-name", source_label: "GitHub", resource }], options);

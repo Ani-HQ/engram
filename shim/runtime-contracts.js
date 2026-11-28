@@ -1,8 +1,12 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+const os = require('node:os');
+
 const POSIX = ['darwin', 'linux'];
 const common = { platforms: POSIX, verifiedDocsAt: '2026-10-26', versionConstraint: 'Requires the hook/plugin API in the linked documentation; installed runtime version is not automatically certified.', readPropagation: 'Task metadata covers native bridge reads and explicitly opted-in stdio; direct native HTTP MCP calls remain response-scoped.' };
 const RUNTIMES = {
+  antigravity: { ...common, id: 'antigravity', label: 'Antigravity', kind: 'command-hooks', events: ['SessionStart', 'PreInvocation', 'PostToolUse', 'Stop'], injectionEvents: ['SessionStart', 'PreInvocation'], reportingOnly: false, installable: true, verifiedDocsAt: '2026-11-28', docs: ['https://antigravity.google/docs/mcp', 'https://antigravity.google/docs/hooks'], limits: ['Uses the shared ~/.gemini/config MCP and named hook configuration for App, IDE and CLI.', 'PreInvocation may repeat for one user prompt; an existing task is retained until explicitly ended.', 'Only actual tool results refresh a known running task. Stop never proves completion.', 'Token usage collection is not supported; transcripts are never read by this adapter.'] },
   claude: { ...common, id: 'claude', label: 'Claude Code', kind: 'command-hooks', events: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'], injectionEvents: ['SessionStart', 'UserPromptSubmit'], reportingOnly: false, installable: true, docs: ['https://code.claude.com/docs/en/hooks'], limits: ['First substantive prompt/session heuristic; later tasks need explicit names or known task-end.', 'Stop never proves task completion.'] },
   codex: { ...common, id: 'codex', label: 'Codex desktop / CLI', kind: 'command-hooks', events: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd'], injectionEvents: ['SessionStart', 'UserPromptSubmit'], reportingOnly: false, installable: true, docs: ['https://learn.chatgpt.com/docs/hooks'], limits: ['Command hooks require local orchestration and execution; Work Cloud orchestration does not load these local hooks.', 'Review and trust the exact hook definitions through /hooks; disabled features or managed-only policy remain authoritative.', 'Root sessions and subagent sessions need separate stable task identities.'] },
   cursor: { ...common, id: 'cursor', label: 'Cursor desktop', kind: 'command-hooks', events: ['sessionStart', 'beforeSubmitPrompt', 'postToolUse', 'stop', 'sessionEnd'], injectionEvents: ['sessionStart', 'postToolUse'], reportingOnly: false, installable: true, docs: ['https://cursor.com/docs/hooks'], limits: ['Desktop adapter only; cloud hooks and local home configuration differ.', 'beforeSubmitPrompt cannot inject context; late task context waits for postToolUse.', 'sessionStart is fire-and-forget; its context is repeated once on the first postToolUse, then forgotten.'] },
@@ -31,6 +35,7 @@ function normalizeRuntimeEvent(value, input, eventName) {
   if (!contract || !input || typeof input !== 'object') return null;
   const hook = String(eventName || input.hook_event_name || input.agent_action_name || '');
   const maps = {
+    antigravity: { SessionStart: 'startup', PreInvocation: 'prompt', PostToolUse: 'tool-result', Stop: 'stop' },
     codex: { SessionStart: 'startup', UserPromptSubmit: 'prompt', PostToolUse: 'tool-result', Stop: 'stop', SessionEnd: 'session-end' },
     cursor: { sessionStart: 'startup', beforeSubmitPrompt: 'prompt', postToolUse: 'tool-result', stop: 'stop', sessionEnd: 'session-end' },
     gemini: { SessionStart: 'startup', BeforeAgent: 'prompt', AfterAgent: 'stop', SessionEnd: 'session-end' },
@@ -44,17 +49,23 @@ function normalizeRuntimeEvent(value, input, eventName) {
   };
   const event = maps[runtime]?.[hook];
   if (!event) return null;
-  const sessionId = input.session_id || input.sessionId || input.sessionID || input.sessionKey || input.conversation_id || input.trajectory_id;
+  const sessionId = runtime === 'antigravity' ? input.conversationId : input.session_id || input.sessionId || input.sessionID || input.sessionKey || input.conversation_id || input.trajectory_id;
   // Devin documents DEVIN_PROJECT_DIR for hooks but no cwd field on stdin.
-  const cwd = input.cwd || input.workspaceDir || input.directory || input.workspace_roots?.[0] || (runtime === 'devin' ? process.env.DEVIN_PROJECT_DIR || process.cwd() : runtime === 'windsurf' ? process.cwd() : undefined);
+  // A valid empty Antigravity workspace list is an ordinary app chat. Resolve
+  // only its computer-wide General binding; never borrow a different project.
+  const cwd = runtime === 'antigravity' ? (Array.isArray(input.workspacePaths) ? (input.workspacePaths.length ? input.workspacePaths[0] : process.env.HOME || os.homedir()) : undefined) : input.cwd || input.workspaceDir || input.directory || input.workspace_roots?.[0] || (runtime === 'devin' ? process.env.DEVIN_PROJECT_DIR || process.cwd() : runtime === 'windsurf' ? process.cwd() : undefined);
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || typeof cwd !== 'string' || !cwd) return null;
   // Hermes shell hooks carry event arguments under `extra`.
   const extra = runtime === 'hermes' && input.extra && typeof input.extra === 'object' ? input.extra : {};
-  const prompt = input.prompt || input.initialPrompt || input.initial_prompt || input.tool_info?.user_prompt || extra.user_message || '';
+  const prompt = runtime === 'antigravity' ? input.lastUserInput || '' : input.prompt || input.initialPrompt || input.initial_prompt || input.tool_info?.user_prompt || extra.user_message || '';
   if (typeof prompt !== 'string') return null;
   const canInject = contract.injectionEvents.includes(hook) || (runtime === 'copilot' && ['SessionStart', 'PostToolUse'].includes(hook));
-  const outputShape = !canInject ? 'none' : runtime === 'cursor' ? 'additional_context' : runtime === 'copilot' ? 'additionalContext' : runtime === 'openclaw' ? 'prependContext' : ['hermes', 'amp'].includes(runtime) ? 'context' : runtime === 'opencode' ? 'text-part' : 'hookSpecificOutput';
-  const admissionId = input.currentUserMessageId || input.messageID || input.turn_id || extra.turn_id || (runtime === 'cursor' ? input.generation_id : runtime === 'windsurf' ? input.execution_id : runtime === 'devin' ? input.prompt_id : undefined);
+  const outputShape = !canInject ? 'none' : runtime === 'antigravity' ? 'injectSteps' : runtime === 'cursor' ? 'additional_context' : runtime === 'copilot' ? 'additionalContext' : runtime === 'openclaw' ? 'prependContext' : ['hermes', 'amp'].includes(runtime) ? 'context' : runtime === 'opencode' ? 'text-part' : 'hookSpecificOutput';
+  // PreInvocation repeats per model step. Persist only a hash so repeated
+  // steps cannot reopen a completed task or retain the full user prompt.
+  const admissionId = runtime === 'antigravity' && event === 'prompt' && prompt
+    ? createHash('sha256').update(prompt).digest('hex')
+    : input.currentUserMessageId || input.messageID || input.turn_id || extra.turn_id || (runtime === 'cursor' ? input.generation_id : runtime === 'windsurf' ? input.execution_id : runtime === 'devin' ? input.prompt_id : undefined);
   // Runtimes without an injectable session start get the startup guide once, on the first turn.
   const firstTurn = contract.startupOnFirstPrompt === true && (input.firstTurn === true || extra.is_first_turn === true);
   return { runtime, event, hookEventName: hook, sessionId, cwd, prompt: prompt.slice(0, 8000), canInject, outputShape, ...(firstTurn ? { firstTurn } : {}), ...(typeof admissionId === 'string' && admissionId.length <= 200 ? { admissionId } : {}) };
