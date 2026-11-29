@@ -7,6 +7,14 @@ const options = { enabled: true, scope: "tenant-7:public-page", key: "server-onl
 const row = { id: "private-action-id", agent: "private-owner@example.com", action_key: "private-logical-key", tool: "github.create_pull_request", resource: "https://github.com/private-org/private-repo/pull/42?token=private-token", status: "running", evidence: "reported", recorded_at: "2026-10-25T11:59:00Z", harness: "codex", source_label: "Private agent alias", summary: "Secret task title", task_title: "Secret repository", current_step: "Secret branch", outcome: "Secret results", detail: "Secret transcript", run_id: "private-run" };
 
 describe("closed public activity projection", () => {
+  test("publishes canonical Hermes and OpenClaw products from explicit aliases without private labels", () => {
+    for (const [harness, product, label] of [["hermes-agent", "hermes", "Hermes"], ["Hermes Agent", "hermes", "Hermes"], ["hermes_agent", "hermes", "Hermes"], ["open-claw", "openclaw", "OpenClaw"], ["OpenClaw Gateway", "openclaw", "OpenClaw"]]) {
+      const [event] = publicActivityEvents([{ ...row, harness, source_label: "Fleet private worker" }], options);
+      expect(event.agent).toEqual({ product, label });
+      expect(JSON.stringify(event)).not.toContain("Fleet private worker");
+    }
+    for (const harness of ["fleet-vm-new", "hermes-agent-compatible", "openclaw-mcp-proxy", "nous-hermes"]) expect(publicActivityEvents([{ ...row, harness, source_label: "Hermes Agent" }], options)[0].agent).toEqual({ product: "other", label: "Agent" });
+  });
   test("publishes only fixed labels and opaque scoped identities, never source descriptions or resources", () => {
     const [event] = publicActivityEvents([row], options);
     expect(event).toEqual({ id: expect.stringMatching(/^[a-f0-9]{32}$/), agent: { product: "codex", label: "Codex" }, service: "github", action: "Creating a pull request", description: "The operation is shown without private resource names or contents.", status: "running", evidence: "reported", updatedAt: "2026-10-25T11:59:00.000Z" });

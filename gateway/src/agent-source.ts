@@ -12,6 +12,8 @@ export function parseReportedSource(harness: unknown, sourceLabel: unknown): { h
   let id: string | null = null, label: string | null = null;
   if (harness !== undefined && harness !== null) {
     if (typeof harness !== "string") throw new Error("harness must be a source identifier");
+    // Storage identifiers also participate in immutable event fingerprints.
+    // Product aliases are normalized only when projecting or displaying them.
     const value = harness.trim().toLowerCase();
     if (value && !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(value)) throw new Error("harness must be a source identifier of at most 80 characters");
     if (redactSecrets(value) !== value) throw new Error("harness must not contain credentials");

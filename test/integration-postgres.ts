@@ -498,6 +498,8 @@ try {
 
   const { checkConnections } = await import("./integration-connections");
   checks += await checkConnections(sql);
+  const { checkConnectedProducts } = await import("./integration-connected-products");
+  checks += await checkConnectedProducts(sql);
   const { checkConnectionClients } = await import("./integration-connection-clients");
   checks += await checkConnectionClients(sql);
   const { checkMemoryUsage } = await import("./integration-memory-usage");

@@ -38,7 +38,7 @@ function fakeGateway() {
     async fetch(request) {
       const message = await request.json() as any;
       const args = message.params?.arguments || {};
-      if (message.params?.name !== "checkpoint_task") return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id: "action", status: "running", evidence: "reported" }) }] } });
+      if (message.params?.name !== "checkpoint_task") return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: JSON.stringify(message.params?.name === "recall" ? { results: [] } : { ok: true, id: "action", status: "running", evidence: "reported" }) }] } });
       calls.push(args);
       if (mode.down) return new Response("unavailable", { status: 503 });
       if (mode.denied) return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "denied: checkpoint_task is not allowed for this token" }], isError: true } });
@@ -133,6 +133,58 @@ describe("checkpoint bridge queue", () => {
     expect(recovered.receipt.revision).toBe(3);
     const state = JSON.parse(readFileSync(path.join(root, "state", "engram-mcp", "memory", gateway.binding.scope, `${first.runId}.json`), "utf8"));
     expect(state.checkpoints.pending).toEqual([]);
+  });
+
+  test("hook deadlines retain exact queued checkpoints while explicit saves keep 15 seconds", async () => {
+    const gateway = fakeGateway(), adapters = require("../shim/runtime-adapters.js");
+    const base = { session_id: "cursor-bounded-queue", cwd: gateway.binding.project };
+    await adapters.nativeHook("cursor", { ...base, prompt: "Engram task: Review the known fixture task" }, "beforeSubmitPrompt", { binding: gateway.binding });
+    const runId = JSON.parse(readFileSync(memory.internals.sessionFile(gateway.binding, base.session_id, "cursor"), "utf8")).runId;
+    await memory.lifecycle("checkpoint", { runId, record: record("one") }, { binding: gateway.binding });
+    gateway.mode.down = true;
+    await memory.lifecycle("checkpoint", { runId, record: record("two") }, { binding: gateway.binding });
+    await memory.lifecycle("checkpoint", { runId, record: record("three") }, { binding: gateway.binding });
+    const stateFile = path.join(memory.stateRoot(), gateway.binding.scope, `${runId}.json`);
+    const readState = () => JSON.parse(readFileSync(stateFile, "utf8"));
+    const queued = readState().checkpoints.pending;
+    expect(queued).toHaveLength(2);
+    expect(queued[1]).toMatchObject({ sent: false, attempts: 0 });
+    let expiredRequests = 0;
+    const mustNotSend = async () => { expiredRequests++; throw new Error("Expired hooks must not send"); };
+    await memory.lifecycle("no-change", { runId }, { binding: gateway.binding, fetchImpl: mustNotSend, deadlineAt: Date.now() - 1 });
+    expect(readState().checkpoints.pending).toEqual(queued);
+    // If time expires after persistence but before fetch, undo the attempted
+    // send bookkeeping without changing the already bound request body.
+    const actualNow = Date.now, clock = actualNow(); let ticks = 0;
+    Date.now = () => ++ticks === 1 ? clock : clock + 100;
+    try { await memory.lifecycle("no-change", { runId }, { binding: gateway.binding, fetchImpl: mustNotSend, deadlineAt: clock + 50 }); }
+    finally { Date.now = actualNow; }
+    expect(expiredRequests).toBe(0);
+    expect(readState().checkpoints.pending).toEqual(queued);
+    const attempted: any[] = [];
+    const delayed = async (_url: string, init: any) => {
+      attempted.push(JSON.parse(init.body));
+      return await new Promise<Response>((_resolve, reject) => {
+        if (init.signal.aborted) reject(init.signal.reason);
+        else init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      });
+    };
+    const start = Date.now();
+    expect(await adapters.nativeHook("cursor", base, "postToolUse", { binding: gateway.binding, fetchImpl: delayed, deadlineAt: start + 80 })).toEqual({});
+    expect(Date.now() - start).toBeLessThan(400);
+    expect(attempted).toHaveLength(1);
+    expect(attempted[0].params.name).toBe("checkpoint_task");
+    expect(attempted[0].params.arguments).toEqual(queued[0].args);
+    const after = readState();
+    expect(after.checkpoints.pending[0]).toEqual({ ...queued[0], attempts: queued[0].attempts + 1 });
+    expect(after.checkpoints.pending[1]).toEqual(queued[1]);
+    gateway.mode.down = false;
+    const deadlines: number[] = [], originalTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = function(ms: number) { deadlines.push(ms); return originalTimeout.call(AbortSignal, ms); };
+    try { expect((await memory.lifecycle("checkpoint", { runId, record: record("four") }, { binding: gateway.binding })).ok).toBe(true); }
+    finally { AbortSignal.timeout = originalTimeout; }
+    expect(deadlines).toEqual([15000, 15000]);
+    expect(readState().checkpoints.pending).toEqual([]);
   });
 
   test("another agent's newer save stops the queue instead of overwriting it", async () => {

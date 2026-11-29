@@ -218,6 +218,31 @@ describe("action delivery identity", () => {
 });
 
 describe("explicit task context and source metadata", () => {
+  test("identical legacy alias reports replay their predeployment fingerprint and original receipt", async () => {
+    for (const harness of ["hermes-agent", "hermes_agent", "open-claw", "open_claw"]) {
+      const raw = { tool: "files.write", summary: "Legacy source report", status: "running", actionKey: "legacy-source:1", eventId: `legacy-event:${harness}`, harness, sourceLabel: "Legacy worker" };
+      // Construct the old payload independently of today's parser/fingerprint.
+      // A canonicalized alias would change these original stored bytes.
+      const fingerprint = createHash("sha256").update(JSON.stringify({
+        tool: "files.write", summary: "Legacy source report", resource: null, status: "running", runId: null, detail: null,
+        actionKey: "legacy-source:1", occurredAt: null, harness, sourceLabel: "Legacy worker",
+      })).digest("hex");
+      const stored = { id: "legacy-source-receipt", agent: writer.name, tool: raw.tool, summary: raw.summary, status: raw.status, evidence: "reported", resource: null, run_id: null, detail: null, action_key: raw.actionKey, event_id: raw.eventId, occurred_at: now, recorded_at: now, harness, source_label: raw.sourceLabel, source_kind: "reported", payload_fingerprint: fingerprint };
+      const calls: { query: string; values: any[] }[] = [];
+      const db = ((parts: TemplateStringsArray, ...values: any[]) => {
+        const query = parts.join("?"); calls.push({ query, values });
+        return Promise.resolve(query.includes("AND event_id =") ? [stored] : []);
+      }) as unknown as postgres.Sql;
+      db.begin = (async (callback: (transaction: postgres.Sql) => unknown) => callback(db)) as any;
+      const result = await recordAction(writer, raw, db);
+      expect(result.action).toMatchObject({ id: stored.id, agent: writer.name, harness, sourceLabel: "Legacy worker", sourceKind: "reported", recordedAt: now.toISOString() });
+      expect(calls.find(call => call.query.includes("AND event_id ="))!.values).toEqual([writer.orgId, writer.name, raw.eventId]);
+      expect(calls.some(call => call.query.includes("INSERT INTO action_events"))).toBe(false);
+      await expect(recordAction(writer, { ...raw, summary: "Changed payload" }, db)).rejects.toMatchObject({ status: 409 });
+      expect(calls.some(call => call.query.includes("INSERT INTO action_events"))).toBe(false);
+    }
+  });
+
   test("bounds and redacts task fields without accepting claimed verification or models", () => {
     for (const [field, value] of [["taskTitle", "x".repeat(301)], ["outcome", "x".repeat(2001)], ["currentStep", "x".repeat(501)], ["taskTitle", []], ["harness", "https://example.com/logo.svg"], ["harness", "x".repeat(81)], ["sourceLabel", "x".repeat(101)], ["sourceLabel", "bad\nlabel"], ["sourceKind", "registered"], ["model", "verified-model"]]) {
       expect(() => parseActionInput({ tool: "files.write", summary: "Updated", [String(field)]: value }, now)).toThrow(ActionError);
@@ -239,5 +264,21 @@ describe("explicit task context and source metadata", () => {
     expect(result.action).toMatchObject({ agent: writer.name, taskTitle: "Publish release", outcome: "Release notes saved", currentStep: null, harness: "codex", sourceLabel: null, sourceKind: "registered" });
     const reported = await recordAction(writer, { tool: "files.read", summary: "Reading", status: "running", currentStep: "Inspecting the manifest", harness: "grok-bot", sourceLabel: "Reviewer" }, store.db);
     expect(reported.action).toMatchObject({ agent: writer.name, currentStep: "Inspecting the manifest", harness: "grok-bot", sourceLabel: "Reviewer", sourceKind: "reported" });
+  });
+
+  test("a generic shared registration permits only a known reported product refinement", async () => {
+    const registered = normalizeToken({ ...writer, source: { harness: "other", label: "Shared connection", kind: "registered" } });
+    for (const [harness, expectedHarness, label, kind] of [
+      ["open-claw", "open-claw", "Caller label", "reported"],
+      ["hermes_agent", "hermes_agent", "Caller label", "reported"],
+      [undefined, "other", "Shared connection", "registered"],
+      ["other", "other", "Shared connection", "registered"],
+      ["custom-private-runtime", "other", "Shared connection", "registered"],
+    ]) {
+      const store = database();
+      const result = await recordAction(registered, { tool: "agent.task", summary: "An actual supplied report", harness, sourceLabel: "Caller label" }, store.db);
+      expect(result.action).toMatchObject({ agent: writer.name, harness: expectedHarness, sourceLabel: label, sourceKind: kind, evidence: "reported" });
+      expect(store.calls.find(call => call.query.includes("INSERT INTO action_events"))!.values[1]).toBe(writer.orgId);
+    }
   });
 });

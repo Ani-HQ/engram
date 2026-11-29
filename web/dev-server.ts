@@ -18,6 +18,7 @@ import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseInput, publicActivi
 import { normalizeProfilePhoto, normalizeSquarePng, showcasePhotoUrl } from "../gateway/src/showcase-photo";
 import { Resvg } from "@resvg/resvg-js";
 import { PRODUCTS } from "../gateway/src/public-activity";
+import { connectedProductList } from "../gateway/src/connected-products";
 
 // The standalone demo uses parser code only. Its in-memory handlers never call
 // database/provider operations, and a local preview cannot inherit hosted DB
@@ -826,6 +827,14 @@ function demoProfileRows(profile: ShowcaseProfile, workspaceId: number, history 
 function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.org.id, preview = false) {
   const rows = demoProfileRows(profile, workspaceId).filter((row: any) => !["list_actions", "record_action", "whoami"].includes(row.tool));
   const now = new Date();
+  // Same authorization/ownership boundary as the fixture activity sources, but
+  // based on connection metadata rather than historical action participants.
+  const connections = [workspaceId, ...(profile.sourceTeams || [])].flatMap(id => demoConnections(id, now).connections
+    .filter(connection => connection.status === "authorized" && !connection.archivedAt && (id === workspaceId || connection.agent !== "fleet-vm"))
+    .map(connection => ({ kind: connection.kind, agent: connection.agent, harness: connection.harness,
+      clientNames: connection.client?.harness ? [connection.client.label] : [], clientName: connection.client?.label,
+      reportedProducts: workspaceActions(id).filter(row => row.agent === connection.agent).sort((a, b) => b.recordedAt.localeCompare(a.recordedAt)).map(row => row.harness) })));
+  const connectedProducts = connectedProductList(connections);
   const cutoff = now.getTime() - 15 * 60_000;
   const recent = (row: any) => new Date(row.recordedAt).getTime() >= cutoff;
   const days = new Map<string, number>();
@@ -856,7 +865,7 @@ function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.or
     daily: [...days].map(([date, count]) => ({ date, count })),
     tools: [...categories].map(([category, count]) => ({ category, count })),
     products: demoAgentProducts(rows, demoProfileRows(profile, workspaceId, true)),
-  }, now, { rows: rows.map((row: any) => ({ id: row.id, agent: row.agent, action_key: row.actionKey, tool: row.tool, resource: row.resource, status: row.status, evidence: row.evidence, recorded_at: row.recordedAt, harness: row.harness })), scope: `demo:${workspaceId}:${profile.slug}`, key: "local-preview-public-activity-key", preview, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, showcasePhotos.get(workspaceId)?.digest) });
+  }, now, { rows: rows.map((row: any) => ({ id: row.id, agent: row.agent, action_key: row.actionKey, tool: row.tool, resource: row.resource, status: row.status, evidence: row.evidence, recorded_at: row.recordedAt, harness: row.harness })), scope: `demo:${workspaceId}:${profile.slug}`, key: "local-preview-public-activity-key", preview, connectedProducts, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, showcasePhotos.get(workspaceId)?.digest) });
 }
 
 function demoCardOptions(activity: { profile: { slug: string } }, url: URL) {

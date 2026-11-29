@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { loadingState, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText } from './design-system.js';
+import { loadingState, logoList, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText } from './design-system.js';
 
 class Element {
   attrs: Record<string, string> = {};
@@ -22,6 +22,23 @@ const hasClass = (node: Element, value: string) => node.attrs.class?.split(' ').
 const original = globalThis.document;
 beforeEach(() => Object.assign(globalThis, { document: { createElement: (tag: string) => new Element(tag), createElementNS: (_: string, tag: string) => new Element(tag) } }));
 afterEach(() => Object.assign(globalThis, { document: original }));
+
+describe('borderless product lists', () => {
+  test('compact marks keep accessible names without motion or interactive controls', () => {
+    const mark = new Element('svg');
+    const list = logoList([{ key: 'codex', label: 'Codex', mark }], { label: 'Connected agents', variant: 'marks' }) as Element;
+    expect(list.attrs).toMatchObject({ class: 'ds-logo-list', role: 'list', 'aria-label': 'Connected agents', 'data-variant': 'marks' });
+    expect(list.children[0].attrs).toMatchObject({ title: 'Codex', 'data-logo-key': 'codex' });
+    expect(list.children[0].children[0].attrs['aria-hidden']).toBe('true');
+    expect(list.children[0].children[0].children[0]).toBe(mark);
+    expect(list.children[0].children[1].attrs.class).toBe('ds-sr-only');
+    expect(list.textContent).toBe('Codex');
+    expect(all(list).some(element => ['button', 'a', 'animate'].includes(element.tag) || element.attrs.tabindex)).toBe(false);
+    const named = logoList([{ label: 'Plain product', mark: new Element('svg') }]) as Element;
+    expect(named.children[0].children[1].attrs.class).toBe('ds-logo-list-name');
+    expect((logoList() as Element).children).toHaveLength(0);
+  });
+});
 
 describe('human profile images', () => {
   const publicPhoto = `/api/public/activity/alex-jane/photo.png?v=${'a'.repeat(64)}`;

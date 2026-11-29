@@ -70,6 +70,8 @@
 .profile-flex-stat { --ds-stat-hero-size: clamp(1.75rem, 3vw, 2.5rem); padding-top: var(--ds-space-4); border-top: 1px solid var(--ds-hairline-strong); }
 .profile-flex-stat .ds-stat-hero-head { order: 2; }
 .profile-flex-stat .ds-stat-hero-value { order: 1; }
+.profile-connected-products { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2) var(--ds-space-3); min-width: 0; max-width: 100%; }
+.profile-connected-products[hidden] { display: none; }
 
 /* Token burn */
 .profile-token-body { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--ds-space-8); }

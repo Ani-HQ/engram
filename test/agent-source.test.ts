@@ -25,6 +25,11 @@ describe("connection source registration",()=>{
     expect(parseReportedSource(" future-agent ","Laptop")).toEqual({harness:"future-agent",sourceLabel:"Laptop"});
     for(const value of ["https://example.com/icon", "with spaces", [], "x".repeat(81)]) expect(()=>parseReportedSource(value,null)).toThrow();
   });
+  test("preserves validated source identifiers for historical storage and retry fingerprints",()=>{
+    for(const harness of ["hermes-agent", "hermes_agent", "hermesagent", "open-claw", "open_claw", "openclaw-gateway", "openclaw_gateway"]) expect(parseReportedSource(` ${harness.toUpperCase()} `,"Fleet worker")).toEqual({harness,sourceLabel:"Fleet worker"});
+    for(const harness of ["Hermes Agent", "Open Claw", "OpenClaw Gateway"]) expect(()=>parseReportedSource(harness,"Fleet worker")).toThrow();
+    expect(parseReportedSource("hermes-agent-compatible","Hermes Agent")).toEqual({harness:"hermes-agent-compatible",sourceLabel:"Hermes Agent"});
+  });
   test("persists source separately from credential identity, permissions and live membership",async()=>{
     const {db,calls}=database();
     await issueToken(7,"release-agent",false,null,db,{harness:"grok-bot",label:"Release reviewer"});

@@ -214,6 +214,82 @@ describe("native hook behavior", () => {
     expect(JSON.stringify(fixture.calls)).not.toContain("DO_NOT_SEND");
   });
 
+  test("text-only follow-ups refresh a known Claude run without naming work or disclosing the message", async () => {
+    let now = Date.now();
+    const fixture = gateway({ now: () => now });
+    const deps = { binding: fixture.binding, now: () => now };
+    const base = { session_id: "text-only-claude", cwd: fixture.project };
+    const hook = (name: string, extra: any = {}, dependencies: any = deps) => memory.claudeHook({ ...base, hook_event_name: name, ...extra }, dependencies);
+    await hook("UserPromptSubmit", { prompt: "Engram task: Review the known fixture task" });
+    const runId = fixture.reports()[0].runId;
+    now += 16 * 60_000;
+    await hook("UserPromptSubmit", { prompt: "Explain PRIVATE_FOLLOWUP" });
+    expect(fixture.reports()).toHaveLength(2);
+    expect(fixture.reports()[1]).toMatchObject({ runId, actionKey: runId, status: "running", currentStep: "Received a user message for this task", occurredAt: new Date(now).toISOString() });
+    for (let i = 0; i < 3; i++) {
+      await hook("UserPromptSubmit", { prompt: "Explain PRIVATE_FOLLOWUP" });
+      await hook("PostToolUse");
+    }
+    await hook("Stop");
+    expect(fixture.reports()).toHaveLength(2);
+    const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), fixture.binding.scope, `${runId}.json`), "utf8"));
+    expect(state.ended).not.toBe(true);
+    expect(state.turnsSinceSave || 0).toBe(0);
+    now += 5 * 60_000;
+    await hook("PostToolUse");
+    expect(fixture.reports()).toHaveLength(3);
+    expect(fixture.reports()[2].currentStep).toBe("Received a tool result for this task");
+    await memory.lifecycle("task-end", { runId, status: "completed", outcome: "The known fixture task is complete." }, { binding: fixture.binding });
+    const completed = fixture.reports().length;
+    now += 16 * 60_000;
+    await hook("UserPromptSubmit", { prompt: "Explain PRIVATE_FOLLOWUP" });
+    await hook("PostToolUse");
+    await hook("Stop");
+    await memory.claudeHook({ session_id: "unknown-text-only", cwd: fixture.project, hook_event_name: "UserPromptSubmit", prompt: "Explain PRIVATE_FOLLOWUP" }, deps);
+    expect(fixture.reports()).toHaveLength(completed);
+    expect(fixture.calls.filter(call => call.params?.name === "recall")).toHaveLength(1);
+    expect(JSON.stringify(fixture.calls)).not.toContain("PRIVATE_FOLLOWUP");
+  });
+
+  test("a natural Stop recovers the exact lost receipt without fresh work, and paused reports stay queued", async () => {
+    let now = Date.now();
+    const fixture = gateway();
+    const base = { session_id: "lost-heartbeat", cwd: fixture.project };
+    const deps = { binding: fixture.binding, now: () => now };
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Engram task: Review the known fixture task" }, deps);
+    const runId = fixture.reports()[0].runId;
+    now += 16 * 60_000;
+    const attempted: any[] = [];
+    const lostAck = async (url: string, init: any) => {
+      const message = JSON.parse(init.body); attempted.push(message);
+      await fetch(url, init);
+      throw Object.assign(new Error("lost acknowledgement"), { name: "TimeoutError" });
+    };
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Explain the result" }, { ...deps, fetchImpl: lostAck });
+    const file = path.join(memory.stateRoot(), fixture.binding.scope, `${runId}.json`);
+    const pending = JSON.parse(readFileSync(file, "utf8")).pending;
+    expect(pending).toHaveLength(1);
+    const oldPayload = pending[0].payload;
+    expect(oldPayload.occurredAt).toBe(new Date(now).toISOString());
+    const pausedFetch = async () => { throw new Error("Paused reporting must not send anything"); };
+    await memory.claudeHook({ ...base, hook_event_name: "Stop" }, { ...deps, binding: { ...fixture.binding, reportAvailable: false, memoryWriteAvailable: false }, fetchImpl: pausedFetch });
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Explain the result" }, { ...deps, binding: { ...fixture.binding, reportAvailable: false, memoryWriteAvailable: false }, fetchImpl: pausedFetch });
+    expect(JSON.parse(readFileSync(file, "utf8")).pending).toEqual(pending);
+    const replayed: any[] = [];
+    now += 16 * 60_000;
+    const replayFetch = async (url: string, init: any) => { replayed.push(JSON.parse(init.body)); return fetch(url, init); };
+    await memory.claudeHook({ ...base, hook_event_name: "Stop" }, { ...deps, fetchImpl: replayFetch });
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0].params.arguments).toEqual(oldPayload);
+    expect(replayed[0].params.arguments).toEqual(attempted[0].params.arguments);
+    expect(JSON.parse(readFileSync(file, "utf8")).pending).toEqual([]);
+    expect((await memory.lifecycle("status", { runId }, { binding: fixture.binding })).ended).toBe(false);
+    // The recovered acknowledgement does not pretend its old event just happened.
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Explain the result" }, deps);
+    expect(fixture.reports().at(-1).occurredAt).toBe(new Date(now).toISOString());
+    expect(fixture.reports().at(-1).eventId).not.toBe(oldPayload.eventId);
+  });
+
   test("tool hooks cannot start tasks and skip prefetched, blocked or write-denied runs", async () => {
     let now = Date.now() + 60 * 60_000;
     const fixture = gateway();
@@ -247,6 +323,11 @@ describe("native hook behavior", () => {
     now += 5 * 60_000;
     await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps);
     expect(calls).toHaveLength(2);
+    expect(calls[1].params.arguments).toEqual(calls[0].params.arguments);
+    // Only the bounded retry was attempted. The next real tool event can make
+    // a fresh factual report after that old receipt exhausted its retry.
+    await memory.reportTaskHeartbeat(fixture.binding, started.runId, deps);
+    expect(calls).toHaveLength(3);
     const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), fixture.binding.scope, `${started.runId}.json`), "utf8"));
     expect(state.pending.filter((entry: any) => entry.eventKey === "tool-heartbeat")).toHaveLength(1);
     expect(Object.keys(state.events).filter(key => key.startsWith("tool-heartbeat"))).toEqual(["tool-heartbeat"]);

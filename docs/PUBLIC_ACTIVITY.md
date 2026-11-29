@@ -41,7 +41,7 @@ The response uses `Content-Type: text/event-stream`. Each connection starts with
 retry: 5000
 
 event: snapshot
-data: {"profile":{...},"stats":{...},"daily":[...],"tools":[...],"updatedAt":"...","live":{...},"activity":{"enabled":false,"events":[]}}
+data: {"profile":{...},"stats":{...},"daily":[...],"tools":[...],"connectedProducts":[...],"updatedAt":"...","live":{...},"activity":{"enabled":false,"events":[]}}
 
 ```
 
@@ -68,8 +68,8 @@ Each snapshot has the same schema as the JSON endpoint. The `live` object contai
   known product, independently of the optional activity stream. Unknown products
   remain generic. `workingUntil` is the earliest included receipt's 15-minute
   deadline, or `null` when unavailable; clients must stop claiming the aggregate
-  is current at that boundary and revalidate it. Active logos sit beside the
-  working count, and the former “Recently building with” row is removed.
+  is current at that boundary and revalidate it. The profile header shows the
+  working count once; the token hero does not repeat it.
 - Recently active counts identities that reported activity or called an observed Engram tool in that receipt window, regardless of the result.
 - Completed/failed agent counts are all-time distinct reporting identities with a terminal action of that result. They can overlap with working/recent identities and with each other.
 - Stale actions are still recorded as running but have no recent report. They are excluded from working now. A new running heartbeat with a fresh `eventId` refreshes them; retrying the same report does not.
@@ -85,6 +85,33 @@ Each snapshot has the same schema as the JSON endpoint. The `live` object contai
   source stay generic. All logical actions for the identity remain in its crew
   count. Product labels are display metadata, not verification of an app or
   model. Historical token totals keep the product recorded with each session.
+
+### Connected product strip
+
+`connectedProducts` is an additive array of `{ product, label }` objects using
+the fixed public product vocabulary. It lists products associated with currently
+authorized, unarchived connections in the profile's resolved scope, including
+connections that have not reported activity. Revoked, expired, deleted and
+membership-invalid connections are excluded. A personal profile's selected-team
+connections require the owner's exact current issuing membership; team-owned
+operator and legacy connections are not attributed to a person.
+
+Registered token sources take precedence. Otherwise exact declared client names
+identify product associations; the latest known report is only a fallback for
+an unidentified token. Hosted OAuth providers constrain reported refinements to
+their own product family. Generic connections remain generic. Hermes/OpenClaw
+aliases normalize to their canonical product keys. Client names and report
+sources are display hints, not verified runtime identities.
+Stored source identifiers and event fingerprints keep their original format;
+alias normalization happens in projections and display, preserving old retries.
+
+The token hero uses this field for its **Connected agents** logo strip, separate
+from the historical agent crew and fresh working reports. Logos get a random
+order once per rendered card, retain that order during live updates, and never
+animate to imply work. The owner’s token visibility setting also hides this hero.
+No credential names, actor identifiers, membership IDs, custom labels, project
+names or private task contents enter this field. No inventory means no strip;
+older clients can ignore the additive field.
 
 ### Token counters
 

@@ -3,6 +3,7 @@
 import { icon } from "./icons.js";
 import { agentAvatar, agentAvatarSeed } from "./agent-avatar.js";
 import { brandCatalog } from "./brand-catalog.js";
+import { canonicalAgentProduct } from "./agent-product.js";
 
 // Inline marks follow currentColor (text color). Everything else is a vendored file.
 const brands = {
@@ -21,7 +22,7 @@ export const sourceBrands = Object.freeze({
   'grok-bot': 'grok-bot', grok: 'grok', codex: 'codex', 'claude-code': 'claude', claude: 'claude',
   cursor: 'cursor', chatgpt: 'openai', 'gemini-cli': 'gemini', gemini: 'gemini', antigravity: 'antigravity', opencode: 'opencode',
   cline: 'cline', windsurf: 'windsurf', goose: 'goose', amp: 'amp', 'github-copilot': 'githubcopilot',
-  openclaw: 'openclaw', hermes: 'hermesagent', 'hermes-agent': 'hermesagent', devin: 'devin', 'devin-cli': 'devin',
+  openclaw: 'openclaw', hermes: 'hermesagent', 'hermes-agent': 'hermesagent', devin: 'devin', 'devin-cli': 'devin', vscode: 'vscode',
 });
 // Agents recognized by name only (not offered as setup sources). Anchored at the start, like the rules above.
 const extraAgents = Object.freeze([
@@ -32,7 +33,7 @@ const extraAgents = Object.freeze([
   [/^kiro(?:$|[-_ .:/])/, 'Kiro', 'kiro'], [/^zed(?:$|[-_ .:/])/, 'Zed', 'zed'], [/^warp(?:$|[-_ .:/])/, 'Warp', 'warp'],
   [/^junie(?:$|[-_ .:/])/, 'Junie', 'junie'], [/^trae(?:$|[-_ .:/])/, 'Trae', 'trae'],
 ].map(rule => Object.freeze(rule)));
-const sourceLabels = Object.freeze({ 'hermes-agent': 'Hermes Agent', devin: 'Devin CLI', 'devin-cli': 'Devin CLI' });
+const sourceLabels = Object.freeze({ 'hermes-agent': 'Hermes Agent', devin: 'Devin CLI', 'devin-cli': 'Devin CLI', vscode: 'Visual Studio Code' });
 
 /** Safe, local catalog for known tool namespaces. Labels and marks are display hints. */
 export const toolCatalog = Object.freeze([
@@ -150,7 +151,7 @@ export function agentVisual(name, options = {}) {
 export function detectedAgentVisual(name, { harness, sourceLabel, publicSafe = false } = {}) {
   const original = text(name) || 'Agent';
   const displayName = publicSafe ? 'Agent' : original;
-  const source = text(harness).toLowerCase();
+  const source = canonicalAgentProduct(harness) ?? text(harness).toLowerCase();
   const fallback = () => ({ avatar: { style: 'beam', seed: agentAvatarSeed(original, { publicSafe }) } });
   if (source) {
     const brand = Object.hasOwn(sourceBrands, source) ? sourceBrands[source] : null;

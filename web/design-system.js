@@ -3,6 +3,29 @@
 // memoryOrbit, sticker, highlightArt and profileLayoutPreview are deprecated:
 // kept only for current app callers; marketing pages must not use them.
 export { enhanceSelect, observeSelects } from './select-control.js';
+
+/** Borderless product marks. Callers supply local mark nodes and readable names. */
+export function logoList(items = [], { label = 'Products', variant = 'list' } = {}) {
+  const list = document.createElement('ul');
+  list.setAttribute('class', 'ds-logo-list');
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', label);
+  if (variant === 'marks') list.setAttribute('data-variant', 'marks');
+  for (const { key, label: name, mark } of items) {
+    const item = document.createElement('li');
+    if (key) item.setAttribute('data-logo-key', key);
+    item.setAttribute('title', name);
+    const image = document.createElement('span');
+    image.setAttribute('class', 'ds-logo-list-mark');
+    image.setAttribute('aria-hidden', 'true');
+    if (mark) image.append(mark);
+    const text = document.createElement('span');
+    text.setAttribute('class', variant === 'marks' ? 'ds-sr-only' : 'ds-logo-list-name');
+    text.textContent = name;
+    item.append(image, text); list.append(item);
+  }
+  return list;
+}
 const namespace = 'http://www.w3.org/2000/svg';
 const tones = new Set(['neutral', 'accent', 'lime', 'lilac', 'apricot', 'success', 'warning', 'danger', 'info']);
 function node(tag, attrs = {}, text) {

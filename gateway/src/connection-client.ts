@@ -3,6 +3,7 @@ import { sql } from "./db";
 import { currentOrg } from "./context";
 import { normalizeToken, type TokenRecord } from "./policies";
 import { redactSecrets } from "./redact";
+import { canonicalAgentProduct } from "../../web/agent-product.js";
 
 export type ConnectionClient = { state: "identified" | "multiple" | "unknown"; label: string | null; harness: string | null };
 export const CONNECTION_CLIENT_LIMIT = 4;
@@ -39,7 +40,7 @@ export function declaredConnectionClient(value: unknown): { label: string; harne
   if (!label || !/^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u.test(label) || redactSecrets(label) !== label || /^(?:Bearer|Basic)\s/i.test(label) || /(?:eng_|egs_|sk[-_]|gh[pousr]_|AKIA|ya29\.|eyJ)/i.test(label) || /[A-Za-z0-9_-]{40,}/.test(label)) return null;
   const key = label.toLowerCase();
   if (generic.has(key) || /^(?:mcp[-_ ](?:client|remote|proxy|bridge|javascript sdk|typescript sdk|python sdk)|python[-_ ]mcp[-_ ]client|fastmcp|engram[-_ ](?:proxy|bridge|shim|mcp(?:[-_ ](?:client|proxy|bridge|shim))?))(?:[-_ ].*)?$/.test(key)) return null;
-  const known = names.get(key);
+  const known = names.get(key) ?? names.get(canonicalAgentProduct(key) ?? "");
   return known ? { ...known } : { label, harness: null };
 }
 

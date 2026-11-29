@@ -6,6 +6,7 @@ import { designColor } from "./design-tokens";
 import { compactNumber } from "./compact-number";
 import { brandCatalog } from "../../web/brand-catalog.js";
 import { sourceBrands } from "../../web/tooling.js";
+import { canonicalAgentProduct } from "../../web/agent-product.js";
 
 export type ShowcaseLayout = "studio" | "field-notes";
 export interface ShowcaseHighlight { title: string; body: string; url: string; }
@@ -42,6 +43,8 @@ export interface PublicActivity {
   daily: { date: string; count: number }[];
   tools: { category: string; count: number }[];
   agents: { product: string; label: string; agents: number; actions: number }[];
+  /** Currently authorized product associations, not historical workers or live presence. */
+  connectedProducts: { product: string; label: string }[];
   updatedAt: string | null;
   activity: { enabled: boolean; events: PublicActivityEvent[] };
   tokens: PublicTokens;
@@ -196,7 +199,8 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
   // Known product keys only; anything else is grouped as "other", never named.
   const products = new Map<string, number>();
   for (const item of Array.isArray(source.products) ? source.products : []) {
-    const key = typeof item?.product === "string" && item.product !== "other" && Object.hasOwn(PRODUCTS, item.product) ? item.product : "other";
+    const candidate = canonicalAgentProduct(item?.product);
+    const key = candidate && Object.hasOwn(PRODUCTS, candidate) ? candidate : "other";
     products.set(key, (products.get(key) ?? 0) + tokenCount(item?.tokens));
   }
   const updated = source.updated_at ? new Date(source.updated_at) : null;
@@ -217,7 +221,7 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
   };
 }
 
-export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, now = new Date(), eventSource: { rows?: unknown; scope?: string; key?: string; preview?: boolean; photoUrl?: string | null; tokens?: unknown } = {}): PublicActivity {
+export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, now = new Date(), eventSource: { rows?: unknown; scope?: string; key?: string; preview?: boolean; photoUrl?: string | null; tokens?: unknown; connectedProducts?: unknown } = {}): PublicActivity {
   const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const daily = dailySeries(row.daily, today, count);
   // Like activity events, the owner's private preview shows what would publish.
@@ -230,7 +234,8 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
   // Known product keys only; anything else is grouped as "other", never named.
   const products = new Map<string, { agents: number; actions: number }>();
   for (const item of Array.isArray(row.products) ? row.products : []) {
-    const key = typeof item?.product === "string" && item.product !== "other" && Object.hasOwn(PRODUCTS, item.product) ? item.product : "other";
+    const candidate = canonicalAgentProduct(item?.product);
+    const key = candidate && Object.hasOwn(PRODUCTS, candidate) ? candidate : "other";
     const total = products.get(key) ?? { agents: 0, actions: 0 };
     total.agents += count(item?.agents); total.actions += count(item?.actions);
     products.set(key, total);
@@ -241,8 +246,16 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
   const workingDeadline = oldestWorking && Number.isFinite(oldestWorking.getTime()) && oldestWorking.getTime() <= now.getTime() && oldestWorking.getTime() + 900_000 > now.getTime() ? new Date(oldestWorking.getTime() + 900_000).toISOString() : null;
   const workingProducts = new Map<string, number>();
   for (const item of Array.isArray(row.working_products) ? row.working_products : []) {
-    const product = typeof item?.product === "string" && Object.hasOwn(PRODUCTS, item.product) ? item.product : "other";
+    const candidate = canonicalAgentProduct(item?.product);
+    const product = candidate && Object.hasOwn(PRODUCTS, candidate) ? candidate : "other";
     workingProducts.set(product, (workingProducts.get(product) ?? 0) + count(item?.agents));
+  }
+  const connected = new Set<string>();
+  for (const item of Array.isArray(eventSource.connectedProducts) ? eventSource.connectedProducts : []) {
+    const product = canonicalAgentProduct(item?.product);
+    // Never accept supplied labels or turn malformed/private objects into a
+    // public identity. The authority query explicitly supplies generic rows.
+    if (product && Object.hasOwn(PRODUCTS, product)) connected.add(product);
   }
   return {
     profile: { slug: profile.slug, displayName: profile.displayName, bio: profile.bio, kind: profile.kind === "personal" ? "personal" : "team", ...showcasePresentation(profile), photoUrl: eventSource.photoUrl ?? null },
@@ -258,6 +271,8 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
     agents: [...products].filter(([, total]) => total.agents > 0)
       .map(([product, total]) => ({ product, label: PRODUCTS[product], ...total }))
       .sort((a, b) => Number(a.product === "other") - Number(b.product === "other") || b.agents - a.agents || b.actions - a.actions || a.product.localeCompare(b.product)),
+    connectedProducts: [...connected].sort((a, b) => Number(a === "other") - Number(b === "other") || a.localeCompare(b))
+      .map(product => ({ product, label: PRODUCTS[product] })),
     updatedAt: last && Number.isFinite(last.getTime()) ? last.toISOString() : null,
     activity: { enabled: profile.showActivity === true, events: publicActivityEvents(eventSource.rows, { enabled: profile.showActivity === true || eventSource.preview === true, scope: eventSource.scope || "", key: eventSource.key || "", now }) },
     tokens: publicTokens(showTokens, showTokens || eventSource.preview === true ? eventSource.tokens ?? {} : null, today),

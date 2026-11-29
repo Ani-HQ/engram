@@ -36,6 +36,12 @@ describe("client-declared connection labels", () => {
     expect(connectionClient(["Antigravity", "Gemini CLI"])).toEqual({ state: "multiple", label: "Multiple clients", harness: null });
     expect(connectionClient(["Antigravity", "Codex"])).toEqual({ state: "multiple", label: "Multiple clients", harness: null });
   });
+  test("coalesces exact Hermes and OpenClaw declarations without hiding a shared credential", () => {
+    expect(connectionClient(["Hermes Agent", "hermes-agent", "hermes_agent"])).toEqual({ state: "identified", label: "Hermes Agent", harness: "hermes" });
+    expect(connectionClient(["OpenClaw", "open-claw", "OpenClaw Gateway"])).toEqual({ state: "identified", label: "OpenClaw", harness: "openclaw" });
+    expect(connectionClient(["hermes-agent", "open-claw"])).toEqual({ state: "multiple", label: "Multiple clients", harness: null });
+    for (const label of ["fleet-vm-new", "Hermes delivery", "hermes-agent-compatible", "openclaw-mcp-proxy"]) expect(declaredConnectionClient(label)).toEqual({ label, harness: null });
+  });
   test("drops generic bridges, malformed names and credentials instead of persisting redacted strings", () => {
     for (const value of [undefined, null, {}, [], 3, "", "client", "connector", "mcp-client", "mcp-client 1.0", "mcp-remote", "mcp proxy", "engram-mcp", "engram-mcp-shim", "python-mcp-client", "fastmcp", "mcp-remote bridge", "https://private.test/client", "private@example.test", "secret\nCodex", "secret\tCodex", "C\u200bodex", "x".repeat(81), "eng_" + "a".repeat(43), "sk-ant-api03-" + "b".repeat(30), "Bearer abc", "<script>evil</script>"]) {
       expect(declaredConnectionClient(value)).toBeNull();
