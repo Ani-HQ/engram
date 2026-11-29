@@ -152,12 +152,13 @@ notification never marks a task completed. Operational failures do not block wor
 Later task boundaries need an explicit `Engram task: <name>` prompt or a recorded
 task-end; arbitrary natural-language task changes are not reliably inferred.
 
-A real post-tool hook refreshes an already started, unended task report at most
-once every five minutes. It sends the fixed step “Received a tool result for this
-task” under the existing task identity. It never reads tool inputs/results,
-starts a task, infers completion, or runs a heartbeat timer. Idle sessions receive
-no freshness refresh. The per-run lock and throttle also bound concurrent or
-offline hooks.
+A real user-message or post-tool hook refreshes an already started, unended task
+report at most once every five minutes. It sends a fixed description of the
+event under the existing task identity, never prompt text or tool inputs/results.
+It does not start a task, infer completion, or run a heartbeat timer. Idle sessions
+receive no freshness refresh. Prompt and tool hooks share the per-run lock and
+throttle. A natural lifecycle hook can replay one queued report with its original
+event ID and occurrence time; recovering an old receipt does not make it fresh.
 
 Native opt-in installers also cover `codex`, `cursor` (desktop), `gemini`,
 `copilot` (the VS Code Copilot runtime/CLI), `opencode`, `openclaw`, and `windsurf`.
@@ -338,3 +339,23 @@ For stdio-only clients, configure the installed binary:
   }
 }
 ```
+
+### Explicit runtime source
+
+For an Engram stdio entry owned by OpenClaw or Hermes, set
+`ENGRAM_CLIENT_RUNTIME` to exactly `openclaw` or `hermes` in that entry's
+environment. Leave it unset for other clients. An unknown nonempty value stops
+the connector before it contacts the server; the value is not logged.
+
+The connector attaches the chosen product name to upstream MCP discovery and
+tool requests. This is an owner-configured display hint, not automatic product
+verification; the actual runtime version remains unknown. Other request metadata,
+the bearer credential, workspace and permissions are preserved. A shared key can
+therefore receive declarations from more than one client without being globally
+relabeled.
+
+For a `record_action` call the agent actually makes, the connector supplies the
+runtime's canonical `harness` only if that argument is absent. Caller-supplied
+source fields are preserved. This option starts no task, sends no heartbeat and
+saves no memory. Existing sessions adopt a changed stdio entry when they next
+start its connector.

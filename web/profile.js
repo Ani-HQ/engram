@@ -1,5 +1,6 @@
 import { agentVisual, providerVisual, visualIcon } from "./tooling.js";
-import { formatCount, identityMark, markStack, profileAvatar, slidingIndicator, statHero, statusText, updateStatHero } from "./design-system.js";
+import { formatCount, identityMark, logoList, profileAvatar, slidingIndicator, statHero, statusText, updateStatHero } from "./design-system.js";
+import { canonicalAgentProduct } from "./agent-product.js";
 import { icon } from "./icons.js";
 import { statusLabel } from "./status-label.js";
 
@@ -215,8 +216,6 @@ export function updateProfileTimes(card, now = Date.now()) {
   const freshnessNow = clock ? clock.serverNow + Math.max(0, now - clock.receivedAt) : now;
   const deadline = Date.parse(cardData.get(card)?.live?.workingUntil);
   if (clock && (Number.isFinite(deadline) ? freshnessNow >= deadline : freshnessNow - clock.serverNow >= 900_000)) {
-    const tag = card.querySelector(".profile-flex-hero .ds-live-tag");
-    if (tag) { tag.hidden = true; tag.querySelector(".ds-live-marks")?.replaceChildren(); }
     const working = card.querySelector('[data-public-live="workingAgents"]');
     if (working) working.textContent = "—";
     const explanation = card.querySelector(".live-explanation");
@@ -292,11 +291,30 @@ function tokenSublabel(tokens) {
   if (today) parts.push(recent ? " · " : "", `${formatCount(today, "compact")} reported today (UTC)`);
   return parts.length ? parts.filter(Boolean).map(part => part instanceof Node ? part : document.createTextNode(part)) : "";
 }
-function tokenLive(data, tokens) {
-  const working = count(data.live?.workingAgents);
-  if (working) return { active: true, text: `${number(working)} working now`, title: "Agents with a running report received in the last 15 minutes", marks: activeProductMarks(data) };
-  if (tokens && count(tokens.lastTwoHours)) return { active: false, text: "Recently reported", title: "Token counts were received in the past two hours", marks: [] };
-  return { active: false, text: "", marks: [] };
+const connectedProductOrders = new WeakMap();
+function updateConnectedProducts(hero, data) {
+  const group = hero.querySelector(".profile-connected-products");
+  const list = group.querySelector(".ds-logo-list");
+  // Current authorization metadata is separate from historical activity and
+  // running reports. Older servers provide neither an inventory nor a fallback.
+  const products = [...new Set((Array.isArray(data.connectedProducts) ? data.connectedProducts : [])
+    .map(item => canonicalAgentProduct(item?.product)).filter(Boolean))];
+  let order = connectedProductOrders.get(hero);
+  if (!order) { order = new Map(); connectedProductOrders.set(hero, order); }
+  for (const product of products) if (!order.has(product)) order.set(product, Math.random());
+  products.sort((a, b) => order.get(a) - order.get(b) || a.localeCompare(b));
+  const existing = new Map([...list.children].map(item => [item.getAttribute("data-logo-key"), item]));
+  products.forEach((product, index) => {
+    let item = existing.get(product);
+    if (!item) {
+      const visual = agentVisual("", { harness: product, publicSafe: true });
+      item = logoList([{ key: product, label: product === "other" ? "Other agents" : visual.label, mark: visualIcon(visual, { size: 24 }) }], { variant: "marks" }).children[0];
+    }
+    if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
+    existing.delete(product);
+  });
+  for (const item of existing.values()) item.remove();
+  group.hidden = !products.length;
 }
 const flexStats = [
   ["completedTasks", stats => completedTasks(stats), value => plural(value, "Task completed", "Tasks completed")],
@@ -307,7 +325,9 @@ const flexStats = [
 // The flex band: the token total is the hero, with the all-time counts beside it.
 function profileFlex(data) {
   const tokens = publicTokens(data);
-  const hero = statHero({ label: "Tokens burned", value: tokens ? count(tokens.total) : 0, format: "exact", unit: "tokens", emphasis: "primary", live: tokenLive(data, tokens), sublabel: tokens ? tokenSublabel(tokens) : "", className: "profile-flex-hero" });
+  const hero = statHero({ label: "Tokens burned", value: tokens ? count(tokens.total) : 0, format: "exact", unit: "tokens", emphasis: "primary", sublabel: tokens ? tokenSublabel(tokens) : "", className: "profile-flex-hero" });
+  hero.querySelector(".ds-stat-hero-head").append(h("div", { class: "profile-connected-products" }, h("span", { class: "ds-hint" }, "Connected agents"), logoList([], { label: "Connected agents", variant: "marks" })));
+  updateConnectedProducts(hero, data);
   const list = h("div", { class: "profile-flex-stats", role: "list", "aria-label": "All-time activity totals" }, flexStats.map(([key, read, label]) => {
     const value = read(data.stats);
     const stat = statHero({ label: label(value ?? 0), value: value ?? 0, format: "compact", className: "profile-flex-stat" });
@@ -324,7 +344,8 @@ function updateFlex(section, data) {
   const wasHidden = hero.hidden;
   hero.hidden = !tokens;
   // A hero that just appeared starts at its real value; it never counts up from a placeholder.
-  updateStatHero(hero, { value: tokens ? count(tokens.total) : 0, sublabel: tokens ? tokenSublabel(tokens) : "", live: tokenLive(data, tokens), animate: !wasHidden });
+  updateStatHero(hero, { value: tokens ? count(tokens.total) : 0, sublabel: tokens ? tokenSublabel(tokens) : "", animate: !wasHidden });
+  updateConnectedProducts(hero, data);
   for (const [key, read, label] of flexStats) {
     const stat = section.querySelector(`[data-public-stat="${key}"]`); if (!stat) continue;
     const value = read(data.stats), appeared = stat.hidden && value !== null;
@@ -546,12 +567,6 @@ function updateDesk(section, data) {
     rows.delete(event.id);
   });
   for (const row of rows.values()) row.remove();
-}
-// Live product counts are aggregate server data, independent of private event details.
-function activeProductMarks(data) {
-  const products = (Array.isArray(data.live?.workingProducts) ? data.live.workingProducts : []).filter(item => item?.agents > 0);
-  const visuals = products.map(item => agentVisual("", { harness: item.product, publicSafe: true }));
-  return visuals.length ? [markStack(visuals.map(visual => identityMark(visualIcon(visual, { size: 16 }), { size: "sm", label: visual.label })), { max: 5, label: `Fresh running reports: ${visuals.map(visual => visual.label).join(", ")}` })] : [];
 }
 function updateIdentityExtras(card, data) {
   const slug = card.querySelector(".profile-slug");

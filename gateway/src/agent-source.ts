@@ -1,4 +1,5 @@
 import { redactSecrets } from "./redact";
+import { canonicalAgentProduct } from "../../web/agent-product.js";
 
 // Product/source names are display metadata, never authentication or a claim
 // that Engram verified the program or model behind a credential.
@@ -12,7 +13,7 @@ export function parseReportedSource(harness: unknown, sourceLabel: unknown): { h
   let id: string | null = null, label: string | null = null;
   if (harness !== undefined && harness !== null) {
     if (typeof harness !== "string") throw new Error("harness must be a source identifier");
-    const value = harness.trim().toLowerCase();
+    const value = canonicalAgentProduct(harness) ?? harness.trim().toLowerCase();
     if (value && !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(value)) throw new Error("harness must be a source identifier of at most 80 characters");
     if (redactSecrets(value) !== value) throw new Error("harness must not contain credentials");
     id = value || null;

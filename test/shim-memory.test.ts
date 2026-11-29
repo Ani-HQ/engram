@@ -25,7 +25,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function fakeGateway(options: { delay?: number; rememberDelay?: number; rememberBodyDelay?: number; large?: boolean; boundRecall?: (message: any, result: any) => Promise<any> } = {}) {
+function fakeGateway(options: { delay?: number; reportDelay?: number; rememberDelay?: number; rememberBodyDelay?: number; large?: boolean; boundRecall?: (message: any, result: any) => Promise<any> } = {}) {
   const calls: any[] = [];
   const memories: string[] = [];
   const events = new Map<string, any>();
@@ -47,6 +47,7 @@ function fakeGateway(options: { delay?: number; rememberDelay?: number; remember
         const previous = events.get(args.eventId);
         if (previous && JSON.stringify(previous) !== JSON.stringify(args)) return new Response("event mismatch", { status: 409 });
         events.set(args.eventId, args);
+        if (options.reportDelay) await new Promise(resolve => setTimeout(resolve, options.reportDelay));
         if (failReportOnce) { failReportOnce = false; return new Response("retry later", { status: 503 }); }
         data = { ok: true, id: args.eventId, status: args.status, evidence: "reported" };
       }
@@ -294,6 +295,32 @@ describe("bounded lifecycle bridge", () => {
     } finally { AbortSignal.timeout = originalTimeout; }
   });
 
+  test("task receipts can confirm after two seconds while hook writes and recall share a bounded deadline", async () => {
+    const slow = fakeGateway({ reportDelay: 2200 }), slowBinding = slow.binding();
+    const confirmed = await memory.lifecycle("task-start", { ...task, recall: false }, { binding: slowBinding });
+    expect(confirmed.status).toBe("started");
+    expect((await memory.lifecycle("status", { runId: confirmed.runId }, { binding: slowBinding })).reports.running.status).toBe("recorded");
+    const gateway = fakeGateway({ reportDelay: 120, delay: 120 }), binding = gateway.binding();
+    const deadlines: number[] = [], originalTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = function(milliseconds: number) { deadlines.push(milliseconds); return originalTimeout.call(AbortSignal, milliseconds); };
+    const start = Date.now();
+    try {
+      await memory.claudeHook({ session_id: "bounded-hook", cwd: gateway.project, hook_event_name: "UserPromptSubmit", prompt: "Engram task: Review the bounded fixture task" }, { binding, deadlineAt: start + 210 });
+      expect(Date.now() - start).toBeLessThan(450);
+      expect(deadlines).toHaveLength(2);
+      expect(deadlines[0]).toBeGreaterThan(0);
+      expect(deadlines[0]).toBeLessThanOrEqual(210);
+      expect(deadlines[1]).toBeGreaterThan(0);
+      expect(deadlines[1]).toBeLessThan(110);
+      expect(gateway.calls.filter(call => call.params?.name === "record_action")).toHaveLength(1);
+      expect(gateway.calls.filter(call => call.params?.name === "recall")).toHaveLength(1);
+      deadlines.length = 0;
+      await memory.internals.rpc(binding, "record_action", { eventId: "fixed-deadline-receipt", status: "running" }, undefined);
+      await memory.internals.rpc(binding, "whoami", {}, undefined);
+      expect(deadlines).toEqual([4000, 2000]);
+    } finally { AbortSignal.timeout = originalTimeout; }
+  });
+
   test("aborted writes retain safe timeout diagnostics and never resend even when the server applied the save", async () => {
     for (const responseStage of ["headers", "body"]) {
       const gateway = fakeGateway(responseStage === "headers" ? { rememberDelay: 400 } : { rememberBodyDelay: 400 });
@@ -364,7 +391,9 @@ describe("bounded lifecycle bridge", () => {
     const again = await memory.lifecycle("task-start", task, { binding, fetchImpl });
     expect(again.status).toBe("already-attempted");
     expect(again.ok).toBe(false);
-    expect(count).toBe(2);
+    expect(count).toBe(3);
+    const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), binding.scope, `${first.runId}.json`), "utf8"));
+    expect(state.pending).toEqual([]);
   });
 
   test("explicit deltas redact common credential patterns and private run state stores receipts instead of memory text", async () => {

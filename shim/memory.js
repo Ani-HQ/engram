@@ -25,6 +25,8 @@ const MAX_HOOK_INPUT = { hermes: 4 * 1024 * 1024 };
 const MAX_TOOL_HOOK_INPUT = 8 * 1024 * 1024;
 const MAX_RESPONSE = 65536;
 const TIMEOUT = 2000;
+const REPORT_TIMEOUT = 4000;
+const CLAUDE_HOOK_BUDGET = 5500;
 // Explicit decision saves run as CLI actions outside a native hook's short
 // deadline. Their lock, versioned write, and confirmation need more time than
 // lightweight identity/read calls; an uncertain write is still never replayed.
@@ -305,9 +307,12 @@ async function limitedJson(response, signal) {
   }
 }
 
-async function rpc(binding, name, args, context, fetchImpl = fetch) {
+async function rpc(binding, name, args, context, fetchImpl = fetch, deadlineAt) {
   let response;
-  const signal = AbortSignal.timeout(name === 'remember' || name === 'checkpoint_task' ? REMEMBER_TIMEOUT : TIMEOUT);
+  const timeout = name === 'remember' || name === 'checkpoint_task' ? REMEMBER_TIMEOUT : name === 'record_action' ? REPORT_TIMEOUT : TIMEOUT;
+  const remaining = Number.isFinite(deadlineAt) ? Math.floor(deadlineAt - Date.now()) : timeout;
+  if (remaining <= 0) throw Object.assign(new Error('Engram hook deadline was reached. Work can continue.'), { code: 'timeout', retryable: true, notSent: true });
+  const signal = AbortSignal.timeout(Math.min(timeout, remaining));
   try {
     response = await fetchImpl(binding.endpoint, {
       method: 'POST', redirect: 'error', signal,
@@ -388,7 +393,7 @@ async function withRun(binding, input, callback) {
   } finally { fs.closeSync(descriptor); fs.unlinkSync(lock); }
 }
 
-async function report(binding, state, persist, payload, fetchImpl) {
+async function report(binding, state, persist, payload, fetchImpl, deadlineAt) {
   // Intent is durable before the request. Replays use the identical timestamp,
   // event ID, and body; only record_action has a server idempotency contract.
   const eventKey = payload.lifecycleKey || payload.status;
@@ -403,12 +408,13 @@ async function report(binding, state, persist, payload, fetchImpl) {
   state.pending = state.pending.slice(-4);
   persist();
   try {
-    const result = await rpc(binding, 'record_action', wirePayload, runContext(state), fetchImpl);
+    const result = await rpc(binding, 'record_action', wirePayload, runContext(state), fetchImpl, deadlineAt);
     const receipt = result.data;
     if (!(receipt.ok === true || receipt.action?.id) || !(receipt.id || receipt.action?.id)) throw Object.assign(new Error('Engram did not confirm the work report.'), { code: 'invalid_response' });
     state.pending = state.pending.filter(item => item !== entry);
-    return state.events[eventKey] = { status: 'recorded', at: new Date().toISOString(), id: receipt.id || receipt.action.id };
+    return state.events[eventKey] = { status: 'recorded', at: new Date().toISOString(), occurredAt: wirePayload.occurredAt, id: receipt.id || receipt.action.id };
   } catch (error) {
+    if (error.notSent) entry.attempts = 0;
     if (!error.retryable) state.pending = [];
     if (error.code === 'write_denied') state.writeDenied = true;
     if (error.code === 'authorization_required') state.blocked = true;
@@ -416,22 +422,39 @@ async function report(binding, state, persist, payload, fetchImpl) {
   }
 }
 
-async function retryPending(binding, state, persist, fetchImpl) {
-  // One retry, on a later real lifecycle invocation; no timers or retry loops.
-  const pending = state.pending.splice(0);
-  // Clearing the durable queue before replay bounds retries even if the bridge
-  // crashes after the server applies the second request.
-  persist();
-  for (const entry of pending) {
-    if (entry.attempts >= 2 || state.blocked || state.writeDenied || binding.reportAvailable === false) continue;
-    entry.attempts++;
-    try {
-      const result = await rpc(binding, 'record_action', entry.payload, runContext(state), fetchImpl);
-      const receipt = result.data;
-      if (!(receipt.ok === true || receipt.action?.id) || !(receipt.id || receipt.action?.id)) { state.pending = []; break; }
-      state.events[entry.eventKey || entry.payload.status] = { status: 'recorded', at: new Date().toISOString(), id: receipt.id || receipt.action.id };
-    } catch (error) { if (error.code === 'authorization_required') state.blocked = true; if (error.code === 'write_denied') state.writeDenied = true; state.pending = []; break; }
+async function retryPending(binding, state, persist, fetchImpl, deadlineAt) {
+  // At most one request on a later real lifecycle invocation. Remove its intent
+  // durably before replay so a crash cannot turn a lost acknowledgement into a
+  // retry loop. Other queued receipts retain their exact first-sent payloads.
+  if (state.blocked || state.writeDenied || binding.reportAvailable === false) return { attempted: false };
+  if (state.pending.length && Number.isFinite(deadlineAt) && deadlineAt <= Date.now()) return { attempted: false, deferred: true };
+  let entry;
+  while (state.pending.length && !entry) {
+    const candidate = state.pending.shift();
+    if (candidate.attempts < 2) entry = candidate;
   }
+  if (!entry) return { attempted: false };
+  persist();
+  entry.attempts++;
+  const eventKey = entry.eventKey || entry.payload.status;
+  try {
+    const result = await rpc(binding, 'record_action', entry.payload, runContext(state), fetchImpl, deadlineAt);
+    const receipt = result.data;
+    if (!(receipt.ok === true || receipt.action?.id) || !(receipt.id || receipt.action?.id)) throw Object.assign(new Error('Engram did not confirm the work report.'), { code: 'invalid_response' });
+    state.events[eventKey] = { status: 'recorded', at: new Date().toISOString(), occurredAt: entry.payload.occurredAt, id: receipt.id || receipt.action.id };
+  } catch (error) {
+    if (error.notSent) {
+      entry.attempts--;
+      state.pending.unshift(entry);
+      return { attempted: false, deferred: true };
+    }
+    if (error.code === 'authorization_required') state.blocked = true;
+    if (error.code === 'write_denied') state.writeDenied = true;
+    if (state.blocked || state.writeDenied) state.pending = [];
+    else if (error.retryable && entry.attempts < 2) state.pending.unshift(entry);
+    state.events[eventKey] = { status: error.code || 'unavailable' };
+  }
+  return { attempted: true, receipt: state.events[eventKey] };
 }
 
 function continuationView(state) {
@@ -564,11 +587,19 @@ async function lifecycle(event, input, dependencies = {}) {
   return withRun(binding, input, async (state, persist) => {
     if (event === 'status') return { ok: !state.blocked, status: state.blocked ? 'authorization_required' : 'ready', started: state.started === true, ended: state.ended === true, retrieved: state.retrieved || null, saved: Object.values(state.decisions).filter(item => item.status === 'saved').map(item => ({ at: item.at, slug: item.slug })), uncertainSaves: Object.values(state.decisions).filter(item => item.status === 'uncertain').map(uncertainSave), reports: state.events, continuation: continuationView(state) };
     if (state.blocked) return { ok: false, status: 'authorization_required', message: 'Reconnect before using this project’s memory lifecycle.' };
-    if (event === 'turn') { if (state.started && !state.ended) state.turnsSinceSave = (state.turnsSinceSave || 0) + 1; return { ok: true, status: 'counted', turnsSinceSave: state.turnsSinceSave || 0 }; }
+    if (event === 'turn') {
+      if (state.started && !state.ended && input.countTurn !== false) state.turnsSinceSave = (state.turnsSinceSave || 0) + 1;
+      const heartbeat = await taskHeartbeat(binding, state, persist, { ...dependencies, trigger: 'prompt' });
+      return { ok: true, status: 'counted', turnsSinceSave: state.turnsSinceSave || 0, heartbeat };
+    }
     // Any real lifecycle event (not a status read or Stop) retries queued checkpoints.
     if (event !== 'checkpoint' && event !== 'stop' && state.checkpoints?.pending?.length) await flushCheckpoints(binding, state, persist, fetchImpl);
     if (event === 'no-change') { state.noChange = true; markSaved(state); return { ok: true, status: 'no-change' }; }
     if (event === 'stop') {
+      // A real Stop can recover an old receipt, never invent fresh work or a
+      // completed task. A replay consumes this hook's single reporting attempt.
+      const replay = await retryPending(binding, state, persist, fetchImpl, dependencies.deadlineAt);
+      if (replay.attempted || replay.deferred || state.blocked) return { ok: true, status: 'continue' };
       // A saved memory delta is not a task checkpoint: the next agent still needs
       // the plan and next step, so only a confirmed checkpoint suppresses this.
       // Ask once if nothing was saved yet, then again every few substantive
@@ -578,11 +609,11 @@ async function lifecycle(event, input, dependencies = {}) {
       state.stopPrompted = true;
       markSaved(state);
       persist();
-      try { await rpc(binding, 'whoami', {}, runContext(state), fetchImpl); }
-      catch (error) { state.pending = []; if (error.code === 'authorization_required') state.blocked = true; return { ok: true, status: 'continue' }; }
+      try { await rpc(binding, 'whoami', {}, runContext(state), fetchImpl, dependencies.deadlineAt); }
+      catch (error) { if (error.code === 'authorization_required') { state.blocked = true; state.pending = []; } return { ok: true, status: 'continue' }; }
       return { ok: true, status: 'delta-check', message: `Before finishing, save progress to Engram: update the task checkpoint so another agent can continue (objective, plan, decisions, blockers, next step), and save only new durable decisions to memory, or record no change. Lifecycle run: ${state.runId}. ${continuationGuidance(state)} ${bridgeGuidance()} Do not save a transcript. If Engram is unavailable, continue without it.` };
     }
-    await retryPending(binding, state, persist, fetchImpl);
+    await retryPending(binding, state, persist, fetchImpl, dependencies.deadlineAt);
     persist();
     if (event === 'checkpoint') return checkpoint(binding, state, persist, input, fetchImpl);
     if (state.blocked) return { ok: false, status: 'authorization_required' };
@@ -601,7 +632,7 @@ async function lifecycle(event, input, dependencies = {}) {
       state.decisions[id] = { status: 'uncertain', payloadHash, attemptedAt: new Date().toISOString() };
       persist();
       try {
-        const result = await rpc(binding, 'remember', { text, topic: binding.topic }, runContext(state), fetchImpl);
+        const result = await rpc(binding, 'remember', { text, topic: binding.topic }, runContext(state), fetchImpl, dependencies.deadlineAt);
         if (result.data.ok !== true || typeof result.data.slug !== 'string' || !result.data.slug) throw Object.assign(new Error('Engram did not confirm the memory save.'), { code: 'invalid_response' });
         state.decisions[id] = { status: 'saved', payloadHash, at: new Date().toISOString(), slug: result.data.slug };
         markSaved(state);
@@ -628,7 +659,7 @@ async function lifecycle(event, input, dependencies = {}) {
       }
       if (Object.keys(state.progress).length >= 64) throw new Error('This task already has 64 progress reports. Report only meaningful task stages.');
       state.progress[progressId] = payloadHash;
-      const receipt = await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, currentStep, status: 'running', runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString(), lifecycleKey: eventKey }, fetchImpl);
+      const receipt = await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, currentStep, status: 'running', runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString(), lifecycleKey: eventKey }, fetchImpl, dependencies.deadlineAt);
       return { ok: receipt.status === 'recorded', status: receipt.status, receipt };
     }
     if (event === 'task-end') {
@@ -644,7 +675,7 @@ async function lifecycle(event, input, dependencies = {}) {
       state.ended = true;
       state.finalHash = finalHash;
       state.finalStatus = input.status;
-      const receipt = await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, status: input.status, outcome, runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString() }, fetchImpl);
+      const receipt = await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, status: input.status, outcome, runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString() }, fetchImpl, dependencies.deadlineAt);
       return { ok: receipt.status === 'recorded', status: receipt.status, receipt };
     }
     if (!['task-start', 'task-context'].includes(event)) throw new Error('Unknown memory lifecycle event.');
@@ -655,7 +686,7 @@ async function lifecycle(event, input, dependencies = {}) {
       state.title = clean(input.title || binding.topic, 300, 'task title');
       state.reportingOnly = input.reportingOnly === true;
       state.started = true;
-      await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, status: 'running', runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString() }, fetchImpl);
+      await report(binding, state, persist, { tool: 'agent.task', summary: state.title, taskTitle: state.title, status: 'running', runId: state.runId, actionKey: state.runId, eventId: randomUUID(), harness: state.runtime, occurredAt: new Date().toISOString() }, fetchImpl, dependencies.deadlineAt);
       persist();
     }
     if (state.blocked) return { ok: false, status: 'authorization_required' };
@@ -672,7 +703,7 @@ async function lifecycle(event, input, dependencies = {}) {
     state.queries = state.queries.slice(-32);
     persist();
     try {
-      const result = await rpc(binding, 'recall', { query, full: false }, runContext(state), fetchImpl);
+      const result = await rpc(binding, 'recall', { query, full: false }, runContext(state), fetchImpl, dependencies.deadlineAt);
       // Successful transport can carry a control receipt rather than memory.
       // These statuses must not be injected, counted as retrieval, or trigger
       // the Stop delta prompt. The ledger's ceiling is sticky per run; always
@@ -681,7 +712,6 @@ async function lifecycle(event, input, dependencies = {}) {
       const usage = result.meta?.engramContext;
       if (control.has(result.data?.status) || usage?.budgetStopped === true || usage?.duplicate === true || usage?.available === false) {
         const status = control.has(result.data?.status) ? result.data.status : usage?.available === false ? 'context_usage_unavailable' : usage?.duplicate === true ? 'duplicate_recall' : 'context_budget_exhausted';
-        if (status === 'context_usage_unavailable' || status === 'context_run_capacity') state.pending = [];
         return { ok: status === 'duplicate_recall', status, context: '' };
       }
       const rows = Array.isArray(result.data?.results) ? result.data.results : Array.isArray(result.data?.matches) ? result.data.matches : null;
@@ -700,8 +730,7 @@ async function lifecycle(event, input, dependencies = {}) {
       state.retrieved = { at: new Date().toISOString(), bytes: bytes(context), requestBytes: state.budget };
       return { ok: true, status: 'retrieved', context, receipt: state.retrieved };
     } catch (error) {
-      state.pending = [];
-      if (error.code === 'authorization_required') state.blocked = true;
+      if (error.code === 'authorization_required') { state.blocked = true; state.pending = []; }
       return { ok: false, status: error.code || 'unavailable', context: '', message: 'Shared memory could not be retrieved. Work can continue.' };
     }
   });
@@ -778,38 +807,44 @@ function reportTokenUsage(binding, runtime, session, transcriptPath, trigger, ru
   return require('./token-usage').reportUsage({ binding, harness, sessionId: session, transcriptPath, trigger, runId }, dependencies);
 }
 
-/** A real tool-result hook may refresh an already named, still-running task.
- * No timer, task discovery, tool payload, or inferred outcome participates. */
+async function taskHeartbeat(binding, state, persist, dependencies = {}) {
+  if (!state.started || state.ended || state.blocked || state.writeDenied || binding.reportAvailable === false) return { status: 'skipped' };
+  const now = dependencies.now ? dependencies.now() : Date.now();
+  if (!Number.isFinite(now)) return { status: 'skipped' };
+  // A recovered receipt confirms its original event time, not fresh activity.
+  const reportsAt = Object.values(state.events).map(item => Date.parse(item?.occurredAt || item?.at)).filter(Number.isFinite);
+  const last = Math.max(Number(state.lastToolHeartbeatAt) || 0, ...reportsAt);
+  // Prompt/tool duplicates do not retry a just-sent report during this window.
+  // Stop may recover that exact pending receipt sooner without fresh activity.
+  if (now - last < TOOL_HEARTBEAT_INTERVAL) return { status: 'throttled' };
+  const replay = await retryPending(binding, state, persist, dependencies.fetchImpl || fetch, dependencies.deadlineAt);
+  if (replay.attempted) return { status: replay.receipt.status, receipt: replay.receipt, replayed: true };
+  if (replay.deferred) return { status: 'deferred' };
+  // Prompt and tool hooks share the existing reservation and deduplication key.
+  // Reserve before sending so duplicate/offline hooks cannot create a storm.
+  state.lastToolHeartbeatAt = now;
+  delete state.events['tool-heartbeat'];
+  persist();
+  const receipt = await report(binding, state, persist, {
+    tool: 'agent.task', summary: state.title, taskTitle: state.title,
+    currentStep: dependencies.trigger === 'prompt' ? 'Received a user message for this task' : 'Received a tool result for this task', status: 'running',
+    runId: state.runId, actionKey: state.runId, eventId: randomUUID(),
+    harness: state.runtime, occurredAt: new Date(now).toISOString(), lifecycleKey: 'tool-heartbeat',
+  }, dependencies.fetchImpl || fetch, dependencies.deadlineAt);
+  return { status: receipt.status, receipt };
+}
+
+/** A real user-message or tool-result hook may refresh an already named,
+ * still-running task. No timer, process uptime, payload or inferred outcome. */
 async function reportTaskHeartbeat(binding, runId, dependencies = {}) {
   if (!runId) return { status: 'skipped' };
   try {
-    return await withRun(binding, { runId }, async (state, persist) => {
-      if (!state.started || state.ended || state.blocked || state.writeDenied || binding.reportAvailable === false) return { status: 'skipped' };
-      const now = dependencies.now ? dependencies.now() : Date.now();
-      if (!Number.isFinite(now)) return { status: 'skipped' };
-      const reportsAt = Object.values(state.events).map(item => Date.parse(item?.at)).filter(Number.isFinite);
-      const last = Math.max(Number(state.lastToolHeartbeatAt) || 0, ...reportsAt);
-      if (now - last < TOOL_HEARTBEAT_INTERVAL) return { status: 'throttled' };
-      // The run lock makes parallel hooks share the throttle. Reserve it before
-      // sending so offline tool activity cannot create a request storm.
-      state.lastToolHeartbeatAt = now;
-      // A newer factual heartbeat supersedes an unconfirmed older heartbeat;
-      // explicit task-start/progress/outcome retry entries stay untouched.
-      state.pending = state.pending.filter(item => item.eventKey !== 'tool-heartbeat');
-      delete state.events['tool-heartbeat'];
-      persist();
-      const receipt = await report(binding, state, persist, {
-        tool: 'agent.task', summary: state.title, taskTitle: state.title,
-        currentStep: 'Received a tool result for this task', status: 'running',
-        runId: state.runId, actionKey: state.runId, eventId: randomUUID(),
-        harness: state.runtime, occurredAt: new Date(now).toISOString(), lifecycleKey: 'tool-heartbeat',
-      }, dependencies.fetchImpl || fetch);
-      return { status: receipt.status, receipt };
-    });
+    return await withRun(binding, { runId }, (state, persist) => taskHeartbeat(binding, state, persist, dependencies));
   } catch { return { status: 'skipped' }; }
 }
 
 async function claudeHook(input, dependencies = {}) {
+  dependencies = { ...dependencies, deadlineAt: Math.min(Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity, Date.now() + CLAUDE_HOOK_BUDGET) };
   const runtime = dependencies.runtime || 'claude-code';
   let binding;
   try { binding = dependencies.binding || bindingFor(input.cwd, runtime); } catch { return {}; }
@@ -836,8 +871,9 @@ async function claudeHook(input, dependencies = {}) {
   }
   if (input.hook_event_name !== 'UserPromptSubmit') return {};
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+  if (!prompt) return {};
   const explicit = /^(?:Engram task:|\/engram-task)\s*(.{3,200})/i.exec(prompt);
-  if (!explicit && (prompt.length < 40 || !/\b(?:build|fix|implement|investigat|design|review|updat|chang|creat|add|remov|debug|refactor|test|ship|writ|research|plan|deploy|migrat|audit|continu|resum|finish|complet|hand ?off)\w*\b/i.test(prompt))) return {};
+  const substantive = Boolean(explicit || (prompt.length >= 40 && /\b(?:build|fix|implement|investigat|design|review|updat|chang|creat|add|remov|debug|refactor|test|ship|writ|research|plan|deploy|migrat|audit|continu|resum|finish|complet|hand ?off)\w*\b/i.test(prompt)));
   const taskKey = explicit ? hash(explicit[1].toLowerCase()) : 'bound-project-task';
   const tasks = active.tasks || {};
   let previous = tasks[taskKey];
@@ -846,13 +882,16 @@ async function claudeHook(input, dependencies = {}) {
   if (active.runId) {
     const status = await lifecycle('status', { runId: active.runId }, { ...dependencies, binding });
     if (!status.ended && !status.started) prefetchedRun = active.runId;
-    if (!explicit && !status.ended && status.started) {
-      await lifecycle('turn', { runId: active.runId }, { ...dependencies, binding });
+    if ((!explicit || previous?.runId === active.runId) && !status.ended && status.started) {
+      await lifecycle('turn', { runId: active.runId, countTurn: substantive }, { ...dependencies, binding });
       if (status.ok) require('./runtime-adapters').publishActiveRun(binding, active.runId, runtime, session);
       return {};
     }
     activeEnded = status.ended === true;
   }
+  // Short follow-ups are factual activity for an existing run, but cannot name
+  // or restart a task. Preserve the intent check for new work and recall.
+  if (!substantive) return {};
   const sequence = Number.isSafeInteger(active.sequence) ? active.sequence : 0;
   let generation = previous?.generation ?? sequence;
   if (previous?.runId) {

@@ -1,4 +1,4 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord } from './design-system.js';
+import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -43,6 +43,7 @@ const productLogos = document.getElementById('product-logo-examples');
 productLogos.setAttribute('role', 'list');
 productLogos.replaceChildren(...publicAgentCatalog.slice(0, 6).map(product => { const item = logoItem(product, 'div'); item.setAttribute('role', 'listitem'); return item; }));
 document.getElementById('gallery-logo-list').replaceChildren(...publicAgentCatalog.map(product => logoItem(product, 'li')));
+document.getElementById('gallery-logo-marks').append(logoList(publicAgentCatalog.map(product => ({ key: product.id, label: product.label, mark: logoItem(product, 'li').children[0] })), { label: 'Compact product examples', variant: 'marks' }));
 const resourceExamples = document.querySelector('#resource-chip-examples');
 for (const [tool, label] of [['github.create_pull_request', 'example / shared-memory'], ['googledocs.get_document', 'Project notes'], ['linear.get_issue', 'ENG-42'], ['figma.get_file', 'Activity canvas']]) {
   resourceExamples.append(resourceChip(label, { visual: visualIcon(toolVisual(tool), { size: 16 }), onClick: () => { document.querySelector('#resource-chip-feedback').textContent = `Selected illustrative resource: ${label}. No resource was opened.`; } }));

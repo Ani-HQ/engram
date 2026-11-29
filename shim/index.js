@@ -6,6 +6,7 @@
  * Env:
  *   ENGRAM_HOST   — base URL (required)
  *   ENGRAM_TOKEN  — bearer token (required)
+ *   ENGRAM_CLIENT_RUNTIME — explicit owner-configured openclaw|hermes source (optional)
  */
 
 'use strict';
@@ -918,6 +919,16 @@ async function runProxy() {
 
   const HOST = (process.env.ENGRAM_HOST || '').replace(/\/$/, '');
   const TOKEN = process.env.ENGRAM_TOKEN || '';
+  const clientRuntime = process.env.ENGRAM_CLIENT_RUNTIME || '';
+  if (clientRuntime && !['openclaw', 'hermes'].includes(clientRuntime)) {
+    throw new Error('ENGRAM_CLIENT_RUNTIME must be openclaw or hermes');
+  }
+  // The owner binds this one stdio entry to a runtime. It is a display hint,
+  // never process detection or a change to credential/workspace authority.
+  const runtimeClientInfo = clientRuntime ? {
+    name: clientRuntime === 'openclaw' ? 'OpenClaw' : 'Hermes Agent',
+    version: 'unknown',
+  } : null;
 
   if (!HOST || !TOKEN) {
     console.error(
@@ -940,7 +951,11 @@ async function runProxy() {
         id: rpcId++,
         method,
       };
-      if (params !== undefined) body.params = params;
+      if (runtimeClientInfo) body.params = {
+        ...params,
+        _meta: { ...params?._meta, 'io.modelcontextprotocol/clientInfo': runtimeClientInfo },
+      };
+      else if (params !== undefined) body.params = params;
 
       const headers = {
         'Content-Type': 'application/json',
@@ -1046,6 +1061,7 @@ async function runProxy() {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const args = { ...(request.params.arguments || {}) };
+    if (clientRuntime && request.params.name === 'record_action' && !Object.hasOwn(args, 'harness')) args.harness = clientRuntime;
     if (request.params.name === 'remember') {
       const capture = require('./capture');
       const extra = capture.rememberContext();

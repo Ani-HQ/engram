@@ -12,6 +12,8 @@ import { PRODUCTS, publicActivityLedger } from "./public-activity";
 import { tokenUsageRow } from "./token-usage";
 import { normalizeProfilePhoto, PROFILE_PHOTO_DATA_PREFIX, showcasePhotoUrl } from "./showcase-photo";
 import { combineTokenUsage, profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
+import { currentConnectedProducts } from "./connected-products";
+import { AGENT_PRODUCT_ALIASES } from "../../web/agent-product.js";
 export { normalizeProfilePhoto, PROFILE_PHOTO_MAX_BYTES, PROFILE_PHOTO_SIZE, showcasePhotoUrl } from "./showcase-photo";
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -136,6 +138,11 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   const end = new Date(Date.UTC(queryAt.getUTCFullYear(), queryAt.getUTCMonth(), queryAt.getUTCDate()) + 86_400_000).toISOString();
   const recent = new Date(queryAt.getTime() - 15 * 60_000).toISOString();
   const sources = resolvedSources ?? await profileSources(db, orgId, profile.kind === "personal" ? "personal" : "team", profile.sourceTeams ?? [], sourceOwnerEmail);
+  const connectedProducts = await currentConnectedProducts(db, sources, queryAt);
+  const hermesAliases = Object.entries(AGENT_PRODUCT_ALIASES).filter(([, product]) => product === "hermes").map(([alias]) => alias);
+  const openclawAliases = Object.entries(AGENT_PRODUCT_ALIASES).filter(([, product]) => product === "openclaw").map(([alias]) => alias);
+  const productKey = db`CASE WHEN lower(harness) = ANY(${hermesAliases}::text[]) THEN 'hermes'
+    WHEN lower(harness) = ANY(${openclawAliases}::text[]) THEN 'openclaw' ELSE lower(harness) END`;
   let ledger: any;
   let sourceHistory: any;
   for (const source of sources) {
@@ -173,17 +180,17 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
     ), latest_products AS (
       -- A connection can correct an old product label without outvoting its
       -- history. Unidentified receipts never erase its last known product.
-      SELECT DISTINCT ON (agent) agent, lower(harness) AS product
+      SELECT DISTINCT ON (agent) agent, ${productKey} AS product
       FROM (SELECT agent, harness, recorded_at, occurred_at FROM ledger UNION ALL ${sourceHistory}) source_history
-      WHERE lower(harness) = ANY(${Object.keys(PRODUCTS).filter(product => product !== "other")}::text[])
-      ORDER BY agent, recorded_at DESC, occurred_at DESC, lower(harness) COLLATE "C"
+      WHERE ${productKey} = ANY(${Object.keys(PRODUCTS).filter(product => product !== "other")}::text[])
+      ORDER BY agent, recorded_at DESC, occurred_at DESC, ${productKey} COLLATE "C"
     ), agent_products AS (
       -- Source-history rows never change the logical action count.
       SELECT ledger.agent, latest_products.product, count(*) AS actions
       FROM ledger LEFT JOIN latest_products ON latest_products.agent = ledger.agent
       GROUP BY ledger.agent, latest_products.product
     ), working_agent_products AS (
-      SELECT DISTINCT ON (agent) agent, lower(harness) AS product
+      SELECT DISTINCT ON (agent) agent, ${productKey} AS product
       FROM ledger CROSS JOIN bounds WHERE status = 'running' AND recorded_at >= bounds.recent_cutoff
       ORDER BY agent, recorded_at DESC, occurred_at DESC
     ), working_products AS (
@@ -222,7 +229,7 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   const observedAt = now ?? new Date();
   // A stable deployment secret keeps public IDs opaque across polls/restarts.
   // Legacy self-hosted installs use their existing server-only database URL.
-  return publicActivitySnapshot(profile, rows[0], observedAt, { rows: events, scope: `${orgId}:${profile.slug}`, key: databaseSecurity.tenantCredentialKey || dbUrl("engram_gateway"), preview, tokens, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, photoDigest) });
+  return publicActivitySnapshot(profile, rows[0], observedAt, { rows: events, scope: `${orgId}:${profile.slug}`, key: databaseSecurity.tenantCredentialKey || dbUrl("engram_gateway"), preview, tokens, connectedProducts, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, photoDigest) });
 }
 
 async function readProfileBody(req: Request): Promise<string> {

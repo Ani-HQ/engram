@@ -67,6 +67,7 @@ function database(initial: ShowcaseProfile | null = profile) {
       return [{ org_id: orgId, slug: value.slug, display_name: value.displayName, bio: value.bio, published: value.published, show_activity: value.showActivity === true, show_tokens: value.showTokens !== false, layout: value.layout, highlights: value.highlights, source_teams: value.sourceTeams, photo_digest: photos.get(orgId)?.digest ?? null, ...(query.includes("photo_png") ? { photo_png: photos.get(orgId)?.bytes ?? null } : {}), email: "private@example.com" }];
     }
     if (query.includes("WITH latest_reports")) return eventRows;
+    if (query.includes("WITH authorized_product_connections")) return [];
     if (query.includes("FROM token_usage_sessions")) { tokenHook?.(); return [tokenRow]; }
     if (query.includes("WITH ledger")) { aggregateHook?.(); return [aggregate]; }
     throw new Error("Unexpected test query");
@@ -436,7 +437,7 @@ describe("public activity projection", () => {
     const result = await getPublicActivity(profile.slug, db, now);
     expect(result?.stats).toEqual({ totalActions: 17, completedActions: 13, failedActions: 2, runningActions: 2, activeAgents: 3, activeDays: 4, completedTasks: 5 });
     expect(result?.tools).toEqual([{ category: "code", count: 10 }, { category: "email", count: 7 }]);
-    const query = calls[1];
+    const query = calls.find(call => call.query.includes("WITH ledger"))!;
     expect(query.query).toContain("UNION ALL");
     expect(query.query).toContain("FROM action_events WHERE org_id");
     expect(query.query).toContain("FROM audit_log LEFT JOIN tokens registered_source");
@@ -450,10 +451,11 @@ describe("public activity projection", () => {
     expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900, workingProducts: [], workingUntil: null });
     // harness is read only to group agents by product; it leaves through the allowlist below.
     for (const privateColumn of ["summary", "resource", "detail", "approach", "run_id", "arg_summary", "task_title", "current_step", "source_label"]) expect(query.query).not.toContain(privateColumn);
-    expect(query.query).toContain('ORDER BY agent, recorded_at DESC, occurred_at DESC, lower(harness) COLLATE "C"');
-    expect(query.query).toContain("WHERE lower(harness) = ANY(");
+    expect(query.query).toContain('ORDER BY agent, recorded_at DESC, occurred_at DESC, CASE WHEN lower(harness)');
+    expect(query.query).toContain("THEN 'hermes'");
+    expect(query.query).toContain("THEN 'openclaw'");
     expect(query.query).toContain("FROM ledger LEFT JOIN latest_products ON latest_products.agent = ledger.agent");
-    const knownProducts = query.values.find(Array.isArray) as string[];
+    const knownProducts = query.values.find(value => Array.isArray(value) && value.includes("grok-bot")) as string[];
     expect(knownProducts).toContain("grok-bot");
     expect(knownProducts).toContain("cursor");
     for (const unknown of ["other", "private-harness-name", "constructor"]) expect(knownProducts).not.toContain(unknown);
@@ -488,6 +490,23 @@ describe("public activity projection", () => {
     ]);
     expect(JSON.stringify(result)).not.toContain("private-harness-name");
     expect(publicActivitySnapshot(profile, {}, now).agents).toEqual([]);
+  });
+
+  test("publishes current product associations independently of private labels and historical activity", () => {
+    const result = publicActivitySnapshot(profile, {}, now, { connectedProducts: [
+      { product: "hermes-agent", label: "private owner label", token: "private credential" },
+      { product: "hermes", label: "duplicate" }, { product: "open-claw", agent: "private alias" },
+      { product: "constructor" }, { product: "private runtime" }, { name: "Codex" }, null,
+      { product: "other", label: "private fleet hostname" },
+    ] });
+    expect(result.connectedProducts).toEqual([
+      { product: "hermes", label: "Hermes" }, { product: "openclaw", label: "OpenClaw" }, { product: "other", label: "Agent" },
+    ]);
+    expect(result.stats.totalActions).toBe(0);
+    expect(result.agents).toEqual([]);
+    expect(result.live.workingAgents).toBe(0);
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(publicActivitySnapshot(profile, aggregate, now).connectedProducts).toEqual([]);
   });
 
   test("uses only generic tool categories", () => {

@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type postgres from "postgres";
 import { resourceService, RESOURCE_SERVICES } from "../../web/resource-model.js";
+import { canonicalAgentProduct } from "../../web/agent-product.js";
 
 export interface PublicActivityEvent {
   id: string;
@@ -18,7 +19,7 @@ export const PRODUCTS: Record<string, string> = {
   codex: "Codex", "claude-code": "Claude Code", claude: "Claude", cursor: "Cursor", chatgpt: "ChatGPT",
   "grok-bot": "Grok Bot", grok: "Grok", "gemini-cli": "Gemini CLI", antigravity: "Antigravity", opencode: "OpenCode", cline: "Cline",
   windsurf: "Windsurf", aider: "Aider", goose: "Goose", amp: "Amp", "github-copilot": "GitHub Copilot",
-  openclaw: "OpenClaw", hermes: "Hermes", other: "Agent",
+  openclaw: "OpenClaw", hermes: "Hermes", devin: "Devin", vscode: "Visual Studio Code", other: "Agent",
 };
 const SERVICES = new Set(RESOURCE_SERVICES);
 const ACTIONS: Record<string, string> = {
@@ -124,7 +125,8 @@ export function publicActivityEvents(rows: unknown, { enabled, scope, key, now =
     if (!(row.recorded_at instanceof Date) && (typeof row.recorded_at !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(row.recorded_at))) continue;
     const timestamp = new Date(row.recorded_at as string);
     if (!id || !Number.isFinite(timestamp.getTime()) || !["running", "completed", "failed"].includes(String(row.status)) || !["observed", "reported"].includes(String(row.evidence))) continue;
-    const product = typeof row.harness === "string" && Object.hasOwn(PRODUCTS, row.harness) ? row.harness : "other";
+    const source = canonicalAgentProduct(row.harness);
+    const product = source && Object.hasOwn(PRODUCTS, source) ? source : "other";
     const resource = typeof row.resource === "string" ? row.resource : "";
     const classified = resourceService(resource, typeof row.tool === "string" ? row.tool : "");
     const known = SERVICES.has(classified) ? classified : "other";

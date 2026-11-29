@@ -253,6 +253,90 @@ describe("reporting token counts", () => {
     expect(await memory.claudeHook({ hook_event_name: "PostToolUse", session_id: "s3", cwd: root, transcript_path: file }, thrown)).toEqual({});
   });
 
+  test("standalone token sends retain their timeouts and an expired hook keeps unsent numeric counts", async () => {
+    const file = logFile();
+    writeFileSync(file, assistant("a", 10, 20));
+    const fixture = fakeFetch();
+    const options = { binding: binding(), harness: "claude-code", sessionId: "deadline-counts", transcriptPath: file, trigger: "tool" };
+    const deadlines: number[] = [], originalTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = function(milliseconds: number) { deadlines.push(milliseconds); return originalTimeout.call(AbortSignal, milliseconds); };
+    try {
+      expect((await usage.reportUsage(options, { fetchImpl: fixture.fetchImpl, deadlineAt: Date.now() - 1 })).status).toBe("deferred");
+      expect(fixture.calls).toHaveLength(0);
+      expect(deadlines).toEqual([]);
+      const stateFile = path.join(memory.stateRoot(), options.binding.scope, `usage-${hash("claude-code\ndeadline-counts")}.json`);
+      const state = JSON.parse(readFileSync(stateFile, "utf8"));
+      expect(usage.totalsOf(state.log)).toMatchObject({ input: 10, output: 20 });
+      expect(state.sent).toBeUndefined();
+      expect(JSON.stringify(state)).not.toContain(SECRET);
+      expect((await usage.reportUsage({ ...options, trigger: "stop" }, { fetchImpl: fixture.fetchImpl })).status).toBe("sent");
+      appendFileSync(file, assistant("b", 1, 2));
+      expect((await usage.reportUsage({ ...options, sessionId: "standalone-tool" }, { fetchImpl: fixture.fetchImpl })).status).toBe("sent");
+      expect(deadlines).toEqual([5000, 3000]);
+    } finally { AbortSignal.timeout = originalTimeout; }
+  });
+
+  test("combined token and task reports share the hook deadline without losing deferred intents", async () => {
+    const file = logFile();
+    writeFileSync(file, assistant("a", 10, 20));
+    const scoped = binding();
+    let now = Date.now();
+    const base = { session_id: "combined-deadline", cwd: root, transcript_path: file };
+    const delivered: any[] = [];
+    const successful = async (url: string, init: any) => {
+      const body = JSON.parse(init.body); delivered.push({ url, body });
+      if (url.endsWith("/api/usage")) return Response.json({ ok: true });
+      const data = body.params.name === "record_action" ? { ok: true, id: body.params.arguments.eventId } : { results: [] };
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(data) }] } });
+    };
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Engram task: Review the known fixture task" }, { binding: scoped, fetchImpl: successful, now: () => now });
+    const runId = delivered.find(call => call.body.params?.name === "record_action").body.params.arguments.runId;
+    const stateFile = path.join(memory.stateRoot(), scoped.scope, `${runId}.json`);
+    const usageFile = path.join(memory.stateRoot(), scoped.scope, `usage-${hash("claude-code\ncombined-deadline")}.json`);
+    let attempted = 0;
+    const mustNotSend = async () => { attempted++; throw new Error("An expired hook must not start a request"); };
+    now += 16 * 60_000;
+    const expired = { binding: scoped, fetchImpl: mustNotSend, now: () => now, deadlineAt: Date.now() - 1 };
+    await memory.claudeHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "Explain the result" }, expired);
+    let state = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(state.pending).toHaveLength(1);
+    expect(state.pending[0].attempts).toBe(0);
+    const originalPayload = state.pending[0].payload;
+    await memory.claudeHook({ ...base, hook_event_name: "Stop" }, expired);
+    expect(attempted).toBe(0);
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).pending).toEqual(state.pending);
+    expect(usage.totalsOf(JSON.parse(readFileSync(usageFile, "utf8")).log)).toMatchObject({ input: 10, output: 20 });
+    expect(JSON.parse(readFileSync(usageFile, "utf8")).sent).toBeUndefined();
+    now += 5 * 60_000;
+    const timedOut: any[] = [];
+    const delayed = async (url: string, init: any) => {
+      timedOut.push({ url, body: JSON.parse(init.body) });
+      return await new Promise<Response>((_resolve, reject) => {
+        if (init.signal.aborted) reject(init.signal.reason);
+        else init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      });
+    };
+    const start = Date.now();
+    await memory.claudeHook({ ...base, hook_event_name: "PostToolUse" }, { binding: scoped, fetchImpl: delayed, now: () => now, deadlineAt: start + 80 });
+    expect(Date.now() - start).toBeLessThan(400);
+    expect(timedOut).toHaveLength(2);
+    expect(timedOut.find(call => call.url.endsWith("/mcp")).body.params.arguments).toEqual(originalPayload);
+    state = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(state.pending).toHaveLength(1);
+    expect(state.pending[0]).toMatchObject({ attempts: 1, payload: originalPayload });
+    await memory.claudeHook({ ...base, hook_event_name: "Stop" }, { ...expired, deadlineAt: Date.now() - 1 });
+    expect(attempted).toBe(0);
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).pending).toEqual(state.pending);
+    delivered.length = 0;
+    await memory.claudeHook({ ...base, hook_event_name: "Stop" }, { binding: scoped, fetchImpl: successful, now: () => now });
+    expect(delivered).toHaveLength(2);
+    expect(delivered.find(call => call.url.endsWith("/mcp")).body.params.arguments).toEqual(originalPayload);
+    expect(delivered.find(call => call.url.endsWith("/api/usage")).body).toMatchObject({ input: 10, output: 20 });
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).pending).toEqual([]);
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).ended).not.toBe(true);
+    expect(JSON.stringify(delivered)).not.toContain(SECRET);
+  });
+
   test("respects blocked or read-only runs and missing bindings", async () => {
     const file = logFile();
     writeFileSync(file, assistant("a", 1, 1));

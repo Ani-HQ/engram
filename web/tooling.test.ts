@@ -130,6 +130,16 @@ describe("local tooling identity", () => {
     expect(agentSources.some(([id]) => id === "openclaw")).toBe(true);
     expect(agentSources.some(([id]) => id === "hermes")).toBe(true);
   });
+  test("uses local Hermes and OpenClaw marks for exact source aliases on private and public surfaces", () => withDocument(() => {
+    for (const [harness, brand, label] of [["hermes_agent", "hermesagent", "Hermes Agent"], ["Hermes Agent", "hermesagent", "Hermes Agent"], ["open-claw", "openclaw", "OpenClaw"], ["OpenClaw Gateway", "openclaw", "OpenClaw"]]) {
+      const visual = agentVisual("Private fleet worker", { harness, sourceLabel: "Private alias", publicSafe: true });
+      expect(visual).toMatchObject({ brand, label });
+      expect(JSON.stringify(visual)).not.toContain("Private");
+      expect(visualIcon(visual).src).toBe(`/vendor/brands/${brand}.svg`);
+    }
+    expect(agentVisual("Fleet VM", { harness: "hermes-agent-compatible", publicSafe: true }).brand).toBeNull();
+    expect(agentVisual("Fleet VM", { harness: "openclaw-mcp-proxy", publicSafe: true }).brand).toBeNull();
+  }));
 
   test("Antigravity uses its own unchanged official mark without inheriting private labels", () => withDocument(() => {
     expect(agentSources).toContainEqual(["antigravity", "Antigravity"]);

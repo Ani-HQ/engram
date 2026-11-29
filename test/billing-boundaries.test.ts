@@ -22,6 +22,9 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       if (query.includes("INSERT INTO action_profiles") || query.includes("INSERT INTO audit_log")) return [];
       if (query.includes("WITH ledger")) return [{}];
       if (query.includes("FROM token_usage_sessions")) return [{}];
+      // Reading current product associations remains allowed on unpublish.
+      if (query.includes("WITH authorized_product_connections")) return [];
+      if (query.trim().replace(/\\s+/g, " ") === "CASE WHEN lower(harness) = ANY(?::text[]) THEN 'hermes' WHEN lower(harness) = ANY(?::text[]) THEN 'openclaw' ELSE lower(harness) END") return [];
       // Read-only source metadata used by the public preview after unpublishing.
       if (query.trim().replace(/\\s+/g, " ") === "SELECT ? || agent AS agent, harness, recorded_at, occurred_at FROM action_events WHERE org_id = ? ?") {
         if (values[0] !== "7:" || values[1] !== 7) throw new Error("Source history must stay pinned to the expired workspace");

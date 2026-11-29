@@ -395,7 +395,8 @@ describe("token flex", () => {
   const tokenDays = daily.map((day, index) => ({ date: day.date, count: (index + 1) * 1_000_000 }));
   const tokens = { enabled: true, total: 1_842_000_000, input: 60_000_000, output: 24_000_000, cacheRead: 1_612_000_000, cacheWrite: 146_000_000, today: 18_400_000, lastHour: 48_000, lastTwoHours: 48_000, todayComplete: true, daily: tokenDays,
     agents: [{ product: "codex", label: "Codex", tokens: 500_000_000 }, { product: "claude-code", label: "Claude Code", tokens: 1_200_000_000 }, { product: "unknown-x", label: "X", tokens: 0 }], updatedAt: "2026-10-25T10:00:00Z", source: "local-session-logs" };
-  const withTokens = { ...sample, stats: { ...sample.stats, completedTasks: 1284 }, tokens };
+  const connectedProducts = [{ product: "codex", label: "Codex" }, { product: "claude-code", label: "Claude Code" }, { product: "grok-bot", label: "Grok Bot" }];
+  const withTokens = { ...sample, stats: { ...sample.stats, completedTasks: 1284 }, tokens, connectedProducts };
   const digits = (node: Element) => node.querySelector("[data-counter-digits]")!.textContent;
 
   test("older snapshots and owners who turn tokens off show no token numbers at all", () => {
@@ -418,8 +419,10 @@ describe("token flex", () => {
     expect(digits(hero)).toBe("1,842,000,000");
     expect(hero.querySelector(".ds-stat-hero-value")!.getAttribute("title")).toBe("1,842,000,000 tokens");
     expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("+48K in the past 2 hours · 18.4M reported today (UTC)");
-    expect(hero.querySelector(".ds-live-dot")!.getAttribute("data-active")).toBe("true");
-    expect(hero.querySelector(".ds-live-words")!.textContent).toBe("1 working now");
+    expect(hero.querySelector(".ds-live-tag")).toBeNull();
+    expect(hero.querySelector(".profile-connected-products")!.textContent).toContain("Connected agents");
+    expect(hero.querySelectorAll("[data-logo-key]")).toHaveLength(3);
+    expect(card.querySelector(".profile-presence")!.textContent).toBe("1 agent working now");
     expect(stat(card, "completedTasks")).toBe("1,284");
     const summary = card.querySelector(".profile-tokens")!;
     expect(summary.hidden).toBe(false);
@@ -438,7 +441,7 @@ describe("token flex", () => {
     updateProfileCard(card, { ...withTokens, tokens: { ...tokens, total: 1_842_500_000, lastHour: 0, lastTwoHours: 0 }, live: { ...sample.live, workingAgents: 0 } });
     expect(card.querySelector(".profile-flex-hero")).toBe(hero);
     expect(digits(hero)).toBe("1,842,500,000");
-    expect(hero.querySelector(".ds-live-tag")!.hidden).toBe(true);
+    expect(hero.querySelector(".ds-live-tag")).toBeNull();
     expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("18.4M reported today (UTC)");
     updateProfileCard(card, { ...withTokens, tokens: { ...tokens, enabled: false, total: 0 } });
     expect(hero.hidden).toBe(true);
@@ -448,7 +451,7 @@ describe("token flex", () => {
     expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
   });
 
-  test("unknown rolling windows stay unavailable and active logos follow aggregate running reports", () => {
+  test("unknown rolling windows stay unavailable and connected logos remain independent of running reports", () => {
     const data = { ...withTokens, profile: { ...sample.profile, kind: "team" }, tokens: { ...tokens, lastTwoHours: null, todayComplete: false }, activity: { enabled: false, events: [] }, live: { ...sample.live, workingProducts: [{ product: "codex", agents: 1 }] } };
     const card = profileCard(data) as unknown as Element;
     expect(card.querySelector(".profile-crew")).toBeNull();
@@ -458,26 +461,80 @@ describe("token flex", () => {
     expect(recent.querySelector(".ds-stat-hero-value")!.hidden).toBe(true);
     expect(recent.textContent).toContain("Not available yet");
     expect(card.querySelector('[data-token-moment="today"]')!.textContent).toContain("Partial reporting window");
-    const marks = card.querySelector(".profile-flex-hero .ds-live-marks")!;
-    expect(marks.children).toHaveLength(1);
-    expect(marks.children[0].getAttribute("aria-label")).toContain("Codex");
+    const marks = card.querySelector(".profile-flex-hero .ds-logo-list")!;
+    const items = [...marks.children];
+    expect(items).toHaveLength(3);
+    expect(marks.textContent).toContain("Grok Bot");
     updateProfileCard(card, { ...data, live: { ...data.live, workingAgents: 0, workingProducts: [] } });
-    expect(marks.children).toHaveLength(0);
-    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(true);
+    expect(marks.children).toEqual(items);
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")).toBeNull();
   });
 
   test("working claims expire at the underlying receipt deadline during a stream outage", () => {
     const receivedAt = Date.now();
     const data = { ...withTokens, live: { ...sample.live, checkedAt: "2026-10-25T10:14:00Z", workingUntil: "2026-10-25T10:15:00Z", workingProducts: [{ product: "codex", agents: 1 }] } };
     const card = profileCard(data) as unknown as Element;
-    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(false);
+    const marks = card.querySelector(".profile-flex-hero .ds-logo-list")!;
+    const items = [...marks.children];
     updateProfileTimes(card, receivedAt + 120_000);
-    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(true);
+    expect(marks.children).toEqual(items);
     expect(card.querySelector(".profile-presence")!.textContent).toContain("Awaiting a fresh activity signal");
     expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("—");
     updateProfileCard(card, { ...data, live: { ...data.live, checkedAt: "2026-10-25T10:16:00Z", workingUntil: "2026-10-25T10:30:00Z" } });
-    expect(card.querySelector(".profile-flex-hero .ds-live-tag")!.hidden).toBe(false);
+    expect(card.querySelector(".profile-flex-hero .ds-live-tag")).toBeNull();
     expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("1");
+  });
+
+  test("connected products shuffle once per view while snapshots and expiry preserve order, nodes and chart focus", () => {
+    const random = spyOn(Math, "random").mockReturnValueOnce(0.8).mockReturnValueOnce(0.1).mockReturnValueOnce(0.6).mockReturnValue(0.5);
+    try {
+      const card = profileCard(withTokens) as unknown as Element;
+      const list = card.querySelector(".profile-flex-hero .ds-logo-list")!;
+      const keys = () => list.children.map(item => item.getAttribute("data-logo-key"));
+      expect(keys()).toEqual(["claude-code", "grok-bot", "codex"]);
+      const items = [...list.children], date = card.querySelector(".contribution-grid")!.children[1];
+      date.focus();
+      const changed = { ...withTokens, connectedProducts: [...connectedProducts].reverse(), stats: { ...withTokens.stats, totalActions: 99 }, live: { ...sample.live, workingAgents: 0, workingProducts: [] } };
+      updateProfileCard(card, changed);
+      updateProfileTimes(card, Date.now() + 3_600_000);
+      expect(list.children).toEqual(items);
+      expect(document.activeElement).toBe(date as any);
+      expect(random).toHaveBeenCalledTimes(3);
+      updateProfileCard(card, { ...changed, connectedProducts: [...connectedProducts, { product: "hermes-agent", label: "Private source label" }] });
+      expect(keys()).toEqual(["claude-code", "hermes", "grok-bot", "codex"]);
+      expect(list.textContent).toContain("Hermes Agent"); expect(list.textContent).not.toContain("Private source label");
+      expect(list.children[0]).toBe(items[0]); expect(list.children[3]).toBe(items[2]);
+      updateProfileCard(card, changed);
+      expect(list.children).toEqual(items);
+      expect(random).toHaveBeenCalledTimes(4);
+      random.mockReturnValueOnce(0.1).mockReturnValueOnce(0.8).mockReturnValueOnce(0.6);
+      const another = profileCard(withTokens) as unknown as Element;
+      expect(another.querySelector(".profile-flex-hero .ds-logo-list")!.children.map(item => item.getAttribute("data-logo-key"))).toEqual(["codex", "grok-bot", "claude-code"]);
+    } finally { random.mockRestore(); }
+  });
+
+  test("connected logos require the current closed inventory and never fall back to historical or running agents", () => {
+    for (const connectedProducts of [undefined, [], null, [{ product: "private-product", label: "Private identity" }]]) {
+      const card = profileCard({ ...withTokens, connectedProducts, agents: [{ product: "cursor", label: "Cursor", agents: 9, actions: 100 }], live: { ...sample.live, workingProducts: [{ product: "codex", agents: 1 }] } }) as unknown as Element;
+      const group = card.querySelector(".profile-connected-products")!;
+      expect(group.hidden).toBe(true); expect(group.querySelectorAll("[data-logo-key]")).toHaveLength(0);
+      expect(group.textContent).not.toContain("Private identity");
+      expect(card.querySelector(".profile-flex-hero .ds-live-tag")).toBeNull();
+    }
+    const products = ["codex", "claude-code", "cursor", "chatgpt", "grok-bot", "grok", "hermes", "openclaw", "gemini-cli", "antigravity", "opencode", "devin", "vscode", "other"];
+    const data = { ...withTokens, connectedProducts: [...products, "hermes-agent", "private-product"].map(product => ({ product, label: "PRIVATE TEXT" })) };
+    const card = profileCard(data) as unknown as Element, group = card.querySelector(".profile-connected-products")!;
+    expect(group.querySelectorAll("[data-logo-key]")).toHaveLength(products.length);
+    expect(group.textContent).toContain("Other agents"); expect(group.textContent).not.toContain("PRIVATE TEXT");
+    expect(group.textContent).toContain("Visual Studio Code");
+    expect(group.querySelector('[data-logo-key="vscode"]')!.querySelector('[data-brand="vscode"]')).not.toBeNull();
+    expect(group.querySelector('[data-logo-key="devin"]')!.querySelector('[data-brand="devin"]')).not.toBeNull();
+    expect(group.querySelector(".ds-mark-stack")).toBeNull();
+    const list = group.querySelector(".ds-logo-list")!;
+    updateProfileCard(card, { ...data, connectedProducts: [{ product: "hermes", label: "Hermes Agent" }] });
+    expect(list.children).toHaveLength(1); expect(list.textContent).toBe("Hermes Agent");
+    updateProfileCard(card, { ...data, connectedProducts: [] });
+    expect(group.hidden).toBe(true); expect(list.children).toHaveLength(0);
   });
 
   test("the twelve-week chart switches to reported tokens and back without fake values", () => {

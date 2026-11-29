@@ -255,14 +255,18 @@ async function reportUsage(options, dependencies = {}) {
       const totals = totalsOf(state.log);
       const sent = state.sent || {};
       const changed = ['input', 'output', 'cacheRead', 'cacheWrite'].some(key => totals[key] !== (sent[key] || 0));
+      // The durable log cursor/counts and unadvanced `sent` totals retain the
+      // numeric backlog even when another hook operation used the deadline.
       writePrivate(file, state);
       if (!changed) return { status: 'unchanged' };
+      const remaining = Number.isFinite(dependencies.deadlineAt) ? Math.floor(dependencies.deadlineAt - Date.now()) : TIMEOUT_MS[trigger];
+      if (remaining <= 0) return { status: 'deferred' };
       const body = usageBody(harness, sessionId, totals, now);
       const fetchImpl = dependencies.fetchImpl || fetch;
       let response;
       try {
         response = await fetchImpl(usageUrl(binding.endpoint), {
-          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS[trigger]),
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(Math.min(TIMEOUT_MS[trigger], remaining)),
           headers: { Authorization: `Bearer ${binding.token}`, 'Content-Type': 'application/json', 'User-Agent': 'engram-memory-lifecycle/1' },
           body: JSON.stringify(body),
         });
