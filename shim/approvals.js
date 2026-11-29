@@ -107,6 +107,20 @@ function rawHookOperation(input) {
   if (typeof input.tool_input.command === 'string') operation.command = input.tool_input.command;
   return operation;
 }
+function matchesExecutionEvidence(runtime, entry, digest) {
+  if (entry.operationDigest === digest) return true;
+  // Codex's native Bash approval includes its human justification as
+  // description, but PostToolUse emits only command. Normalize that one known
+  // payload difference for evidence, never for approval or decision authority.
+  const args = entry.operation?.arguments;
+  if (runtime !== 'codex' || entry.operation?.tool !== 'Bash' || !args
+    || Object.keys(args).sort().join(',') !== 'command,description'
+    || typeof args.command !== 'string' || typeof args.description !== 'string') return false;
+  try {
+    if (operationDigest(entry.operation) !== entry.operationDigest) return false;
+    return operationDigest({ ...entry.operation, arguments: { command: args.command } }) === digest;
+  } catch { return false; }
+}
 function hookOperation(input) {
   const operation = rawHookOperation(input);
   // These tools need richer native UI input or session-wide permission changes.
@@ -208,7 +222,7 @@ async function evidenceHook(runtime, input, event, config, deps = {}) {
     return {};
   }
   let digest; try { digest = operationDigest(hookOperation(input)); } catch { return {}; }
-  const candidates = matching.filter(entry => entry.status === 'returned' && entry.operationDigest === digest && entry.choice === 'approve'
+  const candidates = matching.filter(entry => entry.status === 'returned' && matchesExecutionEvidence(runtime, entry, digest) && entry.choice === 'approve'
     && (!entry.turnId || entry.turnId === input.turn_id));
   // No tool_use_id exists on PermissionRequest. Concurrent identical operations
   // are ambiguous, so do not assign execution evidence to either request.
@@ -274,6 +288,7 @@ function planHookInstall(config, remove = false, opts = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || (value.hooks && (typeof value.hooks !== 'object' || Array.isArray(value.hooks)))) throw new Error('Unsupported hook configuration; existing settings were preserved.');
   if (!remove && value.disableAllHooks === true) throw new Error('Hooks are disabled. Review native policy before opting in.');
   const command = event => `${shellQuote(opts.nodePath || process.execPath)} ${shellQuote(opts.entrypoint || path.join(__dirname, 'index.js'))} approvals hook ${runtime} ${event} --runtime ${shellQuote(config.runtimeId)}`;
+  const timeout = event => event === 'PermissionRequest' ? Math.ceil(config.waitMs / 1000) + 10 : runtime === 'codex' && event === 'SessionEnd' ? 3 : 5;
   value.hooks ||= {};
   const events = ['PermissionRequest', 'PostToolUse', ...(runtime === 'claude' ? ['PostToolUseFailure'] : []), 'SessionEnd'];
   for (const event of events) {
@@ -288,11 +303,11 @@ function planHookInstall(config, remove = false, opts = {}) {
       const hooks = row.hooks.filter(hook => typeof hook.command !== 'string' || !hook.command.endsWith(suffix));
       return hooks.length ? { ...row, hooks } : null;
     }).filter(Boolean);
-    if (!remove) retained.push({ matcher: '*', hooks: [{ type: 'command', command: command(event), timeout: event === 'PermissionRequest' ? Math.ceil(config.waitMs / 1000) + 10 : 5,
+    if (!remove) retained.push({ matcher: '*', hooks: [{ type: 'command', command: command(event), timeout: timeout(event),
       ...(runtime === 'codex' ? { statusMessage: event === 'PermissionRequest' ? 'Engram: waiting for your approval' : 'Engram: confirming approval activity' } : {}) }] });
     if (retained.length) value.hooks[event] = retained; else delete value.hooks[event];
   }
-  return { file, value, managed: events.map(event => ({ event, command: command(event), timeout: event === 'PermissionRequest' ? Math.ceil(config.waitMs / 1000) + 10 : 5 })) };
+  return { file, value, managed: events.map(event => ({ event, command: command(event), timeout: timeout(event) })) };
 }
 async function runApprovalsCli(args, deps = {}) {
   const [action, ...rest] = args; const output = deps.output || process.stdout;
