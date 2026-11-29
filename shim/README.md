@@ -354,6 +354,10 @@ the bearer credential, workspace and permissions are preserved. A shared key can
 therefore receive declarations from more than one client without being globally
 relabeled.
 
+A credential registered as generic `other` can retain a known product on an
+actual report as reported source metadata. A specific registered product still
+takes precedence. Neither case changes the authenticated agent or its access.
+
 For a `record_action` call the agent actually makes, the connector supplies the
 runtime's canonical `harness` only if that argument is absent. Caller-supplied
 source fields are preserved. This option starts no task, sends no heartbeat and

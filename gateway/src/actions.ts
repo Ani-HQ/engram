@@ -5,6 +5,7 @@ import { sql } from "./db";
 import { canUseTool, DEFAULT_POLICIES, hasOauthScope, normalizeToken, type TokenRecord } from "./policies";
 import { redactSecrets } from "./redact";
 import { parseReportedSource } from "./agent-source";
+import { canonicalAgentProduct } from "../../web/agent-product.js";
 
 export type ActionStatus = "completed" | "failed" | "running";
 
@@ -205,7 +206,12 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
   const actor = actionActorFor(token, true);
   const input = parseActionInput(raw);
   const fingerprint = actionInputFingerprint(input);
-  const registered = actor.source?.kind === "registered" ? actor.source : null;
+  const reportedProduct = canonicalAgentProduct(input.harness);
+  // A shared connection's generic placeholder cannot identify its runtime.
+  // Explicit known products remain reported hints; specific registrations
+  // still take precedence and authenticated identity/permissions never change.
+  const genericRefinement = actor.source?.harness === "other" && reportedProduct && reportedProduct !== "other";
+  const registered = actor.source?.kind === "registered" && !genericRefinement ? actor.source : null;
   const harness = registered?.harness ?? input.harness;
   const sourceLabel = registered ? registered.label : input.sourceLabel;
   const sourceKind = registered ? "registered" : (harness || sourceLabel) ? "reported" : null;

@@ -240,4 +240,20 @@ describe("explicit task context and source metadata", () => {
     const reported = await recordAction(writer, { tool: "files.read", summary: "Reading", status: "running", currentStep: "Inspecting the manifest", harness: "grok-bot", sourceLabel: "Reviewer" }, store.db);
     expect(reported.action).toMatchObject({ agent: writer.name, currentStep: "Inspecting the manifest", harness: "grok-bot", sourceLabel: "Reviewer", sourceKind: "reported" });
   });
+
+  test("a generic shared registration permits only a known reported product refinement", async () => {
+    const registered = normalizeToken({ ...writer, source: { harness: "other", label: "Shared connection", kind: "registered" } });
+    for (const [harness, expectedHarness, label, kind] of [
+      ["open-claw", "openclaw", "Caller label", "reported"],
+      ["hermes_agent", "hermes", "Caller label", "reported"],
+      [undefined, "other", "Shared connection", "registered"],
+      ["other", "other", "Shared connection", "registered"],
+      ["custom-private-runtime", "other", "Shared connection", "registered"],
+    ]) {
+      const store = database();
+      const result = await recordAction(registered, { tool: "agent.task", summary: "An actual supplied report", harness, sourceLabel: "Caller label" }, store.db);
+      expect(result.action).toMatchObject({ agent: writer.name, harness: expectedHarness, sourceLabel: label, sourceKind: kind, evidence: "reported" });
+      expect(store.calls.find(call => call.query.includes("INSERT INTO action_events"))!.values[1]).toBe(writer.orgId);
+    }
+  });
 });
