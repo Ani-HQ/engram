@@ -1,0 +1,50 @@
+/* Attention and Jobs compose shared focus rows, panels and evidence. Only their
+   surface layout lives here; visual/state decisions stay in design-system.css. */
+.work-board, .work-board-list-side, .work-board-detail, .work-board-project { min-width: 0; }
+.work-board-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-6); align-items: start; }
+.work-board-layout[data-detail-open='true'] { grid-template-columns: minmax(260px, .9fr) minmax(0, 1.1fr); }
+.work-board-detail, .work-board-section, .work-board-sections, .work-board-tab-panel { display: grid; gap: var(--ds-space-5); }
+.work-board-list-side > .ds-toolbar { margin-bottom: var(--ds-space-5); }
+.work-board-list-side > .work-board-filters { margin-bottom: var(--ds-space-3); }
+.work-board-detail[hidden] { display: none; }
+.work-board-list, .work-board-groups, .work-board-project { display: grid; gap: var(--ds-space-3); }
+.work-board-groups { gap: var(--ds-space-8); }
+.work-board-filters { display: flex; flex-wrap: wrap; gap: var(--ds-space-3); align-items: end; }
+.work-board-search { flex: 1 1 240px; min-width: 0; }
+.work-board-filter { flex: 1 1 130px; min-width: 0; }
+.work-board-filter > select, .work-board-filter > .ds-select, .work-board-search > input { width: 100%; min-width: 0; }
+.work-board-switcher { flex-wrap: wrap; }
+.work-board-actions, .work-board-identity, .work-board-state { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); min-width: 0; }
+.work-board-actions { margin-top: var(--ds-space-2); }
+.work-board-identity { flex-wrap: nowrap; align-items: start; }
+.work-board-identity > span:last-child { flex: 1 1 auto; }
+.work-board-identity > .ds-mark, .work-board-state > .icon { flex-shrink: 0; }
+.work-board-identity > span, .work-board-state > span { min-width: 0; overflow-wrap: anywhere; }
+.work-board-item .ds-focus-meta:empty, .work-board-messages:empty { display: none; }
+.work-board-notice { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--ds-space-3); }
+.work-board-notice > span { flex: 1 1 220px; min-width: 0; }
+.work-board-decision { position: static; }
+.work-board-detail .ds-action-bar { flex-wrap: wrap; }
+.work-board-detail .ds-action-bar > p { flex: 1 1 200px; }
+.work-board-detail .ds-action-bar-actions { flex-wrap: wrap; }
+.work-board-detail .ds-code-scroll { max-width: 100%; margin: 0; }
+.work-board-detail .ds-evidence-list, .work-board-detail .ds-task-record { min-width: 0; }
+.work-board-detail :is(p, dd, h2, h3, h4, summary) { overflow-wrap: anywhere; }
+.work-board-detail details { min-width: 0; }
+.work-board-detail details[open] > :not(summary) { margin-top: var(--ds-space-4); }
+.work-board-timeline, .work-board-contributors { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--ds-space-5); }
+.work-board-timeline > li, .work-board-contributors > li { display: grid; gap: var(--ds-space-2); min-width: 0; }
+.work-board-coverage { margin-block: var(--ds-space-4); }
+.work-board-list-side > .field-hint { margin: 0; }
+@media (max-width: 1000px) {
+  .work-board-layout[data-detail-open='true'] { grid-template-columns: minmax(0, 1fr); }
+  .work-board-layout[data-detail-open='true'] > .work-board-list-side { display: none; }
+}
+@media (max-width: 600px) {
+  .work-board-filters { align-items: stretch; }
+  .work-board-search { flex-basis: 100%; }
+  .work-board-filter { flex-basis: 130px; }
+  .work-board-detail .ds-action-bar-actions { width: 100%; }
+  .work-board-detail .ds-action-bar-actions > button { flex: 1 1 auto; }
+  .work-board-item .work-board-actions { width: 100%; }
+}

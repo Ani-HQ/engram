@@ -2,6 +2,12 @@
 
 One-command MCP harness connector and stdio-to-HTTP proxy for engram.
 
+Explicit, private execution approvals are a separate opt-in from memory
+reporting. `engram-mcp approvals --help` exposes dedicated runtime pairing,
+reviewable/reversible Claude Code and local Codex hooks, and a scoped OpenClaw
+Gateway reviewer. See [remote approvals setup](../docs/REMOTE-APPROVALS.md).
+Unsupported clients and unconfirmed delivery remain in the native approval flow.
+
 Antigravity App, IDE and CLI support uses
 `engram-mcp setup antigravity --project <directory>` with a separate workspace
 access key. It writes the shared `~/.gemini/config/mcp_config.json` and a named

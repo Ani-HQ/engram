@@ -1,0 +1,203 @@
+import { h } from './profile.js';
+import { evidenceList, loadingState, observeLoadingMotion } from './design-system.js';
+import { attentionKinds, attentionStatus, attentionAvailability, filterAttention, isWaitingAttention, operationFields, stableWorkOrder, workTime, workAgo, workDeadline } from './work-board-model.js';
+import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, productName, codeScope, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, refreshWorkTimes } from './work-board-dom.js';
+
+const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Answered elsewhere', response_window_ended: 'Engram response window ended' };
+
+export function executionAttentionView({ api, isCurrent = () => true, fail = () => {}, requestId = null, initialState = {}, onSelectRequest = () => {}, onCloseRequest = () => {}, onOpenJob = null, pollMs = 5000, now = () => Date.now() }) {
+  let disposed = false, loading = false, listVersion = 0, detailVersion = 0, data = null, listError = '', detailError = '', rows = [];
+  let selectedId = requestId || initialState.selectedId || null, detailData = null, linkedJob = null, selectedDigest = null, detailBusy = false, decisionBusy = false, uncertain = false, detailStale = false, offset = 0, renderedDetail = '';
+  const state = { status: ['pending', 'history', 'all'].includes(initialState.status) ? initialState.status : 'pending', query: initialState.query || '', kind: initialState.kind || '', project: initialState.project || '', agent: initialState.agent || '' };
+  // Kept by reference in the workspace's in-memory view snapshot. A transport
+  // still settling after navigation must continue to lock that exact request.
+  // Entries contain only delivery state, choice and receipt status, never scope.
+  const decisionStates = initialState.decisionStates instanceof Map ? initialState.decisionStates : new Map();
+  const current = () => !disposed && isCurrent();
+  const clock = () => now() + offset;
+  const cache = new Map();
+  const announce = h('p', { class: 'ds-sr-only', role: 'status', 'aria-live': 'polite' });
+  const list = h('div', { class: 'work-board-list', role: 'list', 'aria-label': 'Attention requests' });
+  const listMessage = h('div', { class: 'work-board-messages' });
+  const results = h('div', { class: 'ds-results' }, listMessage, list);
+  const detail = h('section', { class: 'ds-panel work-board-detail', 'aria-label': 'Request details', hidden: !selectedId });
+  const listSide = h('div', { class: 'work-board-list-side' });
+  const layout = h('div', { class: 'work-board-layout', 'data-detail-open': String(Boolean(selectedId)) }, listSide, detail);
+  const refresh = button('Refresh', () => load(), { class: 'small', 'data-work-focus': 'refresh-inbox' });
+  const count = h('p', { class: 'field-hint' });
+  const coverage = h('p', { class: 'field-hint work-board-coverage' });
+  const search = h('input', { type: 'search', placeholder: 'Search requests…', 'aria-label': 'Search attention requests', value: state.query, oninput: event => { state.query = event.target.value; renderList(); } });
+  const tabs = [['pending', 'Pending'], ['history', 'History']].map(([value, label]) => button(label, () => { state.status = value; renderList(); }, { class: 'small', 'aria-pressed': String(state.status === value), 'data-status': value }));
+  const kind = workSelect('Request type', value => { state.kind = value; renderList(); });
+  const project = workSelect('Project', value => { state.project = value; renderList(); });
+  const agent = workSelect('Agent', value => { state.agent = value; renderList(); });
+  const filters = h('div', { class: 'work-board-filters' }, h('label', { class: 'field work-board-search' }, h('span', {}, 'Search'), search), kind.field, project.field, agent.field);
+  listSide.append(h('div', { class: 'ds-toolbar' }, h('div', { class: 'ds-segmented work-board-switcher', role: 'group', 'aria-label': 'Attention history' }, tabs), refresh), filters, count, results);
+  const element = h('div', { class: 'work-board execution-attention-view' }, coverage, layout, announce);
+  const motion = observeLoadingMotion(element);
+
+  function syncControls() {
+    for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.status === state.status));
+    updateOptions(kind.select, 'All types', Object.entries(attentionKinds), state.kind);
+    updateOptions(project.select, 'All projects', [...new Set(rows.map(item => item.project).filter(Boolean))].sort().map(name => [name, name]), state.project);
+    const agents = new Map();
+    for (const item of rows) {
+      const id = item.runtimeId || item.agent || item.product;
+      if (id && !agents.has(id)) agents.set(id, [productName(item), item.agent && item.agent !== productName(item) ? item.agent : null, item.host, item.profile].filter(Boolean).join(' · '));
+    }
+    updateOptions(agent.select, 'All agents', [...agents], state.agent);
+    const waiting = rows.filter(isWaitingAttention).length;
+    tabs[0].textContent = `Pending ${waiting}`;
+    tabs[1].textContent = `History ${rows.length - waiting}`;
+    refresh.setAttribute('aria-disabled', String(loading));
+    refresh.textContent = loading ? 'Refreshing…' : 'Refresh';
+  }
+  function resetFilters() { state.query = ''; state.kind = ''; state.project = ''; state.agent = ''; search.value = ''; renderList(); search.focus(); }
+  function renderList() {
+    if (!current()) return;
+    syncControls();
+    const filtered = filterAttention(rows, state), hasFilters = Boolean(state.query || state.kind || state.project || state.agent);
+    count.textContent = data ? `${filtered.length} ${filtered.length === 1 ? 'request' : 'requests'}${hasFilters ? filtered.length === 1 ? ' matches your filters' : ' match your filters' : ''}` : '';
+    const paired = data?.coverage?.paired;
+    coverage.textContent = data ? `${Number.isFinite(paired) ? `${paired} paired ${paired === 1 ? 'runtime' : 'runtimes'}. ` : ''}Remote decisions require a paired, supported session. Other agent sessions may still need attention in their native app. Pair a supported runtime below.${data.moreReported || data.moreRequests ? ' Showing a limited set of received requests. Open Jobs or the native sessions for additional work.' : ''}` : '';
+    listMessage.replaceChildren();
+    if (listError) listMessage.append(workNotice(data ? `Could not refresh. Showing the last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
+    if (!data && !listError) listMessage.append(loadingState({ label: 'Loading attention requests…', lines: 3 }));
+    if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try another filter or clear the current selection.' : state.status === 'history' ? 'Decided, cancelled and ended requests remain here with their history.' : 'Requests from paired runtimes appear here. Sessions without an approval adapter may still be waiting in their native app.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
+    keyedWorkRows(list, filtered, requestCard, cache);
+    refreshWorkTimes(list, clock());
+  }
+  function requestCard(item) {
+    const open = () => openRequest(item.id);
+    return h('article', { class: 'ds-focus-row work-board-item ds-row-hover', role: 'listitem', 'data-request-id': item.id, 'data-selected': String(item.id === selectedId) },
+      h('div', { class: 'ds-focus-content' },
+        h('div', { class: 'ds-focus-meta' }, workState(attentionKinds[item.kind] || 'Needs attention', { glyph: item.kind === 'permission' ? 'key-round' : item.kind === 'question' ? 'message-square' : 'circle-alert' }), item.project && h('span', {}, item.project)),
+        h('h3', { class: 'ds-focus-title' }, item.title || 'Request details unavailable'),
+        item.summary && h('p', { class: 'ds-focus-description' }, item.summary),
+        h('div', { class: 'ds-focus-meta' }, workIdentity(item), h('span', {}, item.source === 'native' ? 'Native request' : 'Agent-reported')),
+        h('div', { class: 'ds-focus-meta' }, item.status !== 'pending' && h('span', {}, attentionStatus(item)), h('time', { datetime: item.createdAt, title: workTime(item.createdAt), 'data-work-relative': item.createdAt, 'data-work-prefix': item.status === 'pending' ? 'Waiting' : 'Received' }, item.status === 'pending' ? `Waiting ${workAgo(item.createdAt, clock()).replace(/ ago$/, '')}` : `Received ${workAgo(item.createdAt, clock())}`), item.source === 'native' && item.lastConfirmedAt && h('time', { datetime: item.lastConfirmedAt, title: workTime(item.lastConfirmedAt), 'data-work-relative': item.lastConfirmedAt, 'data-work-prefix': 'Confirmed' }, `Confirmed ${workAgo(item.lastConfirmedAt, clock())}`), item.kind === 'permission' && h('span', { title: item.expiresAt ? workTime(item.expiresAt) : undefined, 'data-work-deadline': item.expiresAt || '' }, workDeadline(item.expiresAt, clock()))),
+        h('div', { class: 'work-board-actions' }, button(item.kind === 'permission' ? 'Review request' : 'View details', open, { class: 'small', 'data-work-focus': `request-${item.id}` }), item.taskId && jobLink(item.taskId))));
+  }
+  function jobLink(id) { return h('a', { class: 'ds-button small', href: `#jobs?job=${encodeURIComponent(id)}`, onclick: onOpenJob ? event => { event.preventDefault(); onOpenJob(id); } : undefined }, 'View job'); }
+
+  function renderDetail() {
+    if (!current() || !selectedId) { detail.hidden = true; layout.dataset.detailOpen = 'false'; return; }
+    detail.hidden = false; layout.dataset.detailOpen = 'true';
+    const close = button('Back to requests', () => closeDetail(), { class: 'small text', 'data-work-focus': 'close-request' });
+    if (!detailData) { preserveWorkFocus(detail, () => detail.replaceChildren(h('div', { class: 'ds-heading-label' }, close), detailError ? workNotice(detailError, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : loadingState({ label: 'Loading request details…', lines: 3 }))); return; }
+    const pendingDecision = decisionStates.get(selectedId);
+    decisionBusy = pendingDecision?.state === 'sending'; uncertain = pendingDecision?.state === 'uncertain';
+    const item = pendingDecision?.state === 'confirmed' && detailData.request.status === 'pending' ? { ...detailData.request, status: pendingDecision.status || 'decision_queued', decision: pendingDecision.choice, canDecide: false } : detailData.request;
+    const availability = attentionAvailability(item, { now: clock(), stale: detailStale || uncertain });
+    const signature = JSON.stringify({ item: detailData, pendingDecision, linkedJob, availability, detailError, detailBusy, decisionBusy, uncertain });
+    if (signature === renderedDetail) return;
+    renderedDetail = signature;
+    const stateLine = decisionBusy ? 'Sending decision…' : uncertain ? 'Decision delivery not confirmed' : attentionStatus(item);
+    const status = workState(stateLine, { glyph: decisionBusy ? 'loader-circle' : item.status === 'pending' ? 'key-round' : ['completed', 'acknowledged'].includes(item.status) ? 'circle-check' : 'clock' });
+    const actions = h('div', { class: 'ds-action-bar work-board-decision' }, h('p', { class: 'field-hint' }, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason), h('div', { class: 'ds-action-bar-actions' }));
+    const actionButtons = actions.lastElementChild;
+    if (item.status === 'pending' && item.kind === 'permission' && !uncertain) {
+      actionButtons.append(button('Deny', () => decide('deny'), { class: 'small', 'aria-disabled': String(decisionBusy || !availability.available), 'data-work-focus': 'deny-request' }), button(decisionBusy ? 'Sending decision…' : 'Approve once', () => decide('approve'), { class: 'primary small', 'aria-disabled': String(decisionBusy || !availability.available), 'data-work-focus': 'approve-request' }));
+    }
+    if (uncertain || detailStale || ['decision_queued', 'decision_returned', 'acknowledged'].includes(item.status)) actionButtons.append(button(detailBusy ? 'Checking status…' : 'Check status', () => loadDetail({ reconcile: true }), { class: 'small', 'aria-disabled': String(detailBusy), 'data-work-focus': 'check-request' }));
+    if (!availability.available && !decisionBusy && item.status === 'pending') actionButtons.append(button('Show native session', () => { detail.querySelector('[data-native-session]')?.focus({ preventScroll: true }); }, { class: 'small text', 'data-work-focus': 'show-session' }));
+    const operation = item.operation || {};
+    let argumentText = '';
+    if (operation.arguments !== undefined && operation.arguments !== null) { try { argumentText = typeof operation.arguments === 'string' ? operation.arguments : JSON.stringify(operation.arguments, null, 2); } catch { argumentText = 'Arguments unavailable'; } }
+    const timeline = h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Request history' }, (detailData.events || []).map(event => h('li', {}, h('strong', {}, EVENT_LABELS[event.type] || 'Request update'), event.detail && h('p', {}, event.detail), h('p', { class: 'field-hint' }, h('time', { datetime: event.at }, workTime(event.at)), event.actor ? ` · ${event.actor}` : ''))));
+    preserveWorkFocus(detail, () => detail.replaceChildren(...[
+      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '' }, item.title || 'Request'), item.summary && h('p', {}, item.summary), workIdentity(item)),
+      detailError ? workNotice(detailError, { tone: 'danger' }) : null,
+      item.scopeRedacted ? workNotice('Some action details are withheld. Review the complete operation in the native agent.', { tone: 'warning' }) : null,
+      workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null),
+      actions,
+      item.reason ? workSection('Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Reason supplied by the native adapter.' : 'Agent-reported context.')) : null,
+      item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'Open the linked job for its saved context and contributors.'), jobLink(item.taskId)) : null,
+      workSection('Native session', item.handoff?.instructions ? h('p', {}, item.handoff.instructions) : null, h('div', { tabindex: '-1', 'data-native-session': '' }, evidenceList([
+        { label: 'Agent', value: productName(item), note: item.source === 'native' ? 'Native request' : 'Agent-reported' },
+        { label: 'Machine', value: item.host || 'Not supplied' }, { label: 'Runtime profile', value: item.profile || 'Not supplied' },
+        { label: 'Session', value: item.sessionId || 'Not supplied' }, { label: 'Connection', value: detailData.runtime?.status || 'Not confirmed', note: detailData.runtime?.lastSeenAt ? `Last contact ${workTime(detailData.runtime.lastSeenAt)}` : undefined },
+        { label: 'Native deadline', value: item.expiresAt ? workTime(item.expiresAt) : 'Deadline not supplied' },
+        ...(item.responseWindowEndsAt ? [{ label: 'Engram response window', value: workTime(item.responseWindowEndsAt) }] : []),
+      ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Engram cannot provide.')),
+      workSection('History', timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
+      h('details', { 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
+      h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean)));
+  }
+
+  async function load({ quiet = false } = {}) {
+    if (!current() || loading) return;
+    const version = ++listVersion; loading = true; syncControls();
+    if (!data) renderList();
+    try {
+      const result = await api.attention({ status: 'all' });
+      if (!current() || version !== listVersion) return;
+      if (!Array.isArray(result?.requests)) throw new Error('The request list was unavailable.');
+      data = result; rows = stableWorkOrder(rows, result.requests); listError = '';
+      if (result.serverNow && Number.isFinite(Date.parse(result.serverNow))) offset = Date.parse(result.serverNow) - now();
+      if (!quiet) announce.textContent = `${rows.filter(isWaitingAttention).length} pending requests received.`;
+    } catch (error) { if (current() && version === listVersion) { fail(error); listError = error.message || 'Requests could not be loaded.'; } }
+    finally { if (current() && version === listVersion) { loading = false; renderList(); } }
+  }
+  async function loadDetail({ reconcile = false, quiet = false, force = false } = {}) {
+    decisionBusy = decisionStates.get(selectedId)?.state === 'sending';
+    if (!current() || !selectedId || detailBusy || decisionBusy && !force) return;
+    const id = selectedId, version = ++detailVersion; detailBusy = true;
+    if (!detailData || !quiet) renderDetail();
+    try {
+      const result = await api.attentionRequest(id);
+      if (!current() || id !== selectedId || version !== detailVersion) return;
+      if (!result?.request || result.request.id !== id) throw new Error('This request is unavailable.');
+      const previousStatus = detailData?.request?.status;
+      detailData = result; detailError = ''; detailStale = false; selectedDigest = result.request.operationDigest;
+      const pendingDecision = decisionStates.get(id);
+      if (result.request.status !== 'pending' || reconcile && pendingDecision?.state === 'uncertain') decisionStates.delete(id);
+      decisionBusy = decisionStates.get(id)?.state === 'sending'; uncertain = decisionStates.get(id)?.state === 'uncertain';
+      if (previousStatus && previousStatus !== result.request.status) announce.textContent = attentionStatus(result.request);
+      const index = rows.findIndex(item => item.id === id); if (index >= 0) rows[index] = result.request;
+      if (result.request.taskId && linkedJob?.job?.id !== result.request.taskId && typeof api.job === 'function') {
+        const job = await api.job(result.request.taskId).catch(() => null);
+        if (!current() || id !== selectedId || version !== detailVersion) return;
+        linkedJob = job;
+      }
+    } catch (error) { if (current() && id === selectedId && version === detailVersion) { fail(error); detailError = error.message || 'Request status could not be checked.'; detailStale = true; } }
+    finally { if (current() && id === selectedId && version === detailVersion) { detailBusy = false; renderDetail(); renderList(); } }
+  }
+  async function decide(choice) {
+    if (!current() || decisionStates.has(selectedId) || decisionBusy || uncertain || !detailData?.request || !attentionAvailability(detailData.request, { now: clock(), stale: detailStale }).available) return;
+    // A pending status read predates this decision. It must never restore the
+    // earlier pending state after the mutation is accepted.
+    const id = selectedId, digest = selectedDigest, version = ++detailVersion;
+    const pendingDecision = { state: 'sending', choice };
+    decisionStates.set(id, pendingDecision);
+    detailBusy = false; decisionBusy = true; detailError = ''; renderDetail();
+    try {
+      const result = await api.decideAttention(id, { choice, operationDigest: digest });
+      if (!result?.request || result.request.id !== id || result.request.operationDigest !== digest || result.request.status === 'pending' || attentionStatus(result.request) === 'Status unconfirmed') throw new Error('The decision result was not confirmed.');
+      if (decisionStates.get(id) === pendingDecision) { pendingDecision.state = 'confirmed'; pendingDecision.status = result.request.status; }
+      if (!current() || id !== selectedId || version !== detailVersion) return;
+      detailData = result; announce.textContent = attentionStatus(result.request);
+      const index = rows.findIndex(item => item.id === id); if (index >= 0) rows[index] = result.request;
+    } catch (error) {
+      if (decisionStates.get(id) === pendingDecision) pendingDecision.state = 'uncertain';
+      if (!current() || id !== selectedId || version !== detailVersion) return;
+      fail(error); uncertain = true; detailError = 'Decision delivery was not confirmed. Check status before trying another decision.';
+    } finally { if (current() && id === selectedId && version === detailVersion) { decisionBusy = false; renderDetail(); renderList(); } }
+  }
+  function openRequest(id, { notify = true } = {}) {
+    if (!current() || !id) return;
+    if (selectedId === id && detailData) return;
+    selectedId = id; detailVersion++; detailBusy = false; decisionBusy = decisionStates.get(id)?.state === 'sending'; detailData = null; linkedJob = null; detailError = ''; uncertain = decisionStates.get(id)?.state === 'uncertain'; detailStale = true; selectedDigest = null; renderedDetail = '';
+    renderDetail(); if (notify) onSelectRequest(id); loadDetail({ force: true }).then(() => { if (current() && selectedId === id) detail.querySelector('[data-work-heading]')?.focus({ preventScroll: true }); });
+  }
+  function closeDetail({ notify = true } = {}) {
+    const previous = selectedId; selectedId = null; detailVersion++; detailBusy = false; detailData = null; linkedJob = null;
+    renderDetail(); if (notify) onCloseRequest();
+    [...list.querySelectorAll('[data-work-focus]')].find(node => node.getAttribute('data-work-focus') === `request-${previous}`)?.focus({ preventScroll: true });
+  }
+  detail.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); closeDetail(); } });
+  const tick = () => { if (!current() || document.hidden) return; load({ quiet: true }); if (selectedId) loadDetail({ quiet: true }); };
+  const timer = pollMs > 0 ? setInterval(tick, Math.max(1000, pollMs)) : null;
+  renderList(); load(); if (selectedId) { decisionBusy = decisionStates.get(selectedId)?.state === 'sending'; loadDetail({ force: true }); }
+  return { element, openRequest, closeDetail, refresh: () => { load(); if (selectedId) loadDetail({ reconcile: true }); }, snapshot: () => ({ ...state, selectedId, decisionStates }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
+}

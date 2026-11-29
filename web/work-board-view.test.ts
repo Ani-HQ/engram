@@ -1,0 +1,187 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { executionAttentionView } from './execution-attention-view.js';
+import { jobsBoardView } from './jobs-board-view.js';
+import { attentionAvailability, attentionStatus, filterAttention, filterJobs, groupJobs, jobState, stableWorkOrder, workFreshness } from './work-board-model.js';
+
+class Element {
+  tag: string; attrs: Record<string, string> = {}; dataset: Record<string, string> = {}; children: Element[] = []; events: Record<string, Function> = {}; parent: Element | null = null;
+  text = ''; value = ''; hidden = false; open = false; scrollTop = 0; style = { removeProperty() {} };
+  constructor(tag: string, text = '') { this.tag = tag; this.text = text; }
+  setAttribute(key: string, value: string) { this.attrs[key] = String(value); if (key.startsWith('data-')) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase())] = String(value); if (key === 'value') this.value = String(value); if (key === 'hidden') this.hidden = true; }
+  getAttribute(key: string) { return this.attrs[key] ?? null; }
+  removeAttribute(key: string) { delete this.attrs[key]; }
+  addEventListener(key: string, callback: Function) { this.events[key] = callback; }
+  append(...children: (Element | string)[]) { for (const value of children) { const child = value instanceof Element ? value : new Element('#text', String(value)); child.parent = this; this.children.push(child); } }
+  replaceChildren(...children: Element[]) { this.children.forEach(child => child.parent = null); this.children = []; this.text = ''; this.append(...children); }
+  replaceWith(node: Element) { if (this.parent) { const parent = this.parent; const index = parent.children.indexOf(this); parent.children[index] = node; node.parent = parent; this.parent = null; } }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); this.parent = null; }
+  contains(node: Element | null): boolean { return node === this || this.children.some(child => child.contains(node)); }
+  get childElementCount() { return this.children.filter(child => child.tag !== '#text').length; }
+  get lastElementChild() { return this.children.filter(child => child.tag !== '#text').at(-1)!; }
+  set textContent(value: string) { this.text = String(value); this.children = []; }
+  get textContent(): string { return this.text + this.children.map(child => child.textContent).join(''); }
+  querySelectorAll(selector: string): Element[] {
+    const attribute = selector.match(/^(\w+)?\[([^=\]]+)(?:="([^"]*)")?\]$/);
+    return nodes(this).slice(1).filter(node => attribute ? (!attribute[1] || node.tag === attribute[1]) && node.getAttribute(attribute[2]) !== null && (attribute[3] === undefined || node.getAttribute(attribute[2]) === attribute[3]) : selector.startsWith('.') ? (node.attrs.class || '').split(' ').includes(selector.slice(1)) : node.tag === selector);
+  }
+  querySelector(selector: string) { return this.querySelectorAll(selector)[0] || null; }
+  focus() { (globalThis.document as any).activeElement = this; }
+  fire(type: string, extra: Record<string, unknown> = {}) { return this.events[type]?.({ currentTarget: this, target: this, preventDefault() {}, defaultPrevented: false, ...extra }); }
+}
+const nodes = (node: Element): Element[] => [node, ...node.children.flatMap(nodes)];
+const find = (root: Element, text: string) => nodes(root).find(node => node.tag === 'button' && node.textContent === text)!;
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const original = { Node: globalThis.Node, document: globalThis.document };
+const mounted: { dispose(): void }[] = [];
+beforeEach(() => Object.assign(globalThis, { Node: Element, document: { activeElement: null, hidden: false, createElement: (tag: string) => new Element(tag), createElementNS: (_ns: string, tag: string) => new Element(tag), createTextNode: (text: string) => new Element('#text', text) } }));
+afterEach(() => { mounted.splice(0).forEach(view => view.dispose()); Object.assign(globalThis, original); });
+
+const now = Date.parse('2026-11-29T12:00:00Z');
+const request = { id: 'ear_1', kind: 'permission', title: 'Run reporting tests', summary: 'Run the repository test command once.', reason: 'Verify the reporting change.', project: 'Engram', taskId: 'task_1', runtimeId: 'ert_1', product: 'claude-code', host: 'Example Lenovo', profile: 'Default', sessionId: 's1', nativeRequestId: 'n1', operation: { tool: 'Bash', command: 'bun test test/actions.test.ts', cwd: '/example/engram' }, operationDigest: 'a'.repeat(64), scopeRedacted: false, status: 'pending', createdAt: new Date(now - 45000).toISOString(), updatedAt: new Date(now - 2000).toISOString(), expiresAt: new Date(now + 600000).toISOString(), canDecide: true, source: 'native', decision: null };
+const job = { id: 'task_1', title: 'Improve activity reporting', project: 'Engram', state: 'open', objective: 'Explain work with truthful evidence.', currentStep: 'Waiting to run tests.', next: 'Review the test result.', updatedAt: request.updatedAt, lastSignalAt: new Date(now - 3600000).toISOString(), attentionCount: 1, lineages: 1, contributors: [{ agent: 'Example Claude Code', product: 'claude-code', host: 'Example Lenovo' }] };
+const payload = (item = request) => ({ request: { ...item }, runtime: { status: 'online', lastSeenAt: request.updatedAt }, events: [] });
+const listResult = (requests = [request]) => ({ requests, coverage: { paired: 1, online: 1 }, serverNow: new Date(now).toISOString() });
+
+describe('work board evidence and capability boundaries', () => {
+  test('remote decisions require the exact supported, current, reviewable native request', () => {
+    expect(attentionAvailability(request, { now }).available).toBe(true);
+    for (const override of [{ product: 'hermes' }, { product: 'cursor' }, { source: 'reported' }, { canDecide: false }, { operationDigest: null }, { scopeRedacted: true }, { status: 'decision_queued' }, { expiresAt: new Date(now - 1).toISOString() }]) expect(attentionAvailability({ ...request, ...override }, { now }).available).toBe(false);
+    expect(attentionAvailability(request, { now, stale: true }).available).toBe(false);
+  });
+  test('delivery, native acceptance and execution keep separate labels', () => {
+    expect(attentionStatus({ status: 'decision_queued' })).toContain('waiting for agent');
+    expect(attentionStatus({ status: 'decision_returned' })).toContain('awaiting native confirmation');
+    expect(attentionStatus({ status: 'acknowledged' })).toContain('awaiting work update');
+    expect(attentionStatus({ status: 'started' })).toBe('Action started');
+    expect(attentionStatus({ status: 'response_window_ended' })).toBe('Engram response window ended');
+    expect(attentionStatus({ status: 'superseded' })).toBe('Superseded by newer job context');
+    expect(workFreshness(job.lastSignalAt, now)).toContain('Updates quiet');
+    expect(jobState(job)).toBe('Open');
+    expect(jobState({ state: 'closed' })).toContain('completion not confirmed');
+  });
+  test('filters keep reported blockers and distinct durable jobs without guessing links', () => {
+    const blocker = { ...request, id: 'erp_1', kind: 'blocked', source: 'reported', canDecide: false, runtimeId: null, product: null };
+    expect(filterAttention([request, blocker], { status: 'pending', kind: 'blocked' }).map(item => item.id)).toEqual(['erp_1']);
+    expect(filterJobs([job, { ...job, id: 'task_2', state: 'completed', attentionCount: 0 }], { status: 'attention' }).map(item => item.id)).toEqual(['task_1']);
+    expect(groupJobs([job, { ...job, id: 'task_2' }])[0].jobs).toHaveLength(2);
+    expect(stableWorkOrder([{ id: 'a' }, { id: 'b' }], [{ id: 'b', updatedAt: 'new' }, { id: 'a' }, { id: 'c' }]).map(item => item.id)).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('attention decision flow', () => {
+  test('submits the reviewed digest once and waits for the native agent after queue acceptance', async () => {
+    const calls: any[] = []; let settle: (value: any) => void = () => {};
+    const api = { attention: async () => listResult(), attentionRequest: async () => payload(), decideAttention: (id: string, body: any) => { calls.push({ id, body }); return new Promise(resolve => settle = resolve); } };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    expect(root.textContent).toContain('bun test test/actions.test.ts');
+    const approve = find(root, 'Approve once'); approve.focus(); const pending = approve.fire('click'); approve.fire('click');
+    expect(calls).toEqual([{ id: request.id, body: { choice: 'approve', operationDigest: request.operationDigest } }]);
+    settle(payload({ ...request, status: 'decision_queued', canDecide: false, decision: 'approve' } as any)); await pending;
+    expect(root.textContent).toContain('Decision saved · waiting for agent');
+    expect(root.textContent).not.toContain('Work resumed');
+    expect(find(root, 'Approve once')).toBeUndefined();
+    expect((globalThis.document as any).activeElement.textContent).toBe('Check status');
+  });
+  test('uncertain mutation delivery offers status reconciliation and preserves the reviewed scope', async () => {
+    let statusChecks = 0;
+    const api = { attention: async () => listResult(), attentionRequest: async () => { statusChecks++; return payload(); }, decideAttention: async () => { throw new Error('network lost'); } };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    await find(root, 'Approve once').fire('click');
+    expect(find(root, 'Approve once')).toBeUndefined();
+    expect(root.textContent).toContain('Decision delivery not confirmed');
+    expect(root.textContent).toContain(request.operation.command);
+    await find(root, 'Check status').fire('click');
+    expect(statusChecks).toBe(2);
+    expect(find(root, 'Approve once')).toBeDefined();
+  });
+  test('a pending status read cannot undo an accepted decision or restore approval controls', async () => {
+    let reads = 0, settleOldRead: (value: any) => void = () => {};
+    const api = { attention: async () => listResult(), attentionRequest: async () => {
+      if (++reads === 1) return payload();
+      return new Promise(resolve => settleOldRead = resolve);
+    }, decideAttention: async () => payload({ ...request, status: 'decision_queued', decision: 'approve', canDecide: false } as any) };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    view.refresh(); await tick();
+    expect(reads).toBe(2);
+    await find(root, 'Approve once').fire('click');
+    settleOldRead(payload()); await tick();
+    expect(root.textContent).toContain('Decision saved · waiting for agent');
+    expect(find(root, 'Approve once')).toBeUndefined(); expect(find(root, 'Deny')).toBeUndefined();
+  });
+  test('close and reopen preserves the in-flight request lock and ignores the old mutation view', async () => {
+    let settle: (value: any) => void = () => {}; let submits = 0;
+    const api = { attention: async () => listResult(), attentionRequest: async () => payload(), decideAttention: async () => { submits++; return new Promise(resolve => settle = resolve); } };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    const mutation = find(root, 'Approve once').fire('click');
+    view.closeDetail(); view.openRequest(request.id); await tick();
+    const sending = find(root, 'Sending decision…'); expect(sending.attrs['aria-disabled']).toBe('true'); sending.fire('click'); expect(submits).toBe(1);
+    settle(payload({ ...request, status: 'decision_queued', decision: 'approve', canDecide: false } as any)); await mutation;
+    view.refresh(); await tick();
+    expect(root.textContent).toContain('Decision saved · waiting for agent');
+    expect(find(root, 'Approve once')).toBeUndefined();
+  });
+  test('a remounted view shares only the delivery lock and retains it until status reconciliation', async () => {
+    let reject: (error: Error) => void = () => {};
+    const api = { attention: async () => listResult(), attentionRequest: async () => payload(), decideAttention: async () => new Promise((_resolve, fail) => reject = fail) };
+    const first = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(first); await tick();
+    const mutation = find(first.element as unknown as Element, 'Approve once').fire('click'); const saved = first.snapshot();
+    expect(JSON.stringify([...saved.decisionStates])).not.toContain(request.operation.command);
+    first.dispose();
+    const second = executionAttentionView({ api, requestId: request.id, initialState: saved, now: () => now, pollMs: 0 }); mounted.push(second); await tick();
+    const root = second.element as unknown as Element;
+    expect(find(root, 'Sending decision…')?.attrs['aria-disabled']).toBe('true');
+    reject(new Error('Transport outcome unknown')); await mutation;
+    // Polling may refresh context, but an uncertain write requires the person's
+    // explicit Check status before a new decision becomes available.
+    second.closeDetail(); second.openRequest(request.id); await tick();
+    expect(find(root, 'Approve once')).toBeUndefined();
+    expect(root.textContent).toContain('Decision delivery not confirmed');
+    await find(root, 'Check status').fire('click');
+    expect(find(root, 'Approve once')).toBeDefined();
+    expect(saved.decisionStates.size).toBe(0);
+    expect(JSON.stringify([...saved.decisionStates])).not.toContain(request.operation.command);
+  });
+  test('reported and unsupported sessions never get actionable approve/deny controls', async () => {
+    const item = { ...request, id: 'erp_1', product: 'hermes', source: 'reported', kind: 'blocked', runtimeId: null, operation: {}, canDecide: false, handoff: { instructions: 'Open Hermes on the example Fleet VM.' } };
+    const view = executionAttentionView({ api: { attention: async () => listResult([item] as any), attentionRequest: async () => payload(item as any) }, requestId: item.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    expect(find(root, 'Approve once')).toBeUndefined(); expect(find(root, 'Deny')).toBeUndefined();
+    expect(root.textContent).toContain('Open Hermes on the example Fleet VM.');
+    expect(root.textContent).toContain('Agent-reported');
+  });
+  test('late responses after a workspace switch are discarded', async () => {
+    let live = true, settle: (value: any) => void = () => {};
+    const view = executionAttentionView({ api: { attention: () => new Promise(resolve => settle = resolve) }, isCurrent: () => live, pollMs: 0 }); mounted.push(view);
+    live = false; settle(listResult([{ ...request, title: 'Previous workspace private request' }])); await tick();
+    expect(view.element.textContent).not.toContain('Previous workspace private request');
+  });
+  test('live refresh preserves the selected decision control and disclosure', async () => {
+    let updated = 0;
+    const view = executionAttentionView({ api: { attention: async () => listResult(), attentionRequest: async () => ({ ...payload(), events: [{ id: String(updated++), type: 'requested', at: request.createdAt }] }) }, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    find(root, 'Approve once').focus(); root.querySelector('details[data-work-disclosure]')!.open = true;
+    view.refresh(); await tick();
+    expect((globalThis.document as any).activeElement.textContent).toBe('Approve once');
+    expect(root.querySelector('details[data-work-disclosure]')!.open).toBe(true);
+  });
+});
+
+describe('jobs detail and retained view state', () => {
+  test('quiet jobs remain open, context is source-labeled, and tabs support keyboard selection', async () => {
+    const cp = { id: 'cp_1', savedBy: 'Example agent', savedAt: request.updatedAt, revision: 1, lineage: 'main', record: { objective: job.objective, next: job.next, decisions: [{ text: 'Do not equate delivery with execution.' }] } };
+    const view = jobsBoardView({ api: { jobs: async () => ({ jobs: [job], more: false }), job: async () => ({ job, current: cp, history: [cp], actions: [], requests: [] }) }, jobId: job.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    expect(root.textContent).toContain('Updates quiet'); expect(root.textContent).toContain('Open');
+    const context = find(root, 'Context'); context.fire('click');
+    expect(root.textContent).toContain('Do not equate delivery with execution.');
+    expect(root.textContent).toContain('Agent-reported context saved by Example agent');
+    const tablist = nodes(root).find(node => node.attrs.role === 'tablist')!; tablist.fire('keydown', { key: 'Home' });
+    expect(view.snapshot().tab).toBe('overview');
+    expect((globalThis.document as any).activeElement.textContent).toBe('Overview');
+    expect(view.snapshot().selectedId).toBe(job.id);
+  });
+});

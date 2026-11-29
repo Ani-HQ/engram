@@ -3,7 +3,7 @@
 const scenarios = new Set(['ready', 'loading', 'empty', 'error', 'mutation-error', 'read-only', 'slow-memory', 'long-content', 'signed-out', 'auth-error', 'auth-loading', 'team-member', 'switch-error']);
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-const contentPaths = new Set(['/api/activities', '/api/pages', '/api/connections', '/api/review', '/api/billing', '/api/members', '/api/policies', '/api/sharing', '/api/showcase', '/api/jev', '/api/insights']);
+const contentPaths = new Set(['/api/activities', '/api/pages', '/api/connections', '/api/review', '/api/billing', '/api/members', '/api/policies', '/api/sharing', '/api/showcase', '/api/jev', '/api/insights', '/api/attention', '/api/jobs']);
 
 export function uiReviewScenario(req: Request): string | null {
   try {
@@ -17,7 +17,7 @@ export function uiReviewScenario(req: Request): string | null {
 export async function reviewApi(req: Request, next: () => Promise<Response>): Promise<Response> {
   const scenario = uiReviewScenario(req), path = new URL(req.url).pathname;
   if (!scenario || scenario === 'ready') return next();
-  const read = req.method === 'GET', content = contentPaths.has(path) || path === '/api/page' || path.startsWith('/api/activities/');
+  const read = req.method === 'GET', content = contentPaths.has(path) || path === '/api/page' || path.startsWith('/api/activities/') || path.startsWith('/api/attention/') || path.startsWith('/api/jobs/');
   if (scenario === 'switch-error' && path === '/api/session/switch') return Response.json({ error: 'This local workspace switch failed. Try again.' }, { status: 503 });
   if (['signed-out', 'auth-error', 'auth-loading'].includes(scenario) && path === '/api/me') return Response.json({ error: 'Sign in to continue.' }, { status: 401 });
   if (scenario === 'auth-loading' && ['/api/login/email', '/api/orgs'].includes(path)) await Bun.sleep(2500);
@@ -35,6 +35,8 @@ export async function reviewApi(req: Request, next: () => Promise<Response>): Pr
     data.orgs = data.orgs.map((org: { id: number }) => org.id === data.org.id ? { ...org, role: 'member' } : org);
   }
   if (scenario === 'empty' && path === '/api/sharing') { data.received = []; data.shares = []; data.more = false; }
+  if (scenario === 'empty' && path === '/api/attention') { data.requests = []; data.runtimes = []; data.coverage = { paired: 0, online: 0 }; }
+  if (scenario === 'empty' && path === '/api/jobs') { data.jobs = []; data.more = false; }
   if (scenario === 'empty' && ['/api/activities', '/api/pages', '/api/connections', '/api/review'].includes(path)) {
     for (const key of ['activities', 'pages', 'connections', 'items', 'reviews', 'agents', 'tools']) if (Array.isArray(data[key])) data[key] = [];
     if (data.stats) data.stats = Object.fromEntries(Object.keys(data.stats).map(key => [key, 0]));
@@ -60,7 +62,7 @@ export async function reviewApi(req: Request, next: () => Promise<Response>): Pr
 }
 
 export function uiReviewPage(head = false): Response {
-  const views = [['activity', 'Activity'], ['memory', 'Memory'], ['connect', 'Connections'], ['activity?tab=checks', 'Activity checks'], ['sharing', 'Sharing'], ['workspace', 'Workspace'], ['billing', 'Plan & billing'], ['showcase', 'Public profile']];
+  const views = [['inbox', 'Attention'], ['jobs', 'Jobs'], ['activity', 'Activity'], ['memory', 'Memory'], ['connect', 'Connections'], ['activity?tab=checks', 'Activity checks'], ['sharing', 'Sharing'], ['workspace', 'Workspace'], ['billing', 'Plan & billing'], ['showcase', 'Public profile']];
   const html = `<!doctype html><html lang="en" data-design-system="signal"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Interaction review · Engram</title><link rel="stylesheet" href="/design-system.css"><style>body{padding:var(--ds-space-8)}main{max-width:1100px;margin:auto;display:grid;gap:var(--ds-space-6)}.review-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:var(--ds-space-4)}article{display:grid;gap:var(--ds-space-4)}nav{display:flex;flex-wrap:wrap;gap:var(--ds-space-2)}h1{font-size:var(--ds-text-2xl)}p{color:var(--ds-muted)}@media(max-width:600px){body{padding:var(--ds-space-4)}}</style></head><body><main><div class="ds-heading-group"><span class="ds-badge" data-tone="accent">Local interaction review</span><h1>Every view. The states in between.</h1><p>Actual app components with sample data. Scenarios affect only API requests from the selected review document. No email, provider, or payment request is sent. Loading deliberately slows fixture requests; errors and empty lists are simulated.</p></div><nav><a class="ds-button" href="/design-system">Shared components</a><a class="ds-button" href="/__mail-preview">Email states</a><a class="ds-button" href="/app#signin">Sign-in</a><a class="ds-button" href="/app#invite">Invitation</a></nav><section class="review-grid">${[...scenarios].map(state => `<article class="ds-card"><h2>${state.replaceAll('-', ' ')}</h2><nav aria-label="${state} views">${views.map(([view, label]) => `<a class="ds-button small" href="/__ui-review/app?state=${state}#${view}">${label}</a>`).join('')}</nav></article>`).join('')}</section></main></body></html>`;
   return new Response(head ? null : html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Content-Security-Policy': "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'" } });
 }

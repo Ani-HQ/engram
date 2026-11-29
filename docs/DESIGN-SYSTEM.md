@@ -503,3 +503,40 @@ rows and actions stack with 44px targets and no horizontal overflow at 320px.
 Connections leads with a "Connect this computer" panel that reuses `.ds-command`.
 
 Connection presence uses “No recent Engram contact” after the contact freshness window. It describes received requests, never server uptime; running outside Engram cannot be inferred.
+
+## Attention and Jobs composition
+
+The private `#inbox` and `#jobs` views compose `ds-focus-row`, panels, segmented
+filters, fields, notices, evidence lists, task records and native disclosures.
+`web/work-board.css` owns their wrapping filters, project groups and list/detail
+layout. The detail occupies the full surface below 1000px and its Back action
+returns to the preserved list. It is not an independently styled card system.
+The `/design-system#work-boards` gallery mounts the actual components against
+inert fixtures, with ready, pending, native acknowledgement, execution, expired,
+empty, error and loading examples. No gallery action contacts an agent.
+
+Execution decisions remain distinct from personal memory-sharing approvals.
+Approve once and Deny require a current server-authorized supported native
+request with a complete reviewable operation and exact digest. An error that
+leaves delivery uncertain replaces decision actions with Check status. Relay
+acceptance, returned hook response, native acknowledgement and execution keep
+separate words. A response window ending never claims a native expiry. Human
+waiting states stay static. Read-only reports show their provenance and native
+handoff instructions instead of unsupported controls.
+
+Each job represents a saved task identity with explicitly linked activity.
+Overview, Activity and Context tabs use complete arrow/Home/End keyboard
+behavior. Native requests and linked jobs share deep links. Polling keeps row
+order, selected controls, disclosures and filters; workspace changes discard
+late responses. Requests, lists and details preserve their last received data on
+refresh failure. Unknown freshness remains explicit, and a quiet signal never
+completes a job. Narrow screens keep the shared 44px targets and selectable full
+command text in a named scroll region. Reduced motion follows the shared rules.
+
+The Remote approval connections disclosure composes the existing fields,
+selects, panel, evidence list, notice and command patterns. Pairing codes are
+masked, shown only for the bounded pairing window and cleared on unmount. A
+created or copied code does not establish a connected or capable native adapter.
+
+Segmented filters retain a 44px minimum button target on narrow/coarse-pointer
+screens; their compact desktop rule must not override the shared touch minimum.

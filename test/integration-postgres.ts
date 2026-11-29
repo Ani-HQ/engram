@@ -545,8 +545,10 @@ try {
   }
   const { checkContinuation } = await import("./integration-continuation");
   checks += await checkContinuation(sql);
+  const { checkExecutionAttention } = await import("./integration-execution-attention");
+  checks += await checkExecutionAttention(sql);
 
-  process.stdout.write(JSON.stringify({ ok: true, checks, postgres: "real", coverage: ["repeatable migrations", "physical tenant databases", "token and live session isolation", "action union and filters", "trial persistence", "public aggregate privacy and unpublishing", "CLI workspace creation and owner login", "concurrent action lifecycle and delivery idempotency", "fresh and stale public activity", "private grouped activity and contributor methods", "durable insight queue and provider budget", "task continuation checkpoints, conflicts and lifecycle"] }) + "\n");
+  process.stdout.write(JSON.stringify({ ok: true, checks, postgres: "real", coverage: ["repeatable migrations", "physical tenant databases", "token and live session isolation", "action union and filters", "trial persistence", "public aggregate privacy and unpublishing", "CLI workspace creation and owner login", "concurrent action lifecycle and delivery idempotency", "fresh and stale public activity", "private grouped activity and contributor methods", "durable insight queue and provider budget", "task continuation checkpoints, conflicts and lifecycle", "private native request pairing, reviewer authority, delivery lifecycle and job linkage"] }) + "\n");
 } finally {
   await Promise.all([closeOrgPool("brain_org_2"), closeOrgPool("brain_org_3")]);
   await sql.end({ timeout: 2 });

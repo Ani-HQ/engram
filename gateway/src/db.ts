@@ -20,6 +20,7 @@ import { ensureDeviceAuthSchema } from "./device-auth-schema";
 import { ensureShowcaseScopeSchema } from "./showcase-schema";
 import { assertRuntimeSchema, ensureProvisioningSchema, markSchemaReady } from "./provisioning-schema";
 import { migrateContinuationTables } from "./continuation-schema";
+import { ensureExecutionAttentionSchema } from "./execution-attention-schema";
 
 export const sql = postgres(dbUrl("engram_gateway"), {
   max: 5,
@@ -563,6 +564,7 @@ export async function migrate() {
   await ensureTokenUsageSchema(sql);
   await ensureSiteAnalyticsSchema(sql);
   await ensureDeviceAuthSchema(sql);
+  await ensureExecutionAttentionSchema(sql);
   await protectGatewayMetadata(sql);
   await markSchemaReady(sql);
   if (databaseSecurity.authority === "inline") {

@@ -19,6 +19,7 @@ import { normalizeProfilePhoto, normalizeSquarePng, showcasePhotoUrl } from "../
 import { Resvg } from "@resvg/resvg-js";
 import { PRODUCTS } from "../gateway/src/public-activity";
 import { connectedProductList } from "../gateway/src/connected-products";
+import { devWorkBoard } from "./dev-work-board";
 
 // The standalone demo uses parser code only. Its in-memory handlers never call
 // database/provider operations, and a local preview cannot inherit hosted DB
@@ -293,6 +294,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   const expectedWorkspace = req.headers.get("x-engram-workspace");
   if (expectedWorkspace && expectedWorkspace !== String(session.org.id)) return json({ error: "The selected workspace changed. Please start the export again." }, 409, signupLinkHeaders);
   const workspaceId = session.org.id;
+  const workBoard = await devWorkBoard(req, session);
+  if (workBoard) return workBoard;
   if (["GET /api/device", "POST /api/device/approve", "POST /api/device/deny"].includes(route)) {
     const headers = { "Cache-Control": "no-store" };
     if (req.headers.get("x-engram-console") !== "1") return json({ error: "forbidden" }, 403, headers);
