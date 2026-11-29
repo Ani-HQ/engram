@@ -2,7 +2,12 @@ import { h } from "./profile.js";
 import { evidenceList, identityMark, loadingState } from "./design-system.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 
-const products = { "claude-code": { label: "Claude Code", mode: "permission-hook" }, openclaw: { label: "OpenClaw", mode: "gateway-approval" }, codex: { label: "Codex", mode: "codex-permission-hook" } };
+const products = {
+  "claude-code": { label: "Claude Code", mode: "permission-hook", hint: "Local Claude Code and the Claude app’s local Code tab share user hooks. Cloud sessions and Cowork need their own supported setup." },
+  openclaw: { label: "OpenClaw", mode: "gateway-approval", hint: "Install the scoped approval relay on the actual Gateway host." },
+  codex: { label: "Codex local desktop or CLI", mode: "codex-permission-hook", hint: "Requires local orchestration, a compatible PermissionRequest hook and native hook trust. Work Cloud does not load these local command hooks." },
+  antigravity: { label: "Antigravity selected commands", mode: "antigravity-command-gate", hint: "Opt in to an extra review before each selected run_command call. Existing permission cards and explicit permission rules stay in Antigravity. Pairing does not verify native compatibility." },
+};
 const button = (label, onclick, attrs = {}) => h("button", { type: "button", onclick, ...attrs }, label);
 const notice = (text, error = false) => h("p", { class: "ds-notice", role: error ? "alert" : "status", "data-tone": error ? "danger" : "neutral" }, text);
 export function runtimePairPayload(product, host, profile) {
@@ -23,12 +28,15 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
   const product = h("select", { required: true, "aria-label": "Agent to pair" }, Object.entries(products).map(([id, entry]) => h("option", { value: id }, entry.label)));
   const host = h("input", { required: true, maxlength: 120, autocomplete: "off", placeholder: "Lenovo", "aria-label": "Machine name" });
   const profile = h("input", { required: true, maxlength: 120, autocomplete: "off", placeholder: "Default", "aria-label": "Runtime profile" });
+  const supportHint = h("p", { class: "field-hint", role: "status" }, products[product.value || "claude-code"].hint);
+  product.addEventListener("change", () => { supportHint.textContent = products[product.value]?.hint || "Choose a supported agent."; });
   const submit = h("button", { type: "submit", class: "primary" }, "Create pairing code");
   const refresh = button("Refresh runtimes", () => load(), { class: "small" });
   const form = h("form", { class: "ds-heading-group", onsubmit: event => { event.preventDefault(); pair(); } },
     h("p", {}, "Pair a runtime you control. Only the person who creates its pairing can answer its requests in v1."),
     h("label", { class: "field" }, "Agent", product), h("label", { class: "field" }, "Machine", host), h("label", { class: "field" }, "Runtime profile", profile),
-    h("p", { class: "field-hint" }, "Use a separate pairing for each machine and runtime profile. Codex requires a compatible local permission hook; pairing alone does not verify support."),
+    supportHint,
+    h("p", { class: "field-hint" }, "Use a separate pairing for each machine and runtime profile. Pairing alone does not verify support. Claude Chat and Grok Bot use native permission controls; their reported jobs and blockers can still appear here."),
     h("div", { class: "ds-toolbar" }, submit));
   const details = h("details", { ontoggle: () => { if (details.open && !loaded && !loading) load(); if (!details.open) clearSecrets(); } },
     h("summary", {}, "Remote approval connections"),
@@ -89,7 +97,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       inventory.replaceChildren(rows.length ? h("ul", { class: "ds-heading-group", "aria-label": "Remote approval connections" }, rows.map(runtime => {
         const remove = button("Revoke connection", () => revoke(runtime, remove), { class: "small" });
         return h("li", { class: "ds-panel" }, h("div", { class: "ds-panel-body ds-heading-group" },
-          h("div", { class: "ds-toolbar" }, identityMark(visualIcon(agentVisual(runtime.product)), { size: "sm" }), h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
+          h("div", { class: "ds-toolbar" }, identityMark(visualIcon(agentVisual("", { harness: runtime.product })), { size: "sm" }), h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
           evidenceList([{ label: "Runtime profile", value: runtime.profile }, { label: "Approval channel", value: runtime.status === "online" ? "Reporting a live approval channel" : runtime.status === "revoked" ? "Revoked" : runtime.status === "quiet" ? "No recent approval contact" : "Waiting for adapter verification" }, { label: "Reviewer", value: runtime.reviewer || runtime.reviewerEmail || "Paired reviewer" }]),
           (runtime.canRevoke || runtime.canReview) && runtime.status !== "revoked" && h("div", { class: "ds-toolbar" }, remove)));
       })) : notice("No remote approval connections paired yet."));

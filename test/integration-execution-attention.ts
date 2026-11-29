@@ -11,6 +11,8 @@ import { DEFAULT_POLICIES, normalizeToken } from "../gateway/src/policies";
 import { operationDigest } from "../gateway/src/execution-attention-model";
 import { createRuntimePairing, decideExecutionRequest, getExecutionRequest, handleAttentionApi, handleExecutionRuntimeApi, listExecutionRequests, revokeExecutionRuntime } from "../gateway/src/execution-attention";
 import { getJob, listJobs } from "../gateway/src/jobs-board";
+import { EXECUTION_COMMAND_GATE_SCHEMA_VERSION, ensureExecutionAttentionSchema } from "../gateway/src/execution-attention-schema";
+import { assertRuntimeSchema, ensureProvisioningSchema, markSchemaReady } from "../gateway/src/provisioning-schema";
 
 export async function checkExecutionAttention(db: postgres.Sql): Promise<number> {
   assert.equal((await db`SELECT purpose FROM _engram_integration_sandbox WHERE id = 1`)[0]?.purpose, "engram-disposable-integration-v1");
@@ -49,6 +51,63 @@ export async function checkExecutionAttention(db: postgres.Sql): Promise<number>
     const task = await inA(agent, () => checkpointTask(agent, { requestId: "execution_task_01", title: "Activity reporting", project: "engram", runId: "execution-run-one", harness: "claude-code", record: { objective: "Fix native reporting", next: "Run tests", blockers: ["Waiting for a test fixture"], questions: ["Which test environment?"] } }));
     const pairing = await inA(owner, () => createRuntimePairing(owner, { product: "claude-code", host: "Lenovo", profile: "default", mode: "permission-hook" }, db));
     ok(!JSON.stringify(pairing.runtime).includes("pairing_hash"), "Runtime public representation contains no secret or secret hash");
+    // Exercise the deployed v1 constraint, preserving an existing pairing and
+    // proving the widened constraint remains idempotent and rejects other apps.
+    equal(Number((await db`SELECT count(*)::int AS n FROM execution_runtimes WHERE product = 'antigravity'`)[0].n), 0, "Legacy migration fixture starts without new-product rows");
+    // Preserve every predecessor readiness value, including the exact marker
+    // an old revision checks on cold start or traffic rollback. The additional
+    // marker belongs only to new runtimes, never to the deployed base contract.
+    const predecessor = (await db`SELECT to_jsonb(s) - 'execution_command_gate_version' AS markers FROM engram_schema_state s WHERE id = true`)[0].markers;
+    equal(predecessor.execution_attention_version, 2026112901, "The deployed attention readiness contract remains exact");
+    equal(Number((await db`SELECT count(*)::int AS n FROM pg_roles WHERE rolname = 'engram_execution_readiness_test'`)[0].n), 0, "Readiness fixture must not reuse an existing role");
+    await db`CREATE ROLE engram_execution_readiness_test NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`;
+    try {
+      await db`GRANT USAGE ON SCHEMA public TO engram_execution_readiness_test`;
+      await db`GRANT SELECT ON engram_schema_state TO engram_execution_readiness_test`;
+      const restrictedReadiness = () => db.begin(async tx => {
+        await tx`SET LOCAL ROLE engram_execution_readiness_test`;
+        await assertRuntimeSchema(tx as unknown as postgres.Sql);
+      });
+      await restrictedReadiness(); checks++;
+      await db`ALTER TABLE engram_schema_state DROP COLUMN execution_command_gate_version`;
+      await assert.rejects(restrictedReadiness, /run the separate provisioner job first/); checks++;
+      equal((await db`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'engram_schema_state' AND column_name = 'execution_command_gate_version') AS present`)[0].present, false, "Restricted runtime never recreates missing readiness columns");
+      await ensureProvisioningSchema(db);
+      await assert.rejects(restrictedReadiness, /run the separate provisioner job first/); checks++;
+      equal((await db`SELECT execution_command_gate_version FROM engram_schema_state WHERE id = true`)[0].execution_command_gate_version, null, "Adding a marker column alone does not certify the new contract");
+      for (let migration = 0; migration < 2; migration++) {
+        await ensureExecutionAttentionSchema(db);
+        await markSchemaReady(db);
+        equal((await db`SELECT to_jsonb(s) - 'execution_command_gate_version' AS markers FROM engram_schema_state s WHERE id = true`)[0].markers, predecessor, "Command-gate upgrade preserves all predecessor readiness for old revisions");
+        equal((await db`SELECT execution_command_gate_version FROM engram_schema_state WHERE id = true`)[0].execution_command_gate_version, EXECUTION_COMMAND_GATE_SCHEMA_VERSION, "Command-gate readiness is recorded separately and remains idempotent");
+        await restrictedReadiness(); checks++;
+      }
+      await assert.rejects(() => db.begin(async tx => {
+        await tx`SET LOCAL ROLE engram_execution_readiness_test`;
+        await tx`UPDATE engram_schema_state SET execution_command_gate_version = 1 WHERE id = true`;
+      }), (error: any) => error.code === "42501"); checks++;
+    } finally {
+      await db`DROP OWNED BY engram_execution_readiness_test`;
+      await db`DROP ROLE engram_execution_readiness_test`;
+    }
+    await db`ALTER TABLE execution_runtimes DROP CONSTRAINT execution_runtimes_product_v2_check, ADD CONSTRAINT execution_runtimes_product_check CHECK (product IN ('claude-code','openclaw','codex'))`;
+    await ensureExecutionAttentionSchema(db);
+    await ensureExecutionAttentionSchema(db);
+    await assert.rejects(() => db`UPDATE execution_runtimes SET product = 'grokbot' WHERE id = ${pairing.runtime.id}`, (error: any) => error.code === "23514"); checks++;
+    const gatePairing = await inA(owner, () => createRuntimePairing(owner, { product: "antigravity", host: "Mac", profile: "Selected commands", mode: "antigravity-command-gate" }, db));
+    const gate = await (await handleExecutionRuntimeApi(request("pair", "POST", { pairingCode: gatePairing.pairingCode }), db)).json();
+    const gateOperation = { tool: "run_command", command: "/bin/echo fixture", cwd: "/work/engram", arguments: { CommandLine: "/bin/echo fixture", Cwd: "/work/engram" } };
+    const gateInput = { nativeRequestId: "gate-first", sessionId: "gate-session", title: "Review selected command", summary: "Extra review for a selected Antigravity command", operation: gateOperation, operationDigest: operationDigest(gateOperation) };
+    equal((await handleExecutionRuntimeApi(request("requests", "POST", gateInput, gate.secret), db)).status, 409, "Pairing alone cannot enable the command gate");
+    equal((await handleExecutionRuntimeApi(request("heartbeat", "POST", { protocolVersion: 1, capable: true, version: "fixture", mode: "permission-hook" }, gate.secret), db)).status, 400, "Command gate cannot masquerade as a permission-request hook");
+    equal((await handleExecutionRuntimeApi(request("heartbeat", "POST", { protocolVersion: 1, capable: true, version: "fixture", mode: "antigravity-command-gate" }, gate.secret), db)).status, 200, "Command gate native verification uses its separate mode");
+    const wrongTool = { ...gateOperation, tool: "read_file" };
+    equal((await handleExecutionRuntimeApi(request("requests", "POST", { ...gateInput, operation: wrongTool, operationDigest: operationDigest(wrongTool) }, gate.secret), db)).status, 400, "Selected-command runtime cannot publish a different tool");
+    const gated = await handleExecutionRuntimeApi(request("requests", "POST", gateInput, gate.secret), db);
+    equal(gated.status, 201, "Migrated database accepts the explicitly verified Antigravity command gate");
+    const gateRequest = (await gated.json()).requestId;
+    equal((await inA(owner, () => getExecutionRequest(owner, gateRequest, db))).request.canDecide, true, "Only the live, complete selected-command request can be reviewed");
+    await revokeExecutionRuntime(owner, gatePairing.runtime.id, db);
     const pairedResponse = await handleExecutionRuntimeApi(request("pair", "POST", { pairingCode: pairing.pairingCode }), db);
     equal(pairedResponse.status, 201, "One-time pairing code exchanges for a runtime-specific credential");
     const paired = await pairedResponse.json();

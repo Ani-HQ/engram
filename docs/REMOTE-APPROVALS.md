@@ -10,6 +10,7 @@ An agent logo or an MCP key does not authorize remote decisions.
 | --- | --- | --- |
 | Claude Code | Blocking `PermissionRequest` command hook | Explicit installation; a real supported hook invocation |
 | Local Codex | Blocking `PermissionRequest` command hook | Explicit `--local-codex`, native `/hooks` trust, enabled local hooks and an actual payload with session and turn IDs |
+| Antigravity selected commands | Opt-in blocking `PreToolUse` gate for `run_command` | Explicit `--antigravity-command-gate`; actual compatible native invocation, complete command scope, conversation and step binding |
 | OpenClaw | `exec.approval.list` / `exec.approval.resolve`, durable `approval.get` readback | Successful local SDK handshake granting only `operator.approvals`, followed by native pending-list discovery |
 
 Work Cloud Codex orchestration, existing Cursor/Antigravity desktop permission
@@ -17,6 +18,20 @@ cards, Hermes queues, Grok Bot, sandbox-network dialogs in Claude Code and
 operating-system permissions are not remotely controlled by these adapters.
 Special Claude dialogs such as `AskUserQuestion` and `ExitPlanMode` remain native.
 Unknown, oversized or sensitive scopes also remain in the native client.
+
+The local Claude app Code tab shares Claude Code's user hooks. Codex desktop
+supports these command hooks only when orchestration and execution are local.
+Installing a CLI hook does not certify a desktop session. Claude Chat and Grok
+Bot can report jobs through MCP but have no verified native permission-card
+reply adapter here. Cowork requires its account plugin and a separately verified
+hook-host credential boundary; it does not inherit a Mac CLI installation. See
+[desktop app setup](DESKTOP-APP-INTEGRATIONS.md) for mode-specific coverage.
+
+Antigravity's gate is an additional review of selected **future commands**, not
+a mirror of its existing permission cards. It can add a review even when the
+app would otherwise run a command without asking. Explicit native Ask, Deny
+and administrator rules remain authoritative. Until an actual native probe has
+passed on an installed version, treat its compatibility as unverified.
 
 Claude and Codex outputs contain only `allow` or `deny` for the original operation.
 They never rewrite input, install rules, approve a session, interrupt the agent,
@@ -80,6 +95,37 @@ engram-mcp approvals uninstall --runtime <runtime-id>
 
 Revoke the paired runtime in Attention to invalidate its relay credential too.
 Uninstalling or revoking never reverses a native action already performed.
+
+## Antigravity selected-command gate
+
+This is a separate opt-in gate, initially selecting every `run_command` call.
+It can add reviews to commands that native default policy would otherwise run.
+Other tools and existing permission cards remain in Antigravity. Pair its own
+runtime using product `antigravity` and mode `antigravity-command-gate`.
+
+```sh
+engram-mcp approvals install --runtime <runtime-id> --antigravity-command-gate --dry-run
+engram-mcp approvals install --runtime <runtime-id> --antigravity-command-gate
+```
+
+The installer preserves other groups in `~/.gemini/config/hooks.json` and adds
+only `engram-approvals`. Review it in Antigravity Customizations and start a
+fresh conversation. A real compatible `PreToolUse` invocation is required to
+advertise the channel; installation and pairing do not certify compatibility.
+Do not enable it for existing work until the installed-version native probe
+has passed.
+
+The exact conversation, step, tool arguments and working directory bind the
+one-time decision. Duplicate invocations never replay an approval. A confirmed
+approval returns native `auto_approve`, denial returns `deny`, and an unavailable
+decision asks for native review with `force_ask`. Explicit native Ask/Deny and
+managed rules remain authoritative. A matching `PostToolUse` can establish that
+the action started; it cannot establish background-process or job completion.
+No transcript or tool result is uploaded as execution evidence.
+
+Uninstall uses `engram-mcp approvals uninstall --runtime <runtime-id>`. It
+removes only that runtime's managed group and preserves other hooks. Revoke the
+runtime in Attention to invalidate its dedicated credential as well.
 
 ## OpenClaw local reviewer
 

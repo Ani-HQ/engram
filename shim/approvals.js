@@ -13,7 +13,7 @@ const VERSION = require('./package.json').version;
 const MAX_JSON = 128 * 1024;
 const API_TIMEOUT = 4000;
 const DEFAULT_WAIT = 90_000;
-const MODES = { 'claude-code': 'permission-hook', codex: 'codex-permission-hook', openclaw: 'gateway-approval' };
+const MODES = { 'claude-code': 'permission-hook', codex: 'codex-permission-hook', openclaw: 'gateway-approval', antigravity: 'antigravity-command-gate' };
 const productFor = runtime => runtime === 'claude' ? 'claude-code' : runtime;
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(value);
 const configRoot = () => path.join(process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || os.homedir(), '.config'), 'engram', 'approvals');
@@ -240,6 +240,7 @@ function options(args) {
     if (args[i] === '--code-stdin') { result.codeStdin = true; continue; }
     if (args[i] === '--dry-run') { result.dryRun = true; continue; }
     if (args[i] === '--local-codex') { result.localCodex = true; continue; }
+    if (args[i] === '--antigravity-command-gate') { result.antigravityCommandGate = true; continue; }
     if (!names[args[i]] || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Use documented approvals options; never put credentials in command arguments.');
     result[names[args[i]]] = args[++i];
   }
@@ -278,6 +279,7 @@ async function pair(opts, deps = {}) {
   return { runtimeId: value.runtimeId, product: value.product, mode: value.mode };
 }
 function planHookInstall(config, remove = false, opts = {}) {
+  if (config.product === 'antigravity') return require('./approvals-antigravity').planHookInstall(config, remove, opts);
   const runtime = config.product === 'claude-code' ? 'claude' : config.product;
   if (!['claude', 'codex'].includes(runtime)) throw new Error('OpenClaw uses the approvals openclaw foreground adapter, not command hooks.');
   const home = opts.home || process.env.HOME || os.homedir();
@@ -311,14 +313,19 @@ function planHookInstall(config, remove = false, opts = {}) {
 }
 async function runApprovalsCli(args, deps = {}) {
   const [action, ...rest] = args; const output = deps.output || process.stdout;
-  if (!action || action === '--help') { output.write('Usage: engram-mcp approvals pair --host <https-host> [--code-stdin]\n       engram-mcp approvals install|uninstall --runtime <paired-runtime-id> [--dry-run] [--wait-seconds 5..90] [--local-codex]\n       engram-mcp approvals openclaw --runtime <paired-runtime-id> --sdk <absolute-gateway-runtime.js> --credential-file <private-native-reviewer.json>\nPairing creates no native permissions. Installation is explicit; decisions apply once, never to a session or policy. Unsupported requests stay in the native client.\n'); return 0; }
+  if (!action || action === '--help') { output.write('Usage: engram-mcp approvals pair --host <https-host> [--code-stdin]\n       engram-mcp approvals install|uninstall --runtime <paired-runtime-id> [--dry-run] [--wait-seconds 5..90] [--local-codex] [--antigravity-command-gate]\n       engram-mcp approvals openclaw --runtime <paired-runtime-id> --sdk <absolute-gateway-runtime.js> --credential-file <private-native-reviewer.json>\nPairing creates no native permissions. Installation is explicit; decisions apply once, never to a session or policy. Antigravity gates selected future run_command calls; existing permission cards remain native. Unsupported requests stay in the native client.\n'); return 0; }
   if (action === 'hook') {
     let emitted = false;
-    try { const [runtime, event, ...flags] = rest; const opts = options(flags); const config = readCredential(opts.runtimeId); const input = await jsonInput(deps.input || process.stdin);
-      const deliver = async result => { await new Promise((resolve, reject) => output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve())); emitted = true; };
-      const result = event === 'PermissionRequest' ? await permissionHook(runtime, input, config, { ...deps, deliver }) : await evidenceHook(runtime, input, event, config, deps);
+    const [runtime, event, ...flags] = rest;
+    try { const opts = options(flags); const config = readCredential(opts.runtimeId); const input = await jsonInput(deps.input || process.stdin);
+      // A failed write may have partially flushed stdout. Never append another
+      // native decision after attempting delivery.
+      const deliver = async result => { emitted = true; await new Promise((resolve, reject) => output.write(`${JSON.stringify(result)}\n`, error => error ? reject(error) : resolve())); };
+      const result = runtime === 'antigravity'
+        ? event === 'PreToolUse' ? await require('./approvals-antigravity').permissionHook(input, config, { ...deps, deliver }) : await require('./approvals-antigravity').evidenceHook(input, event, config, deps)
+        : event === 'PermissionRequest' ? await permissionHook(runtime, input, config, { ...deps, deliver }) : await evidenceHook(runtime, input, event, config, deps);
       if (!emitted) output.write(`${JSON.stringify(result)}\n`);
-    } catch { if (!emitted) output.write('{}\n'); }
+    } catch { if (!emitted) output.write(`${JSON.stringify(runtime === 'antigravity' && event === 'PreToolUse' ? require('./approvals-antigravity').fallback() : {})}\n`); }
     return 0;
   }
   const opts = options(rest);
@@ -329,12 +336,16 @@ async function runApprovalsCli(args, deps = {}) {
       if (!opts.localCodex) throw new Error('Codex approval hooks require explicit --local-codex acknowledgement and native /hooks review. Work Cloud is unsupported.');
       config.localCodex = true;
     }
+    if (action === 'install' && config.product === 'antigravity') {
+      if (!opts.antigravityCommandGate) throw new Error('Antigravity requires explicit --antigravity-command-gate. This gates selected future run_command calls, not existing permission cards.');
+      config.antigravityCommandGate = true;
+    }
     if (opts.waitSeconds !== undefined) { const seconds = Number(opts.waitSeconds); if (!Number.isInteger(seconds) || seconds < 5 || seconds > 90) throw new Error('Use a response window between 5 and 90 seconds.'); config.waitMs = seconds * 1000; }
     const plan = planHookInstall(config, action === 'uninstall', deps);
     if (opts.dryRun) { output.write(`${JSON.stringify({ action, file: plan.file, managed: plan.managed, changed: false }, null, 2)}\n`); return 0; }
     config.hookSettings = plan.file;
     writePrivate(plan.file, plan.value, true); writePrivate(configFile(config.runtimeId), config);
-    output.write(`${action === 'install' ? 'Installed' : 'Removed'} only this runtime’s Engram approval hooks: ${plan.file}\n${config.product === 'codex' ? 'Review and trust the exact definitions through /hooks. Only a real local PermissionRequest can verify compatibility; Work Cloud and disabled or managed-only hooks remain unsupported.\n' : 'Reload Claude Code on this host to load the updated hooks. Sandbox network and operating-system prompts remain native.\n'}`); return 0;
+    output.write(`${action === 'install' ? 'Installed' : 'Removed'} only this runtime’s Engram approval hooks: ${plan.file}\n${config.product === 'codex' ? 'Review and trust the exact definitions through /hooks. Only a real local PermissionRequest can verify compatibility; Work Cloud and disabled or managed-only hooks remain unsupported.\n' : config.product === 'antigravity' ? 'Review the named engram-approvals hook in Antigravity Customizations. Start a fresh conversation after loading it. This gates future run_command calls only; native explicit Ask/Deny/admin rules and existing permission cards stay authoritative.\n' : 'Reload Claude Code on this host to load the updated hooks. Sandbox network and operating-system prompts remain native.\n'}`); return 0;
   }
   if (action === 'openclaw') return require('./approvals-openclaw').runOpenClaw(opts, deps);
   throw new Error('Unknown approvals command. Run engram-mcp approvals --help.');

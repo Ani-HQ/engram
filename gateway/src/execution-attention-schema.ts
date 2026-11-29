@@ -1,6 +1,8 @@
 import type postgres from "postgres";
 
+// Keep the deployed base contract stable for cold starts and traffic rollback.
 export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026112901;
+export const EXECUTION_COMMAND_GATE_SCHEMA_VERSION = 2026112902;
 
 // Execution permission tickets are central private control metadata. They never
 // become memory-sharing approvals or public-profile receipts.
@@ -8,7 +10,7 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
   await db`CREATE TABLE IF NOT EXISTS execution_runtimes (
     id text PRIMARY KEY,
     org_id int NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    product text NOT NULL CHECK (product IN ('claude-code','openclaw','codex')),
+    product text NOT NULL CONSTRAINT execution_runtimes_product_v2_check CHECK (product IN ('claude-code','openclaw','codex','antigravity')),
     host text NOT NULL,
     profile text NOT NULL,
     mode text NOT NULL,
@@ -24,6 +26,14 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     revoked_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
   )`;
+  // Widen the provisioner-owned v1 constraint atomically. Existing pairings,
+  // credentials, reviewer bindings and request history remain untouched.
+  await db`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'execution_runtimes'::regclass AND conname = 'execution_runtimes_product_v2_check') THEN
+      ALTER TABLE execution_runtimes DROP CONSTRAINT IF EXISTS execution_runtimes_product_check;
+      ALTER TABLE execution_runtimes ADD CONSTRAINT execution_runtimes_product_v2_check CHECK (product IN ('claude-code','openclaw','codex','antigravity'));
+    END IF;
+  END $$`;
   await db`CREATE INDEX IF NOT EXISTS execution_runtimes_org_idx ON execution_runtimes(org_id, created_at DESC)`;
   await db`CREATE TABLE IF NOT EXISTS execution_requests (
     id text PRIMARY KEY,

@@ -1,5 +1,5 @@
 // Private work views. Labels describe supplied evidence, never inferred execution.
-const supportedProducts = new Set(['claude-code', 'openclaw', 'codex']);
+const supportedProducts = new Set(['claude-code', 'openclaw', 'codex', 'antigravity']);
 const waitingStates = new Set(['pending', 'decision_queued', 'decision_returned', 'acknowledged']);
 export const attentionKinds = { permission: 'Permission needed', question: 'Question', blocked: 'Blocked', failed: 'Failed' };
 
@@ -31,7 +31,8 @@ export function attentionAvailability(item, { now = Date.now(), stale = false } 
   if (Number.isFinite(expiry) && expiry <= now) return { available: false, reason: 'The native deadline has passed. Check status in the native agent.' };
   const responseWindow = Date.parse(item.responseWindowEndsAt);
   if (Number.isFinite(responseWindow) && responseWindow <= now) return { available: false, reason: 'The Engram response window has ended. Check status in the native agent.' };
-  return { available: true, reason: 'Applies to this exact operation once.' };
+  if (item.product === 'antigravity' && item.operation?.tool !== 'run_command') return { available: false, reason: 'This connection reviews selected commands only. Use Antigravity for other tools.' };
+  return { available: true, reason: item.product === 'antigravity' ? 'Reviews this selected command once. Antigravity’s explicit permission rules still apply.' : 'Applies to this exact operation once.' };
 }
 
 export function workTime(value) {
