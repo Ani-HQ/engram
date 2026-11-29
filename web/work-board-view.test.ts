@@ -3,6 +3,7 @@ import { executionAttentionView } from './execution-attention-view.js';
 import { jobsBoardView } from './jobs-board-view.js';
 import { attentionAvailability, attentionStatus, filterAttention, filterJobs, groupJobs, jobState, stableWorkOrder, workFreshness } from './work-board-model.js';
 
+let onDetach: ((node: Element) => void) | null = null;
 class Element {
   tag: string; attrs: Record<string, string> = {}; dataset: Record<string, string> = {}; children: Element[] = []; events: Record<string, Function> = {}; parent: Element | null = null;
   text = ''; value = ''; hidden = false; open = false; scrollTop = 0; style = { removeProperty() {} };
@@ -11,10 +12,11 @@ class Element {
   getAttribute(key: string) { return this.attrs[key] ?? null; }
   removeAttribute(key: string) { delete this.attrs[key]; }
   addEventListener(key: string, callback: Function) { this.events[key] = callback; }
-  append(...children: (Element | string)[]) { for (const value of children) { const child = value instanceof Element ? value : new Element('#text', String(value)); child.parent = this; this.children.push(child); } }
-  replaceChildren(...children: Element[]) { this.children.forEach(child => child.parent = null); this.children = []; this.text = ''; this.append(...children); }
-  replaceWith(node: Element) { if (this.parent) { const parent = this.parent; const index = parent.children.indexOf(this); parent.children[index] = node; node.parent = parent; this.parent = null; } }
-  remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); this.parent = null; }
+  append(...children: (Element | string)[]) { for (const value of children) { const child = value instanceof Element ? value : new Element('#text', String(value)); if (child.parent) child.remove(); child.parent = this; this.children.push(child); } }
+  insertBefore(child: Element, reference: Element) { if (child === reference) return; if (child.parent) child.remove(); const index = this.children.indexOf(reference); if (index < 0) throw new Error('Reference is not a child'); child.parent = this; this.children.splice(index, 0, child); }
+  replaceChildren(...children: Element[]) { this.children.forEach(child => { onDetach?.(child); child.parent = null; }); this.children = []; this.text = ''; this.append(...children); }
+  replaceWith(node: Element) { if (this.parent) { onDetach?.(this); const parent = this.parent; const index = parent.children.indexOf(this); parent.children[index] = node; node.parent = parent; this.parent = null; } }
+  remove() { if (this.parent) { onDetach?.(this); this.parent.children = this.parent.children.filter(child => child !== this); } this.parent = null; }
   contains(node: Element | null): boolean { return node === this || this.children.some(child => child.contains(node)); }
   get childElementCount() { return this.children.filter(child => child.tag !== '#text').length; }
   get lastElementChild() { return this.children.filter(child => child.tag !== '#text').at(-1)!; }
@@ -34,7 +36,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const original = { Node: globalThis.Node, document: globalThis.document };
 const mounted: { dispose(): void }[] = [];
 beforeEach(() => Object.assign(globalThis, { Node: Element, document: { activeElement: null, hidden: false, createElement: (tag: string) => new Element(tag), createElementNS: (_ns: string, tag: string) => new Element(tag), createTextNode: (text: string) => new Element('#text', text) } }));
-afterEach(() => { mounted.splice(0).forEach(view => view.dispose()); Object.assign(globalThis, original); });
+afterEach(() => { onDetach = null; mounted.splice(0).forEach(view => view.dispose()); Object.assign(globalThis, original); });
 
 const now = Date.parse('2026-11-29T12:00:00Z');
 const request = { id: 'ear_1', kind: 'permission', title: 'Run reporting tests', summary: 'Run the repository test command once.', reason: 'Verify the reporting change.', project: 'Engram', taskId: 'task_1', runtimeId: 'ert_1', product: 'claude-code', host: 'Example Lenovo', profile: 'Default', sessionId: 's1', nativeRequestId: 'n1', operation: { tool: 'Bash', command: 'bun test test/actions.test.ts', cwd: '/example/engram' }, operationDigest: 'a'.repeat(64), scopeRedacted: false, status: 'pending', createdAt: new Date(now - 45000).toISOString(), updatedAt: new Date(now - 2000).toISOString(), expiresAt: new Date(now + 600000).toISOString(), canDecide: true, source: 'native', decision: null };
@@ -167,6 +169,58 @@ describe('attention decision flow', () => {
     view.refresh(); await tick();
     expect((globalThis.document as any).activeElement.textContent).toBe('Approve once');
     expect(root.querySelector('details[data-work-disclosure]')!.open).toBe(true);
+  });
+});
+
+describe('stable native decision controls', () => {
+  test('contact polls keep pressed controls continuously connected and update sending state in place', async () => {
+    let contact = now, submits = 0, detached = 0, settle: (value: any) => void = () => {};
+    const api = { attention: async () => listResult(), attentionRequest: async () => ({ ...payload(), runtime: { status: 'online', lastSeenAt: new Date(contact).toISOString() } }),
+      decideAttention: async () => { submits++; return new Promise(resolve => settle = resolve); } };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    const approve = find(root, 'Approve once'), deny = find(root, 'Deny'); approve.focus();
+    onDetach = node => { if (node.contains(approve) || node.contains(deny)) detached++; };
+    contact += 5000; view.refresh(); await tick();
+    expect(find(root, 'Approve once')).toBe(approve); expect(find(root, 'Deny')).toBe(deny);
+    expect(detached).toBe(0); expect(root.contains(approve)).toBe(true);
+    const mutation = approve.fire('click');
+    expect(find(root, 'Sending decision…')).toBe(approve); expect(approve.attrs['aria-disabled']).toBe('true'); expect(deny.attrs['aria-disabled']).toBe('true');
+    expect(detached).toBe(0); expect(submits).toBe(1);
+    approve.fire('click'); deny.fire('click'); expect(submits).toBe(1);
+    onDetach = null;
+    settle(payload({ ...request, status: 'decision_queued', decision: 'approve', canDecide: false } as any)); await mutation;
+    expect(find(root, 'Approve once')).toBeUndefined(); expect(find(root, 'Check status')).toBeDefined();
+  });
+  test('a changed scope awaiting linked-job context cannot use the previously rendered approval control', async () => {
+    let updated = false, settleJob: (value: any) => void = () => {};
+    const changed = { ...request, operationDigest: 'b'.repeat(64), operation: { ...request.operation, command: 'bun test changed.test.ts' }, taskId: 'task_2' };
+    const calls: any[] = [];
+    const api = { attention: async () => listResult(), attentionRequest: async () => payload(updated ? changed : request),
+      job: async (id: string) => id === 'task_2' ? new Promise(resolve => settleJob = resolve) : { job },
+      decideAttention: async (id: string, body: any) => { calls.push({ id, body }); return payload({ ...changed, status: 'decision_queued', canDecide: false } as any); } };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    const previous = find(root, 'Approve once'); previous.focus();
+    updated = true; view.refresh(); await tick();
+    expect(root.textContent).toContain(request.operation.command);
+    await previous.fire('click');
+    expect(calls).toEqual([]); expect(root.contains(previous)).toBe(false);
+    expect(root.textContent).toContain(changed.operation.command);
+    expect((globalThis.document as any).activeElement.getAttribute('data-work-heading')).toBe('');
+    settleJob({ job: { ...job, id: 'task_2' } }); await tick();
+    expect((globalThis.document as any).activeElement.getAttribute('data-work-heading')).toBe('');
+    await find(root, 'Approve once').fire('click');
+    expect(calls).toEqual([{ id: request.id, body: { choice: 'approve', operationDigest: changed.operationDigest } }]);
+  });
+  test('an expired response window refreshes the unavailable reason without submitting', async () => {
+    let clock = now, submits = 0;
+    const item = { ...request, responseWindowEndsAt: new Date(now + 1000).toISOString() };
+    const view = executionAttentionView({ api: { attention: async () => listResult(), attentionRequest: async () => payload(item), decideAttention: async () => { submits++; } }, requestId: request.id, now: () => clock, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    clock += 2000; await find(root, 'Approve once').fire('click');
+    expect(submits).toBe(0); expect(find(root, 'Approve once').attrs['aria-disabled']).toBe('true');
+    expect(root.textContent).toContain('The Engram response window has ended');
   });
 });
 
