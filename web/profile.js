@@ -1,5 +1,5 @@
 import { agentVisual, providerVisual, visualIcon } from "./tooling.js";
-import { formatCount, identityMark, logoList, profileAvatar, slidingIndicator, statHero, statusText, updateStatHero } from "./design-system.js";
+import { formatCount, identityMark, logoList, markStack, profileAvatar, slidingIndicator, statHero, statusText, updateStatHero } from "./design-system.js";
 import { canonicalAgentProduct } from "./agent-product.js";
 import { icon } from "./icons.js";
 import { statusLabel } from "./status-label.js";
@@ -308,7 +308,7 @@ function updateConnectedProducts(hero, data) {
     let item = existing.get(product);
     if (!item) {
       const visual = agentVisual("", { harness: product, publicSafe: true });
-      item = logoList([{ key: product, label: product === "other" ? "Other agents" : visual.label, mark: visualIcon(visual, { size: 24 }) }], { variant: "marks" }).children[0];
+      item = logoList([{ key: product, label: product === "other" ? "Other agents" : visual.label, mark: visualIcon(visual, { size: 18 }) }], { variant: "marks" }).children[0];
     }
     if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
     existing.delete(product);
@@ -568,6 +568,40 @@ function updateDesk(section, data) {
   });
   for (const row of rows.values()) row.remove();
 }
+function workingProductMarks(live) {
+  const products = new Map();
+  for (const item of Array.isArray(live.workingProducts) ? live.workingProducts : []) {
+    const product = canonicalAgentProduct(item?.product), agents = count(item?.agents);
+    if (product && agents) products.set(product, (products.get(product) || 0) + agents);
+  }
+  return [...products].sort(([a], [b]) => a.localeCompare(b)).map(([product, agents]) => {
+    const visual = agentVisual("", { harness: product, publicSafe: true });
+    const label = `${product === "other" ? "Other agents" : visual.label}: ${number(agents)} ${agents === 1 ? "agent with a fresh running report" : "agents with fresh running reports"}`;
+    return { product, label, visual };
+  });
+}
+function updateWorkingMarks(presence, products) {
+  let stack = presence.querySelector(".profile-working-products");
+  if (!products.length) { stack?.remove(); return; }
+  if (!stack) {
+    stack = markStack([], { label: "Agent products with fresh running reports" });
+    stack.setAttribute("class", "ds-mark-stack profile-working-products");
+    presence.append(stack);
+  }
+  stack.setAttribute("aria-label", products.map(item => item.label).join("; "));
+  const existing = new Map([...stack.children].map(mark => [mark.dataset.workingProduct, mark]));
+  products.forEach(({ product, label, visual }, index) => {
+    let mark = existing.get(product);
+    if (!mark) {
+      mark = identityMark(visualIcon(visual, { size: 16 }), { size: "sm", presence: "working" });
+      mark.setAttribute("data-working-product", product);
+    }
+    mark.setAttribute("title", label);
+    if (stack.children[index] !== mark) stack.insertBefore(mark, stack.children[index] || null);
+    existing.delete(product);
+  });
+  for (const mark of existing.values()) mark.remove();
+}
 function updateIdentityExtras(card, data) {
   const slug = card.querySelector(".profile-slug");
   setText(slug, data.profile?.slug ? `@${data.profile.slug}` : "");
@@ -579,11 +613,16 @@ function updateIdentityExtras(card, data) {
     presence.dataset.state = state; presence.dataset.signature = signature; presence.hidden = state === "none";
     const dot = h("span", { class: "profile-presence-dot", "aria-hidden": "true" });
     const words = value => document.createTextNode(value);
-    if (state === "working") presence.replaceChildren(dot, words(`${number(live.workingAgents)} ${live.workingAgents === 1 ? "agent" : "agents"} working now`));
+    if (state === "working") {
+      const stack = presence.querySelector(".profile-working-products");
+      presence.replaceChildren(h("span", { class: "profile-presence-label" }, dot, words(`${number(live.workingAgents)} ${live.workingAgents === 1 ? "agent" : "agents"} working now`)));
+      if (stack) presence.append(stack);
+    }
     else if (state === "recent") presence.replaceChildren(dot, words("Active in the last 15 minutes"));
     else if (state === "quiet") presence.replaceChildren(dot, words("Last active "), h("time", { datetime: live.lastActivityAt, title: exactTime(live.lastActivityAt), "data-public-time": live.lastActivityAt }, relativeTime(live.lastActivityAt, Date.parse(live.checkedAt) || Date.now()).toLowerCase()));
     else presence.replaceChildren();
   }
+  if (state === "working") updateWorkingMarks(presence, workingProductMarks(live));
   setText(card.querySelector(".profile-scope"), data.profile?.kind === "team" ? "Team profile" : data.profile?.kind === "personal" ? "Personal profile" : "");
 }
 function updatePresentation(card, data) {
