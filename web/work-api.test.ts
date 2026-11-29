@@ -39,7 +39,8 @@ describe("runtime pairing form", () => {
     expect(runtimePairPayload("claude-code", " Lenovo ", " Default ")).toEqual({ product: "claude-code", host: "Lenovo", profile: "Default", mode: "permission-hook" });
     expect(runtimePairPayload("openclaw", "Fleet", "Main").mode).toBe("gateway-approval");
     expect(runtimePairPayload("codex", "Mac", "Local").mode).toBe("codex-permission-hook");
-    for (const product of ["cursor", "antigravity", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
+    expect(runtimePairPayload("antigravity", "Mac", "Selected commands").mode).toBe("antigravity-command-gate");
+    for (const product of ["cursor", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
     expect(() => runtimePairPayload("codex", " ", "Main")).toThrow("machine");
   });
   test("the copyable command contains the host but no pairing credential or URL credentials", () => {

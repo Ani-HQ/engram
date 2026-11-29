@@ -1,0 +1,12 @@
+{
+  "name": "engram-desktop",
+  "displayName": "Engram",
+  "version": "0.1.0",
+  "description": "Shared project memory, reported jobs, and questions or blockers in Engram.",
+  "author": { "name": "Ani HQ" },
+  "license": "MIT",
+  "homepage": "https://github.com/Ani-HQ/engram",
+  "privacyPolicyUrl": "https://engram.ani.computer/privacy",
+  "supportUrl": "https://engram.ani.computer/support",
+  "repository": "https://github.com/Ani-HQ/engram"
+}

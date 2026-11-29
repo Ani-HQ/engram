@@ -155,6 +155,17 @@ describe('attention decision flow', () => {
     expect(root.textContent).toContain('Open Hermes on the example Fleet VM.');
     expect(root.textContent).toContain('Agent-reported');
   });
+  test('Antigravity reviews only live native selected commands and explains the extra gate', async () => {
+    const gate = { ...request, product: 'antigravity', operation: { ...request.operation, tool: 'run_command' } };
+    const api = { attention: async () => listResult([gate] as any), attentionRequest: async () => payload(gate as any) };
+    const view = executionAttentionView({ api, requestId: gate.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    expect(find(root, 'Approve once')).toBeDefined();
+    expect(root.textContent).toContain('Antigravity’s explicit permission rules still apply');
+    expect(attentionAvailability({ ...gate, operation: { ...gate.operation, tool: 'read_file' } }, { now }).available).toBe(false);
+    expect(attentionAvailability({ ...gate, source: 'reported' }, { now }).available).toBe(false);
+    expect(attentionAvailability({ ...gate, canDecide: false }, { now }).available).toBe(false);
+  });
   test('late responses after a workspace switch are discarded', async () => {
     let live = true, settle: (value: any) => void = () => {};
     const view = executionAttentionView({ api: { attention: () => new Promise(resolve => settle = resolve) }, isCurrent: () => live, pollMs: 0 }); mounted.push(view);

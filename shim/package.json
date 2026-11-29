@@ -1,6 +1,6 @@
 {
   "name": "@ani-hq/engram-mcp",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "One-command MCP harness connector and stdio proxy for engram",
   "license": "MIT",
   "bin": {
@@ -21,6 +21,7 @@
     "runtime-plugins.js",
     "approvals.js",
     "approvals-openclaw.js",
+    "approvals-antigravity.js",
     "yaml-block.js",
     "token-usage.js",
     "skills/engram-memory/SKILL.md",

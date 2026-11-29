@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { EXECUTION_ATTENTION_SCHEMA_VERSION } from "../gateway/src/execution-attention-schema";
+import { EXECUTION_ATTENTION_SCHEMA_VERSION, EXECUTION_COMMAND_GATE_SCHEMA_VERSION } from "../gateway/src/execution-attention-schema";
 import type postgres from "postgres";
 import { ACTIVITY_SCHEMA_VERSION, GATEWAY_SCHEMA_VERSION, assertRuntimeSchema, ensureProvisioningSchema, markSchemaReady } from "../gateway/src/provisioning-schema";
 import { BILLING_SCHEMA_VERSION } from "../gateway/src/billing-schema";
@@ -16,7 +16,7 @@ import { WORKSPACE_ACCESS_SCHEMA_VERSION } from "../gateway/src/workspace-access
 import { SHARE_RULE_EXPIRY_SCHEMA_VERSION } from "../gateway/src/share-rule-expiry-schema";
 import { TOKEN_USAGE_SCHEMA_VERSION, TOKEN_USAGE_WINDOW_SCHEMA_VERSION } from "../gateway/src/token-usage-schema";
 
-const ready = { execution_attention_version: EXECUTION_ATTENTION_SCHEMA_VERSION as number | null | undefined, version: GATEWAY_SCHEMA_VERSION, activity_version: ACTIVITY_SCHEMA_VERSION, billing_version: BILLING_SCHEMA_VERSION, signup_version: HOSTED_SIGNUP_SCHEMA_VERSION, signup_access_version: SIGNUP_ACCESS_SCHEMA_VERSION, mail_series_version: MAIL_SERIES_SCHEMA_VERSION, jev_version: JEV_SCHEMA_VERSION, showcase_version: SHOWCASE_SCHEMA_VERSION, profile_presentation_version: PROFILE_PRESENTATION_SCHEMA_VERSION, profile_photo_version: PROFILE_PHOTO_SCHEMA_VERSION, context_sharing_version: CONTEXT_SHARING_SCHEMA_VERSION, connections_version: CONNECTIONS_SCHEMA_VERSION, memory_usage_version: MEMORY_USAGE_SCHEMA_VERSION as number | null | undefined, client_identity_version: CONNECTION_CLIENT_SCHEMA_VERSION as number | null | undefined, agent_identity_version: AGENT_IDENTITY_SCHEMA_VERSION as number | null | undefined, workspace_access_version: WORKSPACE_ACCESS_SCHEMA_VERSION as number | null | undefined, share_rule_expiry_version: SHARE_RULE_EXPIRY_SCHEMA_VERSION as number | null | undefined, token_usage_version: TOKEN_USAGE_SCHEMA_VERSION as number | null | undefined, token_usage_window_version: TOKEN_USAGE_WINDOW_SCHEMA_VERSION as number | null | undefined, showcase_scope_version: SHOWCASE_SCOPE_SCHEMA_VERSION as number | null | undefined, role:"engram_gateway_runtime", rolsuper:false,rolcreatedb:false,rolcreaterole:false,rolbypassrls:false,rolreplication:false,inherits_roles:false };
+const ready = { execution_command_gate_version: EXECUTION_COMMAND_GATE_SCHEMA_VERSION as number | null | undefined, execution_attention_version: EXECUTION_ATTENTION_SCHEMA_VERSION as number | null | undefined, version: GATEWAY_SCHEMA_VERSION, activity_version: ACTIVITY_SCHEMA_VERSION, billing_version: BILLING_SCHEMA_VERSION, signup_version: HOSTED_SIGNUP_SCHEMA_VERSION, signup_access_version: SIGNUP_ACCESS_SCHEMA_VERSION, mail_series_version: MAIL_SERIES_SCHEMA_VERSION, jev_version: JEV_SCHEMA_VERSION, showcase_version: SHOWCASE_SCHEMA_VERSION, profile_presentation_version: PROFILE_PRESENTATION_SCHEMA_VERSION, profile_photo_version: PROFILE_PHOTO_SCHEMA_VERSION, context_sharing_version: CONTEXT_SHARING_SCHEMA_VERSION, connections_version: CONNECTIONS_SCHEMA_VERSION, memory_usage_version: MEMORY_USAGE_SCHEMA_VERSION as number | null | undefined, client_identity_version: CONNECTION_CLIENT_SCHEMA_VERSION as number | null | undefined, agent_identity_version: AGENT_IDENTITY_SCHEMA_VERSION as number | null | undefined, workspace_access_version: WORKSPACE_ACCESS_SCHEMA_VERSION as number | null | undefined, share_rule_expiry_version: SHARE_RULE_EXPIRY_SCHEMA_VERSION as number | null | undefined, token_usage_version: TOKEN_USAGE_SCHEMA_VERSION as number | null | undefined, token_usage_window_version: TOKEN_USAGE_WINDOW_SCHEMA_VERSION as number | null | undefined, showcase_scope_version: SHOWCASE_SCOPE_SCHEMA_VERSION as number | null | undefined, role:"engram_gateway_runtime", rolsuper:false,rolcreatedb:false,rolcreaterole:false,rolbypassrls:false,rolreplication:false,inherits_roles:false };
 function database(row:Record<string,unknown>|null=ready){
   const calls:{query:string;values:unknown[]}[]=[];
   const db=((parts:TemplateStringsArray,...values:unknown[])=>{const query=parts.join("?");calls.push({query,values});return Promise.resolve(query.includes("SELECT s.version")?(row?[row]:[]):[]);}) as unknown as postgres.Sql;
@@ -24,9 +24,23 @@ function database(row:Record<string,unknown>|null=ready){
 }
 
 describe("additive activity schema readiness",()=>{
+  test("command-gate readiness is separate and runtime checks never migrate or write",async()=>{
+    expect(EXECUTION_ATTENTION_SCHEMA_VERSION).toBe(2026112901);
+    for (const execution_command_gate_version of [undefined, null, EXECUTION_COMMAND_GATE_SCHEMA_VERSION-1, EXECUTION_COMMAND_GATE_SCHEMA_VERSION+1]) {
+      const {db,calls}=database({ ...ready, execution_command_gate_version });
+      await expect(assertRuntimeSchema(db)).rejects.toThrow("run the separate provisioner job first");
+      expect(calls).toHaveLength(1);
+      expect(calls[0].query.trim().startsWith("SELECT ")).toBe(true);
+    }
+    const {db,calls}=database();
+    await expect(assertRuntimeSchema(db)).resolves.toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].query).toContain("s.execution_command_gate_version");
+  });
   test("keeps the old authority marker while recording feature readiness separately",async()=>{
     const {db,calls}=database();
     expect(GATEWAY_SCHEMA_VERSION).toBe(2026102202);
+    expect(EXECUTION_ATTENTION_SCHEMA_VERSION).toBe(2026112901);
     expect(ACTIVITY_SCHEMA_VERSION).toBe(2026102301);
     expect(HOSTED_SIGNUP_SCHEMA_VERSION).toBe(2026102401);
     expect(SHOWCASE_SCHEMA_VERSION).toBe(2026102501);
@@ -43,8 +57,9 @@ describe("additive activity schema readiness",()=>{
     expect(calls.some(call=>call.query.includes("ADD COLUMN IF NOT EXISTS workspace_access_version integer"))).toBe(true);
     expect(calls.some(call=>call.query.includes("ADD COLUMN IF NOT EXISTS share_rule_expiry_version integer"))).toBe(true);
     expect(calls.some(call=>call.query.includes("ADD COLUMN IF NOT EXISTS token_usage_version integer"))).toBe(true);
+    expect(calls.some(call=>call.query.includes("ADD COLUMN IF NOT EXISTS execution_command_gate_version integer"))).toBe(true);
     await markSchemaReady(db);
-    expect(calls.at(-1)?.values).toEqual([2026102202,2026102301,BILLING_SCHEMA_VERSION,HOSTED_SIGNUP_SCHEMA_VERSION,SIGNUP_ACCESS_SCHEMA_VERSION,MAIL_SERIES_SCHEMA_VERSION,JEV_SCHEMA_VERSION,2026102501,2026102502,PROFILE_PHOTO_SCHEMA_VERSION,CONTEXT_SHARING_SCHEMA_VERSION,CONNECTIONS_SCHEMA_VERSION,MEMORY_USAGE_SCHEMA_VERSION,CONNECTION_CLIENT_SCHEMA_VERSION,AGENT_IDENTITY_SCHEMA_VERSION,WORKSPACE_ACCESS_SCHEMA_VERSION,SHARE_RULE_EXPIRY_SCHEMA_VERSION,TOKEN_USAGE_SCHEMA_VERSION,TOKEN_USAGE_WINDOW_SCHEMA_VERSION,SHOWCASE_SCOPE_SCHEMA_VERSION,EXECUTION_ATTENTION_SCHEMA_VERSION]);
+    expect(calls.at(-1)?.values).toEqual([2026102202,2026102301,BILLING_SCHEMA_VERSION,HOSTED_SIGNUP_SCHEMA_VERSION,SIGNUP_ACCESS_SCHEMA_VERSION,MAIL_SERIES_SCHEMA_VERSION,JEV_SCHEMA_VERSION,2026102501,2026102502,PROFILE_PHOTO_SCHEMA_VERSION,CONTEXT_SHARING_SCHEMA_VERSION,CONNECTIONS_SCHEMA_VERSION,MEMORY_USAGE_SCHEMA_VERSION,CONNECTION_CLIENT_SCHEMA_VERSION,AGENT_IDENTITY_SCHEMA_VERSION,WORKSPACE_ACCESS_SCHEMA_VERSION,SHARE_RULE_EXPIRY_SCHEMA_VERSION,TOKEN_USAGE_SCHEMA_VERSION,TOKEN_USAGE_WINDOW_SCHEMA_VERSION,SHOWCASE_SCOPE_SCHEMA_VERSION,EXECUTION_ATTENTION_SCHEMA_VERSION,EXECUTION_COMMAND_GATE_SCHEMA_VERSION]);
     expect(calls.at(-1)?.query).toContain("activity_version = EXCLUDED.activity_version");
     expect(calls.at(-1)?.query).toContain("profile_presentation_version = EXCLUDED.profile_presentation_version");
     await expect(assertRuntimeSchema(db)).resolves.toBeUndefined();

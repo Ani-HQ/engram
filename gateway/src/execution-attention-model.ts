@@ -5,7 +5,7 @@ import { isHuman, normalizeToken, type TokenRecord } from "./policies";
 export class ExecutionAttentionError extends Error {
   constructor(message: string, public status = 400, public code = "invalid_request") { super(message); }
 }
-export const MODES = Object.freeze({ "claude-code": "permission-hook", openclaw: "gateway-approval", codex: "codex-permission-hook" });
+export const MODES = Object.freeze({ "claude-code": "permission-hook", openclaw: "gateway-approval", codex: "codex-permission-hook", antigravity: "antigravity-command-gate" });
 export const LIVE_RUNTIME_MS = 120_000;
 export const TERMINAL_REQUESTS = new Set(["completed", "denied", "expired", "cancelled", "answered_elsewhere", "response_window_ended"]);
 export const iso = (value: unknown): string | null => value ? new Date(value as string).toISOString() : null;
@@ -93,6 +93,11 @@ export function parseNativeRequest(raw: unknown, now = Date.now()) {
 export function runtimeLive(row: any, now = Date.now()) {
   return !row.revoked_at && !!row.secret_hash && row.capable === true && !!row.last_seen_at && now - new Date(row.last_seen_at).getTime() <= LIVE_RUNTIME_MS;
 }
+export function assertRuntimeOperation(runtime: any, operation: any) {
+  if (runtime.product === "antigravity" && (runtime.mode !== MODES.antigravity || operation?.tool !== "run_command")) {
+    throw new ExecutionAttentionError("This Antigravity connection reviews selected run_command calls only", 400, "unsupported_operation");
+  }
+}
 export function effectiveRequestStatus(row: any, now = Date.now()) {
   if (["pending", "decision_queued"].includes(row.status) && row.expires_at && new Date(row.expires_at).getTime() <= now) return "expired";
   return row.status;
@@ -107,6 +112,7 @@ export function reviewUnavailable(row: any, runtime: any, actor: TokenRecord, no
   if (row.kind !== "permission") return "This item must be handled in the native agent.";
   if (row.scope_redacted) return "The complete scope cannot be shown safely. Review it in the native agent.";
   if (!completeOperationScope(row.operation)) return "The complete operation scope was not supplied. Review it in the native agent.";
+  try { assertRuntimeOperation(runtime, row.operation); } catch { return "This connection cannot review this operation. Use the native agent."; }
   if (!isHuman(actor) || actor.kind !== "session" || actor.email !== runtime.reviewer_email) return "Only this runtime’s paired reviewer can decide.";
   if (runtime.reviewer_active === false) return "The paired reviewer’s workspace membership has changed.";
   if (!runtimeLive(runtime, now)) return "The paired runtime is not reporting a live approval channel.";

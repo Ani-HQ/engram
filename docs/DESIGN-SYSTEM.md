@@ -546,5 +546,10 @@ selects, panel, evidence list, notice and command patterns. Pairing codes are
 masked, shown only for the bounded pairing window and cleared on unmount. A
 created or copied code does not establish a connected or capable native adapter.
 
+Runtime pairing reuses these controls with product-specific coverage text.
+Antigravity's selected-command option explains its extra future-command gate;
+it does not describe existing permission cards as remotely controllable. Claude
+Chat and Grok Bot reports retain the native-handoff treatment.
+
 Segmented filters retain a 44px minimum button target on narrow/coarse-pointer
 screens; their compact desktop rule must not override the shared touch minimum.

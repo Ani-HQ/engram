@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { effectiveRequestStatus, operationDigest, parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, transitionNative } from "../gateway/src/execution-attention-model";
+import { assertRuntimeOperation, effectiveRequestStatus, operationDigest, parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, transitionNative } from "../gateway/src/execution-attention-model";
 import { normalizeToken } from "../gateway/src/policies";
 import { handleAttentionApi, handleExecutionRuntimeApi } from "../gateway/src/execution-attention";
 import { jobFromTask, jobRunBindings } from "../gateway/src/jobs-board";
@@ -19,6 +19,18 @@ describe("native approval scope and authentication", () => {
     expect(parseRuntimeInput({ product: "claude-code", host: "Lenovo", profile: "default", mode: "permission-hook" }).product).toBe("claude-code");
     for (const product of ["hermes", "grok", "cursor", "antigravity", "other", "__proto__"]) expect(() => parseRuntimeInput({ product, host: "Mac", profile: "default", mode: "permission-hook" })).toThrow("do not support");
     expect(() => parseRuntimeInput({ product: "codex", host: "Mac", profile: "default", mode: "permission-hook" })).toThrow();
+    expect(parseRuntimeInput({ product: "antigravity", host: "Mac", profile: "Selected commands", mode: "antigravity-command-gate" }).product).toBe("antigravity");
+    expect(() => parseRuntimeInput({ product: "antigravity", host: "Mac", profile: "Main", mode: "codex-permission-hook" })).toThrow();
+  });
+  test("Antigravity cannot publish or review other tools through its selected-command channel", () => {
+    const gate = { ...runtime, product: "antigravity", mode: "antigravity-command-gate" };
+    expect(() => assertRuntimeOperation(gate, { tool: "run_command" })).not.toThrow();
+    for (const tool of ["Bash", "read_file", "__proto__", ""]) {
+      expect(() => assertRuntimeOperation(gate, { tool })).toThrow("run_command");
+      expect(reviewUnavailable({ ...row, operation: { ...operation, tool } }, gate, person, now)).not.toBeNull();
+    }
+    expect(() => assertRuntimeOperation({ ...gate, mode: "permission-hook" }, { tool: "run_command" })).toThrow();
+    expect(reviewUnavailable({ ...row, operation: { ...operation, tool: "run_command" } }, gate, person, now)).toBeNull();
   });
   test("ordinary agent keys, OAuth roles and console-like bearer tokens cannot approve", async () => {
     for (const actor of [normalizeToken({ name: "agent", orgId: 7 }), normalizeToken({ ...person, kind: "token" }), normalizeToken({ ...person, kind: "oauth" })]) {

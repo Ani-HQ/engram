@@ -8,7 +8,7 @@ import { normalizeToken } from "./policies";
 import { getReportedAttention, listReportedAttention } from "./execution-reported";
 import type { TokenRecord } from "./policies";
 import {
-  ExecutionAttentionError, MODES, canonicalOperation, digest, effectiveRequestStatus, hashSecret, iso, object, only, opaque,
+  ExecutionAttentionError, MODES, assertRuntimeOperation, canonicalOperation, digest, effectiveRequestStatus, hashSecret, iso, object, only, opaque,
   parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, text, transitionNative,
 } from "./execution-attention-model";
 
@@ -193,6 +193,7 @@ async function heartbeat(runtime: any, raw: unknown, db: postgres.Sql) {
 }
 async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql) {
   const input = parseNativeRequest(raw);
+  assertRuntimeOperation(runtime, input.operation);
   if (input.taskId) {
     const actor = normalizeToken({ name: runtime.id, orgId: Number(runtime.org_id), role: "agent", canWrite: false });
     const org = await getOrg(actor.orgId, db);

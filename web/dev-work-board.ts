@@ -1,7 +1,7 @@
 // In-memory, explicitly simulated data for the local preview only. Production
 // never imports this module; no native process or permission is controlled.
 import { randomBytes } from "node:crypto";
-import { operationDigest } from "../gateway/src/execution-attention-model";
+import { operationDigest, parseRuntimeInput } from "../gateway/src/execution-attention-model";
 
 const workspaces = new Map<number, ReturnType<typeof seed>>();
 const taskOne = `task_${"1".repeat(32)}`, taskTwo = `task_${"2".repeat(32)}`, taskThree = `task_${"3".repeat(32)}`;
@@ -42,8 +42,9 @@ export async function devWorkBoard(req: Request, session: any): Promise<Response
   if (path === "/api/attention/runtimes") {
     if (req.method === "GET") return json({ runtimes: data.runtimes, serverNow: stamp() });
     if (req.method === "POST") {
-      const input = await req.json().catch(() => null);
-      if (!input || !["claude-code", "codex", "openclaw"].includes(input.product) || !input.host?.trim() || !input.profile?.trim()) return json({ error: "Choose an agent, machine and profile." }, 400);
+      let input;
+      try { input = parseRuntimeInput(await req.json()); }
+      catch { return json({ error: "Choose a supported agent, machine and profile." }, 400); }
       const runtime = { ...data.runtimes[0], ...input, id: `ert_${randomBytes(16).toString("hex")}`, status: "paired", paired: false, capable: false, canReview: true, lastSeenAt: null, createdAt: stamp() };
       data.runtimes.push(runtime);
       return json({ runtime, pairingCode: `epc_${randomBytes(32).toString("base64url")}`, expiresAt: new Date(Date.now() + 600000).toISOString() }, 201);
