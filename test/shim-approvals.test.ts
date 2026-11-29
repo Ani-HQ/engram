@@ -140,12 +140,37 @@ describe('OpenClaw native reviewer', () => {
     await expect(connection.call('exec.approvals.set', {})).rejects.toThrow(); connection.close();
     chmodSync(native, 0o644); expect(() => openclaw.nativeCredential(native)).toThrow('private');
   });
+  test('explicit local approval-runtime authority comes only from its separate private derived-token file', async () => {
+    const tokenFile = path.join(root, 'approval-runtime-token.json'); const native = path.join(root, 'native-reviewer.json');
+    const derived = 'r'.repeat(43);
+    writeFileSync(tokenFile, JSON.stringify({ approvalRuntimeToken: derived }), { mode: 0o600 });
+    const identity = { deviceId: 'fixture-device', privateKeyPem: 'fixture-private-key', publicKeyPem: 'fixture-public-key' };
+    const credential = { url: 'ws://127.0.0.1:18789', deviceToken: 'fixture-native-reviewer-1234', deviceIdentity: identity, scopes: ['operator.approvals'], approvalRuntimeTokenFile: tokenFile };
+    writeFileSync(native, JSON.stringify(credential), { mode: 0o600 });
+    let selected: any; const calls: any[] = [];
+    class Client { constructor(value: any) { selected = value; } start() { selected.onHelloOk({ auth: { scopes: ['operator.approvals'] } }); } request(method: string, params: any) { calls.push({ method, params }); return { applied: true, approval: { id: params.id, status: 'allowed', decision: 'allow-once' } }; } stop() {} }
+    const connection = await openclaw.gatewayConnection({ sdk: '/installed/openclaw/gateway-runtime.js', credentialFile: native }, { sdk: { GatewayClient: Client } });
+    expect(connection.resolveMethod).toBe('approval.resolve'); expect(selected.approvalRuntimeToken).toBe(derived); expect(selected.caps).toEqual(['approvals']);
+    expect(selected.token).toBeUndefined(); expect(selected.password).toBeUndefined(); expect(selected.scopes).toEqual(['operator.approvals']);
+    await connection.call('approval.resolve', { id: 'native-1', kind: 'exec', decision: 'allow-once' });
+    for (const params of [{ id: 'native-1', kind: 'exec', decision: 'allow-always' }, { id: 'native-1', kind: 'plugin', decision: 'allow-once' }, { id: 'native-1', kind: 'exec', decision: 'deny', grantExpiresInDays: 1 }]) await expect(connection.call('approval.resolve', params)).rejects.toThrow();
+    await expect(connection.call('config.set', {})).rejects.toThrow(); expect(calls.length).toBe(1); connection.close();
+    chmodSync(tokenFile, 0o644); expect(() => openclaw.nativeCredential(native)).toThrow('private'); chmodSync(tokenFile, 0o600);
+    writeFileSync(native, JSON.stringify({ ...credential, approvalRuntimeToken: derived })); expect(() => openclaw.nativeCredential(native)).toThrow('inline');
+    writeFileSync(native, JSON.stringify({ ...credential, approvalRuntimeTokenFile: 'relative-secret.json' })); expect(() => openclaw.nativeCredential(native)).toThrow('absolute');
+  });
+  test('local approval-runtime connection rejects a broader granted scope and cannot silently fall back to admin', async () => {
+    let selected: any, stopped = false;
+    class Client { constructor(value: any) { selected = value; } start() { selected.onHelloOk({ auth: { scopes: ['operator.approvals', 'operator.admin'] } }); } request() { throw new Error('must not dispatch'); } stop() { stopped = true; } }
+    await expect(openclaw.gatewayConnection({ sdk: '/installed/openclaw/gateway-runtime.js' }, { credential: { url: 'ws://127.0.0.1:18789', deviceToken: 'fixture-native-reviewer-1234', deviceIdentity: {}, approvalRuntimeToken: 'r'.repeat(43) }, sdk: { GatewayClient: Client } })).rejects.toThrow('scope');
+    expect(stopped).toBe(true);
+  });
   test('rechecks exact native operation before single-use resolution and records only an actual native verdict', async () => {
     const fake = relay(); const native: any[] = [];
-    const gateway = { call: async (method: string, params: any) => { native.push({ method, params }); return method === 'exec.approval.list' ? [pending()] : { decision: 'allow-once' }; } };
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string, params: any) => { native.push({ method, params }); return method === 'exec.approval.list' ? [pending()] : { applied: true, approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } }; } };
     await openclaw.openClawCycle(config('openclaw'), gateway, fake);
-    expect(native.map(item => item.method)).toEqual(['exec.approval.list', 'exec.approval.list', 'exec.approval.resolve']);
-    expect(native.at(-1).params).toEqual({ id: 'native-1', decision: 'allow-once' });
+    expect(native.map(item => item.method)).toEqual(['exec.approval.list', 'exec.approval.list', 'approval.resolve']);
+    expect(native.at(-1).params).toEqual({ id: 'native-1', kind: 'exec', decision: 'allow-once' });
     expect(fake.calls.at(-1).data.status).toBe('accepted');
     expect(fake.calls.find(call => call.path.endsWith('/requests')).data.expiresAt).toBeTruthy();
   });
@@ -162,12 +187,69 @@ describe('OpenClaw native reviewer', () => {
     expect(bridge.entries(config('openclaw'))[0].status).toBe('attempted');
     expect(fake.calls.some(call => call.data?.status === 'accepted')).toBe(false);
   });
-  test('installed 2026.9.8 {ok:true} resolver reply requires durable {approval} readback of the exact native ID', async () => {
+  test('legacy {ok:true} response plus matching terminal readback remains unattributed', async () => {
     const fake = relay();
     const gateway = { call: async (method: string) => method === 'exec.approval.list' ? [pending()] : method === 'exec.approval.resolve' ? { ok: true } : { approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } } };
     await openclaw.openClawCycle(config('openclaw'), gateway, fake);
-    expect(fake.calls.filter(call => call.path.endsWith('/ack')).map(call => call.data.status)).toEqual(['returned', 'accepted']);
+    expect(fake.calls.filter(call => call.path.endsWith('/ack')).map(call => call.data.status)).toEqual(['returned']);
+    expect(bridge.entries(config('openclaw'))[0].status).toBe('attempted');
     expect(openclaw.nativeVerdict({ approval: { id: 'different-native', decision: 'allow-once' } }, 'native-1')).toBeNull();
+  });
+  test('local cross-agent reviewer uses native durable exec-only resolution and records its winning verdict without inferring execution', async () => {
+    const fake = relay(); const native: any[] = [];
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string, params: any) => { native.push({ method, params }); return method === 'exec.approval.list' ? [pending()] : { applied: true, approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } }; } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, fake);
+    expect(native.map(call => call.method)).toEqual(['exec.approval.list', 'exec.approval.list', 'approval.resolve']);
+    expect(native.at(-1).params).toEqual({ id: 'native-1', kind: 'exec', decision: 'allow-once' });
+    expect(fake.calls.at(-1).data.status).toBe('accepted');
+    expect(fake.calls.some(call => ['started', 'completed'].includes(call.data?.status))).toBe(false);
+  });
+  test('an already decided durable native request stays answered elsewhere even when its verdict matches the queued decision', async () => {
+    const fake = relay(); const gateway = { resolveMethod: 'approval.resolve', call: async (method: string) => method === 'exec.approval.list' ? [pending()] : { applied: false, approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, fake);
+    expect(fake.calls.at(-1).data.status).toBe('answered_elsewhere');
+  });
+  test('a lost cloud acknowledgement cannot reclassify applied:false as our approval after a retry or restart', async () => {
+    const fake = relay(); let failed = false, resolves = 0, lookups = 0;
+    const fetchImpl = async (url: string, init: any) => { if (url.endsWith('/ack') && !failed) { failed = true; throw new Error('ack lost'); } return fake.fetchImpl(url, init); };
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string) => {
+      if (method === 'exec.approval.list') return [pending()];
+      if (method === 'approval.resolve') { resolves++; return { applied: false, approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } }; }
+      lookups++; return { approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } };
+    } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, { fetchImpl });
+    expect(bridge.entries(config('openclaw'))[0]).toMatchObject({ status: 'answered_elsewhere', ackPending: true });
+    await openclaw.openClawCycle(config('openclaw'), gateway, { fetchImpl });
+    expect(fake.calls.at(-1).data.status).toBe('answered_elsewhere'); expect(resolves).toBe(1); expect(lookups).toBe(0);
+    expect(bridge.entries(config('openclaw'))[0].ackPending).toBe(false);
+  });
+  test('a durable resolver response without a boolean applied is reconciled instead of presumed applied', async () => {
+    const fake = relay(); let lookups = 0;
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string) => {
+      if (method === 'exec.approval.list') return [pending()];
+      if (method === 'approval.resolve') return { approval: { id: 'native-1', status: 'allowed', decision: 'allow-once' } };
+      lookups++; throw new Error('terminal projection unavailable');
+    } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, fake);
+    expect(lookups).toBeGreaterThan(0); expect(fake.calls.some(call => call.data?.status === 'accepted')).toBe(false);
+    expect(bridge.entries(config('openclaw'))[0].status).toBe('attempted');
+  });
+  test('an uncertain durable resolver is never retried or inferred from events when terminal readback is unavailable', async () => {
+    const fake = relay(); let calls = 0;
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string) => { if (method === 'exec.approval.list') return [pending()]; if (method === 'approval.resolve') calls++; throw new Error('uncertain native response'); } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, fake); await openclaw.openClawCycle(config('openclaw'), gateway, fake);
+    expect(calls).toBe(1); expect(fake.calls.some(call => ['accepted', 'started', 'completed'].includes(call.data?.status))).toBe(false);
+  });
+  test('timeout or restart followed by another reviewer’s same-choice terminal verdict never becomes our acknowledgement', async () => {
+    const fake = relay(); let resolves = 0;
+    const gateway = { resolveMethod: 'approval.resolve', call: async (method: string) => {
+      if (method === 'exec.approval.list') return [pending()];
+      if (method === 'approval.resolve') { resolves++; throw new Error('response lost; another reviewer may have won'); }
+      return { approval: { id: 'native-1', status: 'allowed', decision: 'allow-once', resolver: { kind: 'device', id: 'another-reviewer' } } };
+    } };
+    await openclaw.openClawCycle(config('openclaw'), gateway, fake); await openclaw.openClawCycle(config('openclaw'), gateway, fake);
+    expect(resolves).toBe(1); expect(bridge.entries(config('openclaw'))[0].status).toBe('attempted');
+    expect(fake.calls.some(call => ['accepted', 'denied', 'started', 'completed'].includes(call.data?.status))).toBe(false);
   });
   test('a changed native command is never approved from an older card', async () => {
     const fake = relay(); let lists = 0, resolves = 0;
