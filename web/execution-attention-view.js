@@ -16,6 +16,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   const current = () => !disposed && isCurrent();
   const clock = () => now() + offset;
   const cache = new Map();
+  let decisionControls = null;
   const announce = h('p', { class: 'ds-sr-only', role: 'status', 'aria-live': 'polite' });
   const list = h('div', { class: 'work-board-list', role: 'list', 'aria-label': 'Attention requests' });
   const listMessage = h('div', { class: 'work-board-messages' });
@@ -80,6 +81,36 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   }
   function jobLink(id) { return h('a', { class: 'ds-button small', href: `#jobs?job=${encodeURIComponent(id)}`, onclick: onOpenJob ? event => { event.preventDefault(); onOpenJob(id); } : undefined }, 'View job'); }
 
+  function decisionActions(item, availability) {
+    const canRespond = item.status === 'pending' && item.kind === 'permission' && !uncertain;
+    const canCheck = uncertain || detailStale || ['decision_queued', 'decision_returned', 'acknowledged'].includes(item.status);
+    const showNative = !availability.available && !decisionBusy && item.status === 'pending';
+    const key = JSON.stringify([item.id, item.operationDigest, item.operation, item.kind, item.status, canRespond, canCheck, showNative]);
+    if (decisionControls?.key !== key) {
+      const note = h('p', { class: 'field-hint' });
+      const buttons = h('div', { class: 'ds-action-bar-actions' });
+      const element = h('div', { class: 'ds-action-bar work-board-decision' }, note, buttons);
+      const reviewedId = item.id, reviewedDigest = item.operationDigest;
+      const scopeFocus = `${reviewedId}:${reviewedDigest}`;
+      const deny = canRespond && button('Deny', () => decide('deny', reviewedId, reviewedDigest), { class: 'small', 'data-work-focus': `deny-request-${scopeFocus}` });
+      const approve = canRespond && button('Approve once', () => decide('approve', reviewedId, reviewedDigest), { class: 'primary small', 'data-work-focus': `approve-request-${scopeFocus}` });
+      const check = canCheck && button('Check status', () => loadDetail({ reconcile: true }), { class: 'small', 'data-work-focus': 'check-request' });
+      if (canRespond) buttons.append(deny, approve);
+      if (canCheck) buttons.append(check);
+      if (showNative) buttons.append(button('Show native session', () => { detail.querySelector('[data-native-session]')?.focus({ preventScroll: true }); }, { class: 'small text', 'data-work-focus': 'show-session' }));
+      decisionControls = { key, element, note, deny, approve, check };
+    }
+    const { element, note, deny, approve, check } = decisionControls;
+    const updateText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    updateText(note, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason);
+    if (canRespond) {
+      for (const control of [deny, approve]) control.setAttribute('aria-disabled', String(decisionBusy || !availability.available));
+      updateText(approve, decisionBusy ? 'Sending decision…' : 'Approve once');
+    }
+    if (canCheck) { check.setAttribute('aria-disabled', String(detailBusy)); updateText(check, detailBusy ? 'Checking status…' : 'Check status'); }
+    return element;
+  }
+
   function renderDetail() {
     if (!current() || !selectedId) { detail.hidden = true; layout.dataset.detailOpen = 'false'; return; }
     detail.hidden = false; layout.dataset.detailOpen = 'true';
@@ -94,19 +125,13 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     renderedDetail = signature;
     const stateLine = decisionBusy ? 'Sending decision…' : uncertain ? 'Decision delivery not confirmed' : attentionStatus(item);
     const status = workState(stateLine, { glyph: decisionBusy ? 'loader-circle' : item.status === 'pending' ? 'key-round' : ['completed', 'acknowledged'].includes(item.status) ? 'circle-check' : 'clock' });
-    const actions = h('div', { class: 'ds-action-bar work-board-decision' }, h('p', { class: 'field-hint' }, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason), h('div', { class: 'ds-action-bar-actions' }));
-    const actionButtons = actions.lastElementChild;
-    if (item.status === 'pending' && item.kind === 'permission' && !uncertain) {
-      actionButtons.append(button('Deny', () => decide('deny'), { class: 'small', 'aria-disabled': String(decisionBusy || !availability.available), 'data-work-focus': 'deny-request' }), button(decisionBusy ? 'Sending decision…' : 'Approve once', () => decide('approve'), { class: 'primary small', 'aria-disabled': String(decisionBusy || !availability.available), 'data-work-focus': 'approve-request' }));
-    }
-    if (uncertain || detailStale || ['decision_queued', 'decision_returned', 'acknowledged'].includes(item.status)) actionButtons.append(button(detailBusy ? 'Checking status…' : 'Check status', () => loadDetail({ reconcile: true }), { class: 'small', 'aria-disabled': String(detailBusy), 'data-work-focus': 'check-request' }));
-    if (!availability.available && !decisionBusy && item.status === 'pending') actionButtons.append(button('Show native session', () => { detail.querySelector('[data-native-session]')?.focus({ preventScroll: true }); }, { class: 'small text', 'data-work-focus': 'show-session' }));
+    const actions = decisionActions(item, availability);
     const operation = item.operation || {};
     let argumentText = '';
     if (operation.arguments !== undefined && operation.arguments !== null) { try { argumentText = typeof operation.arguments === 'string' ? operation.arguments : JSON.stringify(operation.arguments, null, 2); } catch { argumentText = 'Arguments unavailable'; } }
     const timeline = h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Request history' }, (detailData.events || []).map(event => h('li', {}, h('strong', {}, EVENT_LABELS[event.type] || 'Request update'), event.detail && h('p', {}, event.detail), h('p', { class: 'field-hint' }, h('time', { datetime: event.at }, workTime(event.at)), event.actor ? ` · ${event.actor}` : ''))));
-    preserveWorkFocus(detail, () => detail.replaceChildren(...[
-      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '' }, item.title || 'Request'), item.summary && h('p', {}, item.summary), workIdentity(item)),
+    const content = [
+      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), item.summary && h('p', {}, item.summary), workIdentity(item)),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
       item.scopeRedacted ? workNotice('Some action details are withheld. Review the complete operation in the native agent.', { tone: 'warning' }) : null,
       workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null),
@@ -122,7 +147,16 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Engram cannot provide.')),
       workSection('History', timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
       h('details', { 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
-      h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean)));
+      h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean);
+    preserveWorkFocus(detail, () => {
+      if (![...detail.children].includes(actions)) { detail.replaceChildren(...content); return; }
+      // Contact/timeline polls must not detach a button between pointerdown and
+      // pointerup. Keep the action bar connected while replacing its neighbors.
+      for (const child of [...detail.children]) if (child !== actions) child.remove();
+      const index = content.indexOf(actions);
+      for (const child of content.slice(0, index)) detail.insertBefore(child, actions);
+      detail.append(...content.slice(index + 1));
+    });
   }
 
   async function load({ quiet = false } = {}) {
@@ -163,8 +197,9 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     } catch (error) { if (current() && id === selectedId && version === detailVersion) { fail(error); detailError = error.message || 'Request status could not be checked.'; detailStale = true; } }
     finally { if (current() && id === selectedId && version === detailVersion) { detailBusy = false; renderDetail(); renderList(); } }
   }
-  async function decide(choice) {
-    if (!current() || decisionStates.has(selectedId) || decisionBusy || uncertain || !detailData?.request || !attentionAvailability(detailData.request, { now: clock(), stale: detailStale }).available) return;
+  async function decide(choice, reviewedId, reviewedDigest) {
+    if (!current() || decisionStates.has(selectedId) || decisionBusy || uncertain || !detailData?.request) return;
+    if (reviewedId !== selectedId || reviewedDigest !== detailData.request.operationDigest || !attentionAvailability(detailData.request, { now: clock(), stale: detailStale }).available) { renderDetail(); return; }
     // A pending status read predates this decision. It must never restore the
     // earlier pending state after the mutation is accepted.
     const id = selectedId, digest = selectedDigest, version = ++detailVersion;
