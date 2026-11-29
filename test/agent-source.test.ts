@@ -25,9 +25,9 @@ describe("connection source registration",()=>{
     expect(parseReportedSource(" future-agent ","Laptop")).toEqual({harness:"future-agent",sourceLabel:"Laptop"});
     for(const value of ["https://example.com/icon", "with spaces", [], "x".repeat(81)]) expect(()=>parseReportedSource(value,null)).toThrow();
   });
-  test("registers exact Hermes and OpenClaw aliases under their canonical product without rewriting private labels",()=>{
-    for(const harness of ["hermes-agent", "hermes_agent", "Hermes Agent", "hermesagent"]) expect(parseReportedSource(harness,"Fleet worker")).toEqual({harness:"hermes",sourceLabel:"Fleet worker"});
-    for(const harness of ["open-claw", "open_claw", "Open Claw", "OpenClaw Gateway"]) expect(parseReportedSource(harness,"Fleet worker")).toEqual({harness:"openclaw",sourceLabel:"Fleet worker"});
+  test("preserves validated source identifiers for historical storage and retry fingerprints",()=>{
+    for(const harness of ["hermes-agent", "hermes_agent", "hermesagent", "open-claw", "open_claw", "openclaw-gateway", "openclaw_gateway"]) expect(parseReportedSource(` ${harness.toUpperCase()} `,"Fleet worker")).toEqual({harness,sourceLabel:"Fleet worker"});
+    for(const harness of ["Hermes Agent", "Open Claw", "OpenClaw Gateway"]) expect(()=>parseReportedSource(harness,"Fleet worker")).toThrow();
     expect(parseReportedSource("hermes-agent-compatible","Hermes Agent")).toEqual({harness:"hermes-agent-compatible",sourceLabel:"Hermes Agent"});
   });
   test("persists source separately from credential identity, permissions and live membership",async()=>{

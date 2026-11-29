@@ -102,6 +102,8 @@ an unidentified token. Hosted OAuth providers constrain reported refinements to
 their own product family. Generic connections remain generic. Hermes/OpenClaw
 aliases normalize to their canonical product keys. Client names and report
 sources are display hints, not verified runtime identities.
+Stored source identifiers and event fingerprints keep their original format;
+alias normalization happens in projections and display, preserving old retries.
 
 The token hero uses this field for its **Connected agents** logo strip, separate
 from the historical agent crew and fresh working reports. Logos get a random

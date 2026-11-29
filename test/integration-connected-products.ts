@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import type postgres from "postgres";
 import { issueToken } from "../gateway/src/auth";
 import { currentConnectedProducts } from "../gateway/src/connected-products";
@@ -137,7 +138,15 @@ export async function checkConnectedProducts(db: postgres.Sql): Promise<number> 
   equal(await ids(await selected()), ["claude", "goose"], "A new explicitly issued credential belongs to the rejoined membership");
   const sharedActor = normalizeToken({ name: "connected-generic-runtime", orgId: foreign, source: { harness: "other", label: null, kind: "registered" } });
   const { action } = await recordAction(sharedActor, { tool: "agent.task", summary: "Explicit fixture task report", harness: "open-claw", eventId: "connected-generic-runtime-report" }, db);
-  equal([action.agent, action.harness, action.sourceKind], [sharedActor.name, "openclaw", "reported"], "A shared generic registration keeps the actual known runtime report without changing authenticated identity");
-  equal((await db`SELECT org_id,harness,source_kind FROM action_events WHERE id=${action.id}`)[0], { org_id: foreign, harness: "openclaw", source_kind: "reported" }, "The actual persisted report retains tenant ownership and reported source provenance");
+  equal([action.agent, action.harness, action.sourceKind], [sharedActor.name, "open-claw", "reported"], "A shared generic registration keeps the actual known runtime report without changing authenticated identity");
+  equal((await db`SELECT org_id,harness,source_kind FROM action_events WHERE id=${action.id}`)[0], { org_id: foreign, harness: "open-claw", source_kind: "reported" }, "The actual persisted report retains tenant ownership, original identifier and reported source provenance");
+  const legacyReport = { tool: "agent.task", summary: "Legacy alias fixture", harness: "hermes-agent", eventId: "connected-legacy-alias-retry" };
+  const legacyFingerprint = createHash("sha256").update(JSON.stringify({ tool: legacyReport.tool, summary: legacyReport.summary, resource: null, status: "completed", runId: null, detail: null, actionKey: null, occurredAt: null, harness: legacyReport.harness })).digest("hex");
+  const legacyId = "19c77820-0a12-4bcd-9359-d827575c0764";
+  await db`INSERT INTO action_events(id,org_id,agent,tool,summary,status,evidence,harness,source_kind,event_id,payload_fingerprint,occurred_at,recorded_at)
+    VALUES(${legacyId},${foreign},${sharedActor.name},${legacyReport.tool},${legacyReport.summary},'completed','reported','other','registered',${legacyReport.eventId},${legacyFingerprint},${earlier.toISOString()},${earlier.toISOString()})`;
+  const replay = await recordAction(sharedActor, legacyReport, db);
+  equal([replay.action.id, replay.action.harness, replay.action.sourceKind, replay.action.recordedAt], [legacyId, "other", "registered", earlier.toISOString()], "An identical predeployment alias retry returns its immutable original receipt and provenance");
+  equal(Number((await db`SELECT count(*) AS n FROM action_events WHERE org_id=${foreign} AND agent=${sharedActor.name} AND event_id=${legacyReport.eventId}`)[0].n), 1, "A legacy alias retry never inserts a duplicate event");
   return checks;
 }
