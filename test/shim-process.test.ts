@@ -167,7 +167,7 @@ describe("actual stdio discovery and reporting", () => {
       expect(JSON.stringify(initialized.result.serverInfo)).not.toContain(TOKEN_A);
       expect(initialized.result.capabilities.tools.listChanged).toBe(true);
       expect(catalogCalls).toBe(0);
-      for (const term of ["record_action", "agent.task", "running", "completed", "failed", "actionKey", "eventId", "runId", "must not block", "not recorded"]) expect(initialized.result.instructions).toContain(term);
+      for (const term of ["record_action", "agent.task", "running", "completed", "failed", "actionKey", "eventId", "runId", "must not block", "not recorded", "start checkpoint_task", "expectedParent", "record.questions", "record.blockers", "MCP/chat cannot approve native cards"]) expect(initialized.result.instructions).toContain(term);
       const catalog = await client.request("tools/list");
       expect(catalog.result.tools.map((tool: any) => tool.name)).toContain("record_action");
       expect(actions).toEqual([]);

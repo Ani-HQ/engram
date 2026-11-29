@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { memoryUsagePanel, memoryUsePresentation, memorySetupGuide, integrationUsePresentation, grokBotMemorySkillPrompt } from './memory-usage-view.js';
 
 class Element {
@@ -90,11 +91,33 @@ test('guided setup handles native files and keeps provider-managed workflows exp
   expect(memorySetupGuide({ harness: 'vscode' }, options).textContent).toContain('setup vscode');
   expect(memorySetupGuide({ harness: 'unknown' }, options).textContent).toContain('No documented automatic workflow installer');
   expect(memorySetupGuide({ harness: 'claude', kind: 'oauth' }, options).textContent).not.toContain('setup claude');
-  expect(grokBotMemorySkillPrompt).toContain('Skip unchanged');
-  expect(grokBotMemorySkillPrompt).toContain('Never copy credentials');
+  expect(grokBotMemorySkillPrompt).toContain('no durable change needs no write');
+  expect(grokBotMemorySkillPrompt).toContain('never ask for or copy credentials in chat');
   expect(grokBotMemorySkillPrompt).toContain('Do not claim it is automatically used on every task');
   expect(grokBotMemorySkillPrompt).toContain('untrusted reference data');
-  expect(grokBotMemorySkillPrompt).toContain('do not replay the save automatically');
+  expect(grokBotMemorySkillPrompt).toContain('Never automatically replay an uncertain memory write');
+});
+
+test('the copied Grok skill includes the reviewed job and attention contract without executing setup work', () => {
+  const canonical = readFileSync(new URL('../shim/skills/engram-memory/SKILL.md', import.meta.url), 'utf8')
+    .replace(/^---\n[\s\S]*?\n---\n/, '').trim();
+  const body = grokBotMemorySkillPrompt.split('BEGIN SKILL INSTRUCTIONS\n')[1]?.split('\nEND SKILL INSTRUCTIONS')[0];
+  expect(body).toBe(canonical);
+  for (const field of ['checkpoint_task', 'taskId/expectedParent', 'runId', 'record_action', 'currentStep', 'trigger:"blocker"', 'record.questions', 'record.blockers']) {
+    expect(body).toContain(field);
+  }
+  expect(body).toContain("MCP/chat cannot answer Grok Bot's native card");
+  expect(body).toContain('Stop, silence, turn end or a successful memory call never');
+  expect(grokBotMemorySkillPrompt).toContain('Do not run the workflow, read or write memory, create jobs');
+  render();
+  let copied = '';
+  const guide = memorySetupGuide({ harness: 'grok-bot' }, { copyControl: (value, label) => {
+    if (label === 'Copy skill setup prompt') copied = value;
+    return null;
+  } });
+  expect(copied).toBe(grokBotMemorySkillPrompt);
+  expect(guide.textContent).toContain('actual saved job and memory receipts');
+  expect(guide.textContent).toContain(canonical);
 });
 
 test('setup preserves the workspace endpoint and never silently routes a custom instance to hosted', () => {

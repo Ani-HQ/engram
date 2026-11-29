@@ -27,3 +27,22 @@ describe("handoff pick-up prompt", () => {
     expect(SERVER_INSTRUCTIONS).toContain("pickUp");
   });
 });
+
+describe("shared MCP reporting guidance", () => {
+  test("teaches durable jobs and attempt identity before progress or reported attention", () => {
+    for (const term of ["For substantive work", "find_tasks/resume_task", "start checkpoint_task", "omit taskId/expectedParent", 'trigger:"start"', "actual title/project", "objective and next", "taskId/checkpointId", "runId per attempt", "preserve it across resumes", "record_action", "currentStep", "expectedParent=last checkpointId", "whole record", 'trigger:"blocker"', "record.questions", "record.blockers", "remove resolved entries"]) {
+      expect(SERVER_INSTRUCTIONS).toContain(term);
+    }
+    expect(SERVER_INSTRUCTIONS.indexOf("start checkpoint_task")).toBeLessThan(SERVER_INSTRUCTIONS.indexOf("record_action"));
+    expect(SERVER_INSTRUCTIONS).toContain('trigger:"completed" closes the objective');
+    expect(SERVER_INSTRUCTIONS).toContain("Failed attempts need not close it");
+  });
+
+  test("preserves native authority, write scopes, adapter ownership and factual outcomes", () => {
+    for (const term of ["Discover available tools", "reporting requires write access", "Respect read-only scopes", "writes must not block work", "Reuse installed lifecycle adapter", "do not duplicate", "Without adapter-owned activity", "No timer reports/invented work", "Only known attempt results", "omit currentStep", "MCP/chat cannot approve native cards", "No universal reply channel", "never automatically replay uncertain memory writes", "Unconfirmed delivery: say not recorded"]) {
+      expect(SERVER_INSTRUCTIONS).toContain(term);
+    }
+    expect(SERVER_INSTRUCTIONS).not.toContain("Refresh running work within 15 minutes");
+    expect(SERVER_INSTRUCTIONS).not.toContain("approvals pair");
+  });
+});
