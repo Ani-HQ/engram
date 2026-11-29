@@ -22,6 +22,7 @@ import { signupPolicy } from "./signup-invites";
 import { canDelete, isHuman, normalizeToken } from "./policies";
 import { handleSiteEvent } from "./site-analytics";
 import { handleTasksApi, isTasksPath } from "./continuation";
+import { handleExecutionRuntimeApi } from "./execution-attention";
 import { callTool } from "./proxy";
 import { resolveReview } from "./review/apply";
 import { getReviewItem, listReviewItems } from "./review/store";
@@ -190,6 +191,7 @@ async function routeWeb(req: Request): Promise<Response> {
   if (url.pathname === "/email/unsubscribe") return handleMailUnsubscribe(req);
   if (url.pathname === "/source" && req.method === "GET") return Response.redirect("https://github.com/Ani-HQ/engram", 302);
   if (url.pathname === "/hosted" && req.method === "GET") return Response.redirect("https://engram.ani.computer/pricing", 302);
+  if (url.pathname.startsWith("/api/execution-runtime/")) return handleExecutionRuntimeApi(req);
   if (url.pathname === "/api/billing/webhook") return handleBillingWebhook(req);
   if (url.pathname === "/api/e") return handleSiteEvent(req);
   // The installer starts and polls without cookies or the console header.
@@ -334,9 +336,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   const adminSignup = url.pathname === "/api/admin/signup-invites" || url.pathname.startsWith("/api/admin/signup-invites/");
   const workspaceMetadata = url.pathname === "/api/workspace";
   const deviceApproval = isDeviceConsolePath(url.pathname);
+  const executionConsole = url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/") || url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/");
   const token = adminSignup && req.headers.get("authorization") ? await authenticateRequest(req) : await authenticateCookie(req);
   if (!token) {
-    if (!route && !workspaceMetadata && !deviceApproval) return Response.json({ error: "not found" }, { status: 404 });
+    if (!route && !workspaceMetadata && !deviceApproval && !executionConsole) return Response.json({ error: "not found" }, { status: 404 });
     return Response.json({ error: "unauthorized" }, { status: 401 });
   }
 
@@ -367,7 +370,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   // storage, the memory engine, or a paid content-write entitlement.
   if (workspaceMetadata) return await handleOrgApi(req, url, actor, storedOrg) ?? Response.json({ error: "not found" }, { status: 404 });
   const org = ["/api/search", "/api/page", "/api/pages", "/api/capture", "/api/insights"].includes(url.pathname) ? await processingOrg(storedOrg, actor) : storedOrg;
-  const lightweight = deviceApproval || isTasksPath(url.pathname) || url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/") || url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/") || url.pathname === "/api/insights" || ["/api/jev", "/api/actions", "/api/showcase", "/api/billing", "/api/billing/checkout", "/api/billing/portal", "/api/policies", "/api/tokens", "/api/connections", "/api/agent-identities", "/api/tokens/write", "/api/tokens/source", "/api/tokens/revoke", "/api/members", "/api/invites", "/api/wiring", "/api/me", "/api/onboarding"].includes(url.pathname);
+  const lightweight = url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/") || url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/") || deviceApproval || isTasksPath(url.pathname) || url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/") || url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/") || url.pathname === "/api/insights" || ["/api/jev", "/api/actions", "/api/showcase", "/api/billing", "/api/billing/checkout", "/api/billing/portal", "/api/policies", "/api/tokens", "/api/connections", "/api/agent-identities", "/api/tokens/write", "/api/tokens/source", "/api/tokens/revoke", "/api/members", "/api/invites", "/api/wiring", "/api/me", "/api/onboarding"].includes(url.pathname);
   return withOrg(org, actor, async () => {
     if (url.pathname === "/api/billing" || url.pathname.startsWith("/api/billing/")) return handleBillingApi(req, actor);
     // Keep reads, billing recovery, revocation, privacy controls, deletion and

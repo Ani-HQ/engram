@@ -5,6 +5,8 @@ import type postgres from "postgres";
 import { agentOnboardingChecks, handleConnectionsApi, listConnections } from "./connections";
 import { handleLinkedWorkspacesApi } from "./linked-workspaces";
 import { handleApprovalsApi } from "./share-requests";
+import { handleAttentionApi } from "./execution-attention";
+import { handleJobsApi } from "./jobs-board";
 import { handleAgentIdentitiesApi } from "./agent-identity";
 import { parseReportedSource } from "./agent-source";
 import { sql } from "./db";
@@ -166,6 +168,8 @@ export async function handleOrgApi(
   org: Org,
 ): Promise<Response | null> {
   if (token.orgId !== org.id) return Response.json({ error: "forbidden" }, { status: 403 });
+  if (url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/")) return handleAttentionApi(req, token);
+  if (url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/")) return handleJobsApi(req, token);
   if (url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/")) return handleContextSharingApi(req, token, org);
   if (url.pathname === "/api/jev") return handleJevApi(req, token);
   if (isDeviceConsolePath(url.pathname)) return handleDeviceConsoleApi(req, url, token, org);

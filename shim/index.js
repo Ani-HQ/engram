@@ -28,6 +28,15 @@ const SUPPORTED_HARNESSES = ['claude', 'codex', 'cursor', 'vscode', 'windsurf'];
 function dispatch() {
   const [subcommand, ...args] = process.argv.slice(2);
 
+  if (subcommand === 'approvals') {
+    require('./approvals').runApprovalsCli(args).then(code => { process.exitCode = code; }).catch(() => {
+      // Native and relay exceptions can contain credentials or command inputs.
+      console.error('Approval setup or delivery failed. Review the paired runtime and native permissions; no automatic approval was issued.');
+      process.exitCode = 1;
+    });
+    return;
+  }
+
   if (subcommand === 'memory') {
     require('./memory').runMemoryCli(args).then(code => { process.exitCode = code; }).catch(() => {
       console.error('Memory lifecycle setup failed. Check the project binding, credentials, and file permissions. No transcript was captured.');
@@ -137,6 +146,7 @@ Usage:
   engram-mcp upgrade [harness] [--project <directory>] [--skill-scope project|user] [--host <url>]
   engram-mcp doctor [harness] [--host <url>] [--token-stdin]
   engram-mcp memory --help
+  engram-mcp approvals --help
   engram-mcp connect [harness] [--host <url>] [--token <token>]
   engram-mcp connect --list
   engram-mcp hooks install <claude|cursor|codex>

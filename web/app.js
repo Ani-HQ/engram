@@ -30,6 +30,9 @@ import { analyticsView } from "./analytics-view.js";
 import { approvalsView } from "./approvals-view.js";
 import { linkedWorkspacesPanel } from "./linked-workspaces-view.js";
 import { handoffsView } from "./handoffs-view.js";
+import { executionAttentionView } from "./execution-attention-view.js";
+import { jobsBoardView } from "./jobs-board-view.js";
+import { executionRuntimeView } from "./execution-runtime-view.js";
 import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
@@ -45,9 +48,9 @@ const palette = commandPalette([], { placeholder: "Search pages and actions…" 
 function paletteGroups() {
   if (!state.session) return [];
   const go = (hash, label, glyph, keywords = "") => ({ label, glyph: icon(glyph, { size: 16 }), keywords, run: () => { location.hash = hash; } });
-  const pages = [go("activity", "Activity", "activity", "history tasks timeline"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
+  const pages = [go("inbox", "Attention", "bell", "permissions blocked decisions inbox"), go("jobs", "Jobs", "layers", "projects tasks work board"), go("activity", "Activity", "activity", "history tasks timeline"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
   if (["owner", "member"].includes(state.session.role)) pages.push(go("sharing", "Sharing", "share-2", "team excerpts"), go("workspace", "Workspace settings", "settings-2", "members"));
-  if (approvalsAvailable()) pages.push(go("approvals", "Approvals", "inbox", "requests teammates ask"));
+  if (approvalsAvailable()) pages.push(go("approvals", "Memory approvals", "inbox", "requests teammates ask"));
   if (state.session.role === "owner") pages.push(go("showcase", "Public profile", "globe"), go("billing", "Plan & billing", "credit-card", "subscription"));
   if (isOperator()) pages.push(go("analytics", "Site analytics", "filter", "visitors sign-ups traffic funnel"));
   const actions = [];
@@ -97,6 +100,9 @@ const connectionKeyRequests = new Map();
 const connectionMutations = new Map();
 let signupPolicy = null, signupPolicyRequest = null, authPanel = null, signupAdmin = null, jevSettingsPanel = null, pendingInviteEntry = null;
 let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPanel = null, sharingSwitchError = null, handoffsPanel = null;
+let workPanel = null, runtimePanel = null, workRequestId = null, workJobId = null;
+let mountedWorkKey = null;
+const workViewState = new Map();
 let workspaceNameEpoch = 0;
 let deviceRequest = 0, deviceFocusPending = false;
 let accessSnapshot = null, accessClock = () => null, accessRefreshTimer, accessRequest = 0, accessError = "", accessRefreshing = false;
@@ -242,6 +248,13 @@ function freshDevice(route = { code: "", input: "" }) {
 }
 function deviceStorage() { try { return window.localStorage; } catch { return null; } }
 function writeRoute() {
+  if (["inbox", "jobs"].includes(state.view)) {
+    const query = new URLSearchParams();
+    const id = state.view === "inbox" ? workRequestId : workJobId;
+    if (id) query.set(state.view === "inbox" ? "request" : "job", id);
+    history.replaceState(null, "", `#${state.view}${query.size ? `?${query}` : ""}`);
+    return;
+  }
   if (state.view === "device") { history.replaceState(null, "", deviceHref(state.device.code)); return; }
   if (state.view === "activity") {
     const hrefs = activitySectionHrefs();
@@ -262,7 +275,9 @@ function readRoute() {
     return;
   }
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
-  state.view = ["activity", "memory", "connect", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
+  state.view = ["inbox", "jobs", "activity", "memory", "connect", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
+  workRequestId = state.view === "inbox" ? params.get("request") || null : null;
+  workJobId = state.view === "jobs" ? params.get("job") || null : null;
   state.activityTab = destination.activityTab;
   if (state.view !== "connect") connectionFocusPending = null;
   if (activityChecksActive()) {
@@ -360,6 +375,7 @@ function render() {
   approvalsPanel?.dispose(); approvalsPanel = null;
   linkedPanel?.dispose(); linkedPanel = null;
   handoffsPanel?.dispose(); handoffsPanel = null;
+  disposeWorkViews();
   authPanel?.dispose(); authPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
   jevSettingsPanel?.dispose(); jevSettingsPanel = null;
@@ -372,18 +388,18 @@ function render() {
     return;
   }
   const orgs = state.session.orgs?.length ? state.session.orgs : [state.session.org];
-  const navigation = [["activity", "Activity", "activity"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
+  const navigation = [["inbox", "Attention", "bell"], ["jobs", "Jobs", "layers"], ["activity", "Activity", "activity"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
   if (["owner", "member"].includes(state.session.role)) navigation.push(["sharing", "Sharing", "share-2"]);
-  if (approvalsAvailable()) navigation.push(["approvals", "Approvals", "inbox"]);
+  if (approvalsAvailable()) navigation.push(["approvals", "Memory approvals", "inbox"]);
   if (state.session.role === "owner") navigation.push(["showcase", "Public profile", "globe"]);
   if (["owner", "member"].includes(state.session.role)) navigation.push(["workspace", "Workspace", "settings-2"]);
   if (state.session.role === "owner") navigation.push(["billing", "Plan & billing", "file-text"]);
   if (isOperator()) navigation.push(["analytics", "Site analytics", "filter"]);
-  const titles = { approvals: "Approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", memory: "Memory", connect: "Connections", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
+  const titles = { inbox: "Attention", jobs: "Jobs", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", memory: "Memory", connect: "Connections", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
   const navigationLink = ([key, label, name]) => el("a", { href: `#${key}`, "aria-current": state.view === key ? "page" : null, onclick: () => { if (navigationOpen) { setNavigationOpen(false); document.querySelector('#main')?.focus({ preventScroll: true }); } } }, icon(name, { size: 18 }), el("span", {}, label));
   const workspaceNavigation = navigation.filter(([key]) => !["showcase", "workspace", "billing", "analytics"].includes(key));
   const manageNavigation = navigation.filter(([key]) => ["showcase", "workspace", "billing", "analytics"].includes(key));
-  const content = state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
+  const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
   const accessSlot = el("div", { id: "friend-access-slot" }), setupSlot = el("div", { id: "setup-slot" }, setupPanel());
   const mainContent = state.view === "sharing" ? [setupSlot, content, accessSlot] : [accessSlot, setupSlot, content];
   root.replaceChildren(
@@ -1681,6 +1697,8 @@ async function switchOrg(orgId) {
   announcements.textContent = "";
   accountFocusTarget = null;
   sessionMutation = true; setSessionControlsBusy(true);
+  disposeWorkViews();
+  workRequestId = null; workJobId = null;
   ++accessRequest; clearTimeout(accessRefreshTimer); accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -1704,15 +1722,49 @@ async function switchOrg(orgId) {
   } finally {
     sessionMutation = false; setSessionControlsBusy(false);
     // Sharing's controller starts requests only after the workspace switch ends.
-    if (epoch === authEpoch && state.session && state.view === "sharing") render();
+    if (epoch === authEpoch && state.session && ["sharing", "inbox", "jobs"].includes(state.view)) render();
     if (workspacePending(state.session)) scheduleProvisioning();
   }
 }
 
 function isOperator() { return state.session?.capabilities?.manageSignupInvites === true; }
+function disposeWorkViews() {
+  if (workPanel && mountedWorkKey) workViewState.set(mountedWorkKey, { panel: workPanel.snapshot?.(), scroll: window.scrollY });
+  workPanel?.dispose(); workPanel = null;
+  runtimePanel?.dispose(); runtimePanel = null;
+  mountedWorkKey = null;
+}
+function setWorkDetail(view, id) {
+  if (state.view !== view) return;
+  const currentId = view === "inbox" ? workRequestId : workJobId;
+  if (currentId === (id || null)) return;
+  if (view === "inbox") workRequestId = id || null; else workJobId = id || null;
+  const query = new URLSearchParams();
+  if (id) query.set(view === "inbox" ? "request" : "job", id);
+  history.pushState(null, "", `#${view}${query.size ? `?${query}` : ""}`);
+}
+function workPageView() {
+  const view = state.view, workspaceId = state.session.org.id, epoch = authEpoch;
+  const isCurrent = () => !sessionMutation && authEpoch === epoch && state.view === view && state.session?.org.id === workspaceId;
+  const fail = error => { if (error instanceof AuthError && isCurrent()) expired(); };
+  const scopedApi = workspaceApi(workspaceId), key = `${workspaceId}:${view}`;
+  const saved = workViewState.get(key);
+  const options = { api: scopedApi, isCurrent, fail, initialState: saved?.panel ? { ...saved.panel, selectedId: null } : undefined,
+    onOpenJob: id => { location.hash = `jobs?job=${encodeURIComponent(id)}`; },
+    onOpenRequest: id => { location.hash = `inbox?request=${encodeURIComponent(id)}`; } };
+  workPanel = view === "inbox"
+    ? executionAttentionView({ ...options, requestId: workRequestId, onSelectRequest: id => setWorkDetail(view, id), onCloseRequest: () => setWorkDetail(view, null) })
+    : jobsBoardView({ ...options, jobId: workJobId, onSelectJob: id => setWorkDetail(view, id), onCloseJob: () => setWorkDetail(view, null) });
+  mountedWorkKey = key;
+  if (saved) requestAnimationFrame(() => { if (isCurrent()) window.scrollTo(0, saved.scroll || 0); });
+  if (view === "inbox") runtimePanel = executionRuntimeView({ api: scopedApi, isCurrent, fail, canPair: ["owner", "member"].includes(state.session.role) });
+  return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"
+    ? "Decisions, questions and blockers from your agents."
+    : "The goals your agents are working on, with their context and history."), workPanel.element, runtimePanel?.element];
+}
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
 function approvalsPageView() {
-  const title = heading("Approvals", "Teammates' agents can ask for something from your memory. Nothing is shared until you review the exact excerpts.");
+  const title = heading("Memory approvals", "Teammates' agents can ask for something from your memory. Nothing is shared until you review the exact excerpts.");
   if (!approvalsAvailable()) return [title, empty("Open your personal workspace", "Requests are about your personal memory, so they're answered from your personal workspace.", null, "inbox")];
   const workspaceId = state.session.org.id, epoch = authEpoch;
   approvalsPanel = approvalsView({ api: workspaceApi(workspaceId), fail: error => { if (error instanceof AuthError) expired(); },
@@ -1799,6 +1851,7 @@ async function loadAccount() {
 async function signOut() {
   if (sessionMutation) return;
   sessionMutation = true; ++authEpoch; setSessionControlsBusy(true);
+  disposeWorkViews(); workViewState.clear();
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -1809,6 +1862,7 @@ async function signOut() {
 }
 function expired(message = "") {
   ++authEpoch;
+  disposeWorkViews(); workViewState.clear();
   ++accessRequest; clearTimeout(accessRefreshTimer); accessSnapshot = null; accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -1821,6 +1875,7 @@ function expired(message = "") {
   clearTimeout(searchTimer); clearTimeout(insightTimer); ++generation; closeDetail(); state.session = null; state.activities = []; state.activityStats = {}; state.freshIds = new Set(); state.memories = []; state.tokens = []; state.connections = null; setAgentIdentities([]); state.connectionError = ""; state.connectionFetchedAt = 0; state.connectionList = "current"; connectionDraft = null; connectionFocusPending = null; state.agents = []; state.tools = []; state.showcase = null; state.showcaseDraft = null; state.insights = null; state.insightsQuery = ""; state.insightsActivityId = ""; state.insightBusy = false; state.insightError = ""; state.reviews = []; pendingInsightRun = false; renderAuth("email", message);
 }
 function renderAuth(mode = "email", message = "") {
+  disposeWorkViews(); workViewState.clear();
   mode = signupAuthMode(mode, signupPolicy);
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   authPanel?.dispose(); signupAdmin?.dispose(); signupAdmin = null;
@@ -1869,7 +1924,7 @@ async function loadViewData() {
   else if (activityHandoffsActive()) return;
   else if (state.view === "memory") { if (state.memoryTab === "review") await loadReviews(); else await loadMemories(); }
   else if (state.view === "showcase") await loadShowcase();
-  else if (state.view === "sharing") return;
+  else if (["sharing", "inbox", "jobs"].includes(state.view)) return;
   else if (state.view === "device") await loadDevice();
   else if (["workspace", "billing"].includes(state.view)) await loadAccount();
   else await loadConnections();
@@ -1904,6 +1959,13 @@ window.addEventListener("hashchange", () => {
   accountFocusTarget = null;
   if (captureInviteEntry()) { if (state.session) expired(); openAuth(pendingInviteEntry ? "" : "This invite link could not be read. Ask for a fresh link, or enter a code manually."); return; }
   if (!state.session) { openAuth(); return; }
+  const nextView = location.hash.slice(1).split("?")[0];
+  if (["inbox", "jobs"].includes(state.view) && nextView === state.view && workPanel) {
+    readRoute();
+    if (nextView === "inbox") { if (workRequestId) workPanel.openRequest(workRequestId); else workPanel.closeDetail(); }
+    else { if (workJobId) workPanel.openJob(workJobId); else workPanel.closeDetail(); }
+    return;
+  }
   clearTimeout(searchTimer); clearTimeout(insightTimer); ++generation; closeDetail(); state.insightBusy = false; state.error = ""; state.more = false; readRoute(); render(); window.scrollTo(0, 0); document.querySelector("#main")?.focus({ preventScroll: true }); loadView();
 });
 window.addEventListener("resize", () => requestAnimationFrame(revealCurrentNavigation), { passive: true });
@@ -1930,9 +1992,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); }
   else { if (workspacePending(state.session)) { scheduleProvisioning(0); return; } if (friendAccessPresentation(state.session?.access)) refreshFriendAccess(); previewWatcher?.resume(); refreshReturnedConnections(); if (currentActivity && dialog.open) fetchActivityDetail({ quiet: true }); if (activityChecksActive() && ["queued", "running"].includes(state.insights?.job?.status)) loadInsights({ jobId: state.insights.job.id, quiet: true }); }
 });
-window.addEventListener("pagehide", () => { pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
+window.addEventListener("pagehide", () => { disposeWorkViews(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
 window.addEventListener("pageshow", event => {
   if (!event.persisted) return;
+  if (state.session && ["inbox", "jobs"].includes(state.view)) render();
   if (workspacePending(state.session)) { scheduleProvisioning(0); return; }
   if (friendAccessPresentation(state.session?.access)) refreshFriendAccess();
   previewWatcher?.resume();

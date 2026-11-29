@@ -1141,6 +1141,9 @@ html[data-design-system] .ds-segmented > button[aria-pressed='true'] { color: va
 html[data-design-system] .ds-segmented.ds-slide-host > button[aria-pressed='true'] { background: transparent; }
 .ds-segmented > .ds-slide-indicator { background: var(--ds-paper); border-radius: 4px; box-shadow: 0 0 0 1px var(--ds-hairline-strong); }
 html[data-design-system] .ds-segmented > button:focus-visible { outline: 2px solid var(--ds-accent); outline-offset: 1px; }
+@media (pointer: coarse), (max-width: 600px) {
+  html[data-design-system] .ds-segmented > button { min-height: var(--ds-button-height); min-width: var(--ds-button-height); }
+}
 
 /* Text or icon swap: swapContent() replays a 150ms rise and blur on change. */
 .ds-swap { display: inline-block; animation: ds-swap 150ms var(--ds-ease-out); }

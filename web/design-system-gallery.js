@@ -4,6 +4,9 @@ import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
 import { createJevSettingsPanel } from './jev-settings.js';
 import { friendAccessCard } from './access-view.js';
+import { mountWorkBoardGallery } from './work-board-gallery.js';
+
+mountWorkBoardGallery();
 
 // Local review utilities are deliberately absent from the published gallery.
 if (document.querySelector('meta[name="engram-demo"]')) {

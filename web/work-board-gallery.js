@@ -1,0 +1,37 @@
+import { h } from './profile.js';
+import { executionAttentionView } from './execution-attention-view.js';
+import { jobsBoardView } from './jobs-board-view.js';
+
+// Inert local component examples. No request, decision or clipboard is sent.
+export function mountWorkBoardGallery() {
+  const inboxSlot = document.getElementById('attention-composition-example'), jobsSlot = document.getElementById('jobs-composition-example');
+  if (!inboxSlot || !jobsSlot) return;
+  const now = Date.parse('2026-11-29T12:00:00Z');
+  const at = seconds => new Date(now + seconds * 1000).toISOString();
+  const job = { id: 'example-job', title: 'Illustrative: improve activity reporting', project: 'Example project', state: 'open', objective: 'Keep agent activity and native decisions distinct.', currentStep: 'Waiting for the reporting test command to be reviewed.', next: 'Inspect the test result after the agent reports it.', lastSignalAt: at(-22), updatedAt: at(-22), attentionCount: 1, lineages: 1, contributors: [{ agent: 'Example Claude Code', product: 'claude-code', host: 'Example laptop', profile: 'Example profile', lastSignalAt: at(-22) }, { agent: 'Example Codex', product: 'codex', host: 'Example desktop', lastSignalAt: at(-42) }] };
+  const request = { id: 'example-request', kind: 'permission', title: 'Illustrative: run the reporting tests', summary: 'Run a repository test command once.', reason: 'The native session is waiting for a decision before this command.', project: 'Example project', taskId: job.id, runtimeId: 'example-runtime', product: 'claude-code', host: 'Example laptop', profile: 'Example profile', sessionId: 'example-session', nativeRequestId: 'example-native-request', operation: { tool: 'Bash', command: 'bun test test/example.test.ts', cwd: '/example/repository', resources: ['test/example.test.ts'] }, operationDigest: 'illustrative-digest', scopeRedacted: false, status: 'pending', createdAt: at(-45), updatedAt: at(-22), expiresAt: at(600), decision: null, canDecide: true, source: 'native' };
+  const checkpoint = { id: 'example-checkpoint', revision: 1, lineage: 'main', savedBy: 'Example agent', savedAt: at(-60), trigger: 'milestone', record: { objective: job.objective, next: job.next, plan: [{ id: 's1', step: 'Inspect existing reports', status: 'done' }, { id: 's2', step: 'Review the reporting tests', status: 'doing' }], decisions: [{ text: 'Native acknowledgement and work resumed are separate states.' }], constraints: ['Fixed component example. No real agent or repository.'], refs: [{ kind: 'path', path: 'docs/EXAMPLE.md' }] } };
+  let state = 'ready', pendingLoad = null;
+  const reported = () => ({ ...request, id: 'example-report', kind: 'blocked', product: 'hermes', title: 'Illustrative: waiting for a project decision', summary: 'This reported blocker needs the native agent session.', operation: {}, status: 'pending', expiresAt: null, operationDigest: null, canDecide: false, source: 'reported' });
+  const payload = (id = request.id) => ({ request: id === 'example-report' ? reported() : { ...request, canDecide: request.status === 'pending' }, runtime: id === 'example-report' ? null : { id: 'example-runtime', status: 'online', lastSeenAt: at(-2) }, events: [{ id: 'example-event', type: id === 'example-report' ? 'reported' : 'requested', detail: id === 'example-report' ? 'Illustrative reported blocker received.' : 'Illustrative native request received.', at: request.createdAt, actor: 'Example adapter' }] });
+  const list = () => ({ requests: state === 'empty' ? [] : [payload().request, reported()], coverage: { paired: 1, online: 1 }, serverNow: at(0) });
+  const api = {
+    attention: async () => { if (state === 'error') throw new Error('Illustrative refresh failure.'); if (state === 'loading') return new Promise(resolve => { pendingLoad = resolve; }); return list(); },
+    attentionRequest: async id => payload(id),
+    decideAttention: async (_id, body) => { request.decision = body.choice; request.status = 'decision_queued'; return payload(); },
+    jobs: async () => ({ jobs: [job], more: false, serverNow: at(0) }),
+    job: async () => ({ job, current: checkpoint, history: [checkpoint], requests: [payload().request], actions: [] }),
+  };
+  const inbox = executionAttentionView({ api, now: () => now, pollMs: 0 });
+  const jobs = jobsBoardView({ api, now: () => now, pollMs: 0, allowCopy: false });
+  const select = h('select', { 'aria-label': 'Attention component preview state', onchange: event => {
+    state = event.target.value;
+    request.status = ['decision_queued', 'acknowledged', 'started', 'expired', 'response_window_ended'].includes(state) ? state : 'pending';
+    inbox.closeDetail({ notify: false });
+    if (pendingLoad) { const resolve = pendingLoad; pendingLoad = null; resolve(list()); queueMicrotask(() => inbox.refresh()); }
+    else inbox.refresh();
+  } }, [['ready', 'Ready'], ['decision_queued', 'Decision queued'], ['acknowledged', 'Native acknowledgement'], ['started', 'Action started'], ['expired', 'Native expiry'], ['response_window_ended', 'Response window ended'], ['empty', 'Empty'], ['error', 'Error'], ['loading', 'Loading']].map(([value, text]) => h('option', { value }, text)));
+  inboxSlot.append(h('label', { class: 'field' }, h('span', {}, 'Attention preview state'), select), h('p', { class: 'field-hint' }, 'Local demonstration. Review and decision buttons update only this example; no native request is approved.'), inbox.element);
+  jobsSlot.append(h('p', { class: 'field-hint' }, 'Local demonstration. Saved context is illustrative. No agent is contacted.'), jobs.element);
+  window.addEventListener('pagehide', () => { inbox.dispose(); jobs.dispose(); }, { once: true });
+}

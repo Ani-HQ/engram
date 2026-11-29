@@ -1,0 +1,160 @@
+# Remote execution approvals v1
+
+Execution approvals are private workspace requests. They are separate from
+personal memory-sharing approvals, public profiles and ordinary MCP reporting.
+An agent logo or an MCP key does not authorize remote decisions.
+
+## Supported native paths
+
+| Agent | Native path | Activation gate |
+| --- | --- | --- |
+| Claude Code | Blocking `PermissionRequest` command hook | Explicit installation; a real supported hook invocation |
+| Local Codex | Blocking `PermissionRequest` command hook | Explicit `--local-codex`, native `/hooks` trust, enabled local hooks and an actual payload with session and turn IDs |
+| OpenClaw | `exec.approval.list` / `exec.approval.resolve`, durable `approval.get` readback | Successful local SDK handshake granting only `operator.approvals`, followed by native pending-list discovery |
+
+Work Cloud Codex orchestration, existing Cursor/Antigravity desktop permission
+cards, Hermes queues, Grok Bot, sandbox-network dialogs in Claude Code and
+operating-system permissions are not remotely controlled by these adapters.
+Special Claude dialogs such as `AskUserQuestion` and `ExitPlanMode` remain native.
+Unknown, oversized or sensitive scopes also remain in the native client.
+
+Claude and Codex outputs contain only `allow` or `deny` for the original operation.
+They never rewrite input, install rules, approve a session, interrupt the agent,
+or change native policies. No decision is produced on a relay error, timeout,
+changed binding or unsupported event.
+
+## Pair one runtime
+
+In the private Attention view, create a runtime for the correct product, machine
+and profile. The signed-in creator is its sole v1 reviewer. A short-lived code
+exchanges for a dedicated runtime credential; the MCP key is not involved.
+
+On the actual agent host, using a connector build containing these commands:
+
+```sh
+engram-mcp approvals pair --host https://engram.example.com
+```
+
+Paste the one-time code into the hidden terminal prompt. It is not printed or
+passed through shell history. Automation can use `--code-stdin` with a raw code
+or JSON `{"pairingCode":"..."}` on stdin. Do not put codes or tokens in argv.
+
+The command prints the non-secret runtime ID. The credential is saved under
+`$XDG_CONFIG_HOME/engram/approvals/<runtime-id>.json` (default
+`~/.config/engram/approvals/`) with mode `0600`. Pairing alone does not certify
+that a native approval channel is active.
+
+## Claude Code and local Codex hooks
+
+Review the managed commands before writing native settings:
+
+```sh
+engram-mcp approvals install --runtime <runtime-id> --dry-run
+engram-mcp approvals install --runtime <runtime-id>
+```
+
+For local Codex, both commands require `--local-codex`. Review and trust the
+actual definitions through `/hooks`; disabled or managed-only native policy is
+authoritative. A version number or a configuration file does not by itself
+verify that a particular Codex session loads local hooks. The hook advertises
+capability only when the real local permission event arrives.
+
+Installation preserves unrelated settings and hooks, backs up changed native
+configuration privately, and refuses disabled hooks or a second Engram runtime
+in the same native configuration. It targets `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
+when set, otherwise `~/.claude/settings.json` / `~/.codex/hooks.json`. The chosen
+settings path is retained for reversal. Reload the runtime on that host to load
+the definitions; refreshing MCP is not evidence that hooks were loaded.
+
+The default remote response window is 90 seconds. `--wait-seconds 5..90` can
+shorten it. This is an Engram response window, not an asserted native expiry.
+When it ends, the hook returns no decision and leaves the native flow in charge.
+It reports `response_window_ended` rather than claiming native cancellation.
+
+Reversal removes only this runtime's managed approval commands:
+
+```sh
+engram-mcp approvals uninstall --runtime <runtime-id> --dry-run
+engram-mcp approvals uninstall --runtime <runtime-id>
+```
+
+Revoke the paired runtime in Attention to invalidate its relay credential too.
+Uninstalling or revoking never reverses a native action already performed.
+
+## OpenClaw local reviewer
+
+The adapter runs beside the Gateway. It does not install a daemon, change native
+approval policy or read the Gateway's ambient admin token/configuration. Supply
+an explicitly provisioned, native paired reviewer device with only
+`operator.approvals`, including its device identity and token, in a private
+`0600` JSON file:
+
+```json
+{
+  "url": "ws://127.0.0.1:18789",
+  "scopes": ["operator.approvals"],
+  "deviceToken": "<native paired reviewer token>",
+  "deviceIdentity": {
+    "deviceId": "<native paired device ID>",
+    "publicKeyPem": "<native public key>",
+    "privateKeyPem": "<native private key>"
+  }
+}
+```
+
+Provision and authorize that reviewer through OpenClaw's native device/reviewer
+controls first. This file is not generated by Engram pairing, never uploaded to
+Engram, and must not be committed. Do not reuse a shared Gateway admin credential.
+Native reviewer visibility still determines which requests the device can see.
+
+```sh
+engram-mcp approvals openclaw --runtime <runtime-id> \
+  --sdk /absolute/openclaw/dist/plugin-sdk/gateway-runtime.js \
+  --credential-file /private/path/openclaw-reviewer.json
+```
+
+This is a foreground process; Ctrl-C stops it. A supervisor can run that exact
+command after separate explicit setup. No supervisor is installed automatically.
+Use the actual installed public SDK, not a downloaded replacement.
+
+Source inspection of an installed OpenClaw `2026.9.8` confirmed its public SDK,
+pending-list projection and durable readback wrapper. No live pending request
+was read or resolved during that inspection.
+
+The SDK receives an explicit device token/identity and prepared device auth,
+with read-only shared state and no ambient credential fallback. A handshake that
+does not grant exactly `operator.approvals` fails. Only loopback Gateway URLs are
+supported by this v1 adapter; remote TLS/SSH routing is outside its scope.
+
+## Delivery and evidence
+
+Every request binds a runtime, native request ID, session ID and SHA-256 digest
+of the complete operation. The gateway independently checks the canonical digest.
+The hook response is returned only for the matching decision. OpenClaw rereads
+the native pending operation immediately before resolution and journals a single
+attempt before dispatch. After a timeout/crash it reads back the native outcome;
+it never blindly repeats an uncertain resolver call.
+
+A saved decision is not native acknowledgement or resumed work. Command hooks
+record `returned` only after stdout flushes. Subsequent exact-operation
+`PostToolUse` evidence can establish that work occurred, without claiming the
+whole job completed. Ambiguous identical concurrent operations are not matched.
+The OpenClaw `2026.9.8` resolver's `{ "ok": true }` reply is not a winning verdict;
+the adapter reads `approval.get`'s `{ "approval": ... }` projection before
+recording accepted/denied or answered elsewhere.
+
+The separate opt-in approval hook reads the current operation for review, never
+the transcript or tool response. Known secret patterns, credential-bearing
+fields and command flags cause native fallback before operation transmission.
+A non-actionable handoff can still show which native client needs attention,
+with its operation details withheld. Other
+operation context can still be private project information; it belongs only in
+the authenticated workspace. Normal memory lifecycle hooks keep their existing
+no-tool-input contract.
+
+Tests: `bun test test/shim-approvals.test.ts`. Tests use inert native payloads and
+relay fixtures; they do not send agent chats or decide real native requests.
+
+Native contracts: [Claude Code hooks](https://code.claude.com/docs/en/hooks#permissionrequest),
+[Codex hooks](https://learn.chatgpt.com/docs/hooks#permissionrequest),
+[OpenClaw approval RPCs](https://docs.openclaw.ai/gateway/protocol/rpc-devices-nodes-and-approvals).

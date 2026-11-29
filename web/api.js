@@ -27,6 +27,14 @@ const scoped = workspaceId => ({ headers: workspaceId ? { "X-Engram-Workspace": 
 const post = (path, body, workspaceId) => request(path, { ...scoped(workspaceId), method: "POST", body: JSON.stringify(body) });
 
 export const api = {
+  attention: (params, workspaceId) => request(query("/api/attention", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  attentionRequest: (id, workspaceId) => request(`/api/attention/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  decideAttention: (id, payload, workspaceId) => post(`/api/attention/${encodeURIComponent(id)}/decision`, payload, workspaceId),
+  executionRuntimes: workspaceId => request("/api/attention/runtimes", { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  pairExecutionRuntime: (payload, workspaceId) => post("/api/attention/runtimes", payload, workspaceId),
+  revokeExecutionRuntime: (id, workspaceId) => post(`/api/attention/runtimes/${encodeURIComponent(id)}/revoke`, {}, workspaceId),
+  jobs: (params, workspaceId) => request(query("/api/jobs", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  job: (id, workspaceId) => request(`/api/jobs/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   sharing: workspaceId => request("/api/sharing", { ...scoped(workspaceId), cache: "no-store" }),
   receivedSharing: (params, workspaceId) => request(query("/api/sharing", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   sharingPreview: (payload, workspaceId) => post("/api/sharing/preview", payload, workspaceId),
@@ -109,5 +117,5 @@ export const api = {
 // changes before a request reaches the server. The server verifies this header.
 export function workspaceApi(workspaceId) {
   const methods = ["linkedWorkspaces", "linkWorkspace", "unlinkWorkspace", "approvals", "previewApproval", "approveRequest", "declineRequest", "revokeApprovalGrant", "shareRules", "renewShareRule", "stopShareRule", "analytics", "sharing", "sharingPreview", "sharingCommit", "revokeSharing", "rotateSharingToken", "jev", "saveJev", "renameWorkspace", "signupInvites", "issueSignupInvite", "signupInviteLink", "revokeSignupInvite", "provisioning", "onboarding", "billing", "checkout", "billingPortal", "members", "invite", "removeMember", "savePolicies", "setTokenWrite", "setTokenSource", "showcase", "saveShowcase", "actions", "activities", "activity", "pages", "search", "page", "capture", "tokens", "connections", "wiring", "mintToken", "revokeToken", "device", "approveDevice", "denyDevice", "insights", "runInsights", "reviews", "review", "resolveReview", "tasks", "task", "exportTasks", "closeTask", "reopenTask", "deleteTask", "restoreTask"];
-  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
+  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "jobs", "job"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
 }
