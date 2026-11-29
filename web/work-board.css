@@ -3,7 +3,7 @@
 .work-board, .work-board-list-side, .work-board-detail, .work-board-project { min-width: 0; }
 .work-board-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-6); align-items: start; }
 .work-board-layout[data-detail-open='true'] { grid-template-columns: minmax(260px, .9fr) minmax(0, 1.1fr); }
-.work-board-detail, .work-board-section, .work-board-sections, .work-board-tab-panel { display: grid; gap: var(--ds-space-5); }
+.work-board-detail, .work-board-section, .work-board-sections, .work-board-tab-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-5); min-width: 0; }
 .work-board-list-side > .ds-toolbar { margin-bottom: var(--ds-space-5); }
 .work-board-list-side > .work-board-filters { margin-bottom: var(--ds-space-3); }
 .work-board-detail[hidden] { display: none; }

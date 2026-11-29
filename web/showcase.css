@@ -25,8 +25,10 @@
 .public-profile:not(.compact) .profile-identity-photo .ds-profile-avatar { box-shadow: 0 0 0 1px var(--ds-hairline-strong), 0 0 0 6px var(--ds-paper), 0 0 0 7px var(--ds-glow), 0 18px 48px -12px var(--ds-glow); }
 .profile-handle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2) var(--ds-space-4); color: var(--ds-muted); font-size: var(--ds-text-base); }
 .profile-slug { font-family: var(--ds-font-mono); font-size: var(--ds-text-sm); }
-.profile-presence { display: inline-flex; align-items: center; gap: var(--ds-space-2); min-height: 26px; padding: 0 var(--ds-space-3); border: 1px solid var(--ds-hairline-strong); border-radius: 999px; background: var(--ds-surface-raised); color: var(--ds-muted); font-size: var(--ds-text-sm); white-space: nowrap; }
+.profile-presence { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2); max-width: 100%; min-height: 26px; padding: var(--ds-space-1) var(--ds-space-3); border: 1px solid var(--ds-hairline-strong); border-radius: 999px; background: var(--ds-surface-raised); color: var(--ds-muted); font-size: var(--ds-text-sm); }
 .profile-presence[hidden] { display: none; }
+.profile-presence-label { display: inline-flex; align-items: center; gap: var(--ds-space-2); }
+.profile-working-products { flex-wrap: wrap; gap: var(--ds-space-1) 0; max-width: 100%; padding-right: var(--ds-space-1); }
 .profile-presence-dot { position: relative; width: 7px; height: 7px; border-radius: 50%; background: var(--ds-muted); }
 .profile-presence:is([data-state='working'], [data-state='recent']) { color: var(--ds-ink); }
 .profile-presence:is([data-state='working'], [data-state='recent']) .profile-presence-dot { background: var(--ds-accent); }
@@ -71,6 +73,7 @@
 .profile-flex-stat .ds-stat-hero-head { order: 2; }
 .profile-flex-stat .ds-stat-hero-value { order: 1; }
 .profile-connected-products { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2) var(--ds-space-3); min-width: 0; max-width: 100%; }
+.profile-connected-products .ds-logo-list-mark > :is(svg, img) { width: var(--ds-mark-xs); height: var(--ds-mark-xs); }
 .profile-connected-products[hidden] { display: none; }
 
 /* Token burn */

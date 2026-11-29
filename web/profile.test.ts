@@ -476,13 +476,68 @@ describe("token flex", () => {
     const card = profileCard(data) as unknown as Element;
     const marks = card.querySelector(".profile-flex-hero .ds-logo-list")!;
     const items = [...marks.children];
+    expect(card.querySelector('[data-working-product="codex"]')!.getAttribute("data-presence")).toBe("working");
     updateProfileTimes(card, receivedAt + 120_000);
     expect(marks.children).toEqual(items);
     expect(card.querySelector(".profile-presence")!.textContent).toContain("Awaiting a fresh activity signal");
+    expect(card.querySelector(".profile-working-products")).toBeNull();
     expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("—");
     updateProfileCard(card, { ...data, live: { ...data.live, checkedAt: "2026-10-25T10:16:00Z", workingUntil: "2026-10-25T10:30:00Z" } });
     expect(card.querySelector(".profile-flex-hero .ds-live-tag")).toBeNull();
     expect(card.querySelector('[data-public-live="workingAgents"]')!.textContent).toBe("1");
+    expect(card.querySelector('[data-working-product="codex"]')!.getAttribute("data-presence")).toBe("working");
+  });
+
+  test("header logos use only fresh working products and update independently of the working count", () => {
+    const live = { ...sample.live, workingAgents: 3, lastActivityAt: "2026-10-25T10:14:00Z", workingProducts: [
+      { product: "codex", agents: 1, label: "Private laptop" },
+      { product: "claude-code", agents: 1, label: "Private teammate" },
+      { product: "codex", agents: 1 },
+      { product: "cursor", agents: 0 },
+      { product: "hermes", agents: -1 },
+      { product: "private-product", agents: 8, label: "Private project" },
+    ] };
+    const card = profileCard({ ...withTokens, live }) as unknown as Element;
+    const presence = card.querySelector(".profile-presence")!, stack = presence.querySelector(".profile-working-products")!;
+    const codex = stack.querySelector('[data-working-product="codex"]')!;
+    expect(presence.textContent).toBe("3 agents working now");
+    expect(stack.children.map(mark => mark.dataset.workingProduct)).toEqual(["claude-code", "codex"]);
+    expect(codex.getAttribute("data-size")).toBe("sm");
+    expect(codex.getAttribute("data-presence")).toBe("working");
+    expect(codex.getAttribute("title")).toBe("Codex: 2 agents with fresh running reports");
+    expect(stack.getAttribute("aria-label")).toContain("Claude Code: 1 agent with a fresh running report");
+    expect(stack.getAttribute("aria-label")).not.toContain("Private");
+    const date = card.querySelector(".contribution-grid")!.children[1]; date.focus();
+    updateProfileCard(card, { ...withTokens, live: { ...live, lastActivityAt: "2026-10-25T10:15:00Z" } });
+    expect(card.querySelector(".profile-working-products")).toBe(stack);
+    expect(card.querySelector('[data-working-product="codex"]')).toBe(codex);
+    expect(document.activeElement).toBe(date as any);
+    updateProfileCard(card, { ...withTokens, live: { ...live, workingProducts: [{ product: "codex", agents: 2 }, { product: "hermes-agent", agents: 1, label: "Private alias" }] } });
+    expect(stack.children.map(mark => mark.dataset.workingProduct)).toEqual(["codex", "hermes"]);
+    expect(stack.children[0]).toBe(codex);
+    expect(stack.getAttribute("aria-label")).toContain("Hermes Agent");
+    expect(stack.getAttribute("aria-label")).not.toContain("Private alias");
+    expect(document.activeElement).toBe(date as any);
+  });
+
+  test("empty, recent and quiet snapshots never borrow working logos from connections or activity", () => {
+    const card = profileCard({ ...withTokens, live: { ...sample.live, workingProducts: [{ product: "codex", agents: 1 }] } }) as unknown as Element;
+    for (const live of [
+      { ...sample.live, workingProducts: [] },
+      { ...sample.live, workingProducts: null },
+      { ...sample.live, workingAgents: 0, workingProducts: [{ product: "codex", agents: 1 }] },
+      { workingAgents: 0, recentlyActiveAgents: 0, lastActivityAt: "2026-10-25T10:00:00Z", workingProducts: [{ product: "codex", agents: 1 }] },
+      {},
+    ]) {
+      updateProfileCard(card, { ...withTokens, live });
+      expect(card.querySelector(".profile-working-products")).toBeNull();
+      expect(card.querySelector(".profile-presence")!.querySelector('[data-presence="working"]')).toBeNull();
+      expect(card.querySelectorAll(".profile-connected-products [data-logo-key]")).toHaveLength(3);
+    }
+    expect(card.querySelector(".profile-presence")!.hidden).toBe(true);
+    const connectedMark = card.querySelector(".profile-connected-products .ds-logo-list-mark")!.children[0];
+    expect(Number((connectedMark as any).width ?? connectedMark.getAttribute("width"))).toBe(18);
+    expect(Number((connectedMark as any).height ?? connectedMark.getAttribute("height"))).toBe(18);
   });
 
   test("connected products shuffle once per view while snapshots and expiry preserve order, nodes and chart focus", () => {
