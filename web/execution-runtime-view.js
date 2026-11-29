@@ -97,7 +97,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       inventory.replaceChildren(rows.length ? h("ul", { class: "ds-heading-group", "aria-label": "Remote approval connections" }, rows.map(runtime => {
         const remove = button("Revoke connection", () => revoke(runtime, remove), { class: "small" });
         return h("li", { class: "ds-panel" }, h("div", { class: "ds-panel-body ds-heading-group" },
-          h("div", { class: "ds-toolbar" }, identityMark(visualIcon(agentVisual(runtime.product)), { size: "sm" }), h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
+          h("div", { class: "ds-toolbar" }, identityMark(visualIcon(agentVisual("", { harness: runtime.product })), { size: "sm" }), h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
           evidenceList([{ label: "Runtime profile", value: runtime.profile }, { label: "Approval channel", value: runtime.status === "online" ? "Reporting a live approval channel" : runtime.status === "revoked" ? "Revoked" : runtime.status === "quiet" ? "No recent approval contact" : "Waiting for adapter verification" }, { label: "Reviewer", value: runtime.reviewer || runtime.reviewerEmail || "Paired reviewer" }]),
           (runtime.canRevoke || runtime.canReview) && runtime.status !== "revoked" && h("div", { class: "ds-toolbar" }, remove)));
       })) : notice("No remote approval connections paired yet."));
