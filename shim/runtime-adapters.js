@@ -27,6 +27,9 @@ function outputFor(normalized, context) {
 }
 
 async function nativeHook(runtime, input, eventName, dependencies = {}) {
+  // Every native branch shares one deadline, including sequential heartbeat,
+  // token delivery and deferred recall/checkpoint retries before claudeHook.
+  dependencies = { ...dependencies, deadlineAt: Math.min(Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity, Date.now() + memory.internals.HOOK_BUDGET) };
   const normalized = normalizeRuntimeEvent(runtime, input, eventName);
   if (!normalized) return {};
   // A desktop configuration is not an implicit install on a cloud agent host.

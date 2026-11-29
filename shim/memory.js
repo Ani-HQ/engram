@@ -26,7 +26,7 @@ const MAX_TOOL_HOOK_INPUT = 8 * 1024 * 1024;
 const MAX_RESPONSE = 65536;
 const TIMEOUT = 2000;
 const REPORT_TIMEOUT = 4000;
-const CLAUDE_HOOK_BUDGET = 5500;
+const HOOK_BUDGET = 5500;
 // Explicit decision saves run as CLI actions outside a native hook's short
 // deadline. Their lock, versioned write, and confirmation need more time than
 // lightweight identity/read calls; an uncertain write is still never replayed.
@@ -483,11 +483,12 @@ function failCheckpoint(store, entry, code) {
   store.failures = [...(store.failures || []), { at: new Date().toISOString(), code, trigger: entry.trigger, requestId: entry.requestId }].slice(-8);
 }
 
-async function flushCheckpoints(binding, state, persist, fetchImpl) {
+async function flushCheckpoints(binding, state, persist, fetchImpl, deadlineAt) {
   const store = state.checkpoints;
   while (store.pending.length) {
-    if (state.blocked || state.writeDenied || store.conflict) break;
+    if (state.blocked || state.writeDenied || binding.memoryWriteAvailable === false || store.conflict || (Number.isFinite(deadlineAt) && deadlineAt <= Date.now())) break;
     const entry = store.pending[0];
+    const beforeAttempt = { ...entry };
     if (!entry.sent) {
       // The parent is bound at first send and never changes afterwards, so a
       // retry is byte-identical and the server can return its original receipt.
@@ -500,7 +501,7 @@ async function flushCheckpoints(binding, state, persist, fetchImpl) {
     entry.attempts = (entry.attempts || 0) + 1;
     persist();
     try {
-      const result = await rpc(binding, 'checkpoint_task', entry.args, runContext(state), fetchImpl);
+      const result = await rpc(binding, 'checkpoint_task', entry.args, runContext(state), fetchImpl, deadlineAt);
       const receipt = result.data;
       if (receipt?.ok !== true || !/^task_[a-f0-9]{32}$/.test(receipt.taskId) || !/^cp_[a-f0-9]{32}$/.test(receipt.checkpointId)) throw Object.assign(new Error('Engram did not confirm the checkpoint.'), { code: 'invalid_response', retryable: true });
       Object.assign(store, { taskId: receipt.taskId, checkpointId: receipt.checkpointId, lineage: receipt.lineage, revision: receipt.revision, savedAt: receipt.savedAt, closed: receipt.closed === true });
@@ -512,6 +513,13 @@ async function flushCheckpoints(binding, state, persist, fetchImpl) {
       markSaved(state);
       persist();
     } catch (error) {
+      if (error.notSent) {
+        // Expiry before fetch is not a send attempt. Preserve both the exact
+        // request for a retry and the unbound parent of a never-sent save.
+        for (const key of Object.keys(entry)) delete entry[key];
+        Object.assign(entry, beforeAttempt);
+        break;
+      }
       if (error.code === 'authorization_required') { state.blocked = true; break; }
       if (error.code === 'write_denied') { state.writeDenied = true; store.pending = []; break; }
       if (error.code === 'revision_conflict') {
@@ -593,7 +601,7 @@ async function lifecycle(event, input, dependencies = {}) {
       return { ok: true, status: 'counted', turnsSinceSave: state.turnsSinceSave || 0, heartbeat };
     }
     // Any real lifecycle event (not a status read or Stop) retries queued checkpoints.
-    if (event !== 'checkpoint' && event !== 'stop' && state.checkpoints?.pending?.length) await flushCheckpoints(binding, state, persist, fetchImpl);
+    if (event !== 'checkpoint' && event !== 'stop' && state.checkpoints?.pending?.length) await flushCheckpoints(binding, state, persist, fetchImpl, dependencies.deadlineAt);
     if (event === 'no-change') { state.noChange = true; markSaved(state); return { ok: true, status: 'no-change' }; }
     if (event === 'stop') {
       // A real Stop can recover an old receipt, never invent fresh work or a
@@ -844,7 +852,7 @@ async function reportTaskHeartbeat(binding, runId, dependencies = {}) {
 }
 
 async function claudeHook(input, dependencies = {}) {
-  dependencies = { ...dependencies, deadlineAt: Math.min(Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity, Date.now() + CLAUDE_HOOK_BUDGET) };
+  dependencies = { ...dependencies, deadlineAt: Math.min(Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity, Date.now() + HOOK_BUDGET) };
   const runtime = dependencies.runtime || 'claude-code';
   let binding;
   try { binding = dependencies.binding || bindingFor(input.cwd, runtime); } catch { return {}; }
@@ -1048,4 +1056,4 @@ async function inputJsonToken() {
   } finally { clearTimeout(timer); }
 }
 
-module.exports = { DEFAULT_BUDGET, MAX_BUDGET, continuationGuidance, lifecycle, verify, claudeHook, install, prepareInstall, bindingFor, configFile, stateRoot, runMemoryCli, inputJson, truncate, reportTokenUsage, reportTaskHeartbeat, projectBindings, removeProjectBindings, devinRunsOwnHooks, EVERYWHERE_RUNTIMES, internals: { hash, noLinks, readPrivate, writePrivate, readTextPrivate, writeTextPrivate, privateDirectory, sessionFile, projectPath, runContext, rpc, budget, shellQuote, bindingCandidates } };
+module.exports = { DEFAULT_BUDGET, MAX_BUDGET, continuationGuidance, lifecycle, verify, claudeHook, install, prepareInstall, bindingFor, configFile, stateRoot, runMemoryCli, inputJson, truncate, reportTokenUsage, reportTaskHeartbeat, projectBindings, removeProjectBindings, devinRunsOwnHooks, EVERYWHERE_RUNTIMES, internals: { HOOK_BUDGET, hash, noLinks, readPrivate, writePrivate, readTextPrivate, writeTextPrivate, privateDirectory, sessionFile, projectPath, runContext, rpc, budget, shellQuote, bindingCandidates } };

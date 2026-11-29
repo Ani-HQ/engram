@@ -376,6 +376,34 @@ describe("reporting token counts", () => {
     expect(calls[1].body).toMatchObject({ input: 1100, cacheRead: 900, output: 100 });
   });
 
+  test("Codex sequential task and token delivery share the native budget and preserve an earlier deadline", async () => {
+    for (const [label, reportDelay, earlierBudget] of [["native", 3800, null], ["earlier", 40, 140]] as const) {
+      const file = logFile(`rollout-${label}.jsonl`, path.join(root, ".codex", "sessions"));
+      writeFileSync(file, codexCount(1000, 300, 50, 10));
+      const scoped = binding({ scope: hash(label) }), sessionId = `codex-${label}`;
+      const receipt = (body: any) => Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id: body.params.arguments.eventId }) }] } });
+      const first = await memory.lifecycle("task-start", { runtime: "codex", sessionId, taskId: "known", title: "Known fixture task", recall: false }, { binding: scoped, fetchImpl: async (_url: string, init: any) => receipt(JSON.parse(init.body)) });
+      memory.internals.writePrivate(memory.internals.sessionFile(scoped, sessionId, "codex"), { runId: first.runId });
+      const calls: any[] = [];
+      const fetchImpl = async (url: string, init: any) => {
+        const body = JSON.parse(init.body); calls.push({ url, body });
+        if (url.endsWith("/mcp")) { await new Promise(resolve => setTimeout(resolve, reportDelay)); return receipt(body); }
+        return await new Promise<Response>((_resolve, reject) => {
+          if (init.signal.aborted) reject(init.signal.reason);
+          else init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+        });
+      };
+      const start = Date.now();
+      expect(await adapters.nativeHook("codex", { session_id: sessionId, cwd: root, hook_event_name: "PostToolUse", transcript_path: file }, undefined, { binding: scoped, fetchImpl, now: () => start + 16 * 60_000, ...(earlierBudget === null ? {} : { deadlineAt: start + earlierBudget }) })).toEqual({});
+      expect(Date.now() - start).toBeLessThan(earlierBudget === null ? 5900 : 400);
+      expect(calls.map(call => call.url.endsWith("/mcp") ? "task" : "tokens")).toEqual(["task", "tokens"]);
+      const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), scoped.scope, `usage-${hash(`codex\n${sessionId}`)}.json`), "utf8"));
+      expect(usage.totalsOf(state.log)).toMatchObject({ input: 700, cacheRead: 300, output: 50 });
+      expect(state.sent).toBeUndefined();
+      expect(JSON.stringify(calls)).not.toContain(SECRET);
+    }
+  }, 10000);
+
   test("installs a background Claude Code PostToolUse hook beside the existing ones", async () => {
     const project = path.join(root, "project");
     mkdirSync(project);
