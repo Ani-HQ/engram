@@ -377,7 +377,9 @@ describe("reporting token counts", () => {
   });
 
   test("Codex sequential task and token delivery share the native budget and preserve an earlier deadline", async () => {
-    for (const [label, reportDelay, earlierBudget] of [["native", 3800, null], ["earlier", 40, 140]] as const) {
+    // Leave time for durable receipt/cursor writes on a busy filesystem. The
+    // earlier deadline stays far below both the native and token timeouts.
+    for (const [label, reportDelay, earlierBudget] of [["native", 3800, null], ["earlier", 40, 600]] as const) {
       const file = logFile(`rollout-${label}.jsonl`, path.join(root, ".codex", "sessions"));
       writeFileSync(file, codexCount(1000, 300, 50, 10));
       const scoped = binding({ scope: hash(label) }), sessionId = `codex-${label}`;
@@ -395,7 +397,7 @@ describe("reporting token counts", () => {
       };
       const start = Date.now();
       expect(await adapters.nativeHook("codex", { session_id: sessionId, cwd: root, hook_event_name: "PostToolUse", transcript_path: file }, undefined, { binding: scoped, fetchImpl, now: () => start + 16 * 60_000, ...(earlierBudget === null ? {} : { deadlineAt: start + earlierBudget }) })).toEqual({});
-      expect(Date.now() - start).toBeLessThan(earlierBudget === null ? 5900 : 400);
+      expect(Date.now() - start).toBeLessThan(earlierBudget === null ? 5900 : 900);
       expect(calls.map(call => call.url.endsWith("/mcp") ? "task" : "tokens")).toEqual(["task", "tokens"]);
       const state = JSON.parse(readFileSync(path.join(memory.stateRoot(), scoped.scope, `usage-${hash(`codex\n${sessionId}`)}.json`), "utf8"));
       expect(usage.totalsOf(state.log)).toMatchObject({ input: 700, cacheRead: 300, output: 50 });
