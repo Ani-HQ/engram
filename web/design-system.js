@@ -422,6 +422,31 @@ export function flashNew(elements = []) {
 const ratio = (value, max) => (max > 0 && Number.isFinite(value) ? Math.min(1, Math.max(0, value / max)) : 0);
 const count = value => (Number.isFinite(value) ? new Intl.NumberFormat().format(value) : '0');
 
+/** Decorative, independently scaled activity bands inside one day control.
+ * The owner supplies exact counts in the control's accessible name and caption.
+ * Omitted series are absent; a null level means unavailable, never zero. */
+export function contributionBands(rows = []) {
+  const series = ['coding', 'engram', 'tokens'];
+  const selected = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row && series.includes(row.series) && !selected.has(row.series)) selected.set(row.series, row);
+  }
+  const bands = document.createElement('span');
+  bands.setAttribute('class', 'ds-activity-bands');
+  bands.setAttribute('aria-hidden', 'true');
+  for (const key of series) {
+    const row = selected.get(key);
+    if (!row) continue;
+    const band = document.createElement('span');
+    band.setAttribute('class', 'ds-activity-band');
+    band.setAttribute('data-series', key);
+    if (Number.isFinite(row.level)) band.setAttribute('data-level', String(Math.max(0, Math.min(4, Math.round(row.level)))));
+    else band.setAttribute('data-unavailable', 'true');
+    bands.append(band);
+  }
+  return bands;
+}
+
 /** A daily column chart. `points` are `{ label, value, title }` in order; `title`
  * is the full accessible description of one column, e.g. "4 Nov: 12 views". */
 export function columnChart(points = [], { label = 'Chart', startLabel = '', endLabel = '' } = {}) {

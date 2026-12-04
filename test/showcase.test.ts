@@ -418,7 +418,9 @@ describe("public activity projection", () => {
     expect(visible?.activity.events[0].service).toBe("github");
     for (const secret of ["secret-", "private-org", "private-repo", "private-agent", "pull/42"]) expect(JSON.stringify(visible)).not.toContain(secret);
     const query = store.calls.find(call => call.query.includes("WITH latest_reports"))!;
-    expect(query.values).toEqual([7, 7]);
+    expect(query.values).toEqual([7, 7, 7, 7]);
+    expect(query.query).toContain("payload_fingerprint");
+    expect(query.query).toContain("jevProcessing");
     expect(query.query).toContain("LIMIT 20");
     for (const field of ["summary", "task_title", "current_step", "detail", "run_id", "arg_summary"]) expect(query.query).not.toContain(field);
     expect(query.query).toContain("(harness IS NULL AND source_label IS NULL)");

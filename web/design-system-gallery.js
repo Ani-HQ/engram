@@ -1,4 +1,4 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList } from './design-system.js';
+import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -12,6 +12,58 @@ const codingExample = { available: true, total: 1284, edits: 240, commands: 420,
 document.getElementById('coding-example-ready')?.append(codingActivity(codingExample, 'h3'));
 document.getElementById('coding-example-empty')?.append(codingActivity(null, 'h3'));
 document.getElementById('coding-example-partial')?.append(codingActivity({ ...codingExample, partial: true }, 'h3'));
+
+// Fixed, inert source counts. The gallery never reads logs or contacts an agent.
+const activityExamples = [
+  { date: '2026-12-01', coding: 12, engram: 4, tokens: 18000 },
+  { date: '2026-12-02', coding: 0, engram: 8, tokens: 24000 },
+  { date: '2026-12-03', coding: 20, engram: 2, tokens: 0 },
+  { date: '2026-12-04', coding: 8, engram: 0, tokens: 9000 },
+  { date: '2026-12-05', coding: 0, engram: 0, tokens: 0 },
+];
+const activityNames = { coding: 'coding calls', engram: 'Engram actions', tokens: 'tokens' };
+const activityMaximums = Object.fromEntries(Object.keys(activityNames).map(key => [key, Math.max(1, ...activityExamples.map(day => day[key]))]));
+function activityDayExample(day, series = ['coding', 'engram', 'tokens'], disabled = false) {
+  const button = document.createElement('button');
+  button.type = 'button'; button.className = 'ds-activity-cell'; button.disabled = disabled;
+  const label = `${day.date} UTC: ${series.map(key => day[key] == null ? `${key} unavailable` : `${day[key].toLocaleString()} ${activityNames[key]}`).join(', ')}. Sample counts.`;
+  button.title = label; button.setAttribute('aria-label', label);
+  button.append(contributionBands(series.map(key => ({ series: key, level: day[key] == null ? null : day[key] > 0 ? Math.min(4, Math.ceil(Math.sqrt(day[key] / activityMaximums[key]) * 4)) : 0 }))));
+  return button;
+}
+const activityReady = document.getElementById('activity-days-ready');
+const activityButtons = activityExamples.map(day => activityDayExample(day));
+activityButtons.forEach((button, index) => {
+  button.tabIndex = index === activityButtons.length - 1 ? 0 : -1;
+  const select = () => {
+    activityButtons.forEach(other => { other.tabIndex = other === button ? 0 : -1; other.setAttribute('aria-pressed', String(other === button)); });
+    document.getElementById('activity-days-feedback').textContent = button.getAttribute('aria-label');
+  };
+  button.addEventListener('focus', select); button.addEventListener('click', select);
+  button.addEventListener('keydown', event => {
+    const next = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? Math.min(activityButtons.length - 1, index + 1) : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? Math.max(0, index - 1) : event.key === 'Home' ? 0 : event.key === 'End' ? activityButtons.length - 1 : null;
+    if (next !== null) { event.preventDefault(); activityButtons[next].focus(); }
+  });
+  activityReady?.append(button);
+});
+document.getElementById('activity-days-unavailable')?.append(
+  activityDayExample({ date: '2026-12-01', coding: null, engram: 4, tokens: null }),
+  activityDayExample({ date: '2026-12-02', coding: 0, engram: 0, tokens: 0 }),
+  activityDayExample(activityExamples[2], ['coding', 'engram', 'tokens'], true));
+document.getElementById('activity-days-private')?.append(...activityExamples.map(day => activityDayExample(day, ['coding', 'engram'])));
+for (const group of [
+  { series: 'coding', label: 'Coding', source: 'Local session logs', total: '1,284', rows: [{ label: 'Edits', value: '240' }, { label: 'Commands', value: '420' }, { label: 'Reads', value: '500' }, { label: 'Searches', value: '124' }] },
+  { series: 'engram', label: 'Engram', source: 'Engram calls and agent reports', total: '246', rows: [{ label: 'Memory', value: '182' }, { label: 'Tasks', value: '64' }] },
+]) {
+  const section = document.createElement('section'); section.className = 'ds-activity-group';
+  const head = document.createElement('div'); head.className = 'ds-activity-group-head';
+  const copy = document.createElement('div');
+  const title = document.createElement('h4'); title.className = 'ds-activity-key'; title.setAttribute('data-series', group.series); title.textContent = group.label;
+  const source = document.createElement('span'); source.className = 'ds-activity-group-source'; source.textContent = group.source;
+  const total = document.createElement('strong'); total.className = 'ds-activity-group-count'; total.textContent = group.total; total.setAttribute('aria-label', `${group.total} sample ${group.label} calls`);
+  copy.append(title, source); head.append(copy, total); section.append(head, evidenceList(group.rows, { label: `${group.label} sample counts` }));
+  document.getElementById('activity-tool-groups')?.append(section);
+}
 
 // Local review utilities are deliberately absent from the published gallery.
 if (document.querySelector('meta[name="engram-demo"]')) {

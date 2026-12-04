@@ -1,5 +1,5 @@
 import { agentVisual, providerVisual, visualIcon } from "./tooling.js";
-import { evidenceList, formatCount, identityMark, logoList, markStack, profileAvatar, slidingIndicator, statHero, statusText, updateStatHero } from "./design-system.js";
+import { contributionBands, evidenceList, formatCount, identityMark, logoList, markStack, profileAvatar, statHero, statusText, updateStatHero } from "./design-system.js";
 import { canonicalAgentProduct } from "./agent-product.js";
 import { icon } from "./icons.js";
 import { statusLabel } from "./status-label.js";
@@ -33,16 +33,18 @@ export function activityRhythm(daily = []) {
 const dayCount = value => `${number(value)} ${value === 1 ? "day" : "days"}`;
 const metricUnits = { actions: ["action", "actions"], tokens: ["token", "tokens"], coding: ["coding call", "coding calls"] };
 const unitCount = (value, metric = "actions", format = "exact") => `${metric === "tokens" ? formatCount(value, format) : number(value)} ${metricUnits[metric][value === 1 ? 0 : 1]}`;
-function rhythmFacts(daily, metric = "actions") {
-  const { current, longest, best } = activityRhythm(daily);
+function rhythmFacts(daily, metric = "actions", bestDaily = daily) {
+  const { current, longest } = activityRhythm(daily);
+  const { best } = activityRhythm(bestDaily);
+  const bestLabel = { coding: "Busiest coding day", actions: "Busiest Engram day", tokens: "Busiest token day" }[metric];
   return [
-    ["current", "flame", "Current streak", dayCount(current), current > 0],
+    ["current", "flame", "Activity streak", dayCount(current), current > 0],
     ["longest", "zap", "Longest streak", dayCount(longest), false],
-    ["best", "trophy", best ? `Best day · ${dayLabel(best.date)}` : "Best day", best ? unitCount(best.count, metric, "compact") : "None yet", false],
+    ["best", "trophy", best ? `${bestLabel} · ${dayLabel(best.date)}` : bestLabel, best ? unitCount(best.count, metric, "compact") : "None yet", false],
   ];
 }
-function updateRhythm(section, daily, metric = "actions") {
-  for (const [key, , label, value, hot] of rhythmFacts(daily, metric)) {
+function updateRhythm(section, daily, metric = "actions", bestDaily = daily) {
+  for (const [key, , label, value, hot] of rhythmFacts(daily, metric, bestDaily)) {
     const fact = section.querySelector(`[data-rhythm="${key}"]`);
     if (!fact) continue;
     setText(fact.querySelector(".profile-rhythm-value"), value);
@@ -51,28 +53,56 @@ function updateRhythm(section, daily, metric = "actions") {
   }
 }
 const categories = { code: ["Code"], files: ["Files"], email: ["Email"], calendar: ["Calendar"], cloud: ["Cloud"], browser: ["Browser"], data: ["Data"], memory: ["Memory"], tasks: ["Tasks"], other: ["Other tools"] };
-const categoryScope = "Engram calls and agent reports. Session-log coding counts are shown separately above.";
+const categoryScope = "Coding comes from local session logs. Engram includes received tool calls and agent reports. These sources can overlap and are not added together.";
 const categoryShare = value => value > 0 && value < 1 ? "<1%" : `${Math.round(value)}%`;
 
 // Square-root scaling keeps ordinary days visible next to one very busy day.
 const cellLevel = (count, maximum) => count > 0 ? Math.min(4, Math.max(1, Math.ceil(Math.sqrt(count / maximum) * 4))) : 0;
-const cellLabel = (day, metric) => `${unitCount(day.count, metric)} on ${new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" }).format(new Date(`${day.date}T12:00:00Z`))}`;
-const chartCaption = (daily, metric) => `${unitCount(daily.reduce((sum, day) => sum + day.count, 0), metric, "compact")} in the last 12 weeks`;
-// metric switches the same grid between agent actions and reported tokens.
-// onMetric renders the toggle only when token counts are available.
-export function contributionGrid(daily = [], { headingTag = "h3", metric = "actions", onMetric = null, metrics = ["actions", "tokens"] } = {}) {
-  const maximum = Math.max(1, ...daily.map(day => day.count));
-  const live = h("span", { class: "contribution-caption", "aria-live": "polite" }, chartCaption(daily, metric));
+const seriesName = { coding: "Coding", actions: "Engram", tokens: "Tokens" };
+const bandSeries = { coding: "coding", actions: "engram", tokens: "tokens" };
+const valueOf = (day, key) => day.values ? day.values[key] : key === "actions" ? count(day.count) : null;
+const seriesCount = (value, key, format = "exact") => value === null ? `${seriesName[key]} not reported` : `${seriesName[key]}: ${unitCount(value, key, format)}`;
+function combinedLabel(day, series) {
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" }).format(new Date(`${day.date}T12:00:00Z`));
+  return `${date} · ${series.map(key => seriesCount(valueOf(day, key), key)).join(" · ")}`;
+}
+function combinedCaption(daily, series, availability = { actions: true }) {
+  return series.map(key => seriesCount((availability[key] ?? daily.some(day => valueOf(day, key) !== null)) ? daily.reduce((sum, day) => sum + (valueOf(day, key) || 0), 0) : null, key, "compact")).join(" · ") + " in the last 12 weeks";
+}
+function calendarFacts(daily, series) {
+  const active = daily.map(day => ({ date: day.date, count: series.some(key => valueOf(day, key) > 0) ? 1 : 0 }));
+  const preferred = ["coding", "actions", "tokens"].find(key => series.includes(key) && daily.some(day => valueOf(day, key) > 0)) || "actions";
+  return { active, preferred, best: daily.map(day => ({ date: day.date, count: valueOf(day, preferred) || 0 })) };
+}
+function bandRows(day, series, maxima) {
+  return series.map(key => ({ series: bandSeries[key], level: valueOf(day, key) === null ? null : cellLevel(valueOf(day, key), maxima[key]) }));
+}
+function updateDayBands(cell, day, series, maxima) {
+  const rows = bandRows(day, series, maxima), bands = cell.querySelector(".ds-activity-bands");
+  if (!bands || [...bands.children].map(node => node.dataset.series).join(",") !== rows.map(row => row.series).join(",")) {
+    cell.replaceChildren(contributionBands(rows)); return;
+  }
+  rows.forEach((row, index) => {
+    const band = bands.children[index];
+    if (row.level === null) { band.removeAttribute("data-level"); band.setAttribute("data-unavailable", "true"); }
+    else { band.removeAttribute("data-unavailable"); band.setAttribute("data-level", row.level); }
+  });
+}
+// One day is one keyboard target. Fixed lanes retain their own units and scale.
+export function contributionGrid(daily = [], { headingTag = "h3", series = ["actions"], availability = { actions: true } } = {}) {
+  const maxima = Object.fromEntries(series.map(key => [key, Math.max(1, ...daily.map(day => valueOf(day, key) || 0))]));
+  const facts = calendarFacts(daily, series);
+  const live = h("span", { class: "contribution-caption", "aria-live": "polite" }, combinedCaption(daily, series, availability));
   const cells = daily.map((day, index) => {
-    const label = cellLabel(day, metric);
+    const label = combinedLabel(day, series);
     const showDay = event => {
-      cells.forEach(cell => { cell.tabIndex = cell === event.currentTarget ? 0 : -1; });
+      cells.forEach(cell => { cell.tabIndex = cell === event.currentTarget ? 0 : -1; cell.setAttribute("aria-pressed", String(cell === event.currentTarget)); });
       grid.dataset.selectedDate = day.date;
       live.textContent = event.currentTarget.getAttribute("aria-label");
     };
-    return h("button", { type: "button", class: `contribution-cell level-${cellLevel(day.count, maximum)}`, "data-date": day.date, tabindex: index === daily.length - 1 ? "0" : "-1", title: label, "aria-label": label, onclick: showDay, onfocus: showDay });
+    return h("button", { type: "button", class: "contribution-cell ds-activity-cell", "data-date": day.date, tabindex: index === daily.length - 1 ? "0" : "-1", "aria-pressed": "false", title: label, "aria-label": label, onclick: showDay, onfocus: showDay }, contributionBands(bandRows(day, series, maxima)));
   });
-  const grid = h("div", { class: "contribution-grid", role: "group", "aria-label": `Daily ${metric === "tokens" ? "token usage" : "activity"} for the last 12 weeks. Use arrow keys to explore.`, onkeydown: event => {
+  const grid = h("div", { class: "contribution-grid", role: "group", "aria-label": `Daily activity for the last 12 weeks: ${series.map(key => seriesName[key]).join(", ")}. Use arrow keys to explore.`, onkeydown: event => {
     const current = cells.indexOf(document.activeElement);
     const offset = { ArrowRight: 7, ArrowLeft: -7, ArrowDown: 1, ArrowUp: -1 }[event.key];
     if (current < 0 || (offset === undefined && !["Home", "End"].includes(event.key))) return;
@@ -85,25 +115,21 @@ export function contributionGrid(daily = [], { headingTag = "h3", metric = "acti
     return h("span", {}, [1, 3, 5].includes(day) ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][day] : "");
   });
   const months = Array.from({ length: Math.ceil(daily.length / 7) }, (_, index) => {
-    const date = daily[index * 7]?.date;
-    const previous = daily[(index - 1) * 7]?.date;
+    const date = daily[index * 7]?.date, previous = daily[(index - 1) * 7]?.date;
     return h("span", {}, date && (index === 0 || date.slice(0, 7) !== previous?.slice(0, 7)) ? new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" }).format(new Date(`${date}T12:00:00Z`)) : "");
   });
-  const toggle = onMetric && h("div", { class: "ds-segmented profile-rhythm-metric", role: "group", "aria-label": "Chart shows" }, metrics.map(value =>
-    h("button", { type: "button", "data-metric": value, "aria-pressed": String(metric === value), onclick: () => { if (metric !== value) onMetric(value); } }, { actions: "Engram", tokens: "Tokens", coding: "Coding" }[value])));
-  const section = h("section", { class: "contributions", "data-metric": metric, "data-metrics": metrics.join(",") },
-    h("div", { class: "profile-section-heading" }, h(headingTag, {}, metric === "coding" ? "Coding rhythm" : "Shipping rhythm"), toggle || h("span", {}, "Last 12 weeks")),
-    h("ul", { class: "profile-rhythm", role: "list", "aria-label": "Streaks in the last 12 weeks, UTC days" }, rhythmFacts(daily, metric).map(([key, glyph, label, value, hot]) =>
+  return h("section", { class: "contributions", "data-series": series.join(",") },
+    h("div", { class: "profile-section-heading" }, h(headingTag, {}, "Activity rhythm"), h("span", {}, "Last 12 weeks")),
+    h("ul", { class: "profile-rhythm", role: "list", "aria-label": "Activity streaks in the last 12 weeks, UTC days" }, rhythmFacts(facts.active, facts.preferred, facts.best).map(([key, glyph, label, value, hot]) =>
       h("li", { class: "profile-rhythm-fact", "data-rhythm": key, "data-hot": String(hot) }, h("span", { class: "profile-rhythm-icon", "aria-hidden": "true" }, icon(glyph, { size: 16 })),
         h("span", { class: "profile-rhythm-copy" }, h("strong", { class: "profile-rhythm-value" }, value), h("span", { class: "profile-rhythm-label" }, label))))),
+    h("ul", { class: "ds-activity-legend", role: "list", "aria-label": "Activity colors, top to bottom in each day" }, series.map(key => h("li", {}, h("span", { class: "ds-activity-key", "data-series": bandSeries[key] }, seriesName[key])))),
     h("div", { class: "contribution-viewport", role: "region", "aria-label": "Daily activity chart. Tap a day or use arrow keys to explore dates." },
-      h("div", { class: "contribution-chart" },
-        h("div", { class: "contribution-months", "aria-hidden": "true" }, months),
+      h("div", { class: "contribution-chart" }, h("div", { class: "contribution-months", "aria-hidden": "true" }, months),
         h("div", { class: "contribution-layout" }, h("div", { class: "contribution-weekdays", "aria-hidden": "true" }, weekLabels), grid))),
     h("p", { class: "contribution-explore" }, "Tap a day or use arrow keys to explore dates."),
-    h("div", { class: "contribution-footer" }, live, h("div", { class: "contribution-legend", "aria-hidden": "true" }, h("span", {}, "Less"), [0, 1, 2, 3, 4].map(level => h("span", { class: `contribution-cell level-${level}` })), h("span", {}, "More"))));
-  if (toggle) slidingIndicator(toggle, { variant: "pill", key: "profile-rhythm-metric" });
-  return section;
+    h("div", { class: "contribution-footer" }, live),
+    h("p", { class: "contribution-scale ds-hint" }, "Brighter means busier within each activity. Each color has its own scale."));
 }
 
 const eventStates = {
@@ -159,7 +185,7 @@ function publicEvent(event) {
     h("div", { class: "public-event-content" },
       h("div", { class: "public-event-heading" }, h("h3", {}, statusText(event.action || "Agent activity")), statusLabel(label, { tone })),
       event.description && h("p", { class: "ds-hint" }, event.description),
-      h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Engram" : "Agent-reported"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
+      h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Engram" : "Agent-reported"), event.summarySource === "jev" && h("span", {}, "Jev summary"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
         h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
 }
 function streamEvents(activity) {
@@ -191,7 +217,7 @@ function updateActivityStream(section, activity, timing = { now: Date.now(), fre
     const selected = events.filter(event => (event.status === "running") === (group === "running"));
     list.parentElement.hidden = !selected.length;
     selected.forEach((event, index) => {
-      const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.status, event.evidence, event.updatedAt]);
+      const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.summarySource, event.status, event.evidence, event.updatedAt]);
       let row = rows.get(event.id);
       if (!row) row = publicEvent(event);
       else if (eventSignatures.get(row) !== signature) {
@@ -426,38 +452,30 @@ function updateTokens(section, data, { animate = true } = {}) {
   }));
 }
 
-// The 12-week chart for the selected metric. Tokens are offered only while
-// the snapshot carries them; otherwise the chart shows actions.
-const chartMetrics = data => [...(data.coding?.available === true ? ["coding"] : []), "actions", ...(publicTokens(data) ? ["tokens"] : [])];
-function chartMetric(card, data) { const metrics = chartMetrics(data); return metrics.includes(card?.dataset?.rhythmMetric) ? card.dataset.rhythmMetric : metrics[0]; }
-function chartSeries(data, metric) {
-  const series = metric === "tokens" ? publicTokens(data)?.daily : metric === "coding" ? data.coding?.daily : data.daily;
-  return (Array.isArray(series) ? series : []).filter(day => day && typeof day.date === "string").map(day => ({ date: day.date, count: count(day.count) }));
+// Join UTC dates, not array positions. Hidden tokens never enter the graph.
+function chartData(data) {
+  const series = ["coding", "actions", ...(publicTokens(data) ? ["tokens"] : [])];
+  const sources = { actions: data.daily, coding: data.coding?.available === true ? data.coding.daily : null, tokens: publicTokens(data)?.daily };
+  const maps = Object.fromEntries(series.map(key => [key, new Map((Array.isArray(sources[key]) ? sources[key] : []).filter(day => day && typeof day.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day.date)).map(day => [day.date, count(day.count)]))]));
+  const dates = [...new Set(series.flatMap(key => [...maps[key].keys()]))].sort().slice(-84);
+  return { series, availability: Object.fromEntries(series.map(key => [key, sources[key] != null])), daily: dates.map(date => ({ date, values: Object.fromEntries(series.map(key => [key, sources[key] == null ? null : maps[key].get(date) || 0])) })) };
 }
 function chartFor(card, data, headingTag) {
-  const metric = chartMetric(card, data);
-  let section;
-  const metrics = chartMetrics(data);
-  const onMetric = metrics.length > 1 ? value => {
-    const owner = section.closest(".public-profile"); if (!owner) return;
-    owner.dataset.rhythmMetric = value;
-    updateChart(owner, cardData.get(owner) || data);
-    owner.querySelector(`.profile-rhythm-metric [data-metric="${value}"]`)?.focus({ preventScroll: true });
-  } : null;
-  section = contributionGrid(chartSeries(data, metric), { headingTag, metric, onMetric, metrics });
-  return section;
+  const { daily, series, availability } = chartData(data);
+  return contributionGrid(daily, { headingTag, series, availability });
 }
 
 const codingCounters = [["edits", "Edits"], ["commands", "Commands"], ["reads", "Reads"], ["searches", "Searches"]];
-export function codingActivity(coding, headingTag = "h2") {
-  const section = h("section", { class: "profile-coding ds-stack", "aria-label": "Coding activity from local session logs" },
-    h("div", { class: "profile-section-heading" }, h(headingTag, { tabindex: "-1" }, "Coding activity"), h("span", {}, "Local session logs")),
-    h("div", { class: "profile-coding-total" }, statHero({ label: "Coding tool calls", value: 0 })),
+export function codingActivity(coding, headingTag = "h3") {
+  const section = h("section", { class: "profile-coding ds-activity-group", "aria-label": "Coding activity from local session logs" },
+    h("div", { class: "ds-activity-group-head" },
+      h("div", {}, h(headingTag, { class: "ds-activity-key", "data-series": "coding", tabindex: "-1" }, "Coding"), h("span", { class: "ds-activity-group-source" }, "Tool calls · local session logs")),
+      h("strong", { class: "profile-coding-total ds-activity-group-count" }, h("span", { "data-coding-count": true }), h("span", { class: "ds-sr-only" }, " coding tool calls"))),
     h("div", { class: "profile-coding-breakdown" }, evidenceList(codingCounters.map(([, label]) => ({ label, value: "Not reported" })), { label: "Logged coding tool calls" })),
     h("p", { class: "profile-coding-empty ds-hint" }, "No local coding counts reported yet. Supported logs: Claude Code and Codex."),
     h("p", { class: "profile-coding-coverage ds-hint" }),
     h("p", { class: "profile-coding-partial ds-hint", hidden: true }, "Some days contain overlapping log formats. Native counts are used for those days to avoid duplicates; the total may be incomplete."),
-    h("p", { class: "ds-hint" }, "Calls found in available logs, including failed attempts. Edits count tool calls, not files changed or lines written."));
+    h("details", { class: "profile-coding-notes" }, h("summary", {}, "About these counts"), h("p", { class: "ds-hint" }, "Calls found in available logs, including failed attempts. Edits count tool calls, not files changed or lines written.")));
   updateCodingActivity(section, coding);
   return section;
 }
@@ -470,8 +488,8 @@ function updateCodingActivity(section, coding) {
   section.querySelector(".profile-coding-partial").hidden = !available || coding.partial !== true;
   const coverage = section.querySelector(".profile-coding-coverage");
   coverage.hidden = !available;
-  if (!available) return;
-  updateStatHero(section.querySelector(".ds-stat-hero"), { value: count(coding.total), animate: false });
+  if (!available) { setText(section.querySelector("[data-coding-count]"), ""); return; }
+  setText(section.querySelector("[data-coding-count]"), number(count(coding.total)));
   section.querySelectorAll(".ds-evidence-row dd").forEach((node, index) => setText(node, number(count(coding[codingCounters[index][0]]))));
   const parts = [];
   if (coding.firstDay && coding.lastDay) parts.push(`Recorded dates: ${dayLabel(coding.firstDay)}–${dayLabel(coding.lastDay)} UTC.`);
@@ -483,27 +501,27 @@ function updateCodingActivity(section, coding) {
 }
 
 function categorySummary(tools, headingTag, coding) {
-  const section = h("section", { class: "profile-category-summary" },
-    codingActivity(coding, headingTag),
-    h("div", { class: "profile-section-heading profile-recorded-heading" }, h(headingTag, { tabindex: "-1" }, "Recorded tool actions"), h("span", {}, "Top categories · all time")),
-    h("div", { class: "profile-category-list" }),
+  const subgroupTag = headingTag === "h3" ? "h4" : "h3";
+  const section = h("section", { class: "profile-category-summary", "aria-label": "Tool activity" },
+    h("div", { class: "profile-section-heading" }, h(headingTag, { tabindex: "-1" }, "Tool activity"), h("span", {}, "All time")),
+    h("div", { class: "profile-tool-groups" }, codingActivity(coding, subgroupTag),
+    h("section", { class: "profile-engram ds-activity-group", "aria-label": "Engram tool activity" },
+      h("div", { class: "ds-activity-group-head" },
+        h("div", {}, h(subgroupTag, { class: "ds-activity-key", "data-series": "engram" }, "Engram"), h("span", { class: "ds-activity-group-source" }, "Tool calls and agent reports")),
+        h("strong", { class: "ds-activity-group-count" }, h("span", { "data-engram-count": true }), h("span", { class: "ds-sr-only" }, " Engram actions"))),
+      h("div", { class: "profile-category-list" }))),
     h("p", { class: "profile-category-note ds-hint" }, categoryScope));
   updateCategories(section, tools);
   return section;
 }
 function updateCategories(section, tools) {
-  const top = [...tools].filter(tool => tool.count > 0).sort((a, b) => b.count - a.count || String(a.category).localeCompare(String(b.category))).slice(0, 3);
-  const total = tools.reduce((sum, tool) => sum + (tool.count > 0 ? tool.count : 0), 0);
-  section.querySelector(".profile-category-list").replaceChildren(...(top.length ? top.map(tool => {
-    const [label] = categories[tool.category] || categories.other;
-    const actionLabel = tool.category === "tasks" ? "Task" : label;
-    const share = total ? tool.count / total * 100 : 0;
-    const shareLabel = categoryShare(share);
-    const fill = h("span", { class: "profile-category-fill" });
-    fill.style?.setProperty?.("--share", `${share}%`);
-    return h("div", { class: "profile-category" }, h("strong", {}, number(tool.count)), h("span", {}, `${actionLabel} ${tool.count === 1 ? "action" : "actions"}`),
-      h("span", { class: "profile-category-bar", role: "img", "aria-label": `${label}: ${shareLabel} of recorded actions` }, fill), h("span", { class: "profile-category-share", "aria-hidden": "true" }, shareLabel));
-  }) : [h("p", { class: "profile-empty-note" }, "No recorded tool actions yet.")]));
+  const ordered = [...tools].filter(tool => tool.count > 0).sort((a, b) => b.count - a.count || String(a.category).localeCompare(String(b.category)));
+  const total = ordered.reduce((sum, tool) => sum + tool.count, 0);
+  setText(section.querySelector("[data-engram-count]"), number(total));
+  const top = ordered.slice(0, 3), remaining = ordered.slice(3).reduce((sum, tool) => sum + tool.count, 0);
+  const rows = top.map(tool => ({ label: (categories[tool.category] || categories.other)[0], value: number(tool.count), note: `${categoryShare(tool.count / total * 100)} of Engram actions` }));
+  if (remaining) rows.push({ label: "Other categories", value: number(remaining), note: `${categoryShare(remaining / total * 100)} of Engram actions` });
+  section.querySelector(".profile-category-list").replaceChildren(...(rows.length ? [evidenceList(rows, { label: "Recorded Engram tool actions" })] : [h("p", { class: "profile-empty-note" }, "No recorded tool actions yet.")]));
 }
 // Products only: agent names are private, so each product shows how many agents use it.
 function agentRoster(agents, headingTag) {
@@ -590,7 +608,7 @@ function updateDesk(section, data) {
   const list = section.querySelector(".profile-stage-list");
   const rows = new Map([...list.children].map(row => [row.dataset.stageEvent, row]));
   events.forEach((event, index) => {
-    const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.status, event.evidence, event.updatedAt]);
+    const signature = JSON.stringify([event.agent?.product, event.agent?.label, event.service, event.action, event.description, event.summarySource, event.status, event.evidence, event.updatedAt]);
     let row = rows.get(event.id);
     if (!row || eventSignatures.get(row) !== signature) {
       const content = h("li", { class: "ds-focus-row profile-stage-event", "data-stage-event": event.id, title: eventEvidence(event), "aria-description": eventEvidence(event) },
@@ -598,6 +616,7 @@ function updateDesk(section, data) {
         h("div", { class: "ds-focus-content" }, h("div", { class: "profile-event-line" },
           h("h3", { class: "ds-focus-title" }, statusText(event.action || "Agent activity")), statusLabel("In progress")),
           event.description && h("p", { class: "ds-hint" }, event.description),
+          event.summarySource === "jev" && h("span", { class: "ds-hint" }, "Jev summary"),
           h("div", { class: "ds-focus-meta" }, h("span", {}, eventEvidence(event)), h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
       if (row) row.replaceChildren(...content.childNodes); else row = content;
       eventSignatures.set(row, signature);
@@ -741,32 +760,32 @@ export function updateProfileCard(card, data) {
 }
 
 function updateChart(card, data) {
-  const metric = chartMetric(card, data), daily = chartSeries(data, metric);
-  const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  const { daily, series, availability } = chartData(data);
   let grid = card.querySelector(".contribution-grid");
   const chart = grid.closest(".contributions");
-  if (chart.dataset.metric !== metric || chart.dataset.metrics !== chartMetrics(data).join(",") || [...grid.children].some((node, index) => node.dataset.date !== daily[index]?.date) || grid.children.length !== daily.length) {
+  if (chart.dataset.series !== series.join(",") || [...grid.children].some((node, index) => node.dataset.date !== daily[index]?.date) || grid.children.length !== daily.length) {
     const focusedDate = grid.contains(document.activeElement) ? document.activeElement?.dataset?.date : null;
     const selectedDate = grid.dataset.selectedDate;
     const scrollLeft = grid.closest(".contribution-viewport").scrollLeft;
     const replacement = chartFor(card, data, card.classList.contains("compact") ? "h3" : "h2"); chart.replaceWith(replacement); grid = replacement.querySelector(".contribution-grid");
     if (selectedDate && [...grid.children].some(node => node.dataset.date === selectedDate)) {
       grid.dataset.selectedDate = selectedDate;
-      [...grid.children].forEach(node => { node.tabIndex = node.dataset.date === selectedDate ? 0 : -1; });
+      [...grid.children].forEach(node => { node.tabIndex = node.dataset.date === selectedDate ? 0 : -1; node.setAttribute("aria-pressed", String(node.dataset.date === selectedDate)); });
     }
     if (focusedDate) ([...grid.children].find(node => node.dataset.date === focusedDate) || [...grid.children].at(-1))?.focus({ preventScroll: true });
     grid.closest(".contribution-viewport").scrollLeft = scrollLeft;
   }
-  const maximum = Math.max(1, ...daily.map(day => day.count));
+  const maxima = Object.fromEntries(series.map(key => [key, Math.max(1, ...daily.map(day => valueOf(day, key) || 0))]));
   for (const [index, cell] of [...grid.children].entries()) {
     const day = daily[index]; if (!day) continue;
-    const label = cellLabel(day, metric);
-    cell.className = `contribution-cell level-${cellLevel(day.count, maximum)}`;
+    const label = combinedLabel(day, series);
+    updateDayBands(cell, day, series, maxima);
     cell.title = label; cell.setAttribute("aria-label", label);
   }
-  updateRhythm(grid.closest(".contributions"), daily, metric);
+  const facts = calendarFacts(daily, series);
+  updateRhythm(grid.closest(".contributions"), facts.active, facts.preferred, facts.best);
   const selected = [...grid.children].find(node => node.dataset.date === grid.dataset.selectedDate);
-  text(card.querySelector(".contribution-caption"), selected ? selected.getAttribute("aria-label") : chartCaption(daily, metric));
+  setText(card.querySelector(".contribution-caption"), selected ? selected.getAttribute("aria-label") : combinedCaption(daily, series, availability));
 }
 
 export function profileSkeleton() {

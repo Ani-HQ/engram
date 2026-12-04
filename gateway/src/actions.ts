@@ -6,6 +6,7 @@ import { canUseTool, DEFAULT_POLICIES, hasOauthScope, normalizeToken, type Token
 import { redactSecrets } from "./redact";
 import { parseReportedSource } from "./agent-source";
 import { canonicalAgentProduct } from "../../web/agent-product.js";
+import { publicTaskSummaries } from "./public-task-summary";
 
 export type ActionStatus = "completed" | "failed" | "running";
 
@@ -215,7 +216,7 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
   const harness = registered?.harness ?? input.harness;
   const sourceLabel = registered ? registered.label : input.sourceLabel;
   const sourceKind = registered ? "registered" : (harness || sourceLabel) ? "reported" : null;
-  return db.begin(async transaction => {
+  const result = await db.begin(async transaction => {
     // Serialize this authenticated agent's reports, including event-id retries
     // across different action keys. The database lock also spans app instances.
     await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([actor.orgId, actor.name])}, 0))`;
@@ -248,7 +249,11 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
               ${input.status}, 'reported', ${input.runId}, ${input.occurredAt}, ${input.detail}, ${input.actionKey}, ${input.eventId}, ${fingerprint}, ${input.approach}, ${input.taskTitle}, ${input.outcome}, ${input.currentStep}, ${harness}, ${sourceLabel}, ${sourceKind}, clock_timestamp())
       RETURNING *`;
     return { action: mapAction(rows[0]) };
-  }) as Promise<{ action: Action }>;
+  }) as { action: Action };
+  // Optional, bounded Jev work starts only after the authenticated report is
+  // durable. It never delays a report or runs because someone views a profile.
+  try { publicTaskSummaries.accept(actor, result.action, fingerprint); } catch { /* Keep the fixed public fallback. */ }
+  return result;
 }
 
 // Both the private history and public aggregates consume the latest logical

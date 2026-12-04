@@ -46,42 +46,44 @@ const stat = (card: Element, key: string) => card.querySelector(`[data-public-st
 const sample = { profile: { displayName: "Ada", bio: "Building useful things.", slug: "ada" }, stats: { totalActions: 6, activeAgents: 1, activeDays: 3 }, daily, tools: [{ category: "code", count: 6 }], live: { workingAgents: 1, recentlyActiveAgents: 1, completedAgents: 1, staleActions: 0 }, activity: { enabled: true, events: [event] } };
 
 describe("public activity profile", () => {
-  test("category shares describe recorded actions and keep small positive counts visible", () => {
+  test("tool activity groups source counts and keeps small Engram shares visible", () => {
     const card = profileCard({ ...sample, tools: [{ category: "memory", count: 3063 }, { category: "tasks", count: 1076 }, { category: "code", count: 3 }] }) as unknown as Element;
     const section = card.querySelector(".profile-category-summary")!;
-    expect(section.querySelector(".profile-recorded-heading")!.textContent).toContain("Recorded tool actions");
-    expect(section.textContent).toContain("Session-log coding counts are shown separately above.");
-    const code = section.querySelectorAll(".profile-category")[2];
-    expect(code.textContent).toContain("3Code actions<1%");
-    expect(code.querySelector(".profile-category-bar")!.getAttribute("aria-label")).toBe("Code: <1% of recorded actions");
-    expect(Number.parseFloat(code.querySelector(".profile-category-fill")!.style.values["--share"])).toBeCloseTo(3 / 4142 * 100);
-    expect(section.textContent).toContain("Task actions");
+    expect(section.querySelector("h2")!.textContent).toBe("Tool activity");
+    expect(section.querySelector(".profile-coding")).not.toBeNull();
+    expect(section.querySelector(".profile-engram")).not.toBeNull();
+    expect(section.querySelector("[data-engram-count]")!.textContent).toBe("4,142");
+    expect(section.textContent).toContain("not added together");
+    const code = section.querySelector(".profile-category-list")!.querySelectorAll(".ds-evidence-row")[2];
+    expect(code.textContent).toBe("Code3<1% of Engram actions");
+    expect(section.textContent).toContain("Tasks");
     expect(card.querySelector(".profile-history")!.textContent).toContain("<1%");
     updateProfileCard(card, { ...sample, tools: [] });
     expect(section.textContent).toContain("No recorded tool actions yet.");
-    expect(section.textContent).toContain("Session-log coding counts are shown separately above.");
+    expect(section.querySelector("[data-engram-count]")!.textContent).toBe("0");
   });
 
-  test("native coding counts and dates remain separate from Engram actions, and missing reports never show a zero", () => {
+  test("grouped coding counts retain their source and missing reports never show a zero", () => {
     const coding = { available: true, total: 1200, edits: 100, commands: 300, reads: 600, searches: 200, daily: daily.map(day => ({ ...day, count: 400 })), firstDay: "2026-10-23", lastDay: "2026-10-25", agents: [{ product: "codex", count: 1200 }], source: "local-session-logs" };
     const card = profileCard({ ...sample, coding }) as unknown as Element;
     const section = card.querySelector(".profile-coding")!;
-    expect(section.querySelector(".ds-stat-hero-value")!.textContent).toContain("1,200");
+    expect(section.querySelector("[data-coding-count]")!.textContent).toBe("1,200");
     expect(section.textContent).toContain("Codex: 1,200.");
     expect(section.textContent).toContain("Recorded dates: Oct 23–Oct 25 UTC.");
     expect(section.querySelectorAll("dd").map(node => node.textContent)).toEqual(["100", "300", "600", "200"]);
-    expect(card.querySelector(".contributions")!.dataset.metric).toBe("coding");
-    expect(card.querySelector(".contribution-caption")!.textContent).toBe("1,200 coding calls in the last 12 weeks");
+    expect(card.querySelector(".contributions")!.dataset.series).toBe("coding,actions");
+    expect(card.querySelector(".contribution-caption")!.textContent).toContain("Coding: 1,200 coding calls · Engram: 6 actions");
+    expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
     expect(stat(card, "totalActions")).toBe("6");
-    card.querySelector("[data-metric=\"actions\"]")!.events.click();
-    expect(card.querySelector(".contributions")!.dataset.metric).toBe("actions");
     updateProfileCard(card, { ...sample, coding: { ...coding, partial: true } });
     expect(section.querySelector(".profile-coding-partial")!.hidden).toBe(false);
     updateProfileCard(card, sample);
     expect(card.querySelector(".profile-coding")).toBe(section);
     expect(section.querySelector(".profile-coding-total")!.hidden).toBe(true);
+    expect(section.querySelector("[data-coding-count]")!.textContent).toBe("");
     expect(section.querySelector(".profile-coding-empty")!.hidden).toBe(false);
-    expect(card.querySelector("[data-metric=\"coding\"]")).toBeNull();
+    expect(card.querySelector(".contribution-grid")!.children[0].getAttribute("aria-label")).toContain("Coding not reported");
+    expect(card.querySelector(".contribution-grid")!.children[0].querySelector('[data-series="coding"]')!.getAttribute("data-unavailable")).toBe("true");
   });
 
   test("profile photos update without resetting activity or charts and removals use the fallback", () => {
@@ -184,6 +186,19 @@ describe("public activity profile", () => {
     const grid = card.querySelector(".contribution-grid")!;
     expect(grid.dataset.selectedDate).toBe("2026-10-24"); expect(grid.children[2].tabIndex).toBe(0);
     expect(document.activeElement).toBe(outside as any); expect(card.querySelector(".contribution-caption")!.textContent).toContain("2 actions");
+  });
+
+  test("Jev summary attribution follows the safe public event without exposing private task fields", () => {
+    const safe = { ...event, service: "tasks", action: "Polishing the interface", description: "Making the pixels pull their weight.", summarySource: "jev" };
+    const live = { ...sample.live, checkedAt: event.updatedAt };
+    const card = profileCard({ ...sample, live, activity: { enabled: true, events: [safe] } }) as unknown as Element;
+    expect(card.querySelector(".profile-stage-event")!.textContent).toContain("Polishing the interface");
+    expect(card.querySelector(".profile-stage-event")!.textContent).toContain("Jev summary");
+    expect(card.textContent).not.toContain(event.taskTitle); expect(card.textContent).not.toContain(event.resource);
+    const row = card.querySelector(".profile-stage-event")!;
+    updateProfileCard(card, { ...sample, live, activity: { enabled: true, events: [{ ...event, action: "Working on a task", description: "Its details stay private." }] } });
+    expect(card.querySelector(".profile-stage-event")).toBe(row);
+    expect(row.textContent).not.toContain("Jev summary"); expect(row.textContent).not.toContain("pixels");
   });
 
   test("timestamps age quietly and stale reports have an explicit state", () => {
@@ -630,19 +645,31 @@ describe("token flex", () => {
     expect(group.hidden).toBe(true); expect(list.children).toHaveLength(0);
   });
 
-  test("the twelve-week chart switches to reported tokens and back without fake values", () => {
-    const card = profileCard(withTokens) as unknown as Element;
-    const toggle = card.querySelector(".profile-rhythm-metric")!;
-    expect(toggle.querySelector('[data-metric="actions"]')!.getAttribute("aria-pressed")).toBe("true");
-    toggle.querySelector('[data-metric="tokens"]')!.events.click();
-    const chart = card.querySelector(".contributions")!;
-    expect(chart.dataset.metric).toBe("tokens");
-    expect(card.querySelector(".contribution-caption")!.textContent).toBe("6M tokens in the last 12 weeks");
-    expect(card.querySelector(".contribution-grid")!.children[2].getAttribute("aria-label")).toContain("3,000,000 tokens");
-    expect(document.activeElement).toBe(card.querySelector('.profile-rhythm-metric [data-metric="tokens"]') as any);
-    updateProfileCard(card, { ...withTokens, tokens: { ...tokens, enabled: false } });
-    expect(card.querySelector(".contributions")!.dataset.metric).toBe("actions");
-    expect(card.querySelector(".contribution-caption")!.textContent).toBe("6 actions in the last 12 weeks");
+  test("one calendar aligns dates, independently scales each activity and removes opted-out tokens", () => {
+    const coding = { available: true, total: 31, edits: 1, commands: 30, reads: 0, searches: 0, daily: [{ date: daily[2].date, count: 30 }, { date: daily[0].date, count: 1 }] };
+    const card = profileCard({ ...withTokens, coding }) as unknown as Element;
+    const chart = card.querySelector(".contributions")!, grid = chart.querySelector(".contribution-grid")!;
+    expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
+    expect(chart.dataset.series).toBe("coding,actions,tokens");
+    expect(chart.querySelector(".ds-activity-legend")!.textContent).toBe("CodingEngramTokens");
+    expect(grid.children).toHaveLength(3);
+    const last = grid.children[2];
+    expect(last.getAttribute("aria-label")).toContain("Coding: 30 coding calls · Engram: 3 actions · Tokens: 3,000,000 tokens");
+    expect(last.querySelectorAll(".ds-activity-band").map(band => band.getAttribute("data-level"))).toEqual(["4", "4", "4"]);
+    expect(grid.children[1].getAttribute("aria-label")).toContain("Coding: 0 coding calls · Engram: 2 actions · Tokens: 2,000,000 tokens");
+    expect(chart.querySelector("[data-rhythm=\"best\"]")!.textContent).toContain("Busiest coding day");
+    last.focus(); const bands = last.querySelectorAll(".ds-activity-band");
+    updateProfileCard(card, { ...withTokens, coding: { ...coding, total: 41, daily: [{ date: daily[2].date, count: 40 }, { date: daily[0].date, count: 1 }] } });
+    expect(card.querySelector(".contribution-grid")).toBe(grid); expect(grid.children[2]).toBe(last);
+    expect(last.querySelectorAll(".ds-activity-band")).toEqual(bands);
+    expect(document.activeElement).toBe(last as any);
+    expect(chart.querySelector(".contribution-caption")!.textContent).toContain("40 coding calls");
+    updateProfileCard(card, { ...withTokens, coding, tokens: { ...tokens, enabled: false } });
+    const hidden = card.querySelector(".contributions")!;
+    expect(hidden.dataset.series).toBe("coding,actions");
+    expect(hidden.querySelector('[data-series="tokens"]')).toBeNull();
+    expect(hidden.querySelector(".contribution-caption")!.textContent).not.toContain("tokens");
+    expect(card.querySelector(".contribution-grid")!.dataset.selectedDate).toBe(daily[2].date);
   });
 
   test("both layouts place the flex band and the token card in reading order", () => {
