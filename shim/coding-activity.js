@@ -16,6 +16,7 @@ const MAX_DAYS = 128;
 const MAX_BODY = 32768;
 const HASH = /^[a-f0-9]{64}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SIGNATURE_FIELDS = ['size', 'ino', 'dev', 'mtimeNs', 'ctimeNs', 'birthtimeNs'];
 const sha = value => createHash('sha256').update(value).digest('hex');
 const zero = () => ({ edits: 0, commands: 0, reads: 0, searches: 0 });
 const add = (target, counts) => { for (const key of COUNTERS) target[key] += counts[key] || 0; return target; };
@@ -100,6 +101,37 @@ function fingerprint(descriptor, position, length = 128) {
   const bytes = Buffer.alloc(size);
   return fs.readSync(descriptor, bytes, 0, size, start) === size ? sha(bytes) : null;
 }
+function signatureOf(stat, harness) {
+  return { harness, ...Object.fromEntries(SIGNATURE_FIELDS.map(key => [key, String(stat[key])])) };
+}
+function sameSignature(left, right) {
+  return !!left && !!right && left.harness === right.harness && SIGNATURE_FIELDS.every(key => left[key] === right[key]);
+}
+// This is only an EOF shortcut, not permission to follow a new path. Match the
+// log reader's path/owner guards before comparing the exact filesystem identity.
+function logSignature(file, harness, home) {
+  if (typeof file !== 'string' || file.length > 4096 || !path.isAbsolute(file) || !file.endsWith('.jsonl') || path.resolve(file) !== file || !file.startsWith(`${home}${path.sep}`)) return null;
+  let current = path.parse(file).root;
+  try {
+    const parts = file.slice(current.length).split(path.sep).filter(Boolean);
+    let stat;
+    for (let index = 0; index < parts.length; index++) {
+      current = path.join(current, parts[index]);
+      stat = fs.lstatSync(current, { bigint: true });
+      if (stat.isSymbolicLink()) return null;
+    }
+    if (!stat?.isFile() || (process.getuid && stat.uid !== BigInt(process.getuid()))) return null;
+    return signatureOf(stat, harness);
+  } catch { return null; }
+}
+function validScanIndex(value) {
+  if (!value || value.version !== 1 || Object.keys(value).length !== 3 || !value.files || typeof value.files !== 'object' || Array.isArray(value.files) || !value.resume || typeof value.resume !== 'object' || Array.isArray(value.resume) || Object.keys(value.resume).length !== 2 || !['scan', 'flush'].every(key => value.resume[key] === null || typeof value.resume[key] === 'string' && HASH.test(value.resume[key]))) return false;
+  return Object.entries(value.files).every(([key, signature]) => HASH.test(key) && signature && Object.keys(signature).length === SIGNATURE_FIELDS.length + 1 && ['claude-code', 'codex'].includes(signature.harness) && SIGNATURE_FIELDS.every(name => typeof signature[name] === 'string' && /^-?\d{1,40}$/.test(signature[name])));
+}
+function rotateAfter(values, previous, keyOf = value => value) {
+  const offset = previous ? values.findIndex(value => keyOf(value) === previous) + 1 : 0;
+  return offset > 0 ? [...values.slice(offset), ...values.slice(0, offset)] : values;
+}
 /** Bounded, resumable scanning. A cursor is safe to save only after onEvent's counts are durable. */
 function readLogChunk(harness, file, prior, onEvent, options = {}) {
   const opened = openLog(file, options.home);
@@ -107,6 +139,7 @@ function readLogChunk(harness, file, prior, onEvent, options = {}) {
   const { descriptor, stat } = opened;
   const maxBytes = Math.max(1024, options.maxBytes || READ_BYTES.backfill);
   try {
+    const signatureVerified = !!options.signature && sameSignature(options.signature, signatureOf(fs.fstatSync(descriptor, { bigint: true }), harness));
     let cursor = prior && prior.harness === harness && !(prior.liveGap && maxBytes >= READ_BYTES.backfill) ? { ...prior, context: { ...prior.context } } : null;
     const head = fingerprint(descriptor, Math.min(128, stat.size));
     if (!cursor || cursor.ino !== stat.ino || stat.size < cursor.offset || (cursor.head && stat.size >= 128 && cursor.head !== head) || (cursor.tail && cursor.tail !== fingerprint(descriptor, cursor.offset))) {
@@ -115,14 +148,14 @@ function readLogChunk(harness, file, prior, onEvent, options = {}) {
     // A short file can still be growing through its first 128 bytes.
     if (stat.size >= 128) cursor.head = head;
     const length = Math.min(maxBytes, Math.max(0, stat.size - cursor.offset));
-    if (!length) return { cursor, bytes: 0, complete: true, skipped: 0 };
+    if (!length) return { cursor, bytes: 0, complete: true, skipped: 0, signatureVerified };
     const buffer = Buffer.alloc(length);
     const read = fs.readSync(descriptor, buffer, 0, length, cursor.offset);
     const chunk = buffer.subarray(0, read);
     let start = 0, skipped = 0;
     if (cursor.skip) {
       const newline = chunk.indexOf(10);
-      if (newline < 0) { cursor.offset += read; cursor.tail = fingerprint(descriptor, cursor.offset); return { cursor, bytes: read, complete: cursor.offset >= stat.size, skipped: 0 }; }
+      if (newline < 0) { cursor.offset += read; cursor.tail = fingerprint(descriptor, cursor.offset); return { cursor, bytes: read, complete: cursor.offset >= stat.size, skipped: 0, signatureVerified }; }
       start = newline + 1; cursor.skip = false;
     }
     const last = chunk.lastIndexOf(10);
@@ -140,10 +173,11 @@ function readLogChunk(harness, file, prior, onEvent, options = {}) {
       // A future full backfill rescans live gaps with its larger record budget;
       // exact-ID shards make that rescan safe even after later calls were sent.
       cursor.offset += read; cursor.skip = true; skipped++;
+      cursor.recordGap = true;
       if (maxBytes < READ_BYTES.backfill) cursor.liveGap = true;
     }
     cursor.tail = fingerprint(descriptor, cursor.offset);
-    return { cursor, bytes: read, complete: cursor.offset >= stat.size, deferred: cursor.offset === (prior?.offset || 0) && cursor.offset < stat.size, skipped };
+    return { cursor, bytes: read, complete: cursor.offset >= stat.size, deferred: cursor.offset === (prior?.offset || 0) && cursor.offset < stat.size, skipped, signatureVerified };
   } finally { fs.closeSync(descriptor); }
 }
 
@@ -249,6 +283,7 @@ function createCollector(options = {}, dependencies = {}) {
   const touched = new Set();
   const volatileCursors = new Set();
   const pendingFiles = new Set();
+  let scanIndex, indexOriginal, indexDirty = false;
   const summary = { files: 0, bytes: 0, newCalls: 0, duplicateCalls: 0, skippedRecords: 0, skippedUnbound: 0, skippedOutsideProject: 0, skippedRouteChanged: 0, skippedIdentityUnavailable: 0, batchesSent: 0, batchesFailed: 0, deferred: false };
   const resolveBinding = dependencies.resolveBinding || historicalBinding;
   const project = options.project ? fs.realpathSync(options.project) : null;
@@ -260,6 +295,29 @@ function createCollector(options = {}, dependencies = {}) {
   function commit() {
     if (!dryRun) for (const relative of dirty) memory.internals.writePrivate(path.join(root, relative), cache.get(relative));
     dirty.clear();
+  }
+  function index() {
+    if (!scanIndex) {
+      let saved;
+      try { saved = dryRun ? null : memory.internals.readPrivate(path.join(root, 'scan-index.json'), null); } catch {}
+      scanIndex = validScanIndex(saved) ? saved : { version: 1, files: {}, resume: { scan: null, flush: null } };
+      indexOriginal = JSON.stringify(scanIndex);
+    }
+    return scanIndex.files;
+  }
+  function commitIndex() {
+    const encoded = indexDirty ? JSON.stringify(scanIndex) : indexOriginal;
+    if (!dryRun && indexDirty && encoded !== indexOriginal) memory.internals.writePrivate(path.join(root, 'scan-index.json'), scanIndex);
+    indexOriginal = encoded;
+    indexDirty = false;
+  }
+  function resume(phase, value) {
+    index();
+    if (scanIndex.resume[phase] !== value) { scanIndex.resume[phase] = value; indexDirty = true; }
+  }
+  function scanOrder(files) {
+    index();
+    return dryRun ? files : rotateAfter(files, scanIndex.resume.scan, item => sha(item.file));
   }
   function bindingFor(cwd, harness) {
     if (!cwd) { summary.skippedUnbound++; return null; }
@@ -310,12 +368,24 @@ function createCollector(options = {}, dependencies = {}) {
   }
   function cursorPath(file) { return `files/${sha(file)}.json`; }
   async function scan(file, harness, maxBytes = READ_BYTES.backfill, deadlineAt = Infinity) {
-    const key = cursorPath(file), prior = read(key, null);
+    // Live hooks deliberately bypass the shortcut: their smaller record budget
+    // can leave a gap that only a full backfill is allowed to repair.
+    const indexed = !dryRun && maxBytes === READ_BYTES.backfill;
+    const fileHash = sha(file);
+    const signature = indexed ? logSignature(file, harness, options.home || fs.realpathSync(process.env.HOME || os.homedir())) : null;
+    const previousSignature = indexed ? index()[fileHash] : null;
+    if (indexed && sameSignature(previousSignature, signature)) return { bytes: 0, complete: true, skipped: 0 };
+    const appended = signature && previousSignature?.harness === harness && ['ino', 'dev', 'birthtimeNs'].every(name => previousSignature[name] === signature[name]) && BigInt(signature.size) > BigInt(previousSignature.size);
+    if (indexed && Object.hasOwn(index(), fileHash)) { delete index()[fileHash]; indexDirty = true; }
+    const key = cursorPath(file), saved = read(key, null);
+    // A same-size middle rewrite can preserve both head/tail fingerprints.
+    // Exact IDs make a full replay safe when metadata changed without append.
+    const prior = previousSignature && !appended ? null : saved;
     // Capture before parsing: a reader may update a cursor's context in place.
-    const previousCursor = JSON.stringify(prior);
+    const previousCursor = JSON.stringify(saved);
     const unrouted = summary.skippedUnbound + summary.skippedOutsideProject + summary.skippedRouteChanged + summary.skippedIdentityUnavailable;
     const events = [];
-    const result = readLogChunk(harness, file, prior, event => events.push(event), { home: options.home, maxBytes });
+    const result = readLogChunk(harness, file, prior, event => events.push(event), { home: options.home, maxBytes, signature });
     for (const event of events) {
       const binding = bindingFor(event.cwd, harness);
       if (!binding) continue;
@@ -336,6 +406,16 @@ function createCollector(options = {}, dependencies = {}) {
       // An unchanged EOF cursor needs no atomic replacement on every scheduled
       // scan. Count/identity state above is still committed before this check.
       else if (JSON.stringify(result.cursor) !== previousCursor) { set(key, result.cursor); commit(); }
+    }
+    const cursor = result.cursor;
+    if (indexed && signature && result.signatureVerified && result.complete && !result.deferred && !volatileCursors.has(key) && cursor && !cursor.skip && !cursor.liveGap && !cursor.recordGap && Number.isSafeInteger(cursor.offset) && String(cursor.offset) === signature.size && HASH.test(cursor.context?.session) && safeCwd(cursor.context?.cwd)) {
+      // Old durable EOF cursors may predate this index. Verify their destination
+      // too; an unbound or unavailable history must remain readable on retry.
+      const binding = bindingFor(cursor.context.cwd, harness);
+      if (binding && await identityFor(binding, deadlineAt)) {
+        commit();
+        index()[fileHash] = signature; indexDirty = true;
+      }
     }
     return result;
   }
@@ -389,8 +469,11 @@ function createCollector(options = {}, dependencies = {}) {
   async function flush(deadlineAt = Infinity, streamKeys) {
     commit();
     const rejectedScopes = new Set();
-    for (const key of streamKeys || keys()) {
+    let ordered = streamKeys;
+    if (!ordered) { index(); ordered = rotateAfter(keys().sort(), scanIndex.resume.flush); }
+    try { for (const key of ordered) {
       if (deadlineAt <= Date.now()) { summary.deferred = true; return; }
+      if (!streamKeys && !dryRun) resume('flush', key);
       const manifestPath = `streams/${key}/manifest.json`, manifest = read(manifestPath, null);
       if (!eligible(manifest) || rejectedScopes.has(manifest.scope)) continue;
       // Only an explicit durable acknowledgement can bypass shard reads.
@@ -437,9 +520,13 @@ function createCollector(options = {}, dependencies = {}) {
       if (pending.every(day => manifest.sent[day.date] === sha(JSON.stringify(day)))) {
         manifest.pending = false; set(manifestPath, manifest); commit();
       }
+    } } finally {
+      // Publish once, after durable counts/cursors/acknowledgements. Bounded
+      // returns retain where both phases stopped, so suffixes get their turn.
+      commitIndex();
     }
   }
-  return { scan, flush, snapshot, commit, summary, read, set, root, touchedKeys: () => [...touched] };
+  return { scan, scanOrder, visitedScan: file => { if (!dryRun) resume('scan', sha(file)); }, flush, snapshot, commit, summary, read, set, root, touchedKeys: () => [...touched] };
 }
 
 function discoverLogs(harness, options = {}) {
@@ -468,25 +555,30 @@ async function backfill(options = {}, dependencies = {}) {
   const collector = createCollector(options, dependencies);
   const result = status => ({ status, ...(options.summaryOnly ? collector.summary : collector.snapshot()) });
   const deadlineAt = Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity;
+  const scanDeadlineAt = Number.isFinite(dependencies.scanDeadlineAt) ? Math.min(dependencies.scanDeadlineAt, deadlineAt) : deadlineAt;
   const progress = phase => { if (dependencies.onProgress) dependencies.onProgress({ phase, ...collector.summary }); };
   const withinBudget = () => {
-    if (Date.now() < deadlineAt) return true;
+    if (Date.now() < scanDeadlineAt) return true;
     collector.summary.deferred = true; return false;
   };
   const release = options.dryRun ? () => {} : lockDirectory(collector.root);
   if (!release) return result('busy');
   try {
     const harnesses = options.runtime === 'claude' || options.runtime === 'claude-code' ? ['claude-code'] : options.runtime === 'codex' ? ['codex'] : ['claude-code', 'codex'];
-    scan: for (const harness of harnesses) {
+    const files = [];
+    for (const harness of harnesses) {
       if (!withinBudget()) break;
       progress('discover');
-      for (const file of discoverLogs(harness, { home: options.home, roots: options.roots?.[harness] })) {
+      for (const file of discoverLogs(harness, { home: options.home, roots: options.roots?.[harness] })) files.push({ file, harness });
+    }
+    scan: for (const { file, harness } of collector.scanOrder(files)) {
         if (!withinBudget()) break scan;
+        collector.visitedScan(file);
         collector.summary.files++;
         progress('scan');
         while (true) {
           if (!withinBudget()) break scan;
-          const scanned = await collector.scan(file, harness, READ_BYTES.backfill, deadlineAt);
+          const scanned = await collector.scan(file, harness, READ_BYTES.backfill, scanDeadlineAt);
           progress('scan');
           if (scanned.complete || scanned.deferred || !scanned.bytes) break;
           await new Promise(resolve => setImmediate(resolve));
@@ -494,7 +586,6 @@ async function backfill(options = {}, dependencies = {}) {
         // EOF-only scans otherwise form an uninterrupted chain of microtasks.
         // Let the scheduled worker watchdog run between files too.
         await new Promise(resolve => setImmediate(resolve));
-      }
     }
     progress('flush');
     await collector.flush(deadlineAt);

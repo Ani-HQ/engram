@@ -160,6 +160,101 @@ describe('local coding-operation metadata', () => {
     expect(retry.calls.at(-1).body.days[0]).toMatchObject({ edits: 1, commands: 1 });
   });
 
+  test('publishes one hash-only EOF index after durable cursors and skips their reads on replay', async () => {
+    const files = [log('claude', 'a', claude('one')), log('claude', 'b', claude('two', 'Edit'))];
+    const folder = path.join(memory.stateRoot(), 'coding-activity-v1'), indexFile = path.join(folder, 'scan-index.json');
+    const originalWrite = memory.internals.writePrivate, originalRead = memory.internals.readPrivate;
+    const writes: string[] = [], cursorReads: string[] = [];
+    const write = spyOn(memory.internals, 'writePrivate').mockImplementation((file: string, value: any) => { writes.push(file); return originalWrite(file, value); });
+    const read = spyOn(memory.internals, 'readPrivate').mockImplementation((file: string, fallback: any) => { if (file.startsWith(path.join(folder, 'files') + path.sep)) cursorReads.push(file); return originalRead(file, fallback); });
+    try {
+      const request = deps(), collector = coding.createCollector({}, request);
+      for (const file of files) await collector.scan(file, 'claude-code');
+      expect(existsSync(indexFile)).toBe(false);
+      expect(files.every(file => existsSync(path.join(folder, 'files', sha(file) + '.json')))).toBe(true);
+      // A crash after cursor durability but before index publication simply
+      // takes the guarded reader again, then exact IDs retain the same counts.
+      cursorReads.length = 0;
+      const retry = coding.createCollector({}, request); await retry.scan(files[0], 'claude-code');
+      expect(cursorReads).toHaveLength(1); expect(retry.summary.newCalls).toBe(0);
+      await collector.flush();
+      expect(writes.filter(file => file === indexFile)).toHaveLength(1);
+      expect(writes.indexOf(indexFile)).toBeGreaterThan(writes.findIndex(file => file.includes('/files/')));
+      const encoded = readFileSync(indexFile, 'utf8'), index = JSON.parse(encoded);
+      expect(Object.keys(index.files).sort()).toEqual(files.map(sha).sort());
+      for (const file of files) {
+        const stat = statSync(file, { bigint: true });
+        expect(index.files[sha(file)]).toEqual({ harness: 'claude-code', ...Object.fromEntries(['size', 'ino', 'dev', 'mtimeNs', 'ctimeNs', 'birthtimeNs'].map(key => [key, String((stat as any)[key])])) });
+        expect(encoded).not.toContain(file);
+      }
+      expect(encoded).not.toContain(SECRET); expect(encoded).not.toContain(projectA);
+      await coding.backfill({ summaryOnly: true }, request);
+      cursorReads.length = 0; writes.length = 0;
+      const result = await coding.backfill({ summaryOnly: true }, request);
+      expect(result.status).toBe('completed'); expect(result.files).toBe(2); expect(result.bytes).toBe(0);
+      expect(cursorReads).toEqual([]); expect(writes).toEqual([]);
+    } finally { write.mockRestore(); read.mockRestore(); }
+  });
+
+  test('changed, replaced and corrupt index entries return through guarded reads', async () => {
+    const file = log('claude', 'indexed', claude('one'));
+    const request = deps(); await coding.backfill({}, request);
+    const folder = path.join(memory.stateRoot(), 'coding-activity-v1'), indexFile = path.join(folder, 'scan-index.json');
+    appendFileSync(file, claude('two', 'Edit'));
+    expect((await coding.backfill({}, request)).newCalls).toBe(1);
+    // Preserve the first and last 128 bytes while replacing an operation in
+    // the middle of the same inode with another equal-size operation ID.
+    const contents = claude('one') + claude('mid', 'Read') + claude('end');
+    writeFileSync(file, contents); await coding.backfill({}, request);
+    const changed = contents.replace('"id":"mid"', '"id":"new"');
+    expect(changed.length).toBe(contents.length); expect(changed.slice(0, 128)).toBe(contents.slice(0, 128)); expect(changed.slice(-128)).toBe(contents.slice(-128));
+    writeFileSync(file, changed);
+    const rewritten = await coding.backfill({}, request);
+    expect(rewritten.newCalls).toBe(1); expect(rewritten.duplicateCalls).toBe(2);
+    const replacement = file + '.replacement'; writeFileSync(replacement, claude('rep', 'Write')); fs.renameSync(replacement, file);
+    expect((await coding.backfill({}, request)).newCalls).toBe(1);
+    const originalRead = memory.internals.readPrivate;
+    let cursorReads = 0;
+    const read = spyOn(memory.internals, 'readPrivate').mockImplementation((target: string, fallback: any) => { if (target.includes('/files/')) cursorReads++; return originalRead(target, fallback); });
+    try {
+      writeFileSync(indexFile, '{broken');
+      expect((await coding.backfill({ summaryOnly: true }, request)).status).toBe('completed'); expect(cursorReads).toBe(1);
+      const wrongHarness = JSON.parse(readFileSync(indexFile, 'utf8')); wrongHarness.files[sha(file)].harness = 'codex'; memory.internals.writePrivate(indexFile, wrongHarness);
+      expect((await coding.backfill({ summaryOnly: true }, request)).duplicateCalls).toBe(1); expect(cursorReads).toBe(2);
+    } finally { read.mockRestore(); }
+  });
+
+  test('partial, unbound and linked logs never gain the EOF shortcut', async () => {
+    const file = log('claude', 'partial', claude('one'));
+    const request = deps(); await coding.backfill({}, request);
+    const indexFile = path.join(memory.stateRoot(), 'coding-activity-v1', 'scan-index.json');
+    const next = claude('two', 'Read'); appendFileSync(file, next.slice(0, 50));
+    expect((await coding.backfill({}, request)).deferred).toBe(true);
+    expect(JSON.parse(readFileSync(indexFile, 'utf8')).files[sha(file)]).toBeUndefined();
+    appendFileSync(file, next.slice(50)); expect((await coding.backfill({}, request)).newCalls).toBe(1);
+    const unbound = log('claude', 'unbound-index', claude('unknown', 'Edit', { cwd: path.join(root, 'missing') }));
+    await coding.backfill({}, request);
+    expect(JSON.parse(readFileSync(indexFile, 'utf8')).files[sha(unbound)]).toBeUndefined();
+    const target = file + '.original'; fs.renameSync(file, target); symlinkSync(target, file);
+    const collector = coding.createCollector({}, request);
+    expect((await collector.scan(file, 'claude-code')).skipped).toBe(1); await collector.flush();
+    expect(JSON.parse(readFileSync(indexFile, 'utf8')).files[sha(file)]).toBeUndefined();
+  });
+
+  test('an append during reading cannot index metadata beyond the consumed offset', async () => {
+    const file = log('claude', 'growing', claude('one'));
+    const originalRead = fs.readSync.bind(fs); let appended = false;
+    const read = spyOn(fs, 'readSync').mockImplementation(((...args: any[]) => {
+      if (!appended) { appended = true; appendFileSync(file, claude('two', 'Edit')); }
+      return originalRead(...args);
+    }) as any);
+    const request = deps();
+    try { expect((await coding.backfill({}, request)).calls).toBe(1); }
+    finally { read.mockRestore(); }
+    expect((await coding.backfill({}, request)).newCalls).toBe(1);
+    expect(coding.createCollector({}, request).snapshot().counts).toEqual({ edits: 1, commands: 1, reads: 0, searches: 0 });
+  });
+
   test('uses real binding precedence instead of the caller project for historical routing', async () => {
     memory.internals.writePrivate(memory.configFile(), { version: 1, bindings: [{ project: '*', runtime: 'claude-code', host: 'https://all.example', token: 'global-token' }, { project: projectA, runtime: 'claude-code', host: 'https://override.example', token: 'override-token' }] });
     log('claude', 'a', claude('a'));
@@ -315,6 +410,56 @@ describe('local coding-operation metadata', () => {
     } finally { clock.mockRestore(); }
     const replay = await coding.backfill({}, request);
     expect(replay.status).toBe('completed'); expect(replay.newCalls).toBe(1); expect(replay.calls).toBe(2); expect(replay.batchesSent).toBe(1);
+  });
+
+  test('a scan deadline reserves the remaining overall budget to deliver durable counts', async () => {
+    log('claude', 'a', claude('one')); log('claude', 'b', claude('two', 'Edit'));
+    let now = 1000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const request = deps();
+    try {
+      const result = await coding.backfill({ summaryOnly: true }, { ...request, scanDeadlineAt: 1050, deadlineAt: 1400, onProgress: (value: any) => { if (value.phase === 'scan' && value.newCalls === 1) now = 1100; } });
+      expect(result.status).toBe('pending'); expect(result.deferred).toBe(true); expect(result.files).toBe(1); expect(result.newCalls).toBe(1);
+      expect(result.batchesSent).toBe(1); expect(request.calls).toHaveLength(1); expect(request.calls[0].body.days[0].commands).toBe(1);
+    } finally { clock.mockRestore(); }
+    const resumed = await coding.backfill({}, request);
+    expect(resumed.calls).toBe(2); expect(resumed.newCalls).toBe(1); expect(resumed.status).toBe('completed');
+  });
+
+  test('bounded scan passes rotate past the prefix and reach the other harness', async () => {
+    log('claude', 'a', claude('one')); log('claude', 'b', claude('two', 'Edit')); log('codex', 'z', meta() + native('three'));
+    let now = 1000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const request = deps();
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        now = 1000;
+        const result = await coding.backfill({ summaryOnly: true }, { ...request, scanDeadlineAt: 1050, deadlineAt: 1400, onProgress: (value: any) => { if (value.phase === 'scan' && value.newCalls === 1) now = 1100; } });
+        expect(result.files).toBe(1); expect(result.newCalls).toBe(1); expect(result.batchesSent).toBe(1);
+      }
+    } finally { clock.mockRestore(); }
+    const total = coding.createCollector({}, request).snapshot();
+    expect(total.calls).toBe(3); expect(total.harnesses.codex.commands).toBe(1);
+    const index = JSON.parse(readFileSync(path.join(memory.stateRoot(), 'coding-activity-v1', 'scan-index.json'), 'utf8'));
+    expect(index.resume.scan).toMatch(/^[a-f0-9]{64}$/); expect(index.resume.flush).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(index)).not.toContain(projectA);
+  });
+
+  test('bounded delivery passes rotate across every pending stream', async () => {
+    for (let number = 0; number < 3; number++) log('claude', String(number), claude('one', 'Edit', { sessionId: 'session-' + number }));
+    await coding.backfill({}, deps(503));
+    let now = 1000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const request = deps();
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        now = 1000;
+        const result = await coding.backfill({ summaryOnly: true }, { ...request, deadlineAt: 1050, onProgress: (value: any) => { if (value.phase === 'flush' && value.batchesSent === 1) now = 1100; } });
+        expect(result.batchesSent).toBe(1);
+      }
+    } finally { clock.mockRestore(); }
+    expect(new Set(request.calls.map(call => call.body.session)).size).toBe(3);
+    expect((await coding.backfill({ summaryOnly: true }, request)).batchesSent).toBe(0);
   });
 
   test('simultaneous stale-lock reclaimers cannot both enter the collector', () => {

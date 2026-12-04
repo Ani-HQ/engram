@@ -9,6 +9,7 @@ const { performance } = require('node:perf_hooks');
 
 const WATCHDOG_MS = 45000;
 const BACKFILL_BUDGET_MS = 40000;
+const SCAN_BUDGET_MS = 25000;
 const PROGRESS_INTERVAL_MS = 3000;
 const PHASE = Object.freeze({ start: 1, discover: 2, scan: 3, flush: 4, snapshot: 5, done: 6, budget: 7, failed: 8 });
 const RESULT = Object.freeze({ running: 0, completed: 1, pending: 2, busy: 3, budget: 4, failed: 5 });
@@ -127,6 +128,7 @@ function runWorker(options = {}, dependencies = {}) {
       const result = await backfill({ ...options, summaryOnly: true }, {
         ...dependencies.backfillDependencies,
         deadlineAt: startedAtMs + BACKFILL_BUDGET_MS,
+        scanDeadlineAt: startedAtMs + SCAN_BUDGET_MS,
         onProgress: progress,
       });
       if (exited) return;
@@ -154,4 +156,4 @@ if (require.main === module) {
   void runWorker();
 }
 
-module.exports = { runWorker, readRunReceipt, metadata, WATCHDOG_MS, BACKFILL_BUDGET_MS, PROGRESS_INTERVAL_MS, PHASE, RESULT };
+module.exports = { runWorker, readRunReceipt, metadata, WATCHDOG_MS, BACKFILL_BUDGET_MS, SCAN_BUDGET_MS, PROGRESS_INTERVAL_MS, PHASE, RESULT };

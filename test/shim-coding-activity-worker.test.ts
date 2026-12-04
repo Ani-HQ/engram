@@ -42,6 +42,7 @@ describe('bounded scheduled coding worker', () => {
     const f = fixture();
     f.dependencies.backfill = async (_: any, deps: any) => {
       expect(deps.deadlineAt).toBe(140000);
+      expect(deps.scanDeadlineAt).toBe(125000);
       deps.onProgress({ phase: 'scan', files: 1, bytes: 20, raw: PRIVATE });
       f.advance(1000); deps.onProgress({ phase: 'scan', files: 2, bytes: 30 });
       f.advance(1999); deps.onProgress({ phase: 'scan', files: 3, bytes: 40 });
