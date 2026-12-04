@@ -32,6 +32,17 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       }
       // SQL fragments for the public aggregate used by a permitted unpublish.
       if (!query.trim() || query.includes("AS action_version") || query.includes("SELECT agent, lower(tool) AS tool") || query.includes("source_activity")) return [];
+      if (query.trim().replace(/\\s+/g, " ") === "? WHEN lower(tool) ~ ? THEN ?") {
+        if (!["code", "files", "email", "calendar", "cloud", "browser", "data", "memory", "tasks"].includes(values[2])) throw new Error("Public categories must remain closed labels");
+        return [];
+      }
+      if (query.trim().replace(/\\s+/g, " ") === "CASE ? ELSE 'other' END") return [];
+      // Recorded coding totals remain readable in the preview after unpublish.
+      if (query.trim().replace(/\\s+/g, " ") === "SELECT harness, session_hash, format, day, edits, commands, reads, searches, updated_at FROM coding_activity_daily WHERE org_id = ? AND (?::text[] IS NULL OR agent = ANY(?::text[]))") {
+        if (values[0] !== 7) throw new Error("Coding history must stay pinned to the expired workspace");
+        return [];
+      }
+      if (query.trim().startsWith("WITH authorized AS (") && query.includes("SELECT count(*) > 0 AS available") && query.trim().endsWith("FROM counted")) return [{ available: false }];
       if (query.includes("UPDATE tokens")) return Object.assign([], { count: 1 });
       throw new Error("Unexpected data query after payment boundary: " + query);
     }, { json: value => value });
@@ -62,6 +73,8 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
     await request("capture", "POST", "/api/capture", { text: "new private memory" });
     await request("actions", "POST", "/api/actions", { tool: "code.build", summary: "Build" });
     await request("bearerActions", "POST", "/api/actions", { tool: "code.build", summary: "Build" }, true);
+    await request("codingPost", "POST", "/api/coding-activity", { harness: "codex", session: "a".repeat(64), format: "native-items", days: [{ date: "2020-01-01", edits: 1, commands: 0, reads: 0, searches: 0 }] }, true);
+    await request("codingIdentity", "GET", "/api/coding-activity", {}, true);
     await request("trails", "POST", "/api/trails", {});
     await request("bearerTrails", "POST", "/api/trails", {}, true);
     await request("token", "POST", "/api/tokens", { name: "new-agent" });
@@ -89,6 +102,8 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
     expect(responses[key].status, key).toBe(402);
   }
   expect(responses.billing).toMatchObject({ status: 200, body: { status: "trial_expired", canWrite: false } });
+  expect(responses.codingPost).toMatchObject({ status: 403, body: { ok: false, error: "subscription_required" } });
+  expect(responses.codingIdentity).toMatchObject({ status: 200, body: { workspaceId: 7, source: "local-session-logs" } });
   for (const key of ["delete", "revoke", "privacy", "unpublish"]) expect(responses[key].status, key).toBe(200);
   expect(responses.mcp.isError).toBe(true);
   expect(responses.mcp.content[0].text).toContain("subscription");
