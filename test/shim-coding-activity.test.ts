@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 
 const coding = require('../shim/coding-activity.js');
 const memory = require('../shim/memory.js');
+const fs = require('node:fs');
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 const SECRET = 'PRIVATE_TRANSCRIPT_CONTENT_never_report';
 let root: string, projectA: string, projectB: string, prior: Record<string, string | undefined>;
@@ -210,5 +211,77 @@ describe('local coding-operation metadata', () => {
     const unavailable = await coding.backfill({}, request); expect(unavailable.status).toBe('pending'); expect(unavailable.calls).toBe(0); expect(unavailable.skippedIdentityUnavailable).toBeGreaterThan(0); expect(calls.every(value => value.init.method === 'GET')).toBe(true);
     ready = true; const recovered = await coding.backfill({}, request); expect(recovered.calls).toBe(1); expect(recovered.batchesSent).toBe(1);
     const identity = calls.find(value => value.init.method === 'GET'); expect(identity.init.headers.Authorization).toBe('Bearer token-a'); expect(identity.init.body).toBeUndefined();
+  });
+
+  test('simultaneous stale-lock reclaimers cannot both enter the collector', () => {
+    const folder = path.join(root, 'locks'); mkdirSync(folder, { mode: 0o700 });
+    const primary = path.join(folder, 'collector.lock');
+    const expiredPid = 2147483647;
+    writeFileSync(primary, JSON.stringify({ pid: expiredPid }), { mode: 0o600 });
+    const originalKill = process.kill.bind(process);
+    const originalUnlink = fs.unlinkSync.bind(fs);
+    let secondRelease: (() => void) | null = null;
+    let interleaved = false;
+    const kill = spyOn(process, 'kill').mockImplementation(((pid: number, signal: any) => {
+      if (pid === expiredPid) throw Object.assign(new Error('fixture process exited'), { code: 'ESRCH' });
+      return originalKill(pid, signal);
+    }) as any);
+    const unlink = spyOn(fs, 'unlinkSync').mockImplementation((file: any) => {
+      if (String(file) === primary && !interleaved) {
+        interleaved = true;
+        // Deterministically start contender B after A inspected the dead
+        // holder but before A unlinks it. The former implementation let B
+        // acquire, then A removed B's live lock and acquired a second time.
+        secondRelease = coding.internals.lockDirectory(folder);
+      }
+      return originalUnlink(file);
+    });
+    let firstRelease: (() => void) | null = null;
+    try {
+      firstRelease = coding.internals.lockDirectory(folder);
+      expect(interleaved).toBe(true); expect(typeof firstRelease).toBe('function'); expect(secondRelease).toBeNull();
+      expect(JSON.parse(readFileSync(primary, 'utf8')).pid).toBe(process.pid);
+      expect(existsSync(primary + '.recovery')).toBe(false);
+      expect(coding.internals.lockDirectory(folder)).toBeNull();
+    } finally { unlink.mockRestore(); kill.mockRestore(); firstRelease?.(); secondRelease?.(); }
+    expect(existsSync(primary)).toBe(false);
+  });
+
+  test('recovery rechecks a holder that changed before the exclusive gate was acquired', () => {
+    const folder = path.join(root, 'locks'); mkdirSync(folder, { mode: 0o700 });
+    const primary = path.join(folder, 'collector.lock'), recovery = primary + '.recovery';
+    const expiredPid = 2147483647;
+    writeFileSync(primary, JSON.stringify({ pid: expiredPid }), { mode: 0o600 });
+    const originalWrite = fs.writeFileSync.bind(fs), originalKill = process.kill.bind(process);
+    const kill = spyOn(process, 'kill').mockImplementation(((pid: number, signal: any) => {
+      if (pid === expiredPid) throw Object.assign(new Error('fixture process exited'), { code: 'ESRCH' });
+      return originalKill(pid, signal);
+    }) as any);
+    const write = spyOn(fs, 'writeFileSync').mockImplementation((file: any, contents: any, options: any) => {
+      if (String(file) === recovery) originalWrite(primary, JSON.stringify({ pid: process.pid }));
+      return originalWrite(file, contents, options);
+    });
+    try {
+      expect(coding.internals.lockDirectory(folder)).toBeNull();
+      expect(JSON.parse(readFileSync(primary, 'utf8')).pid).toBe(process.pid);
+      expect(existsSync(recovery)).toBe(false);
+    } finally { write.mockRestore(); kill.mockRestore(); }
+  });
+
+  test('an existing recovery gate fails closed instead of recursively reclaiming it', () => {
+    const folder = path.join(root, 'locks'); mkdirSync(folder, { mode: 0o700 });
+    const primary = path.join(folder, 'collector.lock'), recovery = primary + '.recovery';
+    const expiredPid = 2147483647;
+    const stopped = JSON.stringify({ pid: expiredPid });
+    writeFileSync(primary, stopped, { mode: 0o600 }); writeFileSync(recovery, stopped, { mode: 0o600 });
+    const originalKill = process.kill.bind(process);
+    const kill = spyOn(process, 'kill').mockImplementation(((pid: number, signal: any) => {
+      if (pid === expiredPid) throw Object.assign(new Error('fixture process exited'), { code: 'ESRCH' });
+      return originalKill(pid, signal);
+    }) as any);
+    try {
+      expect(coding.internals.lockDirectory(folder)).toBeNull();
+      expect(readFileSync(primary, 'utf8')).toBe(stopped); expect(readFileSync(recovery, 'utf8')).toBe(stopped);
+    } finally { kill.mockRestore(); }
   });
 });

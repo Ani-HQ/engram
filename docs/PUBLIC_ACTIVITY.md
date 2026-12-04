@@ -321,6 +321,16 @@ bindings. Runtime and project filters restrict the selected history. Live
 natural tool/stop hooks use the same local deduplication state. The package and
 server must both include this feature before live tracking/backfill can upload.
 
+On macOS, `engram-mcp coding-activity collector install` opts into an independent
+local count collector. A user LaunchAgent runs the same incremental backfill
+every 60 seconds and at login using a private content-hashed runtime snapshot.
+This also covers supported Codex cloud-orchestrated records mirrored locally,
+where command hooks do not run. The collector uses the same workspace checks
+and global collection lock as manual backfill and hooks. It sends changed count
+metadata and does not create working-state or task lifecycle reports. Native
+hook trust and unrelated LaunchAgents remain unchanged. `collector status`
+reports managed service state; `collector uninstall` unloads and removes it.
+
 New requests to unpublished/missing profiles return 404. Open streams recheck publication while refreshing and send `event: closed` with a generic reason when publication changes or access becomes unavailable, then close. Clients must close their `EventSource` after that event and remove the old view. Existing streams normally observe publication changes on the next five-second check. In-flight or already downloaded public data cannot be recalled. A profile edit can also retire an old stream; retrying reloads the current public profile.
 
 The service shares one five-second aggregate poll per published profile per process, sends comment heartbeats every 15 seconds, and rotates connections after 90 seconds for normal browser reconnection. It bounds active streams and buffers (128 per process, 32 per profile, 32 KiB per subscriber) and releases resources on abort, cancellation, or a slow subscriber. At most four source loads run at once per process; a timed-out load retains its slot until the underlying work settles, preventing retries from stacking abandoned queries. Saturation returns 503 with `Retry-After: 5`. Database failures stop delivery instead of serving cached data as currently public. Public streams use no-store/no-transform responses; reverse proxies must not buffer them.

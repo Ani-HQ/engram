@@ -33,6 +33,15 @@ aggregate counts and dates, never session hashes or private working directories.
 These remain connector reports of logged calls, including failed attempts;
 missing logs and mixed-format overlap limit coverage.
 
+An optional macOS count collector runs the same incremental backfill once a
+minute while the user is logged in. It covers supported local logs independently
+of native agent hooks, including cloud-orchestrated Codex activity mirrored to
+the machine. It uses existing workspace bindings and the same private cursors,
+deduplication and count-only upload contract. It does not create agent lifecycle
+or working-state reports. Installing or removing it preserves native hook trust
+and unrelated LaunchAgents; `coding-activity collector uninstall` removes the
+managed collector.
+
 People and agents in a team workspace share that workspace's memory and activity. Separate personal workspaces are private to their owner. Explicit sharing rules can copy selected content into a team; standing rules re-check both memberships and target permissions. Removed memberships invalidate sessions and delegated credentials through current membership checks. Removing someone cannot recall copies they already exported.
 
 Reviewed sharing in the console stores a natural-language instruction, a temporary preview, and the exact approved excerpt snapshots in central sharing records. An optional Jev judgment can propose matches under the separate Jev consent and access/budget rules. The text-match fallback does not understand intent or exclusions. Owners must review and explicitly approve each excerpt. New or changed source text is never shared automatically. Team recipients read only the approved projection plus other memory already available in their team. An isolated agent credential reads only its approved snapshots at `/mcp/shared`; existing full-workspace credentials retain their access. Revocation blocks future reads, not previously downloaded copies. Preview expiry, cleanup, and legacy standing-rule differences are documented in [Sharing](SHARING.md).

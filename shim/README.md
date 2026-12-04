@@ -144,6 +144,37 @@ unsupported records remain coverage gaps. A bounded live scan can move past a
 large record; a full backfill rescans such gaps with its larger record budget.
 The scan never invents timestamps or fills deleted history with estimates.
 
+### Optional background collector on macOS
+
+For ongoing log tracking independently of native agent hooks, install the
+user LaunchAgent:
+
+```bash
+engram-mcp coding-activity collector install
+engram-mcp coding-activity collector status
+engram-mcp coding-activity collector uninstall
+```
+
+The opt-in `com.ani.engram.coding-activity` collector runs a private immutable
+copy of the reviewed reader when loaded and on a 60-second launchd interval.
+It uses the same existing workspace bindings, verified workspace identities,
+hashed call IDs and durable counters as manual backfills and natural hooks.
+Overlapping scans share the collector lock, and retries upload only growth.
+The LaunchAgent discards process output. Collector status describes installation
+and launchd registration; use the stored coding counts to verify received work.
+
+Where Codex mirrors execution records from a cloud-orchestrated session into
+its local JSONL logs, the collector reads those records without requiring local
+Codex hooks to run. Remote work whose execution metadata is not retained locally
+remains outside coverage. Background scans update log-derived counts; they do
+not generate agent-working or task-completion reports.
+
+Local hooks can provide quicker updates. Reload existing Claude Code sessions
+and review changed local Codex hook definitions through `/hooks` to use that
+path. The background collector operates independently of those steps and leaves
+native hook trust policies unchanged. Uninstall removes the managed LaunchAgent;
+stored historical counts and the agent connections remain available.
+
 Explicit memory saves wait up to fifteen seconds for a receipt; quick reads and
 hook checks keep their two-second network deadline. A timeout is reported as an
 unconfirmed save, not proof that Engram is offline. The bridge retains only the

@@ -201,22 +201,43 @@ function lockDirectory(root) {
   const memory = require('./memory');
   memory.internals.privateDirectory(root);
   const file = path.join(root, 'collector.lock');
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const recovery = file + '.recovery';
+  function acquire() {
     try { fs.writeFileSync(file, JSON.stringify({ pid: process.pid }), { flag: 'wx', mode: 0o600 }); return () => { try { fs.unlinkSync(file); } catch {} }; }
-    catch (error) {
-      if (error.code !== 'EEXIST' || attempt) return null;
-      try {
-        const stat = fs.lstatSync(file);
-        if (stat.isSymbolicLink()) return null;
-        const holder = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (Number.isSafeInteger(holder.pid)) {
-          try { process.kill(holder.pid, 0); return null; } catch (failure) { if (failure.code !== 'ESRCH') return null; }
-        } else return null;
-        fs.unlinkSync(file);
-      } catch { return null; }
-    }
+    catch { return null; }
   }
-  return null;
+  function holderState() {
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isSymbolicLink()) return 'blocked';
+      const holder = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Number.isSafeInteger(holder.pid) || holder.pid <= 0) return 'blocked';
+      try { process.kill(holder.pid, 0); return 'alive'; }
+      catch (error) { return error.code === 'ESRCH' ? 'dead' : 'blocked'; }
+    } catch (error) { return error.code === 'ENOENT' ? 'missing' : 'blocked'; }
+  }
+  const release = acquire();
+  if (release) return release;
+  if (holderState() !== 'dead') return null;
+  try { fs.writeFileSync(recovery, JSON.stringify({ pid: process.pid }), { flag: 'wx', mode: 0o600 }); }
+  catch {
+    // Never recursively reclaim this gate. Even a stale recovery gate fails
+    // closed until it is separately reviewed while collectors are quiescent.
+    return null;
+  }
+  try {
+    // Another contender may have replaced the dead holder before this gate
+    // was acquired. Re-read under the exclusive gate before removing anything.
+    const current = holderState();
+    if (current === 'dead') fs.unlinkSync(file);
+    else if (current !== 'missing') return null;
+    // A normal contender may win the empty primary path; O_EXCL picks exactly
+    // one owner, and the recovery gate prevents a second stale unlink.
+    return acquire();
+  } catch { return null; }
+  finally {
+    try { fs.unlinkSync(recovery); } catch {}
+  }
 }
 
 function createCollector(options = {}, dependencies = {}) {
@@ -466,8 +487,9 @@ async function reportActivity(options, dependencies = {}) {
 
 async function runCodingActivityCli(args, dependencies = {}) {
   const [action, ...rest] = args;
+  if (action === 'collector') return require('./coding-activity-service').runServiceCli(rest, dependencies);
   if (!action || ['--help', '-h', 'help'].includes(action)) {
-    console.log('Usage: engram-mcp coding-activity backfill [--runtime claude|codex|all] [--project <directory>] [--dry-run]\n       engram-mcp coding-activity status\nReads local coding-operation metadata and sends counts only to each history\'s existing Engram binding. Dry-run reads logs without uploading or writing state. Missing or unsupported history remains unknown.');
+    console.log('Usage: engram-mcp coding-activity backfill [--runtime claude|codex|all] [--project <directory>] [--dry-run]\n       engram-mcp coding-activity status\n       engram-mcp coding-activity collector install|status|uninstall\nReads local coding-operation metadata and sends counts only to each history\'s existing Engram binding. Dry-run reads logs without uploading or writing state. The optional macOS collector scans local logs independently of native agent hooks. Missing or unsupported history remains unknown.');
     return 0;
   }
   if (action === 'status' && !rest.length) { console.log(JSON.stringify({ status: 'local-state', ...createCollector({}, dependencies).snapshot() })); return 0; }
@@ -484,4 +506,4 @@ async function runCodingActivityCli(args, dependencies = {}) {
   return ['busy', 'pending'].includes(result.status) ? 1 : 0;
 }
 
-module.exports = { createCollector, readLogChunk, recordMetadata, toolCategory, nativeCategory, discoverLogs, historicalBinding, backfill, reportActivity, runCodingActivityCli, streamHash, dayOf, COUNTERS, READ_BYTES, THROTTLE_MS };
+module.exports = { createCollector, readLogChunk, recordMetadata, toolCategory, nativeCategory, discoverLogs, historicalBinding, backfill, reportActivity, runCodingActivityCli, streamHash, dayOf, COUNTERS, READ_BYTES, THROTTLE_MS, internals: { lockDirectory } };

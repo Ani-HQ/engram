@@ -30,7 +30,7 @@ function dispatch() {
 
   if (subcommand === 'coding-activity') {
     require('./coding-activity').runCodingActivityCli(args).then(code => { process.exitCode = code; }).catch(() => {
-      console.error('Coding activity scan failed. Check local log access and existing Engram bindings; no transcript content was sent.');
+      console.error('Coding activity setup or scan failed. Check local access and existing Engram bindings; no transcript content was sent.');
       process.exitCode = 1;
     });
     return;
@@ -155,6 +155,7 @@ Usage:
   engram-mcp doctor [harness] [--host <url>] [--token-stdin]
   engram-mcp memory --help
   engram-mcp coding-activity --help
+  engram-mcp coding-activity collector install|status|uninstall
   engram-mcp approvals --help
   engram-mcp connect [harness] [--host <url>] [--token <token>]
   engram-mcp connect --list
