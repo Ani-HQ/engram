@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -132,6 +132,32 @@ describe('local coding-operation metadata', () => {
     expect((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'tool' }, { ...request, now: () => now + 100 })).status).toBe('throttled');
     expect((await coding.backfill({}, request)).newCalls).toBe(0); expect(request.calls).toHaveLength(1);
     expect((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'tool' }, { ...request, deadlineAt: Date.now() - 1 })).status).toBe('deferred');
+  });
+
+  test('unchanged backfills preserve cursor files while appended activity advances counts and cursors', async () => {
+    const file = log('claude', 'unchanged-cursor', claude('one'));
+    const request = deps(503);
+    const first = await coding.backfill({ runtime: 'claude' }, request);
+    expect(first.calls).toBe(1); expect(first.status).toBe('pending');
+    const cursorFile = path.join(memory.stateRoot(), 'coding-activity-v1', 'files', sha(file) + '.json');
+    const before = statSync(cursorFile, { bigint: true });
+    const previousBytes = readFileSync(cursorFile, 'utf8');
+    const previousCursor = JSON.parse(previousBytes);
+    const retry = deps();
+    const unchanged = await coding.backfill({ runtime: 'claude' }, retry);
+    const after = statSync(cursorFile, { bigint: true });
+    expect(unchanged.newCalls).toBe(0); expect(unchanged.batchesSent).toBe(1);
+    expect(after.ino).toBe(before.ino); expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(readFileSync(cursorFile, 'utf8')).toBe(previousBytes);
+    const again = await coding.backfill({ runtime: 'claude' }, retry);
+    expect(again.batchesSent).toBe(0); expect(statSync(cursorFile, { bigint: true }).ino).toBe(before.ino);
+    appendFileSync(file, claude('two', 'Edit'));
+    const appended = await coding.backfill({ runtime: 'claude' }, retry);
+    const advanced = JSON.parse(readFileSync(cursorFile, 'utf8'));
+    expect(appended.newCalls).toBe(1); expect(appended.counts).toEqual({ edits: 1, commands: 1, reads: 0, searches: 0 });
+    expect(advanced.offset).toBeGreaterThan(previousCursor.offset);
+    expect(statSync(cursorFile, { bigint: true }).ino).not.toBe(before.ino);
+    expect(retry.calls.at(-1).body.days[0]).toMatchObject({ edits: 1, commands: 1 });
   });
 
   test('uses real binding precedence instead of the caller project for historical routing', async () => {

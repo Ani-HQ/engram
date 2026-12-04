@@ -40,7 +40,7 @@ describe('opt-in macOS count collector', () => {
     expect(record.entrypoint).toMatch(/runtimes\/0[.]0[.]1-[a-f0-9]{20}\/index[.]js$/);
     expect(text).toContain(`<string>${node}</string>`); expect(text).toContain('<string>coding-activity</string><string>backfill</string>');
     expect(text).toContain('home &amp; &lt;safe&gt;'); expect(text).toContain('<key>RunAtLoad</key><true/>'); expect(text).toContain('<key>StartInterval</key><integer>60</integer>');
-    expect(text).toContain('<key>ProcessType</key><string>Background</string>'); expect(text).toContain('<key>LowPriorityIO</key><true/>');
+    expect(text).not.toContain('ProcessType'); expect(text).not.toContain('LowPriorityIO');
     expect(text.match(/<string>\/dev\/null<\/string>/g)).toHaveLength(2);
     for (const forbidden of ['KeepAlive', 'SECRET', 'ENGRAM_TOKEN', 'ENGRAM_HOST', '<string>/bin/sh</string>', 'memory', 'hook']) expect(text).not.toContain(forbidden);
     for (const file of [plist(), manifest(), record.entrypoint]) expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -85,7 +85,7 @@ describe('opt-in macOS count collector', () => {
 
   test('refuses edited owned payload, public manifest, hard-linked or symlink targets', () => {
     service.installService(dependencies()); const original = readFileSync(plist(), 'utf8');
-    writeFileSync(plist(), original.replace('Background', 'Interactive')); expect(() => service.uninstallService(dependencies())).toThrow();
+    writeFileSync(plist(), original.replace('<integer>60</integer>', '<integer>30</integer>')); expect(() => service.uninstallService(dependencies())).toThrow();
     writeFileSync(plist(), original); chmodSync(manifest(), 0o644); expect(() => service.serviceStatus(dependencies())).toThrow();
     chmodSync(manifest(), 0o600); linkSync(manifest(), path.join(root, 'hard-linked-manifest')); expect(() => service.serviceStatus(dependencies())).toThrow(); rmSync(path.join(root, 'hard-linked-manifest'));
     rmSync(plist()); symlinkSync(node, plist()); expect(() => service.installService(dependencies())).toThrow();

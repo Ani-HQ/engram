@@ -306,6 +306,8 @@ function createCollector(options = {}, dependencies = {}) {
   function cursorPath(file) { return `files/${sha(file)}.json`; }
   async function scan(file, harness, maxBytes = READ_BYTES.backfill, deadlineAt = Infinity) {
     const key = cursorPath(file), prior = read(key, null);
+    // Capture before parsing: a reader may update a cursor's context in place.
+    const previousCursor = JSON.stringify(prior);
     const unrouted = summary.skippedUnbound + summary.skippedOutsideProject + summary.skippedRouteChanged + summary.skippedIdentityUnavailable;
     const events = [];
     const result = readLogChunk(harness, file, prior, event => events.push(event), { home: options.home, maxBytes });
@@ -326,7 +328,9 @@ function createCollector(options = {}, dependencies = {}) {
       // An unbound/filtered part must remain available to a later explicitly
       // configured backfill. Continue in memory, without consuming its history.
       if (volatileCursors.has(key)) cache.set(key, result.cursor);
-      else { set(key, result.cursor); commit(); }
+      // An unchanged EOF cursor needs no atomic replacement on every scheduled
+      // scan. Count/identity state above is still committed before this check.
+      else if (JSON.stringify(result.cursor) !== previousCursor) { set(key, result.cursor); commit(); }
     }
     return result;
   }
