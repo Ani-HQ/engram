@@ -239,6 +239,84 @@ describe('local coding-operation metadata', () => {
     const identity = calls.find(value => value.init.method === 'GET'); expect(identity.init.headers.Authorization).toBe('Bearer token-a'); expect(identity.init.body).toBeUndefined();
   });
 
+  test('a scheduled no-growth pass skips acknowledged shards and full totals', async () => {
+    log('claude', 'acknowledged', claude('one', 'Edit'));
+    const request = deps(); await coding.backfill({}, request); request.calls.length = 0;
+    const streams = path.join(memory.stateRoot(), 'coding-activity-v1', 'streams');
+    const key = readdirSync(streams)[0], manifest = path.join(streams, key, 'manifest.json');
+    expect(JSON.parse(readFileSync(manifest, 'utf8')).pending).toBe(false);
+    const actualReadDir = fs.readdirSync.bind(fs);
+    const enumerate = spyOn(fs, 'readdirSync').mockImplementation((folder: any, options: any) => {
+      if (String(folder) === path.join(streams, key)) throw new Error('Acknowledged history should not need shard enumeration.');
+      return actualReadDir(folder, options);
+    });
+    try {
+      const result = await coding.backfill({ summaryOnly: true }, request);
+      expect(result.status).toBe('completed'); expect(result.newCalls).toBe(0); expect(result.batchesSent).toBe(0);
+      expect(result.counts).toBeUndefined(); expect(result.calls).toBeUndefined(); expect(request.calls).toEqual([]);
+    } finally { enumerate.mockRestore(); }
+  });
+
+  test('duplicate replay repairs an unsent marker after counts outlive a cursor', async () => {
+    const file = log('claude', 'repair', claude('one'));
+    const request = deps(); await coding.backfill({}, request); request.calls.length = 0;
+    appendFileSync(file, claude('two', 'Edit'));
+    const collector = coding.createCollector({}, request); await collector.scan(file, 'claude-code');
+    const folder = path.join(memory.stateRoot(), 'coding-activity-v1');
+    const key = readdirSync(path.join(folder, 'streams'))[0];
+    const manifestFile = path.join(folder, 'streams', key, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    // Model durable count shards with the earlier marker and earlier cursor:
+    // replay must dirty the marker even though both exact IDs already exist.
+    manifest.pending = false; memory.internals.writePrivate(manifestFile, manifest);
+    fs.unlinkSync(path.join(folder, 'files', sha(file) + '.json'));
+    const result = await coding.backfill({}, request);
+    expect(result.newCalls).toBe(0); expect(result.duplicateCalls).toBe(2); expect(result.calls).toBe(2);
+    expect(request.calls).toHaveLength(1); expect(request.calls[0].body.days[0]).toEqual({ date: '2026-11-04', edits: 1, commands: 1, reads: 0, searches: 0 });
+    expect(JSON.parse(readFileSync(manifestFile, 'utf8')).pending).toBe(false);
+  });
+
+  test('legacy markers compute backlog and failed or deferred batches stay pending', async () => {
+    log('claude', 'pending', claude('one'));
+    const failed = deps(503); await coding.backfill({}, failed);
+    const folder = path.join(memory.stateRoot(), 'coding-activity-v1', 'streams');
+    const manifestFile = path.join(folder, readdirSync(folder)[0], 'manifest.json');
+    expect(JSON.parse(readFileSync(manifestFile, 'utf8')).pending).toBe(true);
+    const collector = coding.createCollector({}, deps()); await collector.flush(Date.now() - 1);
+    expect(JSON.parse(readFileSync(manifestFile, 'utf8')).pending).toBe(true);
+    const legacy = JSON.parse(readFileSync(manifestFile, 'utf8')); delete legacy.pending; memory.internals.writePrivate(manifestFile, legacy);
+    const request = deps(); expect((await coding.backfill({ summaryOnly: true }, request)).batchesSent).toBe(1); expect(request.calls).toHaveLength(1);
+    const sent = JSON.parse(readFileSync(manifestFile, 'utf8')); expect(sent.pending).toBe(false);
+    delete sent.pending; memory.internals.writePrivate(manifestFile, sent); request.calls.length = 0;
+    expect((await coding.backfill({ summaryOnly: true }, request)).batchesSent).toBe(0);
+    expect(JSON.parse(readFileSync(manifestFile, 'utf8')).pending).toBe(false); expect(request.calls).toEqual([]);
+  });
+
+  test('optional progress is closed metadata and EOF files yield to a scheduled watchdog', async () => {
+    log('claude', 'a', claude('one')); log('claude', 'b', claude('two'));
+    const progress: any[] = []; let yielded = false, sawYield = false;
+    const request = deps(); await coding.backfill({}, request);
+    setImmediate(() => { yielded = true; });
+    const result = await coding.backfill({ summaryOnly: true }, { ...request, onProgress: (value: any) => { progress.push(value); if (value.phase === 'scan' && value.files === 2) sawYield = yielded; } });
+    expect(result.status).toBe('completed'); expect(sawYield).toBe(true);
+    expect(progress.some(value => value.phase === 'discover')).toBe(true); expect(progress.some(value => value.phase === 'flush')).toBe(true);
+    const encoded = JSON.stringify(progress); expect(encoded).not.toContain(SECRET); expect(encoded).not.toContain(projectA); expect(encoded).not.toContain('original-session'); expect(encoded).not.toContain('call-');
+    expect(progress.every(value => Object.entries(value).every(([name, item]) => name === 'phase' ? ['discover', 'scan', 'flush', 'snapshot'].includes(String(item)) : typeof item === 'number' || typeof item === 'boolean'))).toBe(true);
+  });
+
+  test('cooperative deadlines leave durable counts and unsent history resumable', async () => {
+    log('claude', 'a', claude('one')); log('claude', 'b', claude('two', 'Edit'));
+    let now = 1000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const request = deps();
+    try {
+      const result = await coding.backfill({ summaryOnly: true }, { ...request, deadlineAt: 1050, onProgress: (value: any) => { if (value.phase === 'scan' && value.newCalls === 1) now = 1100; } });
+      expect(result.status).toBe('pending'); expect(result.deferred).toBe(true); expect(result.files).toBe(1); expect(result.newCalls).toBe(1); expect(request.calls).toEqual([]);
+    } finally { clock.mockRestore(); }
+    const replay = await coding.backfill({}, request);
+    expect(replay.status).toBe('completed'); expect(replay.newCalls).toBe(1); expect(replay.calls).toBe(2); expect(replay.batchesSent).toBe(1);
+  });
+
   test('simultaneous stale-lock reclaimers cannot both enter the collector', () => {
     const folder = path.join(root, 'locks'); mkdirSync(folder, { mode: 0o700 });
     const primary = path.join(folder, 'collector.lock');

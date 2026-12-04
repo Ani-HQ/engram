@@ -295,6 +295,11 @@ function createCollector(options = {}, dependencies = {}) {
     if (!manifest.cwds.includes(event.cwd)) { manifest.cwds.push(event.cwd); set(manifestPath, manifest); }
     const bucket = `streams/${key}/${event.id.slice(0, 2)}.json`;
     const shard = read(bucket, { version: 1, seen: {}, days: {} });
+    // Re-dirty even a duplicate: a crash may have made a shard durable before
+    // its pending marker or cursor. Replaying the old cursor must repair that
+    // marker so an unsent cumulative count cannot remain hidden forever.
+    manifest.pending = true;
+    set(manifestPath, manifest);
     if (Object.hasOwn(shard.seen, event.id)) { summary.duplicateCalls++; touched.add(key); return; }
     shard.seen[event.id] = true;
     if (!shard.days[event.day]) shard.days[event.day] = zero();
@@ -388,8 +393,15 @@ function createCollector(options = {}, dependencies = {}) {
       if (deadlineAt <= Date.now()) { summary.deferred = true; return; }
       const manifestPath = `streams/${key}/manifest.json`, manifest = read(manifestPath, null);
       if (!eligible(manifest) || rejectedScopes.has(manifest.scope)) continue;
+      // Only an explicit durable acknowledgement can bypass shard reads.
+      // Older manifests without the marker still compute their pending days.
+      if (manifest.pending === false) continue;
       const pending = totals(key).filter(day => manifest.sent[day.date] !== sha(JSON.stringify(day)));
-      if (!pending.length || dryRun) continue;
+      if (!pending.length) {
+        manifest.pending = false; set(manifestPath, manifest); commit();
+        continue;
+      }
+      if (dryRun) continue;
       let binding = null, changed = false;
       for (const cwd of manifest.cwds) {
         if (project && cwd !== project && !cwd.startsWith(`${project}${path.sep}`)) continue;
@@ -420,6 +432,10 @@ function createCollector(options = {}, dependencies = {}) {
         if (!response.ok) { summary.batchesFailed++; rejectedScopes.add(manifest.scope); break; }
         for (const day of days) manifest.sent[day.date] = sha(JSON.stringify(day));
         set(manifestPath, manifest); commit(); summary.batchesSent++;
+        if (dependencies.onProgress) dependencies.onProgress({ phase: 'flush', ...summary });
+      }
+      if (pending.every(day => manifest.sent[day.date] === sha(JSON.stringify(day)))) {
+        manifest.pending = false; set(manifestPath, manifest); commit();
       }
     }
   }
@@ -450,20 +466,40 @@ function discoverLogs(harness, options = {}) {
 
 async function backfill(options = {}, dependencies = {}) {
   const collector = createCollector(options, dependencies);
+  const result = status => ({ status, ...(options.summaryOnly ? collector.summary : collector.snapshot()) });
+  const deadlineAt = Number.isFinite(dependencies.deadlineAt) ? dependencies.deadlineAt : Infinity;
+  const progress = phase => { if (dependencies.onProgress) dependencies.onProgress({ phase, ...collector.summary }); };
+  const withinBudget = () => {
+    if (Date.now() < deadlineAt) return true;
+    collector.summary.deferred = true; return false;
+  };
   const release = options.dryRun ? () => {} : lockDirectory(collector.root);
-  if (!release) return { status: 'busy', ...collector.snapshot() };
+  if (!release) return result('busy');
   try {
     const harnesses = options.runtime === 'claude' || options.runtime === 'claude-code' ? ['claude-code'] : options.runtime === 'codex' ? ['codex'] : ['claude-code', 'codex'];
-    for (const harness of harnesses) for (const file of discoverLogs(harness, { home: options.home, roots: options.roots?.[harness] })) {
-      collector.summary.files++;
-      while (true) {
-        const result = await collector.scan(file, harness);
-        if (result.complete || result.deferred || !result.bytes) break;
+    scan: for (const harness of harnesses) {
+      if (!withinBudget()) break;
+      progress('discover');
+      for (const file of discoverLogs(harness, { home: options.home, roots: options.roots?.[harness] })) {
+        if (!withinBudget()) break scan;
+        collector.summary.files++;
+        progress('scan');
+        while (true) {
+          if (!withinBudget()) break scan;
+          const scanned = await collector.scan(file, harness, READ_BYTES.backfill, deadlineAt);
+          progress('scan');
+          if (scanned.complete || scanned.deferred || !scanned.bytes) break;
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        // EOF-only scans otherwise form an uninterrupted chain of microtasks.
+        // Let the scheduled worker watchdog run between files too.
         await new Promise(resolve => setImmediate(resolve));
       }
     }
-    await collector.flush();
-    return { status: options.dryRun ? 'dry-run' : collector.summary.batchesFailed || collector.summary.skippedRouteChanged || collector.summary.skippedIdentityUnavailable || collector.summary.deferred ? 'pending' : 'completed', ...collector.snapshot() };
+    progress('flush');
+    await collector.flush(deadlineAt);
+    if (!options.summaryOnly) progress('snapshot');
+    return result(options.dryRun ? 'dry-run' : collector.summary.batchesFailed || collector.summary.skippedRouteChanged || collector.summary.skippedIdentityUnavailable || collector.summary.deferred ? 'pending' : 'completed');
   } finally { release(); }
 }
 

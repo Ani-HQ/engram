@@ -156,12 +156,27 @@ engram-mcp coding-activity collector uninstall
 ```
 
 The opt-in `com.ani.engram.coding-activity` collector runs a private immutable
-copy of the reviewed reader when loaded and on a 60-second launchd interval.
+worker when loaded and on a 60-second launchd interval. The worker has a
+40-second work budget and a 45-second hard stop; it exits after each pass.
+The LaunchAgent uses the normal macOS resource policy and has no keep-alive
+loop. Its two arguments are the existing Node executable and the worker file.
 It uses the same existing workspace bindings, verified workspace identities,
 hashed call IDs and durable counters as manual backfills and natural hooks.
 Overlapping scans share the collector lock, and retries upload only growth.
-The LaunchAgent discards process output. Collector status describes installation
-and launchd registration; use the stored coding counts to verify received work.
+The LaunchAgent discards process output. Collector status describes installation,
+launchd health and, when available, the worker's bounded count-only run receipt.
+Use stored coding counts to verify received work. A running or loaded process
+does not establish that an upload succeeded.
+The optional `lastRun` metadata contains numeric counts and UTC epoch-millisecond
+times only. Its `result` is `0` while running, `1` when complete, `2` for pending
+work, `3` when another pass holds the lock, `4` when the work budget ends, and `5`
+on failure. A missing or malformed receipt is omitted instead of being treated
+as a successful pass. Pending, busy and budget-limited workers exit with status
+75; the next natural interval can continue from their durable progress.
+The worker manifest is version 2 and requires the exact worker entrypoint and
+arguments. Remove an older collector using its verified older immutable
+runtime before installing this version; the new installer does not adopt its
+manifest or relax ownership checks.
 
 Where Codex mirrors execution records from a cloud-orchestrated session into
 its local JSONL logs, the collector reads those records without requiring local
