@@ -5,8 +5,13 @@ import { agentVisual, toolVisual, visualIcon } from './tooling.js';
 import { createJevSettingsPanel } from './jev-settings.js';
 import { friendAccessCard } from './access-view.js';
 import { mountWorkBoardGallery } from './work-board-gallery.js';
+import { codingActivity } from './profile.js';
 
 mountWorkBoardGallery();
+const codingExample = { available: true, total: 1284, edits: 240, commands: 420, reads: 500, searches: 124, firstDay: '2026-09-12', lastDay: '2026-12-04', agents: [{ product: 'claude-code', count: 900 }, { product: 'codex', count: 384 }], updatedAt: '2026-12-04T05:00:00Z' };
+document.getElementById('coding-example-ready')?.append(codingActivity(codingExample, 'h3'));
+document.getElementById('coding-example-empty')?.append(codingActivity(null, 'h3'));
+document.getElementById('coding-example-partial')?.append(codingActivity({ ...codingExample, partial: true }, 'h3'));
 
 // Local review utilities are deliberately absent from the published gallery.
 if (document.querySelector('meta[name="engram-demo"]')) {

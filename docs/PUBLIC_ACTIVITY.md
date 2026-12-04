@@ -278,6 +278,49 @@ Replace the host and slug with the URLs copied from Engram:
 
 ## Publication, retries, and resource limits
 
+### Coding activity from local logs
+
+`coding` is a separate count-only series from supported Claude Code and Codex
+session logs. It is never added to `stats.totalActions`, `daily` or `tools`:
+those retain their Engram-call and explicit-agent-report meaning. A profile with
+received native counts leads with the Coding chart and permits switching to
+Engram and enabled Tokens. Missing reports show `available: false`, not evidence
+of zero coding work.
+
+The projection contains `available`, `total`, `edits`, `commands`, `reads`,
+`searches`, an 84-day UTC `daily` series, closed-product `agents` totals,
+`firstDay`, `lastDay`, `updatedAt`, `partial`, and
+`source: "local-session-logs"`. Counts describe logged calls/attempts, not lines
+written, files changed, hours worked or independently verified success.
+Retained historical dates are preserved; backfill never places old activity on
+today's receipt date. Missing/deleted logs cannot contribute counts.
+
+The connector posts cumulative session/day counters to the bearer-only
+`POST /api/coding-activity` route. Requests are limited to 32 KiB and 128 unique
+UTC days, with a closed harness (`claude-code` or `codex`), a 64-hex session
+hash, a fixed format (`tool-calls` or `native-items`) and `days` rows containing
+only `date`, `edits`, `commands`, `reads` and `searches`. Old dates are accepted;
+invalid/future dates, unknown fields and malformed counts are rejected. Current
+write authority, workspace policies and hosted write entitlement apply before
+the body is read. New-session admission is bounded per credential; known-session
+retries remain available.
+
+Ingestion stores per-column maxima. Public aggregation applies each source's
+current workspace/member scope before deduplicating the same session/day across
+credentials and selected workspaces. On a day with overlapping Codex formats,
+native items take precedence; earlier direct-call-only days remain intact.
+Such overlaps set `partial: true` because exact correspondence between formats
+cannot be proven. Session hashes, format identifiers and private agent names
+never enter the public projection. Existing profile publication and source-team
+membership checks continue to govern all public access.
+
+The local CLI supports
+`engram-mcp coding-activity backfill --dry-run` for a read-only aggregate preview
+and `engram-mcp coding-activity backfill` for resumable upload through existing
+bindings. Runtime and project filters restrict the selected history. Live
+natural tool/stop hooks use the same local deduplication state. The package and
+server must both include this feature before live tracking/backfill can upload.
+
 New requests to unpublished/missing profiles return 404. Open streams recheck publication while refreshing and send `event: closed` with a generic reason when publication changes or access becomes unavailable, then close. Clients must close their `EventSource` after that event and remove the old view. Existing streams normally observe publication changes on the next five-second check. In-flight or already downloaded public data cannot be recalled. A profile edit can also retire an old stream; retrying reloads the current public profile.
 
 The service shares one five-second aggregate poll per published profile per process, sends comment heartbeats every 15 seconds, and rotates connections after 90 seconds for normal browser reconnection. It bounds active streams and buffers (128 per process, 32 per profile, 32 KiB per subscriber) and releases resources on abort, cancellation, or a slow subscriber. At most four source loads run at once per process; a timed-out load retains its slot until the underlying work settles, preventing retries from stacking abandoned queries. Saturation returns 503 with `Retry-After: 5`. Database failures stop delivery instead of serving cached data as currently public. Public streams use no-store/no-transform responses; reverse proxies must not buffer them.

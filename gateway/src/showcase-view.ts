@@ -7,6 +7,8 @@ import { compactNumber } from "./compact-number";
 import { brandCatalog } from "../../web/brand-catalog.js";
 import { sourceBrands } from "../../web/tooling.js";
 import { canonicalAgentProduct } from "../../web/agent-product.js";
+import { SHOWCASE_CATEGORIES } from "./showcase-categories";
+export { SHOWCASE_CATEGORIES, showcaseCategory } from "./showcase-categories";
 
 export type ShowcaseLayout = "studio" | "field-notes";
 export interface ShowcaseHighlight { title: string; body: string; url: string; }
@@ -48,6 +50,7 @@ export interface PublicActivity {
   updatedAt: string | null;
   activity: { enabled: boolean; events: PublicActivityEvent[] };
   tokens: PublicTokens;
+  coding: PublicCoding;
   live: {
     workingAgents: number;
     recentlyActiveAgents: number;
@@ -62,6 +65,22 @@ export interface PublicActivity {
     /** Earliest running receipt's freshness deadline; revalidate after it. */
     workingUntil: string | null;
   };
+}
+
+export interface PublicCoding {
+  available: boolean;
+  partial: boolean;
+  total: number;
+  edits: number;
+  commands: number;
+  reads: number;
+  searches: number;
+  daily: { date: string; count: number }[];
+  agents: { product: string; label: string; count: number }[];
+  firstDay: string | null;
+  lastDay: string | null;
+  updatedAt: string | null;
+  source: "local-session-logs";
 }
 
 // Token counts come from agents' local session logs, sent by the connector.
@@ -92,25 +111,7 @@ const PROFILE_FIELDS = new Set(["slug", "displayName", "bio", "published", "show
 const HIGHLIGHT_FIELDS = new Set(["title", "body", "url"]);
 // Text/presentation budget plus one bounded 512 KiB PNG encoded as base64.
 export const SHOWCASE_PAYLOAD_LIMIT = 32_768 + Math.ceil(512 * 1024 / 3) * 4 + 64;
-export const SHOWCASE_CATEGORIES = ["code", "files", "email", "calendar", "cloud", "browser", "data", "memory", "other"] as const;
 const CATEGORY_SET = new Set<string>(SHOWCASE_CATEGORIES);
-
-// Keep these broad groupings aligned with the public SQL projection. Unknown
-// tools are deliberately collapsed into "other", never exposed by identifier.
-export function showcaseCategory(tool: string): string {
-  const name = tool.toLowerCase();
-  if (["search", "get_page", "list_pages", "put_page", "remember", "recall", "add_tag", "add_link", "add_timeline_entry"].includes(name)) return "memory";
-  for (const [pattern, category] of [
-    [/calendar|gcal/, "calendar"], [/email|gmail|mail[._]/, "email"],
-    [/deploy|cloud|aws|azure|docker|kubernetes|vercel/, "cloud"],
-    [/github|gitlab|commit|pull_request|code|shell|terminal|exec_command|build/, "code"],
-    [/file|drive|dropbox|directory|read_text|write_text/, "files"],
-    [/browser|browse|playwright|web[._]|search/, "browser"],
-    [/sql|database|postgres|spreadsheet|sheets|query/, "data"],
-    [/memory|remember|recall|page|add_tag|add_link|timeline/, "memory"],
-  ] as [RegExp, string][]) if (pattern.test(name)) return category;
-  return "other";
-}
 
 export function validShowcaseSlug(value: unknown): value is string {
   return typeof value === "string" && /^(?=.{3,48}$)[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
@@ -221,7 +222,33 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
   };
 }
 
-export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, now = new Date(), eventSource: { rows?: unknown; scope?: string; key?: string; preview?: boolean; photoUrl?: string | null; tokens?: unknown; connectedProducts?: unknown } = {}): PublicActivity {
+/** Native log counts remain separate from audit calls and explicit task reports. */
+export function publicCoding(row: any, today: Date): PublicCoding {
+  const available = row?.available === true;
+  const source = available ? row : {};
+  const edits = count(source.edits), commands = count(source.commands), reads = count(source.reads), searches = count(source.searches);
+  const total = Math.min(Number.MAX_SAFE_INTEGER, edits + commands + reads + searches);
+  const products = new Map<string, number>();
+  for (const item of Array.isArray(source.products) ? source.products : []) {
+    if (item?.product === "claude-code" || item?.product === "codex") products.set(item.product, (products.get(item.product) ?? 0) + count(item.count));
+  }
+  const day = (value: unknown) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const parsed = new Date(`${value}T00:00:00.000Z`);
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value && parsed <= today ? value : null;
+  };
+  const updated = source.updated_at ? new Date(source.updated_at) : null;
+  return {
+    available, partial: available && source.partial === true, total, edits, commands, reads, searches,
+    daily: available ? dailySeries(source.daily, today, count) : [],
+    agents: [...products].map(([product, count]) => ({ product, label: PRODUCTS[product], count })).sort((a, b) => b.count - a.count || a.product.localeCompare(b.product)),
+    firstDay: day(source.first_day), lastDay: day(source.last_day),
+    updatedAt: updated && Number.isFinite(updated.getTime()) ? updated.toISOString() : null,
+    source: "local-session-logs",
+  };
+}
+
+export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, now = new Date(), eventSource: { rows?: unknown; scope?: string; key?: string; preview?: boolean; photoUrl?: string | null; tokens?: unknown; coding?: unknown; connectedProducts?: unknown } = {}): PublicActivity {
   const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const daily = dailySeries(row.daily, today, count);
   // Like activity events, the owner's private preview shows what would publish.
@@ -276,6 +303,7 @@ export function publicActivitySnapshot(profile: ShowcaseProfile, row: any = {}, 
     updatedAt: last && Number.isFinite(last.getTime()) ? last.toISOString() : null,
     activity: { enabled: profile.showActivity === true, events: publicActivityEvents(eventSource.rows, { enabled: profile.showActivity === true || eventSource.preview === true, scope: eventSource.scope || "", key: eventSource.key || "", now }) },
     tokens: publicTokens(showTokens, showTokens || eventSource.preview === true ? eventSource.tokens ?? {} : null, today),
+    coding: publicCoding(eventSource.coding, today),
     live: {
       workingAgents: count(row.working_agents), recentlyActiveAgents: count(row.recently_active_agents),
       completedAgents: count(row.completed_agents), failedAgents: count(row.failed_agents),

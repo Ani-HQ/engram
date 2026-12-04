@@ -10,10 +10,12 @@ import { actionLedger } from "./actions";
 import { createShowcaseStreamManager } from "./showcase-stream";
 import { PRODUCTS, publicActivityLedger } from "./public-activity";
 import { tokenUsageRow } from "./token-usage";
+import { codingActivitySourcesRow } from "./coding-activity";
 import { normalizeProfilePhoto, PROFILE_PHOTO_DATA_PREFIX, showcasePhotoUrl } from "./showcase-photo";
 import { combineTokenUsage, profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
 import { currentConnectedProducts } from "./connected-products";
 import { AGENT_PRODUCT_ALIASES } from "../../web/agent-product.js";
+import { showcaseCategorySql } from "./showcase-categories";
 export { normalizeProfilePhoto, PROFILE_PHOTO_MAX_BYTES, PROFILE_PHOTO_SIZE, showcasePhotoUrl } from "./showcase-photo";
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -160,17 +162,7 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   // separate closed projection before any event enters a public response.
   const rows = await db`
     WITH ledger AS (${ledger}), bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), categorized AS (
-      SELECT *, CASE
-        WHEN tool IN ('search', 'get_page', 'list_pages', 'put_page', 'remember', 'recall', 'add_tag', 'add_link', 'add_timeline_entry') THEN 'memory'
-        WHEN tool ~ '(calendar|gcal)' THEN 'calendar'
-        WHEN tool ~ '(email|gmail|mail[._])' THEN 'email'
-        WHEN tool ~ '(deploy|cloud|aws|azure|docker|kubernetes|vercel)' THEN 'cloud'
-        WHEN tool ~ '(github|gitlab|commit|pull_request|code|shell|terminal|exec_command|build)' THEN 'code'
-        WHEN tool ~ '(file|drive|dropbox|directory|read_text|write_text)' THEN 'files'
-        WHEN tool ~ '(browser|browse|playwright|web[._]|search)' THEN 'browser'
-        WHEN tool ~ '(sql|database|postgres|spreadsheet|sheets|query)' THEN 'data'
-        WHEN tool ~ '(memory|remember|recall|page|add_tag|add_link|timeline)' THEN 'memory'
-        ELSE 'other' END AS category FROM ledger
+      SELECT *, ${showcaseCategorySql(db)} AS category FROM ledger
     ), days AS (
       SELECT to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date, count(*) AS count
       FROM ledger WHERE occurred_at >= ${start}::timestamptz AND occurred_at < ${end}::timestamptz
@@ -223,13 +215,14 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   // Hidden token counters are never read for a public snapshot.
   const tokenRows = profile.showTokens !== false || preview ? await Promise.all(sources.map(source => tokenUsageRow(db, source.orgId, queryAt, source.agents))) : [];
   const tokens = tokenRows.length === 1 ? tokenRows[0] : combineTokenUsage(tokenRows);
+  const coding = await codingActivitySourcesRow(db, sources, start, end);
   // Receipts may arrive while these reads are pending. Observe after the reads
   // so a newly received running event is not mistaken for a future timestamp.
   // An explicitly supplied clock remains fixed for deterministic callers.
   const observedAt = now ?? new Date();
   // A stable deployment secret keeps public IDs opaque across polls/restarts.
   // Legacy self-hosted installs use their existing server-only database URL.
-  return publicActivitySnapshot(profile, rows[0], observedAt, { rows: events, scope: `${orgId}:${profile.slug}`, key: databaseSecurity.tenantCredentialKey || dbUrl("engram_gateway"), preview, tokens, connectedProducts, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, photoDigest) });
+  return publicActivitySnapshot(profile, rows[0], observedAt, { rows: events, scope: `${orgId}:${profile.slug}`, key: databaseSecurity.tenantCredentialKey || dbUrl("engram_gateway"), preview, tokens, coding, connectedProducts, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, photoDigest) });
 }
 
 async function readProfileBody(req: Request): Promise<string> {

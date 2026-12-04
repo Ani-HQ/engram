@@ -2,9 +2,9 @@
 
 // Opt-in lifecycle bridge. It never asks another model to summarize work or
 // mistakes a harness Stop notification for task completion. From the local
-// session log it reads only token-count numbers (see token-usage.js): never
-// prompts, responses, tool inputs or outputs, or file contents, and nothing but
-// the counts is sent.
+// supported session logs it extracts token counts and coding-operation metadata
+// (see token-usage.js and coding-activity.js). Prompts, responses, arguments,
+// outputs and file contents are never kept or sent by those readers.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -815,6 +815,19 @@ function reportTokenUsage(binding, runtime, session, transcriptPath, trigger, ru
   return require('./token-usage').reportUsage({ binding, harness, sessionId: session, transcriptPath, trigger, runId }, dependencies);
 }
 
+/** Coding-operation metadata from the same supported local logs. No content is sent. */
+function reportCodingActivity(binding, runtime, session, transcriptPath, trigger, runId, dependencies = {}) {
+  const harness = runtime === 'claude-code' || runtime === 'claude' ? 'claude-code' : runtime === 'codex' ? 'codex' : null;
+  if (!harness || binding?.reportAvailable === false) return Promise.resolve({ status: 'skipped' });
+  if (runId) {
+    const state = readPrivate(path.join(stateRoot(), binding.scope, `${runId}.json`), null);
+    if (state?.blocked || state?.writeDenied) return Promise.resolve({ status: 'skipped' });
+  }
+  // Historical log metadata resolves its own existing binding. The current
+  // hook's credential must never reroute copied or forked historical activity.
+  return require('./coding-activity').reportActivity({ harness, transcriptPath, trigger }, dependencies);
+}
+
 async function taskHeartbeat(binding, state, persist, dependencies = {}) {
   if (!state.started || state.ended || state.blocked || state.writeDenied || binding.reportAvailable === false) return { status: 'skipped' };
   const now = dependencies.now ? dependencies.now() : Date.now();
@@ -866,13 +879,17 @@ async function claudeHook(input, dependencies = {}) {
   if (input.hook_event_name === 'PostToolUse') {
     await Promise.all([
       reportTokenUsage(binding, runtime, session, input.transcript_path, 'tool', active.runId, dependencies),
+      reportCodingActivity(binding, runtime, session, input.transcript_path, 'tool', active.runId, dependencies),
       reportTaskHeartbeat(binding, active.runId, dependencies),
     ]);
     return {};
   }
   if (input.hook_event_name === 'Stop') {
     // Counts are sent alongside the Stop check, never instead of it.
-    const usage = reportTokenUsage(binding, runtime, session, input.transcript_path, 'stop', active.runId, dependencies);
+    const usage = Promise.all([
+      reportTokenUsage(binding, runtime, session, input.transcript_path, 'stop', active.runId, dependencies),
+      reportCodingActivity(binding, runtime, session, input.transcript_path, 'stop', active.runId, dependencies),
+    ]);
     if (!active.runId || input.stop_hook_active) { await usage; return {}; }
     const [result] = await Promise.all([lifecycle('stop', { runId: active.runId, stopHookActive: input.stop_hook_active }, { ...dependencies, binding }), usage]);
     return result.status === 'delta-check' ? { decision: 'block', reason: result.message } : {};
@@ -960,7 +977,7 @@ async function runMemoryCli(args) {
     console.log(JSON.stringify(result, null, 2)); return 0;
   }
   if (!event || event === '--help') {
-    console.log('Usage: engram-mcp memory install <claude|codex|cursor|gemini|copilot|opencode|openclaw|hermes|amp|devin|windsurf|generic|grokbot> --project <directory> --topic <topic> [--budget 4096] [--host <url>] [--token-stdin]\n       engram-mcp memory <task-start|task-progress|decision|no-change|task-end|status> [--run <id>] [--runtime <name> --session <id> --task <id>]\n       engram-mcp memory doctor [--project <directory>]\n       engram-mcp memory verify begin|status --run <known-run-id> [--project <directory>]\n       engram-mcp memory capabilities [runtime]\n       engram-mcp memory instructions <client>\n       engram-mcp memory skill <client> --output <SKILL.md>\nStructured event fields use JSON on stdin. No transcript capture or background polling: from the local session log only token-count numbers are read and sent, never prompts, responses, tool inputs/outputs or file contents.');
+    console.log('Usage: engram-mcp memory install <claude|codex|cursor|gemini|copilot|opencode|openclaw|hermes|amp|devin|windsurf|generic|grokbot> --project <directory> --topic <topic> [--budget 4096] [--host <url>] [--token-stdin]\n       engram-mcp memory <task-start|task-progress|decision|no-change|task-end|status> [--run <id>] [--runtime <name> --session <id> --task <id>]\n       engram-mcp memory doctor [--project <directory>]\n       engram-mcp memory verify begin|status --run <known-run-id> [--project <directory>]\n       engram-mcp memory capabilities [runtime]\n       engram-mcp memory instructions <client>\n       engram-mcp memory skill <client> --output <SKILL.md>\nStructured event fields use JSON on stdin. No transcript capture or background polling: supported local logs supply token counts and coding-operation counts, UTC dates and hashed session identities. Prompts, responses, tool arguments/outputs, raw tool names and file contents are never sent by the local-log readers. Use coding-activity --help for history backfill.');
     return 0;
   }
   if (event === 'instructions' || event === 'skill') {
@@ -1056,4 +1073,4 @@ async function inputJsonToken() {
   } finally { clearTimeout(timer); }
 }
 
-module.exports = { DEFAULT_BUDGET, MAX_BUDGET, continuationGuidance, lifecycle, verify, claudeHook, install, prepareInstall, bindingFor, configFile, stateRoot, runMemoryCli, inputJson, truncate, reportTokenUsage, reportTaskHeartbeat, projectBindings, removeProjectBindings, devinRunsOwnHooks, EVERYWHERE_RUNTIMES, internals: { HOOK_BUDGET, hash, noLinks, readPrivate, writePrivate, readTextPrivate, writeTextPrivate, privateDirectory, sessionFile, projectPath, runContext, rpc, budget, shellQuote, bindingCandidates } };
+module.exports = { DEFAULT_BUDGET, MAX_BUDGET, continuationGuidance, lifecycle, verify, claudeHook, install, prepareInstall, bindingFor, configFile, stateRoot, runMemoryCli, inputJson, truncate, reportTokenUsage, reportCodingActivity, reportTaskHeartbeat, projectBindings, removeProjectBindings, devinRunsOwnHooks, EVERYWHERE_RUNTIMES, internals: { HOOK_BUDGET, hash, noLinks, readPrivate, writePrivate, readTextPrivate, writeTextPrivate, privateDirectory, sessionFile, projectPath, runContext, rpc, budget, shellQuote, bindingCandidates } };

@@ -19,6 +19,20 @@ Memory pages and capture records live in the selected workspace's database. The 
 
 Connected agents' memory connectors can also send token counts read from the agent's local session log: a hashed session identifier, the agent product, the most recent model name, and cumulative input, output, cache-read and cache-write counts. Prompts, outputs, file content and session text never leave the agent's machine. Engram stores per-session totals and hourly sums per product in the central control database (`token_usage_sessions`, `token_usage_hourly`), plus count deltas with the authenticated agent and receipt timestamp for precise windows (`token_usage_receipts`, `token_usage_windows`). These are agent reports, not usage Engram observed or a provider's billing record.
 
+The coding-activity reader extracts counts of logged edits, commands, reads and
+searches from supported Claude Code and Codex logs, including retained history.
+Its uploads contain only the fixed operation counters, original UTC dates,
+product, log format and a hashed session/subagent identifier. Commands, tool
+arguments, outputs, file paths and transcript text are not uploaded. Exact
+hashed call identifiers and file cursors stay in private local state to avoid
+counting repeated records or copied fork history twice. Historical working
+directories are used locally to select the existing workspace binding.
+`coding_activity_sessions` and `coding_activity_daily` retain count-only
+history and authenticated attribution centrally. Published profiles expose
+aggregate counts and dates, never session hashes or private working directories.
+These remain connector reports of logged calls, including failed attempts;
+missing logs and mixed-format overlap limit coverage.
+
 People and agents in a team workspace share that workspace's memory and activity. Separate personal workspaces are private to their owner. Explicit sharing rules can copy selected content into a team; standing rules re-check both memberships and target permissions. Removed memberships invalidate sessions and delegated credentials through current membership checks. Removing someone cannot recall copies they already exported.
 
 Reviewed sharing in the console stores a natural-language instruction, a temporary preview, and the exact approved excerpt snapshots in central sharing records. An optional Jev judgment can propose matches under the separate Jev consent and access/budget rules. The text-match fallback does not understand intent or exclusions. Owners must review and explicitly approve each excerpt. New or changed source text is never shared automatically. Team recipients read only the approved projection plus other memory already available in their team. An isolated agent credential reads only its approved snapshots at `/mcp/shared`; existing full-workspace credentials retain their access. Revocation blocks future reads, not previously downloaded copies. Preview expiry, cleanup, and legacy standing-rule differences are documented in [Sharing](SHARING.md).

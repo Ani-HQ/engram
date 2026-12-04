@@ -1,0 +1,214 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+
+const coding = require('../shim/coding-activity.js');
+const memory = require('../shim/memory.js');
+const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+const SECRET = 'PRIVATE_TRANSCRIPT_CONTENT_never_report';
+let root: string, projectA: string, projectB: string, prior: Record<string, string | undefined>;
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(path.join(tmpdir(), 'engram-coding-test-')));
+  prior = Object.fromEntries(['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'].map(key => [key, process.env[key]]));
+  process.env.HOME = root; process.env.XDG_CONFIG_HOME = path.join(root, 'config'); process.env.XDG_STATE_HOME = path.join(root, 'state');
+  projectA = path.join(root, 'repo-a'); projectB = path.join(root, 'repo-b'); mkdirSync(projectA); mkdirSync(projectB);
+});
+afterEach(() => { for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } rmSync(root, { recursive: true, force: true }); });
+
+const json = (value: any) => JSON.stringify(value) + '\n';
+const claude = (id: string, name = 'Bash', extra: any = {}) => json({ type: 'assistant', sessionId: 'original-session', cwd: projectA, timestamp: '2026-11-03T23:30:00-05:00', message: { content: [{ type: 'tool_use', id, name, input: { command: SECRET, file_path: SECRET } }, { type: 'text', text: SECRET }], ...extra.message }, ...extra });
+const meta = (id = 'codex-origin', cwd = projectA) => json({ type: 'session_meta', payload: { id, cwd, base_instructions: SECRET } });
+const direct = (id: string, name: string, day = '2026-11-04') => json({ type: 'response_item', timestamp: `${day}T12:00:00Z`, payload: { type: 'function_call', call_id: id, name, arguments: SECRET } });
+const native = (id: string, type = 'CommandExecution', types = ['unknown'], day = '2026-11-04', status = 'completed') => json({ type: 'event_msg', timestamp: `${day}T12:00:00Z`, payload: { type: 'item_completed', item: { id, type, status, command: SECRET, cwd: SECRET, aggregated_output: SECRET, changes: [{ path: SECRET }], parsed_cmd: types.map(type => ({ type, cmd: SECRET, path: SECRET })) } } });
+function log(harness: string, name: string, contents: string) { const dir = path.join(root, harness === 'codex' ? '.codex/sessions' : '.claude/projects', 'fixture'); mkdirSync(dir, { recursive: true }); const file = path.join(dir, name + '.jsonl'); writeFileSync(file, contents); return file; }
+function binding(cwd: string) { return { scope: sha(cwd), endpoint: cwd === projectA ? 'https://a.example/mcp' : 'https://b.example/mcp', token: cwd === projectA ? 'token-a' : 'token-b', reportAvailable: true }; }
+function deps(status = 200) { const calls: any[] = []; return { calls, resolveBinding: (cwd: string) => { if (![projectA, projectB].includes(cwd)) throw new Error('unbound'); return binding(cwd); }, workspaceIdentity: async (value: any) => value.endpoint === 'https://a.example/mcp' ? 1 : 2, fetchImpl: async (url: string, init: any) => { calls.push({ url, body: JSON.parse(init.body) }); return Response.json({ ok: status === 200 }, { status }); } }; }
+function stateText(folder = path.join(root, 'state')): string { if (!existsSync(folder)) return ''; return readdirSync(folder, { withFileTypes: true }).map(item => item.isDirectory() ? stateText(path.join(folder, item.name)) : readFileSync(path.join(folder, item.name), 'utf8')).join('\n'); }
+
+describe('local coding-operation metadata', () => {
+  test('counts exact Claude tool IDs once across repeated blocks, copies, and subagents', async () => {
+    const calls = Array.from({ length: 80 }, (_, index) => claude(`call-${index}`)).join('');
+    log('claude', 'root', calls + claude('call-0') + claude('child-call', 'Edit', { agentId: 'child-1' }));
+    log('claude', 'copy', calls + claude('child-call', 'Edit', { agentId: 'child-1' }) + claude('child-call-2', 'Read', { agentId: 'child-2' }));
+    const request = deps(); const result = await coding.backfill({}, request);
+    expect(result.counts).toEqual({ edits: 1, commands: 80, reads: 1, searches: 0 });
+    expect(result.streams).toBe(3); expect(result.duplicateCalls).toBe(82);
+    expect(request.calls.map(call => call.body.days[0].date)).toEqual(['2026-11-04', '2026-11-04', '2026-11-04']);
+    const second = deps(); const replay = await coding.backfill({}, second);
+    expect(replay.counts).toEqual(result.counts); expect(replay.newCalls).toBe(0); expect(second.calls).toEqual([]);
+    const stored = stateText(); expect(stored).not.toContain(SECRET); expect(stored).not.toContain('original-session'); expect(stored).not.toContain('child-1'); expect(stored).not.toContain('call-79');
+    const sent = JSON.stringify(request.calls); for (const privateText of [SECRET, projectA, 'Bash', 'Edit', 'child-1', 'original-session']) expect(sent).not.toContain(privateText);
+    for (const call of request.calls) { expect(Object.keys(call.body).sort()).toEqual(['days', 'format', 'harness', 'session']); expect(call.body.session).toMatch(/^[a-f0-9]{64}$/); }
+  });
+
+  test('uses original Codex session metadata across fork history and routes each original cwd', async () => {
+    const history = meta() + direct('old', 'exec_command');
+    log('codex', 'original', history);
+    log('codex', 'fork', history + meta('codex-child', projectB) + native('child-native', 'FileChange'));
+    const request = deps(); const result = await coding.backfill({}, request);
+    expect(result.counts).toEqual({ edits: 1, commands: 1, reads: 0, searches: 0 }); expect(result.duplicateCalls).toBe(1);
+    expect(new Set(request.calls.map(call => call.url))).toEqual(new Set(['https://a.example/api/coding-activity', 'https://b.example/api/coding-activity']));
+    expect(new Set(request.calls.map(call => call.body.session)).size).toBe(2);
+  });
+
+  test('prefers native records per UTC day without deleting legacy-only earlier history', async () => {
+    log('codex', 'mixed', meta() + direct('legacy-yesterday', 'exec_command', '2026-11-03') + direct('same-day', 'exec_command') + native('actual-command') + native('actual-command') + native('edit', 'FileChange') + direct('orchestrator', 'exec') + direct('poll', 'write_stdin') + direct('js', 'js'));
+    const result = await coding.backfill({ dryRun: true }, deps());
+    expect(result.counts).toEqual({ edits: 1, commands: 2, reads: 0, searches: 0 }); expect(result.duplicateCalls).toBe(1);
+  });
+
+  test('classifies a native command once from safe parsed-command type enums', async () => {
+    log('codex', 'native', meta() + native('r', 'CommandExecution', ['read', 'list_files']) + native('s', 'CommandExecution', ['search']) + native('mixed', 'CommandExecution', ['read', 'search']) + native('failed', 'CommandExecution', ['unknown'], '2026-11-04', 'failed') + native('pending', 'CommandExecution', ['unknown'], '2026-11-04', 'in_progress'));
+    const result = await coding.backfill({ dryRun: true }, deps());
+    expect(result.counts).toEqual({ edits: 0, commands: 2, reads: 1, searches: 1 });
+    expect(coding.toolCategory('exec')).toBeNull(); expect(coding.toolCategory('mcp__private__Write')).toBeNull();
+  });
+
+  test('dry-run discovers history but creates no state or request', async () => {
+    log('claude', 'root', claude('one', 'Write'));
+    const request = deps(); const result = await coding.backfill({ dryRun: true }, request);
+    expect(result.status).toBe('dry-run'); expect(result.calls).toBe(1); expect(result.batchesSent).toBe(0); expect(request.calls).toEqual([]); expect(existsSync(path.join(root, 'state'))).toBe(false);
+  });
+
+  test('a project-filtered scan does not consume history for other projects', async () => {
+    log('codex', 'fork', meta() + native('a') + meta('other', projectB) + native('b', 'FileChange'));
+    const first = deps(); const onlyA = await coding.backfill({ project: projectA }, first);
+    expect(onlyA.calls).toBe(1); expect(onlyA.skippedOutsideProject).toBe(1); expect(first.calls).toHaveLength(1);
+    const next = deps(); const all = await coding.backfill({}, next);
+    expect(all.calls).toBe(2); expect(next.calls).toHaveLength(1); expect(next.calls[0].url).toBe('https://b.example/api/coding-activity');
+  });
+
+  test('unbound history stays available and changed bindings do not reroute a pinned stream', async () => {
+    log('claude', 'root', claude('one'));
+    const unbound = await coding.backfill({}, { resolveBinding: () => { throw new Error('missing'); } });
+    expect(unbound.calls).toBe(0); expect(unbound.skippedUnbound).toBe(1);
+    const request = deps(); expect((await coding.backfill({}, request)).calls).toBe(1); expect(request.calls).toHaveLength(1);
+    const changed = deps(); changed.resolveBinding = () => binding(projectB);
+    const result = await coding.backfill({}, changed); expect(result.skippedRouteChanged).toBe(0); expect(changed.calls).toEqual([]);
+    const file = path.join(root, '.claude/projects/fixture/root.jsonl'); appendFileSync(file, claude('two'));
+    const later = await coding.backfill({}, changed); expect(later.skippedRouteChanged).toBeGreaterThan(0); expect(changed.calls).toEqual([]);
+  });
+
+  test('failed uploads retain cumulative backlog and retry without rereading or double counting', async () => {
+    log('claude', 'root', claude('one', 'Edit'));
+    const failed = deps(503); const result = await coding.backfill({}, failed); expect(result.status).toBe('pending'); expect(result.calls).toBe(1);
+    const request = deps(); const retried = await coding.backfill({}, request); expect(retried.newCalls).toBe(0); expect(retried.calls).toBe(1); expect(request.calls[0].body).toEqual(failed.calls[0].body);
+    expect((await coding.backfill({}, request)).batchesSent).toBe(0);
+  });
+
+  test('partial records wait, and replacement/truncation replays use exact-ID dedupe', async () => {
+    const file = log('claude', 'root', claude('one'));
+    const collector = coding.createCollector({}, deps()); await collector.scan(file, 'claude-code');
+    const next = claude('two', 'Read'); appendFileSync(file, next.slice(0, 50));
+    await collector.scan(file, 'claude-code'); expect(collector.snapshot().calls).toBe(1);
+    appendFileSync(file, next.slice(50)); await collector.scan(file, 'claude-code'); expect(collector.snapshot().calls).toBe(2);
+    writeFileSync(file, claude('one') + claude('replacement', 'Edit')); await collector.scan(file, 'claude-code');
+    expect(collector.snapshot().counts).toEqual({ edits: 1, commands: 1, reads: 1, searches: 0 });
+  });
+
+  test('malformed records and unsafe logs never produce invented operations', async () => {
+    const file = log('claude', 'root', 'not json\n' + claude('one') + claude('', 'Edit') + claude('bad-date', 'Write', { timestamp: 'invalid' }));
+    const linked = path.join(path.dirname(file), 'linked.jsonl'); symlinkSync(file, linked);
+    const result = await coding.backfill({ dryRun: true }, deps()); expect(result.calls).toBe(1); expect(result.skippedRecords).toBe(1); expect(result.files).toBe(1);
+    const outside = path.join(tmpdir(), 'engram-outside.jsonl'); expect(coding.readLogChunk('claude-code', outside, null, () => { throw new Error('read'); }, { home: root }).skipped).toBe(1);
+  });
+
+  test('batches historical daily counters within the request budget', async () => {
+    const start = Date.UTC(2025, 0, 1);
+    log('codex', 'long', meta() + Array.from({ length: 130 }, (_, index) => native(`event-${index}`, 'CommandExecution', ['unknown'], new Date(start + index * 86400000).toISOString().slice(0, 10))).join(''));
+    const request = deps(); const result = await coding.backfill({}, request); expect(result.calls).toBe(130); expect(request.calls.map(call => call.body.days.length)).toEqual([128, 2]);
+    expect(request.calls.every(call => Buffer.byteLength(JSON.stringify(call.body)) < 32768)).toBe(true);
+  });
+
+  test('live hooks share backfill state, throttle, and retain deadline-deferred uploads', async () => {
+    const file = log('claude', 'root', claude('one'));
+    const request = deps(); await coding.backfill({}, request); request.calls.length = 0;
+    appendFileSync(file, claude('two', 'Edit'));
+    const now = Date.now(); expect((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'tool' }, { ...request, now: () => now })).status).toBe('checked');
+    expect(request.calls).toHaveLength(1); expect(request.calls[0].body.days[0]).toMatchObject({ commands: 1, edits: 1 });
+    expect((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'tool' }, { ...request, now: () => now + 100 })).status).toBe('throttled');
+    expect((await coding.backfill({}, request)).newCalls).toBe(0); expect(request.calls).toHaveLength(1);
+    expect((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'tool' }, { ...request, deadlineAt: Date.now() - 1 })).status).toBe('deferred');
+  });
+
+  test('uses real binding precedence instead of the caller project for historical routing', async () => {
+    memory.internals.writePrivate(memory.configFile(), { version: 1, bindings: [{ project: '*', runtime: 'claude-code', host: 'https://all.example', token: 'global-token' }, { project: projectA, runtime: 'claude-code', host: 'https://override.example', token: 'override-token' }] });
+    log('claude', 'a', claude('a'));
+    log('claude', 'b', claude('b', 'Edit', { cwd: projectB, sessionId: 'other-session' }));
+    const calls: string[] = [];
+    const result = await coding.backfill({}, { workspaceIdentity: async (value: any) => value.endpoint.includes('override') ? 1 : 2, fetchImpl: async (url: string) => { calls.push(url); return Response.json({ ok: true }); } });
+    expect(result.calls).toBe(2); expect(new Set(calls)).toEqual(new Set(['https://override.example/api/coding-activity', 'https://all.example/api/coding-activity']));
+  });
+
+  test('merges a stream across repo-scoped lifecycle bindings with the same actual destination', async () => {
+    log('codex', 'cross-repo', meta() + native('a') + json({ type: 'turn_context', payload: { cwd: projectB } }) + native('b'));
+    const request = deps(); request.resolveBinding = (cwd: string) => ({ ...binding(projectA), scope: sha(cwd) });
+    const result = await coding.backfill({}, request);
+    expect(result.calls).toBe(2); expect(result.streams).toBe(1); expect(request.calls).toHaveLength(1); expect(request.calls[0].body.days[0].commands).toBe(2);
+  });
+
+  test('runtime-filtered backfills cannot upload or summarize another harness backlog', async () => {
+    log('claude', 'claude', claude('one'));
+    await coding.backfill({ runtime: 'claude' }, deps(503));
+    log('codex', 'codex', meta() + native('codex'));
+    const request = deps(); const result = await coding.backfill({ runtime: 'codex' }, request);
+    expect(result.calls).toBe(1); expect(result.harnesses).toEqual({ codex: { edits: 0, commands: 1, reads: 0, searches: 0 } });
+    expect(request.calls).toHaveLength(1); expect(request.calls[0].body.harness).toBe('codex');
+  });
+
+  test('future UTC days cannot poison a valid historical upload', async () => {
+    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    log('codex', 'dates', meta() + native('valid') + native('future', 'CommandExecution', ['unknown'], tomorrow));
+    const request = deps(); const result = await coding.backfill({}, request);
+    expect(result.calls).toBe(1); expect(request.calls[0].body.days).toHaveLength(1); expect(coding.dayOf(`${tomorrow}T00:00:00Z`)).toBeNull();
+  });
+
+  test('oversized live records allow later calls through and a full backfill repairs their gap', async () => {
+    const large = json({ type: 'assistant', sessionId: 'original-session', cwd: projectA, timestamp: '2026-11-04T00:00:00Z', message: { content: [{ type: 'tool_use', id: 'large-edit', name: 'Edit', input: { text: 'x'.repeat(9 * 1024 * 1024) } }] } });
+    const file = log('claude', 'large', claude('before') + large + claude('after', 'Read'));
+    const request = deps(); const statuses = [];
+    for (let i = 0; i < 5; i++) statuses.push((await coding.reportActivity({ harness: 'claude-code', transcriptPath: file, trigger: 'stop' }, request)).status);
+    expect(statuses).toContain('deferred');
+    const before = coding.createCollector({}, request).snapshot(); expect(before.counts).toEqual({ edits: 0, commands: 1, reads: 1, searches: 0 });
+    const repaired = await coding.backfill({}, request); expect(repaired.counts).toEqual({ edits: 1, commands: 1, reads: 1, searches: 0 });
+    expect(repaired.deferred).toBe(false); expect(repaired.duplicateCalls).toBeGreaterThan(0);
+  });
+
+  test('deleted historical cwds honor computer-wide and nearer explicit saved bindings', async () => {
+    const deleted = path.join(projectA, 'removed-worktree');
+    memory.internals.writePrivate(memory.configFile(), { version: 1, bindings: [{ project: '*', runtime: 'claude-code', host: 'https://all.example', token: 'global-token' }, { project: projectA, runtime: 'claude-code', host: 'https://override.example', token: 'override-token' }] });
+    expect(coding.historicalBinding(deleted, 'claude-code').endpoint).toBe('https://override.example/mcp');
+    expect(coding.historicalBinding(path.join(projectB, 'removed'), 'claude-code').endpoint).toBe('https://all.example/mcp');
+    log('claude', 'deleted', claude('old', 'Edit', { cwd: deleted }));
+    const request = { workspaceIdentity: async () => 1, fetchImpl: async () => Response.json({ ok: true }) };
+    expect((await coding.backfill({ dryRun: true }, request)).calls).toBe(1);
+    const linked = path.join(root, 'linked-project'); symlinkSync(projectA, linked);
+    expect(() => coding.historicalBinding(path.join(linked, 'removed'), 'claude-code')).toThrow();
+  });
+
+  test('verified workspace identity permits credential rotation and merges eligible credentials', async () => {
+    const file = log('codex', 'rotate', meta() + native('one'));
+    const request = deps(); await coding.backfill({}, request); request.calls.length = 0;
+    appendFileSync(file, native('two'));
+    request.resolveBinding = () => ({ ...binding(projectA), token: 'rotated-token', scope: sha('new-lifecycle-scope') });
+    const rotated = await coding.backfill({}, request); expect(rotated.calls).toBe(2); expect(rotated.skippedRouteChanged).toBe(0); expect(request.calls[0].body.days[0].commands).toBe(2);
+    appendFileSync(file, json({ type: 'turn_context', payload: { cwd: projectB } }) + native('three'));
+    request.resolveBinding = (cwd: string) => ({ ...binding(projectA), token: cwd === projectA ? 'rotated-token' : 'second-credential', scope: sha(cwd) });
+    const merged = await coding.backfill({}, request); expect(merged.calls).toBe(3); expect(merged.streams).toBe(1); expect(request.calls.at(-1).body.days[0].commands).toBe(3);
+  });
+
+  test('identity GET is bearer-only and unavailable identity leaves history available for retry', async () => {
+    log('claude', 'identity', claude('one'));
+    const calls: any[] = []; let ready = false;
+    const request = { resolveBinding: () => binding(projectA), fetchImpl: async (url: string, init: any) => {
+      calls.push({ url, init });
+      if (init.method === 'GET') return ready ? Response.json({ workspaceId: 7, source: 'local-session-logs' }) : Response.json({ error: 'unavailable' }, { status: 503 });
+      return Response.json({ ok: true });
+    } };
+    const unavailable = await coding.backfill({}, request); expect(unavailable.status).toBe('pending'); expect(unavailable.calls).toBe(0); expect(unavailable.skippedIdentityUnavailable).toBeGreaterThan(0); expect(calls.every(value => value.init.method === 'GET')).toBe(true);
+    ready = true; const recovered = await coding.backfill({}, request); expect(recovered.calls).toBe(1); expect(recovered.batchesSent).toBe(1);
+    const identity = calls.find(value => value.init.method === 'GET'); expect(identity.init.headers.Authorization).toBe('Bearer token-a'); expect(identity.init.body).toBeUndefined();
+  });
+});

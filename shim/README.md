@@ -71,9 +71,12 @@ written into a linked dotfiles repository.
 
 Hook code is copied into a private versioned runtime under
 `$XDG_DATA_HOME/engram-mcp/runtimes` (default `~/.local/share/engram-mcp/runtimes`).
-It keeps working if `npx` clears its cache. No transcript capture is enabled; for
-Claude Code and Codex the hooks read only token-count numbers from the local
-session log and send just those counts.
+It keeps working if `npx` clears its cache. For Claude Code and Codex, natural
+tool-result and turn-end hooks extract token counts and coding-operation metadata
+from the local session log. The readers send cumulative counts, UTC dates and
+hashed session identities. They never keep or send prompts, responses, tool
+arguments, command text, outputs, code file names or file contents. Token reports
+may also include a validated model label.
 Native guidance points to that exact executable with a quoted absolute command;
 decision, no-change and known-outcome reporting do not require a global
 `engram-mcp` binary in `PATH`.
@@ -89,6 +92,57 @@ hook review and trust through `/hooks`; managed or disabled policy is preserved.
 Setup itself never reads or writes memories or reports a task on your behalf.
 Run a real task, then review retrieval/save receipts in Connections → Memory use.
 Access checks and installed files do not prove automatic model use.
+
+## Coding activity and historical backfill
+
+Claude Code and Codex can report coding-operation counts from supported local
+JSONL session logs. Counts distinguish edit calls, command calls, reads and
+searches. They measure recorded attempts, including failed calls, rather than
+successful changes, time spent or lines of code. Agent coordination, generic
+orchestration calls and polling do not count as coding operations.
+
+Preview recoverable history before sending counts:
+
+```bash
+engram-mcp coding-activity backfill --dry-run
+engram-mcp coding-activity backfill --runtime codex --project /absolute/project --dry-run
+```
+
+Dry-run makes no network requests and writes no state. It prints aggregate counts
+and coverage information only. It groups locally by existing endpoint and
+credential bindings; a real upload additionally verifies workspace identity, so
+different credentials for one workspace can be combined safely.
+
+Backfill and inspect local delivery state:
+
+```bash
+engram-mcp coding-activity backfill
+engram-mcp coding-activity status
+```
+
+Backfill scans `~/.claude/projects`, including subagent logs, and
+`~/.codex/sessions` plus `~/.codex/archived_sessions`. It routes each original
+history using its locally recorded working directory and already configured
+runtime binding. Nearer project bindings take priority over computer-wide ones,
+including for removed worktrees. Unbound, ambiguous or changed-workspace routes
+are skipped and counted; history is left available for a later retry. Existing
+credentials are never replaced by this command.
+
+Only the harness, a hashed original stream identity, a fixed log-format label,
+UTC days and cumulative counters go to `/api/coding-activity`. The receiver's
+authenticated workspace identity pins delivery across credential rotation.
+Raw tool names, session IDs, commands, file paths and content remain local and
+are not uploaded. Local checkpoints retain hashed call IDs, numeric counters,
+file cursors and the directory metadata needed to choose the correct binding.
+Repeated blocks, copied fork history, interrupted scans and upload retries reuse
+those identities. Natural tool-result and turn-end hooks share the same state;
+they do not launch background history sweeps.
+
+Native Codex execution records take precedence over legacy tool-call records for
+the same original stream and UTC day. Missing, malformed, oversized or
+unsupported records remain coverage gaps. A bounded live scan can move past a
+large record; a full backfill rescans such gaps with its larger record budget.
+The scan never invents timestamps or fills deleted history with estimates.
 
 Explicit memory saves wait up to fifteen seconds for a receipt; quick reads and
 hook checks keep their two-second network deadline. A timeout is reported as an
@@ -152,8 +206,9 @@ Claude Code command hooks. It retrieves targeted context for the first substanti
 prompt per session, deduplicates calls across restart/compaction, and limits returned memory
 to 4096 UTF-8 bytes per task by default (configurable up to 16384). Decisions and
 handoffs are saved only through explicit structured `memory decision` events.
-There is no transcript capture, second model call, or per-message recall. Token
-counts are the only thing read from the session log. A Stop
+There is no transcript capture, second model call, or per-message recall. The
+supported log readers extract token counts and coding-operation metadata, then
+discard content. A Stop
 notification never marks a task completed. Operational failures do not block work.
 Later task boundaries need an explicit `Engram task: <name>` prompt or a recorded
 task-end; arbitrary natural-language task changes are not reliably inferred.

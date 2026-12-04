@@ -839,6 +839,13 @@ function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.or
       reportedProducts: workspaceActions(id).filter(row => row.agent === connection.agent).sort((a, b) => b.recordedAt.localeCompare(a.recordedAt)).map(row => row.harness) })));
   const connectedProducts = connectedProductList(connections);
   const cutoff = now.getTime() - 15 * 60_000;
+  // Fixed illustrative coding counts for the explicitly labeled local demo.
+  // Real profiles use only authenticated connector uploads from retained logs.
+  const codingDay = (offset: number) => new Date(now.getTime() - offset * 86_400_000).toISOString().slice(0, 10);
+  const coding = { available: true, edits: 240, commands: 420, reads: 500, searches: 124,
+    first_day: codingDay(2), last_day: codingDay(0), updated_at: now.toISOString(),
+    daily: [400, 400, 484].map((count, index) => ({ date: codingDay(2 - index), count })),
+    products: [{ product: "claude-code", count: 900 }, { product: "codex", count: 384 }] };
   const recent = (row: any) => new Date(row.recordedAt).getTime() >= cutoff;
   const days = new Map<string, number>();
   const categories = new Map<string, number>();
@@ -868,7 +875,7 @@ function demoShowcaseActivity(profile: ShowcaseProfile, workspaceId = session.or
     daily: [...days].map(([date, count]) => ({ date, count })),
     tools: [...categories].map(([category, count]) => ({ category, count })),
     products: demoAgentProducts(rows, demoProfileRows(profile, workspaceId, true)),
-  }, now, { rows: rows.map((row: any) => ({ id: row.id, agent: row.agent, action_key: row.actionKey, tool: row.tool, resource: row.resource, status: row.status, evidence: row.evidence, recorded_at: row.recordedAt, harness: row.harness })), scope: `demo:${workspaceId}:${profile.slug}`, key: "local-preview-public-activity-key", preview, connectedProducts, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, showcasePhotos.get(workspaceId)?.digest) });
+  }, now, { rows: rows.map((row: any) => ({ id: row.id, agent: row.agent, action_key: row.actionKey, tool: row.tool, resource: row.resource, status: row.status, evidence: row.evidence, recorded_at: row.recordedAt, harness: row.harness })), scope: `demo:${workspaceId}:${profile.slug}`, key: "local-preview-public-activity-key", preview, connectedProducts, coding, photoUrl: preview ? profile.photo ?? null : showcasePhotoUrl(profile.slug, showcasePhotos.get(workspaceId)?.digest) });
 }
 
 function demoCardOptions(activity: { profile: { slug: string } }, url: URL) {

@@ -180,8 +180,11 @@ html[data-design-system] .public-profile .ds-highlight-actions { margin-top: aut
 .profile-highlight-link:hover::after { transform: translate(2px, -2px); }
 .public-profile[data-profile-layout='studio'] .profile-highlights[data-empty='true'] { display: none; }
 
-/* Where the work goes */
+/* Recorded tool actions */
 .profile-category-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-5); }
+.profile-category-summary .profile-coding { margin-bottom: var(--ds-space-8); }
+.profile-coding .profile-section-heading { margin-bottom: 0; }
+.public-profile .profile-category-note { margin-top: var(--ds-space-5); }
 .profile-category { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--ds-space-1) var(--ds-space-3); padding: 0; }
 .profile-category > strong { font-size: var(--ds-text-xl); font-weight: 600; font-variant-numeric: tabular-nums; }
 .profile-category > span:not([class]) { grid-column: 1 / -1; grid-row: 2; color: var(--ds-muted); font-size: var(--ds-text-sm); }

@@ -46,6 +46,44 @@ const stat = (card: Element, key: string) => card.querySelector(`[data-public-st
 const sample = { profile: { displayName: "Ada", bio: "Building useful things.", slug: "ada" }, stats: { totalActions: 6, activeAgents: 1, activeDays: 3 }, daily, tools: [{ category: "code", count: 6 }], live: { workingAgents: 1, recentlyActiveAgents: 1, completedAgents: 1, staleActions: 0 }, activity: { enabled: true, events: [event] } };
 
 describe("public activity profile", () => {
+  test("category shares describe recorded actions and keep small positive counts visible", () => {
+    const card = profileCard({ ...sample, tools: [{ category: "memory", count: 3063 }, { category: "tasks", count: 1076 }, { category: "code", count: 3 }] }) as unknown as Element;
+    const section = card.querySelector(".profile-category-summary")!;
+    expect(section.querySelector(".profile-recorded-heading")!.textContent).toContain("Recorded tool actions");
+    expect(section.textContent).toContain("Session-log coding counts are shown separately above.");
+    const code = section.querySelectorAll(".profile-category")[2];
+    expect(code.textContent).toContain("3Code actions<1%");
+    expect(code.querySelector(".profile-category-bar")!.getAttribute("aria-label")).toBe("Code: <1% of recorded actions");
+    expect(Number.parseFloat(code.querySelector(".profile-category-fill")!.style.values["--share"])).toBeCloseTo(3 / 4142 * 100);
+    expect(section.textContent).toContain("Task actions");
+    expect(card.querySelector(".profile-history")!.textContent).toContain("<1%");
+    updateProfileCard(card, { ...sample, tools: [] });
+    expect(section.textContent).toContain("No recorded tool actions yet.");
+    expect(section.textContent).toContain("Session-log coding counts are shown separately above.");
+  });
+
+  test("native coding counts and dates remain separate from Engram actions, and missing reports never show a zero", () => {
+    const coding = { available: true, total: 1200, edits: 100, commands: 300, reads: 600, searches: 200, daily: daily.map(day => ({ ...day, count: 400 })), firstDay: "2026-10-23", lastDay: "2026-10-25", agents: [{ product: "codex", count: 1200 }], source: "local-session-logs" };
+    const card = profileCard({ ...sample, coding }) as unknown as Element;
+    const section = card.querySelector(".profile-coding")!;
+    expect(section.querySelector(".ds-stat-hero-value")!.textContent).toContain("1,200");
+    expect(section.textContent).toContain("Codex: 1,200.");
+    expect(section.textContent).toContain("Recorded dates: Oct 23–Oct 25 UTC.");
+    expect(section.querySelectorAll("dd").map(node => node.textContent)).toEqual(["100", "300", "600", "200"]);
+    expect(card.querySelector(".contributions")!.dataset.metric).toBe("coding");
+    expect(card.querySelector(".contribution-caption")!.textContent).toBe("1,200 coding calls in the last 12 weeks");
+    expect(stat(card, "totalActions")).toBe("6");
+    card.querySelector("[data-metric=\"actions\"]")!.events.click();
+    expect(card.querySelector(".contributions")!.dataset.metric).toBe("actions");
+    updateProfileCard(card, { ...sample, coding: { ...coding, partial: true } });
+    expect(section.querySelector(".profile-coding-partial")!.hidden).toBe(false);
+    updateProfileCard(card, sample);
+    expect(card.querySelector(".profile-coding")).toBe(section);
+    expect(section.querySelector(".profile-coding-total")!.hidden).toBe(true);
+    expect(section.querySelector(".profile-coding-empty")!.hidden).toBe(false);
+    expect(card.querySelector("[data-metric=\"coding\"]")).toBeNull();
+  });
+
   test("profile photos update without resetting activity or charts and removals use the fallback", () => {
     const photoUrl = `/api/public/activity/ada/photo.png?v=${"a".repeat(64)}`;
     const data = { ...sample, profile: { ...sample.profile, photoUrl } };
@@ -178,7 +216,7 @@ describe("public activity profile", () => {
       expect(overview.querySelector(".contribution-grid")).not.toBeNull();
     }
     const quiet = profileCard({ ...sample, tools: [], activity: { enabled: true, events: [] } }) as unknown as Element;
-    expect(quiet.textContent).toContain("No action counts yet.");
+    expect(quiet.textContent).toContain("No recorded tool actions yet.");
     expect(quiet.textContent).toContain("A quiet moment.");
     expect(profileCard({ ...sample, profile: { ...sample.profile, layout: "unknown" } }).dataset.profileLayout).toBe("studio");
   });

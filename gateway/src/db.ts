@@ -15,6 +15,7 @@ import { ensureAgentIdentitySchema } from "./agent-identity-schema";
 import { ensureWorkspaceAccessSchema } from "./workspace-access-schema";
 import { ensureShareRuleExpirySchema } from "./share-rule-expiry-schema";
 import { ensureTokenUsageSchema } from "./token-usage-schema";
+import { ensureCodingActivitySchema } from "./coding-activity-schema";
 import { ensureSiteAnalyticsSchema } from "./site-analytics-schema";
 import { ensureDeviceAuthSchema } from "./device-auth-schema";
 import { ensureShowcaseScopeSchema } from "./showcase-schema";
@@ -562,6 +563,7 @@ export async function migrate() {
   await ensureWorkspaceAccessSchema(sql);
   await ensureShareRuleExpirySchema(sql);
   await ensureTokenUsageSchema(sql);
+  await ensureCodingActivitySchema(sql);
   await ensureSiteAnalyticsSchema(sql);
   await ensureDeviceAuthSchema(sql);
   await ensureExecutionAttentionSchema(sql);
