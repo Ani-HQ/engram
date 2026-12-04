@@ -69,6 +69,7 @@ function database(initial: ShowcaseProfile | null = profile) {
     if (query.includes("WITH latest_reports")) return eventRows;
     if (query.includes("WITH authorized_product_connections")) return [];
     if (query.includes("FROM token_usage_sessions")) { tokenHook?.(); return [tokenRow]; }
+    if (query.includes("FROM coding_activity_daily")) return [];
     if (query.includes("WITH ledger")) { aggregateHook?.(); return [aggregate]; }
     throw new Error("Unexpected test query");
   }
@@ -417,7 +418,9 @@ describe("public activity projection", () => {
     expect(visible?.activity.events[0].service).toBe("github");
     for (const secret of ["secret-", "private-org", "private-repo", "private-agent", "pull/42"]) expect(JSON.stringify(visible)).not.toContain(secret);
     const query = store.calls.find(call => call.query.includes("WITH latest_reports"))!;
-    expect(query.values).toEqual([7, 7]);
+    expect(query.values).toEqual([7, 7, 7, 7]);
+    expect(query.query).toContain("payload_fingerprint");
+    expect(query.query).toContain("jevProcessing");
     expect(query.query).toContain("LIMIT 20");
     for (const field of ["summary", "task_title", "current_step", "detail", "run_id", "arg_summary"]) expect(query.query).not.toContain(field);
     expect(query.query).toContain("(harness IS NULL AND source_label IS NULL)");
@@ -445,7 +448,9 @@ describe("public activity projection", () => {
     expect(query.query).toContain("'list_actions', 'record_action', 'whoami'");
     expect(query.query).toContain("count(*) FILTER (WHERE tool = 'agent.task' AND status = 'completed') AS completed_tasks");
     expect(query.query).toContain("AT TIME ZONE 'UTC'");
-    expect(query.values.slice(0, 6)).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z", "2026-07-31T00:00:00.000Z", "2026-10-23T00:00:00.000Z"]);
+    expect(query.values.slice(0, 4)).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z"]);
+    expect(query.values).toContain("2026-07-31T00:00:00.000Z");
+    expect(query.values).toContain("2026-10-23T00:00:00.000Z");
     expect(query.query).toContain("row_number() OVER");
     expect(query.query).toContain("recorded_at >= bounds.recent_cutoff");
     expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900, workingProducts: [], workingUntil: null });
@@ -510,10 +515,11 @@ describe("public activity projection", () => {
   });
 
   test("uses only generic tool categories", () => {
-    const samples = { calendar: "google_calendar.update", email: "gmail.send", code: "github.create_pull_request", cloud: "cloud.deploy", files: "drive.write_file", browser: "browser.click", data: "postgres.query", memory: "remember", other: "private_custom_integration" };
+    const samples = { calendar: "google_calendar.update", email: "gmail.send", code: "github.create_pull_request", cloud: "cloud.deploy", files: "drive.write_file", browser: "browser.click", data: "postgres.query", memory: "remember", tasks: "agent.task", other: "private_custom_integration" };
     for (const [category, tool] of Object.entries(samples)) expect(showcaseCategory(tool)).toBe(category);
     expect(showcaseCategory("search")).toBe("memory");
     expect(showcaseCategory("web.search")).toBe("browser");
+    expect(publicActivitySnapshot(profile, { ...aggregate, tools: [{ category: "tasks", count: 2 }] }, now).tools).toEqual([{ category: "tasks", count: 2 }]);
   });
 
   test("rejects unsafe public paths without querying and hides unpublished and missing profiles equally", async () => {

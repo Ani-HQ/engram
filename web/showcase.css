@@ -41,16 +41,24 @@
 
 /* Cards */
 /* Live state and categories share the narrow column beside the 12-week chart. */
-.profile-main { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); grid-template-areas: "flex flex" "desk overview" "categories overview" "tokens tokens" "agents agents" "pins pins"; grid-template-rows: auto auto 1fr auto auto auto; gap: var(--ds-space-5); align-items: stretch; }
-.public-profile[data-profile-layout='field-notes'] .profile-main { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); grid-template-areas: "pins pins" "flex flex" "overview desk" "overview categories" "tokens tokens" "agents agents"; grid-template-rows: auto auto auto 1fr auto auto; }
+.profile-main { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); grid-template-areas: "flex flex" "desk overview" "categories categories" "tokens tokens" "agents agents" "pins pins"; grid-template-rows: auto auto auto auto auto auto; gap: var(--ds-space-5); align-items: stretch; }
+.public-profile[data-profile-layout='field-notes'] .profile-main { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); grid-template-areas: "pins pins" "flex flex" "overview desk" "categories categories" "tokens tokens" "agents agents"; grid-template-rows: auto auto auto auto auto auto; }
 /* Without token counts the token row is removed, not left as an empty gap. */
-.public-profile:has(.profile-tokens[hidden]) .profile-main { grid-template-areas: "flex flex" "desk overview" "categories overview" "agents agents" "pins pins"; grid-template-rows: auto auto 1fr auto auto; }
-.public-profile[data-profile-layout='field-notes']:has(.profile-tokens[hidden]) .profile-main { grid-template-areas: "pins pins" "flex flex" "overview desk" "overview categories" "agents agents"; grid-template-rows: auto auto auto 1fr auto; }
+.public-profile:has(.profile-tokens[hidden]) .profile-main { grid-template-areas: "flex flex" "desk overview" "categories categories" "agents agents" "pins pins"; grid-template-rows: auto auto auto auto auto; }
+.public-profile[data-profile-layout='field-notes']:has(.profile-tokens[hidden]) .profile-main { grid-template-areas: "pins pins" "flex flex" "overview desk" "categories categories" "agents agents"; grid-template-rows: auto auto auto auto auto; }
 .profile-main > * { min-width: 0; }
 .profile-desk { grid-area: desk; }
 .profile-overview { grid-area: overview; }
 .profile-highlights { grid-area: pins; }
-.profile-category-summary { grid-area: categories; }
+.profile-category-summary { grid-area: categories; container-type: inline-size; }
+.profile-tool-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ds-space-8); }
+.profile-tool-groups > .ds-activity-group { align-content: start; }
+.profile-tool-groups > .ds-activity-group + .ds-activity-group { margin-top: 0; padding-top: 0; padding-left: var(--ds-space-8); border-top: 0; border-left: 1px solid var(--ds-hairline); }
+.profile-tool-groups .ds-evidence-row { grid-template-columns: minmax(0, 1fr) auto; }
+@container (max-width: 600px) {
+  .profile-tool-groups { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .profile-tool-groups > .ds-activity-group + .ds-activity-group { margin-top: var(--ds-space-6); padding-top: var(--ds-space-6); padding-left: 0; border-left: 0; border-top: 1px solid var(--ds-hairline); }
+}
 .profile-agents { grid-area: agents; }
 .profile-agents[hidden], .profile-tokens[hidden] { display: none; }
 .profile-flex { grid-area: flex; }
@@ -108,6 +116,9 @@
 .profile-token-agents-empty[hidden] { display: none; }
 .profile-token-note { padding-top: var(--ds-space-5); color: var(--ds-muted); font-size: var(--ds-text-xs); line-height: 1.6; }
 .contributions .profile-section-heading { align-items: center; }
+.contributions .ds-activity-legend { margin-bottom: var(--ds-space-5); }
+.contribution-scale { margin-top: var(--ds-space-3); }
+.profile-coding-notes p { margin-top: var(--ds-space-3); }
 
 /* Right now */
 .profile-desk { display: flex; flex-direction: column; }
@@ -147,17 +158,7 @@ html[data-design-system] .public-profile .ds-focus-row { align-items: center; ga
 .contribution-grid { display: grid; grid-template-rows: repeat(7, auto); grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 1; min-width: 0; gap: 4px; }
 .contribution-explore { display: none; }
 /* One accent at four strengths, scaled to this profile's busiest day; counts stay in the labels. */
-html[data-design-system] .public-profile .contribution-cell { display: block; min-height: 0; height: auto; aspect-ratio: 1; min-width: 0; padding: 0; border: 0; border-radius: 3px; box-shadow: none; background: var(--ds-paper); transition: transform var(--ds-duration-fast) var(--ds-ease-out); }
-html[data-design-system] .public-profile .contribution-cell.level-1 { background: color-mix(in srgb, var(--ds-accent) 30%, var(--ds-paper)); }
-html[data-design-system] .public-profile .contribution-cell.level-2 { background: color-mix(in srgb, var(--ds-accent) 52%, var(--ds-paper)); }
-html[data-design-system] .public-profile .contribution-cell.level-3 { background: color-mix(in srgb, var(--ds-accent) 76%, var(--ds-paper)); }
-html[data-design-system] .public-profile .contribution-cell.level-4 { background: var(--ds-accent); box-shadow: 0 0 10px -2px var(--ds-glow); }
-.contribution-grid[data-selected-date] .contribution-cell[tabindex='0'] { outline: 2px solid var(--ds-ink); outline-offset: 1px; }
 .contribution-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--ds-space-3); margin-top: var(--ds-space-4); font-size: var(--ds-text-sm); color: var(--ds-muted); min-height: 15px; }
-.contribution-legend { display: flex; align-items: center; gap: 3px; white-space: nowrap; font-size: var(--ds-text-xs); }
-.contribution-legend > :first-child { margin-right: var(--ds-space-1); }
-.contribution-legend > :last-child { margin-left: var(--ds-space-1); }
-html[data-design-system] .public-profile .contribution-legend .contribution-cell { display: inline-block; width: 11px; height: 11px; aspect-ratio: auto; box-shadow: none; }
 
 /* Pinned work */
 .profile-highlights { padding: 0; }
@@ -180,14 +181,9 @@ html[data-design-system] .public-profile .ds-highlight-actions { margin-top: aut
 .profile-highlight-link:hover::after { transform: translate(2px, -2px); }
 .public-profile[data-profile-layout='studio'] .profile-highlights[data-empty='true'] { display: none; }
 
-/* Where the work goes */
-.profile-category-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-5); }
-.profile-category { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--ds-space-1) var(--ds-space-3); padding: 0; }
-.profile-category > strong { font-size: var(--ds-text-xl); font-weight: 600; font-variant-numeric: tabular-nums; }
-.profile-category > span:not([class]) { grid-column: 1 / -1; grid-row: 2; color: var(--ds-muted); font-size: var(--ds-text-sm); }
-.profile-category-share { grid-column: 2; grid-row: 1; color: var(--ds-muted); font-size: var(--ds-text-sm); font-variant-numeric: tabular-nums; }
-.profile-category-bar { grid-column: 1 / -1; grid-row: 3; display: block; height: 6px; margin-top: var(--ds-space-2); border-radius: 999px; background: var(--ds-paper); overflow: hidden; }
-.profile-category-fill { display: block; width: var(--share, 0%); height: 100%; border-radius: inherit; background: var(--ds-accent); }
+/* Recorded tool actions */
+.profile-coding .profile-section-heading { margin-bottom: 0; }
+.public-profile .profile-category-note { margin-top: var(--ds-space-5); }
 /* Agent crew: one tile per product, the agent count is the headline. */
 .profile-agent-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--ds-space-3); margin: 0; padding: 0; list-style: none; }
 .profile-agent { display: flex; align-items: center; gap: var(--ds-space-3); min-width: 0; padding: var(--ds-space-3) var(--ds-space-4); background: var(--ds-paper); border-radius: var(--ds-radius-card); }
@@ -312,7 +308,6 @@ html[data-design-system] :is(.public-profile, .profile-photo-editor) .ds-profile
 .showcase-controls .share-link-row code { flex: 1 1 0; min-width: 0; }
 .showcase-controls .share-links pre { max-width: 100%; overflow: auto; }
 @media (hover: hover) and (pointer: fine) {
-  html[data-design-system] .public-profile .contribution-grid .contribution-cell:hover { outline: 1px solid var(--ds-ink); outline-offset: 1px; transform: scale(1.15); }
 }
 @media (max-width: 900px) {
   .public-profile .profile-main, .public-profile[data-profile-layout] .profile-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: none; grid-template-rows: none; }

@@ -28,6 +28,14 @@ const SUPPORTED_HARNESSES = ['claude', 'codex', 'cursor', 'vscode', 'windsurf'];
 function dispatch() {
   const [subcommand, ...args] = process.argv.slice(2);
 
+  if (subcommand === 'coding-activity') {
+    require('./coding-activity').runCodingActivityCli(args).then(code => { process.exitCode = code; }).catch(() => {
+      console.error('Coding activity setup or scan failed. Check local access and existing Engram bindings; no transcript content was sent.');
+      process.exitCode = 1;
+    });
+    return;
+  }
+
   if (subcommand === 'approvals') {
     require('./approvals').runApprovalsCli(args).then(code => { process.exitCode = code; }).catch(() => {
       // Native and relay exceptions can contain credentials or command inputs.
@@ -146,6 +154,8 @@ Usage:
   engram-mcp upgrade [harness] [--project <directory>] [--skill-scope project|user] [--host <url>]
   engram-mcp doctor [harness] [--host <url>] [--token-stdin]
   engram-mcp memory --help
+  engram-mcp coding-activity --help
+  engram-mcp coding-activity collector install|status|uninstall
   engram-mcp approvals --help
   engram-mcp connect [harness] [--host <url>] [--token <token>]
   engram-mcp connect --list

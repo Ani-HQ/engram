@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { loadingState, logoList, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText } from './design-system.js';
+import { contributionBands, loadingState, logoList, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText } from './design-system.js';
 
 class Element {
   attrs: Record<string, string> = {};
@@ -37,6 +37,36 @@ describe('borderless product lists', () => {
     const named = logoList([{ label: 'Plain product', mark: new Element('svg') }]) as Element;
     expect(named.children[0].children[1].attrs.class).toBe('ds-logo-list-name');
     expect((logoList() as Element).children).toHaveLength(0);
+  });
+});
+
+describe('one-day activity bands', () => {
+  test('keeps source order and supplied levels without adding a unit or focus stop', () => {
+    const bands = contributionBands([{ series: 'tokens', level: 1 }, { series: 'coding', level: 4 }, { series: 'engram', level: 2 }]) as Element;
+    expect(bands.attrs).toEqual({ class: 'ds-activity-bands', 'aria-hidden': 'true' });
+    expect(bands.children.map(row => row.attrs['data-series'])).toEqual(['coding', 'engram', 'tokens']);
+    expect(bands.children.map(row => row.attrs['data-level'])).toEqual(['4', '2', '1']);
+    expect(all(bands).some(row => row.tag !== 'span' || row.attrs.tabindex || row.attrs.role)).toBe(false);
+    expect(bands.textContent).toBe('');
+  });
+
+  test('distinguishes unavailable from zero and removes omitted sources', () => {
+    const bands = contributionBands([{ series: 'coding', level: null }, { series: 'engram', level: 0 }]) as Element;
+    expect(bands.children).toHaveLength(2);
+    expect(bands.children[0].attrs['data-unavailable']).toBe('true');
+    expect(bands.children[0].attrs['data-level']).toBeUndefined();
+    expect(bands.children[1].attrs['data-level']).toBe('0');
+    expect(bands.children[1].attrs['data-unavailable']).toBeUndefined();
+    expect(bands.children.some(row => row.attrs['data-series'] === 'tokens')).toBe(false);
+  });
+
+  test('accepts only closed source and level values as DOM attributes', () => {
+    const bands = contributionBands([{ series: '<script>private</script>', level: 4 }, { series: 'coding', level: 100 }, { series: 'coding', level: 0 }, { series: 'engram', level: -3 }, { series: 'tokens', level: 'url(secret)' }]) as Element;
+    expect(bands.children).toHaveLength(3);
+    expect(bands.children.map(row => row.attrs['data-level'])).toEqual(['4', '0', undefined]);
+    expect(bands.children[2].attrs['data-unavailable']).toBe('true');
+    expect(JSON.stringify(all(bands).map(row => row.attrs))).not.toContain('secret');
+    expect((contributionBands(null) as Element).children).toHaveLength(0);
   });
 });
 

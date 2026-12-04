@@ -3,8 +3,9 @@
 
 :root {
   color-scheme: dark;
-  /* Core palette. New work uses only these: canvas, one surface, text, muted
-     text, one accent (with its text), the control boundary and functional states. */
+  /* Core palette: canvas, one surface, text, muted text, one accent (with its
+     text), the control boundary and functional states. Categorical data uses
+     the named activity-source palette below. */
   --ds-paper: #111313;
   --ds-surface: #181b1a;
   --ds-ink: #ededed;
@@ -46,6 +47,12 @@
   --ds-chart-2: #34694d;
   --ds-chart-3: #4e9b73;
   --ds-chart-4: #77d9ad;
+  /* Categorical activity colors: hue identifies the series, not its unit or
+     success. Each series supplies its own independent intensity scale. */
+  --ds-activity-coding: var(--ds-accent);
+  --ds-activity-engram: #9fc7e8;
+  --ds-activity-tokens: #edc686;
+  --ds-activity-radius: 3px;
   --ds-avatar-1: #77d9ad;
   --ds-avatar-2: #9fc7e8;
   --ds-avatar-3: #dec39e;
@@ -501,7 +508,32 @@ html[data-design-system] .ds-tab { position: relative; flex: 0 0 auto; display: 
 html[data-design-system] .ds-tab:hover:not(:disabled) { color: var(--ds-ink); background: transparent; border-color: transparent; }
 html[data-design-system] .ds-tabs .ds-tab:is([aria-selected='true'], [aria-current='page']) { color: var(--ds-ink); border-bottom-color: var(--ds-accent); }
 html[data-design-system] .ds-tab:focus-visible { outline-offset: -3px; }
-/* Data display: column chart, bar list and table (design-system.js). Static; real counts only. */
+/* Data display: activity bands, column chart, bar list and table. Real counts only. */
+html[data-design-system] body button.ds-activity-cell { display: block; width: 100%; min-width: 0; min-height: 0; height: auto; aspect-ratio: 1; padding: 0; border: 0; border-radius: var(--ds-activity-radius); background: var(--ds-paper); box-shadow: none; transform: none; transition: none; overflow: hidden; }
+.ds-activity-bands { display: flex; flex-direction: column; gap: 1px; width: 100%; height: 100%; overflow: hidden; border-radius: inherit; }
+.ds-activity-band { display: block; flex: 1 1 0; min-height: 0; background: var(--ds-paper); }
+:is(.ds-activity-band, .ds-activity-key)[data-series='coding'] { --ds-activity-tone: var(--ds-activity-coding); }
+:is(.ds-activity-band, .ds-activity-key)[data-series='engram'] { --ds-activity-tone: var(--ds-activity-engram); }
+:is(.ds-activity-band, .ds-activity-key)[data-series='tokens'] { --ds-activity-tone: var(--ds-activity-tokens); }
+.ds-activity-band[data-level='1'] { background: color-mix(in srgb, var(--ds-activity-tone) 30%, var(--ds-paper)); }
+.ds-activity-band[data-level='2'] { background: color-mix(in srgb, var(--ds-activity-tone) 52%, var(--ds-paper)); }
+.ds-activity-band[data-level='3'] { background: color-mix(in srgb, var(--ds-activity-tone) 76%, var(--ds-paper)); }
+.ds-activity-band[data-level='4'] { background: var(--ds-activity-tone); }
+.ds-activity-band[data-unavailable='true'] { border: 1px dashed var(--ds-hairline-strong); background: transparent; }
+html[data-design-system] body button.ds-activity-cell:hover { outline: 1px solid var(--ds-muted); outline-offset: 1px; }
+html[data-design-system] body button.ds-activity-cell:focus-visible, html[data-design-system] body button.ds-activity-cell[aria-pressed='true'] { outline: 2px solid var(--ds-ink); outline-offset: 2px; }
+html[data-design-system] body button.ds-activity-cell:disabled { cursor: default; outline: none; opacity: .5; }
+.ds-activity-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2) var(--ds-space-4); margin: 0; padding: 0; list-style: none; color: var(--ds-muted); font-size: var(--ds-text-xs); }
+.ds-activity-key { display: inline-flex; align-items: center; gap: var(--ds-space-2); min-width: 0; }
+.ds-activity-key::before { content: ''; display: block; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 2px; background: var(--ds-activity-tone); }
+.ds-activity-group { display: grid; gap: var(--ds-space-4); width: 100%; min-width: 0; }
+.ds-activity-group + .ds-activity-group { margin-top: var(--ds-space-6); padding-top: var(--ds-space-6); border-top: 1px solid var(--ds-hairline); }
+.ds-activity-group-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--ds-space-2) var(--ds-space-4); }
+.ds-activity-group-head > :first-child { flex: 1 1 140px; min-width: 0; }
+.ds-activity-group-head :is(h3, h4) { margin: 0; font-size: var(--ds-text-base); font-weight: 500; line-height: 1.5; }
+.ds-activity-group-source { display: block; margin-top: var(--ds-space-1); color: var(--ds-muted); font-size: var(--ds-text-xs); line-height: 1.6; }
+.ds-activity-group-count { display: block; max-width: 100%; margin-left: auto; color: var(--ds-ink); font-size: clamp(var(--ds-text-xl), 4vw, var(--ds-text-2xl)); font-weight: 550; font-variant-numeric: tabular-nums; line-height: 1.15; overflow-wrap: anywhere; }
+@media (forced-colors: active) { .ds-activity-band[data-level]:not([data-level='0']) { background: Highlight; forced-color-adjust: none; } .ds-activity-band[data-unavailable='true'] { border-color: CanvasText; } .ds-activity-bands { border: 1px solid CanvasText; } .ds-activity-key::before { background: CanvasText; } }
 .ds-metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--ds-space-3); }
 .ds-column-chart { margin: 0; min-width: 0; }
 .ds-column-chart-columns { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(2px, 1fr); align-items: end; gap: 2px; height: 160px; margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--ds-hairline); }
@@ -692,6 +724,8 @@ html[data-design-system] .ds-week-button:focus-visible { outline-offset: -2px; }
 .ds-gallery-chart-swatch[data-level="2"] { background: var(--ds-chart-2); }
 .ds-gallery-chart-swatch[data-level="3"] { background: var(--ds-chart-3); }
 .ds-gallery-chart-swatch[data-level="4"] { background: var(--ds-chart-4); }
+.ds-gallery-activity-days { display: grid; grid-template-columns: repeat(5, minmax(24px, 1fr)); gap: var(--ds-space-2); width: min(100%, 260px); }
+.ds-gallery-activity-days + .ds-activity-legend { margin-top: var(--ds-space-4); }
 .ds-gallery-highlight-slot { min-width: 0; min-height: 420px; }
 .ds-gallery-week-example { margin-top: var(--ds-space-6); }
 .ds-gallery-week-example .ds-hint { margin-top: var(--ds-space-4); }

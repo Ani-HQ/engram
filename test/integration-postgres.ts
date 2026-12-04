@@ -20,6 +20,8 @@ import { PROFILE_PHOTO_SCHEMA_VERSION, PROFILE_PRESENTATION_SCHEMA_VERSION } fro
 import { MEMORY_USAGE_SCHEMA_VERSION } from "../gateway/src/memory-usage-schema";
 import { CONNECTION_CLIENT_SCHEMA_VERSION } from "../gateway/src/connection-client-schema";
 import { TOKEN_USAGE_SCHEMA_VERSION } from "../gateway/src/token-usage-schema";
+import { showcaseCategory, showcaseCategorySql } from "../gateway/src/showcase-categories";
+import { showcaseCategoryCases } from "./fixtures/showcase-categories";
 
 const template = process.env.ENGRAM_TEST_DB_URL_TEMPLATE;
 if (!template) throw new Error("Set ENGRAM_TEST_DB_URL_TEMPLATE to a disposable local PostgreSQL test cluster");
@@ -307,6 +309,13 @@ try {
   equal(publicA.stats, { totalActions: 4, completedActions: 3, failedActions: 1, runningActions: 0, activeAgents: 2, activeDays: 1, completedTasks: 0 }, "Public totals aggregate only tenant A's actions");
   equal(publicB.stats.totalActions, 3, "Public tenant B totals stay separate");
   equal(publicA.tools, [{ category: "memory", count: 2 }, { category: "code", count: 1 }, { category: "email", count: 1 }], "Public categories execute in PostgreSQL and reveal generic tool groups only");
+  const classifiedTools = await sql`SELECT tool, ${showcaseCategorySql(sql)} AS category
+    FROM unnest(${showcaseCategoryCases.map(([tool]) => tool)}::text[]) WITH ORDINALITY AS reported_tools(tool, tool_order)
+    ORDER BY tool_order`;
+  equal(classifiedTools.map(row => [row.tool, row.category]), showcaseCategoryCases,
+    "PostgreSQL classifies native coding tools, namespaced Engram calls and task handoffs using the shared rules");
+  equal(classifiedTools.map(row => row.category), showcaseCategoryCases.map(([tool]) => showcaseCategory(tool)),
+    "The public SQL projection and JavaScript category helper remain identical");
   equal(publicA.daily.length, 84, "Public activity projects exactly 12 weeks of daily totals");
   for (const sensitive of ["A-only", "B-only", "private-a", "private-b", "same-agent", "audit-a", "audit-b", "a-only-run"]) {
     check(!JSON.stringify(publicA).includes(sensitive) && !JSON.stringify(publicB).includes(sensitive), "Public aggregates exclude private content and agent identities");
@@ -506,6 +515,8 @@ try {
   checks += await checkMemoryUsage(sql);
   const { checkTokenUsage } = await import("./integration-token-usage");
   checks += await checkTokenUsage(sql);
+  const { checkCodingActivity } = await import("./integration-coding-activity");
+  checks += await checkCodingActivity(sql);
   const { checkProfileSources } = await import("./integration-profile-sources");
   checks += await checkProfileSources(sql);
   const { checkConnectionLifecycle } = await import("./integration-connection-lifecycle");

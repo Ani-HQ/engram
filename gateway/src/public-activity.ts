@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import type postgres from "postgres";
 import { resourceService, RESOURCE_SERVICES } from "../../web/resource-model.js";
 import { canonicalAgentProduct } from "../../web/agent-product.js";
+import { publicTaskSummaries } from "./public-task-summary";
 
 export interface PublicActivityEvent {
   id: string;
@@ -10,6 +11,8 @@ export interface PublicActivityEvent {
   action: string;
   /** Fixed operation context, never a summary or other source-written text. */
   description: string;
+  /** Jev chose a supported generic context; public prose remains fixed copy. */
+  summarySource?: "jev";
   status: "running" | "completed" | "failed" | "stale";
   evidence: "observed" | "reported";
   updatedAt: string;
@@ -138,7 +141,8 @@ export function publicActivityEvents(rows: unknown, { enabled, scope, key, now =
     const publicId = createHmac("sha256", key).update(JSON.stringify(["engram-public-activity-v1", scope, row.evidence, identity, actionKey ? "action" : "event", actionKey || id])).digest("hex").slice(0, 32);
     const action = template ? template[status === "stale" ? "running" : status] : ACTIONS[publicService] || ACTIONS.other;
     const description = template?.description || (template ? "The operation is shown without private resource names or contents." : "An activity update. Operation details and private resources are not shared.");
-    events.push({ id: publicId, agent: { product, label: PRODUCTS[product] }, service: Object.hasOwn(ACTIONS, publicService) ? publicService : "other", action, description, status, evidence: row.evidence as "observed" | "reported", updatedAt: timestamp.toISOString() });
+    const summary = status === "running" ? publicTaskSummaries.forEvent(row, now) : null;
+    events.push({ id: publicId, agent: { product, label: PRODUCTS[product] }, service: Object.hasOwn(ACTIONS, publicService) ? publicService : "other", action, description, ...summary, status, evidence: row.evidence as "observed" | "reported", updatedAt: timestamp.toISOString() });
   }
   const unique = new Map<string, PublicActivityEvent>();
   for (const event of events.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))) if (!unique.has(event.id)) unique.set(event.id, event);
@@ -151,7 +155,7 @@ export function publicActivityLedger(db: postgres.Sql, orgId: number, agents?: s
   const observedScope = agents ? db`AND audit_log.token_name = ANY(${agents}::text[])` : db``;
   return db`
     WITH latest_reports AS (
-      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at,
+      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, payload_fingerprint,
         first_value(harness) OVER (
           PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
           ORDER BY (harness IS NULL AND source_label IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
@@ -162,19 +166,22 @@ export function publicActivityLedger(db: postgres.Sql, orgId: number, agents?: s
         ) AS action_version
       FROM action_events WHERE org_id = ${orgId} ${reportedScope}
     ), report_events AS (
-      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, effective_harness AS harness
+      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, effective_harness AS harness, payload_fingerprint
       FROM latest_reports WHERE action_version = 1 AND tool NOT IN ('list_actions', 'record_action', 'whoami')
       ORDER BY recorded_at DESC, id DESC LIMIT 20
     ), observed_events AS (
       SELECT 'audit:' || audit_log.id::text, token_name, NULL, tool,
         CASE WHEN slug IS NOT NULL THEN 'engram://' || slug ELSE NULL END,
-        CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, 'observed', ts, registered_source.harness
+        CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, 'observed', ts, registered_source.harness, NULL
       FROM audit_log LEFT JOIN tokens registered_source
         ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
       WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')
       ORDER BY audit_log.ts DESC, audit_log.id DESC LIMIT 20
     ), events AS (
       SELECT * FROM report_events UNION ALL SELECT * FROM observed_events
-    ) SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, harness
+    ) SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, harness, payload_fingerprint,
+      ${orgId}::integer AS org_id,
+      EXISTS (SELECT 1 FROM orgs o JOIN workspace_jev_settings j ON j.org_id = o.id
+        WHERE o.id = ${orgId} AND o.policies->>'jevProcessing' = 'true' AND j.enabled) AS public_context_allowed
       FROM events ORDER BY recorded_at DESC, id DESC LIMIT 20`;
 }
