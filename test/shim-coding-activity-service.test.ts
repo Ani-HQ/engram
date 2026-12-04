@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const service = require('../shim/coding-activity-service.js');
+const GUI_UID = 501;
 let root: string, home: string, source: string, node: string, commands: string[][], loaded: boolean, disabled: boolean, bootstrapFailure: boolean;
 beforeEach(() => {
   root = realpathSync(mkdtempSync(path.join(tmpdir(), 'engram-collector-service-')));
@@ -16,7 +17,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 function dependencies(extra: any = {}) {
-  return { platform: 'darwin', home, source, nodePath: node, environment: {}, launchctl(args: string[]) {
+  return { platform: 'darwin', home, source, nodePath: node, getuid: () => GUI_UID, environment: {}, launchctl(args: string[]) {
     commands.push(args);
     if (args[0] === 'print') {
       let record: any;
@@ -46,8 +47,26 @@ describe('opt-in macOS count collector', () => {
     expect(text).not.toContain('ProcessType'); expect(text).not.toContain('LowPriorityIO');
     expect(text.match(/<string>\/dev\/null<\/string>/g)).toHaveLength(2);
     for (const forbidden of ['KeepAlive', 'SECRET', 'ENGRAM_TOKEN', 'ENGRAM_HOST', '<string>/bin/sh</string>', 'memory', 'hook']) expect(text).not.toContain(forbidden);
-    for (const file of [plist(), manifest(), record.entrypoint]) expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(commands.filter(args => args[0] === 'bootstrap')).toEqual([['bootstrap', `gui/${process.getuid!()}`, plist()]]);
+    for (const file of [plist(), manifest(), record.entrypoint]) {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(file).uid).toBe(process.getuid!());
+    }
+    expect(commands.filter(args => args[0] === 'bootstrap')).toEqual([['bootstrap', `gui/${GUI_UID}`, plist()]]);
+  });
+
+  test('default identity rejects root and an injected GUI identity still rejects a foreign UID', () => {
+    const actual = spyOn(process, 'getuid').mockReturnValue(0);
+    try { expect(() => service.internals.context(dependencies({ getuid: undefined }))).toThrow(); }
+    finally { actual.mockRestore(); }
+    expect(() => service.internals.context(dependencies({ uid: GUI_UID + 1 }))).toThrow();
+    expect(commands).toEqual([]);
+  });
+
+  test('logical GUI identity does not replace the real private file owner', () => {
+    const actualUid = process.getuid!(), logicalUid = actualUid + 1;
+    service.installService(dependencies({ getuid: () => logicalUid }));
+    expect(commands.filter(args => args[0] === 'bootstrap')).toEqual([['bootstrap', `gui/${logicalUid}`, plist()]]);
+    for (const file of [plist(), manifest(), installed().entrypoint]) expect(statSync(file).uid).toBe(actualUid);
   });
 
   test('keeps existing unrelated LaunchAgents, bindings, and native hooks unchanged', () => {
@@ -164,7 +183,7 @@ describe('opt-in macOS count collector', () => {
     service.installService(dependencies()); const runtime = installed().entrypoint; commands.length = 0;
     expect(service.uninstallService(dependencies())).toMatchObject({ installed: false, loaded: false });
     expect(existsSync(plist())).toBe(false); expect(existsSync(manifest())).toBe(false); expect(existsSync(runtime)).toBe(true);
-    expect(commands.filter(args => args[0] === 'bootout')).toEqual([['bootout', `gui/${process.getuid!()}/${service.LABEL}`]]);
+    expect(commands.filter(args => args[0] === 'bootout')).toEqual([['bootout', `gui/${GUI_UID}/${service.LABEL}`]]);
     expect(service.uninstallService(dependencies()).installed).toBe(false);
   });
 

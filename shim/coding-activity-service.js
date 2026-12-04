@@ -24,8 +24,11 @@ function context(dependencies = {}) {
   const home = fs.realpathSync(dependencies.home || process.env.HOME || os.homedir());
   if (/[\r\n\0]/.test(home)) fail();
   helpers.noLinks(home);
-  const uid = dependencies.uid ?? process.getuid?.();
-  if (!Number.isSafeInteger(uid) || uid < 1 || (process.getuid && uid !== process.getuid())) fail();
+  // The logical GUI user is injectable alongside the platform and launchctl
+  // adapters. Private file ownership always uses the real process UID below.
+  const currentUid = dependencies.getuid ? dependencies.getuid() : process.getuid?.();
+  const uid = dependencies.uid ?? currentUid;
+  if (!Number.isSafeInteger(uid) || uid < 1 || (currentUid !== undefined && uid !== currentUid)) fail();
   const environment = { HOME: home };
   const selected = dependencies.environment || process.env;
   for (const key of ['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME']) {
