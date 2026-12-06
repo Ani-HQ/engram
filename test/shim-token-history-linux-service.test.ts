@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 const service = require('../shim/token-history-linux-service.js');
 const wrapper = require('../shim/token-history-service.js');
 let root: string, home: string, source: string, node: string, envBinary: string, commands: string[][], enabled: boolean, active: boolean, running: boolean, loaded: boolean, foreign: boolean, dropIn: boolean, masked: boolean;
@@ -56,12 +57,28 @@ describe('private Linux user-systemd token collector', () => {
     const saved = record(), text = readFileSync(svc(), 'utf8'), timerText = readFileSync(timer(), 'utf8');
     expect(saved.environment).toEqual({ HOME: home, PATH: root });
     expect(saved.entrypoint).toMatch(/runtimes\/0\.0\.1-[a-f0-9]{20}\/token-history-worker\.js$/);
+    expect(text.match(/^WorkingDirectory=.*$/gm)).toEqual(['WorkingDirectory=~']);
+    expect(text).not.toContain('WorkingDirectory="');
     expect(text).toContain('Type=oneshot'); expect(text).toContain('SuccessExitStatus=75'); expect(text).toContain('TimeoutStartSec=50'); expect(text).toContain('StandardOutput=null'); expect(text).toContain('StandardError=null');
     expect(text).toContain(`ExecStart="${envBinary}" "-i"`); expect(text).toContain('home with $$ and %% safe');
     expect(timerText).toContain('OnActiveSec=15s'); expect(timerText).toContain('OnUnitActiveSec=60s'); expect(timerText).toContain('WantedBy=timers.target');
     for (const forbidden of ['SECRET', '--require PRIVATE', 'ENGRAM_TOKEN', '/bin/sh', 'enable-linger']) expect(text).not.toContain(forbidden);
     for (const file of [svc(), timer(), manifest(), saved.entrypoint]) { expect(statSync(file).mode & 0o777).toBe(0o600); expect(statSync(file).uid).toBe(process.getuid!()); }
     expect(commands.filter(args => args[0] === 'enable')).toEqual([['enable', '--now', service.TIMER]]);
+  });
+
+  test.skipIf(process.platform !== 'linux' || spawnSync('systemd-analyze', ['--version'], { encoding: 'utf8' }).status !== 0)('native systemd parser accepts generated service and rejects the former quoted WorkingDirectory grammar', () => {
+    const value = { envBinary, node, entrypoint: path.join(source, 'token-history-worker.js'), environment: { HOME: home, PATH: root } };
+    const good = path.join(root, 'collector-good.service'), bad = path.join(root, 'collector-bad.service');
+    writeFileSync(good, service.internals.serviceText(value), { mode: 0o600 });
+    writeFileSync(bad, service.internals.serviceText(value).replace('WorkingDirectory=~', `WorkingDirectory="${home}"`), { mode: 0o600 });
+    const runtime = path.join(root, 'runtime'); mkdirSync(runtime, { mode: 0o700 });
+    const env = { ...process.env, HOME: home, XDG_RUNTIME_DIR: runtime };
+    const goodResult = spawnSync('systemd-analyze', ['--user', 'verify', '--man=no', good], { encoding: 'utf8', env, timeout: 10000, maxBuffer: 65536 });
+    expect(goodResult.status).toBe(0);
+    const badResult = spawnSync('systemd-analyze', ['--user', 'verify', '--man=no', bad], { encoding: 'utf8', env, timeout: 10000, maxBuffer: 65536 });
+    expect(badResult.status).not.toBe(0);
+    expect(badResult.stderr).toMatch(/WorkingDirectory.*absolute|absolute.*WorkingDirectory/s);
   });
 
   test('idempotent install keeps runtime inode and never restarts an existing timer', () => {

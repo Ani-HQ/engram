@@ -97,9 +97,12 @@ function context(dependencies = {}) {
   const systemctl = args => { const result = call(args); if (!result || result.error || !Number.isInteger(result.status)) fail(); return result; };
   return { home, uid, node, envBinary, root, dataHome, unitRoot, service, timer, manifest, environment, systemctl, dependencies };
 }
+// WorkingDirectory accepts the native unquoted ~ token for the user manager.
+// Unlike ExecStart argv, its path parser does not remove surrounding quotes.
+// https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#WorkingDirectory=
 function serviceText(value) {
   const argv = [value.envBinary, '-i', ...Object.entries(value.environment).sort(([a], [b]) => a.localeCompare(b)).map(([key, v]) => `${key}=${v}`), value.node, value.entrypoint];
-  return `[Unit]\nDescription=Engram token usage collector\n\n[Service]\nType=oneshot\nExecStart=${argv.map(quote).join(' ')}\nWorkingDirectory=${valueQuote(value.environment.HOME)}\nUnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH BUN_OPTIONS PYTHONPATH PYTHONHOME\nStandardOutput=null\nStandardError=null\nTimeoutStartSec=50\nKillMode=control-group\nUMask=0077\nSuccessExitStatus=75\n`;
+  return `[Unit]\nDescription=Engram token usage collector\n\n[Service]\nType=oneshot\nExecStart=${argv.map(quote).join(' ')}\nWorkingDirectory=~\nUnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH BUN_OPTIONS PYTHONPATH PYTHONHOME\nStandardOutput=null\nStandardError=null\nTimeoutStartSec=50\nKillMode=control-group\nUMask=0077\nSuccessExitStatus=75\n`;
 }
 function timerText() {
   return `[Unit]\nDescription=Collect Engram token usage every minute\n\n[Timer]\nOnActiveSec=15s\nOnUnitActiveSec=60s\nAccuracySec=1s\nRandomizedDelaySec=0\nUnit=${SERVICE}\n\n[Install]\nWantedBy=timers.target\n`;
