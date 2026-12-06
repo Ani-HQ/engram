@@ -10,9 +10,16 @@ const { openOwned } = require('./token-history-readers');
 
 const HEADERS = {
   Date: 'date', 'Input (w/ Cache Write)': 'cacheWrite', 'Input (w/o Cache Write)': 'input',
-  'Cache Read': 'cacheRead', Output: 'output', 'Total Tokens': 'total',
+  'Cache Read': 'cacheRead', Output: 'output', 'Total Tokens': 'total', Product: 'product',
 };
-const REQUIRED = Object.values(HEADERS);
+const REQUIRED = ['date', 'cacheWrite', 'input', 'cacheRead', 'output', 'total'];
+const COLUMNS = Object.values(HEADERS);
+// The account Usage page can contain several products. Only an explicit
+// Cursor label is attributable here; recognized other labels are excluded,
+// and unknown/ambiguous labels remain unavailable instead of guessing.
+const PRODUCT_LABELS = ['cursor', 'grokbot', 'grok-bot', 'grok bot', 'grok', 'grokapi', 'grok-api', 'grok api'];
+const headerPrefix = value => Object.keys(HEADERS).some(header => header === 'Product' ? header.toLowerCase().startsWith(value.toLowerCase()) : header.startsWith(value));
+const headerKey = value => typeof value === 'string' && /^product$/i.test(value) ? 'product' : HEADERS[value];
 const COUNTERS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const LIMIT = 1e12, MAX_COLUMNS = 256, MAX_ROW_BYTES = 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
@@ -52,7 +59,7 @@ function recordMax(state, day, counts) {
   for (const key of COUNTERS) state.totals[key] += growth[key];
   state.hasUsage = true;
 }
-function fieldKind(s) { return REQUIRED.find(key => s.columns[key] === s.column) || null; }
+function fieldKind(s) { return COLUMNS.find(key => s.columns[key] === s.column) || null; }
 function restoreScanner(value, now) {
   if (!value || typeof value !== 'object' || !Number.isSafeInteger(value.column) || value.column < 0 || value.column > MAX_COLUMNS) return null;
   const s = scanner();
@@ -60,13 +67,13 @@ function restoreScanner(value, now) {
   s.column = value.column;
   s.rowBytes = Number.isSafeInteger(value.rowBytes) && value.rowBytes >= 0 ? Math.min(value.rowBytes, MAX_ROW_BYTES + 1) : 0;
   s.bom = Number.isInteger(value.bom) && value.bom >= 0 && value.bom <= 3 ? value.bom : 0;
-  for (const key of REQUIRED) if (Number.isSafeInteger(value.columns?.[key]) && value.columns[key] >= 0 && value.columns[key] < MAX_COLUMNS) s.columns[key] = value.columns[key];
-  if (!s.header && (REQUIRED.some(key => s.columns[key] === undefined) || new Set(Object.values(s.columns)).size !== REQUIRED.length)) return null;
+  for (const key of COLUMNS) if (Number.isSafeInteger(value.columns?.[key]) && value.columns[key] >= 0 && value.columns[key] < MAX_COLUMNS) s.columns[key] = value.columns[key];
+  if (!s.header && (REQUIRED.some(key => s.columns[key] === undefined) || new Set(Object.values(s.columns)).size !== Object.keys(s.columns).length)) return null;
   const kind = fieldKind(s), field = value.field;
-  s.field = typeof field === 'string' && (s.header ? Object.keys(HEADERS).some(header => header.startsWith(field)) : kind === 'date' ? /^[0-9TZ:.-]{0,40}$/.test(field) : kind && /^\d{0,13}$/.test(field)) ? field : null;
-  for (const key of REQUIRED) {
+  s.field = typeof field === 'string' && (s.header ? headerPrefix(field) : kind === 'product' ? PRODUCT_LABELS.some(label => label.startsWith(field)) : kind === 'date' ? /^[0-9TZ:.-]{0,40}$/.test(field) : kind && /^\d{0,13}$/.test(field)) ? field : null;
+  for (const key of COLUMNS) {
     const v = value.rowValues?.[key];
-    if (key === 'date' ? validDay(v, now) : validCount(v)) s.rowValues[key] = v;
+    if (key === 'product' ? ['cursor', 'excluded'].includes(v) : key === 'date' ? validDay(v, now) : validCount(v)) s.rowValues[key] = v;
   }
   return s;
 }
@@ -97,20 +104,26 @@ function result(state, bytes = 0) {
 function appendCharacter(s, byte) {
   if (s.field === null) return;
   const char = String.fromCharCode(byte), next = s.field + char;
-  if (s.header) { s.field = Object.keys(HEADERS).some(header => header.startsWith(next)) ? next : null; return; }
+  if (s.header) { s.field = headerPrefix(next) ? next : null; return; }
   const kind = fieldKind(s);
   if (!kind) { s.field = null; return; }
+  if (kind === 'product') {
+    const label = next.toLowerCase();
+    if (!PRODUCT_LABELS.some(value => value.startsWith(label))) { s.invalidField = true; s.field = null; }
+    else s.field = label;
+    return;
+  }
   if (kind === 'date' ? !/^[0-9TZ:.-]{1,40}$/.test(next) : !/^\d{1,13}$/.test(next)) { s.invalidField = true; s.field = null; return; }
   s.field = next;
 }
 function finishField(s, now) {
   if (s.header) {
-    const key = s.field !== null ? HEADERS[s.field] : null;
+    const key = s.field !== null ? headerKey(s.field) : null;
     if (key) { if (s.columns[key] !== undefined) s.rowInvalid = true; else s.columns[key] = s.column; }
   } else {
     const kind = fieldKind(s);
     if (kind) {
-      const value = s.invalidField || s.field === null ? null : kind === 'date' ? dayOf(s.field, now) : /^(0|[1-9]\d*)$/.test(s.field) && validCount(Number(s.field)) ? Number(s.field) : null;
+      const value = s.invalidField || s.field === null ? null : kind === 'product' ? PRODUCT_LABELS.includes(s.field) ? s.field === 'cursor' ? 'cursor' : 'excluded' : null : kind === 'date' ? dayOf(s.field, now) : /^(0|[1-9]\d*)$/.test(s.field) && validCount(Number(s.field)) ? Number(s.field) : null;
       if (value === null) s.rowInvalid = true; else s.rowValues[kind] = value;
     }
   }
@@ -126,7 +139,8 @@ function finishRow(state, now) {
     s.header = false;
   } else if (!state.invalidSchema) {
     const row = s.rowValues;
-    if (s.rowInvalid || REQUIRED.some(key => !Object.hasOwn(row, key)) || COUNTERS.reduce((sum, key) => sum + row[key], 0) !== row.total) reject(state);
+    if (s.columns.product !== undefined && row.product === 'excluded') state.skipped++;
+    else if ((s.columns.product !== undefined && row.product !== 'cursor') || s.rowInvalid || REQUIRED.some(key => !Object.hasOwn(row, key)) || COUNTERS.reduce((sum, key) => sum + row[key], 0) !== row.total) reject(state);
     else {
       const before = state.scanDays[row.date] || zero();
       const after = Object.fromEntries(COUNTERS.map(key => [key, before[key] + row[key]]));

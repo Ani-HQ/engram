@@ -62,7 +62,7 @@
 .profile-agents { grid-area: agents; }
 .profile-agents[hidden], .profile-tokens[hidden] { display: none; }
 .profile-flex { grid-area: flex; }
-.profile-tokens { grid-area: tokens; }
+.profile-tokens { grid-area: tokens; container-name: profile-tokens; container-type: inline-size; }
 :is(.profile-desk, .profile-overview, .profile-category-summary, .profile-agents, .profile-tokens, .profile-highlight, .profile-receipts, .profile-history) { padding: var(--profile-card-pad); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-panel); }
 .profile-section-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--ds-space-2) var(--ds-space-3); margin-bottom: var(--ds-space-5); }
 .profile-section-heading :is(h2, h3) { font-size: var(--ds-text-base); font-weight: 600; line-height: 1.4; }
@@ -116,6 +116,18 @@
 .profile-token-agent[data-reported='false'] .profile-token-agent-count { color: var(--ds-muted); font-size: var(--ds-text-sm); font-weight: 400; }
 .profile-token-agents-empty[hidden] { display: none; }
 .profile-token-note { padding-top: var(--ds-space-5); color: var(--ds-muted); font-size: var(--ds-text-xs); line-height: 1.6; }
+/* Respond to the panel's available width, including an editor or gallery preview. */
+@container profile-tokens (max-width: 600px) {
+  .profile-token-body { grid-template-columns: minmax(0, 1fr); }
+}
+@container profile-tokens (max-width: 280px) {
+  .profile-token-moments, .profile-token-legend { grid-template-columns: minmax(0, 1fr); }
+  .profile-token-agent { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--ds-space-1) var(--ds-space-2); }
+  .profile-token-agent > .ds-mark { grid-row: 1 / span 2; }
+  .profile-token-agent-copy, .profile-token-agent-count { grid-column: 2; }
+  .profile-token-agent-copy > strong { overflow: visible; text-overflow: clip; white-space: normal; }
+  .profile-token-agent-count { white-space: normal; }
+}
 .contributions .profile-section-heading { align-items: center; }
 .contributions .ds-activity-legend { margin-bottom: var(--ds-space-5); }
 .contribution-scale { margin-top: var(--ds-space-3); }

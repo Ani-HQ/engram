@@ -607,6 +607,12 @@ line counts how many current products have a report; it is omitted when the
 current inventory is unavailable. Token opt-out removes this coverage along
 with every other token surface and calendar band.
 
+The token panel responds to its available inline width, including compact
+editor and gallery previews. Its mix and agent list stack below 600px; below
+280px the moments and mix legend use one column, and each agent's count follows
+its wrapping product name. Typography, spacing and surfaces retain the shared
+tokens at every width.
+
 The `/design-system#token-history` gallery mounts the actual panel with fixed
 original-date and undated counts, more than six known products, missing product
 reports, the earlier unknown rolling-window mode, and token sharing off. No

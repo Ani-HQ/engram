@@ -66,6 +66,40 @@ describe("Cursor personal Usage CSV imports", () => {
     expect(result.totals).toEqual({ input: 10, output: 7, cacheRead: 100, cacheWrite: 3 });
   });
 
+  test("mixed-product exports attribute only explicit Cursor rows and count excluded products without retaining their labels", () => {
+    const name = file(); writeFileSync(name, csv([
+      ['Cursor', ...row()], ['GrokBot', ...row(undefined, 900000)], ['grok-bot', ...row(undefined, 800000)],
+      ['CURSOR', ...row("2026-11-26T00:00:00Z", 2, 4, 50, 1)],
+    ], ['pRoDuCt', ...headers]));
+    let result: any = null;
+    for (let i = 0; i < 200 && !result?.complete; i++) result = read(name, result?.state, { maxBytes: 7 });
+    expect(result).toMatchObject({ hasUsage: true, complete: true, skipped: 2, partial: 0 });
+    expect(result.totals).toEqual({ input: 12, output: 11, cacheRead: 150, cacheWrite: 4 });
+    expect(result.days).toEqual([{ date: "2026-11-25", input: 10, output: 7, cacheRead: 100, cacheWrite: 3 }, { date: "2026-11-26", input: 2, output: 4, cacheRead: 50, cacheWrite: 1 }]);
+    expect(JSON.stringify(result.state)).not.toContain('GrokBot');
+  });
+
+  test("present product columns never fall back to Cursor for blank, missing, unknown or ambiguous labels", () => {
+    const labels = ['', 'Cursor, GrokBot', 'Cursor/GrokBot', 'Cursor Desktop', ' Cursor ', PRIVATE, 'Сursor'];
+    const name = file(); writeFileSync(name, csv(labels.map(label => [...row(), label]).concat([row()]), [...headers, 'Product']));
+    let result: any = null;
+    for (let i = 0; i < 100 && !result?.complete; i++) {
+      result = read(name, result?.state, { maxBytes: 17 });
+      expect(JSON.stringify(result.state)).not.toContain(PRIVATE);
+    }
+    expect(result).toMatchObject({ hasUsage: false, complete: true, skipped: labels.length + 1, partial: 1 });
+    expect(result.totals).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    const onlyOther = file('other.csv'); writeFileSync(onlyOther, csv([['Grok Bot', ...row()]], ['Product', ...headers]));
+    expect(read(onlyOther)).toMatchObject({ hasUsage: false, skipped: 1, partial: 0 });
+  });
+
+  test("a product label does not authorize unsupported token headers or duplicate product columns", () => {
+    const newSchema = file('new.csv'); writeFileSync(newSchema, csv([['Cursor', '2026-11-25T00:00:00Z', 100]], ['Product', 'Date', 'Input Tokens']));
+    expect(read(newSchema)).toMatchObject({ hasUsage: false, partial: 1, skipped: 1 });
+    const ambiguous = file('duplicate-product.csv'); writeFileSync(ambiguous, csv([['Cursor', 'GrokBot', ...row()]], ['Product', 'product', ...headers]));
+    expect(read(ambiguous)).toMatchObject({ hasUsage: false, partial: 1, skipped: 1 });
+  });
+
   test("accepts a complete final row without a newline and safely rescans if the file later grows", () => {
     const name = file(); writeFileSync(name, csv([row()]).trimEnd());
     const first = read(name); expect(first.complete).toBe(true); expect(first.totals.input).toBe(10);
