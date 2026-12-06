@@ -231,7 +231,7 @@ describe("public token counters", () => {
   test("projects totals, an 84-day series aligned with activity, and allowlisted products", () => {
     const snapshot = publicActivitySnapshot(profile, { completed_tasks: "12" }, now, { tokens: tokenRow });
     expect(snapshot.stats.completedTasks).toBe(12);
-    const { daily, ...tokens } = snapshot.tokens;
+    const { daily, history, ...tokens } = snapshot.tokens;
     expect(tokens).toEqual({
       enabled: true, total: 1_200_000_001, input: 1_000_000_000, output: 200_000_000, cacheRead: 1, cacheWrite: 0, today: 5000, lastHour: 1200, lastTwoHours: null, todayComplete: true, windowStartedAt: null,
       agents: [{ product: "claude-code", label: "Claude Code", tokens: 900_000_000 }, { product: "codex", label: "Codex", tokens: 300_000_000 }, { product: "other", label: "Agent", tokens: 1 }],
@@ -240,11 +240,13 @@ describe("public token counters", () => {
     expect(daily.map(day => day.date)).toEqual(snapshot.daily.map(day => day.date));
     expect([daily[0], daily.at(-1)]).toEqual([{ date: "2026-08-25", count: 7 }, { date: "2026-11-16", count: 5000 }]);
     expect(JSON.stringify(snapshot)).not.toContain("secret-internal-tool");
+    expect(history).toMatchObject({ available: false, datedTokens: 0, undatedTokens: 1_200_000_001, daily: [] });
   });
 
   test("publishes zeros and empty arrays when the owner hides tokens, but previews what would show", () => {
     const hidden = publicActivitySnapshot({ ...profile, showTokens: false }, {}, now, { tokens: tokenRow });
-    expect(hidden.tokens).toEqual({ enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, lastTwoHours: null, todayComplete: false, windowStartedAt: null, daily: [], agents: [], updatedAt: null, source: "local-session-logs" });
+    expect(hidden.tokens).toEqual({ enabled: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, today: 0, lastHour: 0, lastTwoHours: null, todayComplete: false, windowStartedAt: null, daily: [], agents: [], updatedAt: null, source: "local-session-logs",
+      history: { available: false, datedTokens: 0, undatedTokens: 0, daily: [], today: 0, firstDay: null, lastDay: null, updatedAt: null, source: "local-session-logs" } });
     const preview = publicActivitySnapshot({ ...profile, showTokens: false }, {}, now, { tokens: tokenRow, preview: true });
     expect([preview.tokens.enabled, preview.tokens.total]).toEqual([false, 1_200_000_001]);
     // Legacy profiles without the field show tokens by default.
@@ -264,7 +266,7 @@ describe("public token counters", () => {
     const shown = publicActivitySnapshot(profile, { total_actions: "3400", active_agents: "12" }, now, { tokens: tokenRow });
     const page = renderShowcasePage(shown, "https://engram.example");
     expect(page).toContain("1.2B tokens · 3,400 actions · 12 agents");
-    expect(page).toContain("1.2B tokens from agents&#39; local session logs and 3,400 agent actions");
+    expect(page).toContain("1.2B reported agent tokens and 3,400 agent actions");
     const card = renderShowcaseCard(shown);
     expect(card).toContain(">1.2B</text>");
     expect(card).toContain(">Tokens</text>");

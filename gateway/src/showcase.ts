@@ -9,10 +9,10 @@ import { BillingError, requireHostedWriteAccess } from "./billing";
 import { actionLedger } from "./actions";
 import { createShowcaseStreamManager } from "./showcase-stream";
 import { PRODUCTS, publicActivityLedger } from "./public-activity";
-import { tokenUsageRow } from "./token-usage";
+import { tokenUsageSourcesRow } from "./token-usage-history";
 import { codingActivitySourcesRow } from "./coding-activity";
 import { normalizeProfilePhoto, PROFILE_PHOTO_DATA_PREFIX, showcasePhotoUrl } from "./showcase-photo";
-import { combineTokenUsage, profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
+import { profileSources, showcaseScope, storedSourceTeams, type ProfileSource } from "./showcase-sources";
 import { currentConnectedProducts } from "./connected-products";
 import { AGENT_PRODUCT_ALIASES } from "../../web/agent-product.js";
 import { showcaseCategorySql } from "./showcase-categories";
@@ -213,8 +213,7 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
     FROM ledger CROSS JOIN bounds`;
   const events = profile.showActivity === true || preview ? (await Promise.all(sources.map(async source => (await publicActivityLedger(db, source.orgId, source.agents)).map(row => ({ ...row, agent: `${source.orgId}:${row.agent}` }))))).flat() : [];
   // Hidden token counters are never read for a public snapshot.
-  const tokenRows = profile.showTokens !== false || preview ? await Promise.all(sources.map(source => tokenUsageRow(db, source.orgId, queryAt, source.agents))) : [];
-  const tokens = tokenRows.length === 1 ? tokenRows[0] : combineTokenUsage(tokenRows);
+  const tokens = profile.showTokens !== false || preview ? await tokenUsageSourcesRow(db, sources, queryAt) : null;
   const coding = await codingActivitySourcesRow(db, sources, start, end);
   // Receipts may arrive while these reads are pending. Observe after the reads
   // so a newly received running event is not mistaken for a future timestamp.

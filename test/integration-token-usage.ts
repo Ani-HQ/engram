@@ -55,9 +55,9 @@ export async function checkTokenUsage(db: postgres.Sql): Promise<number> {
   const now = hour("2026-11-16T10:40:00Z");
   const shown = (await getPublicActivity("token-flex", db, now))!;
   equal(shown.stats.completedTasks, 1, "Public stats count completed logical tasks");
-  equal({ ...shown.tokens, daily: undefined }, {
+  equal({ ...shown.tokens, daily: undefined, history: undefined }, {
     enabled: true, total: 63_260, input: 2_700, output: 260, cacheRead: 60_000, cacheWrite: 300, today: 63_260, lastHour: 63_260, lastTwoHours: 63_260, todayComplete: true, windowStartedAt: "2026-11-15T00:00:00.000Z",
-    daily: undefined, agents: [{ product: "claude-code", label: "Claude Code", tokens: 62_060 }, { product: "codex", label: "Codex", tokens: 1_200 }],
+    daily: undefined, history: undefined, agents: [{ product: "claude-code", label: "Claude Code", tokens: 62_060 }, { product: "codex", label: "Codex", tokens: 1_200 }],
     updatedAt: "2026-11-16T10:30:00.000Z", source: "local-session-logs",
   }, "Real SQL builds all-time totals, today, the rolling hour and product totals");
   equal([shown.tokens.daily.length, shown.tokens.daily.at(-1)], [84, { date: "2026-11-16", count: 63_260 }], "The daily series uses the activity window");

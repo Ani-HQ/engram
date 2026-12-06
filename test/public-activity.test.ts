@@ -17,7 +17,7 @@ describe("closed public activity projection", () => {
   });
   test("publishes only fixed labels and opaque scoped identities, never source descriptions or resources", () => {
     const [event] = publicActivityEvents([row], options);
-    expect(event).toEqual({ id: expect.stringMatching(/^[a-f0-9]{32}$/), agent: { product: "codex", label: "Codex" }, service: "github", action: "Creating a pull request", description: "The operation is shown without private resource names or contents.", status: "running", evidence: "reported", updatedAt: "2026-10-25T11:59:00.000Z" });
+    expect(event).toEqual({ id: expect.stringMatching(/^[a-f0-9]{32}$/), agent: { product: "codex", label: "Codex" }, service: "github", action: "Creating a pull request", description: "", status: "running", evidence: "reported", updatedAt: "2026-10-25T11:59:00.000Z" });
     for (const secret of ["private-", "private@", "Secret", "token=", "pull/42", "alias", "transcript", "github.com"]) expect(JSON.stringify(event)).not.toContain(secret);
     expect(publicActivityEvents([{ ...row, id: "new-lifecycle-event", status: "completed" }], options)[0].id).toBe(event.id);
     expect(publicActivityEvents([row], { ...options, scope: "tenant-8:public-page" })[0].id).not.toBe(event.id);
@@ -94,18 +94,18 @@ describe("closed public activity projection", () => {
   test("distinguishes task reports from memory operations without publishing task or memory text", () => {
     for (const [status, action] of [["running", "Working on a task"], ["completed", "Completed a task"], ["failed", "Task needs attention"]]) {
       const event = publicActivityEvents([{ ...row, tool: "agent.task", resource: null, status, description: "secret-public-looking-text" }], options)[0];
-      expect(event).toMatchObject({ action, status, service: "tasks", description: "A task status update. Its title, steps and results are private." });
+      expect(event).toMatchObject({ action, status, service: "tasks", description: "" });
       for (const secret of ["secret-public-looking-text", "Secret task title", "Secret repository", "Secret branch", "Secret results"]) expect(JSON.stringify(event)).not.toContain(secret);
     }
     const stale = publicActivityEvents([{ ...row, tool: "agent.task", resource: null, recorded_at: "2026-10-25T11:00:00Z" }], options)[0];
     expect([stale.action, stale.status]).toEqual(["Working on a task", "stale"]);
     const lookup = publicActivityEvents([{ ...row, tool: "get_page", resource: "engram://private-page", status: "completed", title: "Private page title", description: "Private memory content", query: "secret lookup query" }], options)[0];
-    expect(lookup).toMatchObject({ action: "Read a memory page", description: "A saved memory page. Its title and contents are private." });
+    expect(lookup).toMatchObject({ action: "Read a memory page", description: "" });
     for (const secret of ["private-page", "Private page title", "Private memory content", "secret lookup query"]) expect(JSON.stringify(lookup)).not.toContain(secret);
     for (const tool of ["get_page", "list_pages", "recall", "remember", "put_page", "add_tag", "add_link", "checkpoint_task", "find_tasks", "resume_task"]) {
       const event = publicActivityEvents([{ ...row, tool: `mcp__engram__${tool}`, resource: null, status: "completed" }], options)[0];
       expect(event.action).not.toBe("Agent activity");
-      expect(event.description).toContain("private");
+      expect(event.description).toBe("");
     }
   });
 
@@ -133,7 +133,7 @@ describe("closed public activity projection", () => {
       for (const tool of ["get_page", "memory.get_page", "engram/get_page", "mcp__engram__get_page"]) {
         for (const [status, action] of [["running", `Reading ${kind}`], ["completed", `Read ${kind}`], ["failed", `Attempted to read ${kind}`]]) {
           const event = publicActivityEvents([{ ...row, tool, status, resource: `engram://${prefix}/private-page/secret-topic`, title: "Secret title", query: "Secret query" }], options)[0];
-          expect(event).toMatchObject({ action, description: `A saved page of ${kind}. Its title and contents are private.`, service: "memory" });
+          expect(event).toMatchObject({ action, description: "", service: "memory" });
           for (const secret of [`engram://${prefix}`, "private-page", "secret-topic", "Secret title", "Secret query"]) expect(JSON.stringify(event)).not.toContain(secret);
         }
       }
@@ -155,7 +155,7 @@ describe("closed public activity projection", () => {
     ]) {
       const event = publicActivityEvents([{ ...row, tool: "get_page", resource, status: "completed" }], options)[0];
       expect(event.action).toBe("Read a memory page");
-      expect(event.description).toBe("A saved memory page. Its title and contents are private.");
+      expect(event.description).toBe("");
       for (const secret of ["private-page", "private%", "secret=query"]) expect(JSON.stringify(event)).not.toContain(secret);
     }
     for (const tool of ["search", "recall", "put_page", "notion.get_page", "mcp__private_engram__get_page", "get_page_private"]) {

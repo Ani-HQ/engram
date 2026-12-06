@@ -83,7 +83,7 @@ export interface PublicCoding {
   source: "local-session-logs";
 }
 
-// Token counts come from agents' local session logs, sent by the connector.
+// Token counts come from session logs or account usage exports via the connector.
 // Engram does not observe them. When the owner hides them, every number is 0.
 export interface PublicTokens {
   enabled: boolean;
@@ -101,6 +101,17 @@ export interface PublicTokens {
   agents: { product: string; label: string; tokens: number }[];
   updatedAt: string | null;
   source: "local-session-logs";
+  history: {
+    available: boolean;
+    daily: { date: string; count: number }[];
+    today: number;
+    datedTokens: number;
+    undatedTokens: number;
+    firstDay: string | null;
+    lastDay: string | null;
+    updatedAt: string | null;
+    source: "local-session-logs";
+  };
 }
 
 export class ShowcaseError extends Error {
@@ -206,9 +217,18 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
   }
   const updated = source.updated_at ? new Date(source.updated_at) : null;
   const windowStarted = source.window_started_at ? new Date(source.window_started_at) : null;
+  const total = Math.min(Number.MAX_SAFE_INTEGER, counts.input + counts.output + counts.cacheRead + counts.cacheWrite);
+  const historyAvailable = source.history_available === true;
+  const datedTokens = Math.min(total, tokenCount(source.history_dated_tokens));
+  const historyUpdated = source.history_updated_at ? new Date(source.history_updated_at) : null;
+  const historyDay = (value: unknown) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const at = new Date(value + "T00:00:00.000Z");
+    return Number.isFinite(at.getTime()) && at <= today && at.toISOString().slice(0,10) === value ? value : null;
+  };
   return {
     enabled,
-    total: Math.min(Number.MAX_SAFE_INTEGER, counts.input + counts.output + counts.cacheRead + counts.cacheWrite),
+    total,
     ...counts,
     today: tokenCount(source.today), lastHour: tokenCount(source.last_hour),
     lastTwoHours: source.last_two_hours == null ? null : tokenCount(source.last_two_hours),
@@ -219,6 +239,17 @@ export function publicTokens(enabled: boolean, row: any, today: Date): PublicTok
       .sort((a, b) => Number(a.product === "other") - Number(b.product === "other") || b.tokens - a.tokens || a.product.localeCompare(b.product)),
     updatedAt: updated && Number.isFinite(updated.getTime()) ? updated.toISOString() : null,
     source: "local-session-logs",
+    history: {
+      available: historyAvailable,
+      daily: historyAvailable ? dailySeries(source.history_daily,today,tokenCount) : [],
+      today: historyAvailable ? tokenCount(source.history_today) : 0,
+      datedTokens,
+      undatedTokens: Math.max(0,total - datedTokens),
+      firstDay: historyAvailable ? historyDay(source.history_first_day) : null,
+      lastDay: historyAvailable ? historyDay(source.history_last_day) : null,
+      updatedAt: historyAvailable && historyUpdated && Number.isFinite(historyUpdated.getTime()) ? historyUpdated.toISOString() : null,
+      source: "local-session-logs",
+    },
   };
 }
 
@@ -335,7 +366,7 @@ export function renderShowcasePage(activity: PublicActivity, origin: string): st
   const actions = activity.stats.totalActions.toLocaleString("en-US");
   // Token totals are agent-reported, so the description names their source.
   const description = profile.bio || (tokens
-    ? `${compactNumber(tokens)} tokens from agents' local session logs and ${actions} agent actions, connected through Engram.`
+    ? `${compactNumber(tokens)} reported agent tokens and ${actions} agent actions, connected through Engram.`
     : `${actions} agent actions, connected through Engram.`);
   const summary = [...(tokens ? [`${compactNumber(tokens)} tokens`] : []), `${actions} actions`, `${activity.stats.activeAgents.toLocaleString("en-US")} agents`].join(" · ");
   const escape = escapeShowcaseHtml;
@@ -353,7 +384,7 @@ export function renderShowcasePage(activity: PublicActivity, origin: string): st
 }
 
 export function renderUnavailableShowcasePage(): string {
-  return `<!doctype html><html lang="en" data-design-system="signal"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Profile unavailable · engram</title><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"></head><body><main class="public-unavailable"><a class="wordmark" href="/">engram</a><h1>Nothing public here yet.</h1><p>This profile is private, unavailable, or has moved.</p><a class="button-link" href="/">Back to engram</a></main></body></html>`;
+  return `<!doctype html><html lang="en" data-design-system="signal"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Profile unavailable · engram</title><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"></head><body><main class="public-unavailable"><a class="wordmark" href="/">engram</a><h1>Nothing public here yet.</h1><p>This profile is unavailable or has moved.</p><a class="button-link" href="/">Back to engram</a></main></body></html>`;
 }
 
 // Mirrors activityRhythm() in web/profile.js: UTC days, and a streak that ended

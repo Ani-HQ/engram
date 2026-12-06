@@ -133,7 +133,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const content = [
       h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), item.summary && h('p', {}, item.summary), workIdentity(item)),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
-      item.scopeRedacted ? workNotice('Some action details are withheld. Review the complete operation in the native agent.', { tone: 'warning' }) : null,
+      item.scopeRedacted ? workNotice('Review this request in the native agent.', { tone: 'warning' }) : null,
       workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null),
       actions,
       item.reason ? workSection('Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Reason supplied by the native adapter.' : 'Agent-reported context.')) : null,

@@ -22,6 +22,12 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       if (query.includes("INSERT INTO action_profiles") || query.includes("INSERT INTO audit_log")) return [];
       if (query.includes("WITH ledger")) return [{}];
       if (query.includes("FROM token_usage_sessions")) return [{}];
+      // Original-date usage remains readable for this workspace's unpublish preview.
+      if (query.trim().replace(/\\s+/g, " ") === "SELECT harness,session_hash,day,input,output,cache_read,cache_write,updated_at FROM token_usage_history_daily WHERE org_id = ? AND (?::text[] IS NULL OR agent = ANY(?::text[]))") {
+        if (values[0] !== 7) throw new Error("Token history must stay pinned to the expired workspace");
+        return [];
+      }
+      if (query.trim().startsWith("WITH reported AS (") && query.includes("history_available") && query.includes("history_dated_tokens") && query.trim().endsWith("FROM sessions")) return [{}];
       // Reading current product associations remains allowed on unpublish.
       if (query.includes("WITH authorized_product_connections")) return [];
       if (query.trim().replace(/\\s+/g, " ") === "CASE WHEN lower(harness) = ANY(?::text[]) THEN 'hermes' WHEN lower(harness) = ANY(?::text[]) THEN 'openclaw' ELSE lower(harness) END") return [];

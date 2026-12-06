@@ -129,17 +129,27 @@ Snapshots include a `tokens` object:
   "daily": [{ "date": "2026-08-25", "count": 0 }, "... 84 UTC days, the same range as daily ..."],
   "agents": [{ "product": "claude-code", "label": "Claude Code", "tokens": 1100000000 }, { "product": "codex", "label": "Codex", "tokens": 184000000 }],
   "updatedAt": "2026-11-16T10:19:00.000Z",
-  "source": "local-session-logs"
+  "source": "local-session-logs",
+  "history": {
+    "available": true,
+    "today": 3200000,
+    "datedTokens": 1200000000, "undatedTokens": 84000000,
+    "daily": [{ "date": "2026-11-16", "count": 3200000 }],
+    "firstDay": "2026-08-01", "lastDay": "2026-11-16",
+    "updatedAt": "2026-11-16T10:19:00.000Z",
+    "source": "local-session-logs"
+  }
 }
 ```
 
-These numbers come from agents' local session logs, sent by the Engram memory connector. Engram does not observe them, and they are not a provider bill. The connector reads token **counts only** from the session log on the agent's machine and posts cumulative totals per session to `POST /api/usage`; prompts, outputs and file content never leave the machine.
+These numbers are reported from agents' local session logs or account usage exports via the Engram connector; they are not a provider bill. The connector extracts token **counts only** and posts cumulative totals and available UTC usage dates; prompts, outputs and file content are not included in usage reports. The legacy `POST /api/usage` receipt path remains available.
 
-- `total` is `input + output + cacheRead + cacheWrite`, all time, across the workspace's reporting credentials. Cache reads usually dominate for coding agents.
+- `total` is `input + output + cacheRead + cacheWrite`, all time, across authorized profile sources. The same runtime/session uploaded by multiple credentials or selected workspaces counts once, using per-counter maxima. An existing lifetime counter remains a floor while original dates are recovered. Cache reads usually dominate for coding agents.
 - `today` counts growth reported in the current UTC day. `lastTwoHours` counts receipts in the exact preceding two hours, inclusive at the lower boundary. It is `null` until the receipt ledger covers that whole interval; an incomplete interval must not render as zero. `windowStartedAt` is the receipt-ledger cutover time. For a personal profile including attributed team activity, `todayComplete` is false until that ledger covers the UTC day. The older `lastHour` field remains the sum of current and previous UTC hour buckets for compatibility and must not be labeled as an exact duration.
 - Usage is bucketed by the hour the server **received** growth, not the hour the agent used the tokens. A connector installed mid-session reports that session's earlier tokens in its first hour.
 - `agents` groups totals by known agent product key; anything else is grouped as `other` (label "Agent"). Session identifiers, model names and credential names are never public.
 - `updatedAt` is the latest time any session's totals grew. Zero reports today do not prove zero provider use; display the report time so a quiet connector is distinguishable from current reporting.
+- `history` uses original UTC usage dates retained in local logs. Its `today` and 84-day `daily` series are separate from the legacy receipt-time fields above. `available: false` means no trustworthy dated rows were recovered; it is not measured zero use. `datedTokens` counts all recovered original days, including days outside the chart; `undatedTokens` preserves the unmatched lifetime floor. Missing dates are never inferred from upload time, file modification time or a conversation start. `firstDay`, `lastDay` and `updatedAt` describe dated coverage. The current day can still be incomplete while a collector is catching up or some native logs are unavailable.
 - The owner's **Show token usage** switch (`showTokens`, default on, including for existing profiles) hides them. Hidden counters return `enabled: false`, zeros, empty arrays and `updatedAt: null`, and the public snapshot does not read usage rows at all. The owner's private settings preview still computes the numbers with `enabled: false`, showing what would be published. Toggling changes the publication revision, so open streams pick up the change on the next refresh.
 - The page and share card add a compact total (for example "1.2B tokens · 3,400 actions · 12 agents") only when counters are enabled and non-zero. Compact numbers truncate rather than round up.
 
@@ -167,6 +177,32 @@ The server locks the session row, takes the per-column growth over the stored ma
 | 429 / 503 | `{"ok":false,...}` with `Retry-After` | Retry later. |
 
 Storage is additive: `token_usage_sessions`, `token_usage_hourly`, and `action_profiles.show_tokens` (non-null, default `true`), with a separate `token_usage_version` readiness marker of `2026111601`. Exact windows add `token_usage_receipts`, `token_usage_windows`, and the independent `token_usage_window_version` marker `2026112801`. Historical hourly data is preserved and never backfilled with invented receipt times or member attribution. All predecessor markers are unchanged, so older runtime revisions still cold-start after the migration. Apply the provisioner migration before starting runtime instances that require the new marker.
+
+#### Original-date history ingest
+
+`GET /api/usage/history` verifies the bearer credential's receiving workspace and returns exactly `{"workspaceId":123,"source":"local-session-logs"}`. It accepts no cookie authentication and reads no usage counters. The local collector verifies and pins this identity before uploading counts.
+
+`POST /api/usage/history` uses the same workspace, write-policy, OAuth and hosted billing checks as the existing usage endpoint. Its maximum body is 32 KiB:
+
+```json
+{
+  "harness": "claude-code", "session": "<64 lowercase hex, preserving the v1 identity>",
+  "totals": { "input": 123, "output": 45, "cacheRead": 6789, "cacheWrite": 10 },
+  "days": [{ "date": "2026-11-16", "input": 100, "output": 40, "cacheRead": 6000, "cacheWrite": 10 }]
+}
+```
+
+The shape is closed: no agent names, model names, native IDs, paths or transcript text. The harness must be a known product key. Counters are non-negative safe integers up to 10^12 each; positive lifetime growth across all four counters is limited to 50,000,000,000 tokens per report, matching v1. Re-sending or dating an already stored larger lifetime floor adds no growth. A credential may introduce 1,024 sessions per hour, allowing a bounded first historical backfill.
+
+Each request carries at most 128 unique real UTC dates, up to the current UTC day. `days: []` preserves trustworthy undated usage without inventing coverage. Large histories send multiple batches with the same cumulative lifetime totals. Each batch and the accumulated per-counter day maxima must fit the session's lifetime floor. Invalid growth or an invalid accumulated envelope rolls the entire transaction back.
+
+The writer locks and monotonically updates the existing v1 session row, then upserts original-day maxima in `token_usage_history_daily`. It never writes receipt, hourly or coverage-window deltas. Concurrent v1 and history deliveries share that row lock; a later v1 hook reports only growth beyond the retained floor. Public reads apply each source's member/credential authorization before taking runtime/session/day maxima across credentials and selected workspaces. Hashes and format details stay private.
+
+This adds the independent `token_usage_history_version` readiness marker `2026120601`. Earlier schema markers and `/api/usage` behavior remain unchanged. Older runtimes can start after this additive migration, but their old public reader still sums credential rows: canonical cross-credential/source deduplication requires the new reader. Keeping existing credential bindings and v1 session hashes avoids duplicating previously recorded lifetime counters during activation.
+
+Claude main and child transcripts sharing one native parent session use that existing parent v1 hash. Hashed provider message IDs union their records across files and copies, so child counts do not become additional lifetime floors above an already inclusive parent counter. Existing floors may contain unrecoverable earlier usage or legacy transcript-rotation accounting. Backfill does not guess old aliases or claim to repair those floors; unmatched amounts remain explicitly undated.
+
+History replies use the same status meanings as v1, with `invalid_usage_history` for invalid bodies or growth; retryable 429/503 replies carry `Retry-After`.
 
 The profile's chosen name/bio is public. Counts refer to authenticated reporting identities, which need not correspond one-to-one to a physical agent process. Raw tool identifiers, private agent aliases, task summaries, resources, details, run IDs, action/event keys, and transcripts are excluded.
 

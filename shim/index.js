@@ -28,6 +28,14 @@ const SUPPORTED_HARNESSES = ['claude', 'codex', 'cursor', 'vscode', 'windsurf'];
 function dispatch() {
   const [subcommand, ...args] = process.argv.slice(2);
 
+  if (subcommand === 'token-usage') {
+    require('./token-history').runCli(args).then(code => { process.exitCode = code; }).catch(() => {
+      console.error('Token usage setup or scan failed. Check local access and existing Engram connections; no transcript content was sent.');
+      process.exitCode = 1;
+    });
+    return;
+  }
+
   if (subcommand === 'coding-activity') {
     require('./coding-activity').runCodingActivityCli(args).then(code => { process.exitCode = code; }).catch(() => {
       console.error('Coding activity setup or scan failed. Check local access and existing Engram bindings; no transcript content was sent.');
@@ -154,6 +162,8 @@ Usage:
   engram-mcp upgrade [harness] [--project <directory>] [--skill-scope project|user] [--host <url>]
   engram-mcp doctor [harness] [--host <url>] [--token-stdin]
   engram-mcp memory --help
+  engram-mcp token-usage --help
+  engram-mcp token-usage collector install|status|uninstall
   engram-mcp coding-activity --help
   engram-mcp coding-activity collector install|status|uninstall
   engram-mcp approvals --help

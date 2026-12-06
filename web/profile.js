@@ -150,6 +150,9 @@ function updateProfilePhoto(card, profile) {
 }
 const eventTiming = data => ({ now: Date.parse(data.live?.checkedAt) || Date.now(), freshness: Math.max(0, Number(data.live?.freshnessSeconds) || 900) * 1000 });
 const eventEvidence = event => event.evidence === "observed" ? "Observed by Engram" : "Agent-reported activity; external work is not independently verified.";
+// Older snapshots may still contain the former omission notices during a
+// rollout. Missing public context stays absent rather than becoming a notice.
+const eventContext = event => typeof event.description === "string" && !/\b(?:private|redacted|withheld)\b|\bnot shared\b|\bleft out\b/i.test(event.description) ? event.description : "";
 function eventMark(event, className) {
   const agent = agentVisual("", { harness: event.agent?.product || "other", publicSafe: true });
   return h("span", { class: className, role: "img", "aria-label": agent.label, title: agent.label }, visualIcon(agent, { size: 24 }));
@@ -163,7 +166,7 @@ function updateEventMotion(row, event, timing) {
   else text.removeAttribute("data-active-until");
 }
 const privacyText = (enabled, hasHighlights = false) => enabled
-  ? "Public activity. Private details left out."
+  ? ""
   : hasHighlights ? "Activity streaming is off. Highlights are chosen by the owner; activity is shared as aggregate counts."
     : "Activity streaming is off. This profile shares aggregate activity counts.";
 const exactTime = value => {
@@ -184,7 +187,7 @@ function publicEvent(event) {
     eventMark(event, "public-event-mark"),
     h("div", { class: "public-event-content" },
       h("div", { class: "public-event-heading" }, h("h3", {}, statusText(event.action || "Agent activity")), statusLabel(label, { tone })),
-      event.description && h("p", { class: "ds-hint" }, event.description),
+      eventContext(event) && h("p", { class: "ds-hint" }, eventContext(event)),
       h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Engram" : "Agent-reported"), event.summarySource === "jev" && h("span", {}, "Jev summary"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
         h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
 }
@@ -195,8 +198,8 @@ function streamEvents(activity) {
 }
 function activityStream(activity, { headingTag = "h2" } = {}) {
   const section = h("section", { class: "public-stream", "aria-label": "Public activity stream" },
-    h("div", { class: "profile-section-heading public-stream-heading" }, h(headingTag, {}, "The live thread."), h("span", {}, "Safe labels only")),
-    h("p", { class: "public-stream-intro" }, "Agent products, specific operations and their source. Memory titles, queries, contents and private task details stay private."),
+    h("div", { class: "profile-section-heading public-stream-heading" }, h(headingTag, {}, "The live thread."), h("span", {}, "Recent updates")),
+
     h("p", { class: "public-stream-state" }),
     h("section", { class: "public-stream-active", "aria-label": "Work in progress" }, h("p", { class: "public-stream-label" }, "In progress"), h("ol", { class: "public-event-list", role: "list", "data-public-events": "running" })),
     h("section", { class: "public-stream-recent", "aria-label": "Recent activity" }, h("p", { class: "public-stream-label" }, "Recent activity"), h("ol", { class: "public-event-list", role: "list", "data-public-events": "recent" })));
@@ -290,7 +293,7 @@ export function profileCard(data, { compact = false } = {}) {
       agentRoster(data.agents, headingTag)),
     h("details", { class: "profile-receipts" }, h("summary", {}, h("span", { class: "profile-summary-title" }, "Recent activity"), h("span", { class: "profile-receipt-count" })), activityStream(data.activity, { headingTag })),
     h("details", { class: "profile-history" }, h("summary", {}, h("span", { class: "profile-summary-title" }, "All recorded tool categories"), h("span", {}, "All time")), profileTools(tools, headingTag)),
-    h("footer", { class: "profile-footnote" }, h("p", {}, privacyText(data.activity?.enabled === true, profileHighlights(profile).length > 0))));
+    h("footer", { class: "profile-footnote", hidden: data.activity?.enabled === true }, h("p", {}, privacyText(data.activity?.enabled === true, profileHighlights(profile).length > 0))));
   const checkedAt = Date.parse(data.live?.checkedAt);
   if (Number.isFinite(checkedAt)) profileClocks.set(card, { serverNow: checkedAt, receivedAt: Date.now() });
   cardData.set(card, data);
@@ -313,7 +316,10 @@ const completedTasks = stats => Number.isFinite(stats?.completedTasks) && stats.
 const plural = (value, one, many) => value === 1 ? one : many;
 // Rolling windows are supplied only when the server has complete receipt coverage.
 const RECENT_WINDOW = "past 2 hours";
+const tokenHistory = tokens => tokens?.history?.available === true ? tokens.history : null;
 function tokenSublabel(tokens) {
+  const history = tokenHistory(tokens);
+  if (history) return [h("strong", {}, formatCount(count(history.today), "compact")), document.createTextNode(" today (UTC)")];
   const recent = count(tokens.lastTwoHours), today = count(tokens.today), parts = [];
   if (recent) parts.push(h("strong", {}, `+${formatCount(recent, "compact")}`), ` in the ${RECENT_WINDOW}`);
   if (today) parts.push(recent ? " · " : "", `${formatCount(today, "compact")} reported today (UTC)`);
@@ -383,14 +389,15 @@ function updateFlex(section, data) {
 }
 
 const tokenParts = [["input", "Input"], ["output", "Output"], ["cacheRead", "Cache read"], ["cacheWrite", "Cache write"]];
-function tokenSummary(data, headingTag) {
+export function tokenSummary(data, headingTag = "h3") {
   const moments = [["today", "Reported today (UTC)"], ["lastTwoHours", `Reported in the ${RECENT_WINDOW}`]].map(([key, label]) => {
     const stat = statHero({ label, value: 0, format: "compact", unit: "tokens", className: "profile-token-moment" });
     stat.setAttribute("data-token-moment", key);
+    stat.setAttribute("data-token-slot", key === "today" ? "today" : "secondary");
     return stat;
   });
   const section = h("section", { class: "profile-tokens", "aria-label": "Token usage" },
-    h("div", { class: "profile-section-heading" }, h(headingTag, {}, "Token burn"), h("span", {}, "All time · from agents’ local session logs")),
+    h("div", { class: "profile-section-heading" }, h(headingTag, {}, "Token burn"), h("span", {}, "All time · reported agent usage")),
     h("div", { class: "profile-token-body" },
       h("div", { class: "profile-token-mix" },
         h("div", { class: "profile-token-moments" }, moments),
@@ -399,9 +406,10 @@ function tokenSummary(data, headingTag) {
       h("div", { class: "profile-token-board" },
         h("p", { class: "profile-token-board-title" }, "By agent"),
         h("ol", { class: "profile-token-agents", role: "list", "aria-label": "Tokens by agent product" }),
+        h("p", { class: "profile-token-coverage ds-hint", hidden: true }),
         h("p", { class: "profile-empty-note profile-token-agents-empty", hidden: true }, "No per-agent counts yet."))),
     h("p", { class: "profile-token-freshness ds-hint" }),
-    h("p", { class: "profile-token-note" }, "Token counts are read from each agent’s local session log and sent by the Engram connector. Engram does not observe them directly. Counts only."));
+    h("p", { class: "profile-token-note" }, "Token counts come from agents’ local session logs or account usage exports, sent by the Engram connector."));
   updateTokens(section, data, { animate: false });
   return section;
 }
@@ -410,16 +418,39 @@ function updateTokens(section, data, { animate = true } = {}) {
   const tokens = publicTokens(data);
   const wasHidden = section.hidden;
   section.hidden = !tokens;
-  if (!tokens) return;
+  const coverage = section.querySelector(".profile-token-coverage");
+  if (!tokens) {
+    coverage.hidden = true; setText(coverage, "");
+    const list = section.querySelector(".profile-token-agents");
+    list.replaceChildren(); list.dataset.agents = "";
+    return;
+  }
+  const history = tokenHistory(tokens);
+  const modeChanged = (section.dataset.history === "true") !== Boolean(history);
+  section.dataset.history = String(Boolean(history));
   const motion = animate && !wasHidden;
-  for (const key of ["today", "lastTwoHours"]) {
-    const stat = section.querySelector(`[data-token-moment="${key}"]`);
-    const known = key === "today" || Number.isFinite(tokens.lastTwoHours);
-    updateStatHero(stat, { value: count(tokens[key]), sublabel: !known ? "Not available yet" : key === "today" && tokens.todayComplete === false ? "Partial reporting window" : "", animate: motion });
+  const moments = history
+    ? [["today", "today", "Today (UTC)", history.today, "Original session dates"], ["secondary", "undatedTokens", "Undated usage", history.undatedTokens, "Excluded from calendar"]]
+    : [["today", "today", "Reported today (UTC)", tokens.today, tokens.todayComplete === false ? "Partial reporting window" : ""], ["secondary", "lastTwoHours", `Reported in the ${RECENT_WINDOW}`, tokens.lastTwoHours, ""]];
+  for (const [slot, key, label, value, sublabel] of moments) {
+    const stat = section.querySelector(`[data-token-slot="${slot}"]`);
+    const known = Number.isFinite(value) || (!history && key === "today");
+    const wasUnavailable = stat.querySelector(".ds-stat-hero-value").hidden;
+    stat.setAttribute("data-token-moment", key);
+    updateStatHero(stat, { label, value: count(value), sublabel: !known ? "Not available yet" : sublabel, animate: motion && !modeChanged && !wasUnavailable });
     stat.querySelector(".ds-stat-hero-value").hidden = !known;
   }
-  const received = tokens.updatedAt ? `Last token increase: ${exactTime(tokens.updatedAt)}.` : "No token counts received yet.";
-  setText(section.querySelector(".profile-token-freshness"), `${received} Counts reflect reports received, not live usage. ${Number.isFinite(tokens.lastTwoHours) ? "" : "The two-hour count appears once a full window is available."}`.trim());
+  if (history) {
+    const parts = [];
+    if (history.firstDay && history.lastDay) parts.push(`Recorded dates: ${dayLabel(history.firstDay)}–${dayLabel(history.lastDay)} UTC.`);
+    if (history.updatedAt) parts.push(`History updated: ${exactTime(history.updatedAt)}.`);
+    setText(section.querySelector(".profile-token-freshness"), parts.join(" "));
+    setText(section.querySelector(".profile-token-note"), "Usage without an original session date is included in the all-time total and excluded from the calendar.");
+  } else {
+    const received = tokens.updatedAt ? `Last token increase: ${exactTime(tokens.updatedAt)}.` : "No token counts received yet.";
+    setText(section.querySelector(".profile-token-freshness"), `${received} Counts reflect reports received, not live usage. ${Number.isFinite(tokens.lastTwoHours) ? "" : "The two-hour count appears once a full window is available."}`.trim());
+    setText(section.querySelector(".profile-token-note"), "Token counts come from agents’ local session logs or account usage exports, sent by the Engram connector.");
+  }
   const parts = tokenParts.map(([key, label]) => [key, label, count(tokens[key])]);
   const total = parts.reduce((sum, [, , value]) => sum + value, 0);
   const share = value => total ? value / total * 100 : 0;
@@ -432,30 +463,42 @@ function updateTokens(section, data, { animate = true } = {}) {
     setText(strong, formatCount(value, "compact")); strong.setAttribute("title", `${number(value)} ${label.toLowerCase()} tokens`);
     setText(row.querySelector(".profile-token-share"), shareText(value));
   }
-  const agents = (Array.isArray(tokens.agents) ? tokens.agents : []).filter(item => item && typeof item.product === "string" && count(item.tokens) > 0)
-    .sort((a, b) => count(b.tokens) - count(a.tokens) || a.product.localeCompare(b.product)).slice(0, 6);
-  const key = JSON.stringify(agents.map(item => [item.product, count(item.tokens)]));
+  const connected = new Set((Array.isArray(data.connectedProducts) ? data.connectedProducts : []).map(item => canonicalAgentProduct(item?.product)).filter(Boolean));
+  const usage = new Map();
+  for (const item of Array.isArray(tokens.agents) ? tokens.agents : []) {
+    if (!item || !count(item.tokens)) continue;
+    const product = canonicalAgentProduct(item.product) || "other";
+    usage.set(product, Math.min(Number.MAX_SAFE_INTEGER, (usage.get(product) || 0) + count(item.tokens)));
+  }
+  const agents = [...new Set([...connected, ...usage.keys()])].map(product => ({ product, tokens: usage.get(product) ?? null }))
+    .sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1) || a.product.localeCompare(b.product));
+  const reported = [...connected].filter(product => usage.has(product)).length;
+  coverage.hidden = !connected.size;
+  setText(coverage, connected.size ? `Usage reported for ${reported} of ${connected.size} connected ${connected.size === 1 ? "agent type" : "agent types"}.` : "");
+  const key = JSON.stringify(agents.map(item => [item.product, item.tokens]));
   const list = section.querySelector(".profile-token-agents");
   section.querySelector(".profile-token-agents-empty").hidden = agents.length > 0;
   if (list.dataset.agents === key) return;
   list.dataset.agents = key;
-  const top = Math.max(1, ...agents.map(item => count(item.tokens)));
+  const top = Math.max(1, ...usage.values());
   list.replaceChildren(...agents.map((item, index) => {
     const visual = agentVisual("", { harness: item.product, publicSafe: true });
     const label = item.product === "other" ? "Other agents" : visual.label;
-    const fill = h("span", { class: "profile-token-agent-fill" });
-    fill.style?.setProperty?.("--share", `${Math.max(2, count(item.tokens) / top * 100)}%`);
-    return h("li", { class: "profile-token-agent", "data-rank": index + 1 },
+    const known = item.tokens !== null;
+    const fill = known && h("span", { class: "profile-token-agent-fill" });
+    if (fill) fill.style?.setProperty?.("--share", `${item.tokens / top * 100}%`);
+    return h("li", { class: "profile-token-agent", "data-rank": known ? index + 1 : undefined, "data-product": item.product, "data-reported": String(known) },
       identityMark(visualIcon(visual, { size: 20 }), { size: "md" }),
-      h("span", { class: "profile-token-agent-copy" }, h("strong", {}, label), h("span", { class: "profile-token-agent-bar", "aria-hidden": "true" }, fill)),
-      h("span", { class: "profile-token-agent-count", title: `${number(count(item.tokens))} tokens` }, formatCount(item.tokens, "compact"), h("span", { class: "ds-sr-only" }, " tokens")));
+      h("span", { class: "profile-token-agent-copy" }, h("strong", {}, label), known && h("span", { class: "profile-token-agent-bar", "aria-hidden": "true" }, fill)),
+      h("span", { class: "profile-token-agent-count", title: known ? `${number(item.tokens)} ${plural(item.tokens, "token", "tokens")}` : "No token usage reported" }, known ? formatCount(item.tokens, "compact") : "Not reported", known && h("span", { class: "ds-sr-only" }, ` ${plural(item.tokens, "token", "tokens")}`)));
   }));
 }
 
 // Join UTC dates, not array positions. Hidden tokens never enter the graph.
 function chartData(data) {
-  const series = ["coding", "actions", ...(publicTokens(data) ? ["tokens"] : [])];
-  const sources = { actions: data.daily, coding: data.coding?.available === true ? data.coding.daily : null, tokens: publicTokens(data)?.daily };
+  const tokens = publicTokens(data), history = tokenHistory(tokens);
+  const series = ["coding", "actions", ...(tokens ? ["tokens"] : [])];
+  const sources = { actions: data.daily, coding: data.coding?.available === true ? data.coding.daily : null, tokens: history ? history.daily : tokens?.daily };
   const maps = Object.fromEntries(series.map(key => [key, new Map((Array.isArray(sources[key]) ? sources[key] : []).filter(day => day && typeof day.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day.date)).map(day => [day.date, count(day.count)]))]));
   const dates = [...new Set(series.flatMap(key => [...maps[key].keys()]))].sort().slice(-84);
   return { series, availability: Object.fromEntries(series.map(key => [key, sources[key] != null])), daily: dates.map(date => ({ date, values: Object.fromEntries(series.map(key => [key, sources[key] == null ? null : maps[key].get(date) || 0])) })) };
@@ -615,7 +658,7 @@ function updateDesk(section, data) {
         eventMark(event, "ds-focus-mark"),
         h("div", { class: "ds-focus-content" }, h("div", { class: "profile-event-line" },
           h("h3", { class: "ds-focus-title" }, statusText(event.action || "Agent activity")), statusLabel("In progress")),
-          event.description && h("p", { class: "ds-hint" }, event.description),
+          eventContext(event) && h("p", { class: "ds-hint" }, eventContext(event)),
           event.summarySource === "jev" && h("span", { class: "ds-hint" }, "Jev summary"),
           h("div", { class: "ds-focus-meta" }, h("span", {}, eventEvidence(event)), h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
       if (row) row.replaceChildren(...content.childNodes); else row = content;
@@ -692,7 +735,7 @@ function updatePresentation(card, data) {
   const highlights = card.querySelector(".profile-highlights");
   updateHighlights(highlights, data.profile);
   updateDesk(card.querySelector(".profile-desk"), data);
-  setText(card.querySelector(".profile-receipt-count"), data.activity?.enabled === true ? `${number(streamEvents(data.activity).length)} recent events` : "Activity labels are private");
+  setText(card.querySelector(".profile-receipt-count"), data.activity?.enabled === true ? `${number(streamEvents(data.activity).length)} recent events` : "Activity off");
   if (card.dataset.profileLayout !== layout) {
     const focus = card.contains(document.activeElement) ? document.activeElement : null;
     const desk = card.querySelector(".profile-desk"), overview = card.querySelector(".profile-overview"), categories = card.querySelector(".profile-category-summary"), agents = card.querySelector(".profile-agents");
@@ -736,6 +779,7 @@ export function updateProfileCard(card, data) {
   updatePresentation(card, data);
   updateIdentityExtras(card, data);
   card.querySelector(".profile-footnote p").textContent = privacyText(data.activity?.enabled === true, profileHighlights(profile).length > 0);
+  card.querySelector(".profile-footnote").hidden = data.activity?.enabled === true;
   const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
   updateFlex(card.querySelector(".profile-flex"), data);
   updateTokens(card.querySelector(".profile-tokens"), data);

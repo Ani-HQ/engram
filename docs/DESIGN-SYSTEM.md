@@ -153,7 +153,7 @@ category disclosure retains the recorded Engram scope. If category percentages
 are shown, their denominator is only that recorded sample; a positive share
 below 1% reads “<1%”.
 
-Composed in `web/profile.js` and `web/showcase.css` from the marketing kit: a `.ds-dotgrid` hero (avatar, `@slug`, a presence pill that pulses only while an agent has a fresh running report, share actions), then hairline cards. The token hero has no live badge. Its label row includes a borderless `logoList` marks variant labeled “Connected agents”, sourced only from the server’s current `connectedProducts` list. Known products appear once; unknown current connections use one generic mark. There is no fallback to historical agents or running reports. Each card chooses its logo order once and preserves that order and its mark nodes across stream snapshots and activity expiry. The identity header retains the genuine working count and its freshness deadline. There is no historical logo row in the identity header. Team and personal profile labels are server-derived; personal owners explicitly select current teams to include their attributable activity, which can overlap the team profile. The settings compose existing cards, switches and workspace buttons; unsaved source changes hide the cached preview until saved. Recent token counters say “reported”, with unknown rolling windows shown as unavailable rather than zero. Public receipts show fixed operation descriptions and visible observed/reported provenance; source content remains private. Totals use `.ds-stat`. The 12-week calendar uses the shared categorical activity bands at four positive strengths and derives its facts from the public UTC daily series. On phones the chart fits the width (24px+ day targets) instead of scrolling. The social card (`renderShowcaseCard`, 1200×630) keeps its static Engram-action composition: the dot-grid hero with name, optional photo, bio, the three `.ds-stat` totals and product marks on the left, and the "Shipping rhythm" card (streak, best day, chart) on the right. It renders with static Inter cuts in `gateway/assets/card-fonts`, because resvg ignores the variable font's weight axis. "The agent crew" lists historical activity actors grouped by their latest known product (an `.ds-mark`, the product name, all-time actions and the agent count). It comes from the aggregate `agents` field: products outside the known list collapse into "Other agents", and agent names are never published. The **flex band** leads the profile (after highlights in Field notes): the all-time token total as a `statHero` primary counter with exact digits, the current connected-product marks, and "+N in the past 2 hours · N today"; beside it Tasks completed, Agent actions, Agents and Active days. Each stream snapshot animates counters with `counterTo` from the last real value to the new one. **Token burn** shows today and the past 2 hours, the input / output / cache read / cache write mix (one accent at four strengths, words in the legend) and a per-product leaderboard with real product marks. Every token surface is hidden when the snapshot has no `tokens` field (older server) or `tokens.enabled` is false, and its footnote says the counts come from each agent's local session log, sent by the Engram connector, not observed by Engram.
+Composed in `web/profile.js` and `web/showcase.css` from the marketing kit: a `.ds-dotgrid` hero (avatar, `@slug`, a presence pill that pulses only while an agent has a fresh running report, share actions), then hairline cards. The token hero has no live badge. Its label row includes a borderless `logoList` marks variant labeled “Connected agents”, sourced only from the server’s current `connectedProducts` list. Known products appear once; unknown current connections use one generic mark. There is no fallback to historical agents or running reports. Each card chooses its logo order once and preserves that order and its mark nodes across stream snapshots and activity expiry. The identity header retains the genuine working count and its freshness deadline. There is no historical logo row in the identity header. Team and personal profile labels are server-derived; personal owners explicitly select current teams to include their attributable activity, which can overlap the team profile. The settings compose existing cards, switches and workspace buttons; unsaved source changes hide the cached preview until saved. When original-date token history is available, Today and the calendar use those UTC dates, and undated usage stays outside the calendar. Earlier snapshots retain receipt counters labeled “reported”, with unknown rolling windows shown as unavailable rather than zero. Public receipts show fixed operation descriptions and visible observed/reported provenance; source content remains private. Totals use `.ds-stat`. The 12-week calendar uses the shared categorical activity bands at four positive strengths and derives its facts from the public UTC daily series. On phones the chart fits the width (24px+ day targets) instead of scrolling. The social card (`renderShowcaseCard`, 1200×630) keeps its static Engram-action composition: the dot-grid hero with name, optional photo, bio, the three `.ds-stat` totals and product marks on the left, and the "Shipping rhythm" card (streak, best day, chart) on the right. It renders with static Inter cuts in `gateway/assets/card-fonts`, because resvg ignores the variable font's weight axis. "The agent crew" lists historical activity actors grouped by their latest known product (an `.ds-mark`, the product name, all-time actions and the agent count). It comes from the aggregate `agents` field: products outside the known list collapse into "Other agents", and agent names are never published. The **flex band** leads the profile (after highlights in Field notes): the all-time token total as a `statHero` primary counter with exact digits, the current connected-product marks, and "+N in the past 2 hours · N today"; beside it Tasks completed, Agent actions, Agents and Active days. Each stream snapshot animates counters with `counterTo` from the last real value to the new one. **Token burn** shows Today (UTC) and Undated usage when original-date history is available; earlier snapshots retain reported-today and two-hour receipt windows. It keeps the input / output / cache read / cache write mix (one accent at four strengths, words in the legend) and shows every currently connected or positively reported product with its real mark. Connected products without a reported count read “Not reported” and have no usage bar. Every token surface is hidden when the snapshot has no `tokens` field (older server) or `tokens.enabled` is false, and its source label identifies reported agent usage from local session logs or account usage exports, sent by the Engram connector.
 
 The header's working pill adds small `identityMark` tiles in a `markStack`, one
 per canonical product in `live.workingProducts`. Their existing working-presence
@@ -581,3 +581,39 @@ created or copied code does not establish a connected or capable native adapter.
 
 Segmented filters retain a 44px minimum button target on narrow/coarse-pointer
 screens; their compact desktop rule must not override the shared touch minimum.
+
+
+## Omitted activity context
+
+When a public activity row has no approved supporting context, omit its description. Do not replace it with text announcing that titles, contents, names or task steps are private or redacted. Keep the action, real status, product mark, receipt time and observed/reported provenance. Jev context appears only when the public projection supplies an approved summary. Disabled publication and consent controls still explain the choice and what will be shared.
+
+
+## Token history and coverage
+
+`tokens.history.available` selects original-date token history for the unified
+calendar, the hero's Today sublabel and the Today (UTC) moment. Its
+`undatedTokens` value is shown as Undated usage with “Excluded from calendar”.
+The all-time total, input/output/cache mix and per-product totals continue to
+use the canonical `tokens` fields; history is never added to those totals.
+Earlier snapshots keep the receipt-based “Reported today” and two-hour windows.
+Changing modes preserves the moment nodes, selected calendar date and focus.
+
+The per-agent list is the union of current `connectedProducts` and positively
+reported products, without a six-row limit. Names and marks come from the
+public product catalog, never supplied labels. Missing connected usage says
+“Not reported”, not zero, and has no bar. Positive bars use their exact share
+of the largest reported product without a minimum visual percentage. A coverage
+line counts how many current products have a report; it is omitted when the
+current inventory is unavailable. Token opt-out removes this coverage along
+with every other token surface and calendar band.
+
+The token panel responds to its available inline width, including compact
+editor and gallery previews. Its mix and agent list stack below 600px; below
+280px the moments and mix legend use one column, and each agent's count follows
+its wrapping product name. Typography, spacing and surfaces retain the shared
+tokens at every width.
+
+The `/design-system#token-history` gallery mounts the actual panel with fixed
+original-date and undated counts, more than six known products, missing product
+reports, the earlier unknown rolling-window mode, and token sharing off. No
+logs or workspace data are read by the examples.
