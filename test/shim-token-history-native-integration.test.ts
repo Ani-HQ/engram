@@ -72,7 +72,7 @@ test('Hermes polling persists a numeric backlog before upload and retries after 
 test('unbound remote stores never execute a native usage command',async()=>{
  const folder=path.join(home,'.openclaw');mkdirSync(folder);writeFileSync(path.join(folder,'openclaw.json'),'{}');let calls=0;
  const r=await history.backfill(opts('openclaw'),deps([],{remoteReader:{spawnSync:()=>{calls++;throw Error('must not call');}}}));
- expect(r.skippedUnbound).toBe(1);expect(calls).toBe(0);
+ expect(r).toMatchObject({files:0,skippedUnbound:0});expect(calls).toBe(0);
 });
 test('OpenClaw retains one opaque source identity after a crash between indexed counts and native cursor persistence',async()=>{
  const folder=path.join(home,'.openclaw');mkdirSync(folder);writeFileSync(path.join(folder,'openclaw.json'),'{}');
@@ -117,4 +117,22 @@ test('automatic OpenClaw forwards a live clock so each freshly refreshed native 
  expect(await history.backfill(opts('openclaw'),deps([b],{remoteReader,now:()=>clock}))).toMatchObject({status:'completed',tokens:19});
  input=20;
  expect(await history.backfill(opts('openclaw'),deps([b],{remoteReader,now:()=>clock}))).toMatchObject({status:'completed',tokens:29});
+});
+
+test('connected runtime filtering does not parse unbound legacy logs or borrow its connected peer receiver',async()=>{
+ const old=path.join(home,'.claude/projects/old');mkdirSync(old,{recursive:true});writeFileSync(path.join(old,'session.jsonl'),'PRIVATE_UNBOUND_CONTENT');
+ const dir=path.join(home,'.openclaw');mkdirSync(dir);writeFileSync(path.join(dir,'openclaw.json'),'{}');
+ const parse=spyOn(require('../shim/token-history-readers'),'readSnapshot').mockImplementation(()=>{throw Error('Unbound legacy log must not be read');});
+ try {
+  const b=binding('*','fixture-token','openclaw'), remoteReader={spawnSync:()=>({status:0,stdout:JSON.stringify({updatedAt:NOW-1,totals:{input:10,output:2,cacheRead:3,cacheWrite:4},daily:[]})})};
+  const d=deps([b],{remoteReader});expect(await history.backfill(opts('all'),d)).toMatchObject({status:'completed',files:1,tokens:19,skippedUnbound:0});
+  expect(parse).not.toHaveBeenCalled();expect(posts(d)).toHaveLength(1);expect(JSON.parse(posts(d)[0].body).harness).toBe('openclaw');
+ }finally{parse.mockRestore();}
+});
+test('project-only explicit connections retain native log discovery and exact project routing',async()=>{
+ const project=path.join(home,'project');mkdirSync(project);const dir=path.join(home,'.claude/projects/fixture');mkdirSync(dir,{recursive:true});
+ writeFileSync(path.join(dir,'session.jsonl'),JSON.stringify({type:'assistant',sessionId:'native-project-session',cwd:project,timestamp:'2026-12-05T10:00:00Z',message:{id:'provider-message',usage:{input_tokens:10,output_tokens:2,cache_read_input_tokens:3,cache_creation_input_tokens:4}}})+'\n');
+ const b=binding(project,'fixture-token','claude');const d=deps([b]);
+ expect(await history.backfill(opts('claude'),d)).toMatchObject({status:'completed',files:1,tokens:19});expect(posts(d)).toHaveLength(1);
+ expect(JSON.parse(posts(d)[0].body).harness).toBe('claude-code');
 });
