@@ -120,11 +120,26 @@ try:
     required = {'id','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'}
     if not required.issubset(columns): raise ValueError()
     db.execute('BEGIN')
+    model_totals = {}
+    model_kind = db.execute("SELECT type FROM sqlite_master WHERE name='session_model_usage'").fetchone()
+    if model_kind is not None:
+        if model_kind != ('table',): raise ValueError()
+        model_columns = {r[1] for r in db.execute('PRAGMA table_info(session_model_usage)')}
+        if not {'session_id','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens'}.issubset(model_columns): raise ValueError()
+        for index, row in enumerate(db.execute('SELECT session_id,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM session_model_usage ORDER BY session_id LIMIT 100001')):
+            if index >= 100000: raise ValueError()
+            native, *counts = row
+            if not isinstance(native, str) or not 1 <= len(native) <= 200 or any(type(v) is not int or not 0 <= v <= 1000000000000 for v in counts): raise ValueError()
+            model_before = model_totals.get(native, [0,0,0,0])
+            model_after = [a+b for a,b in zip(model_before, counts)]
+            if any(v > 1000000000000 for v in model_after): raise ValueError()
+            model_totals[native] = model_after
     rows = []
     for row in db.execute('SELECT id,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM sessions ORDER BY id LIMIT 20001'):
         if len(rows) >= limit: raise ValueError()
         native, *counts = row
         if not isinstance(native, str) or not 1 <= len(native) <= 200 or any(type(v) is not int or not 0 <= v <= 1000000000000 for v in counts): raise ValueError()
+        counts = [max(a,b) for a,b in zip(counts, model_totals.get(native, [0,0,0,0]))]
         rows.append({'session': hashlib.sha256(('hermes:' + native).encode()).hexdigest(), 'input':counts[0], 'output':counts[1], 'cacheRead':counts[2], 'cacheWrite':counts[3]})
     db.rollback(); db.close()
     if check(file) != before: raise ValueError()

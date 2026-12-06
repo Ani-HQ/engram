@@ -199,7 +199,7 @@ async function nativeHandoff(runtime, input, config, deps = {}) {
     await request(config, '/api/execution-runtime/heartbeat', { protocolVersion: 1, capable: true, version: VERSION, mode: config.mode }, deps);
     await request(config, '/api/execution-runtime/requests', { nativeRequestId: entry.nativeRequestId, sessionId: entry.sessionId,
       kind: input.tool_name === 'AskUserQuestion' ? 'question' : 'blocked', title: input.tool_name === 'AskUserQuestion' ? 'Answer in the native agent' : 'Review permission in the native agent',
-      summary: 'This request needs the native interface. Its operation details were not sent to Engram.', operation, operationDigest: entry.operationDigest,
+      summary: 'Review this request in the native agent.', operation, operationDigest: entry.operationDigest,
       ...lifecycleLink(config, runtime, input), ...(operation.cwd ? { project: path.basename(operation.cwd) } : {}),
     }, deps);
   } catch { /* An unavailable handoff never changes the native permission flow. */ }

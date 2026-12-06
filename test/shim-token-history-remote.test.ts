@@ -59,6 +59,17 @@ describe('Hermes and OpenClaw automatic numeric usage sources', () => {
     for (const s of [SECRET, 'session-1', 'session-2', src.file, 'system_prompt', 'model_config']) expect(serialized).not.toContain(s);
   });
 
+  test('reconciles actual per-model native counters with session totals instead of adding overlapping tables', async () => {
+    const src = source('hermes');
+    database(src.file, [hermesRow('shared-session', 100, 10, 30, 4)], `db.execute('CREATE TABLE session_model_usage(session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER)')\ndb.execute("INSERT INTO session_model_usage VALUES ('shared-session','private-model-a',70,8,20,1)")\ndb.execute("INSERT INTO session_model_usage VALUES ('shared-session','private-model-b',45,1,9,5)")`);
+    const result = await readSource(src, null, { home, now });
+    expect(result.complete).toBe(true);
+    expect(result.snapshots[0].totals).toEqual(counts(115, 10, 30, 6));
+    expect(result.snapshots[0].days).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain('private-model');
+    expect(JSON.stringify(result)).not.toContain('shared-session');
+  });
+
   test('reads active Hermes WAL snapshots without checkpointing or changing application rows', async () => {
     const src = source('hermes');
     const script = `import sqlite3,sys\ndb=sqlite3.connect(sys.argv[1])\ndb.execute('PRAGMA journal_mode=WAL')\ndb.execute('CREATE TABLE sessions(id TEXT,input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER)')\ndb.execute("INSERT INTO sessions VALUES ('wal-session',9,2,4,1)")\ndb.commit()\nprint('ready',flush=True)\nsys.stdin.read()\ndb.close()`;

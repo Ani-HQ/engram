@@ -258,7 +258,9 @@ Default profiles are discovered automatically; register each custom
 The private source registry is additive, so several independent profiles on
 one computer can sync through the same timer. Custom OpenClaw state directories
 can be registered with the corresponding `source add openclaw` command.
-Native session IDs deduplicate copied profiles. Its cumulative counters do not
+Per-session counters take the maximum of the session total and its summed
+model-usage rows, so overlapping tables are never added twice. Native session
+IDs deduplicate copied profiles. Its cumulative counters do not
 provide request dates, so these totals remain undated, including future polling
 increments. OpenClaw uses its documented read-only `usage.cost` Gateway RPC in
 UTC mode across all agents, preserving retained daily token buckets. Each

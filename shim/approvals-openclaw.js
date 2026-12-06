@@ -155,7 +155,7 @@ async function openClawCycle(config, gateway, deps = {}) {
     if (entry.ackPending) { await flushNativeAck(config, entry, deps); continue; }
     if (entry.status !== 'waiting') { if (entry.status === 'attempted') await reconcile(config, entry, gateway, deps); continue; }
     await approvals.request(config, '/api/execution-runtime/requests', { nativeRequestId: entry.nativeRequestId, sessionId: entry.sessionId, kind: entry.nativeOnly ? 'blocked' : 'permission',
-      title: entry.nativeOnly ? 'Review permission in OpenClaw' : 'Run a command', summary: entry.nativeOnly ? 'This request needs the native interface. Its operation details were not sent to Engram.' : 'OpenClaw requested one-time command execution.', project: entry.operation.cwd ? path.basename(entry.operation.cwd) || 'OpenClaw' : 'OpenClaw',
+      title: entry.nativeOnly ? 'Review permission in OpenClaw' : 'Run a command', summary: entry.nativeOnly ? 'Review this request in the native agent.' : 'OpenClaw requested one-time command execution.', project: entry.operation.cwd ? path.basename(entry.operation.cwd) || 'OpenClaw' : 'OpenClaw',
       operation: entry.operation, operationDigest: entry.operationDigest, ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
       ...(entry.taskId && entry.runId ? { taskId: entry.taskId, runId: entry.runId } : {}),
     }, deps);
