@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { contributionGrid, profileCard, publicTokens, updateProfileCard, updateProfileTimes } from "./profile.js";
+import { contributionGrid, profileCard, profileSkeleton, publicTokens, updateProfileCard, updateProfileTimes } from "./profile.js";
 
 const dataKey = (key: string) => key.slice(5).replace(/-([a-z])/g, (_: string, letter: string) => letter.toUpperCase());
 class Element {
@@ -11,14 +11,15 @@ class Element {
   get className() { return this.attrs.class || ""; }
   get classList() { return { contains: (name: string) => this.className.split(" ").includes(name) }; }
   get childNodes() { return [...this.children]; }
+  get nextSibling() { const siblings = this.parentElement?.children || []; return siblings[siblings.indexOf(this) + 1] || null; }
   setAttribute(key: string, value: string) { this.attrs[key] = value; if (key.startsWith("data-")) this.dataset[dataKey(key)] = value; if (key === "tabindex") this.tabIndex = Number(value); if (key === "hidden") this.hidden = true; }
   removeAttribute(key: string) { delete this.attrs[key]; if (key.startsWith("data-")) delete this.dataset[dataKey(key)]; }
   getAttribute(key: string) { return key.startsWith("data-") ? this.dataset[dataKey(key)] ?? null : this.attrs[key] ?? null; }
   addEventListener(key: string, callback: Function) { this.events[key] = callback; }
   append(...items: Element[]) { items.forEach(item => { item.remove(); item.parentElement = this; this.children.push(item); }); }
   insertBefore(item: Element, before: Element | null) { item.remove(); item.parentElement = this; const index = before ? this.children.indexOf(before) : -1; this.children.splice(index < 0 ? this.children.length : index, 0, item); }
-  remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(item => item !== this); this.parentElement = null; }
-  replaceChildren(...items: Element[]) { this.children.forEach(item => item.parentElement = null); this.children = []; this.text = ""; this.append(...items); }
+  remove() { if (this.parentElement) { if (this.contains((document as any).activeElement)) (document as any).activeElement = document.body; this.parentElement.children = this.parentElement.children.filter(item => item !== this); } this.parentElement = null; }
+  replaceChildren(...items: Element[]) { this.children.forEach(item => item.remove()); this.children = []; this.text = ""; this.append(...items); }
   replaceWith(item: Element) { const parent = this.parentElement; if (parent) { parent.insertBefore(item, this); this.remove(); } }
   get textContent(): string { return this.text + this.children.map(item => item.textContent).join(""); }
   set textContent(value: string) { this.replaceChildren(); this.text = value; }
@@ -44,6 +45,100 @@ const daily = [{ date: "2026-10-23", count: 1 }, { date: "2026-10-24", count: 2 
 const event = { id: "a".repeat(32), agent: { product: "codex", label: "Codex" }, agentAlias: "private laptop alias", service: "github", action: "GitHub activity", status: "running", evidence: "reported", updatedAt: "2026-10-25T10:00:00Z", taskTitle: "private task title", resource: "https://private.example/doc" };
 const stat = (card: Element, key: string) => card.querySelector(`[data-public-stat="${key}"] [data-counter-digits]`)!.textContent;
 const sample = { profile: { displayName: "Ada", bio: "Building useful things.", slug: "ada" }, stats: { totalActions: 6, activeAgents: 1, activeDays: 3 }, daily, tools: [{ category: "code", count: 6 }], live: { workingAgents: 1, recentlyActiveAgents: 1, completedAgents: 1, staleActions: 0 }, activity: { enabled: true, events: [event] } };
+
+test("public bootstrap retains its server loading nodes and settles into retry or real content", async () => {
+  const globals = { window: globalThis.window, location: globalThis.location, fetch: globalThis.fetch, EventSource: globalThis.EventSource };
+  const events: Record<string, Function> = {};
+  const pending: Array<(response: Response) => void> = [];
+  const root = new Element("div"); root.dataset.slug = sample.profile.slug;
+  const main = new Element("main"); main.setAttribute("class", "public-page");
+  const firstPaint = profileSkeleton() as unknown as Element;
+  main.append(firstPaint); root.append(main);
+  const body = new Element("body"); body.append(root);
+  Object.assign(document, {
+    body, hidden: false,
+    querySelector: (selector: string) => selector === "#public-showcase" ? root : null,
+    querySelectorAll: () => [], addEventListener: () => {},
+  });
+  Object.assign(globalThis, {
+    window: { addEventListener: (name: string, callback: Function) => { events[name] = callback; } },
+    location: { origin: "https://engram.example" }, EventSource: undefined,
+    fetch: () => new Promise<Response>(resolve => pending.push(resolve)),
+  });
+  try {
+    await import("./showcase.js?preserve-server-loading");
+    expect(pending).toHaveLength(1);
+    expect(root.children[0]).toBe(main);
+    expect(root.querySelector("[data-profile-loading]")).toBe(firstPaint);
+    expect(firstPaint.getAttribute("aria-busy")).toBe("true");
+    expect(firstPaint.textContent).not.toMatch(/\d|tokens|agents connected/i);
+
+    pending.shift()!(new Response(null, { status: 503 }));
+    await Bun.sleep(0);
+    expect(root.querySelector("[data-profile-loading]")).toBeNull();
+    expect(root.textContent).toContain("Couldn’t connect to activity.");
+    const retry = root.querySelector("button")!;
+    const request = retry.events.click();
+    const retryLoading = root.querySelector("[data-profile-loading]");
+    expect(retryLoading).not.toBeNull();
+    expect(retryLoading).not.toBe(firstPaint);
+    expect(pending).toHaveLength(1);
+    pending.shift()!(Response.json(sample));
+    await request;
+    expect(root.querySelector("[data-profile-loading]")).toBeNull();
+    expect(root.querySelector(".public-profile")).not.toBeNull();
+    expect(root.querySelector("main")!.classList.contains("ds-reveal-content")).toBe(true);
+    expect(root.textContent).toContain("Ada");
+    expect(root.textContent).not.toContain("Couldn’t connect to activity.");
+  } finally {
+    events.pagehide?.();
+    Object.assign(globalThis, globals);
+  }
+});
+
+test("settling a public profile keeps focused server navigation attached", async () => {
+  const globals = { window: globalThis.window, location: globalThis.location, fetch: globalThis.fetch, EventSource: globalThis.EventSource };
+  const events: Record<string, Function> = {};
+  let complete!: (response: Response) => void;
+  const root = new Element("div"); root.dataset.slug = sample.profile.slug;
+  const skip = new Element("a"); skip.className = "ds-button ds-skip-link";
+  const header = new Element("header"); header.className = "public-header";
+  const home = new Element("a"); home.className = "wordmark";
+  const cta = new Element("a", "Make your own"); cta.className = "ds-button public-header-cta";
+  header.append(home, cta);
+  const main = new Element("main"); main.className = "public-page";
+  const firstPaint = profileSkeleton() as unknown as Element; main.append(firstPaint);
+  root.append(skip, header, main);
+  const body = new Element("body"); body.append(root);
+  Object.assign(document, {
+    body, hidden: false,
+    querySelector: (selector: string) => selector === "#public-showcase" ? root : null,
+    querySelectorAll: () => [], addEventListener: () => {},
+  });
+  Object.assign(globalThis, {
+    window: { addEventListener: (name: string, callback: Function) => { events[name] = callback; } },
+    location: { origin: "https://engram.example" }, EventSource: undefined,
+    fetch: () => new Promise<Response>(resolve => { complete = resolve; }),
+  });
+  cta.focus();
+  try {
+    await import("./showcase.js?preserve-loading-navigation");
+    expect(root.querySelector("[data-profile-loading]")).toBe(firstPaint);
+    expect(document.activeElement).toBe(cta as any);
+    complete(Response.json(sample));
+    await Bun.sleep(0);
+    expect(root.querySelector("[data-profile-loading]")).toBeNull();
+    expect(root.querySelector(".public-profile")).not.toBeNull();
+    expect(root.querySelector(".ds-skip-link")).toBe(skip);
+    expect(root.querySelector(".public-header")).toBe(header);
+    expect(header.querySelector(".public-header-cta")).toBe(cta);
+    expect(header.querySelector(".wordmark")).toBe(home);
+    expect(document.activeElement).toBe(cta as any);
+  } finally {
+    events.pagehide?.();
+    Object.assign(globalThis, globals);
+  }
+});
 
 describe("public activity profile", () => {
   test("tool activity groups source counts and keeps small Engram shares visible", () => {

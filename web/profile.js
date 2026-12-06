@@ -3,6 +3,7 @@ import { contributionBands, evidenceList, formatCount, identityMark, logoList, m
 import { canonicalAgentProduct } from "./agent-product.js";
 import { icon } from "./icons.js";
 import { statusLabel } from "./status-label.js";
+import { loadingTreeElement, profileLoadingTree } from "./loading-pattern.js";
 
 export function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -833,8 +834,5 @@ function updateChart(card, data) {
 }
 
 export function profileSkeleton() {
-  return h("div", { class: "profile-skeleton", role: "status", "aria-busy": "true", "aria-label": "Loading activity profile" },
-    h("div", { class: "ds-skeleton", "data-size": "short" }), h("div", { class: "ds-skeleton", "data-size": "heading" }), h("div", { class: "ds-skeleton" }),
-    h("div", { class: "skeleton-stats" }, [1, 2, 3].map(() => h("div", { class: "ds-skeleton", "data-size": "heading" }))),
-    h("div", { class: "skeleton-chart" }, Array.from({ length: 84 }, () => h("span", { class: "ds-skeleton" }))));
+  return loadingTreeElement(profileLoadingTree());
 }

@@ -605,6 +605,12 @@ describe("public activity projection", () => {
     expect(html).toContain("/card.png");
     expect(html).toContain('href="/showcase.css"');
     expect(html).toContain('id="public-showcase" data-slug="my-agents"');
+    expect(html).toContain('data-profile-loading=""');
+    expect(html).toContain('class="public-page" id="main"');
+    expect(html).toContain('aria-label="Engram home"');
+    expect(html).toContain('<noscript><section class="public-showcase-fallback">');
+    expect(html).toContain("&lt;img src=x onerror=&quot;evil()&quot;&gt;</h1>");
+    expect(html.slice(html.indexOf('<main'), html.indexOf('<noscript>'))).not.toContain("evil()");
     expect(svg).not.toContain("private task text");
   });
 
