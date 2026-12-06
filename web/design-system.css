@@ -12,6 +12,11 @@
   --ds-muted: #a1aaa6;
   --ds-accent: #77d9ad;
   --ds-accent-ink: #10261b;
+  --ds-loader-size: var(--ds-space-16);
+  --ds-loader-ring-duration: 2200ms;
+  --ds-loader-inner-duration: 3200ms;
+  --ds-placeholder-border: color-mix(in srgb, var(--ds-muted) 13%, transparent);
+  --ds-placeholder-fill: color-mix(in srgb, var(--ds-muted) 9%, transparent);
   --ds-input-border: #65716b;
   --ds-success: #83dcb0;
   --ds-warning: #edc686;
@@ -414,6 +419,46 @@ html[data-design-system] .ds-resource-chip:is(:hover, :active) { transform: none
 .ds-loading-lines .ds-skeleton:last-child { width: 70%; }
 .ds-loading[data-compact='true'] { display: flex; align-items: center; gap: var(--ds-space-2); padding: 0; border: 0; background: transparent; }
 .ds-loading[data-compact='true'] > .ds-spinner { margin-top: 0; }
+/* Kokonut UI Loader's layered-ring pattern, adapted to the canonical mark.
+   Local CSS only. The rings describe a pending request, never completion. */
+.ds-orbit-loader { display: flex; align-items: center; gap: var(--ds-space-5); min-width: 0; }
+.ds-orbit-loader-mark { position: relative; flex: 0 0 var(--ds-loader-size); display: grid; place-items: center; width: var(--ds-loader-size); height: var(--ds-loader-size); }
+.ds-orbit-loader-mark > img { width: var(--ds-mark-md); height: var(--ds-mark-md); object-fit: contain; }
+.ds-orbit-loader-ring { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(from 0deg, transparent 18%, color-mix(in srgb, var(--ds-accent) 12%, transparent) 52%, var(--ds-accent) 100%); mask: radial-gradient(farthest-side, transparent calc(100% - 1px), #000 calc(100% - 1px)); animation: ds-spin var(--ds-loader-ring-duration) linear infinite; }
+.ds-orbit-loader-ring[data-ring='inner'] { inset: var(--ds-space-2); opacity: .55; animation-duration: var(--ds-loader-inner-duration); animation-direction: reverse; }
+.ds-orbit-loader-copy { display: grid; gap: var(--ds-space-1); min-width: 0; }
+.ds-orbit-loader-label { color: var(--ds-ink); font-size: var(--ds-text-base); font-weight: 500; line-height: 1.5; }
+.ds-orbit-loader-description { color: var(--ds-muted); font-size: var(--ds-text-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.ds-orbit-loader[data-motion-paused='true'] .ds-orbit-loader-ring { animation-play-state: paused; }
+.ds-placeholder-panel { border: 1px solid var(--ds-placeholder-border); border-radius: var(--ds-radius-panel); background: color-mix(in srgb, var(--ds-surface) 45%, transparent); }
+.ds-placeholder-surface { position: relative; isolation: isolate; overflow: hidden; }
+.ds-placeholder-surface::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(110deg, transparent 25%, color-mix(in srgb, var(--ds-ink) 3%, transparent) 45%, transparent 65%); animation: ds-shimmer var(--ds-shimmer-duration) var(--ds-ease-in-out) infinite; }
+[aria-busy='true'] .ds-placeholder-surface .ds-skeleton::after { animation: none; opacity: 0; }
+.ds-placeholder-surface .ds-skeleton { background: var(--ds-placeholder-fill); border-radius: var(--ds-radius-control); }
+.ds-skeleton[data-shape='avatar'] { width: var(--ds-profile-avatar-md); height: var(--ds-profile-avatar-md); border-radius: 50%; }
+.ds-skeleton[data-shape='eyebrow'] { width: 72px; max-width: 65%; height: 8px; }
+.ds-skeleton[data-shape='title'] { width: min(260px, 75%); height: 28px; }
+.ds-skeleton[data-shape='bio'] { width: min(410px, 90%); height: 10px; }
+.ds-skeleton[data-shape='number'] { width: min(240px, 80%); height: 46px; }
+.ds-skeleton[data-shape='stat'] { width: 64px; max-width: 75%; height: 25px; }
+.ds-skeleton[data-shape='caption'] { width: min(180px, 70%); height: 8px; }
+.ds-skeleton[data-shape='section'] { width: 100px; height: 10px; }
+.ds-skeleton[data-shape='tile'] { width: 100%; height: 60px; }
+.ds-skeleton[data-shape='mark'] { width: var(--ds-mark-md); height: var(--ds-mark-md); flex-shrink: 0; }
+.ds-skeleton[data-shape='row-title'] { width: 75%; height: 10px; }
+.ds-skeleton[data-shape='day'] { width: 100%; height: auto; aspect-ratio: 1; border-radius: 3px; }
+.ds-placeholder-surface[data-motion-paused='true']::after { animation-play-state: paused; }
+.ds-profile-loading-preview { container-type: inline-size; padding: var(--ds-space-6); border: 1px solid var(--ds-placeholder-border); border-radius: var(--ds-radius-panel); background: var(--ds-paper); }
+.ds-loading-outcome { display: grid; align-content: center; min-height: 660px; max-width: 440px; margin-inline: auto; }
+.ds-loading-outcome .ds-button { justify-self: start; }
+[data-motion='reduced'] .ds-orbit-loader-ring, [data-motion='reduced'] .ds-placeholder-surface::after,
+[data-input='keyboard'] .ds-orbit-loader-ring, [data-input='keyboard'] .ds-placeholder-surface::after { animation: none !important; }
+[data-motion='reduced'] .ds-reveal-content, [data-input='keyboard'] .ds-reveal-content { animation: none !important; filter: none; transform: none; }
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .ds-orbit-loader-ring, .ds-placeholder-surface::after { animation: none !important; }
+  .ds-placeholder-surface::after { opacity: 0; }
+}
+@media (max-width: 600px) { .ds-orbit-loader { gap: var(--ds-space-4); } }
 html[data-design-system] :is(button, .ds-button)[data-feedback='success'] { color: var(--ds-success); background: transparent; border-color: var(--ds-success); }
 html[data-design-system] :is(button, .ds-button)[data-feedback='error'] { color: var(--ds-danger); background: transparent; border-color: var(--ds-danger); }
 .ds-feedback-icon { animation: ds-feedback-arrive var(--ds-duration-base) var(--ds-ease-out) 1; }

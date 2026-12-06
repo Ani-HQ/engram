@@ -8,6 +8,7 @@ import { brandCatalog } from "../../web/brand-catalog.js";
 import { sourceBrands } from "../../web/tooling.js";
 import { canonicalAgentProduct } from "../../web/agent-product.js";
 import { SHOWCASE_CATEGORIES } from "./showcase-categories";
+import { loadingTreeHtml, profileLoadingTree } from "../../web/loading-pattern.js";
 export { SHOWCASE_CATEGORIES, showcaseCategory } from "./showcase-categories";
 
 export type ShowcaseLayout = "studio" | "field-notes";
@@ -380,7 +381,7 @@ export function renderShowcasePage(activity: PublicActivity, origin: string): st
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${escape(title)}">
 <meta name="twitter:description" content="${escape(description)}"><meta name="twitter:image" content="${escape(urls.card!)}">
 <link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"><script type="module" src="/showcase.js"></script>
-</head><body><div id="public-showcase" data-slug="${escape(profile.slug)}"><main class="public-showcase-fallback"><p>engram</p><h1>${escape(profile.displayName || profile.slug)}</h1><p>${escape(description)}</p><p>${escape(summary)}</p></main></div></body></html>`;
+</head><body><div id="public-showcase" data-slug="${escape(profile.slug)}"><a class="ds-button ds-skip-link" href="#main">Skip to content</a><header class="public-header"><a class="wordmark" href="/" aria-label="Engram home"><img class="brand-mark" src="/brand/engram-mark.svg" width="32" height="32" alt="">engram</a><a class="ds-button public-header-cta" href="/">Make your own</a></header><main class="public-page" id="main" tabindex="-1">${loadingTreeHtml(profileLoadingTree())}<noscript><section class="public-showcase-fallback"><p>engram</p><h1>${escape(profile.displayName || profile.slug)}</h1><p>${escape(description)}</p><p>${escape(summary)}</p></section></noscript></main></div></body></html>`;
 }
 
 export function renderUnavailableShowcasePage(): string {

@@ -13,6 +13,24 @@ const copyTimers = new WeakMap();
 const toast = h("div", { class: "sr-only", role: "status", "aria-live": "polite" });
 document.body.append(toast);
 
+// The server already exposes this navigation while its snapshot is pending.
+// Keep the actual nodes attached so settling a request cannot discard focus.
+const skipLink = root?.querySelector(".ds-skip-link") || h("a", { class: "ds-button ds-skip-link", href: "#main" }, "Skip to content");
+const publicHeader = root?.querySelector(".public-header") || h("header", { class: "public-header" },
+  h("a", { class: "wordmark", href: "/", "aria-label": "Engram home" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "engram"),
+  h("a", { class: "ds-button public-header-cta", href: "/" }, "Make your own"));
+
+function showView(nodes) {
+  const retained = new Set(nodes);
+  for (const child of [...root.childNodes]) if (!retained.has(child)) child.remove();
+  // Insert only missing or reordered nodes. replaceChildren would temporarily
+  // detach even reused header links, causing browsers to move focus to body.
+  for (let index = nodes.length - 1; index >= 0; index--) {
+    const node = nodes[index], next = nodes[index + 1] || null;
+    if (node.parentElement !== root || node.nextSibling !== next) root.insertBefore(node, next);
+  }
+}
+
 async function copyValue(button, value, label, confirmation) {
   const restore = () => button.replaceChildren(...(typeof label === "function" ? label() : [label]));
   if (button.getAttribute("aria-busy") === "true") return;
@@ -30,10 +48,10 @@ function unavailable(reason) {
   watcher?.stop();
   clearInterval(timeRefresh);
   const unpublished = reason === "unpublished";
-  root.replaceChildren(h("main", { class: "public-unavailable ds-heading-group", id: "main" },
+  showView([skipLink, publicHeader, h("main", { class: "public-unavailable ds-heading-group", id: "main" },
     h("h1", {}, unpublished ? "This live view has ended." : "Couldn’t connect to activity."),
     h("p", {}, unpublished ? "The profile may have changed or been unpublished. Try again to check its current public view." : "Please try again in a moment."),
-    h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again"), h("a", { href: "/" }, "Back to engram"))));
+    h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again"), h("a", { href: "/" }, "Back to engram")))]);
 }
 
 function render(data) {
@@ -55,10 +73,8 @@ function render(data) {
   const connection = h("div", { class: "live-connection", "data-state": "connecting" }, h("span", { class: "live-connection-status" }, label), connectionNote, refresh);
   const card = profileCard(data);
   const view = [document.querySelector('meta[name="engram-demo"]') && h("div", { class: "demo" }, "Local preview", h("span", {}, "Sample public profile. No real account data.")),
-    h("a", { class: "ds-button ds-skip-link", href: "#main" }, "Skip to content"),
-    h("header", { class: "public-header" }, h("a", { class: "wordmark", href: "/", "aria-label": "Engram home" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "engram"),
-      h("a", { class: "ds-button public-header-cta", href: "/" }, "Make your own", icon("arrow-up-right", { size: 15 }))),
-    h("main", { class: "public-page", id: "main", tabindex: "-1" }, connection, card,
+    skipLink, publicHeader,
+    h("main", { class: "public-page ds-reveal-content", id: "main", tabindex: "-1" }, connection, card,
       h("section", { class: "public-cta ds-dotgrid", "aria-label": "Make a profile like this" },
         h("img", { class: "public-cta-mark", src: "/brand/engram-mark.svg", width: 40, height: 40, alt: "" }),
         h("h2", {}, "Your agents do the work.", h("span", {}, "Show it off.")),
@@ -67,13 +83,13 @@ function render(data) {
       h("div", { class: "public-links" }, h("span", {}, "For builders and bots"), streamCopy, h("a", { href: jsonUrl }, "JSON"), h("a", { href: `${jsonUrl}/card.svg`, target: "_blank", rel: "noopener" }, "Share card"))),
     h("footer", { class: "public-bottom" }, "Highlights are chosen by the profile owner. Activity uses broad labels with observed or agent-reported sources. Fresh running reports are from the last 15 minutes; times use UTC.")].filter(Boolean);
   card.querySelector(".profile-actions")?.replaceChildren(post, share);
-  root.replaceChildren(...view);
+  showView(view);
   clearInterval(timeRefresh);
   timeRefresh = setInterval(() => { if (!document.hidden && card.isConnected) updateProfileTimes(card); }, 30_000);
   watcher = watchPublicActivity(streamUrl, {
     snapshot: snapshot => {
       if (snapshot.profile.slug !== slug) return;
-      if (!card.isConnected) root.replaceChildren(...view);
+      if (!card.isConnected) showView(view);
       updateProfileCard(card, snapshot);
       document.title = `${snapshot.profile.displayName || snapshot.profile.slug} · engram`;
     },
@@ -85,9 +101,9 @@ function render(data) {
     },
     interrupted: () => {
       document.title = "Reconnecting · engram";
-      root.replaceChildren(h("main", { class: "public-unavailable ds-heading-group", id: "main" },
+      showView([skipLink, publicHeader, h("main", { class: "public-unavailable ds-heading-group", id: "main" },
         h("h1", {}, "Reconnecting to activity…"), h("p", {}, "The live view will return when a fresh public snapshot is available."),
-        h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again"))));
+        h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again")))]);
     },
     closed: unavailable,
   });
@@ -99,7 +115,11 @@ async function load() {
   watcher?.stop(); clearInterval(timeRefresh); loading?.abort(); loading = new AbortController();
   const request = loading;
   const timeout = setTimeout(() => request.abort(), 8000);
-  root.replaceChildren(h("main", { class: "public-page", id: "main" }, profileSkeleton()));
+  // Keep the server's actual loading nodes through module startup. Replacing
+  // them would restart motion and introduce a second, mismatched first paint.
+  if (!root.querySelector("[data-profile-loading]")) {
+    showView([skipLink, publicHeader, h("main", { class: "public-page", id: "main", tabindex: "-1" }, profileSkeleton())]);
+  }
   try {
     const response = await fetch(jsonUrl, { credentials: "omit", cache: "no-store", signal: request.signal });
     if (current !== version) return;

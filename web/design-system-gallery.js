@@ -5,7 +5,34 @@ import { agentVisual, toolVisual, visualIcon } from './tooling.js';
 import { createJevSettingsPanel } from './jev-settings.js';
 import { friendAccessCard } from './access-view.js';
 import { mountWorkBoardGallery } from './work-board-gallery.js';
-import { codingActivity, tokenSummary } from './profile.js';
+import { codingActivity, tokenSummary, profileSkeleton } from './profile.js';
+
+const profileLoadingPreview = document.getElementById('profile-loading-preview');
+const profileLoadingState = document.getElementById('profile-loading-state');
+const profileLoadingReduced = document.getElementById('profile-loading-reduced');
+function renderProfileLoadingPreview() {
+  if (!profileLoadingPreview) return;
+  profileLoadingPreview.setAttribute('data-motion', profileLoadingReduced.checked ? 'reduced' : 'full');
+  const state = profileLoadingState.value;
+  if (state === 'loading') profileLoadingPreview.replaceChildren(profileSkeleton());
+  else {
+    const panel = document.createElement('div'); panel.className = 'ds-loading-outcome ds-heading-group ds-reveal-content';
+    const title = document.createElement('h3');
+    title.textContent = state === 'ready' ? 'Activity is ready.' : state === 'empty' ? 'No activity yet.' : 'Couldn’t connect to activity.';
+    const description = document.createElement('p'); description.className = 'ds-hint';
+    description.textContent = state === 'ready' ? 'A real snapshot replaces the scaffold as soon as it arrives. This is a local success example.' : state === 'empty' ? 'An empty snapshot settles loading too. No example activity is added to a real profile.' : 'The request has ended. The loading animation stops and a retry is available.';
+    panel.append(title, description);
+    if (state === 'error') {
+      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'ds-button'; retry.textContent = 'Try again';
+      retry.addEventListener('click', () => { profileLoadingState.value = 'loading'; renderProfileLoadingPreview(); }); panel.append(retry);
+    }
+    profileLoadingPreview.replaceChildren(panel);
+  }
+  document.getElementById('profile-loading-feedback').textContent = `${state === 'loading' ? 'Loading' : state === 'ready' ? 'Loaded' : state === 'empty' ? 'Empty' : 'Unavailable'} preview${profileLoadingReduced.checked ? ' · reduced motion' : ''}. No public data is requested.`;
+}
+profileLoadingState?.addEventListener('change', renderProfileLoadingPreview);
+profileLoadingReduced?.addEventListener('change', renderProfileLoadingPreview);
+renderProfileLoadingPreview();
 
 mountWorkBoardGallery();
 const codingExample = { available: true, total: 1284, edits: 240, commands: 420, reads: 500, searches: 124, firstDay: '2026-09-12', lastDay: '2026-12-04', agents: [{ product: 'claude-code', count: 900 }, { product: 'codex', count: 384 }], updatedAt: '2026-12-04T05:00:00Z' };

@@ -3,6 +3,12 @@
 // memoryOrbit, sticker, highlightArt and profileLayoutPreview are deprecated:
 // kept only for current app callers; marketing pages must not use them.
 export { enhanceSelect, observeSelects } from './select-control.js';
+import { loadingIndicatorTree, loadingTreeElement } from './loading-pattern.js';
+
+/** A branded indeterminate read; remove it when the owning request settles. */
+export function loadingIndicator(options = {}) {
+  return loadingTreeElement(loadingIndicatorTree(options));
+}
 
 /** Borderless product marks. Callers supply local mark nodes and readable names. */
 export function logoList(items = [], { label = 'Products', variant = 'list' } = {}) {
@@ -300,7 +306,7 @@ export function observeLoadingMotion(root = document) {
   });
   const scan = () => {
     queued = false; if (disposed) return;
-    const selector = '.ds-spinner, .ds-skeleton, .ds-progress[data-indeterminate="true"], .ds-status-text[data-active="true"]';
+    const selector = '.ds-spinner, .ds-skeleton, .ds-orbit-loader, .ds-placeholder-surface, .ds-progress[data-indeterminate="true"], .ds-status-text[data-active="true"]';
     const found = new Set(root.querySelectorAll(selector));
     if (root.matches?.(selector)) found.add(root);
     for (const target of targets.keys()) if (!found.has(target)) { observer.unobserve(target); targets.delete(target); target.removeAttribute('data-motion-paused'); }

@@ -451,6 +451,31 @@ Show settled spend separately from pending calls and unknown usage. Explain that
 
 `loadingState({ label, description, compact = false, lines = 0 })` creates a labeled `role="status"` region with `aria-busy="true"`. The full variant includes an indeterminate progressbar and up to five decorative skeleton lines; the compact variant stays an inline spinner and label. Choose a present-tense label such as “Loading workspace activity…” and an optional concise explanation. The operation owner replaces or settles the state as soon as the real request ends. Do not add a minimum loading delay, fake stages, or a successful result before acceptance.
 
+`loadingIndicator({ label, description })` is the larger, branded pending read:
+the layered-ring [Kokonut UI Loader](https://kokonutui.com/docs/inputs/loader)
+adapted to Engram's canonical local pulse mark, Inter and mint tokens. It uses
+CSS transforms, without React, Motion, inline styles or external assets. The
+text stays still. `--ds-loader-size`, `--ds-loader-ring-duration` and
+`--ds-loader-inner-duration` own its size and timing. Rings stop for reduced
+motion, forced colors, keyboard use, hidden documents and offscreen content.
+
+Public-profile initial loading uses `profileLoadingTree()` from
+`web/loading-pattern.js`: one static structure rendered with safe DOM methods
+in the browser and escaped markup on the server. `profileSkeleton()` mounts it;
+the first client request preserves the server node instead of swapping to a
+second placeholder. The owning `showcase.css` arranges the identity, metric and
+calendar shapes. Shared `.ds-placeholder-panel`, `.ds-placeholder-surface` and
+`.ds-skeleton[data-shape]` own the visual treatment. One sweep covers the whole
+decorative scaffold instead of animating every calendar square. There are no
+assumed counts, profile names, product marks, progress values or stage claims.
+The server keeps the genuine escaped summary inside `noscript`; public token
+opt-out remains authoritative. Successful reads replace loading immediately
+with `.ds-reveal-content`; stream updates do not replay that transition.
+
+The `/design-system#profile-loading` gallery mounts this actual scaffold and
+provides loaded, empty, unavailable/retry and reduced-motion previews. These
+are explicit local demonstrations, never timed production delays or API calls.
+
 `progressBar({ label, value, max = 100, valueText, className })` returns a named `role="progressbar"`. An omitted, null, or nonfinite value creates an indeterminate bar with no `aria-valuenow`. A finite value is clamped between zero and a positive max and updates the fill using transform; `setProgress(bar, options)` changes that same node so repeated measured updates preserve focus and identity. Supply `valueText` to expose a count and unit, such as “2 of 3 setup checks observed.” Keep the same count visible nearby. No amount is inferred from elapsed time. The helpers set only safe DOM text, attributes, and a bounded numeric CSSOM transform; they parse no HTML or stylesheet and fetch nothing.
 
 Use one `observeLoadingMotion(root)` per mounted surface. It uses a single intersection observer and a mutation observer, without an animation-frame loop or timer, to pause registered spinner/skeleton/indeterminate motion while its element is offscreen or the document is hidden. Its returned disposer disconnects both observers and the visibility listener. Native hidden elements remain hidden. Reduced-motion preferences and keyboard input stop pending movement while labels, scaffold shapes, and a static indeterminate mark remain visible. The gallery’s local reduced-motion toggle changes only its controlled preview.
