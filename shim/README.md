@@ -200,7 +200,8 @@ replays an unconfirmed memory write.
 ## Token usage and historical dates
 
 The count collector reads supported Claude Code, Codex and Antigravity native
-usage records using each runtime's existing explicit Engram connection. It sends
+usage records, Cursor desktop token hooks, Hermes session totals and OpenClaw
+Gateway usage using each runtime's existing explicit Engram connection. It sends
 four numeric buckets, original UTC dates and hashed session identities to
 `/api/usage/history`. It does not send prompts, responses, commands, paths or
 native message identifiers. Main Claude sessions and their child records share
@@ -211,6 +212,7 @@ undated rather than being assigned an invented time.
 ```bash
 engram-mcp token-usage backfill --dry-run
 engram-mcp token-usage backfill --runtime antigravity
+engram-mcp token-usage source add hermes /absolute/profile-directory
 engram-mcp token-usage status
 engram-mcp token-usage collector install
 engram-mcp token-usage collector status
@@ -222,8 +224,10 @@ private manifest and numeric run receipt. It scans on a 60-second interval,
 resumes bounded work, retries a durable numeric backlog, and exits within a
 45-second watchdog. It leaves the coding collector, native hooks, trust choices
 and connection keys intact. Installation does not establish that uploads worked;
-check received counts and the worker receipt. Other platforms can run the manual
-backfill command.
+check received counts and the worker receipt. Linux uses a separate user service
+and timer through the same collector command; it must be installed on each
+computer that retains the agent's usage. Its user service manager must remain
+available for unattended collection.
 
 Original-date totals are separate from older receipt-time windows. Importing
 history does not make old usage appear burned today. Existing reported lifetime
@@ -231,18 +235,42 @@ counts remain a floor; counts whose original dates cannot be recovered appear
 as undated and stay outside the dated calendar. An unavailable source is not a
 measured zero. Partial or missing native logs can leave coverage incomplete.
 
-Cursor's personal account does not retain reliable consumed-token totals in its
-local conversation snapshots. Export its actual usage CSV from the personal
-dashboard and import it with `token-usage import-cursor`; overlapping exports
-use account/day maxima, never summed copies. Without stable request identifiers,
-complementary partial-day exports remain a lower bound. No browser credential
-or undocumented account endpoint is used by the collector. New exports are
-needed to update this source.
+Cursor desktop's `afterAgentResponse` and `stop` hooks report measured token
+counts for a completed parent-agent turn. Upgrade its native Engram hooks and
+install the count collector once for automatic ongoing collection. Both hook
+events share a turn identity and are deduplicated, including across project
+bindings. No running Engram task is required. This covers desktop parent-agent
+turns; it does not claim Tab, subagent, headless or account-wide coverage.
+[Cursor's hook guidance](https://forum.cursor.com/t/real-time-cost-governance-using-cursor-hooks/178548/5)
+and the installed desktop hook contract describe these limits.
+
+Old Cursor conversation snapshots do not retain reliable consumed-token totals.
+An optional personal usage CSV can backfill history with `token-usage
+import-cursor`. Exports and hook receipts use the same account/day maxima, so
+overlapping sources are never added twice. Without stable export request IDs,
+complementary partial-day coverage remains a lower bound. No browser credential
+or undocumented account endpoint is used. Future supported hook events do not
+require new CSV exports.
+
+Hermes polls owned profile SQLite stores with fixed read-only numeric queries.
+Default profiles are discovered automatically; register each custom
+`HERMES_HOME` directory once with `token-usage source add hermes <directory>`.
+The private source registry is additive, so several independent profiles on
+one computer can sync through the same timer. Custom OpenClaw state directories
+can be registered with the corresponding `source add openclaw` command.
+Native session IDs deduplicate copied profiles. Its cumulative counters do not
+provide request dates, so these totals remain undated, including future polling
+increments. OpenClaw uses its documented read-only `usage.cost` Gateway RPC in
+UTC mode across all agents, preserving retained daily token buckets. Each
+installation has a separate private source identity, so two computers can both
+contribute without colliding. The native CLI uses its existing local Gateway
+authentication; the collector does not copy it. Unavailable or ambiguous native
+responses retain the prior numeric backlog for a later retry.
 
 Gemini session JSON has a supported reader, but uploads require its own explicit
 connection; another agent's connection is never borrowed. Pi parsing is tested
-locally but is not an enabled upload product. OpenClaw, Hermes and other agents
-without available native usage records remain unreported. Remote history must
+locally but is not an enabled upload product. Agents without available native
+usage records remain unreported. Remote history must
 be collected on the computer that retains it, using its authorized connection.
 
 Existing users run the same command, or `engram-mcp upgrade <agent>`. An existing

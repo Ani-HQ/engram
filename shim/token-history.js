@@ -8,8 +8,9 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const readers = require('./token-history-readers');
 const COUNTERS = ['input', 'output', 'cacheRead', 'cacheWrite'];
-const SUPPORTED = ['claude-code', 'codex', 'antigravity', 'gemini', 'cursor'];
+const SUPPORTED = ['claude-code', 'codex', 'antigravity', 'gemini', 'cursor', 'hermes', 'openclaw'];
 const HASH = /^[a-f0-9]{64}$/;
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const LIMIT = 1e12;
 const MAX_FILES = 20000;
@@ -66,6 +67,11 @@ function cursorImportOf(value) {
   }));
   return { accountScope: value.accountScope, bindingCwd: value.bindingCwd, destination: value.destination, workspaceId: value.workspaceId, files };
 }
+function cursorHookRegistrationOf(value) {
+  if (!recordObject(value) || !ACCOUNT_SCOPE.test(value.accountScope || '') || !isHash(value.destination) ||
+      !Number.isSafeInteger(value.workspaceId) || value.workspaceId < 1 || (value.bindingCwd !== null && !absolutePath(value.bindingCwd))) throw stateError();
+  return { accountScope: value.accountScope, destination: value.destination, workspaceId: value.workspaceId, bindingCwd: value.bindingCwd };
+}
 /** Larger than bridge state, still private/bounded and never repaired by a read. */
 function readState(file, fallback) {
   let descriptor;
@@ -103,12 +109,18 @@ function indexOf(value) {
   if (value.imports !== undefined) {
     if (!recordObject(value.imports)) throw stateError();
     if (value.imports.cursor !== undefined) imports.cursor = cursorImportOf(value.imports.cursor);
+    if (value.imports.cursorHooks !== undefined) imports.cursorHooks = Object.fromEntries(entries(value.imports.cursorHooks, 1000).map(([key, item]) => {
+      const registration = cursorHookRegistrationOf(item);
+      if (key !== registration.destination) throw stateError();
+      return [key, registration];
+    }));
   }
   const cursorStreams = Object.values(streams).filter(stream => stream.harness === 'cursor');
   if (cursorStreams.length) {
     const registered = imports.cursor;
-    if (!registered || cursorStreams.some(stream => stream.session !== sha(`cursor:personal-usage-csv:${registered.accountScope}`) ||
-        stream.destination !== registered.destination || stream.workspaceId !== registered.workspaceId || stream.cwd !== registered.bindingCwd)) throw stateError();
+    const registrations = [registered, ...Object.values(imports.cursorHooks || {})].filter(Boolean);
+    if (cursorStreams.some(stream => !registrations.some(item => stream.session === sha(`cursor:personal-usage-csv:${item.accountScope}`) &&
+        stream.destination === item.destination && stream.workspaceId === item.workspaceId && stream.cwd === item.bindingCwd))) throw stateError();
   }
   return { version: 1, streams, imports, resume };
 }
@@ -286,22 +298,27 @@ function createCollector(options = {}, dependencies = {}) {
     if (!location) throw new Error('Cursor import requires an owned regular absolute CSV in home or an owned temporary directory.');
     if (accountScope !== undefined && (typeof accountScope !== 'string' || !ACCOUNT_SCOPE.test(accountScope))) throw new Error('Invalid Cursor account scope.');
     if (cursorRegistration && accountScope !== undefined && accountScope !== cursorRegistration.accountScope) { summary.skippedRouteChanged++; return null; }
-    const bindingCwd = cursorRegistration?.bindingCwd || options.cwd || process.cwd();
+    let bindingCwd = cursorRegistration?.bindingCwd || options.cwd || process.cwd();
     if (!absolutePath(bindingCwd)) throw new Error('Invalid Cursor binding context.');
     let binding; try { binding = resolve(bindingCwd, 'cursor'); } catch {}
     if (!binding?.token || !binding.endpoint || (binding.runtime && canonical(binding.runtime) !== 'cursor')) { summary.skippedUnbound++; return null; }
     const selected = destination(binding);
     if (cursorRegistration && cursorRegistration.destination !== selected) { summary.skippedRouteChanged++; return null; }
-    let identity = cursorRegistration?.workspaceId || null;
+    const automatic = index.imports.cursorHooks?.[selected];
+    if (!cursorRegistration && automatic) {
+      if (accountScope !== undefined && accountScope !== automatic.accountScope) { summary.skippedRouteChanged++; return null; }
+      bindingCwd = automatic.bindingCwd;
+    }
+    let identity = cursorRegistration?.workspaceId || automatic?.workspaceId || null;
     if (!dryRun) {
       try {
         if (!identities.has(selected)) identities.set(selected, await workspace(binding, deadlineAt, dependencies));
         identity = identities.get(selected);
         if (!Number.isSafeInteger(identity) || identity < 1) throw new Error('Identity invalid.');
       } catch { summary.skippedIdentityUnavailable++; summary.deferred = true; return null; }
-      if (cursorRegistration && cursorRegistration.workspaceId !== identity) { summary.skippedRouteChanged++; return null; }
+      if ((cursorRegistration || automatic) && (cursorRegistration || automatic).workspaceId !== identity) { summary.skippedRouteChanged++; return null; }
     }
-    const registration = { accountScope: cursorRegistration?.accountScope || accountScope || randomUUID(), bindingCwd,
+    const registration = { accountScope: cursorRegistration?.accountScope || automatic?.accountScope || accountScope || randomUUID(), bindingCwd,
       destination: selected, workspaceId: identity, files: { ...(cursorRegistration?.files || {}), [sha(file)]: location } };
     if (Object.keys(registration.files).length > MAX_FILES) throw stateError();
     cursorRegistration = registration;
@@ -339,35 +356,140 @@ function createCollector(options = {}, dependencies = {}) {
     if (previous?.state?.signature && previous.state.signature === snapshot.state?.signature && snapshot.complete && !snapshot.bytes) return snapshot;
     if (snapshot.partial === 1 || snapshot.partial === true) summary.partial++;
     if (!snapshot.hasUsage || !HASH.test(snapshot.session) || !validCounts(snapshot.totals)) { write(`files/${key}.json`, { version: 1, state: snapshot.state }); return snapshot; }
-    const bindingCwd = imported ? imported.bindingCwd : snapshot.cwd;
-    let binding; try { binding = resolve(bindingCwd, source.harness); } catch {}
-    if (!binding?.token || !binding.endpoint) { summary.skippedUnbound++; return snapshot; }
+    if (await captureSnapshot(source.harness, snapshot, imported ? imported.bindingCwd : snapshot.cwd, imported, deadlineAt)) write(`files/${key}.json`, { version: 1, state: snapshot.state });
+    return snapshot;
+  }
+  async function captureSnapshot(harness, snapshot, bindingCwd, imported, deadlineAt) {
+    if (!snapshot.hasUsage || !HASH.test(snapshot.session) || !validCounts(snapshot.totals)) return true;
+    let binding; try { binding = resolve(bindingCwd, harness); } catch {}
+    if (!binding?.token || !binding.endpoint) { summary.skippedUnbound++; return false; }
     const selected = destination(binding); let identity;
-    if (imported && selected !== imported.destination) { summary.skippedRouteChanged++; return snapshot; }
+    if (imported && selected !== imported.destination) { summary.skippedRouteChanged++; return false; }
     if (dryRun) identity = selected;
     else {
       try {
         if (!identities.has(selected)) identities.set(selected, await workspace(binding, deadlineAt, dependencies));
         identity = identities.get(selected);
         if (!Number.isSafeInteger(identity) || identity < 1) throw new Error('Identity invalid.');
-      } catch { summary.skippedIdentityUnavailable++; summary.deferred = true; return { ...snapshot, deferred: true }; }
+      } catch { summary.skippedIdentityUnavailable++; summary.deferred = true; return false; }
     }
-    if (imported && !dryRun && identity !== imported.workspaceId) { summary.skippedRouteChanged++; return snapshot; }
-    const routeKey = sha(`${source.harness}\n${snapshot.session}`), priorRoute = read(`routes/${routeKey}.json`, null);
-    if (priorRoute && (priorRoute.destination !== selected || (!dryRun && priorRoute.workspaceId !== identity))) { summary.skippedRouteChanged++; return snapshot; }
-    const streamKey = sha(`${selected}\n${source.harness}\n${snapshot.session}`), stream = load(streamKey, source.harness, snapshot.session);
-    if (stream.destination && stream.destination !== selected) { summary.skippedRouteChanged++; return snapshot; }
-    if (!dryRun && stream.workspaceId !== null && stream.workspaceId !== identity) { summary.skippedRouteChanged++; return snapshot; }
+    if (imported && !dryRun && identity !== imported.workspaceId) { summary.skippedRouteChanged++; return false; }
+    const routeKey = sha(`${harness}\n${snapshot.session}`), priorRoute = read(`routes/${routeKey}.json`, null);
+    if (priorRoute && (priorRoute.destination !== selected || (!dryRun && priorRoute.workspaceId !== identity))) { summary.skippedRouteChanged++; return false; }
+    const streamKey = sha(`${selected}\n${harness}\n${snapshot.session}`), stream = load(streamKey, harness, snapshot.session);
+    if (stream.destination && stream.destination !== selected) { summary.skippedRouteChanged++; return false; }
+    if (!dryRun && stream.workspaceId !== null && stream.workspaceId !== identity) { summary.skippedRouteChanged++; return false; }
     mergeSnapshot(stream, snapshot); stream.destination = selected; stream.workspaceId = identity;
     // Counts and source pin precede the cursor, so interruption cannot lose a
     // numeric backlog. No cursor advances after an unavailable/changed route.
     write(`streams/${streamKey}.json`, stream);
     write(`routes/${routeKey}.json`, { version: 1, destination: selected, workspaceId: identity });
-    index.streams[streamKey] = { harness: source.harness, session: snapshot.session, cwd: bindingCwd, destination: selected, workspaceId: identity };
+    index.streams[streamKey] = { harness: harness, session: snapshot.session, cwd: bindingCwd, destination: selected, workspaceId: identity };
     routes.set(streamKey, binding);
-    write('index.json', index); write(`files/${key}.json`, { version: 1, state: snapshot.state });
-    return snapshot;
+    write('index.json', index);
+    return true;
   }
+
+  async function nativeCursorSources(deadlineAt) {
+    const hooks = require('./token-history-cursor-hook');
+    const hookRoot = options.cursorHookRoot;
+    const found = hooks.discover({ root: hookRoot });
+    summary.deferred ||= found.deferred;
+    const config = dependencies.config || helpers.readPrivate(memory().configFile(), { version: 1, bindings: [] });
+    const bindings = [];
+    for (const item of config.bindings || []) {
+      if (canonical(item.runtime) !== 'cursor') continue;
+      try {
+        const binding = { ...item, ...require('./onboarding').endpointForHost(item.host) };
+        const route = hooks.routeOf(binding);
+        if (route) bindings.push({ binding, route });
+      } catch {}
+    }
+    const groups = new Map();
+    for (const file of found.files) {
+      if (Date.now() >= deadlineAt) { summary.deferred = true; break; }
+      let source;
+      try { source = hooks.inspectSource(file, { root: hookRoot, now: dependencies.now?.() ?? Date.now() }); }
+      catch { summary.skipped++; continue; }
+      const matched = bindings.filter(item => source && item.route.route === source.route && item.route.destination === source.destination && item.route.binding === source.binding);
+      if (matched.length !== 1) { summary.skippedUnbound++; continue; }
+      const match = matched[0];
+      if (!groups.has(source.destination)) groups.set(source.destination, { match, sources: [] });
+      groups.get(source.destination).sources.push({ file, expectedRoute: match.route });
+    }
+    const result = [];
+    for (const [selected, group] of groups) {
+      const legacy = cursorRegistration?.destination === selected ? cursorRegistration : null;
+      const previous = legacy || index.imports.cursorHooks?.[selected];
+      const bindingCwd = previous ? previous.bindingCwd : group.match.binding.project === '*' ? null : group.match.binding.project;
+      let binding; try { binding = resolve(bindingCwd, 'cursor'); } catch {}
+      if (!binding || destination(binding) !== selected) { summary.skippedRouteChanged++; continue; }
+      let identity = previous?.workspaceId || 1;
+      if (!dryRun) {
+        try {
+          if (!identities.has(selected)) identities.set(selected, await workspace(binding, deadlineAt, dependencies));
+          identity = identities.get(selected);
+          if (!Number.isSafeInteger(identity) || identity < 1) throw stateError();
+        } catch { summary.skippedIdentityUnavailable++; summary.deferred = true; continue; }
+        if (previous && previous.workspaceId !== identity) { summary.skippedRouteChanged++; continue; }
+      }
+      const registration = { accountScope: previous?.accountScope || randomUUID(), bindingCwd, destination: selected, workspaceId: identity };
+      index.imports.cursorHooks ||= {};
+      index.imports.cursorHooks[selected] = registration;
+      write('index.json', index);
+      result.push({ harness: 'cursor', kind: 'cursor-native-hooks', file: path.join(root, `cursor-native-${selected}.json`), sources: group.sources, registration });
+    }
+    return result;
+  }
+  async function scanNative(source, deadlineAt) {
+    const key = sha(`${source.harness}\n${source.file}`), relative = `native/${key}.json`;
+    const previous = read(relative, null);
+    if (source.kind === 'cursor-native-hooks') {
+      let snapshot;
+      try {
+        snapshot = require('./token-history-cursor-hook').readGroupSnapshot(source.sources, previous?.state, {
+          root: options.cursorHookRoot, now: dependencies.now?.() ?? Date.now(), accountScope: source.registration.accountScope,
+        });
+      } catch { summary.skipped++; summary.deferred = true; return { complete: false, bytes: 0 }; }
+      summary.files += source.sources.length; summary.bytes += snapshot.bytes || 0;
+      if (await captureSnapshot('cursor', snapshot, source.registration.bindingCwd, source.registration, deadlineAt)) write(relative, { version: 1, state: snapshot.state });
+      return snapshot;
+    }
+    // A machine-local aggregate has no project identity. It requires an exact
+    // computer-wide binding; a project connection is never borrowed for it.
+    let binding; try { binding = resolve(null, source.harness); } catch {}
+    if (!binding?.token || !binding.endpoint) { summary.skippedUnbound++; return { complete: false, bytes: 0 }; }
+    const identityFile = `native-identities/${key}.json`, savedIdentity = read(identityFile, null);
+    if (savedIdentity && (!recordObject(savedIdentity) || Object.keys(savedIdentity).sort().join(',') !== 'file,harness,instance,version' ||
+        savedIdentity.version !== 1 || savedIdentity.harness !== source.harness || savedIdentity.file !== sha(source.file) || !UUID.test(savedIdentity.instance))) throw stateError();
+    let priorState = previous?.state;
+    if (savedIdentity && priorState && priorState.instance !== savedIdentity.instance) throw stateError();
+    if (savedIdentity && !priorState) priorState = { version: 1, harness: source.harness, file: sha(source.file), instance: savedIdentity.instance,
+      signature: null, observedAt: 0, sessions: {}, records: {}, totals: zero(), days: {}, complete: false };
+    const result = await require('./token-history-remote').readSource(source, priorState, {
+      home, environment: options.environment, now: dependencies.now?.() ?? Date.now(), maxBytes: options.maxBytes,
+      timeoutMs: Math.max(100, Math.min(5000, deadlineAt - Date.now())),
+    }, dependencies.remoteReader || {});
+    summary.files++; summary.bytes += result.bytes || 0; summary.skipped += result.skipped || 0;
+    if (result.partial) summary.partial++;
+    if (!result.complete) { summary.deferred = true; return result; }
+    if (!UUID.test(result.state.instance) || (savedIdentity && result.state.instance !== savedIdentity.instance)) throw stateError();
+    // Identity precedes even the first indexed stream, not just its upload.
+    // A crash between a stream write and the source cursor must reuse the
+    // same installation instead of manufacturing a second lifetime floor.
+    if (!savedIdentity) write(identityFile, { version: 1, harness: source.harness, file: sha(source.file), instance: result.state.instance });
+    let captured = true;
+    for (const snapshot of result.snapshots) {
+      if (!await captureSnapshot(source.harness, snapshot, null, null, deadlineAt)) captured = false;
+    }
+    // All numeric stream state is durable before flush can send the first
+    // request. The independently stored identity survives a failed cursor
+    // write. A failed pin leaves
+    // the observation cursor untouched for the next complete retry.
+    if (captured) write(relative, { version: 1, state: result.state });
+    return result;
+  }
+
   async function flush(deadlineAt) {
     const entries = Object.entries(index.streams).filter(([, route]) => eligible(route)), prior = index.resume.flush;
     const offset = prior ? entries.findIndex(([key]) => key === prior) + 1 : 0;
@@ -438,7 +560,7 @@ function createCollector(options = {}, dependencies = {}) {
     }
     return { ...summary, partial, sessions: selected.length, counts, tokens: total(counts), datedTokens, undatedTokens: Math.max(0, total(counts) - datedTokens), harnesses, firstDay, lastDay };
   }
-  return { root, home, summary, index, scan, flush, snapshot, registerCursor, registeredSources, saveIndex: () => write('index.json', index) };
+  return { root, home, summary, index, scan, scanNative, nativeCursorSources, flush, snapshot, registerCursor, registeredSources, saveIndex: () => write('index.json', index) };
 }
 
 async function backfill(options = {}, dependencies = {}) {
@@ -453,7 +575,16 @@ async function backfill(options = {}, dependencies = {}) {
     const collector = createCollector({ ...options, stateRoot: root }, dependencies);
     const sources = [];
     for (const harness of options.runtime && options.runtime !== 'all' ? [canonical(options.runtime)] : SUPPORTED) {
-      if (harness === 'cursor') { sources.push(...collector.registeredSources()); continue; }
+      if (harness === 'cursor') { sources.push(...collector.registeredSources(), ...await collector.nativeCursorSources(scanDeadlineAt)); continue; }
+      if (['hermes', 'openclaw'].includes(harness)) {
+        const remote = require('./token-history-remote');
+        const found = remote.discoverSources(harness, { home: collector.home, environment: options.environment, roots: options.roots?.[harness], deadlineAt: scanDeadlineAt });
+        const registered = options.roots?.[harness] === undefined ? require('./token-history-sources').readRoots(harness, { home: collector.home, root: options.sourcesRoot }) : [];
+        const extra = registered.length ? remote.discoverSources(harness, { home: collector.home, roots: registered, deadlineAt: scanDeadlineAt }) : { sources: [], deferred: false };
+        collector.summary.deferred ||= found.deferred || extra.deferred;
+        sources.push(...new Map([...found.sources, ...extra.sources].map(source => [source.file, source])).values());
+        continue;
+      }
       const found = discover(harness, { home: collector.home, roots: options.roots?.[harness], deadlineAt: scanDeadlineAt });
       collector.summary.deferred ||= found.deferred;
       sources.push(...found.files.map(file => ({ file, harness })));
@@ -462,7 +593,7 @@ async function backfill(options = {}, dependencies = {}) {
     const ordered = offset > 0 ? [...sources.slice(offset), ...sources.slice(0, offset)] : sources;
     for (const source of ordered) {
       if (Date.now() >= scanDeadlineAt) { collector.summary.deferred = true; break; }
-      const scanned = await collector.scan(source, deadlineAt);
+      const scanned = source.kind ? await collector.scanNative(source, deadlineAt) : await collector.scan(source, deadlineAt);
       collector.index.resume.scan = sha(`${source.harness}\n${source.file}`);
       if (!scanned.complete && scanned.bytes) collector.summary.deferred = true;
       dependencies.onProgress?.({ ...collector.summary, phase: 'scan' });
@@ -494,8 +625,15 @@ async function importCursor(file, options = {}, dependencies = {}) {
 async function runCli(args, dependencies = {}) {
   const [action, ...rest] = args;
   if (action === 'collector') return require('./token-history-service').runServiceCli(rest, dependencies);
+  if (action === 'source') {
+    const [operation, harness, directory, ...flags] = rest;
+    if (operation !== 'add' || !['hermes', 'openclaw'].includes(harness) || !absolutePath(directory) ||
+        flags.some(flag => flag !== '--dry-run') || flags.length > 1) throw new Error('Use token-usage source add hermes|openclaw <absolute-directory> [--dry-run].');
+    const result = require('./token-history-sources').register(harness, directory, { dryRun: flags.includes('--dry-run') });
+    console.log(JSON.stringify(result)); return 0;
+  }
   if (action === 'status' && !rest.length) { console.log(JSON.stringify({ status: 'local-state', ...createCollector({}, dependencies).snapshot() })); return 0; }
-  if (!action || ['help', '--help', '-h'].includes(action)) { console.log('Usage: engram-mcp token-usage backfill [--runtime claude|codex|antigravity|gemini|cursor|all] [--dry-run]\n       engram-mcp token-usage import-cursor <absolute.csv> [--dry-run] [--account-scope <opaque>]\n       engram-mcp token-usage status\n       engram-mcp token-usage collector install|status|uninstall\nReads actual numeric usage from supported native logs and explicitly registered Cursor personal Usage CSV exports. Existing runtime bindings pin each receiver. Cursor exports use one stable account source and UTC day maxima; complementary partial-day exports remain a lower bound. No usage is estimated.'); return 0; }
+  if (!action || ['help', '--help', '-h'].includes(action)) { console.log('Usage: engram-mcp token-usage backfill [--runtime claude|codex|antigravity|gemini|cursor|hermes|openclaw|all] [--dry-run]\n       engram-mcp token-usage import-cursor <absolute.csv> [--dry-run] [--account-scope <opaque>]\n       engram-mcp token-usage source add hermes|openclaw <absolute-directory> [--dry-run]\n       engram-mcp token-usage status\n       engram-mcp token-usage collector install|status|uninstall\nReads actual numeric usage from supported native logs, Cursor desktop turn hooks, Hermes SQLite totals and OpenClaw Gateway usage. Optional Cursor CSV history remains supported. Existing runtime bindings pin each receiver. Cursor exports use one stable account source and UTC day maxima; complementary partial-day exports remain a lower bound. No usage is estimated.'); return 0; }
   if (action === 'import-cursor') {
     const [file, ...flags] = rest, options = {};
     if (!file || !absolutePath(file)) throw new Error('Cursor import requires an absolute CSV path.');
