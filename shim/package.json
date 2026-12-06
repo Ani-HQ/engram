@@ -1,6 +1,6 @@
 {
   "name": "@ani-hq/engram-mcp",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "One-command MCP harness connector and stdio proxy for engram",
   "license": "MIT",
   "bin": {
@@ -27,8 +27,12 @@
     "token-history-readers.js",
     "token-history-antigravity.js",
     "token-history-cursor.js",
+    "token-history-cursor-hook.js",
+    "token-history-remote.js",
+    "token-history-sources.js",
     "token-history-worker.js",
     "token-history-service.js",
+    "token-history-linux-service.js",
     "coding-activity.js",
     "coding-activity-worker.js",
     "coding-activity-service.js",

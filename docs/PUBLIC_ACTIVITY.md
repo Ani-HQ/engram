@@ -198,6 +198,16 @@ Each request carries at most 128 unique real UTC dates, up to the current UTC da
 
 The writer locks and monotonically updates the existing v1 session row, then upserts original-day maxima in `token_usage_history_daily`. It never writes receipt, hourly or coverage-window deltas. Concurrent v1 and history deliveries share that row lock; a later v1 hook reports only growth beyond the retained floor. Public reads apply each source's member/credential authorization before taking runtime/session/day maxima across credentials and selected workspaces. Hashes and format details stay private.
 
+The optional count collector also accepts measured Cursor desktop parent-turn
+hooks, Hermes native cumulative session counters and OpenClaw's native Gateway
+usage response. Cursor's two turn-end hooks share one hashed turn identity;
+same-receiver project routes are joined before taking the maximum against any
+imported account/day export. Hermes aggregate counters have no request dates
+and remain undated. OpenClaw uses its retained UTC daily buckets and a separate
+private installation identity on each computer. None of these sources turns
+an MCP connection, quota, context-window estimate or cost estimate into measured
+token usage. See the [collector coverage](../shim/README.md#token-usage-and-historical-dates).
+
 This adds the independent `token_usage_history_version` readiness marker `2026120601`. Earlier schema markers and `/api/usage` behavior remain unchanged. Older runtimes can start after this additive migration, but their old public reader still sums credential rows: canonical cross-credential/source deduplication requires the new reader. Keeping existing credential bindings and v1 session hashes avoids duplicating previously recorded lifetime counters during activation.
 
 Claude main and child transcripts sharing one native parent session use that existing parent v1 hash. Hashed provider message IDs union their records across files and copies, so child counts do not become additional lifetime floors above an already inclusive parent counter. Existing floors may contain unrecoverable earlier usage or legacy transcript-rotation accounting. Backfill does not guess old aliases or claim to repair those floors; unmatched amounts remain explicitly undated.

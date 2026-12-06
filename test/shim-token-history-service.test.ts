@@ -104,9 +104,9 @@ describe('separate opt-in token usage collector', () => {
 
   test('the real immutable runtime package includes every new token-history module', () => {
     const sourceRoot = path.resolve(import.meta.dir, '../shim'); const list = require('../shim/package.json').files;
-    for (const name of ['token-history.js', 'token-history-readers.js', 'token-history-antigravity.js', 'token-history-worker.js', 'token-history-service.js']) expect(list).toContain(name);
+    for (const name of ['token-history.js', 'token-history-readers.js', 'token-history-antigravity.js', 'token-history-cursor-hook.js', 'token-history-remote.js', 'token-history-sources.js', 'token-history-worker.js', 'token-history-service.js', 'token-history-linux-service.js']) expect(list).toContain(name);
     const memory = require('../shim/memory.js'); const payload = require('../shim/setup-files.js').runtimePayload({ source: sourceRoot, home }, memory.internals);
-    for (const name of ['token-history.js', 'token-history-readers.js', 'token-history-antigravity.js', 'token-history-worker.js', 'token-history-service.js']) expect(payload.writes.some((item: any) => item.file === path.join(payload.root, name))).toBe(true);
+    for (const name of ['token-history.js', 'token-history-readers.js', 'token-history-antigravity.js', 'token-history-cursor-hook.js', 'token-history-remote.js', 'token-history-sources.js', 'token-history-worker.js', 'token-history-service.js', 'token-history-linux-service.js']) expect(payload.writes.some((item: any) => item.file === path.join(payload.root, name))).toBe(true);
     expect(existsSync(payload.root)).toBe(false);
   });
 });

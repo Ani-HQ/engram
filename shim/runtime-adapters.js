@@ -39,6 +39,18 @@ async function nativeHook(runtime, input, eventName, dependencies = {}) {
   let binding;
   try { binding = dependencies.binding || memory.bindingFor(normalized.cwd, normalized.runtime, { everywhereOnly: generalChat }); } catch { return {}; }
   if (generalChat && binding.everywhere !== true) return {};
+  if (normalized.runtime === 'cursor' && ['usage', 'stop'].includes(normalized.event)) {
+    // Capture real numeric turn usage even when no named Engram task exists.
+    // The queue requires an exact Cursor binding (generic memory bindings do
+    // not opt another receiver into token reporting). No network or lifecycle
+    // operation runs here, and duplicate response/stop events share one turn.
+    try {
+      await require('./token-history-cursor-hook').queueUsage(binding, input, normalized.hookEventName, {
+        now: dependencies.now, deadlineAt: dependencies.deadlineAt,
+      });
+    } catch { /* Numeric collection must never interrupt the native agent. */ }
+    if (normalized.event === 'usage') return {};
+  }
   const file = sessionFile(binding, normalized.sessionId, normalized.runtime);
   const active = readPrivate(file, {});
   if (normalized.event === 'tool-result') await memory.reportTaskHeartbeat(binding, active.runId, dependencies);

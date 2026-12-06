@@ -161,6 +161,14 @@ to a child command. Use `--host` for a self-hosted server.
 
 ## Cursor
 
+The native Engram setup installs desktop `afterAgentResponse` and `stop` token
+hooks alongside its existing memory hooks. With the separate
+`engram-mcp token-usage collector install` job running, future measured
+parent-agent turn counts sync automatically; no recurring CSV export is needed.
+Tab, subagent and headless usage are outside this hook's coverage. Optional CSV
+history and hook counts share one receiver-pinned account/day source and are
+never added twice. See [token coverage](../shim/README.md#token-usage-and-historical-dates).
+
 `~/.cursor/mcp.json`:
 
 ```json
