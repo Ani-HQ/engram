@@ -205,6 +205,10 @@ async function readSource(source, prior = null, options = {}, dependencies = {})
     if (response.error || response.status !== 0 || typeof response.stdout !== 'string' || Buffer.byteLength(response.stdout) > maxBuffer) return failed(state);
     parsed = JSON.parse(response.stdout);
   } catch { return failed(state); }
+  // The native Gateway can generate its summary during this call. Compare
+  // its timestamp with the response clock, rather than the earlier request
+  // clock. Injected fixed test clocks retain their exact validation boundary.
+  const responseNow = nowOf(options.now);
   const next = structuredClone(state); let partial = 0;
   if (source.harness === 'hermes') {
     if (!object(parsed) || parsed.version !== 1 || !Array.isArray(parsed.rows) || parsed.rows.length > MAX_ROWS) return failed(state);
@@ -224,16 +228,16 @@ async function readSource(source, prior = null, options = {}, dependencies = {})
     }
     if (Object.keys(next.sessions).length > MAX_ROWS || Object.values(next.sessions).reduce((n, s) => n + Object.keys(s.records).length, 0) > MAX_RECORDS) return failed(state);
     try { next.signature = signatureOf(source.file, home); } catch { return failed(state); }
-    next.observedAt = now; next.complete = true;
+    next.observedAt = responseNow; next.complete = true;
     return { state: next, snapshots, complete: true, bytes: Buffer.byteLength(response.stdout), skipped: partial, partial };
   }
-  if (!object(parsed) || !countsOf(parsed.totals) || !Array.isArray(parsed.daily) || parsed.daily.length > MAX_RECORDS || !Number.isSafeInteger(parsed.updatedAt) || parsed.updatedAt < Date.UTC(2000, 0, 1) || parsed.updatedAt > now ||
+  if (!object(parsed) || !countsOf(parsed.totals) || !Array.isArray(parsed.daily) || parsed.daily.length > MAX_RECORDS || !Number.isSafeInteger(parsed.updatedAt) || parsed.updatedAt < Date.UTC(2000, 0, 1) || parsed.updatedAt > responseNow ||
       (parsed.cacheStatus && !['fresh', 'partial', 'stale', 'refreshing'].includes(parsed.cacheStatus.status))) return failed(state);
   if (parsed.cacheStatus && parsed.cacheStatus.status !== 'fresh') partial = 1;
   const seen = new Set(); const reportedDaily = zero();
   for (const row of parsed.daily) {
     const current = countsOf(row);
-    if (!current || !dayOf(row.date, now) || seen.has(row.date)) return failed(state);
+    if (!current || !dayOf(row.date, responseNow) || seen.has(row.date)) return failed(state);
     seen.add(row.date); add(reportedDaily, current);
     const id = sha(`${state.instance}:${row.date}`);
     const previous = state.records[id]?.counts || zero();
@@ -241,7 +245,7 @@ async function readSource(source, prior = null, options = {}, dependencies = {})
     next.records[id] = { counts: max(previous, current), day: row.date };
   }
   if (COUNTERS.some(key => reportedDaily[key] > parsed.totals[key])) return failed(state);
-  next.totals = max(state.totals, parsed.totals); next.observedAt = now; next.complete = true;
+  next.totals = max(state.totals, parsed.totals); next.observedAt = responseNow; next.complete = true;
   const report = snapshot('openclaw', sha(`openclaw:usage-cost:${state.instance}`), next.records, next.totals, partial);
   next.days = report.state.days; next.totals = report.totals;
   return { state: next, snapshots: [report], complete: true, bytes: Buffer.byteLength(response.stdout), skipped: partial, partial };

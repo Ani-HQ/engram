@@ -467,7 +467,7 @@ function createCollector(options = {}, dependencies = {}) {
     if (savedIdentity && !priorState) priorState = { version: 1, harness: source.harness, file: sha(source.file), instance: savedIdentity.instance,
       signature: null, observedAt: 0, sessions: {}, records: {}, totals: zero(), days: {}, complete: false };
     const result = await require('./token-history-remote').readSource(source, priorState, {
-      home, environment: options.environment, now: dependencies.now?.() ?? Date.now(), maxBytes: options.maxBytes,
+      home, environment: options.environment, now: dependencies.now, maxBytes: options.maxBytes,
       timeoutMs: Math.max(100, Math.min(5000, deadlineAt - Date.now())),
     }, dependencies.remoteReader || {});
     summary.files++; summary.bytes += result.bytes || 0; summary.skipped += result.skipped || 0;

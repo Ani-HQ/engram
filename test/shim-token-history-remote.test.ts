@@ -162,6 +162,18 @@ describe('Hermes and OpenClaw automatic numeric usage sources', () => {
     expect(JSON.stringify(result)).not.toContain(src.file);
   });
 
+  test('accepts a summary generated during the native call against the response clock, while fixed future timestamps remain invalid', async () => {
+    const src = source('openclaw'); let clock = now;
+    const result = await readSource(src, null, { home, now: () => clock }, { spawnSync: () => {
+      clock += 2000;
+      return response(gateway([{ date: '2026-12-06', ...counts(9, 2) }], undefined, { updatedAt: clock - 1 }));
+    } });
+    expect(result.complete).toBe(true); expect(result.state.observedAt).toBe(clock);
+    expect(result.snapshots[0].totals).toEqual(counts(9, 2));
+    const invalid = await readSource(src, null, { home, now }, { spawnSync: () => response(gateway([], zeros, { updatedAt: now + 1 })) });
+    expect(invalid.complete).toBe(false);
+  });
+
   test('retains OpenClaw day high-water across repeated, sliding, and partial reports with distinct install identities', async () => {
     const src = source('openclaw');
     const read = (prior: any, value: any) => readSource(src, prior, { home, now }, { spawnSync: () => response(value) });

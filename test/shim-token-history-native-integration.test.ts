@@ -108,3 +108,13 @@ test('registered custom Hermes homes both keep syncing through one collector wit
  expect(await history.backfill(opts('hermes'),changed)).toMatchObject({tokens:53,datedTokens:0});
  expect(posts(changed)).toHaveLength(1);expect(JSON.parse(posts(changed)[0].body).days).toEqual([]);
 });
+
+test('automatic OpenClaw forwards a live clock so each freshly refreshed native summary can be ingested',async()=>{
+ const dir=path.join(home,'.openclaw');mkdirSync(dir);writeFileSync(path.join(dir,'openclaw.json'),'{}');
+ let clock=NOW, input=10;
+ const b=binding('*','fixture-token','openclaw');
+ const remoteReader={spawnSync:()=>{clock+=2000;return {status:0,stdout:JSON.stringify({updatedAt:clock-1,totals:{input,output:2,cacheRead:3,cacheWrite:4},daily:[{date:'2026-12-06',input,output:2,cacheRead:3,cacheWrite:4}],cacheStatus:{status:'fresh'}})};}};
+ expect(await history.backfill(opts('openclaw'),deps([b],{remoteReader,now:()=>clock}))).toMatchObject({status:'completed',tokens:19});
+ input=20;
+ expect(await history.backfill(opts('openclaw'),deps([b],{remoteReader,now:()=>clock}))).toMatchObject({status:'completed',tokens:29});
+});
