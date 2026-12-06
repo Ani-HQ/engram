@@ -292,6 +292,19 @@ function createCollector(options = {}, dependencies = {}) {
   const index = indexOf(read('index.json', null));
   const eligible = route => !options.runtime || options.runtime === 'all' || canonical(options.runtime) === route.harness;
   const resolve = dependencies.resolveBinding || ((cwd, harness) => explicitBinding(cwd, harness, dependencies));
+  function hasRuntimeBinding(harness) {
+    // A custom resolver may supply a project binding dynamically. Otherwise
+    // do not repeatedly parse logs for a runtime with no configured receiver.
+    // Project-only bindings still need discovery to recover each log's cwd.
+    if (dependencies.resolveBinding) return true;
+    const config = dependencies.config || helpers.readPrivate(memory().configFile(), { version: 1, bindings: [] });
+    return Array.isArray(config.bindings) && config.bindings.some(item => {
+      if (canonical(item.runtime) !== canonical(harness) || item.reportAvailable === false ||
+          typeof item.project !== 'string' || (item.project !== '*' && !absolutePath(item.project)) ||
+          typeof item.token !== 'string' || !item.token || item.token.length > 4096 || /[^\x21-\x7e]/.test(item.token)) return false;
+      try { require('./onboarding').endpointForHost(item.host); return true; } catch { return false; }
+    });
+  }
   let cursorRegistration = index.imports.cursor || null;
   async function registerCursor(file, accountScope, deadlineAt) {
     const location = cursorLocation(file, home);
@@ -560,7 +573,7 @@ function createCollector(options = {}, dependencies = {}) {
     }
     return { ...summary, partial, sessions: selected.length, counts, tokens: total(counts), datedTokens, undatedTokens: Math.max(0, total(counts) - datedTokens), harnesses, firstDay, lastDay };
   }
-  return { root, home, summary, index, scan, scanNative, nativeCursorSources, flush, snapshot, registerCursor, registeredSources, saveIndex: () => write('index.json', index) };
+  return { root, home, summary, index, hasRuntimeBinding, scan, scanNative, nativeCursorSources, flush, snapshot, registerCursor, registeredSources, saveIndex: () => write('index.json', index) };
 }
 
 async function backfill(options = {}, dependencies = {}) {
@@ -575,6 +588,7 @@ async function backfill(options = {}, dependencies = {}) {
     const collector = createCollector({ ...options, stateRoot: root }, dependencies);
     const sources = [];
     for (const harness of options.runtime && options.runtime !== 'all' ? [canonical(options.runtime)] : SUPPORTED) {
+      if (!collector.hasRuntimeBinding(harness)) continue;
       if (harness === 'cursor') { sources.push(...collector.registeredSources(), ...await collector.nativeCursorSources(scanDeadlineAt)); continue; }
       if (['hermes', 'openclaw'].includes(harness)) {
         const remote = require('./token-history-remote');

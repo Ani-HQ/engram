@@ -209,6 +209,10 @@ the existing session identity and deduplicate provider message identifiers.
 Codex's copied fork prefixes are excluded; uncertain initial counts remain
 undated rather than being assigned an invented time.
 
+Runtime types without an eligible explicit connection are skipped before log
+discovery, so unconnected legacy agents do not consume the polling budget.
+Project-only connections still discover logs to apply their exact project scope.
+
 ```bash
 engram-mcp token-usage backfill --dry-run
 engram-mcp token-usage backfill --runtime antigravity
