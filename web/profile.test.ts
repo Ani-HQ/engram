@@ -199,6 +199,7 @@ describe("public activity profile", () => {
     updateProfileCard(card, { ...sample, live, activity: { enabled: true, events: [{ ...event, action: "Working on a task", description: "Its details stay private." }] } });
     expect(card.querySelector(".profile-stage-event")).toBe(row);
     expect(row.textContent).not.toContain("Jev summary"); expect(row.textContent).not.toContain("pixels");
+    expect(card.textContent).not.toContain("Its details stay private.");
   });
 
   test("timestamps age quietly and stale reports have an explicit state", () => {
@@ -483,9 +484,87 @@ describe("token flex", () => {
     expect(summary.querySelector('.profile-token-legend [data-part="cacheRead"] .profile-token-value')!.textContent).toBe("1.61B");
     expect(summary.querySelector(".profile-token-bar")!.getAttribute("aria-label")).toContain("Cache read 88%");
     const rows = summary.querySelectorAll(".profile-token-agent");
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(3);
     expect(rows[0].textContent).toContain("Claude Code"); expect(rows[0].textContent).toContain("1.2B");
     expect(rows[1].textContent).toContain("Codex");
+    expect(rows[2].textContent).toContain("Grok Bot"); expect(rows[2].textContent).toContain("Not reported");
+    expect(summary.querySelector(".profile-token-coverage")!.textContent).toBe("Usage reported for 2 of 3 connected agent types.");
+  });
+
+  const history = { available: true, daily: [{ date: daily[2].date, count: 1234 }, { date: daily[0].date, count: 10 }, { date: daily[1].date, count: 20 }], today: 1234, datedTokens: 1264, undatedTokens: tokens.total - 1264, firstDay: daily[0].date, lastDay: daily[2].date, updatedAt: "2026-10-25T11:00:00Z", source: "local-session-logs" };
+
+  test("original-date history drives the calendar and today while canonical all-time totals stay unchanged", () => {
+    const card = profileCard({ ...withTokens, tokens: { ...tokens, history } }) as unknown as Element;
+    const hero = card.querySelector(".profile-flex-hero")!, summary = card.querySelector(".profile-tokens")!;
+    expect(digits(hero)).toBe("1,842,000,000");
+    expect(hero.querySelector(".ds-stat-hero-sub")!.textContent).toBe("1,234 today (UTC)");
+    expect(summary.dataset.history).toBe("true");
+    expect(summary.querySelector('[data-token-moment="today"] .ds-stat-hero-label')!.textContent).toBe("Today (UTC)");
+    expect(digits(summary.querySelector('[data-token-moment="today"]')!)).toBe("1,234");
+    const undated = summary.querySelector('[data-token-moment="undatedTokens"]')!;
+    expect(undated.querySelector(".ds-stat-hero-label")!.textContent).toBe("Undated usage");
+    expect(undated.querySelector(".ds-stat-hero-value")!.getAttribute("title")).toBe("1,841,998,736 tokens");
+    expect(undated.querySelector(".ds-stat-hero-sub")!.textContent).toBe("Excluded from calendar");
+    expect(summary.querySelector('[data-token-moment="lastTwoHours"]')).toBeNull();
+    expect(summary.querySelector(".profile-token-freshness")!.textContent).toContain("Recorded dates: Oct 23–Oct 25 UTC");
+    expect(summary.querySelector('.profile-token-legend [data-part="cacheRead"] .profile-token-value')!.textContent).toBe("1.61B");
+    const days = card.querySelector(".contribution-grid")!.children;
+    expect(days[0].getAttribute("aria-label")).toContain("Tokens: 10 tokens");
+    expect(days[1].getAttribute("aria-label")).toContain("Tokens: 20 tokens");
+    expect(days[2].getAttribute("aria-label")).toContain("Tokens: 1,234 tokens");
+    expect(card.querySelector(".contribution-caption")!.textContent).toContain("1,264 tokens");
+    expect(card.querySelector(".contribution-caption")!.textContent).not.toContain("9,000,000");
+  });
+
+  test("history availability changes preserve moment nodes, selected dates and compatibility with receipt windows", () => {
+    const card = profileCard(withTokens) as unknown as Element;
+    const grid = card.querySelector(".contribution-grid")!, day = grid.children[1]; day.focus();
+    const moment = card.querySelector('[data-token-slot="secondary"]')!;
+    updateProfileCard(card, { ...withTokens, tokens: { ...tokens, history: { ...history, today: 0, undatedTokens: 0 } } });
+    expect(card.querySelector(".contribution-grid")).toBe(grid); expect(grid.children[1]).toBe(day); expect(document.activeElement).toBe(day as any);
+    expect(card.querySelector('[data-token-moment="undatedTokens"]')).toBe(moment); expect(digits(moment)).toBe("0");
+    expect(card.querySelector(".profile-flex-hero .ds-stat-hero-sub")!.textContent).toBe("0 today (UTC)");
+    expect(card.querySelector(".contribution-caption")!.textContent).toContain("20 tokens");
+    updateProfileCard(card, { ...withTokens, tokens: { ...tokens, history: { ...history, available: false } } });
+    expect(card.querySelector('[data-token-moment="lastTwoHours"]')).toBe(moment);
+    expect(moment.querySelector(".ds-stat-hero-label")!.textContent).toBe("Reported in the past 2 hours");
+    expect(card.querySelector(".profile-tokens")!.dataset.history).toBe("false");
+    expect(card.querySelector(".profile-flex-hero .ds-stat-hero-sub")!.textContent).toBe("+48K in the past 2 hours · 18.4M reported today (UTC)");
+    expect(card.querySelector(".contribution-caption")!.textContent).toContain("2,000,000 tokens");
+    expect(document.activeElement).toBe(day as any);
+  });
+
+  test("every connected or reported product has a row, missing reports stay unknown and small bars use their exact share", () => {
+    const products = ["claude-code", "codex", "cursor", "openclaw", "hermes-agent", "antigravity", "gemini-cli", "windsurf"];
+    const data = { ...withTokens, connectedProducts: products.map(product => ({ product, label: "PRIVATE DISPLAY NAME" })), tokens: { ...tokens, history, agents: [{ product: "claude-code", tokens: 1_000_000_000 }, { product: "cursor", tokens: 1 }, { product: "github-copilot", tokens: 2 }, { product: "private-product", label: "PRIVATE DISPLAY NAME", tokens: 50 }] } };
+    const card = profileCard(data) as unknown as Element, summary = card.querySelector(".profile-tokens")!;
+    const rows = summary.querySelectorAll(".profile-token-agent");
+    expect(rows).toHaveLength(10);
+    expect(summary.querySelector(".profile-token-coverage")!.textContent).toBe("Usage reported for 2 of 8 connected agent types.");
+    expect(summary.textContent).not.toContain("PRIVATE DISPLAY NAME"); expect(summary.textContent).not.toContain("private-product");
+    expect(summary.querySelector('[data-product="other"]')!.textContent).toContain("Other agents");
+    expect(summary.querySelector('[data-product="hermes"]')!.textContent).toContain("Hermes Agent");
+    const cursor = summary.querySelector('[data-product="cursor"]')!;
+    expect(cursor.querySelector(".profile-token-agent-count")!.getAttribute("title")).toBe("1 token");
+    expect(parseFloat(cursor.querySelector(".profile-token-agent-fill")!.style.values["--share"])).toBeCloseTo(0.0000001, 12);
+    expect(summary.querySelector('[data-product="claude-code"] .profile-token-agent-fill')!.style.values["--share"]).toBe("100%");
+    const codex = summary.querySelector('[data-product="codex"]')!;
+    expect(codex.dataset.reported).toBe("false"); expect(codex.textContent).toContain("Not reported");
+    expect(codex.querySelector(".profile-token-agent-bar")).toBeNull(); expect(codex.querySelector(".profile-token-agent-count")!.textContent).not.toBe("0");
+    updateProfileCard(card, { ...data, tokens: { ...data.tokens, enabled: false } });
+    expect(summary.hidden).toBe(true); expect(summary.querySelector(".profile-token-coverage")!.hidden).toBe(true);
+    expect(summary.querySelector(".profile-token-coverage")!.textContent).toBe(""); expect(summary.querySelectorAll(".profile-token-agent")).toHaveLength(0);
+    expect(card.querySelector(".contributions")!.querySelector('[data-series="tokens"]')).toBeNull();
+    updateProfileCard(card, data);
+    expect(summary.hidden).toBe(false); expect(summary.querySelectorAll(".profile-token-agent")).toHaveLength(10);
+  });
+
+  test("a token source with no current inventory keeps reported products without inventing coverage", () => {
+    const card = profileCard({ ...withTokens, connectedProducts: undefined, tokens: { ...tokens, history } }) as unknown as Element;
+    const summary = card.querySelector(".profile-tokens")!;
+    expect(summary.querySelectorAll(".profile-token-agent")).toHaveLength(2);
+    expect(summary.querySelector(".profile-token-coverage")!.hidden).toBe(true);
+    expect(summary.querySelector(".profile-token-coverage")!.textContent).toBe("");
   });
 
   test("updates replace numbers in place, and switching tokens off hides every token surface", () => {

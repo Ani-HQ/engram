@@ -5,13 +5,25 @@ import { agentVisual, toolVisual, visualIcon } from './tooling.js';
 import { createJevSettingsPanel } from './jev-settings.js';
 import { friendAccessCard } from './access-view.js';
 import { mountWorkBoardGallery } from './work-board-gallery.js';
-import { codingActivity } from './profile.js';
+import { codingActivity, tokenSummary } from './profile.js';
 
 mountWorkBoardGallery();
 const codingExample = { available: true, total: 1284, edits: 240, commands: 420, reads: 500, searches: 124, firstDay: '2026-09-12', lastDay: '2026-12-04', agents: [{ product: 'claude-code', count: 900 }, { product: 'codex', count: 384 }], updatedAt: '2026-12-04T05:00:00Z' };
 document.getElementById('coding-example-ready')?.append(codingActivity(codingExample, 'h3'));
 document.getElementById('coding-example-empty')?.append(codingActivity(null, 'h3'));
 document.getElementById('coding-example-partial')?.append(codingActivity({ ...codingExample, partial: true }, 'h3'));
+
+const tokenExample = {
+  enabled: true, total: 5000, input: 2000, output: 1000, cacheRead: 1500, cacheWrite: 500,
+  today: 5000, lastTwoHours: null, todayComplete: false,
+  daily: [{ date: '2026-12-06', count: 5000 }], updatedAt: '2026-12-06T09:00:00Z',
+  agents: [{ product: 'claude-code', tokens: 3000 }, { product: 'codex', tokens: 1800 }, { product: 'antigravity', tokens: 200 }],
+  history: { available: true, daily: [{ date: '2026-12-04', count: 2000 }, { date: '2026-12-05', count: 1500 }, { date: '2026-12-06', count: 500 }], today: 500, datedTokens: 4000, undatedTokens: 1000, firstDay: '2026-12-04', lastDay: '2026-12-06', updatedAt: '2026-12-06T09:00:00Z', source: 'local-session-logs' },
+};
+const tokenConnections = ['claude-code', 'codex', 'cursor', 'openclaw', 'hermes', 'gemini-cli', 'windsurf'].map(product => ({ product }));
+document.getElementById('token-history-ready')?.append(tokenSummary({ tokens: tokenExample, connectedProducts: tokenConnections }));
+document.getElementById('token-history-legacy')?.append(tokenSummary({ tokens: { ...tokenExample, history: { available: false } }, connectedProducts: tokenConnections }));
+document.getElementById('token-history-off')?.append(tokenSummary({ tokens: { ...tokenExample, enabled: false }, connectedProducts: tokenConnections }));
 
 // Fixed, inert source counts. The gallery never reads logs or contacts an agent.
 const activityExamples = [

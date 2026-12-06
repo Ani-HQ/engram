@@ -20,6 +20,7 @@ import { PROFILE_PHOTO_SCHEMA_VERSION, PROFILE_PRESENTATION_SCHEMA_VERSION } fro
 import { MEMORY_USAGE_SCHEMA_VERSION } from "../gateway/src/memory-usage-schema";
 import { CONNECTION_CLIENT_SCHEMA_VERSION } from "../gateway/src/connection-client-schema";
 import { TOKEN_USAGE_SCHEMA_VERSION } from "../gateway/src/token-usage-schema";
+import { TOKEN_USAGE_HISTORY_SCHEMA_VERSION } from "../gateway/src/token-usage-history-schema";
 import { showcaseCategory, showcaseCategorySql } from "../gateway/src/showcase-categories";
 import { showcaseCategoryCases } from "./fixtures/showcase-categories";
 
@@ -140,6 +141,14 @@ try {
   equal((await sql`SELECT show_tokens, published FROM action_profiles WHERE org_id = 1`)[0], { show_tokens: true, published: true }, "Existing profiles keep publication and show token counters by default");
   await migrate();
   equal((await sql`SELECT token_usage_version FROM engram_schema_state WHERE id=true`)[0].token_usage_version, TOKEN_USAGE_SCHEMA_VERSION, "Token usage migration is repeatable");
+  const beforeTokenHistoryMarkers = (await sql`SELECT to_jsonb(s) - 'token_usage_history_version' AS markers FROM engram_schema_state s WHERE id=true`)[0].markers;
+  await sql`DROP TABLE token_usage_history_daily`;
+  await sql`ALTER TABLE engram_schema_state DROP COLUMN token_usage_history_version`;
+  await migrate();
+  equal((await sql`SELECT token_usage_history_version FROM engram_schema_state WHERE id=true`)[0].token_usage_history_version, TOKEN_USAGE_HISTORY_SCHEMA_VERSION, "Original-date token history has an independent additive readiness marker");
+  equal((await sql`SELECT to_jsonb(s) - 'token_usage_history_version' AS markers FROM engram_schema_state s WHERE id=true`)[0].markers, beforeTokenHistoryMarkers, "Original-date history preserves all predecessor readiness contracts");
+  await migrate();
+  equal((await sql`SELECT token_usage_history_version FROM engram_schema_state WHERE id=true`)[0].token_usage_history_version, TOKEN_USAGE_HISTORY_SCHEMA_VERSION, "Original-date token history migration is repeatable");
   await sql`DELETE FROM action_profiles WHERE org_id = 1 AND slug = 'legacy-presentation-row'`;
   equal(Number((await sql`SELECT count(*) AS n FROM orgs`)[0].n), 1, "Central migrations are repeatable without duplicating the legacy workspace");
   equal(Number((await sql`SELECT count(*) AS n FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('tokens_org_name_idx', 'action_events_org_time_idx')`)[0].n), 2, "Tenant identity and action indexes exist on PostgreSQL");
@@ -515,6 +524,8 @@ try {
   checks += await checkMemoryUsage(sql);
   const { checkTokenUsage } = await import("./integration-token-usage");
   checks += await checkTokenUsage(sql);
+  const { checkTokenUsageHistory } = await import("./integration-token-usage-history");
+  checks += await checkTokenUsageHistory(sql);
   const { checkCodingActivity } = await import("./integration-coding-activity");
   checks += await checkCodingActivity(sql);
   const { checkProfileSources } = await import("./integration-profile-sources");

@@ -31,8 +31,13 @@ and `lastUserInput` fields. It admits substantive work or an explicit
 Repeated model invocations for the same prompt cannot create another task.
 `Stop` never marks a task completed. Prompt text is used only to recognize a
 task boundary; saved task text comes from the bound topic or explicit task
-directive. Tool payloads and transcripts are not stored or uploaded, and token
-counts are unavailable for this runtime. Reload the MCP connection and start a
+directive. Tool payloads and transcripts are not stored or uploaded by these
+memory hooks. The separate `engram-mcp token-usage collector install` count
+collector can read numeric planner and compaction usage from canonical native
+Antigravity transcripts, preserving original UTC dates. It uses an existing
+explicit Antigravity connection and does not change the memory hooks or their
+trust settings. See [token history](../shim/README.md#token-usage-and-historical-dates).
+Reload the MCP connection and start a
 normal new conversation to load the workflow; configuration alone does not
 prove a live agent connection.
 

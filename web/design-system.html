@@ -162,7 +162,7 @@
         <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="resource-chips-title">Resource identity. Clear boundaries.</h2></div><p>A local product mark identifies the resource provider. Private activity can show the recorded resource name. Public activity uses a broad provider and resource type, with private names omitted.</p></div>
         <div class="ds-gallery-grid">
           <article class="ds-card"><h3 class="ds-gallery-card-title">A resource you can act on.</h3><div class="ds-gallery-card-example"><div class="ds-row" id="resource-chip-examples"></div></div><p class="ds-hint" id="resource-chip-feedback" role="status">Illustrative resources. These controls do not open or change anything.</p></article>
-          <article class="ds-card"><h3 class="ds-gallery-card-title">Context with names withheld.</h3><div class="ds-gallery-card-example ds-gallery-constrained" id="redacted-chip-examples"></div><p class="ds-hint">Provider labels remain recognizable. A mark does not prove authorization, visibility, or success.</p></article>
+          <article class="ds-card"><h3 class="ds-gallery-card-title">Broad resource labels.</h3><div class="ds-gallery-card-example ds-gallery-constrained" id="redacted-chip-examples"></div><p class="ds-hint">Provider labels remain recognizable. A mark does not prove authorization, visibility, or success.</p></article>
         </div>
       </section>
 
@@ -184,6 +184,15 @@
           <article class="ds-card"><h3 class="ds-gallery-card-title">Missing, empty and disabled</h3><div class="ds-gallery-card-example"><div class="ds-gallery-activity-days" id="activity-days-unavailable"></div><p class="ds-hint">A dashed band means unavailable. A quiet band with an exact zero means no recorded activity. Disabled examples are not actions.</p></div></article>
           <article class="ds-card" data-motion="reduced"><h3 class="ds-gallery-card-title">Narrow / tokens hidden</h3><div class="ds-gallery-card-example ds-gallery-constrained"><div class="ds-gallery-activity-days" id="activity-days-private"></div><ul class="ds-activity-legend" role="list" aria-label="Activity sources"><li><span class="ds-activity-key" data-series="coding">Coding</span></li><li><span class="ds-activity-key" data-series="engram">Engram</span></li></ul><p class="ds-hint">The token band, legend and count are absent. All activity bands stay still.</p></div></article>
           <article class="ds-card"><h3 class="ds-gallery-card-title">One grouped tool panel</h3><div class="ds-gallery-card-example" id="activity-tool-groups"></div><p class="ds-hint">The two sources share one panel. Each keeps its own count, breakdown and provenance.</p></article>
+        </div>
+      </section>
+
+      <section id="token-history" class="ds-gallery-section" aria-labelledby="token-history-title">
+        <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="token-history-title">Token history, with coverage in view.</h2></div><p>Fixed examples use the actual token panel. Original dates drive the calendar and Today count. Undated usage remains in the all-time total, and connected agents without a usage report show “Not reported”.</p></div>
+        <div class="public-profile" id="token-history-ready"></div>
+        <div class="ds-gallery-grid ds-gallery-week-example">
+          <article class="ds-card"><h3 class="ds-gallery-card-title">Earlier server / unknown rolling window</h3><div class="ds-gallery-card-example"><div class="public-profile compact ds-gallery-constrained" id="token-history-legacy"></div></div><p class="ds-hint">Without original-date history, the earlier receipt counters remain. An unavailable two-hour window has words instead of a zero.</p></article>
+          <article class="ds-card"><h3 class="ds-gallery-card-title">Token sharing off</h3><div class="ds-gallery-card-example"><p class="ds-hint">Token totals, coverage and calendar bands are omitted.</p><div class="public-profile" id="token-history-off"></div></div><p class="ds-hint">The hidden component adds no blank panel or zero-value substitute.</p></article>
         </div>
       </section>
 

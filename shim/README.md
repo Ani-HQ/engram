@@ -14,8 +14,9 @@ access key. It writes the shared `~/.gemini/config/mcp_config.json` and a named
 `engram-memory` group in `~/.gemini/config/hooks.json`, preserving other servers
 and hooks. Native `SessionStart` / `PreInvocation` hooks provide bounded memory
 context, and real `PostToolUse` events refresh known running tasks. `Stop` does
-not imply task completion. This adapter does not read transcripts or report
-token usage. See the [wiring guide](../docs/WIRING.md#antigravity).
+not imply task completion. Those memory hooks do not read transcripts or report
+token usage. The separate count collector below can read Antigravity's numeric
+usage records. See the [wiring guide](../docs/WIRING.md#antigravity).
 
 ## Connect this computer
 
@@ -195,6 +196,54 @@ hook checks keep their two-second network deadline. A timeout is reported as an
 unconfirmed save, not proof that Engram is offline. The bridge retains only the
 attempt time and a bounded failure code for diagnostics and never automatically
 replays an unconfirmed memory write.
+
+## Token usage and historical dates
+
+The count collector reads supported Claude Code, Codex and Antigravity native
+usage records using each runtime's existing explicit Engram connection. It sends
+four numeric buckets, original UTC dates and hashed session identities to
+`/api/usage/history`. It does not send prompts, responses, commands, paths or
+native message identifiers. Main Claude sessions and their child records share
+the existing session identity and deduplicate provider message identifiers.
+Codex's copied fork prefixes are excluded; uncertain initial counts remain
+undated rather than being assigned an invented time.
+
+```bash
+engram-mcp token-usage backfill --dry-run
+engram-mcp token-usage backfill --runtime antigravity
+engram-mcp token-usage status
+engram-mcp token-usage collector install
+engram-mcp token-usage collector status
+engram-mcp token-usage collector uninstall
+```
+
+The optional macOS `com.ani.engram.token-usage` job has its own immutable worker,
+private manifest and numeric run receipt. It scans on a 60-second interval,
+resumes bounded work, retries a durable numeric backlog, and exits within a
+45-second watchdog. It leaves the coding collector, native hooks, trust choices
+and connection keys intact. Installation does not establish that uploads worked;
+check received counts and the worker receipt. Other platforms can run the manual
+backfill command.
+
+Original-date totals are separate from older receipt-time windows. Importing
+history does not make old usage appear burned today. Existing reported lifetime
+counts remain a floor; counts whose original dates cannot be recovered appear
+as undated and stay outside the dated calendar. An unavailable source is not a
+measured zero. Partial or missing native logs can leave coverage incomplete.
+
+Cursor's personal account does not retain reliable consumed-token totals in its
+local conversation snapshots. Export its actual usage CSV from the personal
+dashboard and import it with `token-usage import-cursor`; overlapping exports
+use account/day maxima, never summed copies. Without stable request identifiers,
+complementary partial-day exports remain a lower bound. No browser credential
+or undocumented account endpoint is used by the collector. New exports are
+needed to update this source.
+
+Gemini session JSON has a supported reader, but uploads require its own explicit
+connection; another agent's connection is never borrowed. Pi parsing is tested
+locally but is not an enabled upload product. OpenClaw, Hermes and other agents
+without available native usage records remain unreported. Remote history must
+be collected on the computer that retains it, using its authorized connection.
 
 Existing users run the same command, or `engram-mcp upgrade <agent>`. An existing
 key is reused only for the same endpoint and is checked again before any write.

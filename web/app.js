@@ -1434,7 +1434,7 @@ function disconnect(name) {
 }
 function showcaseView() {
   if (state.session.role !== "owner") return [heading("Public profile", "A shareable view of your agents’ work."), empty("Managed by your workspace owner", "Only workspace owners can publish a profile and choose its sharing scope.")];
-  if (!state.showcase) return [heading("Public profile", "A live window into your agents’ work, with private details left out."), state.error ? notice(state.error, loadShowcase) : profileSkeleton()];
+  if (!state.showcase) return [heading("Public profile", "A live window into your agents’ work."), state.error ? notice(state.error, loadShowcase) : profileSkeleton()];
   const draft = state.showcaseDraft;
   const saved = state.showcase.profile;
   const scope = state.showcase.scope;
@@ -1540,7 +1540,7 @@ function showcaseView() {
       el("div", { class: "ds-settings-row-full" }, presentation.layoutElement),
       el("div", { class: "ds-settings-row-full" }, presentation.element)),
     sectionCard("showcase-activity-title", "Activity sharing", "What the profile shows about your agents’ work.",
-      settingRow("Share a redacted activity stream", el("p", { class: "ds-settings-help", id: "activity-sharing-note" }, "Show agent products, services, broad action labels, status, and receipt times. Task text, repository and document names, URLs, and personal agent aliases stay private."), showActivity, "showcase-show-activity"),
+      settingRow("Share activity", el("p", { class: "ds-settings-help", id: "activity-sharing-note" }, "Show agent products, services, broad action labels, status, and receipt times."), showActivity, "showcase-show-activity"),
       el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-settings-help" }, "Off hides the activity stream. Counts, broad categories, and any highlights you write can still appear on a published profile. Review the preview before saving; saved changes to a published profile become public.")),
       tokensSupported && settingRow("Show token usage", el("p", { class: "ds-settings-help", id: "token-sharing-note" }, "Show the all-time token total, today’s count, the input, output and cache mix, and totals per agent product. Counts come from each agent’s local session log, sent by the Engram connector. Only counts are shared."), showTokens, "showcase-show-tokens"),
       el("div", { class: "ds-settings-foot" }, feedback, el("span", { class: "ds-settings-note showcase-save-hint" }, saved.published ? "Changes update your public page." : "Saving keeps your profile private."), cancel, save)));

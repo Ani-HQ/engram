@@ -9,7 +9,7 @@ export interface PublicActivityEvent {
   agent: { product: string; label: string };
   service: string;
   action: string;
-  /** Fixed operation context, never a summary or other source-written text. */
+  /** Optional fixed context; absent context stays empty rather than announcing omissions. */
   description: string;
   /** Jev chose a supported generic context; public prose remains fixed copy. */
   summarySource?: "jev";
@@ -41,19 +41,19 @@ function operation(namespaces: string[], names: string[], category: string, runn
   const template = { category, running, completed, failed, description };
   for (const namespace of namespaces) for (const name of names) OPERATIONS.set(`${namespace}.${name}`, template);
 }
-operation(["memory", "engram", ""], ["search"], "memory", "Searching memory", "Searched memory", "Attempted to search memory", "A search for saved context. Search terms and results are private.");
-operation(["memory", "engram", ""], ["recall"], "memory", "Recalling saved context", "Recalled saved context", "Attempted to recall saved context", "A lookup of relevant saved context. The query and returned memories are private.");
-operation(["memory", "engram", ""], ["get_page"], "memory", "Reading a memory page", "Read a memory page", "Attempted to read a memory page", "A saved memory page. Its title and contents are private.");
-operation(["memory", "engram", ""], ["list_pages"], "memory", "Listing memory pages", "Listed memory pages", "Attempted to list memory pages", "A list of saved memory pages. Page titles and contents are private.");
-operation(["memory", "engram", ""], ["remember"], "memory", "Saving a decision or note", "Saved a decision or note", "Attempted to save a decision or note", "A decision, correction or note for future work. Its contents are private.");
-operation(["memory", "engram", ""], ["put_page"], "memory", "Updating a memory page", "Updated a memory page", "Attempted to update a memory page", "A memory page update. Its title and contents are private.");
-operation(["memory", "engram", ""], ["add_tag"], "memory", "Tagging a memory page", "Tagged a memory page", "Attempted to tag a memory page", "Organization of saved context with a tag. The tag and page are private.");
-operation(["memory", "engram", ""], ["add_link"], "memory", "Linking memory pages", "Linked memory pages", "Attempted to link memory pages", "A relationship between saved memory pages. The pages and link details are private.");
-operation(["memory", "engram", ""], ["add_timeline_entry"], "memory", "Adding a timeline entry", "Added a timeline entry", "Attempted to add a timeline entry", "A dated entry on a memory page. Its contents are private.");
-operation(["agent"], ["task"], "tasks", "Working on a task", "Completed a task", "Task needs attention", "A task status update. Its title, steps and results are private.");
-operation(["memory", "engram", ""], ["checkpoint_task"], "tasks", "Saving a task handoff", "Saved a task handoff", "Attempted to save a task handoff", "A continuation record for another agent or session. The task details and next steps are private.");
-operation(["memory", "engram", ""], ["find_tasks"], "tasks", "Searching task handoffs", "Searched task handoffs", "Attempted to search task handoffs", "A search for saved task handoffs. Search terms and matching tasks are private.");
-operation(["memory", "engram", ""], ["resume_task"], "tasks", "Loading a task handoff", "Loaded a task handoff", "Attempted to load a task handoff", "A saved task record retrieved to continue work. Its contents are private.");
+operation(["memory", "engram", ""], ["search"], "memory", "Searching memory", "Searched memory", "Attempted to search memory", "");
+operation(["memory", "engram", ""], ["recall"], "memory", "Recalling saved context", "Recalled saved context", "Attempted to recall saved context", "");
+operation(["memory", "engram", ""], ["get_page"], "memory", "Reading a memory page", "Read a memory page", "Attempted to read a memory page", "");
+operation(["memory", "engram", ""], ["list_pages"], "memory", "Listing memory pages", "Listed memory pages", "Attempted to list memory pages", "");
+operation(["memory", "engram", ""], ["remember"], "memory", "Saving a decision or note", "Saved a decision or note", "Attempted to save a decision or note", "");
+operation(["memory", "engram", ""], ["put_page"], "memory", "Updating a memory page", "Updated a memory page", "Attempted to update a memory page", "");
+operation(["memory", "engram", ""], ["add_tag"], "memory", "Tagging a memory page", "Tagged a memory page", "Attempted to tag a memory page", "");
+operation(["memory", "engram", ""], ["add_link"], "memory", "Linking memory pages", "Linked memory pages", "Attempted to link memory pages", "");
+operation(["memory", "engram", ""], ["add_timeline_entry"], "memory", "Adding a timeline entry", "Added a timeline entry", "Attempted to add a timeline entry", "");
+operation(["agent"], ["task"], "tasks", "Working on a task", "Completed a task", "Task needs attention", "");
+operation(["memory", "engram", ""], ["checkpoint_task"], "tasks", "Saving a task handoff", "Saved a task handoff", "Attempted to save a task handoff", "");
+operation(["memory", "engram", ""], ["find_tasks"], "tasks", "Searching task handoffs", "Searched task handoffs", "Attempted to search task handoffs", "");
+operation(["memory", "engram", ""], ["resume_task"], "tasks", "Loading a task handoff", "Loaded a task handoff", "Attempted to load a task handoff", "");
 operation(["files", "file", "filesystem", "fs"], ["read", "read_file", "read_text", "read_text_file"], "files", "Reading a file", "Read a file", "Attempted to read a file");
 operation(["files", "file", "filesystem", "fs"], ["write", "write_file", "write_text", "write_text_file", "edit_file"], "files", "Writing a file", "Wrote a file", "Attempted to write a file");
 operation(["browser", "playwright"], ["navigate", "open", "goto"], "browser", "Browsing a page", "Browsed a page", "Attempted to browse a page");
@@ -103,7 +103,7 @@ function memoryReadOperation(template: Operation | undefined, resource: string):
     const parts = match[2].split("/").map(part => decodeURIComponent(part));
     if (!parts.every(part => /^[\p{L}\p{N}_.~-]+$/u.test(part) && part !== "." && part !== "..")) return template;
   } catch { return template; }
-  return { category: "memory", running: `Reading ${kind}`, completed: `Read ${kind}`, failed: `Attempted to read ${kind}`, description: `A saved page of ${kind}. Its title and contents are private.` };
+  return { category: "memory", running: `Reading ${kind}`, completed: `Read ${kind}`, failed: `Attempted to read ${kind}`, description: "" };
 }
 function genericToolService(tool: unknown): string {
   if (typeof tool !== "string") return "other";
@@ -140,7 +140,7 @@ export function publicActivityEvents(rows: unknown, { enabled, scope, key, now =
     const status = row.status === "running" ? age >= 0 && age <= 900_000 ? "running" : "stale" : row.status as "completed" | "failed";
     const publicId = createHmac("sha256", key).update(JSON.stringify(["engram-public-activity-v1", scope, row.evidence, identity, actionKey ? "action" : "event", actionKey || id])).digest("hex").slice(0, 32);
     const action = template ? template[status === "stale" ? "running" : status] : ACTIONS[publicService] || ACTIONS.other;
-    const description = template?.description || (template ? "The operation is shown without private resource names or contents." : "An activity update. Operation details and private resources are not shared.");
+    const description = template?.description || "";
     const summary = status === "running" ? publicTaskSummaries.forEvent(row, now) : null;
     events.push({ id: publicId, agent: { product, label: PRODUCTS[product] }, service: Object.hasOwn(ACTIONS, publicService) ? publicService : "other", action, description, ...summary, status, evidence: row.evidence as "observed" | "reported", updatedAt: timestamp.toISOString() });
   }

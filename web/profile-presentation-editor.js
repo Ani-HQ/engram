@@ -107,7 +107,7 @@ export function createProfilePresentationEditor({ profile, onChange = () => {}, 
   initial.highlights.forEach(item => append(item)); refresh();
   const element = h('div', { class: 'profile-presentation-editor ds-stack' }, choices,
     h('section', { class: 'ds-stack profile-highlight-editor', 'aria-label': 'Profile highlights' },
-      h('div', { class: 'ds-heading-group' }, h('h3', {}, 'Highlights'), h('p', { class: 'ds-hint' }, 'Write up to three highlights. You choose the words and links; private task text is never filled in for you.')),
+      h('div', { class: 'ds-heading-group' }, h('h3', {}, 'Highlights'), h('p', { class: 'ds-hint' }, 'Write up to three highlights with your own words and links.')),
       h('p', { class: 'ds-hint profile-highlight-public-note' }, 'Highlights become public when your profile is published, even when the activity stream is off. Saving a private profile keeps them private.'), list,
       h('div', { class: 'ds-toolbar' }, add, limit), status));
   return {
