@@ -216,7 +216,7 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       return { requestId: previous.id, status: effectiveRequestStatus(previous), duplicate: true };
     }
     const request = (await tx`INSERT INTO execution_requests (id, org_id, runtime_id, native_request_id, session_id, fingerprint, kind, title, summary, reason, project, task_id, run_id, operation, operation_digest, scope_redacted, expires_at)
-      VALUES (${id("ear")}, ${runtime.org_id}, ${runtime.id}, ${input.nativeRequestId}, ${input.sessionId}, ${input.fingerprint}, ${input.kind}, ${input.title}, ${input.summary}, ${input.reason}, ${input.project}, ${input.taskId}, ${input.runId}, ${tx.json(input.operation)}, ${input.operationDigest}, ${input.scopeRedacted}, ${input.expiresAt}) RETURNING *`)[0];
+      VALUES (${id("ear")}, ${runtime.org_id}, ${runtime.id}, ${input.nativeRequestId}, ${input.sessionId}, ${input.fingerprint}, ${input.kind}, ${input.title}, ${input.summary}, ${input.reason}, ${input.project}, ${input.taskId}, ${input.runId}, ${tx.json(input.operation as unknown as postgres.JSONValue)}, ${input.operationDigest}, ${input.scopeRedacted}, ${input.expiresAt}) RETURNING *`)[0];
     await event(tx as unknown as postgres.Sql, request, "request_received", "Native permission request received.", `${runtime.product} on ${runtime.host}`);
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id}`;
     return { requestId: request.id, status: request.status, duplicate: false };

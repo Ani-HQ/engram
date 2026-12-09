@@ -63,7 +63,7 @@ export function requiresHostedEntitlement(method: string, pathname: string): boo
   if (method === "PATCH") return /^\/api\/share\/rules\/\d+$/.test(pathname);
   if (method !== "POST") return false;
   if (["/api/capture", "/api/page/restore", "/api/tokens", "/api/invites", "/api/trails", "/api/share", "/api/share/rules", "/api/review/approve", "/api/device/approve"].includes(pathname)) return true;
-  return /^\/api\/trails\/[^/]+\/share$/.test(pathname) || /^\/api\/share\/rules\/\d+\/resume$/.test(pathname);
+  return /^\/api\/trails\/[^/]+\/share$/.test(pathname) || /^\/api\/share\/rules\/\d+\/(?:resume|renew)$/.test(pathname);
 }
 
 function actorFor(token: TokenRecord, owner = false, write = false) {
@@ -149,9 +149,15 @@ async function entitlementRow(orgId: number, deps: Dependencies) {
   if (complimentaryAccess(row, deps.now())?.active) return row;
   if (row.stripe_customer_id && row.plan_id === "cloud" && LIVE_STATUSES.has(row.status) &&
       (!row.current_period_ends_at || new Date(row.current_period_ends_at).getTime() <= deps.now().getTime()) && ready(deps.settings)) {
+    // Perform the external Stripe HTTP roundtrip outside the DB transaction so
+    // slow payment responses never hold central pool connections or row locks.
+    const customerId = String(row.stripe_customer_id);
+    const sub = await currentSubscription(deps, customerId, orgId);
     return deps.db.begin(async tx => {
       const db = tx as unknown as postgres.Sql;
-      return syncSubscription(deps, db, await getRow(orgId, db, true));
+      const locked = await getRow(orgId, db, true);
+      if (String(locked.stripe_customer_id ?? "") !== customerId) return locked;
+      return applySubscription(db, locked, sub);
     });
   }
   return row;
@@ -234,8 +240,7 @@ async function currentSubscription(deps: Dependencies, customer: string, orgId: 
   }
   throw new BillingError("The payment service returned too many subscription records", 503);
 }
-async function syncSubscription(deps: Dependencies, db: postgres.Sql, row: any) {
-  const sub = await currentSubscription(deps, String(row.stripe_customer_id), Number(row.org_id));
+async function applySubscription(db: postgres.Sql, row: any, sub: any) {
   const period = sub ? timestamp(sub.items?.data?.[0]?.current_period_end ?? sub.current_period_end ?? sub.trial_end) : null;
   const status = sub?.status ?? (row.status === "trial" ? "trial" : "canceled");
   await db`
@@ -243,6 +248,10 @@ async function syncSubscription(deps: Dependencies, db: postgres.Sql, row: any) 
       status = ${status}, current_period_ends_at = ${period}, cancel_at_period_end = ${sub?.cancel_at_period_end === true}, updated_at = now()
     WHERE org_id = ${Number(row.org_id)}`;
   return { ...row, stripe_subscription_id: sub?.id ?? null, plan_id: sub ? "cloud" : null, status, current_period_ends_at: period, cancel_at_period_end: sub?.cancel_at_period_end === true };
+}
+async function syncSubscription(deps: Dependencies, db: postgres.Sql, row: any) {
+  const sub = await currentSubscription(deps, String(row.stripe_customer_id), Number(row.org_id));
+  return applySubscription(db, row, sub);
 }
 
 async function checkout(token: TokenRecord, plan: unknown, input: BillingDependencies) {
@@ -252,6 +261,29 @@ async function checkout(token: TokenRecord, plan: unknown, input: BillingDepende
   if (!ready(deps.settings)) throw new BillingError("Hosted checkout has not been configured", 503, "billing_unavailable");
   const origin = trustedOrigin(deps.settings)!;
   await ensureRow(actor.orgId, deps.db);
+  // First take a short serialized read lock on workspace_billing with zero
+  // external HTTP so a concurrent complimentary grant commits before any
+  // Stripe call runs, then validate price/subscription outside the transaction.
+  const initialCustomer = await deps.db.begin(async tx => {
+    const db = tx as unknown as postgres.Sql;
+    await getRow(actor.orgId, db, true);
+    const row = await getRow(actor.orgId, db);
+    if (complimentaryAccess(row, deps.now())?.active) throw new BillingError("This workspace already has complimentary access. No subscription is required.", 409, "complimentary_access");
+    if (config.signupMode === "invite-only") {
+      const admission = await db`SELECT id FROM hosted_signup_invites
+        WHERE redeemed_org_id = ${actor.orgId} AND redeemed_at IS NOT NULL AND revoked_at IS NULL
+          AND complimentary_applied_at IS NULL AND complimentary_revoked_at IS NULL LIMIT 1`;
+      if (admission.length) throw new BillingError("Your invitation includes complimentary access. Setup is still being completed.", 409, "complimentary_pending");
+    }
+    return stripeId(row.stripe_customer_id, "cus");
+  });
+  const price = await stripe(deps, `prices/${encodeURIComponent(deps.settings.cloudMonthlyPriceId)}`);
+  const catalog = PLANS.find(item => item.id === "cloud")!;
+  if (price.id !== deps.settings.cloudMonthlyPriceId || price.active !== true || price.currency !== catalog.currency || price.unit_amount !== catalog.monthlyPrice * 100 ||
+      price.type !== "recurring" || price.recurring?.interval !== "month" || price.recurring?.interval_count !== 1 || price.recurring?.usage_type !== "licensed") {
+    throw new BillingError("The configured payment price does not match the published plan", 503, "billing_unavailable");
+  }
+  const initialSub = initialCustomer ? await currentSubscription(deps, initialCustomer, actor.orgId) : null;
   return deps.db.begin(async tx => {
     const db = tx as unknown as postgres.Sql;
     await getRow(actor.orgId, db, true);
@@ -265,13 +297,11 @@ async function checkout(token: TokenRecord, plan: unknown, input: BillingDepende
           AND complimentary_applied_at IS NULL AND complimentary_revoked_at IS NULL LIMIT 1`;
       if (admission.length) throw new BillingError("Your invitation includes complimentary access. Setup is still being completed.", 409, "complimentary_pending");
     }
-    const price = await stripe(deps, `prices/${encodeURIComponent(deps.settings.cloudMonthlyPriceId)}`);
-    const catalog = PLANS.find(item => item.id === "cloud")!;
-    if (price.id !== deps.settings.cloudMonthlyPriceId || price.active !== true || price.currency !== catalog.currency || price.unit_amount !== catalog.monthlyPrice * 100 ||
-        price.type !== "recurring" || price.recurring?.interval !== "month" || price.recurring?.interval_count !== 1 || price.recurring?.usage_type !== "licensed") {
-      throw new BillingError("The configured payment price does not match the published plan", 503, "billing_unavailable");
+    if (row.stripe_customer_id) {
+      row = stripeId(row.stripe_customer_id, "cus") === initialCustomer
+        ? await applySubscription(db, row, initialSub)
+        : await syncSubscription(deps, db, row);
     }
-    if (row.stripe_customer_id) row = await syncSubscription(deps, db, row);
     if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.status)) {
       throw new BillingError("This workspace already has a subscription. Manage it in the billing portal.", 409, "subscription_exists");
     }

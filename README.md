@@ -20,7 +20,9 @@ Self-host it for free, or request access to the hosted invite-only beta. New inv
 
 ```bash
 cp .env.example .env
-# Set a strong POSTGRES_PASSWORD in .env first.
+# Generate and set three distinct secrets in .env:
+# POSTGRES_PASSWORD, ENGRAM_RUNTIME_DB_PASSWORD, and ENGRAM_TENANT_CREDENTIAL_KEY
+# (e.g. openssl rand -hex 32 for each).
 docker compose up --build -d
 docker compose exec engram bun cli/engram-admin.ts workspace create \
   --name "My workspace" --email you@example.com
@@ -96,7 +98,7 @@ agent ── HTTPS / MCP, bearer token ──▶  engram gateway
 
 The gateway is a stateless Bun process. The engine is [gbrain](https://github.com/garrytan/gbrain), built from a pinned fork so a deploy does not drift with upstream. Ani HQ's pages stay in `brain_shared`. A new org gets its own database. Tokens and the audit log stay in `engram_gateway`.
 
-Sixteen tools. Seven are gbrain's: `search`, `get_page`, `list_pages`, `put_page`, `add_tag`, `add_link`, `add_timeline_entry`. Nine are engram's: `whoami`, `set_identity`, `remember`, `recall`, `record_action`, `list_actions`, `checkpoint_task`, `find_tasks`, `resume_task`. A custom agent can call `set_identity` to give itself a name and logo in the app ([details](docs/CONNECTION-LIFECYCLE.md#agent-names-and-logos)).
+Nineteen tools. Seven are gbrain's: `search`, `get_page`, `list_pages`, `put_page`, `add_tag`, `add_link`, `add_timeline_entry`. Twelve are engram's: `whoami`, `list_workspaces`, `ask_teammate`, `get_request`, `set_identity`, `remember`, `recall`, `record_action`, `list_actions`, `checkpoint_task`, `find_tasks`, `resume_task`. A custom agent can call `set_identity` to give itself a name and logo in the app ([details](docs/CONNECTION-LIFECYCLE.md#agent-names-and-logos)).
 
 ## Run it yourself
 
@@ -104,7 +106,7 @@ Docker Compose is the whole box: Postgres with pgvector, the gateway, and the co
 
 ```bash
 cp .env.example .env
-# Set POSTGRES_PASSWORD, then:
+# Set generated secrets for POSTGRES_PASSWORD, ENGRAM_RUNTIME_DB_PASSWORD, and ENGRAM_TENANT_CREDENTIAL_KEY, then:
 docker compose up --build -d
 ```
 

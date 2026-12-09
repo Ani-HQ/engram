@@ -15,6 +15,8 @@ export interface TokenRecord {
   email: string | null;
   scopes: string[];
   source?: { harness: string; label: string | null; kind: "registered" };
+  issuedByEmail?: string | null;
+  homeOrgId?: number;
 }
 
 export interface OrgPolicies {
@@ -71,6 +73,7 @@ const WRITE_TOOLS = new Set([
   "remember",
   "record_action",
   "checkpoint_task",
+  "set_identity",
 ]);
 
 const DELETE_TOOLS = new Set(["delete_page", "restore_page"]);
@@ -114,6 +117,8 @@ export function normalizeToken(token: { name: string } & Partial<TokenRecord>): 
     email: token.email ?? null,
     scopes: token.scopes ?? [],
     ...(source ? { source } : {}),
+    ...(token.issuedByEmail !== undefined ? { issuedByEmail: token.issuedByEmail } : {}),
+    ...(Number.isSafeInteger(token.homeOrgId) && Number(token.homeOrgId) > 0 ? { homeOrgId: Number(token.homeOrgId) } : {}),
   };
 }
 

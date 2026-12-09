@@ -10,8 +10,9 @@ export async function main(): Promise<void> {
     const jevOwnerEmail = process.env.ENGRAM_JEV_OPERATOR_EMAIL?.trim();
     const rawWorkspaceId = process.env.ENGRAM_JEV_OPERATOR_WORKSPACE_ID?.trim();
     if (rawWorkspaceId && (!jevOwnerEmail || !/^[1-9]\d{0,9}$/.test(rawWorkspaceId) || Number(rawWorkspaceId) > 2147483647)) throw new Error('Invalid Jev operator workspace selector');
-    await migrate();
     const reprovisionAll = process.argv.includes("--reprovision-all");
+    const forceMigrate = reprovisionAll || process.argv.includes("--force-migrate");
+    await (forceMigrate ? migrate({ force: true }) : migrate());
     // Maintenance-only command: the public job invoker cannot override job
     // arguments. Stop traffic/workers before credential rotation and restart
     // them only after this finishes and old database sessions are terminated.

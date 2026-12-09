@@ -60,7 +60,7 @@ export async function runDreamCycle(now = new Date()): Promise<DreamResult> {
       const queued = await enqueueReviewItem({
         fingerprint: `cluster:${key}:${cluster.slug}`,
         kind: "cluster",
-        payload: cluster,
+        payload: { ...cluster },
         runId,
       });
       if (queued) stats.clusters += 1;

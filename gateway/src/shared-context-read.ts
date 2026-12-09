@@ -18,7 +18,7 @@ const UUID = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const SHARED_SLUG = new RegExp(`^shared-context/${UUID}/${UUID}$`);
 export const SHARED_CONTEXT_PREFIX = "shared-context/";
 
-export function isSharedContextSlug(value: unknown): value is string {
+export function isSharedContextSlug(value: unknown): boolean {
   return typeof value === "string" && (value === "shared-context" || value.startsWith(SHARED_CONTEXT_PREFIX));
 }
 

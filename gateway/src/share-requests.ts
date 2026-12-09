@@ -50,9 +50,19 @@ export async function requesterMember(actor: TokenRecord, teamOrgId: number, db:
   if (actor.kind === "session") return null;
   let email = actor.email;
   if (!email && actor.kind === "token") {
-    const base = actor.name.startsWith("linked:") ? actor.name.slice(7) : actor.name;
-    const rows = await db`SELECT issued_by_email FROM tokens WHERE name = ${base} AND revoked_at IS NULL AND issuer_kind = 'member'`;
-    email = rows[0]?.issued_by_email ? String(rows[0].issued_by_email) : null;
+    if (actor.issuedByEmail !== undefined) {
+      email = actor.issuedByEmail;
+    } else {
+      // Fallback only for tokens constructed without lookupToken() (e.g. direct unit tests).
+      // Always scope to the token's own workspace; strip "linked:" only when linkedToken() set homeOrgId.
+      const linked = Number.isSafeInteger(actor.homeOrgId) && actor.name.startsWith("linked:");
+      const sourceOrgId = linked ? actor.homeOrgId! : actor.orgId;
+      const base = linked ? actor.name.slice(7) : actor.name;
+      const rows = await db`
+        SELECT issued_by_email FROM tokens
+        WHERE org_id = ${sourceOrgId} AND name = ${base} AND revoked_at IS NULL AND issuer_kind = 'member'`;
+      email = rows[0]?.issued_by_email ? String(rows[0].issued_by_email) : null;
+    }
   }
   if (!email) return null;
   const member = await memberInOrg(teamOrgId, email, db);
@@ -252,6 +262,13 @@ export async function approveRequest(token: TokenRecord, org: Org, id: string, i
     cleanTopic = typeof topic === "string" && topic.trim() ? redactSecrets(topic.trim()) : String(row.question);
     if (cleanTopic.length < 3 || cleanTopic.length > 200 || /[\u0000-\u001f\u007f]/.test(cleanTopic)) throw new ShareRequestError("The topic must be 3 to 200 characters.");
     if (!topicWords(cleanTopic).length) throw new ShareRequestError("Give the topic at least one specific word.");
+  }
+  const previewId = typeof commit.previewId === "string" ? commit.previewId.trim() : "";
+  if (UUID.test(previewId) && !deps.commit) {
+    const previews = await db`SELECT recipient_kind, target_org FROM context_share_previews WHERE id = ${previewId} AND source_org = ${org.id} AND owner_member_id = ${me.memberId}`;
+    if (previews[0] && (previews[0].recipient_kind !== "team" || Number(previews[0].target_org) !== Number(row.team_org))) {
+      throw new ShareRequestError("Those excerpts went to a different recipient.", 409, "preview_changed");
+    }
   }
   const result = await (deps.commit ?? commitContextShare)(token, org, commit, publicUrl, deps.sharing);
   const shareId = result.share.id;

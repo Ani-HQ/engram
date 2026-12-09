@@ -29,7 +29,7 @@ async function applySignupInviteAccessInTransaction(tx: postgres.TransactionSql,
               AND (i.complimentary_retry_at IS NULL OR i.complimentary_retry_at <= now())))
         ORDER BY i.id FOR UPDATE OF i`
     : await tx`SELECT i.* FROM hosted_signup_invites i
-        WHERE i.redeemed_at IS NOT NULL AND i.redeemed_org_id = ${orgId}
+        WHERE i.redeemed_at IS NOT NULL AND i.redeemed_org_id = ${orgId ?? null}
           AND ((i.revoked_at IS NOT NULL AND i.complimentary_revoked_at IS NULL)
             OR (i.revoked_at IS NULL AND i.complimentary_applied_at IS NULL AND i.complimentary_revoked_at IS NULL))
         ORDER BY i.id FOR UPDATE OF i`;

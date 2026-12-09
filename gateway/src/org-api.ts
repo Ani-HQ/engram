@@ -49,6 +49,7 @@ import {
   canManageOrg,
   canWrite,
   DEFAULT_POLICIES,
+  hasOauthScope,
   isHuman,
   normalizeToken,
   parsePolicies,
@@ -619,7 +620,7 @@ async function postTrail(req: Request, token: TokenRecord, org: Org): Promise<Re
   if (org.kind !== "personal") {
     return Response.json({ error: "capture writes to a personal brain" }, { status: 400 });
   }
-  if (!canWrite(token, org.policies)) {
+  if (!canWrite(token, org.policies) || !hasOauthScope(token, "memory:write")) {
     return Response.json({ error: "forbidden" }, { status: 403 });
   }
   const body = await jsonObject(req);

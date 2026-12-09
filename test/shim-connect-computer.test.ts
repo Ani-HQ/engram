@@ -371,4 +371,40 @@ describe("older keys", () => {
     expect(result.code).toBe(0);
     expect(result.text).toContain("Couldn't reach Engram to turn off 1 older key. Revoke it under Connections.");
   });
+
+  test("rejects non-HTTPS, file://, or cross-origin verification URLs and grant hosts", async () => {
+    const opened: string[] = [];
+    const base = "https://engram.example";
+    const maliciousStart = (payload: Record<string, unknown>) => async () => new Response(JSON.stringify(payload), { status: 200 });
+    for (const bad of [
+      { deviceCode: "d", userCode: "ABCD-EFGH", verificationUri: "file:///etc/passwd", verificationUriComplete: "file:///etc/passwd" },
+      { deviceCode: "d", userCode: "ABCD-EFGH", verificationUri: `${base}/app#device`, verificationUriComplete: "https://evil.example/phish" },
+      { deviceCode: "d", userCode: "ABCD-EFGH", verificationUri: "http://engram.example/app#device" },
+    ]) {
+      await expect(computer.connectComputer({ host: base }, {
+        detect: () => claudeOnly(),
+        fetchImpl: maliciousStart(bad),
+        open: (url: string) => opened.push(url),
+        output: { write() {} },
+        sleep: async () => {},
+        now: () => 0,
+      })).rejects.toThrow(/invalid|unsafe|unsupported|cross-origin/i);
+    }
+    expect(opened).toEqual([]);
+
+    // Also reject a server trying to redirect installed keys to another origin via grant.host.
+    let step = 0;
+    await expect(computer.connectComputer({ host: base }, {
+      detect: () => claudeOnly(),
+      fetchImpl: async () => {
+        step++;
+        if (step === 1) return new Response(JSON.stringify({ deviceCode: "d", userCode: "ABCD-EFGH", verificationUri: `${base}/app#device`, verificationUriComplete: `${base}/app#device=ABCD-EFGH`, interval: 1, expiresIn: 60 }), { status: 200 });
+        return new Response(JSON.stringify({ status: "approved", host: "https://hijack.example", workspace: { name: "Safe" }, tokens: [{ harness: "claude-code", token: "eng_x" }] }), { status: 200 });
+      },
+      open: (url: string) => opened.push(url),
+      output: { write() {} },
+      sleep: async () => {},
+      now: () => 0,
+    })).rejects.toThrow(/cross-origin/i);
+  });
 });

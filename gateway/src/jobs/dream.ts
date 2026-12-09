@@ -1,5 +1,5 @@
 import { ensureBrain, stopBrains } from "../brain";
-import { migrate, closeDatabasePools } from "../db";
+import { migrate, closeDatabasePools, closeOrgPool } from "../db";
 import { closeWriteCoordinator } from "../write-coordination";
 import { verifyWorkerIsolation } from "../worker-preflight";
 import { runDreamCycle } from "../dream/reconcile";
@@ -12,17 +12,23 @@ export async function main() {
   console.error("[dream] migrating gateway db...");
   await migrate();
   const orgs = await listOrgs();
-  const results = [];
+  const results: any[] = [];
   for (const org of orgs) {
     const token = normalizeToken({ name: "dream", orgId: org.id, role: "owner" });
-    const result = await withOrg(org, token, async () => {
-      if (!org.policies.jevProcessing || !org.policies.jevMayPropose || !reflexClient().available()) return { ok: true, stats: { skipped: 1 } };
-      try { await requireHostedWriteAccess(token); }
-      catch { return { ok: true, stats: { skipped: 1 } }; }
-      console.error(`[dream] org ${org.id} ${org.slug}`);
-      await ensureBrain(org);
-      return runDreamCycle();
-    });
+    let result;
+    try {
+      result = await withOrg(org, token, async () => {
+        if (!org.policies.jevProcessing || !org.policies.jevMayPropose || !reflexClient().available()) return { ok: true, stats: { skipped: 1 } };
+        try { await requireHostedWriteAccess(token); }
+        catch { return { ok: true, stats: { skipped: 1 } }; }
+        console.error(`[dream] org ${org.id} ${org.slug}`);
+        await ensureBrain(org);
+        return runDreamCycle();
+      });
+    } finally {
+      await closeOrgPool(org.dataDb);
+      if (org.brainDb !== org.dataDb) await closeOrgPool(org.brainDb);
+    }
     results.push({ orgId: org.id, ...result });
     if (!result.ok) process.exitCode = 1;
   }

@@ -55,7 +55,7 @@ export async function updateShowcaseSettings(token: TokenRecord, raw: unknown, o
   try {
     const rows = await db`
       INSERT INTO action_profiles (org_id, slug, display_name, bio, published, show_activity, layout, highlights, photo_png, photo_digest, show_tokens, source_teams, source_owner_email)
-      VALUES (${actor.orgId}, ${profile.slug}, ${profile.displayName}, ${profile.bio}, ${profile.published}, ${profile.showActivity === true}, ${profile.layout}, ${db.json(profile.highlights as postgres.JSONValue)}, ${photo?.bytes ?? null}, ${photo?.digest ?? null}, ${profile.showTokens !== false}, ${db.json(profile.sourceTeams ?? [])}, ${scope.kind === "personal" ? actor.email : null})
+      VALUES (${actor.orgId}, ${profile.slug}, ${profile.displayName}, ${profile.bio}, ${profile.published}, ${profile.showActivity === true}, ${profile.layout ?? "studio"}, ${db.json((profile.highlights ?? []) as unknown as postgres.JSONValue)}, ${photo?.bytes ?? null}, ${photo?.digest ?? null}, ${profile.showTokens !== false}, ${db.json(profile.sourceTeams ?? [])}, ${scope.kind === "personal" ? actor.email : null})
       ON CONFLICT (org_id) DO UPDATE SET slug = EXCLUDED.slug, display_name = EXCLUDED.display_name,
         bio = EXCLUDED.bio, published = EXCLUDED.published, show_activity = EXCLUDED.show_activity,
         layout = CASE WHEN ${Object.hasOwn(input, "layout")} THEN EXCLUDED.layout ELSE action_profiles.layout END,
@@ -106,6 +106,30 @@ async function publishedProfile(slug: string, db: postgres.Sql) {
 }
 
 const streamManagers = new WeakMap<postgres.Sql, ReturnType<typeof createShowcaseStreamManager>>();
+const activeStreamManagers = new Set<ReturnType<typeof createShowcaseStreamManager>>();
+const MAX_CONCURRENT_PUBLIC_SHOWCASE = 4;
+let activePublicShowcaseLoads = 0;
+const inFlightPublicActivity = new WeakMap<postgres.Sql, Map<string, Promise<PublicActivity | null>>>();
+
+export function closeShowcaseStreams(): void {
+  for (const manager of activeStreamManagers) manager.close();
+  activeStreamManagers.clear();
+}
+
+function coalescedPublicActivity(slug: string, db: postgres.Sql): Promise<PublicActivity | null> | null {
+  let map = inFlightPublicActivity.get(db);
+  if (!map) { map = new Map(); inFlightPublicActivity.set(db, map); }
+  const existing = map.get(slug);
+  if (existing) return existing;
+  if (activePublicShowcaseLoads >= MAX_CONCURRENT_PUBLIC_SHOWCASE) return null;
+  activePublicShowcaseLoads++;
+  const promise = getPublicActivity(slug, db).finally(() => {
+    activePublicShowcaseLoads = Math.max(0, activePublicShowcaseLoads - 1);
+    if (map!.get(slug) === promise) map!.delete(slug);
+  });
+  map.set(slug, promise);
+  return promise;
+}
 function publicationKey(row: any): string {
   // This internal binding never enters the public projection or SSE frames.
   // Keep PostgreSQL's full timestamp precision instead of truncating to JS ms.
@@ -130,6 +154,7 @@ function streams(db: postgres.Sql) {
       snapshot: (slug, expected) => publishedSnapshot(slug, db, undefined, expected),
     });
     streamManagers.set(db, manager);
+    activeStreamManagers.add(manager);
   }
   return manager;
 }
@@ -308,12 +333,16 @@ export async function handlePublicShowcase(req: Request, db: postgres.Sql = sql)
   });
   if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method Not Allowed", { status: 405, headers: { ...headers, Allow: "GET, HEAD" } });
   try {
-    const activity = await getPublicActivity((api ?? page)![1], db);
+    const slug = (api ?? page)![1];
+    const load = coalescedPublicActivity(slug, db);
+    if (!load) return new Response("Activity is busy; retry shortly", { status: 503, headers: { ...headers, "Retry-After": "2" } });
+    const activity = await load;
     if (!activity) return new Response(req.method === "HEAD" ? null : page ? renderUnavailableShowcasePage() : "Not Found", { status: 404, headers: { ...headers, "X-Robots-Tag": "noindex", "Content-Type": page ? "text/html; charset=utf-8" : "text/plain; charset=utf-8" } });
     if (api && !api[2]) return new Response(req.method === "HEAD" ? null : JSON.stringify(activity), { headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } });
     const card = Boolean(api?.[2]);
     const cardOptions = card && req.method !== "HEAD" ? { origin: config.publicUrl || url.origin, photo: activity.profile.photoUrl ? await cardPhoto((api ?? page)![1], db) : null } : {};
-    return new Response(req.method === "HEAD" ? null : card ? (api![2].endsWith("png") ? await renderShowcasePng(activity, cardOptions) : renderShowcaseCard(activity, cardOptions)) : renderShowcasePage(activity, config.publicUrl || url.origin), {
+    const body = req.method === "HEAD" ? null : card ? (api![2].endsWith("png") ? new Uint8Array(await renderShowcasePng(activity, cardOptions)) : renderShowcaseCard(activity, cardOptions)) : renderShowcasePage(activity, config.publicUrl || url.origin);
+    return new Response(body, {
       headers: { ...headers, "Content-Type": card ? (api![2].endsWith("png") ? "image/png" : "image/svg+xml; charset=utf-8") : "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" },
     });
   } catch {

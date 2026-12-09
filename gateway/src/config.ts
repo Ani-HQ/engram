@@ -23,10 +23,11 @@ function secretValue(raw: string | undefined): string {
   return !value || value === "unset" ? "" : value;
 }
 
-const deploymentMode = process.env.ENGRAM_DEPLOYMENT_MODE ?? "self-hosted";
-if (deploymentMode !== "hosted" && deploymentMode !== "self-hosted") {
+const rawDeploymentMode = process.env.ENGRAM_DEPLOYMENT_MODE ?? "self-hosted";
+if (rawDeploymentMode !== "hosted" && rawDeploymentMode !== "self-hosted") {
   throw new Error("ENGRAM_DEPLOYMENT_MODE must be hosted or self-hosted");
 }
+const deploymentMode: "hosted" | "self-hosted" = rawDeploymentMode;
 const signupMode = process.env.ENGRAM_SIGNUP_MODE ?? (deploymentMode === "hosted" ? "invite-only" : "open");
 if (signupMode !== "invite-only" && signupMode !== "open") throw new Error("ENGRAM_SIGNUP_MODE must be invite-only or open");
 
@@ -47,16 +48,23 @@ function templateUrl(value: string): URL {
   }
   return parsed;
 }
+function isPlaceholderSecret(value: string): boolean {
+  return /(?:^|_)REPLACE_WITH_/i.test(value);
+}
+
 const runtimeTemplateUrl = templateUrl(template!);
 if (!legacyDatabaseCredentials) {
   if (Buffer.byteLength(tenantCredentialKey) < 32) throw new Error("ENGRAM_TENANT_CREDENTIAL_KEY must contain at least 32 bytes");
+  if (isPlaceholderSecret(tenantCredentialKey)) throw new Error("ENGRAM_TENANT_CREDENTIAL_KEY must be replaced with a generated secret");
   const runtime = runtimeTemplateUrl;
   if (!runtime.username) throw new Error("Gateway runtime PostgreSQL role required");
+  if (isPlaceholderSecret(decodeURIComponent(runtime.password))) throw new Error("Gateway runtime PostgreSQL password must be replaced with a generated secret");
   if (databaseAuthority === "runtime") {
     if (provisionerTemplate) throw new Error("Runtime database authority must not receive a provisioner credential");
   } else {
     if (!provisionerTemplate?.includes("__DB__")) throw new Error("ENGRAM_PROVISIONER_DB_URL_TEMPLATE must contain __DB__; legacy credentials require an explicit self-hosted compatibility option");
     const provisioner = templateUrl(provisionerTemplate);
+    if (isPlaceholderSecret(decodeURIComponent(provisioner.password))) throw new Error("Provisioner PostgreSQL password must be replaced with a generated secret");
     if (decodeURIComponent(runtime.username) === decodeURIComponent(provisioner.username)) throw new Error("Gateway runtime and provisioner must use different PostgreSQL roles");
     if (runtime.hostname !== provisioner.hostname || (runtime.port || "5432") !== (provisioner.port || "5432") || runtime.searchParams.get("host") !== provisioner.searchParams.get("host")) throw new Error("Runtime and provisioner must address the same PostgreSQL endpoint");
   }

@@ -17,12 +17,15 @@ download their base images, packages, and the pinned memory engine.
    cp .env.example .env
    chmod 600 .env
    openssl rand -hex 32
+   openssl rand -hex 32
+   openssl rand -hex 32
    ```
 
-   Put the generated value in `POSTGRES_PASSWORD`, replacing the placeholder.
+   Put the three distinct generated values in `POSTGRES_PASSWORD`,
+   `ENGRAM_RUNTIME_DB_PASSWORD`, and `ENGRAM_TENANT_CREDENTIAL_KEY`.
    Hex avoids URL-encoding problems in the database connection string. Never
-   commit `.env` or share its contents. Compose rejects a missing or empty
-   password; it cannot determine whether a password you supply is strong.
+   commit `.env` or share its contents. Compose rejects missing or empty
+   secrets, and the gateway rejects placeholder values.
 
 2. Build and start the installation:
 
@@ -162,7 +165,7 @@ home volume ownership using the same image before restarting:
 
 ```sh
 docker compose stop engram
-docker compose run --rm --user root --entrypoint sh engram \
+docker compose run --rm --user root --cap-add CHOWN --entrypoint sh engram \
   -c 'chown -R bun:bun /gbrain-homes'
 docker compose up -d engram
 ```

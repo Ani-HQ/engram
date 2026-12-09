@@ -48,7 +48,7 @@ const { listConnections } = await import("../gateway/src/connections");
 const { closeWriteCoordinator } = await import("../gateway/src/write-coordination");
 const { canManageSignupInvites, issueSignupInvite, createSignupVerification } = await import("../gateway/src/signup-invites");
 const { ensureHostedSignupInvitesSchema } = await import("../gateway/src/signup-invites-schema");
-const { loadSignupAdmission } = await import("../gateway/src/mail-series");
+const { drainMailSeries, enrollMailSeries, loadSignupAdmission } = await import("../gateway/src/mail-series");
 try {
   const marker = await admin`SELECT purpose FROM _engram_integration_sandbox WHERE id = 1`;
   equal(marker[0]?.purpose, "engram-disposable-integration-v1", "Only the marked integration sandbox may be upgraded");
@@ -221,6 +221,15 @@ try {
   equal([betaAccess.provisioning_status, betaAccess.revoked_at, betaAccess.granted_at, betaAccess.expires_at], ["ready", null, betaAccess.redeemed_at, betaAccess.access_expires_at], "The privileged job commits the verified signup timestamps under restricted runtime ACLs");
   equal(new Date(betaAccess.expires_at).getTime() - new Date(betaAccess.granted_at).getTime(), 60 * 86_400_000, "Restricted runtime cannot turn the sixty-day invitation into unlimited-duration access");
   equal(await runGateway(String(pendingOrg.id)), "ready", "Original no-admin runtime can use the completed workspace without schema authority");
+  // End-to-end mail worker drain under the restricted runtime role against the
+  // real provisioner-granted workspace_complimentary_access row (no FOR SHARE
+  // on SELECT-only operator tables).
+  const betaOwner = await sql`SELECT id FROM org_members WHERE org_id = ${betaAccepted!.org.id} AND email = ${betaEmail} AND role = 'owner'`;
+  const betaInviteRow = await sql`SELECT id FROM hosted_signup_invites WHERE redeemed_org_id = ${betaAccepted!.org.id}`;
+  const mailEnv = { ENGRAM_ONBOARDING_EMAILS: "1", ENGRAM_MAIL_UNSUBSCRIBE_KEY: "engram-disposable-mail-unsubscribe-key-32b", RESEND_API_KEY: "re_disposable", ENGRAM_PUBLIC_URL: "https://security.example", ENGRAM_DEPLOYMENT_MODE: "hosted" };
+  await enrollMailSeries(sql, { orgId: betaAccepted!.org.id, memberId: Number(betaOwner[0].id), email: betaEmail, signupInviteId: String(betaInviteRow[0].id) }, new Date(), mailEnv);
+  const drained = await drainMailSeries({ db: sql, send: async () => "sent", env: mailEnv, limit: 5 });
+  equal(drained.sent, 1, "Restricted runtime drains due onboarding mail without FOR SHARE on operator-only complimentary grants");
 
   const inventoryOwner = normalizeToken({ name: "security-owner@example.test", orgId: a.id, role: "owner", kind: "session", email: "security-owner@example.test" });
   const inventory = await listConnections(inventoryOwner, sql);

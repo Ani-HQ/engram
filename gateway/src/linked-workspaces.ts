@@ -72,6 +72,8 @@ export function linkedToken(actor: TokenRecord, target: { orgId: number }): Toke
     kind: actor.kind,
     email: actor.email,
     scopes: actor.scopes,
+    ...(actor.issuedByEmail !== undefined ? { issuedByEmail: actor.issuedByEmail } : {}),
+    ...(actor.kind === "token" ? { homeOrgId: actor.homeOrgId ?? actor.orgId } : {}),
   });
 }
 

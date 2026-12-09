@@ -24,7 +24,7 @@ export function workerCommand(homeDir: string, args: string[], env: Record<strin
   mkdirSync(home, { recursive: true, mode: 0o700 });
   if (realpathSync(home) !== home) throw new Error("Worker homes must not traverse symlinks");
   if (workerSettings.isolation === "process") return { command: config.gbrainBin, args, env, cwd: home };
-  const safeEnv = { ...env, HOME: "/gbrain-work", GBRAIN_HOME: "/gbrain-work", TMPDIR: "/tmp", PATH: "/usr/local/bin:/usr/bin:/bin" };
+  const safeEnv: Record<string, string> = { ...env, HOME: "/gbrain-work", GBRAIN_HOME: "/gbrain-work", TMPDIR: "/tmp", PATH: "/usr/local/bin:/usr/bin:/bin" };
   const runtimeName = `engram-${randomUUID()}`;
   if (workerSettings.isolation === "docker") {
     // The internal Docker network has a database/proxy, but no external egress.

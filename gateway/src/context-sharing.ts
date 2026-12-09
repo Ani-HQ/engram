@@ -173,7 +173,7 @@ export async function previewContextShare(token: TokenRecord, org: Org, input: u
   if (fresh.memberId !== authorization.memberId) throw new ContextSharingError("Your workspace membership changed. Start a new preview.", 409, "preview_changed");
   const previewId = randomUUID(), expiresAt = new Date(d.now().getTime()+PREVIEW_MS).toISOString();
   await d.db`INSERT INTO context_share_previews(id, source_org, owner_member_id, recipient_kind, target_org, target_member_id, agent_name, instruction, candidates, source_hash, method, expires_at)
-    VALUES (${previewId}, ${org.id}, ${fresh.memberId}, ${recipient.kind}, ${recipient.orgId}, ${recipient.memberId}, ${recipient.kind === "agent" ? recipient.name : null}, ${parsed.instruction}, ${d.db.json(candidates)}, ${previewHash(candidates)}, ${method}, ${expiresAt})`;
+    VALUES (${previewId}, ${org.id}, ${fresh.memberId}, ${recipient.kind}, ${recipient.orgId}, ${recipient.memberId}, ${recipient.kind === "agent" ? recipient.name : null}, ${parsed.instruction}, ${d.db.json(candidates as unknown as postgres.JSONValue)}, ${previewHash(candidates)}, ${method}, ${expiresAt})`;
   return { previewId, expiresAt, method, candidates: candidates.map(publicCandidate), excludedCount: Math.max(0,pool.length-candidates.length), scannedCount: scanned.length, consideredCount: pool.length, maxChunksPerSource:3, candidateLimit:MAX_ITEMS, truncated,
     notice: method === "model" ? "Nothing is shared until you approve exact excerpts. Model suggestions are not a privacy guarantee." : "Text matching only; the instruction has not been semantically evaluated. Nothing is shared until you review and approve exact excerpts." };
 }

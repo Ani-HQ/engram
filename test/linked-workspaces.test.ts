@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { linkedToken, planWorkspaceCall, runLinkedPlan, type LinkedTarget } from "../gateway/src/linked-workspaces";
-import { coveredByTopic, topicWords } from "../gateway/src/share-requests";
+import { coveredByTopic, requesterMember, topicWords } from "../gateway/src/share-requests";
 import { normalizeToken } from "../gateway/src/policies";
 
 const home = { id: 10, slug: "ani-personal", kind: "personal", name: "Ani's memory" };
@@ -68,6 +68,59 @@ describe("linkedToken", () => {
   test("is a read-only agent in the team, keeping the connection's scopes", () => {
     const scoped = normalizeToken({ ...actor, scopes: ["memory:read"] });
     expect(linkedToken(scoped, { orgId: 1 })).toEqual({ name: "linked:oauth:ani:claude", orgId: 1, role: "agent", canWrite: false, kind: "oauth", email: "ani@example.com", scopes: ["memory:read"] });
+  });
+
+  test("preserves authenticated issuer identity and home workspace on linked API tokens", () => {
+    const apiToken = normalizeToken({ name: "cursor", orgId: 10, role: "agent", kind: "token", issuedByEmail: "ani@example.com", homeOrgId: 10 });
+    expect(linkedToken(apiToken, { orgId: 1 })).toEqual({
+      name: "linked:cursor",
+      orgId: 1,
+      role: "agent",
+      canWrite: false,
+      kind: "token",
+      email: null,
+      scopes: [],
+      issuedByEmail: "ani@example.com",
+      homeOrgId: 10,
+    });
+  });
+});
+
+describe("requesterMember", () => {
+  test("uses authenticated issuedByEmail directly and never falls back to unscoped token name queries", async () => {
+    const queries: string[] = [];
+    const fakeDb = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sqlText = strings.join("?");
+      queries.push(sqlText);
+      if (sqlText.includes("FROM tokens")) throw new Error("must not query tokens table when issuedByEmail is known");
+      if (sqlText.includes("FROM org_members") && values[0] === 1 && values[1] === "mallory@example.com") {
+        return Promise.resolve([{ id: 42, org_id: 1, email: "mallory@example.com", role: "member", created_at: new Date().toISOString() }]);
+      }
+      return Promise.resolve([]);
+    }) as any;
+
+    const mallory = normalizeToken({ name: "cursor", orgId: 20, kind: "token", issuedByEmail: "mallory@example.com", homeOrgId: 20 });
+    const member = await requesterMember(linkedToken(mallory, { orgId: 1 }), 1, fakeDb);
+    expect(member?.email).toBe("mallory@example.com");
+
+    // An operator token sharing a member token's name has issuedByEmail: null and must resolve to null.
+    const operator = normalizeToken({ name: "cursor", orgId: 1, kind: "token", issuedByEmail: null, homeOrgId: 1 });
+    expect(await requesterMember(operator, 1, fakeDb)).toBeNull();
+  });
+
+  test("scopes legacy fallback lookups by org_id and never strips untrusted linked: prefixes", async () => {
+    const calls: { sqlText: string; values: unknown[] }[] = [];
+    const fakeDb = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sqlText = strings.join("?");
+      calls.push({ sqlText, values });
+      return Promise.resolve([]);
+    }) as any;
+
+    // A literal token named "linked:victim" without homeOrgId must query org_id=1 and name="linked:victim", never "victim".
+    const spoofed = normalizeToken({ name: "linked:victim", orgId: 1, kind: "token" });
+    expect(await requesterMember(spoofed, 1, fakeDb)).toBeNull();
+    expect(calls[0].sqlText).toContain("org_id =");
+    expect(calls[0].values).toEqual([1, "linked:victim"]);
   });
 });
 

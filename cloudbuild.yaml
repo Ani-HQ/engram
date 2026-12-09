@@ -15,9 +15,11 @@ steps:
         apt-get update
         apt-get install -y --no-install-recommends python3
         bun install --frozen-lockfile
+        bun run typecheck
         bun test
         bun test/check-runtime-assets.ts
         bun test/eval-insights.ts
+        PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests
         cp /usr/local/bin/bun /workspace/.ci-bun
 
   - name: 'gcr.io/cloud-builders/docker'
@@ -96,6 +98,7 @@ steps:
         python3 test/jev-secret-setup.py
         python3 test/billing-verification.py
         python3 test/edge-configuration.py
+        python3 test/cloudrun-sandbox-smoke.py
 
   # This step creates no credentials or IAM grants. It stops at a tagged
   # candidate with existing traffic pinned to its old revision. Missing approved

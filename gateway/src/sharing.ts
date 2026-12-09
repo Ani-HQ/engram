@@ -155,7 +155,7 @@ export async function createShareRule(input: {
       ${input.ownerEmail},
       ${input.sourceOrg.id},
       ${input.targetOrgId},
-      ${sql.json(input.match)},
+      ${sql.json(input.match as unknown as postgres.JSONValue)},
       ${input.level}
     )
     RETURNING *`;
@@ -177,7 +177,7 @@ export async function updateShareRule(
     : patch.paused ? new Date().toISOString() : null;
   const rows = await sql`
     UPDATE share_rules
-    SET match = ${sql.json(nextMatch)},
+    SET match = ${sql.json(nextMatch as unknown as postgres.JSONValue)},
         level = ${nextLevel},
         paused_at = ${pausedAt}
     WHERE id = ${rule.id}

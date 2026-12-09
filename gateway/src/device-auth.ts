@@ -198,7 +198,7 @@ export async function pollDeviceAuthorization(deviceCode: string, publicUrl: str
       if (!org || !email) throw new Error("approval is incomplete");
       tokens = await tx.savepoint(async sp => {
         const taken = new Set((await sp`SELECT name FROM tokens WHERE org_id = ${row.orgId}`).map(item => String(item.name)));
-        const issued = [];
+        const issued: { harness: DeviceHarness; name: string; token: string }[] = [];
         for (const agent of row.agents) {
           const name = deviceTokenName(agent.harness, row.device, taken);
           taken.add(name);

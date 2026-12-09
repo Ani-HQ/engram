@@ -72,8 +72,18 @@ function optedOut(req: Request): boolean {
 
 /** A keyed daily hash. The key never leaves the server and the day is part of
  * the input, so yesterday's visitor and today's cannot be linked. */
-export function clientAddress(req: Request): string {
-  return req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+export function clientAddress(req: Request, env: NodeJS.ProcessEnv = process.env): string {
+  const xff = (req.headers.get("x-forwarded-for") ?? "").split(",").map(part => part.trim()).filter(Boolean);
+  const cf = req.headers.get("cf-connecting-ip")?.trim() || "";
+  // Trust CF-Connecting-IP ahead of proxy-appended X-Forwarded-For only when
+  // the deployment explicitly runs behind Cloudflare (ENGRAM_TRUST_CF_IP=1).
+  if (env.ENGRAM_TRUST_CF_IP === "1" && cf) return cf;
+  if (xff.length) {
+    const hops = Math.max(1, Math.min(xff.length, Math.floor(Number(env.ENGRAM_TRUSTED_PROXY_HOPS) || 1)));
+    return xff[xff.length - hops]!;
+  }
+  if (env.ENGRAM_TRUST_CF_IP !== "0" && cf) return cf;
+  return "unknown";
 }
 
 export function visitorFor(req: Request, secret: string, now = new Date()): string {

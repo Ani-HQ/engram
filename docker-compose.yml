@@ -22,6 +22,7 @@ services:
         condition: service_healthy
     environment:
       ENGRAM_DEPLOYMENT_MODE: self-hosted
+      ENGRAM_SIGNUP_MODE: ${ENGRAM_SIGNUP_MODE:-open}
       ENGRAM_DB_URL_TEMPLATE: postgresql://engram_gateway_runtime:${ENGRAM_RUNTIME_DB_PASSWORD:?Set ENGRAM_RUNTIME_DB_PASSWORD in .env}@db:5432/__DB__
       ENGRAM_PROVISIONER_DB_URL_TEMPLATE: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/__DB__
       ENGRAM_TENANT_CREDENTIAL_KEY: ${ENGRAM_TENANT_CREDENTIAL_KEY:?Set ENGRAM_TENANT_CREDENTIAL_KEY in .env}
@@ -30,8 +31,10 @@ services:
       REFLEX_API_KEY: ${REFLEX_API_KEY:-}
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
       REFLEX_MODEL: ${REFLEX_MODEL:-jev-latest}
+      ENGRAM_BRIEF_API_KEY: ${ENGRAM_BRIEF_API_KEY:-}
+      ENGRAM_BRIEF_MODEL: ${ENGRAM_BRIEF_MODEL:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
-      ENGRAM_MAIL_FROM: ${ENGRAM_MAIL_FROM:-engram@updates.ani.computer}
+      ENGRAM_MAIL_FROM: ${ENGRAM_MAIL_FROM:-engram@example.com}
       ENGRAM_PUBLIC_URL: ${ENGRAM_PUBLIC_URL:-http://localhost:8080}
       ENGRAM_INSECURE_COOKIE: ${ENGRAM_INSECURE_COOKIE:-0}
       ENGRAM_DEV_LOGIN_LINKS: ${ENGRAM_DEV_LOGIN_LINKS:-0}
@@ -41,6 +44,8 @@ services:
       - "${ENGRAM_BIND_ADDRESS:-127.0.0.1}:${ENGRAM_PORT:-8080}:8080"
     volumes:
       - engram-homes:/gbrain-homes
+    # Start directly as bun (1000:1000) so cap_drop: ALL works without setpriv needing CAP_SETUID/CAP_SETGID.
+    user: "1000:1000"
     init: true
     restart: unless-stopped
     security_opt:

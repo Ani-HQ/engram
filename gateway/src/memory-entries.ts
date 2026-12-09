@@ -1,3 +1,4 @@
+import type postgres from "postgres";
 import { failureCode } from "./diagnostics";
 import { createHash } from "node:crypto";
 import { dataSql } from "./db";
@@ -194,7 +195,7 @@ export async function recordReflexDecision(input: {
       VALUES (
         ${input.entryId},
         ${input.sheet},
-        ${dataSql().json(input.payload)},
+        ${dataSql().json(input.payload as unknown as postgres.JSONValue)},
         ${input.modelRef ?? null},
         ${input.confidence ?? null}
       )`;

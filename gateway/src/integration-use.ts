@@ -36,7 +36,7 @@ export async function recordIntegrationDeclaration(tx: postgres.Sql, actor: Toke
       WHERE org_id = ${actor.orgId} AND actor_key = ${actorKey} AND integration_credential_key IS DISTINCT FROM ${options.credentialKey}`;
     return;
   }
-  const encoded = tx.json(declaration);
+  const encoded = tx.json(declaration as unknown as postgres.JSONValue);
   await tx`UPDATE memory_connection_usage SET
     integration_check = CASE WHEN integration_declaration IS DISTINCT FROM ${encoded}::jsonb OR integration_credential_key IS DISTINCT FROM ${options.credentialKey} THEN NULL ELSE integration_check END,
     integration_check_probe_hash = CASE WHEN integration_declaration IS DISTINCT FROM ${encoded}::jsonb OR integration_credential_key IS DISTINCT FROM ${options.credentialKey} THEN NULL ELSE integration_check_probe_hash END,

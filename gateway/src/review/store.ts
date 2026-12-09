@@ -1,3 +1,4 @@
+import type postgres from "postgres";
 import { failureCode } from "../diagnostics";
 import { dataSql } from "../db";
 
@@ -35,7 +36,7 @@ export async function enqueueReviewItem(input: {
         ${input.kind},
         'pending',
         ${input.confidence ?? null},
-        ${dataSql().json(input.payload)},
+        ${dataSql().json(input.payload as unknown as postgres.JSONValue)},
         ${input.runId ?? null}
       )
       ON CONFLICT (fingerprint) DO NOTHING

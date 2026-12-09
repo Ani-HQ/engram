@@ -20,14 +20,17 @@ import { ensureTokenUsageHistorySchema } from "./token-usage-history-schema";
 import { ensureSiteAnalyticsSchema } from "./site-analytics-schema";
 import { ensureDeviceAuthSchema } from "./device-auth-schema";
 import { ensureShowcaseScopeSchema } from "./showcase-schema";
-import { assertRuntimeSchema, ensureProvisioningSchema, markSchemaReady } from "./provisioning-schema";
+import { assertRuntimeSchema, ensureProvisioningSchema, isSchemaCurrent, markSchemaReady } from "./provisioning-schema";
 import { migrateContinuationTables } from "./continuation-schema";
 import { ensureExecutionAttentionSchema } from "./execution-attention-schema";
 
+const gatewayMaxConns = Math.max(5, Math.min(32, Math.floor(Number(process.env.ENGRAM_GATEWAY_DB_MAX_CONNS) || 16)));
 export const sql = postgres(dbUrl("engram_gateway"), {
-  max: 5,
+  max: gatewayMaxConns,
+  idle_timeout: 60,
   connect_timeout: 2,
   onnotice: () => {},
+  connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 30_000 },
 });
 const requestSql = sql;
 
@@ -53,8 +56,9 @@ export function poolFor(dbName: string): postgres.Sql {
   assertBrainDbName(dbName);
   const existing = orgPools.get(dbName);
   if (existing) { existing.lastUsed = Date.now(); return existing.client; }
-  // Never evict a pool leased by a request or job. Bound the process-wide
-  // connection budget; callers can retry when idle tenant pools expire.
+  // Never evict a pool leased by a request or job. Expire idle pools past the
+  // idle window first; if still at capacity, evict least-recently-used unleased
+  // pools so >maxTenantPools active workspaces do not starve each other.
   const now = Date.now();
   for (const [name, entry] of orgPools) {
     if (!entry.leases && now - entry.lastUsed >= databaseSecurity.tenantPoolIdleMs) {
@@ -62,7 +66,15 @@ export function poolFor(dbName: string): postgres.Sql {
       void entry.client.end({ timeout: 2 }).catch(() => {});
     }
   }
-  if (orgPools.size >= databaseSecurity.maxTenantPools) throw new Error("Tenant database capacity reached; retry shortly");
+  while (orgPools.size >= databaseSecurity.maxTenantPools) {
+    let victim: [string, TenantPool] | null = null;
+    for (const pair of orgPools) {
+      if (!pair[1].leases && (!victim || pair[1].lastUsed < victim[1].lastUsed)) victim = pair;
+    }
+    if (!victim) throw new Error("Tenant database capacity reached; retry shortly");
+    orgPools.delete(victim[0]);
+    void victim[1].client.end({ timeout: 2 }).catch(() => {});
+  }
   const pool = postgres(tenantDbUrl(dbName), {
     max: 3,
     idle_timeout: 60,
@@ -206,13 +218,49 @@ export async function migrateTenantDataTables(dbName: string): Promise<void> {
   try { await migrateOrgDataTables(tenant); } finally { await tenant.end({ timeout: 2 }); }
 }
 
-export async function migrate() {
+async function isGatewayProtectionCurrent(db: postgres.Sql): Promise<boolean> {
+  if (databaseSecurity.legacy) return true;
+  const runtimeRole = databaseSecurity.runtimeRole;
+  try {
+    const rows = await db`
+      SELECT
+        NOT EXISTS (
+          SELECT 1
+          FROM pg_tables t
+          JOIN pg_class c ON c.relname = t.tablename AND c.relnamespace = 'public'::regnamespace
+          WHERE t.schemaname = 'public' AND left(t.tablename, 8) <> '_engram_'
+            AND (
+              NOT c.relrowsecurity
+              OR NOT c.relforcerowsecurity
+              OR NOT has_table_privilege(${runtimeRole}, c.oid, 'SELECT')
+              OR NOT EXISTS (
+                SELECT 1 FROM pg_policies p
+                WHERE p.schemaname = 'public' AND p.tablename = t.tablename
+                  AND p.policyname = 'engram_gateway_runtime'
+                  AND ${runtimeRole}::name = ANY(p.roles)
+              )
+            )
+        ) AS protected,
+        NOT EXISTS (
+          SELECT 1 FROM tokens WHERE issuer_kind = 'legacy' AND revoked_at IS NULL
+        ) AS legacy_clean`;
+    return rows[0]?.protected === true && rows[0]?.legacy_clean === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function migrate(options: { force?: boolean } = {}) {
   if (databaseSecurity.authority === "runtime") return assertRuntimeSchema(requestSql);
   await prepareGatewayDatabase();
   // Never give DDL/admin authority to the request pool or a memory subprocess.
   const sql = databaseSecurity.legacy ? postgres(dbUrl("engram_gateway"), { max: 1, onnotice: () => {} }) : provisionerPool("engram_gateway");
   try {
   await sql`SELECT pg_advisory_lock(hashtextextended('engram/gateway-schema/v1', 0))`;
+  // Routine hosted provisioning runs should not re-run 150+ DDL statements and
+  // ACCESS EXCLUSIVE table-wide RLS refreshes when the schema, runtime role
+  // grants/RLS, and legacy token revocations are already current.
+  if (databaseSecurity.authority === "provisioner" && !options.force && await isSchemaCurrent(sql) && await isGatewayProtectionCurrent(sql)) return;
   await sql`
     CREATE TABLE IF NOT EXISTS tokens (
       id          serial PRIMARY KEY,

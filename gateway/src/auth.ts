@@ -55,7 +55,7 @@ function validOrgId(value: unknown): value is number {
 async function lookupToken(hash: string, db: postgres.Sql): Promise<TokenRecord | null> {
   try {
     const rows = await db`
-      SELECT t.name, t.org_id, t.role, t.can_write, t.harness, t.source_label
+      SELECT t.name, t.org_id, t.role, t.can_write, t.harness, t.source_label, t.issuer_kind, t.issued_by_email
       FROM tokens t
       LEFT JOIN org_members m ON m.id = t.issued_by_member_id
         AND m.org_id = t.org_id AND m.email = t.issued_by_email
@@ -72,6 +72,8 @@ async function lookupToken(hash: string, db: postgres.Sql): Promise<TokenRecord 
       role: rows[0].role,
       canWrite: rows[0].can_write !== false,
       kind: "token",
+      issuedByEmail: rows[0].issuer_kind === "member" && rows[0].issued_by_email ? String(rows[0].issued_by_email) : null,
+      homeOrgId: orgId,
       ...(rows[0].harness ? { source: { harness: String(rows[0].harness), label: rows[0].source_label ? String(rows[0].source_label) : null, kind: "registered" as const } } : {}),
     });
   } catch {
@@ -217,6 +219,15 @@ export async function createSession(input: {
       ${new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000)}
     )`;
   return raw;
+}
+
+export async function revokeSessionSecret(raw: string | null, db: postgres.Sql = sql): Promise<boolean> {
+  if (!raw || !raw.startsWith("ens_")) return false;
+  const result = await db`
+    UPDATE sessions
+    SET revoked_at = now()
+    WHERE sha256_hash = ${sha256(raw)} AND revoked_at IS NULL`;
+  return result.count > 0;
 }
 
 export async function createLoginInvite(email: string, publicUrl: string, oauthRequestId: string | null = null): Promise<{ raw: string; url: string } | null> {

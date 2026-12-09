@@ -90,34 +90,9 @@ function dispatch() {
     return;
   }
 
-  if (subcommand === 'hooks') {
-    const [action, harness, ...rest] = args;
-    if (action !== 'install' || !harness) {
-      console.error('Usage: engram-mcp hooks install <claude|cursor|codex>');
-      process.exit(1);
-    }
-    try {
-      const capture = require('./capture');
-      const parsed = parseConnectArgs(rest);
-      const file = capture.installHooks(harness, {
-        host: parsed.host ?? process.env.ENGRAM_HOST,
-        token: parsed.token ?? process.env.ENGRAM_TOKEN,
-      });
-      console.log(`Installed ${harness} capture hooks in ${file}`);
-      process.exit(0);
-    } catch (err) {
-      console.error(err.message || err);
-      process.exit(1);
-    }
-  }
-
-  if (subcommand === 'capture') {
-    const capture = require('./capture');
-    capture.runCaptureCli(args).then(code => process.exit(code ?? 0)).catch(err => {
-      console.error(err.message || err);
-      process.exit(1);
-    });
-    return;
+  if (subcommand === 'hooks' || subcommand === 'capture') {
+    console.error('Legacy transcript capture hooks (`hooks install` and `capture`) have been retired. Use `engram-mcp setup` or `engram-mcp memory` instead.');
+    process.exit(1);
   }
 
   if (subcommand === 'connect') {
@@ -168,10 +143,7 @@ Usage:
   engram-mcp coding-activity collector install|status|uninstall
   engram-mcp approvals --help
   engram-mcp connect [harness] [--host <url>] [--token <token>]
-  engram-mcp connect --list
-  engram-mcp hooks install <claude|cursor|codex>
-  engram-mcp capture --hook <claude|cursor|codex>
-  engram-mcp capture --sweep`);
+  engram-mcp connect --list`);
 }
 
 function runConnect(args) {
@@ -1093,8 +1065,8 @@ async function runProxy() {
     const args = { ...(request.params.arguments || {}) };
     if (clientRuntime && request.params.name === 'record_action' && !Object.hasOwn(args, 'harness')) args.harness = clientRuntime;
     if (request.params.name === 'remember') {
-      const capture = require('./capture');
-      const extra = capture.rememberContext();
+      const { rememberContext } = require('./redact');
+      const extra = await rememberContext({ skipRepo: Boolean(args.repo) });
       if (!args.repo && extra.repo) args.repo = extra.repo;
       if (!args.harness && extra.harness) args.harness = extra.harness;
       if (!args.session_id && extra.session_id) args.session_id = extra.session_id;

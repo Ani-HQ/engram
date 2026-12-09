@@ -23,6 +23,9 @@ describe("tenant database credential configuration", () => {
     const weak = await evaluate('await import("./gateway/src/config.ts")', { ENGRAM_TENANT_CREDENTIAL_KEY: "too-short" });
     expect(weak.code).not.toBe(0);
     expect(weak.stderr).toContain("at least 32 bytes");
+    const placeholder = await evaluate('await import("./gateway/src/config.ts")', { ENGRAM_TENANT_CREDENTIAL_KEY: "REPLACE_WITH_ANOTHER_GENERATED_64_CHARACTER_HEX_SECRET" });
+    expect(placeholder.code).not.toBe(0);
+    expect(placeholder.stderr).toContain("replaced with a generated secret");
     const sameRole = await evaluate('await import("./gateway/src/config.ts")', { ENGRAM_PROVISIONER_DB_URL_TEMPLATE: strictEnv.ENGRAM_DB_URL_TEMPLATE });
     expect(sameRole.code).not.toBe(0);
     expect(sameRole.stderr).toContain("different PostgreSQL roles");

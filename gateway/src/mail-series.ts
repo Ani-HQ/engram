@@ -141,17 +141,17 @@ export async function drainMailSeries(options: { db?: postgres.Sql; dryRun?: boo
         AND (j.status = 'pending' OR (j.status = 'leased' AND j.lease_until <= ${now}))
         AND NOT EXISTS (SELECT 1 FROM mail_series_jobs prior WHERE prior.enrollment_id = j.enrollment_id AND prior.ordinal < j.ordinal AND prior.status NOT IN ('sent','skipped','failed'))
         ORDER BY j.ordinal FOR UPDATE LIMIT 1`;
-      const job = selected ? { ...selected, org_id: enrollment.org_id, member_id: enrollment.member_id, email: enrollment.email, unsubscribe_hash: enrollment.unsubscribe_hash } : null;
+      const job: any = selected ? { ...selected, org_id: enrollment.org_id, member_id: enrollment.member_id, email: enrollment.email, unsubscribe_hash: enrollment.unsubscribe_hash } : null;
       if (!job) return null;
       if (Number(job.attempts) >= 5 || (job.first_attempt_at && now.getTime() - new Date(job.first_attempt_at).getTime() >= RETRY_HORIZON)) {
         await tx`UPDATE mail_series_jobs SET status = 'failed', error_code = 'retry_exhausted', completed_at = ${now}, lease_until = NULL, lease_token = NULL WHERE id = ${job.id}`;
         await tx`UPDATE mail_series_jobs SET due_at = greatest(due_at, ${new Date(now.getTime() + (OFFSETS[Number(job.ordinal) + 1] - OFFSETS[Number(job.ordinal)] || DAY))}) WHERE enrollment_id = ${job.enrollment_id} AND ordinal = ${Number(job.ordinal) + 1} AND status = 'pending'`;
-        return { exhausted: true };
+        return { exhausted: true as const };
       }
       const token = mailSeriesProof(String(job.enrollment_id), key), hash = sha256(token);
       if (job.unsubscribe_hash && job.unsubscribe_hash !== hash) {
         await tx`UPDATE mail_series_jobs SET status = 'failed', error_code = 'key_changed', completed_at = ${now}, lease_until = NULL, lease_token = NULL WHERE id = ${job.id}`;
-        return { exhausted: true };
+        return { exhausted: true as const };
       }
       let payload = job.prepared_payload as Frozen | null;
       if (!payload) {
@@ -165,7 +165,7 @@ export async function drainMailSeries(options: { db?: postgres.Sql; dryRun?: boo
       await tx`UPDATE mail_series_enrollments SET unsubscribe_hash = ${hash} WHERE id = ${job.enrollment_id}`;
       await tx`UPDATE mail_series_jobs SET status = 'leased', lease_token = ${lease}, lease_until = ${new Date(now.getTime() + LEASE_MS)},
         first_attempt_at = coalesce(first_attempt_at, ${now}), prepared_payload = ${tx.json(payload)}, attempts = attempts + 1 WHERE id = ${job.id}`;
-      return { ...job, payload, token, lease, exhausted: false };
+      return { ...job, payload, token, lease, exhausted: false as const };
     });
     if (!claim) break;
     if (claim.exhausted) { counts.failed++; continue; }
@@ -185,7 +185,9 @@ export async function drainMailSeries(options: { db?: postgres.Sql; dryRun?: boo
         await tx`UPDATE mail_series_jobs SET status = 'canceled', lease_token = NULL, lease_until = NULL WHERE enrollment_id = ${enrollment.id} AND status IN ('pending','leased')`;
         counts.canceled++; return;
       }
-      const [grant] = await tx`SELECT id FROM workspace_complimentary_access WHERE org_id = ${org.id} AND owner_member_id = ${enrollment.member_id} AND revoked_at IS NULL AND granted_at <= ${now} AND (expires_at IS NULL OR expires_at > ${now}) FOR SHARE`;
+      // workspace_complimentary_access is operator-only (SELECT-only for the
+      // runtime role), so it must be read plainly without FOR SHARE.
+      const [grant] = await tx`SELECT id FROM workspace_complimentary_access WHERE org_id = ${org.id} AND owner_member_id = ${enrollment.member_id} AND revoked_at IS NULL AND granted_at <= ${now} AND (expires_at IS NULL OR expires_at > ${now})`;
       if (admission.complimentary_applied_at && !grant) {
         await tx`UPDATE mail_series_enrollments SET status = 'canceled', stopped_at = ${now}, stop_reason = 'access_revoked' WHERE id = ${enrollment.id}`;
         await tx`UPDATE mail_series_jobs SET status = 'canceled', lease_token = NULL, lease_until = NULL WHERE enrollment_id = ${enrollment.id} AND status IN ('pending','leased')`;

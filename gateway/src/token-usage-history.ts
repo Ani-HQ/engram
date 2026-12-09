@@ -16,7 +16,7 @@ const COUNTERS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 export interface TokenHistoryDay extends TokenCounts { date: string; }
 export interface TokenHistoryReport { harness: string; session: string; totals: TokenCounts; days: TokenHistoryDay[]; }
 export class TokenHistoryError extends Error { constructor(public code = "invalid_usage_history", public status = 400) { super(code); } }
-const invalid = (): never => { throw new TokenHistoryError(); };
+function invalid(): never { throw new TokenHistoryError(); }
 function object(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
   return raw as Record<string, unknown>;

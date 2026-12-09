@@ -89,7 +89,7 @@ export function devLoginLinksAllowed(env: NodeJS.ProcessEnv = process.env): bool
 
 export function loginLinkResponse(delivery: MailDelivery, url: string, env: NodeJS.ProcessEnv = process.env): {
   status: number;
-  body: { sent: boolean; url?: string; error?: string };
+  body: { sent?: boolean; url?: string; error?: string };
 } {
   if (delivery === "sent") return { status: 200, body: { sent: true } };
   if (delivery === "skipped" && devLoginLinksAllowed(env)) return { status: 200, body: { sent: false, url } };

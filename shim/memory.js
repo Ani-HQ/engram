@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { endpointForHost, inspectConnection, askSecret } = require('./onboarding');
-const { redactSecrets } = require('./capture');
+const { redactSecrets } = require('./redact');
 const { handoffPickUp } = require('./instructions');
 const PACKAGE_VERSION = require('./package.json').version;
 
@@ -1017,7 +1017,7 @@ async function runMemoryCli(args) {
     // Harness hooks always fail open with a tiny result. Never print input,
     // token-bearing exceptions, server content, or implementation stack traces.
     try {
-      const input = await inputJson(process.stdin, rest[1] === 'PostToolUse' ? MAX_TOOL_HOOK_INPUT : MAX_HOOK_INPUT[rest[0]]);
+      const input = await inputJson(process.stdin, /^posttooluse$/i.test(rest[1] || '') ? MAX_TOOL_HOOK_INPUT : MAX_HOOK_INPUT[rest[0]]);
       // Tool inputs and outputs are never used or kept.
       delete input.tool_input; delete input.tool_response;
       const output = rest[0] === 'claude' ? (devinRunsOwnHooks(input) ? {} : await claudeHook(input)) : await require('./runtime-adapters').nativeHook(rest[0], input, rest[1]);

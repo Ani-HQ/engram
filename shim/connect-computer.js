@@ -41,7 +41,33 @@ function listNames(names) {
   return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
 
+function safeTerminalText(value, limit = 120) {
+  return String(value ?? '').replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, limit);
+}
+
+function isLoopbackHost(hostname) {
+  const clean = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '::1' || /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(clean);
+}
+
+function validateOriginUrl(raw, expectedOrigin, label = 'URL') {
+  if (typeof raw !== 'string' || !raw || /[\s\x00-\x1f\x7f-\x9f]/.test(raw) || raw.startsWith('-')) {
+    throw new Error(`Engram returned an invalid ${label}.`);
+  }
+  let parsed;
+  try { parsed = new URL(raw); } catch { throw new Error(`Engram returned an invalid ${label}.`); }
+  if (parsed.username || parsed.password) throw new Error(`Engram returned an unsafe ${label}.`);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))) {
+    throw new Error(`Engram returned an unsupported ${label} scheme.`);
+  }
+  if (parsed.origin !== expectedOrigin) {
+    throw new Error(`Engram returned a cross-origin ${label}.`);
+  }
+  return parsed.href;
+}
+
 function openBrowser(url, platform = process.platform) {
+  if (typeof url !== 'string' || !/^https?:\/\//.test(url) || /[\s\x00-\x1f\x7f-\x9f]/.test(url)) return;
   const command = platform === 'darwin' ? 'open' : platform === 'win32' ? 'explorer' : 'xdg-open';
   try {
     const child = spawn(command, [url], { stdio: 'ignore', detached: true });
@@ -51,7 +77,7 @@ function openBrowser(url, platform = process.platform) {
 }
 
 async function postJson(fetchImpl, url, body) {
-  const response = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+  const response = await fetchImpl(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
   let data = null;
   try { data = await response.json(); } catch { /* Reported below. */ }
   if (response.status === 429) throw new Error('Too many connection attempts from this network. Wait a few minutes and try again.');
@@ -131,7 +157,7 @@ async function retireReplacedKeys(before, newKeys, dependencies) {
   let retired = 0;
   for (const [token, host] of replaced) {
     try {
-      const response = await fetchImpl(`${host}/api/device/retire`, { method: 'POST', headers: { authorization: `Bearer ${token}`, accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
+      const response = await fetchImpl(`${host}/api/device/retire`, { method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${token}`, accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
       if (response.ok) retired++;
     } catch { /* Reported below. */ }
   }
@@ -195,20 +221,30 @@ async function connectComputer(args, dependencies) {
     start = await begin(agents);
   }
   if (typeof start.deviceCode !== 'string' || typeof start.userCode !== 'string' || typeof start.verificationUri !== 'string') throw new Error('Engram returned an unexpected response. Update with npx @ani-hq/engram-mcp@latest.');
-  output.write(`\nApprove it in your browser. Check the code matches: ${start.userCode}\n`);
-  output.write(`If the page doesn't open, visit ${start.verificationUri} and enter the code.\n`);
-  open(start.verificationUriComplete || start.verificationUri);
+  const expectedOrigin = new URL(base).origin;
+  const verificationUri = validateOriginUrl(start.verificationUri, expectedOrigin, 'verification URL');
+  const openUri = start.verificationUriComplete !== undefined && start.verificationUriComplete !== null
+    ? validateOriginUrl(start.verificationUriComplete, expectedOrigin, 'verification URL')
+    : verificationUri;
+  const shownCode = safeTerminalText(start.userCode, 40);
+  output.write(`\nApprove it in your browser. Check the code matches: ${shownCode}\n`);
+  output.write(`If the page doesn't open, visit ${verificationUri} and enter the code.\n`);
+  open(openUri);
   output.write('\nWaiting for approval…\n');
   const grant = await waitForApproval(fetchImpl, base, start, { sleep, now });
-  const workspace = grant.workspace?.name ? ` to ${grant.workspace.name}` : '';
+  const workspaceName = grant.workspace?.name ? safeTerminalText(grant.workspace.name, 80) : '';
+  const workspace = workspaceName ? ` to ${workspaceName}` : '';
   output.write(`Approved${workspace}.\n\n`);
+  const grantHost = grant.host
+    ? validateOriginUrl(grant.host, expectedOrigin, 'host').replace(/\/+$/, '')
+    : base;
   const tokens = new Map((grant.tokens || []).map(item => [item.harness, item.token]));
   const connected = [], failed = [];
   for (const agent of agents) {
     const token = tokens.get(agent.server);
     try {
       if (typeof token !== 'string' || !token) throw new Error('no key was issued');
-      await connectAgent(agent, { ...grant, host: grant.host || base }, token, dependencies);
+      await connectAgent(agent, { ...grant, host: grantHost }, token, dependencies);
       connected.push(agent);
       output.write(`✓ ${agent.label}\n`);
     } catch (error) {

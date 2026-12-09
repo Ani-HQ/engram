@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { callSharedContextTool, contextSnapshotPages, isSharedContextSlug, searchContextSnapshots } from "../gateway/src/shared-context-read";
 import { redactSecrets } from "../gateway/src/redact";
 import { createRequire } from "node:module";
-const capture = createRequire(import.meta.url)("../shim/capture.js");
+const shimRedact = createRequire(import.meta.url)("../shim/redact.js");
 
 const shareId = "11111111-1111-4111-8111-111111111111", id = "22222222-2222-4222-8222-222222222222";
 const slug = `shared-context/${shareId}/${id}`;
@@ -39,13 +39,15 @@ describe("approved snapshot read boundary", () => {
     }
     expect(payload(callSharedContextTool(pages, "whoami"))).toEqual({ access: "approved-context", readOnly: true });
   });
-  test("gateway and capture redaction remove snapshot credentials wherever mentioned", () => {
+  test("gateway and shim redaction remove snapshot, approval, and query credentials wherever mentioned", () => {
     for (const end of ["A", "-", "_"]) {
-      const token = `egs_${"a".repeat(31)}${end}`;
-      for (const redact of [redactSecrets, capture.redactSecrets]) {
-        expect(redact(`Credential: ${token}.`)).toBe("Credential: REDACTED_TOKEN.");
-        expect(redact(`https://example.test/?key=${token}`)).not.toContain(token);
-        expect(redact(JSON.stringify({ note: token }))).not.toContain(token);
+      for (const prefix of ["egs_", "epr_", "epc_", "eng_"]) {
+        const token = `${prefix}${"a".repeat(31)}${end}`;
+        for (const redact of [redactSecrets, shimRedact.redactSecrets]) {
+          expect(redact(`Credential: ${token}.`)).toBe("Credential: REDACTED_TOKEN.");
+          expect(redact(`https://example.test/?token=${token}`)).not.toContain(token);
+          expect(redact(JSON.stringify({ note: token }))).not.toContain(token);
+        }
       }
     }
   });

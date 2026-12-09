@@ -6,7 +6,7 @@ import { ActionError, listActions, recordAction } from "./actions";
 import { handleActivitiesApi } from "./activities";
 import { handleConnectionsApi } from "./connections";
 import { handleAgentIdentitiesApi } from "./agent-identity";
-import { authenticateSecret, type TokenRecord } from "./auth";
+import { authenticateSecret, revokeSessionSecret, type TokenRecord } from "./auth";
 import { brainClient, ensureBrain } from "./brain";
 import {
   clearSessionCookie,
@@ -309,7 +309,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   }
 
   if (req.method === "POST" && url.pathname === "/api/session") return postSession(req);
-  if (req.method === "DELETE" && url.pathname === "/api/session") return deleteSession();
+  if (req.method === "DELETE" && url.pathname === "/api/session") return deleteSession(req);
 
   const publicOrg = await handlePublicOrgApi(req, url);
   if (publicOrg) return publicOrg;
@@ -373,8 +373,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   // Workspace display metadata lives centrally and must not depend on tenant
   // storage, the memory engine, or a paid content-write entitlement.
   if (workspaceMetadata) return await handleOrgApi(req, url, actor, storedOrg) ?? Response.json({ error: "not found" }, { status: 404 });
-  const org = ["/api/search", "/api/page", "/api/pages", "/api/capture", "/api/insights"].includes(url.pathname) ? await processingOrg(storedOrg, actor) : storedOrg;
   const lightweight = url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/") || url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/") || deviceApproval || isTasksPath(url.pathname) || url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/") || url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/") || url.pathname === "/api/insights" || ["/api/jev", "/api/actions", "/api/showcase", "/api/billing", "/api/billing/checkout", "/api/billing/portal", "/api/policies", "/api/tokens", "/api/connections", "/api/agent-identities", "/api/tokens/write", "/api/tokens/source", "/api/tokens/revoke", "/api/members", "/api/invites", "/api/wiring", "/api/me", "/api/onboarding"].includes(url.pathname);
+  // Any route that may start the memory engine or call optional AI providers
+  // must pass through processingOrg() so expired workspaces never receive paid keys.
+  const org = !lightweight || url.pathname === "/api/insights" ? await processingOrg(storedOrg, actor) : storedOrg;
   return withOrg(org, actor, async () => {
     if (url.pathname === "/api/billing" || url.pathname.startsWith("/api/billing/")) return handleBillingApi(req, actor);
     // Keep reads, billing recovery, revocation, privacy controls, deletion and
@@ -411,7 +413,8 @@ async function postSession(req: Request): Promise<Response> {
   });
 }
 
-function deleteSession(): Response {
+async function deleteSession(req: Request): Promise<Response> {
+  await revokeSessionSecret(parseSessionCookie(req.headers.get("cookie"))).catch(() => {});
   return new Response(null, {
     status: 204,
     headers: { "Set-Cookie": clearSessionCookie() },
@@ -501,7 +504,7 @@ async function getGraph(_req: Request, url: URL, token: TokenRecord): Promise<Re
     const bodies = await Promise.all(batch.map(async slug => {
       try {
         const page = normalizePageResult(await readTool(token, "get_page", { slug }), slug);
-        return { slug, body: typeof page?.body === "string" ? page.body : "" };
+        return { slug, body: typeof page?.page?.body === "string" ? page.page.body : "" };
       } catch {
         // A page that will not load costs its edges, not the whole graph.
         return { slug, body: "" };
@@ -688,6 +691,11 @@ function isPublicBrandAsset(pathname: string): boolean {
   return pathname === "/brand" || pathname.startsWith("/brand/") || ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/site.webmanifest"].includes(pathname);
 }
 
+function isAllowedStaticAsset(assetPath: string): boolean {
+  if (assetPath.startsWith("/fixtures/") || assetPath.startsWith("/dev-") || assetPath.includes(".test.")) return false;
+  return Object.prototype.hasOwnProperty.call(CONTENT_TYPES, extname(assetPath).toLowerCase());
+}
+
 async function serveStatic(pathname: string, head = false): Promise<Response> {
   const webDir = defaultWebDir();
   const legacyClientRoute = pathname.startsWith("/workspace/");
@@ -696,10 +704,10 @@ async function serveStatic(pathname: string, head = false): Promise<Response> {
   const notFound = () => new Response(head ? null : "Not Found", { status: 404, headers: { "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff" } });
   if (!staticPath) return notFound();
   // Classify the resolved path, so an encoded /brand/../ path cannot grant CORS
-  // to unrelated app files.
+  // to unrelated app files, and block dev/test/source files from HTTP serving.
   const assetPath = `/${relative(webDir, staticPath).replaceAll("\\", "/")}`;
   const publicBrandAsset = isPublicBrandAsset(assetPath);
-  if (await isFile(staticPath)) return fileResponse(staticPath, head, publicBrandAsset);
+  if (isAllowedStaticAsset(assetPath) && await isFile(staticPath)) return fileResponse(staticPath, head, publicBrandAsset);
   if (publicBrandAsset || assetPath === "/oauth.css") return notFound();
 
   // Retain the existing legacy client path without turning arbitrary missing

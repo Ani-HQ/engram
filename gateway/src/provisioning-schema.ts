@@ -66,6 +66,44 @@ export async function markSchemaReady(db: postgres.Sql): Promise<void> {
   await db`INSERT INTO engram_schema_state (id, version, activity_version, billing_version, signup_version, signup_access_version, mail_series_version, jev_version, showcase_version, profile_presentation_version, profile_photo_version, context_sharing_version, connections_version, memory_usage_version, client_identity_version, agent_identity_version, workspace_access_version, share_rule_expiry_version, token_usage_version, token_usage_window_version, coding_activity_version, token_usage_history_version, showcase_scope_version, execution_attention_version) VALUES (true, ${GATEWAY_SCHEMA_VERSION}, ${ACTIVITY_SCHEMA_VERSION}, ${BILLING_SCHEMA_VERSION}, ${HOSTED_SIGNUP_SCHEMA_VERSION}, ${SIGNUP_ACCESS_SCHEMA_VERSION}, ${MAIL_SERIES_SCHEMA_VERSION}, ${JEV_SCHEMA_VERSION}, ${SHOWCASE_SCHEMA_VERSION}, ${PROFILE_PRESENTATION_SCHEMA_VERSION}, ${PROFILE_PHOTO_SCHEMA_VERSION}, ${CONTEXT_SHARING_SCHEMA_VERSION}, ${CONNECTIONS_SCHEMA_VERSION}, ${MEMORY_USAGE_SCHEMA_VERSION}, ${CONNECTION_CLIENT_SCHEMA_VERSION}, ${AGENT_IDENTITY_SCHEMA_VERSION}, ${WORKSPACE_ACCESS_SCHEMA_VERSION}, ${SHARE_RULE_EXPIRY_SCHEMA_VERSION}, ${TOKEN_USAGE_SCHEMA_VERSION}, ${TOKEN_USAGE_WINDOW_SCHEMA_VERSION}, ${CODING_ACTIVITY_SCHEMA_VERSION}, ${TOKEN_USAGE_HISTORY_SCHEMA_VERSION}, ${SHOWCASE_SCOPE_SCHEMA_VERSION}, ${EXECUTION_ATTENTION_SCHEMA_VERSION}) ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, activity_version = EXCLUDED.activity_version, billing_version = EXCLUDED.billing_version, signup_version = EXCLUDED.signup_version, signup_access_version = EXCLUDED.signup_access_version, mail_series_version = EXCLUDED.mail_series_version, jev_version = EXCLUDED.jev_version, showcase_version = EXCLUDED.showcase_version, profile_presentation_version = EXCLUDED.profile_presentation_version, profile_photo_version = EXCLUDED.profile_photo_version, context_sharing_version = EXCLUDED.context_sharing_version, connections_version = EXCLUDED.connections_version, memory_usage_version = EXCLUDED.memory_usage_version, client_identity_version = EXCLUDED.client_identity_version, agent_identity_version = EXCLUDED.agent_identity_version, workspace_access_version = EXCLUDED.workspace_access_version, share_rule_expiry_version = EXCLUDED.share_rule_expiry_version, token_usage_version = EXCLUDED.token_usage_version, token_usage_window_version = EXCLUDED.token_usage_window_version, coding_activity_version = EXCLUDED.coding_activity_version, token_usage_history_version = EXCLUDED.token_usage_history_version, showcase_scope_version = EXCLUDED.showcase_scope_version, execution_attention_version = EXCLUDED.execution_attention_version`;
 }
 
+function versionsMatch(row: any): boolean {
+  return Boolean(row)
+    && row.version === GATEWAY_SCHEMA_VERSION
+    && row.activity_version === ACTIVITY_SCHEMA_VERSION
+    && row.billing_version === BILLING_SCHEMA_VERSION
+    && row.signup_version === HOSTED_SIGNUP_SCHEMA_VERSION
+    && row.signup_access_version === SIGNUP_ACCESS_SCHEMA_VERSION
+    && row.mail_series_version === MAIL_SERIES_SCHEMA_VERSION
+    && row.jev_version === JEV_SCHEMA_VERSION
+    && row.showcase_version === SHOWCASE_SCHEMA_VERSION
+    && row.profile_presentation_version === PROFILE_PRESENTATION_SCHEMA_VERSION
+    && row.profile_photo_version === PROFILE_PHOTO_SCHEMA_VERSION
+    && row.context_sharing_version === CONTEXT_SHARING_SCHEMA_VERSION
+    && row.connections_version === CONNECTIONS_SCHEMA_VERSION
+    && row.memory_usage_version === MEMORY_USAGE_SCHEMA_VERSION
+    && row.client_identity_version === CONNECTION_CLIENT_SCHEMA_VERSION
+    && row.agent_identity_version === AGENT_IDENTITY_SCHEMA_VERSION
+    && row.workspace_access_version === WORKSPACE_ACCESS_SCHEMA_VERSION
+    && row.share_rule_expiry_version === SHARE_RULE_EXPIRY_SCHEMA_VERSION
+    && row.token_usage_version === TOKEN_USAGE_SCHEMA_VERSION
+    && row.token_usage_window_version === TOKEN_USAGE_WINDOW_SCHEMA_VERSION
+    && row.coding_activity_version === CODING_ACTIVITY_SCHEMA_VERSION
+    && row.token_usage_history_version === TOKEN_USAGE_HISTORY_SCHEMA_VERSION
+    && row.showcase_scope_version === SHOWCASE_SCOPE_SCHEMA_VERSION
+    && row.execution_attention_version === EXECUTION_ATTENTION_SCHEMA_VERSION;
+}
+
+export async function isSchemaCurrent(db: postgres.Sql): Promise<boolean> {
+  try {
+    const rows = await db`
+      SELECT version, activity_version, billing_version, signup_version, signup_access_version, mail_series_version, jev_version, showcase_version, profile_presentation_version, profile_photo_version, context_sharing_version, connections_version, memory_usage_version, client_identity_version, agent_identity_version, workspace_access_version, share_rule_expiry_version, token_usage_version, token_usage_window_version, coding_activity_version, token_usage_history_version, showcase_scope_version, execution_attention_version
+      FROM engram_schema_state WHERE id = true`;
+    return versionsMatch(rows[0]);
+  } catch {
+    return false;
+  }
+}
+
 export async function assertRuntimeSchema(db: postgres.Sql): Promise<void> {
   try {
     const rows = await db`
@@ -73,7 +111,7 @@ export async function assertRuntimeSchema(db: postgres.Sql): Promise<void> {
         EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid) AS inherits_roles
       FROM engram_schema_state s JOIN pg_roles r ON r.rolname = current_user WHERE s.id = true`;
     const row = rows[0];
-    if (!row || row.version !== GATEWAY_SCHEMA_VERSION || row.activity_version !== ACTIVITY_SCHEMA_VERSION || row.billing_version !== BILLING_SCHEMA_VERSION || row.signup_version !== HOSTED_SIGNUP_SCHEMA_VERSION || row.signup_access_version !== SIGNUP_ACCESS_SCHEMA_VERSION || row.mail_series_version !== MAIL_SERIES_SCHEMA_VERSION || row.jev_version !== JEV_SCHEMA_VERSION || row.showcase_version !== SHOWCASE_SCHEMA_VERSION || row.profile_presentation_version !== PROFILE_PRESENTATION_SCHEMA_VERSION || row.profile_photo_version !== PROFILE_PHOTO_SCHEMA_VERSION || row.context_sharing_version !== CONTEXT_SHARING_SCHEMA_VERSION || row.connections_version !== CONNECTIONS_SCHEMA_VERSION || row.memory_usage_version !== MEMORY_USAGE_SCHEMA_VERSION || row.client_identity_version !== CONNECTION_CLIENT_SCHEMA_VERSION || row.agent_identity_version !== AGENT_IDENTITY_SCHEMA_VERSION || row.workspace_access_version !== WORKSPACE_ACCESS_SCHEMA_VERSION || row.share_rule_expiry_version !== SHARE_RULE_EXPIRY_SCHEMA_VERSION || row.token_usage_version !== TOKEN_USAGE_SCHEMA_VERSION || row.token_usage_window_version !== TOKEN_USAGE_WINDOW_SCHEMA_VERSION || row.coding_activity_version !== CODING_ACTIVITY_SCHEMA_VERSION || row.token_usage_history_version !== TOKEN_USAGE_HISTORY_SCHEMA_VERSION || row.showcase_scope_version !== SHOWCASE_SCOPE_SCHEMA_VERSION || row.execution_attention_version !== EXECUTION_ATTENTION_SCHEMA_VERSION) throw new Error("schema version mismatch");
+    if (!versionsMatch(row)) throw new Error("schema version mismatch");
     if ([row.rolsuper, row.rolcreatedb, row.rolcreaterole, row.rolbypassrls, row.rolreplication, row.inherits_roles].some(Boolean)) throw new Error("runtime role is privileged");
   } catch {
     throw new Error("Gateway database is not ready for restricted runtime; run the separate provisioner job first");

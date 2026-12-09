@@ -17,7 +17,7 @@ export interface CodingActivityReport { harness: "claude-code" | "codex"; format
 export class CodingActivityError extends Error {
   constructor(public code = "invalid_coding_activity", public status = 400) { super(code); }
 }
-const invalid = (): never => { throw new CodingActivityError(); };
+function invalid(): never { throw new CodingActivityError(); }
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
   return value as Record<string, unknown>;

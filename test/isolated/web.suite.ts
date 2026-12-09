@@ -590,6 +590,13 @@ describe("static path resolution", () => {
     expect(resolveStaticPath("//etc/passwd", root)).toBeNull();
     expect(resolveStaticPath("/%2Fetc/passwd", root)).toBeNull();
   });
+
+  test("blocks dev scripts, tests, fixtures, and markdown files from static HTTP serving", async () => {
+    for (const path of ["/dev-review.ts", "/dev-server.ts", "/dev-sharing.ts", "/api.test.ts", "/fixtures/actions.json", "/brand/README.md"]) {
+      const response = await handleWeb(new Request(`http://engram.local${path}`));
+      expect(response.status).toBe(404);
+    }
+  });
 });
 
 describe("anonymous branding asset delivery", () => {

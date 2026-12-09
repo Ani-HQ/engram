@@ -1,10 +1,15 @@
 import { generateKeyPairSync } from "node:crypto";
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 
 process.env.ENGRAM_DB_URL_TEMPLATE ??= "postgresql://postgres:postgres@localhost:1/__DB__";
 
+const prevOauthPrivateKey = process.env.ENGRAM_OAUTH_PRIVATE_KEY;
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 process.env.ENGRAM_OAUTH_PRIVATE_KEY = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+afterAll(() => {
+  if (prevOauthPrivateKey === undefined) delete process.env.ENGRAM_OAUTH_PRIVATE_KEY;
+  else process.env.ENGRAM_OAUTH_PRIVATE_KEY = prevOauthPrivateKey;
+});
 
 const {
   isAuthorizationServerPath,

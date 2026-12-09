@@ -26,6 +26,7 @@ import { mcpMethodNotAllowed } from "./mcp-http";
 import { hasOauthScope, normalizeToken } from "./policies";
 import {
   listTools,
+  hasCachedToolDefs,
   ENGINE_FREE_TOOLS,
   callTool,
   negotiateProtocolVersion,
@@ -41,6 +42,7 @@ import { isSharedContextSlug } from "./shared-context-read";
 import { parseMcpMemoryContext } from "./mcp-request-context";
 import { sha256 } from "./hash";
 import { observeConnectionClient } from "./connection-client";
+import { closeShowcaseStreams } from "./showcase";
 
 if (config.deploymentMode === "hosted" && databaseSecurity.authority !== "runtime") {
   throw new Error("Hosted HTTP requires the restricted runtime database identity");
@@ -53,7 +55,7 @@ function rpcError(id: unknown, code: number, message: string, status = 200) {
   return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
 }
 
-const ENGINE_FREE_CALLS = ["record_action", "list_actions", "whoami", "checkpoint_task", "find_tasks", "resume_task", "list_workspaces", "ask_teammate", "get_request"];
+const ENGINE_FREE_CALLS = ["record_action", "list_actions", "whoami", "set_identity", "checkpoint_task", "find_tasks", "resume_task", "list_workspaces", "ask_teammate", "get_request"];
 
 async function handleMcp(req: Request): Promise<Response> {
   const token = await authenticateRequest(req);
@@ -104,10 +106,10 @@ async function handleMcp(req: Request): Promise<Response> {
       const snapshotRead = name === "get_page" && isSharedContextSlug(msg.params?.arguments?.slug);
       // An unavailable memory engine must not hide the tools that never use it.
       let engineAvailable = true;
-      if (method === "tools/list") { try { await ensureBrain(org); } catch { engineAvailable = false; } }
+      if (method === "tools/list" && !hasCachedToolDefs()) { try { await ensureBrain(org); } catch { engineAvailable = false; } }
       // A call aimed at a linked team needs that team's engine, not this one.
       const aimed = method === "tools/call" && msg.params?.arguments && typeof msg.params.arguments === "object" && Object.prototype.hasOwnProperty.call(msg.params.arguments, "workspace");
-      if (method === "tools/call" && !aimed && !snapshotRead && !ENGINE_FREE_CALLS.includes(name ?? "")) await ensureBrain(org);
+      if (method === "tools/call" && !aimed && !snapshotRead && !ENGINE_FREE_CALLS.includes(typeof name === "string" ? name : "")) await ensureBrain(org);
       switch (method) {
         case "initialize": {
           const requested = msg.params?.protocolVersion;
@@ -226,6 +228,7 @@ async function shutdown() {
   const draining = server.stop();
   await Promise.race([draining,new Promise(resolve => setTimeout(resolve,1000))]);
   await server.stop(true);
+  closeShowcaseStreams();
   await Promise.allSettled([insights.close(), stopBrains()]);
   await closeWriteCoordinator();
   await closeDatabasePools();

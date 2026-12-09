@@ -235,7 +235,7 @@ export function boundMcpResult(name: string, args: Record<string, unknown> = {},
     const rows = payload.results.map(smallRow).filter(Boolean), kept: any[] = [];
     const build = (rows: any[], full: any) => jsonResult({ results: rows, full, _context: { truncated: true, warning: "Results shortened to the context budget. Read individual pages for detail." } }, result);
     for (const row of rows) { if (!fits(build([...kept, row], null), maxBytes)) break; kept.push(row); }
-    let full = null;
+    let full: { slug: string; body: string; partial: boolean } | null = null;
     if (payload.full && typeof payload.full.body === "string" && typeof payload.full.slug === "string" && Buffer.byteLength(payload.full.slug) <= 1_024) {
       let lo = 0, hi = payload.full.body.length;
       while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(build(kept, { slug: payload.full.slug, body: byteEnds(payload.full.body, mid), partial: true }), maxBytes)) lo = mid; else hi = mid - 1; }

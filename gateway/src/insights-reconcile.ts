@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type postgres from "postgres";
-import { sql, poolFor } from "./db";
+import { sql, usingOrgPool } from "./db";
 import { getOrg } from "./orgs";
 import { config } from "./config";
 import { requireHostedWriteAccess } from "./billing";
@@ -35,8 +35,8 @@ export async function reconcileMemoryInsights(input: { db?: postgres.Sql; config
         // Preserve PostgreSQL microsecond precision in the cursor, rather than
         // losing it through a JavaScript Date round trip.
         const cursor = cursors[0];
-        const entries = await poolFor(org.dataDb)`SELECT id,created_at::text FROM memory_entries WHERE status='active' AND created_at >= now()-interval '24 hours'
-          AND (created_at,id) > (${cursor.scanned_at}::timestamptz,${cursor.scanned_id}::text) ORDER BY created_at,id LIMIT 50`;
+        const entries = await usingOrgPool(org.dataDb, tenant => tenant`SELECT id,created_at::text FROM memory_entries WHERE status='active' AND created_at >= now()-interval '24 hours'
+          AND (created_at,id) > (${cursor.scanned_at}::timestamptz,${cursor.scanned_id}::text) ORDER BY created_at,id LIMIT 50`);
         let count = 0;
         for (const entry of entries) {
           if (!capacity) break;

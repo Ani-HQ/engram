@@ -4,7 +4,7 @@ import type postgres from "postgres";
 import type { ContextOrg } from "./context";
 import { runWithContext } from "./context";
 import { config, databaseSecurity } from "./config";
-import { ensureDatabase, poolFor, sql, migrateTenantDataTables, usingOrgPool } from "./db";
+import { ensureDatabase, sql, migrateTenantDataTables, usingOrgPool } from "./db";
 import { sha256 } from "./hash";
 import { triggerProvisioning } from "./provisioning-trigger";
 import {
@@ -152,7 +152,7 @@ export async function createOrg(
   const rows = await sql.begin(async tx => {
     const inserted = await tx`
       INSERT INTO orgs (name, slug, kind, brain_db, home_dir, data_db, policies)
-      VALUES (${trimmed}, ${slug}, ${kind}, 'pending', 'pending', 'pending', ${sql.json(DEFAULT_POLICIES)})
+      VALUES (${trimmed}, ${slug}, ${kind}, 'pending', 'pending', 'pending', ${sql.json(DEFAULT_POLICIES as unknown as postgres.JSONValue)})
       RETURNING id`;
     const id = Number(inserted[0].id);
     const brainDb = `brain_org_${id}`;
@@ -188,7 +188,7 @@ export async function createPersonalOrgRecords(name: string, ownerEmail: string,
   const email = normalizeEmail(ownerEmail), trimmed = name.trim();
   if (!email || !trimmed || trimmed.length > 100) throw new Error("valid personal workspace identity required");
   const inserted = await db`INSERT INTO orgs (name, slug, kind, brain_db, home_dir, data_db, policies)
-    VALUES (${trimmed}, ${`pending-${randomBytes(16).toString("hex")}`}, 'personal', 'pending', 'pending', 'pending', ${db.json(DEFAULT_POLICIES)}) RETURNING id`;
+    VALUES (${trimmed}, ${`pending-${randomBytes(16).toString("hex")}`}, 'personal', 'pending', 'pending', 'pending', ${db.json(DEFAULT_POLICIES as unknown as postgres.JSONValue)}) RETURNING id`;
   const id = Number(inserted[0].id), binding = `brain_org_${id}`;
   const rows = await db`UPDATE orgs SET slug = ${`${personalSlugBase(email).slice(0, 40)}-${id}`},
       brain_db = ${binding}, data_db = ${binding}, home_dir = ${`org-${id}`}, provisioning_status = 'pending'
@@ -242,7 +242,7 @@ export async function updatePolicies(orgId: number, policies: OrgPolicies): Prom
   // Jev consent and spend acceptance belong to /api/jev. Preserve the current
   // committed value in SQL, not a potentially stale request's org snapshot.
   const rows = await sql`
-    UPDATE orgs SET policies = jsonb_set(${sql.json(policies)}::jsonb, '{jevProcessing}', coalesce(orgs.policies->'jevProcessing','false'::jsonb))
+    UPDATE orgs SET policies = jsonb_set(${sql.json(policies as unknown as postgres.JSONValue)}::jsonb, '{jevProcessing}', coalesce(orgs.policies->'jevProcessing','false'::jsonb))
     WHERE id = ${orgId} RETURNING *`;
   return rows[0] ? rowToOrg(rows[0]) : null;
 }
@@ -487,9 +487,8 @@ export async function listInvites(orgId: number) {
 }
 
 export async function orgHasPage(org: ContextOrg): Promise<boolean> {
-  const data = poolFor(org.dataDb);
   try {
-    const rows = await data`SELECT 1 FROM memory_entries LIMIT 1`;
+    const rows = await usingOrgPool(org.dataDb, data => data`SELECT 1 FROM memory_entries LIMIT 1`);
     if (rows.length) return true;
   } catch {
     // empty or missing table still means no page

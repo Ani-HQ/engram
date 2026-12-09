@@ -122,6 +122,7 @@ export function readClientMeta(params: any): {
 }
 
 let cachedToolDefs: any[] | null = null;
+export function hasCachedToolDefs(): boolean { return cachedToolDefs !== null; }
 
 // 2026-07-28 clients can share tools/list: every token sees the same tool surface.
 export function toolsListCacheHints(
@@ -546,7 +547,7 @@ function pageVersion(page: any | null): string | null {
 
 async function writeVersionedPage(slug: string, content: string, version: string | null): Promise<void> {
   const result = await brainClient().callTool({ name:"put_page",arguments:{slug,content,expected_hash:version} });
-  if (result?.isError) throw new Error((result.content ?? []).some((c:any) => typeof c.text === "string" && c.text.includes("ENGRAM_CAS_CONFLICT")) ? "ENGRAM_CAS_CONFLICT" : "Memory engine refused the write");
+  if (result?.isError) throw new Error((Array.isArray(result.content) ? result.content : []).some((c:any) => typeof c.text === "string" && c.text.includes("ENGRAM_CAS_CONFLICT")) ? "ENGRAM_CAS_CONFLICT" : "Memory engine refused the write");
 }
 
 function yamlHeader(title: string, frontmatter: unknown): string {
@@ -827,7 +828,7 @@ async function callToolUnbounded(
   // Which page a call touched, where the call knows. whoami and recall touch none.
   const argSlug = typeof forwardedArgs.slug === "string" ? forwardedArgs.slug : null;
   const served = ALLOWED_TOOLS.has(name) || SYNTHETIC_TOOLS.has(name);
-  const writing = name === "remember" || name === "record_action" || name === "checkpoint_task" || (ALLOWED_TOOLS.has(name) && !["search", "get_page", "list_pages"].includes(name));
+  const writing = name === "remember" || name === "record_action" || name === "checkpoint_task" || name === "set_identity" || (ALLOWED_TOOLS.has(name) && !["search", "get_page", "list_pages"].includes(name));
 
   // The namespace is reserved even for missing/revoked grants. Never fall back
   // to a physical page with the same slug or allow a recipient to mutate it.
@@ -882,7 +883,7 @@ async function callToolUnbounded(
 
   if (name === "ask_teammate" || name === "get_request") {
     const result = name === "ask_teammate" ? await askTeammate(actor, ctx.org, args ?? {}) : await getShareRequest(actor, ctx.org, args ?? {});
-    await audit(actor.name, name, name === "get_request" ? summarizeArgs({ requestId: forwardedArgs.requestId }) : redactSecrets(JSON.stringify({ teammate: forwardedArgs.teammate })).slice(0, 200), result.isError ? "denied" : "ok", null);
+    await audit(actor.name, name, name === "get_request" ? summarizeArgs({ requestId: forwardedArgs.requestId }) : redactSecrets(JSON.stringify({ teammate: forwardedArgs.teammate })).slice(0, 200), "isError" in result && result.isError ? "denied" : "ok", null);
     return result;
   }
 

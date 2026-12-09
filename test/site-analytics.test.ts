@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cleanHost, cleanPath, handleSiteEvent, parseAttribution, parseSiteEvent, recordSiteEvent, visitorFor } from "../gateway/src/site-analytics";
+import { cleanHost, cleanPath, clientAddress, handleSiteEvent, parseAttribution, parseSiteEvent, recordSiteEvent, visitorFor } from "../gateway/src/site-analytics";
 
 function fakeDb() {
   const rows: any[][] = [];
@@ -67,5 +67,16 @@ describe("collection", () => {
     expect(rows.length).toBe(30);
     const failing: any = async () => { throw new Error("table missing"); };
     expect(await recordSiteEvent({ name: "pageview", path: "/" }, request({}, { "cf-connecting-ip": "192.0.2.1" }), { db: failing, secret: "s" })).toBe(false);
+  });
+
+  test("clientAddress uses rightmost proxy-appended X-Forwarded-For and ignores spoofed headers by default", () => {
+    const spoofed = new Request("https://engram.example/api/e", {
+      headers: { "x-forwarded-for": "1.1.1.1, 2.2.2.2, 198.51.100.9", "cf-connecting-ip": "9.9.9.9" },
+    });
+    expect(clientAddress(spoofed, {})).toBe("198.51.100.9");
+    expect(clientAddress(spoofed, { ENGRAM_TRUSTED_PROXY_HOPS: "2" })).toBe("2.2.2.2");
+    expect(clientAddress(spoofed, { ENGRAM_TRUST_CF_IP: "1" })).toBe("9.9.9.9");
+    const cfOnly = new Request("https://engram.example/api/e", { headers: { "cf-connecting-ip": "203.0.113.5" } });
+    expect(clientAddress(cfOnly, { ENGRAM_TRUST_CF_IP: "0" })).toBe("unknown");
   });
 });
