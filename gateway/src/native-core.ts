@@ -12,6 +12,8 @@ interface NativeCoreSymbols {
   engram_merge_canvas_crdt: (buf: Pointer, len: number) => Pointer | null;
   engram_pack_wire_budget: (buf: Pointer, len: number) => Pointer | null;
   engram_evaluate_conformal_scope: (buf: Pointer, len: number) => Pointer | null;
+  engram_rank_memory_graph: (buf: Pointer, len: number) => Pointer | null;
+  engram_pack_submodular_recall: (buf: Pointer, len: number) => Pointer | null;
   engram_free_string: (p: Pointer) => void;
 }
 
@@ -55,6 +57,8 @@ function loadNative(): NativeCoreSymbols | null {
       engram_merge_canvas_crdt: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
       engram_pack_wire_budget: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
       engram_evaluate_conformal_scope: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+      engram_rank_memory_graph: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+      engram_pack_submodular_recall: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
       engram_free_string: { args: [FFIType.ptr], returns: FFIType.void },
     });
     loaded = lib.symbols as unknown as NativeCoreSymbols;
@@ -164,6 +168,28 @@ export function nativeEvaluateConformalScope<T = Record<string, unknown>>(input:
       ...(input.alpha !== undefined ? { alpha: input.alpha } : {}),
       calibration_scores: input.calibration_scores ?? [],
     }),
+  );
+  return raw ? JSON.parse(raw) as T : null;
+}
+
+export function nativeRankMemoryGraph<T = Record<string, unknown>>(input: unknown): T | null {
+  const native = loadNative();
+  if (!native) return null;
+  const raw = callStringFn(
+    native.engram_rank_memory_graph,
+    native.engram_free_string,
+    JSON.stringify(input),
+  );
+  return raw ? JSON.parse(raw) as T : null;
+}
+
+export function nativePackSubmodularRecall<T = Record<string, unknown>>(input: unknown): T | null {
+  const native = loadNative();
+  if (!native) return null;
+  const raw = callStringFn(
+    native.engram_pack_submodular_recall,
+    native.engram_free_string,
+    JSON.stringify(input),
   );
   return raw ? JSON.parse(raw) as T : null;
 }

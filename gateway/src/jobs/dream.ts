@@ -1,4 +1,5 @@
-import { ensureBrain, stopBrains } from "../brain";
+import { ensureBrain, memoryEngineMode, stopBrains } from "../brain";
+import { consolidateMemScenes } from "../native-brain";
 import { migrate, closeDatabasePools, closeOrgPool } from "../db";
 import { closeWriteCoordinator } from "../write-coordination";
 import { verifyWorkerIsolation } from "../worker-preflight";
@@ -18,12 +19,20 @@ export async function main() {
     let result;
     try {
       result = await withOrg(org, token, async () => {
-        if (!org.policies.jevProcessing || !org.policies.jevMayPropose || !reflexClient().available()) return { ok: true, stats: { skipped: 1 } };
+        let memScenes: { scenesConsolidated: number; cellsProcessed: number; supersededFacts: number } | undefined;
+        if (memoryEngineMode() === "native") {
+          await ensureBrain(org);
+          memScenes = await consolidateMemScenes(org);
+        }
+        if (!org.policies.jevProcessing || !org.policies.jevMayPropose || !reflexClient().available()) {
+          return { ok: true, stats: { skipped: 1, ...(memScenes ? { memScenes: memScenes.scenesConsolidated } : {}) } };
+        }
         try { await requireHostedWriteAccess(token); }
-        catch { return { ok: true, stats: { skipped: 1 } }; }
+        catch { return { ok: true, stats: { skipped: 1, ...(memScenes ? { memScenes: memScenes.scenesConsolidated } : {}) } }; }
         console.error(`[dream] org ${org.id} ${org.slug}`);
         await ensureBrain(org);
-        return runDreamCycle();
+        const cycle = await runDreamCycle();
+        return memScenes ? { ...cycle, memScenes } : cycle;
       });
     } finally {
       await closeOrgPool(org.dataDb);
@@ -36,6 +45,8 @@ export async function main() {
 }
 
 if (import.meta.main) {
-  try { await verifyWorkerIsolation(); await main(); }
-  finally { await stopBrains(); await closeWriteCoordinator(); await closeDatabasePools(); }
+  try {
+    if (memoryEngineMode() === "gbrain") await verifyWorkerIsolation();
+    await main();
+  } finally { await stopBrains(); await closeWriteCoordinator(); await closeDatabasePools(); }
 }

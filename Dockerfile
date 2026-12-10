@@ -1,25 +1,20 @@
-# engram: gateway + pinned gbrain in one image.
+# engram: native Rust + Postgres/pgvector memory engine + gateway (gbrain retired).
+FROM rust:1.85-bookworm AS rust-builder
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p engram-core-ffi
+
 FROM oven/bun:1.3.10-debian
 
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 util-linux \
   && rm -rf /var/lib/apt/lists/*
 
-# gbrain, from our mirror, pinned. Bump GBRAIN_COMMIT deliberately — never build from HEAD.
-ARG GBRAIN_REPO=https://github.com/Ani-HQ/gbrain.git
-ARG GBRAIN_COMMIT=4922905fb970d7014625a0190136fbfc8a4f36b0
-COPY deploy/patch-gbrain.py /tmp/patch-gbrain.py
-RUN git clone ${GBRAIN_REPO} /opt/gbrain \
-  && git -C /opt/gbrain checkout ${GBRAIN_COMMIT} \
-  && python3 /tmp/patch-gbrain.py /opt/gbrain/src/core/migrate.ts \
-  && cd /opt/gbrain && bun install --frozen-lockfile \
-  && printf '#!/bin/sh\nexec bun /opt/gbrain/src/cli.ts "$@"\n' > /usr/local/bin/gbrain \
-  && chmod +x /usr/local/bin/gbrain
+# Minimal stub retained for Cloud Run worker-sandbox preflight contract compatibility.
+RUN printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/gbrain && chmod +x /usr/local/bin/gbrain
 ENV GBRAIN_BIN=/usr/local/bin/gbrain
-
-# Optimistic concurrency is enforced by PostgreSQL before importer side effects.
-# The patch verifies exact upstream files and refuses an unreviewed engine bump.
-COPY deploy/patch-gbrain-cas.py /tmp/patch-gbrain-cas.py
-RUN python3 /tmp/patch-gbrain-cas.py /opt/gbrain/src
+ENV ENGRAM_MEMORY_ENGINE=native
 
 ARG TARGETARCH
 ARG CLOUD_SQL_PROXY_VERSION=2.14.2
@@ -39,6 +34,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production \
   && bun -e 'import { Resvg } from "@resvg/resvg-js"; const png = new Resvg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>").render().asPng(); if (png.length < 8) throw new Error("PNG renderer unavailable");'
+COPY --from=rust-builder /build/target/release/libengram_core_ffi.so ./target/release/libengram_core_ffi.so
 COPY gateway ./gateway
 COPY cli ./cli
 COPY web ./web
@@ -51,9 +47,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/engram-runtime /usr/loc
   && test "$(id -u bun):$(id -g bun)" = "1000:1000" \
   && test -x /usr/bin/setpriv
 
-# gbrain auto-loads .env.local from cwd (dotenv) — keep the workdir guaranteed clean.
-RUN rm -f .env.local \
-  && mkdir -p /gbrain-homes /gbrain-work /sandbox-empty \
+RUN mkdir -p /gbrain-homes /gbrain-work /sandbox-empty \
   && chown bun:bun /gbrain-homes
 
 ENV GBRAIN_HOMES_DIR=/gbrain-homes

@@ -1,6 +1,9 @@
 use engram_core::{
     conformal::{evaluate_conformal_scope, ConformalInput},
     crdt::{merge_canvas, CanvasState},
+    graph_engine::{
+        pack_submodular_recall, rank_memory_graph, GraphRankInput, SubmodularPackInput,
+    },
     lattice::page_matches_spheres,
     redact::redact_secrets,
     url_policy::{validate_engram_endpoint, validate_webhook_url},
@@ -149,6 +152,36 @@ pub unsafe extern "C" fn engram_evaluate_conformal_scope(ptr: *const u8, len: us
     };
     let evaluated = evaluate_conformal_scope(&parsed);
     match serde_json::to_string(&evaluated) {
+        Ok(json) => into_c_string(json),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_rank_memory_graph(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(input) = (unsafe { read_utf8(ptr, len) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(parsed) = serde_json::from_str::<GraphRankInput>(&input) else {
+        return std::ptr::null_mut();
+    };
+    let ranked = rank_memory_graph(&parsed);
+    match serde_json::to_string(&ranked) {
+        Ok(json) => into_c_string(json),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_pack_submodular_recall(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(input) = (unsafe { read_utf8(ptr, len) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(parsed) = serde_json::from_str::<SubmodularPackInput>(&input) else {
+        return std::ptr::null_mut();
+    };
+    let packed = pack_submodular_recall(&parsed);
+    match serde_json::to_string(&packed) {
         Ok(json) => into_c_string(json),
         Err(_) => std::ptr::null_mut(),
     }

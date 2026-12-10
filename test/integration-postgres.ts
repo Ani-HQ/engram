@@ -570,7 +570,62 @@ try {
   const { checkExecutionAttention } = await import("./integration-execution-attention");
   checks += await checkExecutionAttention(sql);
 
-  process.stdout.write(JSON.stringify({ ok: true, checks, postgres: "real", coverage: ["repeatable migrations", "physical tenant databases", "token and live session isolation", "action union and filters", "trial persistence", "public aggregate privacy and unpublishing", "CLI workspace creation and owner login", "concurrent action lifecycle and delivery idempotency", "fresh and stale public activity", "private grouped activity and contributor methods", "durable insight queue and provider budget", "task continuation checkpoints, conflicts and lifecycle", "private native request pairing, reviewer authority, delivery lifecycle and job linkage"] }) + "\n");
+  {
+    const { ensureBrain, memoryEngineMode, stopBrains } = await import("../gateway/src/brain");
+    const { callTool } = await import("../gateway/src/proxy");
+    const { consolidateMemScenes } = await import("../gateway/src/native-brain");
+    const { projectRecallPassage } = await import("../gateway/src/mcp-context");
+    const { sourceHash } = await import("../gateway/src/reflex/passages");
+
+    equal(memoryEngineMode(), "native", "Phase 3 defaults to the native Postgres + Rust memory engine without gbrain");
+    const nativeActor = (await authenticateStoredSecret(await issueToken(orgA.id, "native-engine-agent", true)))!;
+    await withOrg(orgA, nativeActor, async () => {
+      await ensureBrain(orgA);
+      // Create & CAS-protect a page via put_page
+      const v1Content = `---\ntitle: "Native Graph Spec"\ntags: ["projects", "architecture"]\n---\n\n# Native Graph Spec\n\nUses \`native_temporal_edges\` project:engram for bi-temporal recall.`;
+      const createdRes = await callTool(nativeActor, "put_page", { slug: "projects/native-graph", content: v1Content, expected_hash: null });
+      const created = JSON.parse(createdRes.content[0].text);
+      equal(created.ok, true, "Native put_page creates a page atomically with expected_hash: null");
+      check(/^[a-f0-9]{64}$/.test(created.content_hash), "Native put_page returns a valid SHA-256 content_hash");
+
+      const conflictRes = await callTool(nativeActor, "put_page", { slug: "projects/native-graph", content: v1Content, expected_hash: null });
+      equal(conflictRes.isError, true, "Duplicate create-only put_page rejects with ENGRAM_CAS_CONFLICT");
+
+      const loadedRes = await callTool(nativeActor, "get_page", { slug: "projects/native-graph" });
+      const loaded = JSON.parse(loadedRes.content[0].text);
+      check(/^[a-f0-9]{64}$/.test(loaded.content_hash), "Native get_page returns a valid SHA-256 content_hash");
+
+      // Remember + Recall with verified extractive citation + supersession + MemScene consolidation
+      const remRes = await callTool(nativeActor, "remember", {
+        topic: "work/rollout",
+        text: "Migrated gateway recall ranking to Rust Personalized PageRank and pgvector without gbrain.",
+      });
+      equal(JSON.parse(remRes.content[0].text).ok, true, "remember writes directly into native Postgres store");
+
+      const recRes = await callTool(nativeActor, "recall", { query: "Personalized PageRank pgvector", full: true });
+      const recalled = JSON.parse(recRes.content[0].text);
+      check(recalled.results.some((r: any) => r.slug === "projects/work-rollout" || r.slug === "work/rollout"), "recall retrieves native Postgres chunks");
+      const hitWithCitation = recalled.results.find((r: any) => r.recall_passage);
+      check(Boolean(hitWithCitation), "native recall emits an extractive recall_passage citation");
+      if (hitWithCitation) {
+        const page = JSON.parse((await callTool(nativeActor, "get_page", { slug: hitWithCitation.slug })).content[0].text);
+        const projected = projectRecallPassage(hitWithCitation.recall_passage, hitWithCitation.snippet);
+        check(Boolean(projected), "native recall_passage passes projectRecallPassage bounds");
+        equal(
+          page.compiled_truth.slice(hitWithCitation.recall_passage.offset, hitWithCitation.recall_passage.offset + hitWithCitation.recall_passage.length),
+          hitWithCitation.snippet,
+          "native recall_passage extracts exact substring from compiled_truth",
+        );
+        equal(sourceHash(page.compiled_truth), hitWithCitation.recall_passage.source_hash, "native recall_passage source_hash matches compiled_truth digest");
+      }
+
+      const scenes = await consolidateMemScenes(orgA);
+      check(scenes.scenesConsolidated >= 1 && scenes.cellsProcessed >= 2, "consolidateMemScenes synthesizes compartment-isolated MemScenes inside real Postgres");
+    });
+    await stopBrains();
+  }
+
+  process.stdout.write(JSON.stringify({ ok: true, checks, postgres: "real", coverage: ["repeatable migrations", "physical tenant databases", "token and live session isolation", "action union and filters", "trial persistence", "public aggregate privacy and unpublishing", "CLI workspace creation and owner login", "concurrent action lifecycle and delivery idempotency", "fresh and stale public activity", "private grouped activity and contributor methods", "durable insight queue and provider budget", "task continuation checkpoints, conflicts and lifecycle", "private native request pairing, reviewer authority, delivery lifecycle and job linkage", "native bi-temporal pgvector + Rust PPR memory engine"] }) + "\n");
 } finally {
   await Promise.all([closeOrgPool("brain_org_2"), closeOrgPool("brain_org_3")]);
   await sql.end({ timeout: 2 });

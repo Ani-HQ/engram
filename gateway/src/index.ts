@@ -2,7 +2,7 @@
 // Each POST is authenticated, handled, answered with application/json — no
 // server-side session state, so Cloud Run can recycle instances freely.
 import { authenticateRequest } from "./auth";
-import { brainHealth, ensureBrain, stopBrains } from "./brain";
+import { brainHealth, ensureBrain, memoryEngineMode, stopBrains } from "./brain";
 import { config, databaseSecurity } from "./config";
 import { connectorBranding } from "../../shim/branding.js";
 import { migrate, closeDatabasePools } from "./db";
@@ -273,9 +273,11 @@ async function wellKnown(req: Request): Promise<Response | null> {
 }
 
 console.error("[engram] migrating gateway db...");
-await verifyWorkerIsolation();
+if (memoryEngineMode() === "gbrain") await verifyWorkerIsolation();
 await migrate();
-console.error("[engram] brains start on first use");
+console.error(memoryEngineMode() === "native"
+  ? "[engram] native bi-temporal graph memory engine ready"
+  : "[engram] brains start on first use");
 
 const insights = startInsightWorker();
 const server = Bun.serve({

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { config } from "./config";
 import { currentContext, currentOrg } from "./context";
+import { createNativeBrainClient } from "./native-brain";
 import { type Org } from "./orgs";
 import { brainEnvironment } from "./privacy";
 import { isMemoryMutation, withMemoryWriteLock } from "./write-coordination";
@@ -15,15 +16,24 @@ interface BrainChild {
   idleTimer: ReturnType<typeof setTimeout> | null; lifetimeTimer: ReturnType<typeof setTimeout> | null; externalAi: boolean; lastUsed: number; reservation: symbol; closed: boolean;
 }
 const running = new Map<number, BrainChild>();
+const nativeBrains = new Map<number, ReturnType<typeof createNativeBrainClient>>();
 const starting = new Map<number, Promise<Client>>();
 const occupied = new Map<number, symbol>();
 const closing = new Map<number, Promise<void>>();
 let stopping = false;
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
+export function memoryEngineMode(): "native" | "gbrain" {
+  const explicit = process.env.ENGRAM_MEMORY_ENGINE?.trim().toLowerCase();
+  if (explicit === "gbrain") return "gbrain";
+  if (explicit === "native") return "native";
+  return process.env.GBRAIN_BIN ? "gbrain" : "native";
+}
+
 // Engine stderr may contain private page text or credential URLs, so command
 // output is never reflected into HTTP errors or shared application logs.
 export async function runBrainCommand(org: BrainOrg, args: string[], timeoutMs = 120_000): Promise<void> {
+  if (memoryEngineMode() === "native") return;
   const spec = workerCommand(org.homeDir, args, { ...brainEnvironment(org), ...(workerSettings.isolation === "cloudrun" ? await workerConnectorEnvironment() : {}) });
   await new Promise<void>((resolve, reject) => {
     const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ["ignore", "ignore", "ignore"], detached:process.platform !== "win32" });
@@ -113,6 +123,16 @@ async function spawnBrain(org: BrainOrg, reservation: symbol): Promise<BrainChil
   return child;
 }
 export async function ensureBrain(org: BrainOrg): Promise<Client> {
+  if (memoryEngineMode() === "native") {
+    if (!Number.isSafeInteger(org.id) || org.id < 1) throw new Error("Invalid workspace binding");
+    let client = nativeBrains.get(org.id);
+    if (!client) {
+      client = createNativeBrainClient(org);
+      nativeBrains.set(org.id, client);
+    }
+    await client.ensureSchema();
+    return client as unknown as Client;
+  }
   if (stopping) throw new Error("Memory workers are shutting down");
   if (!Number.isSafeInteger(org.id) || org.id < 1) throw new Error("Invalid workspace binding");
   await closing.get(org.id);
@@ -143,6 +163,7 @@ export async function ensureBrain(org: BrainOrg): Promise<Client> {
   return pending;
 }
 export function evictBrain(orgId: number): Promise<void> {
+  nativeBrains.delete(orgId);
   const pendingClose = closing.get(orgId);
   if (pendingClose) return pendingClose;
   const child = running.get(orgId);
@@ -156,18 +177,26 @@ export function evictBrain(orgId: number): Promise<void> {
   closing.set(orgId,pending);
   return pending;
 }
-export async function stopBrains() { stopping = true; await Promise.allSettled([...starting.values()]); await Promise.all([...running.keys()].map(evictBrain)); await Promise.all([...closing.values()]); }
+export async function stopBrains() { nativeBrains.clear(); stopping = true; await Promise.allSettled([...starting.values()]); await Promise.all([...running.keys()].map(evictBrain)); await Promise.all([...closing.values()]); }
 export async function startBrain() { /* workers start lazily */ }
 export function brainClient(): Client {
   const org = currentOrg();
   if (!org) throw new Error("A workspace context is required to access memory");
   checkContext(org.id);
+  if (memoryEngineMode() === "native") {
+    let client = nativeBrains.get(org.id);
+    if (!client) {
+      client = createNativeBrainClient(org);
+      nativeBrains.set(org.id, client);
+    }
+    return client as unknown as Client;
+  }
   const child = running.get(org.id);
   if (!child) throw new Error("Memory worker is not ready");
   return child.client;
 }
-export function runningBrainCount() { return running.size; }
+export function runningBrainCount() { return memoryEngineMode() === "native" ? nativeBrains.size : running.size; }
 export async function brainHealth(): Promise<string> {
   // Probes must not execute a random tenant's tools or disclose its errors.
-  return running.size ? "ok" : "idle";
+  return memoryEngineMode() === "native" ? "native" : running.size ? "ok" : "idle";
 }

@@ -55,6 +55,7 @@ const { migrateTenantDataTables } = await import("../gateway/src/db");
 const { backTranslatePolicy, compileNaturalLanguagePolicy, saveConfirmedScopingPolicy, upsertWorkspaceSphere } = await import("../gateway/src/policy-compiler");
 const { loadSessionTaint, recordSessionRead } = await import("../gateway/src/conformal-scoping");
 const { applyCanvasMutation, listCanvases } = await import("../gateway/src/workboard");
+const { createNativeBrainClient, consolidateMemScenes } = await import("../gateway/src/native-brain");
 try {
   const marker = await admin`SELECT purpose FROM _engram_integration_sandbox WHERE id = 1`;
   equal(marker[0]?.purpose, "engram-disposable-integration-v1", "Only the marked integration sandbox may be upgraded");
@@ -288,6 +289,29 @@ try {
   }, engineA, sql);
   const pgCanvases = await listCanvases(inventoryOwner, { signal: "ready_for:review" }, engineA);
   check(pgCanvases.some(c => c.id === pgCanvas.id && c.crdtState.facets.architecture?.branches[0]?.value.includes("vector clocks")), "Restricted tenant role reads and mutates work_canvases cleanly");
+
+  // Phase 3 Native Memory Engine under restricted tenant role engram_tenant_<id>:
+  await withOrg(a, inventoryOwner, async () => {
+    const nativeClient = createNativeBrainClient(a, engineA);
+    await nativeClient.ensureSchema();
+    const putRes = await nativeClient.callTool({
+      name: "put_page",
+      arguments: {
+        slug: "work/native-security",
+        content: "---\ntitle: \"Native Security\"\n---\n\n# Native Security\n\nRestricted tenant role owns pgvector and Rust PPR index.",
+        expected_hash: null,
+      },
+    });
+    equal(JSON.parse(putRes.content[0].text).status, "created_or_updated", "Restricted tenant role owns and writes native_pages + native_chunks");
+    const searchRes = await nativeClient.callTool({
+      name: "search",
+      arguments: { query: "pgvector Rust PPR", limit: 5 },
+    });
+    const hits = JSON.parse(searchRes.content[0].text);
+    check(hits.some((h: any) => h.slug === "work/native-security"), "Restricted tenant role searches via Postgres FTS/pgvector + Rust PPR");
+    const sceneRes = await consolidateMemScenes(a, { db: engineA });
+    check(sceneRes.scenesConsolidated >= 1, "Restricted tenant role consolidates native_mem_scenes inside its isolated DB");
+  });
 
   await admin`CREATE TABLE IF NOT EXISTS _engram_write_lock_probe (label text NOT NULL, group_id text NOT NULL, org_id int NOT NULL, phase text NOT NULL, at timestamptz NOT NULL DEFAULT clock_timestamp())`;
   await admin`TRUNCATE _engram_write_lock_probe`;
