@@ -80,7 +80,10 @@ fn run_stdio_bridge(state: Arc<HubState>) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let (_status, response) = state.handle_request("POST", "/mcp", trimmed.as_bytes());
+        let (status, response) = state.handle_request("POST", "/mcp", trimmed.as_bytes());
+        if status == 202 || response.is_null() {
+            continue;
+        }
         writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
     }

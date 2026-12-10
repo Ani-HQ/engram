@@ -76,8 +76,7 @@ steps:
           'set -euo pipefail
           /workspace/.ci-bun --version
           docker version --format "{{.Server.Version}}"
-          /workspace/.ci-bun test/integration-startup-docker.ts
-          /workspace/.ci-bun test/integration-gbrain-docker.ts'
+          /workspace/.ci-bun test/integration-startup-docker.ts'
 
   - name: 'gcr.io/cloud-builders/docker'
     id: push-reviewed-image

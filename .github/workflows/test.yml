@@ -41,8 +41,9 @@ jobs:
         with:
           bun-version: 1.3.10
       - run: bun install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
       - name: Rust engram-core, engramd and engram-hook tests
-        run: cargo test --workspace
+        run: cargo test --workspace && cargo build --release -p engram-core-ffi
       - name: TypeScript typecheck
         run: bun run typecheck
       - run: bun test

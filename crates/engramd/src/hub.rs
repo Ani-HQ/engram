@@ -123,6 +123,7 @@ impl HubState {
             }
             ("POST", "/hook") => self.handle_hook(body_bytes),
             ("POST", "/mcp") => self.handle_mcp_proxy(body_bytes),
+            ("GET", "/mcp") => (405, json!({ "error": "method_not_allowed" })),
             _ => (404, json!({ "error": "not_found" })),
         }
     }
@@ -206,6 +207,14 @@ impl HubState {
             }
         };
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let is_notification = msg.get("id").is_none() || msg.get("id") == Some(&Value::Null);
+        let cred = self.credentials.load().ok().flatten();
+        if is_notification {
+            if let Some(ref c) = cred {
+                let _ = forward_mcp_jsonrpc(c, &msg);
+            }
+            return (202, Value::Null);
+        }
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let tool_name = msg
             .get("params")
@@ -229,7 +238,6 @@ impl HubState {
             .and_then(Value::as_str)
             .map(|r| repo_page_slug(Some(r)));
 
-        let cred = self.credentials.load().ok().flatten();
         if let Some(ref c) = cred {
             match forward_mcp_jsonrpc(c, &msg) {
                 Ok(res) => {
@@ -366,11 +374,19 @@ fn serve_http_stream<S: Read + Write>(mut stream: S, state: &HubState, require_b
     }
 
     let (status, json_body) = state.handle_request(&method, &path, &body);
+    if status == 202 {
+        let resp = "HTTP/1.1 202 Accepted\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         503 => "Service Unavailable",
         _ => "Error",
     };
