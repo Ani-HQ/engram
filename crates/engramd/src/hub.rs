@@ -182,6 +182,80 @@ impl HubState {
                 .store
                 .enqueue_wal(&req_id, "record_action", &args.to_string())
                 .ok();
+        } else if let Some(session_id) = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|_| matches!(event, "UserPromptSubmit" | "PostToolUse" | "Stop" | "SessionEnd"))
+        {
+            let safe_sid: String = session_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(48)
+                .collect();
+            let sid_part = if safe_sid.is_empty() { "session" } else { safe_sid.as_str() };
+            let run_id = format!("claude_{sid_part}");
+            let project_label = git
+                .as_ref()
+                .and_then(|g| g.repo.as_deref())
+                .or_else(|| {
+                    cwd.and_then(|dir| Path::new(dir).file_name().and_then(|s| s.to_str()))
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("workspace");
+            let tool_used = payload.get("tool_name").and_then(Value::as_str);
+            let (status, summary, current_step): (&str, String, Option<String>) = match event {
+                "Stop" | "SessionEnd" => (
+                    "completed",
+                    format!("Completed turn in {project_label}"),
+                    None,
+                ),
+                "PostToolUse" => (
+                    "running",
+                    format!("Active in {project_label}"),
+                    Some(format!("Ran {}", tool_used.unwrap_or("tool"))),
+                ),
+                _ => (
+                    "running",
+                    format!("Active in {project_label}"),
+                    Some("Processing prompt".to_string()),
+                ),
+            };
+            let ts = now_ms();
+            let req_id = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("hook_{ts}_{}", std::process::id()));
+            let mut args = json!({
+                "tool": "agent.session",
+                "summary": summary,
+                "status": status,
+                "taskTitle": format!("Claude Code — {project_label}"),
+                "runId": run_id,
+                "actionKey": format!("act_{sid_part}_{ts}"),
+                "eventId": req_id,
+            });
+            if let Some(obj) = args.as_object_mut() {
+                let rt = payload
+                    .get("runtime")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("claude-code");
+                obj.insert("harness".into(), Value::String(rt.to_string()));
+                if let Some(repo) = git.as_ref().and_then(|g| g.repo.as_ref()) {
+                    obj.insert("resource".into(), Value::String(repo.clone()));
+                }
+                if let Some(branch) = git.as_ref().and_then(|g| g.branch.as_ref()) {
+                    obj.insert("detail".into(), Value::String(format!("branch: {branch}")));
+                }
+                if let Some(step) = current_step {
+                    obj.insert("currentStep".into(), Value::String(step));
+                }
+            }
+            wal_id = self
+                .store
+                .enqueue_wal(&req_id, "record_action", &args.to_string())
+                .ok();
         }
 
         (
