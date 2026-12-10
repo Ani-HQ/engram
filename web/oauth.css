@@ -7,8 +7,19 @@
 .oauth-form { display: grid; gap: var(--ds-space-4); margin: 0; }
 .oauth-field { display: grid; gap: var(--ds-space-2); min-width: 0; }
 .oauth-field label { font-size: var(--ds-text-sm); font-weight: 500; }
-.oauth-field input { width: 100%; min-height: 40px; font-size: 16px; }
+.oauth-field input, .oauth-field select { width: 100%; min-height: 40px; font-size: 16px; }
 .oauth-form button { justify-content: center; width: 100%; min-height: 40px; }
+.oauth-badge { display: inline-block; margin-left: var(--ds-space-2); padding: 2px 6px; border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-pill, 999px); background: var(--ds-surface-raised); color: var(--ds-ink); text-transform: none; }
+.oauth-fieldset { display: grid; gap: var(--ds-space-2); margin: 0; padding: 0; border: 0; min-width: 0; }
+.oauth-fieldset legend { padding: 0; font-size: var(--ds-text-sm); font-weight: 500; color: var(--ds-ink); }
+.oauth-choice-grid { display: grid; gap: var(--ds-space-2); }
+.oauth-choice { display: flex; align-items: flex-start; gap: var(--ds-space-3); padding: var(--ds-space-3); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); background: var(--ds-surface-raised); cursor: pointer; }
+.oauth-choice:hover { background: var(--ds-hover-bg); border-color: var(--ds-hover-border); }
+.oauth-choice input { width: 16px; height: 16px; min-height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: var(--ds-accent); }
+.oauth-choice span { display: grid; gap: 2px; font-size: var(--ds-text-sm); }
+.oauth-choice small { color: var(--ds-muted); font-size: 12px; line-height: 1.4; }
+.oauth-actions { display: grid; grid-template-columns: 1fr auto; gap: var(--ds-space-3); }
+.oauth-actions button[value="deny"] { width: auto; padding-inline: var(--ds-space-4); }
 .oauth-feedback { display: flex; align-items: flex-start; gap: var(--ds-space-3); margin: 0; padding: var(--ds-space-3) var(--ds-space-4); color: var(--ds-ink); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); font-size: var(--ds-text-sm); line-height: 1.55; overflow-wrap: anywhere; }
 .oauth-feedback > .ds-icon { margin-top: 3px; color: var(--ds-accent); font-size: 15px; }
 .oauth-feedback a { color: var(--ds-ink); font-weight: 600; }

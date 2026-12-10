@@ -17,6 +17,10 @@ export interface TokenRecord {
   source?: { harness: string; label: string | null; kind: "registered" };
   issuedByEmail?: string | null;
   homeOrgId?: number;
+  profile?: string | null;
+  spheres?: string[];
+  connectionId?: string;
+  connectionLabel?: string | null;
 }
 
 export interface OrgPolicies {
@@ -119,6 +123,10 @@ export function normalizeToken(token: { name: string } & Partial<TokenRecord>): 
     ...(source ? { source } : {}),
     ...(token.issuedByEmail !== undefined ? { issuedByEmail: token.issuedByEmail } : {}),
     ...(Number.isSafeInteger(token.homeOrgId) && Number(token.homeOrgId) > 0 ? { homeOrgId: Number(token.homeOrgId) } : {}),
+    ...(token.profile !== undefined ? { profile: token.profile } : {}),
+    ...(Array.isArray(token.spheres) && token.spheres.length ? { spheres: token.spheres } : {}),
+    ...(token.connectionId ? { connectionId: token.connectionId } : {}),
+    ...(token.connectionLabel !== undefined ? { connectionLabel: token.connectionLabel } : {}),
   };
 }
 

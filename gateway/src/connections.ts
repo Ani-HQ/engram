@@ -53,6 +53,8 @@ const CLIENT_SOURCES: Record<string, { harness: string; label: string }> = {
   "grok": { harness: "grok", label: "Grok" },
   "grokbot": { harness: "grok-bot", label: "GrokBot" },
   "grok-bot": { harness: "grok-bot", label: "GrokBot" },
+  "gemini": { harness: "gemini", label: "Gemini" },
+  "google gemini": { harness: "gemini", label: "Gemini" },
   "openclaw": { harness: "openclaw", label: "OpenClaw" },
   "hermes": { harness: "hermes", label: "Hermes" },
   "hermes agent": { harness: "hermes", label: "Hermes" },
@@ -64,6 +66,7 @@ const HOSTED_PROVIDERS: Record<string, { harnesses: string[]; source: { harness:
   claude: { harnesses: ["claude", "claude-code"], source: { harness: "claude", label: "Claude" } },
   chatgpt: { harnesses: ["chatgpt", "codex"], source: { harness: "chatgpt", label: "ChatGPT" } },
   grok: { harnesses: ["grok", "grok-bot"], source: { harness: "grok", label: "Grok" } },
+  gemini: { harnesses: ["gemini"], source: { harness: "gemini", label: "Gemini" } },
 };
 function oauthSource(clientName: unknown, clientHost: unknown) {
   const key = String(clientName ?? "").trim().toLowerCase();
@@ -137,8 +140,9 @@ export async function listConnections(token: TokenRecord, db: postgres.Sql = sql
           WHEN r.expires_at <= ${now.toISOString()}::timestamptz THEN 'expired' ELSE 'authorized' END AS status,
         -- Only the hosted provider is derived here; callback URLs never leave the query.
         CASE WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(www\.)?(claude\.ai|claude\.com)/') THEN 'claude'
-          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(chatgpt\.com|chat\.openai\.com)/') THEN 'chatgpt'
-          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(x\.ai|grok\.com|www\.grok\.com)/') THEN 'grok'
+          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(www\.)?(chatgpt\.com|chat\.openai\.com)/') THEN 'chatgpt'
+          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(www\.)?(x\.ai|api\.x\.ai|grok\.com)/') THEN 'grok'
+          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.redirect_uris) AS u(value) WHERE u.value ~ '^https://(gemini\.google\.com|aistudio\.google\.com)/') THEN 'gemini'
           END AS client_host
       FROM oauth_refresh_tokens r
       LEFT JOIN org_members m ON m.org_id = r.org_id AND m.email = r.email

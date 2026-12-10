@@ -49,6 +49,8 @@ const { closeWriteCoordinator } = await import("../gateway/src/write-coordinatio
 const { canManageSignupInvites, issueSignupInvite, createSignupVerification } = await import("../gateway/src/signup-invites");
 const { ensureHostedSignupInvitesSchema } = await import("../gateway/src/signup-invites-schema");
 const { drainMailSeries, enrollMailSeries, loadSignupAdmission } = await import("../gateway/src/mail-series");
+const { upsertMcpProfile, upsertConnectionScope } = await import("../gateway/src/connection-scopes");
+const { createHandoffTrigger, publishHandoffEvent } = await import("../gateway/src/handoff-triggers");
 try {
   const marker = await admin`SELECT purpose FROM _engram_integration_sandbox WHERE id = 1`;
   equal(marker[0]?.purpose, "engram-disposable-integration-v1", "Only the marked integration sandbox may be upgraded");
@@ -83,6 +85,7 @@ try {
   await denied(() => sql`UPDATE engram_schema_state SET workspace_access_version = 1`, "Runtime cannot forge additive workspace-access readiness");
   await denied(() => sql`UPDATE engram_schema_state SET share_rule_expiry_version = 1`, "Runtime cannot forge additive share-rule-expiry readiness");
   await denied(() => sql`UPDATE engram_schema_state SET token_usage_version = 1`, "Runtime cannot forge additive token-usage readiness");
+  await denied(() => sql`UPDATE engram_schema_state SET cloud_interop_version = 1`, "Runtime cannot forge additive cloud-interop readiness");
   // The mail worker runs as this role. It may read but not lock operator rows.
   const noInvite = "00000000-0000-4000-8000-000000000000";
   await denied(() => sql`SELECT i.id FROM hosted_signup_invites i JOIN hosted_signup_operators op ON op.member_id = i.created_by_member_id WHERE i.id = ${noInvite} FOR SHARE OF i, op`, "Runtime cannot lock operator-only rows");
@@ -235,6 +238,21 @@ try {
   const inventory = await listConnections(inventoryOwner, sql);
   check(inventory.connections.some(connection => connection.kind === "token" && connection.name === "operator-agent" && connection.status === "authorized"), "Restricted gateway role can read its org-bound connection inventory under forced metadata RLS");
   equal(inventory.connections.find(connection => connection.name === "member-agent")?.status, "membership_removed", "Restricted inventory preserves exact membership revocation after removal and rejoining");
+
+  // Phase 1A Cloud Interop under restricted runtime role & forced RLS:
+  // profiles, live-editable connection scopes, durable handoff events, and hop-TTL <= 3 breaker.
+  const workProfile = await upsertMcpProfile({ orgId: a.id, slug: "work", label: "Business ChatGPT", accessMode: "read_write", spheres: ["work", "projects"], createdBy: "security-owner@example.test" }, sql);
+  equal(workProfile.slug, "work", "Restricted runtime persists /mcp/p/<profile> under forced RLS");
+  const liveScope = await upsertConnectionScope({ orgId: a.id, connectionId: `oauth:${"b".repeat(64)}`, profileSlug: "work", label: "Claude Mobile", accessMode: "read", spheres: ["work"], updatedBy: "security-owner@example.test" }, sql);
+  equal([liveScope.accessMode, liveScope.spheres], ["read", ["work"]], "Restricted runtime persists live-editable connection scopes");
+  let triggerHits = 0;
+  await createHandoffTrigger(a.id, { name: "Grok Bot Security Check", targetKind: "grok_bot", targetUrl: "https://hooks.grok-bot.example/security", enabled: true, eventKinds: ["handoff"], signalFilter: "ready_for:deploy", spheres: ["work"], maxHops: 3, rateLimitPerHour: 6 }, "security-owner@example.test", sql);
+  const fakeWebhook: typeof fetch = async () => { triggerHits++; return new Response("ok", { status: 200 }); };
+  const hop0 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "claude", signal: "ready_for:deploy", sphere: "work", summary: "Hop 0 real PG" }, { db: sql, fetch: fakeWebhook });
+  const hop1 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "grok-bot", signal: "ready_for:deploy", sphere: "work", parentEventId: hop0.event.id, summary: "Hop 1 real PG" }, { db: sql, fetch: fakeWebhook });
+  const hop2 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "chatgpt-dots", signal: "ready_for:deploy", sphere: "work", parentEventId: hop1.event.id, summary: "Hop 2 real PG" }, { db: sql, fetch: fakeWebhook });
+  const hop3 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "grok-bot", signal: "ready_for:deploy", sphere: "work", parentEventId: hop2.event.id, summary: "Hop 3 suppressed" }, { db: sql, fetch: fakeWebhook });
+  equal([triggerHits, hop3.event.hopCount, hop3.deliveries[0]?.status, hop3.deliveries[0]?.suppressedReason], [3, 3, "suppressed", "hop_ttl_exceeded"], "Real PostgreSQL enforces hop-TTL <= 3 loop-breaker under restricted runtime role");
 
   await admin`CREATE TABLE IF NOT EXISTS _engram_write_lock_probe (label text NOT NULL, group_id text NOT NULL, org_id int NOT NULL, phase text NOT NULL, at timestamptz NOT NULL DEFAULT clock_timestamp())`;
   await admin`TRUNCATE _engram_write_lock_probe`;

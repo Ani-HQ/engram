@@ -5,6 +5,7 @@ import { connectorBranding } from "../../shim/branding.js";
 import { sql } from "./db";
 import { localJwks, oauthSigningEnabled } from "./oauth-keys";
 import { oauthConnectionId } from "./connection-identity";
+import { loadConnectionScope, normalizeSpheres, validateProfileSlug } from "./connection-scopes";
 import { getOrg, memberInOrg, type OrgMember } from "./orgs";
 import { normalizeToken, type TokenRecord } from "./policies";
 
@@ -22,6 +23,9 @@ export interface JwtClaims {
   org_id?: number;
   membership_id?: number;
   connection_generation?: number;
+  profile?: string;
+  spheres?: string[];
+  connection_label?: string;
 }
 
 interface Jwk {
@@ -50,34 +54,61 @@ export function resourceHost(req: Request): string {
   return `${url.protocol}//${url.host}`;
 }
 
-export function canonicalResource(host: string): string {
-  return `${host.replace(/\/$/, "")}/mcp`;
+export function canonicalResource(host: string, profile?: string | null): string {
+  const base = host.replace(/\/$/, "");
+  const slug = profile ? validateProfileSlug(profile) : null;
+  return slug ? `${base}/mcp/p/${slug}` : `${base}/mcp`;
 }
 
-export function protectedResourceMetadata(host: string) {
+export function protectedResourceMetadata(host: string, profile?: string | null) {
   const branding = connectorBranding(host);
   const issuer = oauthIssuer(host);
+  const slug = profile ? validateProfileSlug(profile) : null;
   return {
-    resource: canonicalResource(host),
+    resource: canonicalResource(host, slug),
     authorization_servers: oauthEnabled() ? [issuer] : [],
-    scopes_supported: ["openid", "email", "offline_access", "memory:read", "memory:write"],
+    scopes_supported: ["openid", "email", "offline_access", "memory:read", "memory:write", "events:subscribe"],
     bearer_methods_supported: ["header"],
-    resource_name: branding.title,
+    resource_name: slug ? `${branding.title} (${slug})` : branding.title,
     resource_documentation: branding.websiteUrl,
     logo_uri: branding.icons[0].src,
   };
 }
 
+export function profileFromWellKnownPath(pathname: string): string | null {
+  for (const prefix of [
+    "/.well-known/oauth-protected-resource/mcp/p/",
+    "/.well-known/oauth-authorization-server/mcp/p/",
+    "/.well-known/openid-configuration/mcp/p/",
+  ]) {
+    if (pathname.startsWith(prefix)) {
+      const rest = pathname.slice(prefix.length);
+      if (!rest || rest.includes("/")) return null;
+      return validateProfileSlug(rest);
+    }
+  }
+  return null;
+}
+
 export function isProtectedResourcePath(pathname: string): boolean {
-  return pathname === "/.well-known/oauth-protected-resource"
-    || pathname === "/.well-known/oauth-protected-resource/mcp";
+  if (pathname === "/.well-known/oauth-protected-resource"
+    || pathname === "/.well-known/oauth-protected-resource/mcp") return true;
+  if (pathname.startsWith("/.well-known/oauth-protected-resource/mcp/p/")) {
+    return profileFromWellKnownPath(pathname) !== null;
+  }
+  return false;
 }
 
 export function isAuthorizationServerPath(pathname: string): boolean {
-  return pathname === "/.well-known/oauth-authorization-server"
+  if (pathname === "/.well-known/oauth-authorization-server"
     || pathname === "/.well-known/oauth-authorization-server/mcp"
     || pathname === "/.well-known/openid-configuration"
-    || pathname === "/.well-known/openid-configuration/mcp";
+    || pathname === "/.well-known/openid-configuration/mcp") return true;
+  if (pathname.startsWith("/.well-known/oauth-authorization-server/mcp/p/")
+    || pathname.startsWith("/.well-known/openid-configuration/mcp/p/")) {
+    return profileFromWellKnownPath(pathname) !== null;
+  }
+  return false;
 }
 
 export function jwksUrlFor(issuer: string): string {
@@ -97,27 +128,31 @@ export function corsHeaders(): HeadersInit {
 // default the authorization server grants, or every connector signs in read only.
 export const DEFAULT_CONNECTOR_SCOPE = "openid email offline_access memory:read memory:write";
 
-export function wwwAuthenticate(host: string, extra?: string): string {
-  const metadata = `${host.replace(/\/$/, "")}/.well-known/oauth-protected-resource`;
+export function wwwAuthenticate(host: string, extra?: string, profile?: string | null): string {
+  const slug = profile ? validateProfileSlug(profile) : null;
+  const base = host.replace(/\/$/, "");
+  const metadata = slug
+    ? `${base}/.well-known/oauth-protected-resource/mcp/p/${slug}`
+    : `${base}/.well-known/oauth-protected-resource`;
   const parts = [`Bearer resource_metadata="${metadata}"`, `scope="${DEFAULT_CONNECTOR_SCOPE}"`];
   if (extra) parts.push(extra);
   return parts.join(", ");
 }
 
-export function unauthorizedResponse(req: Request, message = "unauthorized", status = 401): Response {
+export function unauthorizedResponse(req: Request, message = "unauthorized", status = 401, profile?: string | null): Response {
   const host = resourceHost(req);
   return Response.json({ error: message }, {
     status,
-    headers: { "WWW-Authenticate": wwwAuthenticate(host) },
+    headers: { "WWW-Authenticate": wwwAuthenticate(host, undefined, profile) },
   });
 }
 
-export function insufficientScope(req: Request): Response {
+export function insufficientScope(req: Request, profile?: string | null): Response {
   const host = resourceHost(req);
   return Response.json({ error: "insufficient_scope" }, {
     status: 403,
     headers: {
-      "WWW-Authenticate": wwwAuthenticate(host, `error="insufficient_scope"`),
+      "WWW-Authenticate": wwwAuthenticate(host, `error="insufficient_scope"`, profile),
     },
   });
 }
@@ -201,12 +236,16 @@ export function resetJwksCache() {
   jwksCache = null;
 }
 
-export async function authenticateJwt(raw: string, audience: string): Promise<TokenRecord | null> {
+export async function authenticateJwt(raw: string, audience: string, profile?: string | null): Promise<TokenRecord | null> {
   if (!oauthEnabled()) return null;
-  const expectedAudience = config.oauth.audience || audience || (config.publicUrl ? canonicalResource(config.publicUrl) : "");
+  const slug = profile ? validateProfileSlug(profile) : null;
+  const baseAudience = config.oauth.audience || audience || (config.publicUrl ? canonicalResource(config.publicUrl) : "");
+  const expectedAudience = slug
+    ? (audience && audience.endsWith(`/mcp/p/${slug}`) ? audience : canonicalResource(baseAudience.replace(/\/mcp(?:\/p\/[^/]+)?\/?$/, ""), slug))
+    : baseAudience;
   if (!expectedAudience) return null;
   const jwks = await loadJwks();
-  const issuer = (config.oauth.issuer || config.publicUrl || audience.replace(/\/mcp\/?$/, "")).replace(/\/$/, "");
+  const issuer = (config.oauth.issuer || config.publicUrl || audience.replace(/\/mcp(?:\/p\/[^/]+)?\/?$/, "")).replace(/\/$/, "");
   if (!issuer) return null;
   const claims = await verifyJwt(raw, {
     issuer,
@@ -214,16 +253,35 @@ export async function authenticateJwt(raw: string, audience: string): Promise<To
     jwks,
   });
   if (!claims?.sub) return null;
+  const claimProfile = claims.profile ? validateProfileSlug(claims.profile) : null;
+  // A scoped profile JWT cannot be replayed against /mcp or a different profile,
+  // and a default /mcp JWT cannot authenticate a scoped /mcp/p/<profile> endpoint.
+  if (claimProfile !== slug) return null;
   const member = await oauthMemberForClaims(claims);
   if (!member || !await oauthConnectionForClaims(claims)) return null;
+  const clientId = typeof claims.client_id === "string" ? claims.client_id : typeof claims.azp === "string" ? claims.azp : null;
+  const connectionId = clientId ? oauthConnectionId(member.orgId, member.email, clientId, claimProfile) : undefined;
+  const livePolicy = connectionId ? await loadConnectionScope(member.orgId, connectionId) : null;
+  let scopes = typeof claims.scope === "string" ? claims.scope.split(/\s+/).filter(Boolean) : [];
+  let canWrite = true;
+  if (livePolicy?.accessMode === "read") {
+    scopes = [...new Set([...scopes.filter(s => s !== "memory:write"), "memory:read"])];
+    canWrite = false;
+  }
+  const spheres = livePolicy ? livePolicy.spheres : (Array.isArray(claims.spheres) && claims.spheres.length ? normalizeSpheres(claims.spheres) : undefined);
+  const connectionLabel = livePolicy?.label ?? (typeof claims.connection_label === "string" ? claims.connection_label : undefined);
   return normalizeToken({
     name: oauthActorName(claims),
     orgId: member.orgId,
     role: member.role,
-    canWrite: true,
+    canWrite,
     kind: "oauth",
     email: member.email,
-    scopes: typeof claims.scope === "string" ? claims.scope.split(/\s+/).filter(Boolean) : [],
+    scopes,
+    ...(claimProfile ? { profile: claimProfile } : {}),
+    ...(spheres ? { spheres } : {}),
+    ...(connectionId ? { connectionId } : {}),
+    ...(connectionLabel !== undefined ? { connectionLabel } : {}),
   });
 }
 
@@ -253,7 +311,8 @@ export async function oauthConnectionForClaims(claims: JwtClaims, db: postgres.S
   if (!email) return false;
   const clientId = typeof claims.client_id === "string" ? claims.client_id : typeof claims.azp === "string" ? claims.azp : null;
   if (!clientId) return false;
-  const rows = await db`SELECT generation, archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${orgId} AND connection_id = ${oauthConnectionId(orgId, email, clientId)}`;
+  const profile = claims.profile ? validateProfileSlug(claims.profile) : null;
+  const rows = await db`SELECT generation, archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${orgId} AND connection_id = ${oauthConnectionId(orgId, email, clientId, profile)}`;
   const generation = claims.connection_generation === undefined ? 0 : claims.connection_generation;
   return Number.isSafeInteger(generation) && generation >= 0 && generation === Number(rows[0]?.generation ?? 0) && !rows[0]?.archived_at && !rows[0]?.deleted_at;
 }
@@ -261,6 +320,8 @@ export async function oauthConnectionForClaims(claims: JwtClaims, db: postgres.S
 export function oauthActorName(claims: JwtClaims): string {
   const client = typeof claims.client_id === "string" ? claims.client_id
     : typeof claims.azp === "string" ? claims.azp : null;
+  const profile = claims.profile ? validateProfileSlug(claims.profile) : null;
+  if (client && profile) return `oauth:${encodeURIComponent(claims.sub ?? "")}:${encodeURIComponent(client)}:${encodeURIComponent(profile)}`;
   return client ? `oauth:${encodeURIComponent(claims.sub ?? "")}:${encodeURIComponent(client)}` : `oauth:${claims.sub}`;
 }
 

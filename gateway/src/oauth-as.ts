@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type postgres from "postgres";
 import { connectorBranding } from "../../shim/branding.js";
 import { authenticateSecret, createLoginInvite, createSession, type TokenRecord } from "./auth";
@@ -9,14 +9,30 @@ import { devLoginLinksAllowed, sendMail } from "./mail";
 import { renderEmail } from "./mail-templates";
 import { localJwks, oauthSigningEnabled, signJwt } from "./oauth-keys";
 import { lockConnection, oauthConnectionId } from "./connection-identity";
-import { canonicalResource, corsHeaders, oauthIssuer, resourceHost } from "./oauth";
-import { renderOAuthAuthorizePage } from "./oauth-view";
-import { acceptInvite, findMemberByEmail, getOrg, memberInOrg, normalizeEmail } from "./orgs";
+import {
+  cleanConnectionLabel,
+  getMcpProfile,
+  inferProviderHint,
+  loadConnectionScope,
+  normalizeAccessMode,
+  normalizeSpheres,
+  parseMcpPath,
+  upsertConnectionScope,
+  validateProfileSlug,
+  type AccessMode,
+} from "./connection-scopes";
+import { canonicalResource, corsHeaders, oauthActorName, oauthIssuer, resourceHost } from "./oauth";
+import { renderOAuthAuthorizePage, renderOAuthConsentPage, type OAuthConsentWorkspaceOption } from "./oauth-view";
+import { acceptInvite, findMemberByEmail, getOrg, listMemberships, memberInOrg, normalizeEmail } from "./orgs";
 import { isHuman } from "./policies";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const REFRESH_TTL_DAYS = 30;
 const REQUEST_TTL_MS = 15 * 60 * 1000;
+const CIMD_MAX_BYTES = 32_768;
+const CIMD_DEFAULT_TTL_MS = 10 * 60 * 1000;
+const CIMD_MAX_TTL_MS = 60 * 60 * 1000;
+const CIMD_CACHE_MAX = 128;
 
 const REDIRECT_HOSTS = new Set([
   "claude.ai",
@@ -24,11 +40,27 @@ const REDIRECT_HOSTS = new Set([
   "claude.com",
   "www.claude.com",
   "chatgpt.com",
+  "www.chatgpt.com",
   "chat.openai.com",
   "x.ai",
+  "api.x.ai",
   "grok.com",
   "www.grok.com",
+  "gemini.google.com",
+  "aistudio.google.com",
 ]);
+
+export interface ResolvedOAuthClient {
+  clientId: string;
+  redirectUris: string[];
+  clientName?: string | null;
+}
+
+const cimdCache = new Map<string, { client: ResolvedOAuthClient; expiresAt: number }>();
+
+export function resetCimdCache(): void {
+  cimdCache.clear();
+}
 
 export function pkceChallenge(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
@@ -68,9 +100,10 @@ export function authorizationServerMetadata(host: string) {
     grant_types_supported: ["authorization_code", "refresh_token"],
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
-    scopes_supported: ["openid", "email", "offline_access", "memory:read", "memory:write"],
+    scopes_supported: ["openid", "email", "offline_access", "memory:read", "memory:write", "events:subscribe"],
     token_endpoint_auth_methods_supported: ["none"],
     resource_indicator_parameter_supported: true,
+    client_id_metadata_document_supported: true,
   };
 }
 
@@ -110,7 +143,7 @@ async function registerClient(req: Request): Promise<Response> {
   const clientId = `oc_${randomBytes(16).toString("base64url")}`;
   await sql`
     INSERT INTO oauth_clients (client_id, redirect_uris, client_name)
-    VALUES (${clientId}, ${sql.json(redirectUris)}, ${text(body.client_name) ?? "connector"})`;
+    VALUES (${clientId}, ${sql.json(redirectUris)}, ${cleanConnectionLabel(body.client_name) ?? "connector"})`;
   return Response.json({
     client_id: clientId,
     redirect_uris: redirectUris,
@@ -121,11 +154,36 @@ async function registerClient(req: Request): Promise<Response> {
   }, { status: 201 });
 }
 
+export function extractProfileFromResource(resource: string): { profile: string | null; invalid: boolean } {
+  if (!resource) return { profile: null, invalid: false };
+  try {
+    const parsed = new URL(resource);
+    const mcp = parseMcpPath(parsed.pathname);
+    if (mcp.invalidProfile) return { profile: null, invalid: true };
+    return { profile: mcp.profile, invalid: false };
+  } catch {
+    return { profile: null, invalid: false };
+  }
+}
+
 async function authorize(req: Request, url: URL): Promise<Response> {
   if (!oauthSigningEnabled()) return new Response("OAuth is not configured.", { status: 503 });
   const params = req.method === "POST" ? await readBody(req) : Object.fromEntries(url.searchParams);
+  if (req.method === "POST" && text(params.consent_id)) {
+    return submitConsent(req, params);
+  }
   const parsed = parseAuthorize(params);
   if ("error" in parsed) return authorizeError(parsed);
+  const resourceProfile = extractProfileFromResource(parsed.resource);
+  if (resourceProfile.invalid) {
+    return authorizeError({
+      error: "invalid_target",
+      description: "resource profile slug is not valid",
+      redirectUri: parsed.redirectUri,
+      state: parsed.state,
+    });
+  }
+  parsed.profile = resourceProfile.profile;
   const client = await resolveClient(parsed.clientId);
   if (!client || !client.redirectUris.includes(parsed.redirectUri)) {
     return new Response("Unknown client or redirect.", { status: 400 });
@@ -136,7 +194,7 @@ async function authorize(req: Request, url: URL): Promise<Response> {
     return sendAuthorizeLink(req, parsed, email);
   }
   const session = await connectorSession(req);
-  if (session?.email) return completeAuthorize(req, parsed, session.email, session.orgId);
+  if (session?.email) return beginConsent(req, parsed, client, session);
   return authorizePage(parsed);
 }
 
@@ -149,7 +207,7 @@ async function sendAuthorizeLink(
   if (!member) return authorizePage(parsed, "No org for that email.");
   const rid = `oar_${randomBytes(16).toString("base64url")}`;
   await sql`
-    INSERT INTO oauth_requests (id, client_id, redirect_uri, state, code_challenge, resource, scope, email, expires_at)
+    INSERT INTO oauth_requests (id, client_id, redirect_uri, state, code_challenge, resource, scope, email, profile_slug, expires_at)
     VALUES (
       ${rid},
       ${parsed.clientId},
@@ -159,6 +217,7 @@ async function sendAuthorizeLink(
       ${parsed.resource},
       ${parsed.scope},
       ${email},
+      ${parsed.profile ?? null},
       ${new Date(Date.now() + REQUEST_TTL_MS)}
     )`;
   const invite = await createLoginInvite(email, resourceHost(req), rid);
@@ -199,26 +258,209 @@ async function continueAuthorize(req: Request, url: URL): Promise<Response> {
     role: accepted.member.role,
     email: accepted.member.email,
   });
-  const completed = await completeAuthorize(req, parsed, accepted.member.email, accepted.org.id);
-  completed.headers.append("Set-Cookie", serializeSessionCookie(session));
-  return completed;
+  const client = await resolveClient(parsed.clientId);
+  if (!client || !client.redirectUris.includes(parsed.redirectUri)) {
+    return new Response("Unknown client or redirect.", { status: 400 });
+  }
+  const consentPage = await beginConsent(req, parsed, client, {
+    name: accepted.member.email,
+    orgId: accepted.org.id,
+    role: accepted.member.role,
+    canWrite: true,
+    kind: "session",
+    email: accepted.member.email,
+    scopes: [],
+  });
+  consentPage.headers.append("Set-Cookie", serializeSessionCookie(session));
+  return consentPage;
+}
+
+async function loadConsentWorkspaces(email: string, defaultOrgId: number): Promise<OAuthConsentWorkspaceOption[]> {
+  try {
+    const memberships = await listMemberships(email);
+    if (memberships.length) {
+      return memberships.map(org => ({
+        id: org.id,
+        name: org.name,
+        kind: org.kind,
+        role: org.role,
+      }));
+    }
+  } catch { /* Fall back to single workspace lookup when running minimal mocks. */ }
+  const current = await getOrg(defaultOrgId);
+  return current
+    ? [{ id: current.id, name: current.name, kind: current.kind, role: "member" }]
+    : [{ id: defaultOrgId, name: "Workspace", kind: "personal", role: "member" }];
+}
+
+function isRequestedReadOnly(scope: string): boolean {
+  const scopes = scope.split(/\s+/).filter(Boolean);
+  return scopes.some(item => item.startsWith("memory:")) && !scopes.includes("memory:write");
+}
+
+function applyAccessModeToScope(requestedScope: string, accessMode: AccessMode): string {
+  const base = requestedScope.split(/\s+/).filter(Boolean);
+  const scopes = base.length ? base : ["openid", "email", "offline_access", "memory:read", "memory:write"];
+  if (accessMode === "read") {
+    const filtered = scopes.filter(item => item !== "memory:write");
+    if (!filtered.includes("memory:read")) filtered.push("memory:read");
+    return [...new Set(filtered)].join(" ");
+  }
+  return [...new Set(scopes)].join(" ");
+}
+
+async function beginConsent(
+  _req: Request,
+  parsed: AuthorizeParams,
+  client: ResolvedOAuthClient,
+  session: TokenRecord,
+  message = "",
+): Promise<Response> {
+  const email = session.email!;
+  const consentId = `oacn_${randomBytes(16).toString("base64url")}`;
+  const consentNonce = randomBytes(24).toString("base64url");
+  const profileSlug = parsed.profile ?? null;
+  await sql`
+    INSERT INTO oauth_requests (id, client_id, redirect_uri, state, code_challenge, resource, scope, email, profile_slug, consent_nonce, expires_at)
+    VALUES (
+      ${consentId},
+      ${parsed.clientId},
+      ${parsed.redirectUri},
+      ${parsed.state},
+      ${parsed.challenge},
+      ${parsed.resource},
+      ${parsed.scope},
+      ${email},
+      ${profileSlug},
+      ${sha256(consentNonce)},
+      ${new Date(Date.now() + REQUEST_TTL_MS)}
+    )`;
+
+  const workspaces = await loadConsentWorkspaces(email, session.orgId);
+  const selectedOrgId = workspaces.some(ws => ws.id === session.orgId) ? session.orgId : workspaces[0].id;
+  const providerInfo = inferProviderHint(parsed.redirectUri, client.clientName);
+  const existingProfile = profileSlug ? await getMcpProfile(selectedOrgId, profileSlug) : null;
+  const existingConnectionId = oauthConnectionId(selectedOrgId, email, parsed.clientId, profileSlug);
+  const existingScope = await loadConnectionScope(selectedOrgId, existingConnectionId);
+  const requestedReadOnly = isRequestedReadOnly(parsed.scope);
+  const defaultAccessMode: AccessMode = requestedReadOnly
+    ? "read"
+    : existingScope?.accessMode ?? existingProfile?.accessMode ?? "read_write";
+  const defaultSpheres = existingScope?.spheres ?? existingProfile?.spheres ?? ["all"];
+  const suggestedLabel = existingScope?.label
+    ?? existingProfile?.label
+    ?? (profileSlug ? `${providerInfo.suggestedLabel} (${profileSlug})` : providerInfo.suggestedLabel);
+
+  return renderOAuthConsentPage({
+    consentId,
+    consentNonce,
+    email,
+    clientName: client.clientName ?? null,
+    verifiedHost: providerInfo.verifiedHost,
+    provider: providerInfo.provider,
+    suggestedLabel,
+    profileSlug,
+    selectedOrgId,
+    workspaces,
+    requestedReadOnly,
+    defaultAccessMode,
+    defaultSpheres,
+    message,
+  });
+}
+
+function nonceMatches(expectedHash: string, candidate: string): boolean {
+  const actual = Buffer.from(sha256(candidate), "utf8");
+  const expected = Buffer.from(expectedHash, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+async function submitConsent(req: Request, params: Record<string, unknown>): Promise<Response> {
+  const session = await connectorSession(req);
+  if (!session?.email) return new Response("Sign in before approving a connection.", { status: 401 });
+  const consentId = text(params.consent_id);
+  const consentNonce = text(params.consent_nonce);
+  const decision = text(params.decision) ?? "approve";
+  if (!consentId || !consentNonce) return new Response("Invalid consent submission.", { status: 400 });
+
+  const claimed = await sql.begin(async tx => {
+    const rows = await tx`
+      SELECT * FROM oauth_requests
+      WHERE id = ${consentId} AND used_at IS NULL AND expires_at > now() AND consent_nonce IS NOT NULL
+      FOR UPDATE`;
+    if (rows.length !== 1) return null;
+    const row = rows[0];
+    if (String(row.email) !== session.email) return null;
+    if (!nonceMatches(String(row.consent_nonce), consentNonce)) return null;
+    await tx`UPDATE oauth_requests SET used_at = now(), approved_at = ${decision === "approve" ? new Date() : null} WHERE id = ${consentId}`;
+    return requestToParams(row);
+  });
+
+  if (!claimed) return new Response("That connection approval request expired or is not valid.", { status: 401 });
+
+  if (decision === "deny") {
+    return authorizeError({
+      error: "access_denied",
+      description: "Connection request was denied.",
+      redirectUri: claimed.redirectUri,
+      state: claimed.state,
+    });
+  }
+
+  const rawOrgId = Number(text(params.org_id) ?? session.orgId);
+  const chosenOrgId = Number.isSafeInteger(rawOrgId) && rawOrgId > 0 ? rawOrgId : session.orgId;
+  const member = await memberInOrg(chosenOrgId, session.email);
+  if (!member || !await getOrg(chosenOrgId)) {
+    return oauthError("invalid_grant", "workspace access is no longer available", 400);
+  }
+
+  const requestedReadOnly = isRequestedReadOnly(claimed.scope);
+  const accessMode: AccessMode = requestedReadOnly ? "read" : normalizeAccessMode(text(params.access_mode), "read_write");
+  const effectiveScope = applyAccessModeToScope(claimed.scope, accessMode);
+  const spheres = normalizeSpheres(params.spheres);
+  const connectionLabel = cleanConnectionLabel(text(params.connection_label));
+  const profileSlug = claimed.profile ?? null;
+  const connectionId = oauthConnectionId(chosenOrgId, session.email, claimed.clientId, profileSlug);
+
+  // Persist live-editable connection scope policy so the user can modify
+  // read-only mode, connection label, and compartments without re-authorizing.
+  try {
+    await upsertConnectionScope({
+      orgId: chosenOrgId,
+      connectionId,
+      profileSlug,
+      label: connectionLabel,
+      accessMode,
+      spheres,
+      updatedBy: session.email,
+    });
+  } catch { /* Minimal mock tests may not include connection_scopes. */ }
+
+  return completeAuthorize(req, { ...claimed, scope: effectiveScope }, session.email, chosenOrgId, {
+    connectionLabel,
+    spheres,
+  });
 }
 
 async function completeAuthorize(
-  req: Request,
+  _req: Request,
   parsed: AuthorizeParams,
   email: string,
   orgId: number,
+  options: { connectionLabel?: string | null; spheres?: string[] } = {},
 ): Promise<Response> {
   const member = await memberInOrg(orgId, email);
   if (!member || !await getOrg(orgId)) return oauthError("invalid_grant", "workspace access is no longer available", 400);
   const code = `oac_${randomBytes(24).toString("base64url")}`;
+  const profileSlug = parsed.profile ?? null;
+  const spheres = normalizeSpheres(options.spheres);
+  const connectionLabel = cleanConnectionLabel(options.connectionLabel);
   await sql.begin(async tx => {
-    const connectionId = oauthConnectionId(orgId, email, parsed.clientId);
+    const connectionId = oauthConnectionId(orgId, email, parsed.clientId, profileSlug);
     await lockConnection(tx as unknown as postgres.Sql, orgId, connectionId);
     const [state] = await tx`SELECT generation FROM connection_lifecycle WHERE org_id = ${orgId} AND connection_id = ${connectionId}`;
     await tx`
-    INSERT INTO oauth_codes (sha256_hash, client_id, email, org_id, membership_id, redirect_uri, code_challenge, resource, scope, expires_at, connection_generation)
+    INSERT INTO oauth_codes (sha256_hash, client_id, email, org_id, membership_id, redirect_uri, code_challenge, resource, scope, expires_at, connection_generation, profile_slug, connection_label, spheres)
     VALUES (
       ${sha256(code)},
       ${parsed.clientId},
@@ -230,7 +472,10 @@ async function completeAuthorize(
       ${parsed.resource},
       ${parsed.scope},
       ${new Date(Date.now() + CODE_TTL_MS)},
-      ${Number(state?.generation ?? 0)}
+      ${Number(state?.generation ?? 0)},
+      ${profileSlug},
+      ${connectionLabel},
+      ${sql.json(spheres)}
     )`;
   });
   const target = new URL(parsed.redirectUri);
@@ -276,21 +521,29 @@ async function issueToken(req: Request): Promise<Response> {
     resource: String(row.resource),
     scope: String(row.scope ?? ""),
     generation: Number(row.connection_generation ?? 0),
-  });
+    profileSlug: row.profile_slug ? validateProfileSlug(row.profile_slug) : null,
+    connectionLabel: row.connection_label ? String(row.connection_label) : null,
+    spheres: row.spheres ? normalizeSpheres(row.spheres) : undefined,
+  }, true);
 }
 
 async function refreshAccess(req: Request, body: Record<string, unknown>): Promise<Response> {
   const raw = text(body.refresh_token);
   const clientId = text(body.client_id);
   if (!raw || !clientId) return oauthError("invalid_request", "refresh_token and client_id are required", 400);
+  const refreshHash = sha256(raw);
+  // Look up even already-rotated rows so replay of a rotated refresh token
+  // triggers immediate family revocation rather than a silent 400.
   const rows = await sql`
     SELECT * FROM oauth_refresh_tokens
-    WHERE sha256_hash = ${sha256(raw)}
-      AND client_id = ${clientId}
-      AND revoked_at IS NULL
-      AND expires_at > now()`;
+    WHERE sha256_hash = ${refreshHash}
+      AND client_id = ${clientId}`;
   if (!rows.length) return oauthError("invalid_grant", "refresh token is invalid", 400);
   const row = rows[0];
+  const profileSlug = row.profile_slug ? validateProfileSlug(row.profile_slug) : null;
+  if (row.revoked_at && !row.replaced_by_hash) {
+    return oauthError("invalid_grant", "refresh token is invalid", 400);
+  }
   return mintedTokens(req, {
     clientId,
     email: String(row.email),
@@ -298,14 +551,29 @@ async function refreshAccess(req: Request, body: Record<string, unknown>): Promi
     membershipId: Number(row.membership_id),
     resource: String(row.resource),
     scope: String(row.scope ?? ""),
-    refreshHash: sha256(raw),
+    refreshHash,
+    familyId: row.family_id ? String(row.family_id) : null,
+    profileSlug,
   }, false);
 }
 
 async function mintedTokens(
   req: Request,
-  input: { clientId: string; email: string; orgId: number; membershipId: number; resource: string; scope: string; generation?: number; refreshHash?: string },
-  issueRefresh = true,
+  input: {
+    clientId: string;
+    email: string;
+    orgId: number;
+    membershipId: number;
+    resource: string;
+    scope: string;
+    generation?: number;
+    refreshHash?: string;
+    familyId?: string | null;
+    profileSlug?: string | null;
+    connectionLabel?: string | null;
+    spheres?: string[];
+  },
+  initialExchange = true,
 ): Promise<Response> {
   // Keep codes, refresh credentials and access JWTs bound to the exact live
   // membership. Even a refresh selected just before removal cannot mint access
@@ -314,59 +582,124 @@ async function mintedTokens(
     return oauthError("invalid_grant", "workspace access is no longer available", 400);
   }
   return sql.begin(async tx => {
-  const member = await memberInOrg(input.orgId, input.email, tx as unknown as postgres.Sql);
-  if (!member || member.id !== input.membershipId || !await getOrg(input.orgId, tx as unknown as postgres.Sql)) {
-    return oauthError("invalid_grant", "workspace access is no longer available", 400);
-  }
-  const connectionId = oauthConnectionId(input.orgId, input.email, input.clientId);
-  await lockConnection(tx as unknown as postgres.Sql, input.orgId, connectionId);
-  const [state] = await tx`SELECT generation, archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${input.orgId} AND connection_id = ${connectionId}`;
-  const generation = Number(state?.generation ?? 0);
-  if (issueRefresh) {
-    if (input.generation !== generation) return oauthError("invalid_grant", "connection authorization changed; connect again", 400);
-    // A fresh authorization, completed after the last revocation, creates a
-    // visible connection again. Restoring an archived row never does this.
-    await tx`UPDATE connection_lifecycle SET archived_at = NULL, deleted_at = NULL WHERE org_id = ${input.orgId} AND connection_id = ${connectionId}`;
-  } else {
-    const rows = await tx`SELECT id FROM oauth_refresh_tokens WHERE org_id = ${input.orgId} AND email = ${input.email} AND client_id = ${input.clientId}
-      AND sha256_hash = ${input.refreshHash!} AND membership_id = ${member.id} AND revoked_at IS NULL AND expires_at > now()`;
-    if (!rows.length || state?.archived_at || state?.deleted_at) return oauthError("invalid_grant", "refresh token is invalid", 400);
-  }
-  const host = resourceHost(req);
-  const issuer = oauthIssuer(host);
-  const audience = input.resource || canonicalResource(host);
-  const access = signJwt({
-    sub: input.email,
-    email: input.email,
-    org_id: input.orgId,
-    membership_id: member.id,
-    client_id: input.clientId,
-    connection_generation: generation,
-    scope: input.scope || "openid email offline_access memory:read memory:write",
-  }, { issuer, audience });
-  const payload: Record<string, unknown> = {
-    access_token: access,
-    token_type: "Bearer",
-    expires_in: 3600,
-    scope: input.scope || "openid email offline_access memory:read memory:write",
-  };
-  if (issueRefresh) {
-    const refresh = `orf_${randomBytes(24).toString("base64url")}`;
+    const db = tx as unknown as postgres.Sql;
+    const member = await memberInOrg(input.orgId, input.email, db);
+    if (!member || member.id !== input.membershipId || !await getOrg(input.orgId, db)) {
+      return oauthError("invalid_grant", "workspace access is no longer available", 400);
+    }
+    const profileSlug = input.profileSlug ? validateProfileSlug(input.profileSlug) : null;
+    const connectionId = oauthConnectionId(input.orgId, input.email, input.clientId, profileSlug);
+    await lockConnection(db, input.orgId, connectionId);
+    const [state] = await tx`SELECT generation, archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${input.orgId} AND connection_id = ${connectionId}`;
+    const generation = Number(state?.generation ?? 0);
+    let familyId = input.familyId || `rf_${randomBytes(16).toString("base64url")}`;
+    const nextRefresh = `orf_${randomBytes(24).toString("base64url")}`;
+    const nextRefreshHash = sha256(nextRefresh);
+
+    if (initialExchange) {
+      if (input.generation !== generation) return oauthError("invalid_grant", "connection authorization changed; connect again", 400);
+      // A fresh authorization, completed after the last revocation, creates a
+      // visible connection again. Restoring an archived row never does this.
+      await tx`UPDATE connection_lifecycle SET archived_at = NULL, deleted_at = NULL WHERE org_id = ${input.orgId} AND connection_id = ${connectionId}`;
+    } else {
+      const rows = await tx`
+        SELECT id, revoked_at, replaced_by_hash, expires_at, family_id
+        FROM oauth_refresh_tokens
+        WHERE org_id = ${input.orgId} AND email = ${input.email} AND client_id = ${input.clientId}
+          AND sha256_hash = ${input.refreshHash!} AND membership_id = ${member.id}`;
+      const current = rows[0];
+      if (!current || state?.archived_at || state?.deleted_at) {
+        return oauthError("invalid_grant", "refresh token is invalid", 400);
+      }
+      if (current.revoked_at) {
+        if (current.replaced_by_hash) {
+          // OAuth 2.1 refresh-token replay defense: revoke the entire family
+          // and advance connection generation so compromised access JWTs also fail.
+          await tx`
+            UPDATE oauth_refresh_tokens SET revoked_at = now()
+            WHERE org_id = ${input.orgId} AND email = ${input.email} AND client_id = ${input.clientId}
+              AND coalesce(profile_slug, '') = ${profileSlug ?? ""}
+              AND revoked_at IS NULL`;
+          await tx`
+            INSERT INTO connection_lifecycle (org_id, connection_id, kind, email, client_id, profile_slug, generation)
+            VALUES (${input.orgId}, ${connectionId}, 'oauth', ${input.email}, ${input.clientId}, ${profileSlug}, 1)
+            ON CONFLICT (org_id, connection_id) DO UPDATE SET generation = connection_lifecycle.generation + 1`;
+        }
+        return oauthError("invalid_grant", "refresh token is invalid", 400);
+      }
+      if (current.expires_at && new Date(current.expires_at).getTime() <= Date.now()) {
+        return oauthError("invalid_grant", "refresh token is invalid", 400);
+      }
+      if (current.family_id) familyId = String(current.family_id);
+      const rotated = await tx`
+        UPDATE oauth_refresh_tokens
+        SET revoked_at = now(), replaced_by_hash = ${nextRefreshHash}
+        WHERE id = ${current.id} AND revoked_at IS NULL
+        RETURNING id`;
+      if (!rotated.length) return oauthError("invalid_grant", "refresh token is invalid", 400);
+    }
+
+    const host = resourceHost(req);
+    const issuer = oauthIssuer(host);
+    const audience = input.resource || canonicalResource(host, profileSlug);
+    const livePolicy = await loadConnectionScope(input.orgId, connectionId, db);
+    const baseScope = input.scope || "openid email offline_access memory:read memory:write";
+    const effectiveScope = livePolicy ? applyAccessModeToScope(baseScope, livePolicy.accessMode) : baseScope;
+    const effectiveSpheres = livePolicy?.spheres ?? input.spheres;
+    const effectiveLabel = livePolicy?.label ?? input.connectionLabel ?? undefined;
+
+    const jwtClaims: Record<string, unknown> = {
+      sub: input.email,
+      email: input.email,
+      org_id: input.orgId,
+      membership_id: member.id,
+      client_id: input.clientId,
+      connection_generation: generation,
+      scope: effectiveScope,
+    };
+    if (profileSlug) jwtClaims.profile = profileSlug;
+    if (effectiveSpheres && !(effectiveSpheres.length === 1 && effectiveSpheres[0] === "all")) {
+      jwtClaims.spheres = effectiveSpheres;
+    }
+    if (effectiveLabel) jwtClaims.connection_label = effectiveLabel;
+
+    const access = signJwt(jwtClaims, { issuer, audience });
     await tx`
-      INSERT INTO oauth_refresh_tokens (sha256_hash, client_id, email, org_id, membership_id, resource, scope, expires_at)
+      INSERT INTO oauth_refresh_tokens (sha256_hash, client_id, email, org_id, membership_id, resource, scope, expires_at, profile_slug, family_id)
       VALUES (
-        ${sha256(refresh)},
+        ${nextRefreshHash},
         ${input.clientId},
         ${input.email},
         ${input.orgId},
         ${member.id},
         ${audience},
-        ${String(payload.scope)},
-        ${new Date(Date.now() + REFRESH_TTL_DAYS * 86_400_000)}
+        ${effectiveScope},
+        ${new Date(Date.now() + REFRESH_TTL_DAYS * 86_400_000)},
+        ${profileSlug},
+        ${familyId}
       )`;
-    payload.refresh_token = refresh;
-  }
-  return Response.json(payload);
+
+    // Best-effort owner display name sync when a user explicitly named this
+    // connection during consent and no locked owner name already exists.
+    if (initialExchange && effectiveLabel) {
+      const actorName = oauthActorName({ sub: input.email, client_id: input.clientId, ...(profileSlug ? { profile: profileSlug } : {}) });
+      try {
+        await tx`
+          INSERT INTO agent_identities (org_id, actor_kind, actor_name, owner_name)
+          VALUES (${input.orgId}, 'oauth', ${actorName}, ${effectiveLabel})
+          ON CONFLICT (org_id, actor_kind, actor_name) DO UPDATE SET
+            owner_name = CASE WHEN agent_identities.locked THEN agent_identities.owner_name ELSE EXCLUDED.owner_name END,
+            updated_at = now()`;
+      } catch { /* Minimal mock fixtures may not include agent_identities. */ }
+    }
+
+    return Response.json({
+      access_token: access,
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: effectiveScope,
+      refresh_token: nextRefresh,
+    });
   });
 }
 
@@ -377,6 +710,7 @@ interface AuthorizeParams {
   state: string;
   resource: string;
   scope: string;
+  profile?: string | null;
 }
 
 function parseAuthorize(params: Record<string, unknown>): AuthorizeParams | { error: string; description: string; redirectUri?: string; state?: string } {
@@ -406,35 +740,83 @@ function requestToParams(row: any): AuthorizeParams {
     state: row.state ? String(row.state) : "",
     resource: row.resource ? String(row.resource) : "",
     scope: row.scope ? String(row.scope) : "",
+    profile: row.profile_slug ? validateProfileSlug(row.profile_slug) : null,
   };
 }
 
-async function resolveClient(clientId: string): Promise<{ clientId: string; redirectUris: string[] } | null> {
+async function resolveClient(clientId: string): Promise<ResolvedOAuthClient | null> {
   const rows = await sql`SELECT * FROM oauth_clients WHERE client_id = ${clientId}`;
   if (rows[0]) {
-    return { clientId, redirectUris: stringList(rows[0].redirect_uris) };
+    return {
+      clientId,
+      redirectUris: stringList(rows[0].redirect_uris),
+      clientName: rows[0].client_name ? String(rows[0].client_name) : null,
+    };
   }
   if (clientId.startsWith("https://")) return fetchCimd(clientId);
   return null;
 }
 
-export async function fetchCimd(clientId: string, fetchImpl: typeof fetch = fetch): Promise<{ clientId: string; redirectUris: string[] } | null> {
+function parseCacheTtlMs(cacheControl: string | null): number {
+  if (!cacheControl) return CIMD_DEFAULT_TTL_MS;
+  if (/\bno-store\b/i.test(cacheControl)) return 0;
+  const maxAge = /\bmax-age=(\d+)\b/i.exec(cacheControl);
+  if (!maxAge) return CIMD_DEFAULT_TTL_MS;
+  const seconds = Number(maxAge[1]);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.min(CIMD_MAX_TTL_MS, seconds * 1000);
+}
+
+export async function fetchCimd(clientId: string, fetchImpl: typeof fetch = fetch): Promise<ResolvedOAuthClient | null> {
   let url: URL;
   try {
     url = new URL(clientId);
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" || url.username || url.password) return null;
+  if (url.protocol !== "https:" || url.username || url.password || url.hash) return null;
+  if (url.pathname.length <= 1 || clientId.includes("/../") || clientId.endsWith("/..") || clientId.includes("/./") || url.href !== clientId) return null;
   if (!REDIRECT_HOSTS.has(url.hostname)) return null;
+
+  const useCache = fetchImpl === fetch;
+  if (useCache) {
+    const cached = cimdCache.get(clientId);
+    if (cached && cached.expiresAt > Date.now()) return cached.client;
+    if (cached) cimdCache.delete(clientId);
+  }
+
   try {
-    const res = await fetchImpl(clientId, { redirect: "error", signal: AbortSignal.timeout(5000) });
+    const res = await fetchImpl(clientId, {
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { Accept: "application/json" },
+    });
     if (!res.ok) return null;
-    const body = await res.json() as Record<string, unknown>;
-    if (typeof body.client_id === "string" && body.client_id !== clientId) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength === 0 || bytes.byteLength > CIMD_MAX_BYTES) return null;
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<string, unknown>;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    // MCP 2026-07-28 CIMD requires the metadata document's client_id to match the URL exactly.
+    if (body.client_id !== clientId) return null;
+    if (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") return null;
     const redirectUris = stringList(body.redirect_uris);
     if (!redirectUris.length || redirectUris.some(uri => !redirectAllowed(uri))) return null;
-    return { clientId, redirectUris };
+    const client: ResolvedOAuthClient = {
+      clientId,
+      redirectUris,
+      clientName: cleanConnectionLabel(body.client_name),
+    };
+    if (useCache) {
+      const ttlMs = parseCacheTtlMs(res.headers.get("cache-control"));
+      if (ttlMs > 0) {
+        if (cimdCache.size >= CIMD_CACHE_MAX) {
+          const oldest = cimdCache.keys().next().value;
+          if (oldest) cimdCache.delete(oldest);
+        }
+        cimdCache.set(clientId, { client, expiresAt: Date.now() + ttlMs });
+      }
+    }
+    return client;
   } catch {
     return null;
   }
@@ -471,7 +853,16 @@ async function readBody(req: Request): Promise<Record<string, unknown>> {
   const type = req.headers.get("content-type") ?? "";
   if (type.includes("application/x-www-form-urlencoded")) {
     const textBody = await req.text();
-    return Object.fromEntries(new URLSearchParams(textBody));
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of new URLSearchParams(textBody).entries()) {
+      if (Object.hasOwn(out, key)) {
+        const existing = out[key];
+        out[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
+      } else {
+        out[key] = value;
+      }
+    }
+    return out;
   }
   try {
     const json = await req.json();

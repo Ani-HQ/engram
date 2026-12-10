@@ -15,7 +15,7 @@ delete process.env.ENGRAM_OAUTH_AUDIENCE;
 
 let member: { id: number; org_id: number; email: string; role: string } | null = { id: 41, org_id: 7, email: "ada@example.com", role: "member" };
 let afterRefreshRead: (() => void) | undefined;
-const codes: any[] = [], refreshes: any[] = [];
+const codes: any[] = [], refreshes: any[] = [], requests: any[] = [], scopes: any[] = [];
 let nextId = 1, checks = 0;
 let lifecycle: any = null;
 function equal(actual: unknown, expected: unknown, message: string) { assert.deepEqual(actual, expected, message); checks++; }
@@ -39,6 +39,19 @@ const fixtureSql = (async (parts: TemplateStringsArray, ...values: unknown[]) =>
   if (statement.includes("FROM org_members")) return values[0]===7&&values[1]==="owner@example.com"?[{id:99,org_id:7,email:"owner@example.com",role:"owner"}]:member && values[0] === 7 && values[1] === member.email ? [{ ...member }] : [];
   if (statement.includes("FROM orgs")) return values[0] === 7 ? [org] : [];
   if (statement.includes("FROM oauth_clients")) return [{ client_id: "oc_fixture", redirect_uris: ["http://localhost:7777/cb"] }];
+  if (statement.includes("INSERT INTO oauth_requests")) return insert(statement, values, requests);
+  if (statement.includes("SELECT * FROM oauth_requests")) return requests.filter(row => row.id === values[0] && !row.used_at && row.consent_nonce).map(row => ({ ...row }));
+  if (statement.includes("UPDATE oauth_requests SET used_at")) { const row = requests.find(r => r.id === values[1] || r.id === values[0]); if (row) row.used_at = new Date(); return []; }
+  if (statement.includes("FROM connection_scopes")) return scopes.filter(row => row.org_id === values[0] && row.connection_id === values[1]).map(row => ({ ...row }));
+  if (statement.includes("INSERT INTO connection_scopes")) {
+    const existing = scopes.findIndex(r => r.org_id === values[0] && r.connection_id === values[1]);
+    const row = { org_id: values[0], connection_id: values[1], profile_slug: values[2], label: values[3], access_mode: values[4], spheres: values[5], updated_by: values[6], updated_at: new Date() };
+    if (existing >= 0) scopes[existing] = row; else scopes.push(row);
+    return [row];
+  }
+  if (statement.includes("FROM mcp_profiles")) return [];
+  if (statement.includes("INSERT INTO agent_identities")) return [];
+  if (statement.includes("JOIN orgs o ON o.id = m.org_id")) return member ? [{ ...org, role: member.role }] : [];
   if (statement.includes("INSERT INTO oauth_codes")) return insert(statement, values, codes);
   if (statement.includes("INSERT INTO oauth_refresh_tokens")) return insert(statement, values, refreshes);
   if (statement.includes("SELECT * FROM oauth_codes")) return codes.filter(row => row.sha256_hash === values[0] && !row.used_at).map(row => ({ ...row }));
@@ -49,10 +62,16 @@ const fixtureSql = (async (parts: TemplateStringsArray, ...values: unknown[]) =>
     row.used_at = new Date(); return [{ id: row.id }];
   }
   if (statement.includes("SELECT DISTINCT email, client_id FROM oauth_refresh_tokens")) return refreshes.map(row=>({email:row.email,client_id:row.client_id}));
+  if (statement.includes("SET revoked_at = now(), replaced_by_hash =")) {
+    const row = refreshes.find(r => r.id === values[1] && !r.revoked_at);
+    if (!row) return [];
+    row.revoked_at = new Date(); row.replaced_by_hash = values[0]; return [{ id: row.id }];
+  }
   if (statement.includes("UPDATE oauth_refresh_tokens")) { for(const row of refreshes)if(row.org_id===values[0]&&row.email===values[1]&&row.client_id===values[2])row.revoked_at=new Date();return []; }
+  if (statement.includes("SELECT id, revoked_at, replaced_by_hash")) return refreshes.filter(row => row.org_id === values[0] && row.email === values[1] && row.client_id === values[2] && row.sha256_hash === values[3] && row.membership_id === values[4]).map(row => ({ ...row }));
   if (statement.includes("SELECT id FROM oauth_refresh_tokens")) return refreshes.filter(row => row.org_id === values[0] && row.email === values[1] && row.client_id === values[2] && row.sha256_hash === values[3] && row.membership_id === values[4] && !row.revoked_at);
   if (statement.includes("FROM oauth_refresh_tokens")) {
-    const rows = refreshes.filter(row => row.sha256_hash === values[0] && row.client_id === values[1] && !row.revoked_at).map(row => ({ ...row }));
+    const rows = refreshes.filter(row => row.sha256_hash === values[0] && row.client_id === values[1]).map(row => ({ ...row }));
     afterRefreshRead?.(); afterRefreshRead = undefined;
     return rows;
   }
@@ -74,8 +93,19 @@ const issuer = "https://engram.example", audience = `${issuer}/mcp`, verifier = 
 async function authorize(): Promise<string> {
   const url = new URL(`${issuer}/oauth/authorize`);
   for (const [key, value] of Object.entries({ client_id: "oc_fixture", redirect_uri: "http://localhost:7777/cb", code_challenge: pkceChallenge(verifier), resource: audience, scope: "memory:read" })) url.searchParams.set(key, value);
-  const response = await handleOauth(new Request(url, { headers: { cookie: "engram_session=ens_fixture" } }), url);
-  equal(response?.status, 302, "Live member can authorize a connector");
+  const prompt = await handleOauth(new Request(url, { headers: { cookie: "engram_session=ens_fixture" } }), url);
+  equal(prompt?.status, 200, "Signed-in GET /oauth/authorize renders explicit consent instead of silently issuing a code");
+  const html = await prompt!.text();
+  const consentId = /name="consent_id" value="([^"]+)"/.exec(html)?.[1];
+  const consentNonce = /name="consent_nonce" value="([^"]+)"/.exec(html)?.[1];
+  assert.ok(consentId && consentNonce, "Consent page renders CSRF-bound consent fields");
+  const approveUrl = new URL(`${issuer}/oauth/authorize`);
+  const response = await handleOauth(new Request(approveUrl, {
+    method: "POST",
+    headers: { cookie: "engram_session=ens_fixture", "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ consent_id: consentId!, consent_nonce: consentNonce!, decision: "approve", org_id: "7", access_mode: "read", spheres: "all" }).toString(),
+  }), approveUrl);
+  equal(response?.status, 302, "Live member can approve a connector via explicit POST consent");
   return new URL(response!.headers.get("location")!).searchParams.get("code")!;
 }
 async function exchange(code: string) {
@@ -97,6 +127,7 @@ equal(refreshes[0].membership_id, 41, "Refresh credential persists the same memb
 equal((await authenticateJwt(first.body.access_token, audience))?.orgId, 7, "Issued access token authenticates in its original workspace");
 const renewed = await refresh(first.body.refresh_token);
 equal(renewed.status, 200, "An unchanged live membership can refresh");
+equal(Boolean(renewed.body.refresh_token && renewed.body.refresh_token !== first.body.refresh_token), true, "Refresh rotates to a new refresh token");
 equal(decodeJwt(renewed.body.access_token)?.payload.membership_id, 41, "Refreshed access JWT retains exact membership binding");
 const pendingCode = await authorize();
 member = null;
@@ -104,9 +135,9 @@ equal(await authenticateJwt(first.body.access_token, audience), null, "Removal i
 member = { id: 42, org_id: 7, email: "ada@example.com", role: "member" };
 equal(await authenticateJwt(first.body.access_token, audience), null, "Rejoining with the same email does not reactivate the access JWT");
 equal((await exchange(pendingCode)).status, 400, "A pre-removal authorization code cannot authorize a replacement membership");
-// Keep the row unrevoked deliberately: the exact-member check is independent
-// of removal's persistent revocation and catches a selected-in-flight refresh.
-equal((await refresh(first.body.refresh_token)).status, 400, "An old refresh cannot mint access for a replacement membership");
+// Keep the rotated row unrevoked deliberately: the exact-member check is
+// independent of removal's persistent revocation and catches a selected-in-flight refresh.
+equal((await refresh(renewed.body.refresh_token)).status, 400, "An old refresh cannot mint access for a replacement membership");
 const unbound = signJwt({ sub: member.email, email: member.email, org_id: 7 }, { issuer, audience });
 equal(await authenticateJwt(unbound, audience), null, "Legacy unbound access JWT fails closed");
 const oldRefresh = "orf_unbound_fixture";

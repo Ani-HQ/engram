@@ -7,6 +7,8 @@ import { canDelete, canUseTool, DEFAULT_POLICIES, hasOauthScope, isHuman, normal
 import { redactSecrets } from "./redact";
 import { parseReportedSource } from "./agent-source";
 import { judgeFreshness, judgeTaskMatches, type StaleDecision } from "./continuation-jev";
+import { inferSphereForSlug } from "./connection-scopes";
+import { publishHandoffEvent, type HandoffEventKind } from "./handoff-triggers";
 import { handoffPickUp } from "../../shim/instructions.js";
 
 // Continuation keeps one compact, attributed task record that another agent can
@@ -213,9 +215,11 @@ export interface CheckpointInput {
   harness: string | null;
   repo?: string;
   branch?: string;
+  signal?: string;
+  parentEventId?: string;
 }
 
-const CHECKPOINT_FIELDS = ["requestId", "taskId", "expectedParent", "lineage", "title", "project", "trigger", "record", "runId", "harness", "repo", "branch"];
+const CHECKPOINT_FIELDS = ["requestId", "taskId", "expectedParent", "lineage", "title", "project", "trigger", "record", "runId", "harness", "repo", "branch", "signal", "parentEventId"];
 
 export function parseCheckpointInput(raw: unknown): CheckpointInput {
   const input = object(raw, "checkpoint_task arguments");
@@ -233,6 +237,9 @@ export function parseCheckpointInput(raw: unknown): CheckpointInput {
   const title = text(input.title, "title", 120, !task);
   const project = text(input.project, "project", 200), repo = text(input.repo, "repo", 200), branch = text(input.branch, "branch", 200);
   const runId = opaqueId(input.runId, "runId");
+  const signal = text(input.signal, "signal", 64);
+  if (signal && !/^[a-z0-9][a-z0-9:._-]{0,63}$/i.test(signal)) throw new ContinuationError("signal must be 1–64 letters, numbers, colons, dots, underscores or hyphens");
+  const parentEventId = opaqueId(input.parentEventId, "parentEventId");
   return {
     requestId: opaqueId(input.requestId, "requestId", true)!,
     ...(task ? { taskId: task, expectedParent: parent } : {}),
@@ -245,6 +252,8 @@ export function parseCheckpointInput(raw: unknown): CheckpointInput {
     harness: source.harness,
     ...(repo ? { repo } : {}),
     ...(branch ? { branch } : {}),
+    ...(signal ? { signal: signal.toLowerCase() } : {}),
+    ...(parentEventId ? { parentEventId } : {}),
   };
 }
 
@@ -459,7 +468,34 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
       ok: true, taskId: task.id, checkpointId: id, lineage: input.lineage, revision, savedAt: iso(checkpoint.created_at),
       created, unchanged: false, ...(closing ? { closed: true } : {}),
     }, input.title ?? task.title);
-  }) as Promise<CheckpointReceipt>);
+  }) as Promise<CheckpointReceipt>).then(receipt => {
+    if (!receipt.duplicate && (input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" || input.trigger === "milestone" || input.signal)) {
+      const eventKind: HandoffEventKind = input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" ? input.trigger : "checkpoint";
+      const sphere = input.project ? inferSphereForSlug(`projects/${input.project}`) : "all";
+      void publishHandoffEvent({
+        orgId: actor.orgId,
+        kind: eventKind,
+        taskId: receipt.taskId,
+        checkpointId: receipt.checkpointId,
+        lineage: receipt.lineage,
+        actor: actor.name,
+        signal: input.signal ?? (input.trigger === "handoff" ? "ready_for:pickup" : null),
+        sphere,
+        parentEventId: input.parentEventId ?? null,
+        summary: input.record.next || input.record.objective,
+        payload: {
+          title: input.title ?? null,
+          project: input.project ?? null,
+          trigger: input.trigger,
+          revision: receipt.revision,
+          harness: input.harness,
+          repo: input.repo ?? null,
+          branch: input.branch ?? null,
+        },
+      }).catch(() => {});
+    }
+    return receipt;
+  });
 }
 
 // ----- find_tasks ---------------------------------------------------------

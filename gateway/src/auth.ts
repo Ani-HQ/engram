@@ -16,19 +16,20 @@ const SESSION_TTL_DAYS = 14;
 export async function authenticate(
   authHeader: string | null,
   audience?: string,
+  profile?: string | null,
 ): Promise<TokenRecord | null> {
   const m = authHeader?.match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
-  return authenticateSecret(m[1].trim(), audience);
+  return authenticateSecret(m[1].trim(), audience, profile);
 }
 
-export async function authenticateSecret(raw: string, audience?: string): Promise<TokenRecord | null> {
+export async function authenticateSecret(raw: string, audience?: string, profile?: string | null): Promise<TokenRecord | null> {
   // Snapshot credentials are deliberately unusable as workspace credentials,
   // even if a hash were accidentally inserted into the ordinary token table.
   if (!raw || raw.startsWith("egs_")) return null;
   if (isJwt(raw)) {
     try {
-      return await authenticateJwt(raw, audience ?? "");
+      return await authenticateJwt(raw, audience ?? "", profile);
     } catch (e) {
       console.error("[auth] jwt failed:", failureCode(e));
       return null;
@@ -106,9 +107,9 @@ async function lookupSession(hash: string, db: postgres.Sql): Promise<TokenRecor
   }
 }
 
-export async function authenticateRequest(req: Request): Promise<TokenRecord | null> {
+export async function authenticateRequest(req: Request, profile?: string | null): Promise<TokenRecord | null> {
   const host = resourceHost(req);
-  return authenticate(req.headers.get("authorization"), canonicalResource(host));
+  return authenticate(req.headers.get("authorization"), canonicalResource(host, profile), profile);
 }
 
 export async function issueToken(

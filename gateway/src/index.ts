@@ -15,11 +15,21 @@ import {
   isProtectedResourcePath,
   corsHeaders,
   oauthEnabled,
+  profileFromWellKnownPath,
   protectedResourceMetadata,
   resourceHost,
   unauthorizedResponse,
 } from "./oauth";
 import { authorizationServerMetadata, handleOauth } from "./oauth-as";
+import { parseMcpPath } from "./connection-scopes";
+import {
+  closeMcpEventStreams,
+  handleMcpEventStream,
+  listMcpResources,
+  readMcpResource,
+  subscribeMcpResource,
+  unsubscribeMcpResource,
+} from "./mcp-events";
 import { getOrg, resolveOrg, withOrg } from "./orgs";
 import { planWorkspaceCall, runLinkedPlan } from "./linked-workspaces";
 import { mcpMethodNotAllowed } from "./mcp-http";
@@ -57,9 +67,9 @@ function rpcError(id: unknown, code: number, message: string, status = 200) {
 
 const ENGINE_FREE_CALLS = ["record_action", "list_actions", "whoami", "set_identity", "checkpoint_task", "find_tasks", "resume_task", "list_workspaces", "ask_teammate", "get_request"];
 
-async function handleMcp(req: Request): Promise<Response> {
-  const token = await authenticateRequest(req);
-  if (!token) return unauthorizedResponse(req);
+async function handleMcp(req: Request, profile: string | null = null): Promise<Response> {
+  const token = await authenticateRequest(req, profile);
+  if (!token) return unauthorizedResponse(req, "unauthorized", 401, profile);
 
   let msg: any;
   try {
@@ -94,7 +104,7 @@ async function handleMcp(req: Request): Promise<Response> {
 
   const actor = normalizeToken(token);
   if (actor.kind === "oauth" && !hasOauthScope(actor, "memory:read")) {
-    return insufficientScope(req);
+    return insufficientScope(req, profile);
   }
 
   const org = await processingOrg(await resolveOrg(actor), actor);
@@ -117,7 +127,7 @@ async function handleMcp(req: Request): Promise<Response> {
           const serverInfo = connectorBranding(resourceHost(req));
           return rpcResult(msg.id, {
             protocolVersion,
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, resources: { subscribe: true, listChanged: false } },
             serverInfo,
             ...(protocolVersion === "2026-07-28" ? { _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } } : {}),
             instructions: SERVER_INSTRUCTIONS,
@@ -125,6 +135,26 @@ async function handleMcp(req: Request): Promise<Response> {
         }
         case "ping":
           return rpcResult(msg.id, {});
+        case "resources/list":
+          return rpcResult(msg.id, await listMcpResources(actor));
+        case "resources/read": {
+          const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+          if (!uri) return rpcError(msg.id, -32602, "uri is required");
+          const read = await readMcpResource(actor, uri);
+          if ("error" in read) return rpcError(msg.id, -32002, read.error);
+          return rpcResult(msg.id, read);
+        }
+        case "resources/subscribe": {
+          const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+          const sub = subscribeMcpResource(memoryContext.credentialKey!, actor.orgId, uri);
+          if (!sub.ok) return rpcError(msg.id, -32602, sub.error ?? "invalid subscription");
+          return rpcResult(msg.id, {});
+        }
+        case "resources/unsubscribe": {
+          const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+          unsubscribeMcpResource(memoryContext.credentialKey!, actor.orgId, uri);
+          return rpcResult(msg.id, {});
+        }
         case "tools/list":
           return rpcResult(msg.id, {
             ...await (async () => {
@@ -175,7 +205,8 @@ async function wellKnown(req: Request): Promise<Response | null> {
     return new Response(null, { status: 204, headers: cors });
   }
   if (isProtectedResourcePath(url.pathname)) {
-    return Response.json(protectedResourceMetadata(resourceHost(req)), { headers: cors });
+    const profile = profileFromWellKnownPath(url.pathname);
+    return Response.json(protectedResourceMetadata(resourceHost(req), profile), { headers: cors });
   }
   if (isAuthorizationServerPath(url.pathname)) {
     if (!oauthEnabled()) return new Response("Not Found", { status: 404, headers: cors });
@@ -211,9 +242,21 @@ const server = Bun.serve({
       });
     }
     if (url.pathname === "/mcp/shared") return handleSharedContextMcp(req);
-    if (url.pathname === "/mcp") {
-      if (req.method === "POST") return handleMcp(req);
-      // No SSE stream. Browsers get a short hint; MCP clients still see 405.
+    const mcpRoute = parseMcpPath(url.pathname);
+    if (mcpRoute.invalidProfile) return new Response("Not Found", { status: 404 });
+    if (mcpRoute.isMcp) {
+      if (req.method === "POST") return handleMcp(req, mcpRoute.profile);
+      if (req.method === "GET" && (req.headers.get("accept") ?? "").includes("text/event-stream")) {
+        const token = await authenticateRequest(req, mcpRoute.profile);
+        if (!token) return unauthorizedResponse(req, "unauthorized", 401, mcpRoute.profile);
+        const actor = normalizeToken(token);
+        if (actor.kind === "oauth" && !hasOauthScope(actor, "memory:read")) {
+          return insufficientScope(req, mcpRoute.profile);
+        }
+        const credentialKey = sha256(req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "");
+        return handleMcpEventStream(req, actor, credentialKey);
+      }
+      // Browsers get a short connector hint; non-SSE probes still see 405.
       return mcpMethodNotAllowed(req);
     }
     return handleWeb(req);
@@ -229,6 +272,7 @@ async function shutdown() {
   await Promise.race([draining,new Promise(resolve => setTimeout(resolve,1000))]);
   await server.stop(true);
   closeShowcaseStreams();
+  closeMcpEventStreams();
   await Promise.allSettled([insights.close(), stopBrains()]);
   await closeWriteCoordinator();
   await closeDatabasePools();

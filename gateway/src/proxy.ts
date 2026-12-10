@@ -8,6 +8,7 @@ import { brainClient } from "./brain";
 import { currentContext } from "./context";
 import { withMemoryWriteLock } from "./write-coordination";
 import { canUseTool, hasOauthScope, normalizeToken } from "./policies";
+import { pageMatchesSpheres } from "./connection-scopes";
 import { markRolledEntries, upsertMemoryEntry, type MemoryEntry } from "./memory-entries";
 import { afterRemember, rerankRecallHits, suggestTopic } from "./reflex";
 import { redactSecrets } from "./redact";
@@ -381,6 +382,8 @@ function continuationToolDefs(): any[] {
           harness: { type: "string", maxLength: 80, description: "Reported source, such as claude-code, codex or cursor." },
           repo: { type: "string", maxLength: 200, description: "Repository name or remote, never a local absolute path." },
           branch: { type: "string", maxLength: 200 },
+          signal: { type: "string", maxLength: 64, description: "Optional handoff signal such as ready_for:deploy or ready_for:design." },
+          parentEventId: { type: "string", maxLength: 64, description: "Optional triggering handoff event ID for hop-TTL tracking." },
         },
         required: ["requestId", "record"],
       },
@@ -734,7 +737,7 @@ async function rememberUnsynchronized(token: TokenRecord, args: Record<string, u
   );
 }
 
-async function recall(args: Record<string, unknown>): Promise<any> {
+async function recall(args: Record<string, unknown>, spheres?: readonly string[]): Promise<any> {
   const query = typeof args.query === "string" ? args.query.trim() : "";
   if (!query) return toolError("recall requires a non-empty 'query'");
 
@@ -745,7 +748,9 @@ async function recall(args: Record<string, unknown>): Promise<any> {
   }));
   const snapshots = await approvedTeamContextPages();
   const sharedHits = searchContextSnapshots(snapshots, query);
-  const candidates = readRows(hits).filter(hit => !isSharedContextSlug(hit?.slug)).slice(0, RECALL_CANDIDATES);
+  const candidates = readRows(hits)
+    .filter(hit => !isSharedContextSlug(hit?.slug) && pageMatchesSpheres({ slug: hit?.slug, tags: Array.isArray(hit?.tags) ? hit.tags : undefined }, spheres))
+    .slice(0, RECALL_CANDIDATES);
   const localTop = await rerankRecallHits(query, candidates, RECALL_LIMIT);
   // Approved snapshots are searched locally, never sent to the recipient's
   // semantic reranker or looked up through a source-workspace brain.
@@ -835,6 +840,17 @@ async function callToolUnbounded(
   if (writing && (Object.values(forwardedArgs).some(isSharedContextSlug) ||
       (name === "remember" && isSharedContextSlug(slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined))))) {
     return toolError("Approved shared context is read-only. Its owner manages access.");
+  }
+
+  // Enforce live-editable connection compartment clearances on slug-targeted calls.
+  if (actor.spheres && actor.spheres.length && !actor.spheres.includes("all")) {
+    const targetSlug = name === "remember"
+      ? slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined)
+      : argSlug;
+    if (targetSlug && !isSharedContextSlug(targetSlug) && !pageMatchesSpheres({ slug: targetSlug }, actor.spheres)) {
+      await audit(actor.name, name, summarizeArgs(forwardedArgs), "denied", targetSlug);
+      return toolError("denied: this connection is not scoped for that compartment.");
+    }
   }
 
   if (served && (!canUseTool(actor, name, policies) || (writing && !hasOauthScope(actor, "memory:write")))) {
@@ -940,7 +956,7 @@ async function callToolUnbounded(
     try {
       const result = name === "remember"
         ? await remember(token, forwardedArgs)
-        : await recall(forwardedArgs);
+        : await recall(forwardedArgs, actor.spheres);
       // remember derives its own slug from the topic, so read it back off the result
       // rather than re-deriving it and risking the two drifting apart.
       const written = name === "remember" ? slugFromResult(result) : null;
@@ -975,7 +991,8 @@ async function callToolUnbounded(
       result = await brainClient().callTool({ name, arguments: args });
       if (!result?.isError) {
         const data = parseToolJson(result), rows = readRows(data);
-        const local = rows.filter(row => !isSharedContextSlug(row?.slug));
+        const sphereScoped = Boolean(actor.spheres && actor.spheres.length && !actor.spheres.includes("all"));
+        const local = rows.filter(row => !isSharedContextSlug(row?.slug) && (!sphereScoped || pageMatchesSpheres({ slug: row?.slug, tags: Array.isArray(row?.tags) ? row.tags : undefined }, actor.spheres)));
         if (snapshots.length || rows.length !== local.length) {
           if (name === "search") {
             const shared = searchContextSnapshots(snapshots, typeof forwardedArgs.query === "string" ? forwardedArgs.query : "");
@@ -1016,6 +1033,9 @@ export function whoamiBody(token: TokenRecord, org?: { name: string; slug: strin
     token: token.name,
     ...(org ? { workspace: { name: org.name, slug: org.slug, kind: org.kind } } : {}),
     role: token.role,
+    ...(token.profile ? { profile: token.profile } : {}),
+    ...(token.spheres && token.spheres.length ? { spheres: token.spheres } : {}),
+    ...(token.connectionLabel ? { connectionLabel: token.connectionLabel } : {}),
   };
 }
 

@@ -23,6 +23,7 @@ import { ensureShowcaseScopeSchema } from "./showcase-schema";
 import { assertRuntimeSchema, ensureProvisioningSchema, isSchemaCurrent, markSchemaReady } from "./provisioning-schema";
 import { migrateContinuationTables } from "./continuation-schema";
 import { ensureExecutionAttentionSchema } from "./execution-attention-schema";
+import { ensureCloudInteropSchema } from "./cloud-interop-schema";
 
 const gatewayMaxConns = Math.max(5, Math.min(32, Math.floor(Number(process.env.ENGRAM_GATEWAY_DB_MAX_CONNS) || 16)));
 export const sql = postgres(dbUrl("engram_gateway"), {
@@ -617,6 +618,7 @@ export async function migrate(options: { force?: boolean } = {}) {
   await ensureSiteAnalyticsSchema(sql);
   await ensureDeviceAuthSchema(sql);
   await ensureExecutionAttentionSchema(sql);
+  await ensureCloudInteropSchema(sql);
   await protectGatewayMetadata(sql);
   await markSchemaReady(sql);
   if (databaseSecurity.authority === "inline") {
