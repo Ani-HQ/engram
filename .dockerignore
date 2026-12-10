@@ -28,3 +28,11 @@ web/dev-*.ts
 web/*.test.ts
 web/vendor/InterVariable.ttf
 launch-demo
+target
+crates
+apps
+packaging
+Cargo.toml
+Cargo.lock
+*.mcpb
+*.dmg

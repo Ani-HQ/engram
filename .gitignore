@@ -11,3 +11,8 @@ __pycache__/
 release-state*.json
 # Local launch captures, tool receipts and video working files.
 /launch-demo/
+# Rust build outputs, macOS companion app builds, and packaged bundles.
+/target/
+/apps/engram-menubar/.build/
+*.mcpb
+*.dmg

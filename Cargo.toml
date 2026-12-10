@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/engram-core",
+  "crates/engram-core-ffi",
+  "crates/engramd",
+  "crates/engram-hook",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Ani-HQ/engram"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

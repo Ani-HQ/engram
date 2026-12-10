@@ -1,0 +1,19 @@
+[package]
+name = "engramd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Engram thin local companion hub: OS Keychain root auth, Unix-socket/loopback MCP hub, encrypted SQLite hot cache, offline WAL, and AST-safe config patcher."
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+engram-core = { path = "../engram-core" }
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml_edit = "0.22"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }

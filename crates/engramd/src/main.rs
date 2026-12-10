@@ -1,0 +1,221 @@
+mod cloud;
+mod config_patch;
+mod hub;
+mod keychain;
+mod store;
+
+use crate::config_patch::{patch_harness, supported_harnesses};
+use crate::hub::{run_hub, HubState};
+use crate::keychain::{CredentialStore, RootCredential};
+use crate::store::{now_ms, EncryptedLocalStore};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use engram_core::{git_verify::inspect_git_fast, url_policy::validate_engram_endpoint};
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{atomic::AtomicBool, Arc};
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("ENGRAMD_DATA_DIR") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/engram")
+}
+
+fn default_socket_path(data_dir: &PathBuf) -> PathBuf {
+    if let Ok(explicit) = std::env::var("ENGRAMD_SOCKET") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    data_dir.join("engramd.sock")
+}
+
+fn open_state(http_port: Option<u16>) -> Result<Arc<HubState>, String> {
+    let data_dir = default_data_dir();
+    let socket_path = default_socket_path(&data_dir);
+    let credentials = CredentialStore::new(data_dir.clone());
+    let key = credentials.local_db_key()?;
+    let store = EncryptedLocalStore::open(&data_dir.join("cache.sqlite"), key)?;
+    let mut secret_bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut secret_bytes);
+    let local_secret = URL_SAFE_NO_PAD.encode(secret_bytes);
+    Ok(Arc::new(HubState {
+        credentials,
+        store,
+        socket_path,
+        http_port,
+        local_secret,
+        shutdown: AtomicBool::new(false),
+    }))
+}
+
+fn print_usage() {
+    println!(
+        "engramd {} — Engram local companion hub\n\n\
+         USAGE:\n  \
+           engramd serve [--port <port>]          Start Unix-socket (+ optional loopback HTTP) hub\n  \
+           engramd stdio                          Bridge stdin/stdout MCP JSON-RPC through engramd\n  \
+           engramd status                         Print daemon, Keychain, cache, and WAL status\n  \
+           engramd auth set --host URL --token T  Save single root credential in OS Keychain\n  \
+           engramd auth status                    Show configured host & Keychain backend\n  \
+           engramd auth logout                    Remove root credential from OS Keychain\n  \
+           engramd patch --harness H [--apply]    AST-safe config patch (dry-run by default)\n  \
+           engramd sync                           Drain encrypted offline WAL to Engram Cloud\n  \
+           engramd verify-git [dir]               Sub-2ms native git repository check",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run_stdio_bridge(state: Arc<HubState>) -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let raw = line.map_err(|e| e.to_string())?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (_status, response) = state.handle_request("POST", "/mcp", trimmed.as_bytes());
+        writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return;
+    }
+
+    let result: Result<(), String> = match args[0].as_str() {
+        "serve" => {
+            let mut port: Option<u16> = Some(41937);
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("Missing port value")
+                            .and_then(|v| v.parse::<u16>().map_err(|_| "Invalid port"));
+                        match parsed {
+                            Ok(0) => port = None,
+                            Ok(p) => port = Some(p),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                    "--no-http" => port = None,
+                    _ => {}
+                }
+                i += 1;
+            }
+            open_state(port).and_then(run_hub)
+        }
+        "stdio" => open_state(None).and_then(run_stdio_bridge),
+        "status" => open_state(None).map(|state| {
+            let (_code, body) = state.handle_request("GET", "/status", &[]);
+            println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+        }),
+        "sync" => open_state(None).map(|state| {
+            let (_code, body) = state.handle_request("POST", "/sync", &[]);
+            println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+        }),
+        "verify-git" => {
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let snap = inspect_git_fast(&dir);
+            println!("{}", serde_json::to_string_pretty(&json!({ "ok": snap.is_some(), "git": snap })).unwrap());
+            Ok(())
+        }
+        "auth" => {
+            let data_dir = default_data_dir();
+            let store = CredentialStore::new(data_dir);
+            match args.get(1).map(String::as_str) {
+                Some("set") => {
+                    let mut host = String::new();
+                    let mut token = String::new();
+                    let mut workspace = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--host" => { i += 1; host = args.get(i).cloned().unwrap_or_default(); }
+                            "--token" => { i += 1; token = args.get(i).cloned().unwrap_or_default(); }
+                            "--workspace" => { i += 1; workspace = args.get(i).cloned(); }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    validate_engram_endpoint(&host).and_then(|valid_host| {
+                        store.save(&RootCredential {
+                            host: valid_host.clone(),
+                            token,
+                            workspace_slug: workspace,
+                            updated_at_ms: now_ms() as u64,
+                        })?;
+                        println!("{}", json!({ "ok": true, "host": valid_host, "backend": store.backend().as_str() }));
+                        Ok(())
+                    })
+                }
+                Some("status") => store.load().map(|cred| {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "signedIn": cred.is_some(),
+                            "host": cred.as_ref().map(|c| &c.host),
+                            "workspace": cred.as_ref().and_then(|c| c.workspace_slug.as_ref()),
+                            "backend": store.backend().as_str(),
+                        })
+                    );
+                }),
+                Some("logout") => store.delete().map(|_| {
+                    println!("{}", json!({ "ok": true, "signedOut": true }));
+                }),
+                _ => Err("Usage: engramd auth <set|status|logout>".into()),
+            }
+        }
+        "patch" => {
+            let mut harness = String::new();
+            let mut apply = false;
+            let mut hub_url = "http://127.0.0.1:41937/mcp".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--harness" => { i += 1; harness = args.get(i).cloned().unwrap_or_default(); }
+                    "--url" => { i += 1; hub_url = args.get(i).cloned().unwrap_or(hub_url); }
+                    "--apply" => apply = true,
+                    "--list" => {
+                        println!("{}", json!({ "harnesses": supported_harnesses() }));
+                        return;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+            patch_harness(&home, &harness, &hub_url, None, apply).map(|plan| {
+                let output: Value = serde_json::to_value(plan).unwrap_or_else(|_| json!({}));
+                println!("{}", serde_json::to_string_pretty(&output).unwrap());
+            })
+        }
+        other => Err(format!("Unknown command '{other}'. Run `engramd --help`.")),
+    };
+
+    if let Err(err) = result {
+        eprintln!("engramd error: {err}");
+        std::process::exit(1);
+    }
+}

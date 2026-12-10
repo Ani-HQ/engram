@@ -1,0 +1,38 @@
+{
+  "manifest_version": "0.3",
+  "name": "engram",
+  "display_name": "Engram",
+  "version": "0.1.0",
+  "description": "Shared drive for agent context: memory pages, decisions, and task handoffs routed through your local engramd Keychain hub.",
+  "author": {
+    "name": "Engram",
+    "url": "https://engram.ani.computer"
+  },
+  "homepage": "https://engram.ani.computer",
+  "documentation": "https://github.com/Ani-HQ/engram",
+  "license": "MIT",
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/engramd",
+    "mcp_config": {
+      "command": "${__dirname}/bin/engramd",
+      "args": ["stdio"],
+      "env": {
+        "ENGRAMD_DATA_DIR": "${user_config.data_dir}"
+      }
+    }
+  },
+  "user_config": {
+    "data_dir": {
+      "type": "directory",
+      "title": "Engram local cache directory",
+      "description": "Optional override for engramd's encrypted SQLite cache and Unix socket directory.",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "linux", "win32"]
+  }
+}
