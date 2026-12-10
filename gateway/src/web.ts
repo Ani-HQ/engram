@@ -6,6 +6,7 @@ import { ActionError, listActions, recordAction } from "./actions";
 import { handleActivitiesApi } from "./activities";
 import { handleConnectionsApi } from "./connections";
 import { handleInteropApi } from "./interop-api";
+import { handleSpheresApi, handleWorkboardApi } from "./spheres-api";
 import { handleAgentIdentitiesApi } from "./agent-identity";
 import { authenticateSecret, revokeSessionSecret, type TokenRecord } from "./auth";
 import { brainClient, ensureBrain } from "./brain";
@@ -322,6 +323,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   else if (["GET", "POST"].includes(req.method) && url.pathname === "/api/actions") route = actionsResponse;
   else if (url.pathname === "/api/connections") route = (req, _url, actor) => handleConnectionsApi(req, actor);
   else if (url.pathname === "/api/interop" || url.pathname.startsWith("/api/interop/")) route = (req, _url, actor) => handleInteropApi(req, actor);
+  else if (url.pathname === "/api/spheres" || url.pathname.startsWith("/api/spheres/")) route = (req, _url, actor) => handleSpheresApi(req, actor);
+  else if (url.pathname === "/api/workboard" || url.pathname.startsWith("/api/workboard/")) route = (req, _url, actor) => handleWorkboardApi(req, actor);
   else if (url.pathname === "/api/agent-identities") route = (req, _url, actor) => handleAgentIdentitiesApi(req, actor);
   else if (url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/")) route = (req, _url, actor) => handleActivitiesApi(req, actor);
   else if (url.pathname === "/api/insights") route = (req, _url, actor) => handleInsightsApi(req, actor);
@@ -375,7 +378,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   // Workspace display metadata lives centrally and must not depend on tenant
   // storage, the memory engine, or a paid content-write entitlement.
   if (workspaceMetadata) return await handleOrgApi(req, url, actor, storedOrg) ?? Response.json({ error: "not found" }, { status: 404 });
-  const lightweight = url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/") || url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/") || deviceApproval || isTasksPath(url.pathname) || url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/") || url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/") || url.pathname === "/api/interop" || url.pathname.startsWith("/api/interop/") || url.pathname === "/api/insights" || ["/api/jev", "/api/actions", "/api/showcase", "/api/billing", "/api/billing/checkout", "/api/billing/portal", "/api/policies", "/api/tokens", "/api/connections", "/api/agent-identities", "/api/tokens/write", "/api/tokens/source", "/api/tokens/revoke", "/api/members", "/api/invites", "/api/wiring", "/api/me", "/api/onboarding"].includes(url.pathname);
+  const lightweight = url.pathname === "/api/attention" || url.pathname.startsWith("/api/attention/") || url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/") || deviceApproval || isTasksPath(url.pathname) || url.pathname === "/api/sharing" || url.pathname.startsWith("/api/sharing/") || url.pathname === "/api/activities" || url.pathname.startsWith("/api/activities/") || url.pathname === "/api/interop" || url.pathname.startsWith("/api/interop/") || url.pathname === "/api/spheres" || url.pathname.startsWith("/api/spheres/") || url.pathname === "/api/workboard" || url.pathname.startsWith("/api/workboard/") || url.pathname === "/api/insights" || ["/api/jev", "/api/actions", "/api/showcase", "/api/billing", "/api/billing/checkout", "/api/billing/portal", "/api/policies", "/api/tokens", "/api/connections", "/api/agent-identities", "/api/tokens/write", "/api/tokens/source", "/api/tokens/revoke", "/api/members", "/api/invites", "/api/wiring", "/api/me", "/api/onboarding"].includes(url.pathname);
   // Any route that may start the memory engine or call optional AI providers
   // must pass through processingOrg() so expired workspaces never receive paid keys.
   const org = !lightweight || url.pathname === "/api/insights" ? await processingOrg(storedOrg, actor) : storedOrg;

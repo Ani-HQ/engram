@@ -24,6 +24,8 @@ import { assertRuntimeSchema, ensureProvisioningSchema, isSchemaCurrent, markSch
 import { migrateContinuationTables } from "./continuation-schema";
 import { ensureExecutionAttentionSchema } from "./execution-attention-schema";
 import { ensureCloudInteropSchema } from "./cloud-interop-schema";
+import { ensurePhase2Schema } from "./phase2-schema";
+import { migrateWorkboardTables } from "./workboard-schema";
 
 const gatewayMaxConns = Math.max(5, Math.min(32, Math.floor(Number(process.env.ENGRAM_GATEWAY_DB_MAX_CONNS) || 16)));
 export const sql = postgres(dbUrl("engram_gateway"), {
@@ -211,6 +213,7 @@ export async function migrateOrgDataTables(client: postgres.Sql) {
     )`;
   await client`CREATE INDEX IF NOT EXISTS review_items_state_idx ON review_items (state, created_at DESC)`;
   await migrateContinuationTables(client);
+  await migrateWorkboardTables(client);
 }
 
 export async function migrateTenantDataTables(dbName: string): Promise<void> {
@@ -619,6 +622,7 @@ export async function migrate(options: { force?: boolean } = {}) {
   await ensureDeviceAuthSchema(sql);
   await ensureExecutionAttentionSchema(sql);
   await ensureCloudInteropSchema(sql);
+  await ensurePhase2Schema(sql);
   await protectGatewayMetadata(sql);
   await markSchemaReady(sql);
   if (databaseSecurity.authority === "inline") {

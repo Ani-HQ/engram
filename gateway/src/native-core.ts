@@ -11,6 +11,7 @@ interface NativeCoreSymbols {
   engram_page_matches_spheres: (buf: Pointer, len: number) => number;
   engram_merge_canvas_crdt: (buf: Pointer, len: number) => Pointer | null;
   engram_pack_wire_budget: (buf: Pointer, len: number) => Pointer | null;
+  engram_evaluate_conformal_scope: (buf: Pointer, len: number) => Pointer | null;
   engram_free_string: (p: Pointer) => void;
 }
 
@@ -53,6 +54,7 @@ function loadNative(): NativeCoreSymbols | null {
       engram_page_matches_spheres: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
       engram_merge_canvas_crdt: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
       engram_pack_wire_budget: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+      engram_evaluate_conformal_scope: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
       engram_free_string: { args: [FFIType.ptr], returns: FFIType.void },
     });
     loaded = lib.symbols as unknown as NativeCoreSymbols;
@@ -135,6 +137,33 @@ export function nativePackWireBudget<T = Record<string, unknown>>(
     native.engram_pack_wire_budget,
     native.engram_free_string,
     JSON.stringify({ candidates, budget_bytes: budgetBytes }),
+  );
+  return raw ? JSON.parse(raw) as T : null;
+}
+
+export function nativeEvaluateConformalScope<T = Record<string, unknown>>(input: {
+  text: string;
+  topic?: string | null;
+  explicit_sphere?: string | null;
+  tainted?: boolean;
+  taint_overlap?: boolean;
+  alpha?: number;
+  calibration_scores?: number[];
+}): T | null {
+  const native = loadNative();
+  if (!native) return null;
+  const raw = callStringFn(
+    native.engram_evaluate_conformal_scope,
+    native.engram_free_string,
+    JSON.stringify({
+      text: input.text,
+      topic: input.topic ?? null,
+      explicit_sphere: input.explicit_sphere ?? null,
+      tainted: Boolean(input.tainted),
+      taint_overlap: Boolean(input.taint_overlap),
+      ...(input.alpha !== undefined ? { alpha: input.alpha } : {}),
+      calibration_scores: input.calibration_scores ?? [],
+    }),
   );
   return raw ? JSON.parse(raw) as T : null;
 }

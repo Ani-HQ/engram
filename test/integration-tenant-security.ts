@@ -51,6 +51,10 @@ const { ensureHostedSignupInvitesSchema } = await import("../gateway/src/signup-
 const { drainMailSeries, enrollMailSeries, loadSignupAdmission } = await import("../gateway/src/mail-series");
 const { upsertMcpProfile, upsertConnectionScope } = await import("../gateway/src/connection-scopes");
 const { createHandoffTrigger, publishHandoffEvent } = await import("../gateway/src/handoff-triggers");
+const { migrateTenantDataTables } = await import("../gateway/src/db");
+const { backTranslatePolicy, compileNaturalLanguagePolicy, saveConfirmedScopingPolicy, upsertWorkspaceSphere } = await import("../gateway/src/policy-compiler");
+const { loadSessionTaint, recordSessionRead } = await import("../gateway/src/conformal-scoping");
+const { applyCanvasMutation, listCanvases } = await import("../gateway/src/workboard");
 try {
   const marker = await admin`SELECT purpose FROM _engram_integration_sandbox WHERE id = 1`;
   equal(marker[0]?.purpose, "engram-disposable-integration-v1", "Only the marked integration sandbox may be upgraded");
@@ -86,6 +90,7 @@ try {
   await denied(() => sql`UPDATE engram_schema_state SET share_rule_expiry_version = 1`, "Runtime cannot forge additive share-rule-expiry readiness");
   await denied(() => sql`UPDATE engram_schema_state SET token_usage_version = 1`, "Runtime cannot forge additive token-usage readiness");
   await denied(() => sql`UPDATE engram_schema_state SET cloud_interop_version = 1`, "Runtime cannot forge additive cloud-interop readiness");
+  await denied(() => sql`UPDATE engram_schema_state SET phase2_version = 1`, "Runtime cannot forge additive Phase 2 schema readiness");
   // The mail worker runs as this role. It may read but not lock operator rows.
   const noInvite = "00000000-0000-4000-8000-000000000000";
   await denied(() => sql`SELECT i.id FROM hosted_signup_invites i JOIN hosted_signup_operators op ON op.member_id = i.created_by_member_id WHERE i.id = ${noInvite} FOR SHARE OF i, op`, "Runtime cannot lock operator-only rows");
@@ -253,6 +258,36 @@ try {
   const hop2 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "chatgpt-dots", signal: "ready_for:deploy", sphere: "work", parentEventId: hop1.event.id, summary: "Hop 2 real PG" }, { db: sql, fetch: fakeWebhook });
   const hop3 = await publishHandoffEvent({ orgId: a.id, kind: "handoff", taskId: "task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", actor: "grok-bot", signal: "ready_for:deploy", sphere: "work", parentEventId: hop2.event.id, summary: "Hop 3 suppressed" }, { db: sql, fetch: fakeWebhook });
   equal([triggerHits, hop3.event.hopCount, hop3.deliveries[0]?.status, hop3.deliveries[0]?.suppressedReason], [3, 3, "suppressed", "hop_ttl_exceeded"], "Real PostgreSQL enforces hop-TTL <= 3 loop-breaker under restricted runtime role");
+
+  // Phase 2 Spheres, NL Policy IR, Session-Taint & Tenant CRDT Workboard under restricted PG roles:
+  const financeSphere = await upsertWorkspaceSphere(a.id, { slug: "finance", label: "Finance", sensitivity: "restricted" }, "security-owner@example.test", sql);
+  equal([financeSphere.slug, financeSphere.sensitivity], ["finance", "restricted"], "Restricted runtime persists workspace_spheres under forced RLS");
+  const compiledRule = compileNaturalLanguagePolicy("Never let Business ChatGPT read personal or health notes");
+  const savedRule = await saveConfirmedScopingPolicy(a.id, {
+    name: "Block Business ChatGPT from personal",
+    sourceNl: "Never let Business ChatGPT read personal or health notes",
+    ir: compiledRule,
+    backTranslation: backTranslatePolicy(compiledRule),
+    confirmed: true,
+  }, "security-owner@example.test", sql);
+  equal([savedRule.ir.effect, savedRule.ir.spheres], ["deny", ["personal"]], "Restricted runtime persists confirmed scoping_policies under forced RLS");
+  await recordSessionRead(a.id, "sec-sess-1", "security-agent", "personal", "Private blood pressure medication notes for appointment tomorrow", sql);
+  const taintState = await loadSessionTaint(a.id, "sec-sess-1", sql);
+  check(taintState.readSpheres.includes("personal") && taintState.shingleHashes.length > 0, "Restricted runtime persists hashed soft session-taint ledger without raw text");
+
+  await migrateTenantDataTables(a.dataDb);
+  const { canvas: pgCanvas } = await applyCanvasMutation(inventoryOwner, {
+    requestId: `sec-cnv-${stamp}`,
+    title: "Real PG CRDT Canvas",
+    project: "engram",
+    sphere: "work",
+    objective: "Verify tenant CRDT persistence",
+    next: "Hand off to security check",
+    facets: { architecture: "Tenant-scoped PG table with vector clocks" },
+    addSignals: ["ready_for:review"],
+  }, engineA, sql);
+  const pgCanvases = await listCanvases(inventoryOwner, { signal: "ready_for:review" }, engineA);
+  check(pgCanvases.some(c => c.id === pgCanvas.id && c.crdtState.facets.architecture?.branches[0]?.value.includes("vector clocks")), "Restricted tenant role reads and mutates work_canvases cleanly");
 
   await admin`CREATE TABLE IF NOT EXISTS _engram_write_lock_probe (label text NOT NULL, group_id text NOT NULL, org_id int NOT NULL, phase text NOT NULL, at timestamptz NOT NULL DEFAULT clock_timestamp())`;
   await admin`TRUNCATE _engram_write_lock_probe`;

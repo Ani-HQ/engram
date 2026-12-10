@@ -79,6 +79,8 @@ pub struct CanvasState {
     pub objective: MvRegister<String>,
     pub next: MvRegister<String>,
     #[serde(default)]
+    pub facets: BTreeMap<String, MvRegister<String>>,
+    #[serde(default)]
     pub plan: BTreeMap<String, PlanStepState>,
     #[serde(default)]
     pub signals: BTreeSet<String>,
@@ -113,6 +115,20 @@ pub fn merge_canvas(a: &CanvasState, b: &CanvasState) -> CanvasState {
     let objective = a.objective.merge(&b.objective);
     let next = a.next.merge(&b.next);
 
+    let mut facets: BTreeMap<String, MvRegister<String>> = BTreeMap::new();
+    for (key, a_reg) in &a.facets {
+        if let Some(b_reg) = b.facets.get(key) {
+            facets.insert(key.clone(), a_reg.merge(b_reg));
+        } else {
+            facets.insert(key.clone(), a_reg.clone());
+        }
+    }
+    for (key, b_reg) in &b.facets {
+        if !facets.contains_key(key) {
+            facets.insert(key.clone(), b_reg.clone());
+        }
+    }
+
     let mut plan = a.plan.clone();
     for (id, b_step) in &b.plan {
         match plan.get(id) {
@@ -146,6 +162,7 @@ pub fn merge_canvas(a: &CanvasState, b: &CanvasState) -> CanvasState {
     CanvasState {
         objective,
         next,
+        facets,
         plan,
         signals,
         removed_signals,
@@ -167,6 +184,13 @@ mod tests {
         let mut a = CanvasState {
             objective: MvRegister::singleton("Ship Phase 1B".into(), base_clock.clone(), "claude", 100),
             next: MvRegister::singleton("Deploy via Claude".into(), vc(&[("claude", 2)]), "claude", 200),
+            facets: BTreeMap::from([(
+                "deploy".into(),
+                MvRegister::singleton("Staging green on rev 42".into(), vc(&[("claude", 2)]), "claude", 200),
+            ), (
+                "handoff_note".into(),
+                MvRegister::singleton("Focus on mobile layout".into(), vc(&[("claude", 2)]), "claude", 200),
+            )]),
             plan: BTreeMap::from([(
                 "s1".into(),
                 PlanStepState {
@@ -186,6 +210,13 @@ mod tests {
         let b = CanvasState {
             objective: MvRegister::singleton("Ship Phase 1B".into(), base_clock, "claude", 100),
             next: MvRegister::singleton("Redesign hero in ChatGPT".into(), vc(&[("claude", 1), ("chatgpt", 1)]), "chatgpt", 210),
+            facets: BTreeMap::from([(
+                "design".into(),
+                MvRegister::singleton("Updated dark-mode contrast tokens".into(), vc(&[("claude", 1), ("chatgpt", 1)]), "chatgpt", 210),
+            ), (
+                "handoff_note".into(),
+                MvRegister::singleton("Rewrite hero tagline first".into(), vc(&[("claude", 1), ("chatgpt", 1)]), "chatgpt", 210),
+            )]),
             plan: BTreeMap::from([(
                 "s2".into(),
                 PlanStepState {
@@ -208,6 +239,11 @@ mod tests {
         assert!(!merged_ab.objective.has_conflict());
         assert!(merged_ab.next.has_conflict(), "Concurrent next edits must remain explicit conflict branches");
         assert_eq!(merged_ab.next.branches.len(), 2);
+        assert!(merged_ab.facets.contains_key("deploy") && merged_ab.facets.contains_key("design"));
+        assert!(!merged_ab.facets["deploy"].has_conflict());
+        assert!(!merged_ab.facets["design"].has_conflict());
+        assert!(merged_ab.facets["handoff_note"].has_conflict());
+        assert_eq!(merged_ab.facets["handoff_note"].branches.len(), 2);
         assert!(merged_ab.plan.contains_key("s1") && merged_ab.plan.contains_key("s2"));
         assert!(merged_ab.signals.contains("ready_for:design") && merged_ab.signals.contains("ready_for:deploy"));
 

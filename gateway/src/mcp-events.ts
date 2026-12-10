@@ -3,10 +3,12 @@ import { dataSql, sql } from "./db";
 import { pageMatchesSpheres } from "./connection-scopes";
 import { hasOauthScope, normalizeToken, type TokenRecord } from "./policies";
 import { redactSecrets } from "./redact";
+import { getCanvas, WorkboardError } from "./workboard";
 
 export const HANDOFF_READY_URI = "engram://handoffs/ready";
 export const EVENTS_FEED_URI = "engram://events/feed";
 const TASK_URI_RE = /^engram:\/\/tasks\/(task_[a-f0-9]{32})$/;
+const CANVAS_URI_RE = /^engram:\/\/canvases\/(cnv_[A-Za-z0-9_-]{8,32})$/;
 
 const PROCESS_STREAM_LIMIT = 128;
 const ORG_STREAM_LIMIT = 16;
@@ -52,12 +54,12 @@ const subscriptionsByCredential = new Map<string, { orgId: number; uris: Set<str
 let totalStreams = 0;
 
 export function isValidResourceUri(uri: string): boolean {
-  return uri === HANDOFF_READY_URI || uri === EVENTS_FEED_URI || TASK_URI_RE.test(uri);
+  return uri === HANDOFF_READY_URI || uri === EVENTS_FEED_URI || TASK_URI_RE.test(uri) || CANVAS_URI_RE.test(uri);
 }
 
 export function subscribeMcpResource(credentialKey: string, orgId: number, uri: string): { ok: boolean; error?: string } {
   if (!isValidResourceUri(uri)) {
-    return { ok: false, error: "Unsupported resource URI. Use engram://handoffs/ready, engram://events/feed, or engram://tasks/<taskId>." };
+    return { ok: false, error: "Unsupported resource URI. Use engram://handoffs/ready, engram://events/feed, engram://tasks/<taskId>, or engram://canvases/<canvasId>." };
   }
   const key = `${orgId}:${credentialKey}`;
   let entry = subscriptionsByCredential.get(key);
@@ -387,6 +389,24 @@ export async function readMcpResource(
         text: JSON.stringify({ handoffs }),
       }],
     };
+  }
+  const canvasMatch = CANVAS_URI_RE.exec(uri);
+  if (canvasMatch) {
+    try {
+      const orgDb = options.orgDb ?? dataSql();
+      const canvas = await getCanvas(actor, canvasMatch[1], orgDb);
+      if (!canvas) return { error: "Canvas resource not found." };
+      return {
+        contents: [{
+          uri,
+          mimeType: "application/json",
+          text: JSON.stringify(canvas),
+        }],
+      };
+    } catch (error) {
+      if (error instanceof WorkboardError) return { error: error.message };
+      throw error;
+    }
   }
   const match = TASK_URI_RE.exec(uri);
   if (match) {

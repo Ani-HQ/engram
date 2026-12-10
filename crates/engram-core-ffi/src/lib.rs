@@ -1,4 +1,5 @@
 use engram_core::{
+    conformal::{evaluate_conformal_scope, ConformalInput},
     crdt::{merge_canvas, CanvasState},
     lattice::page_matches_spheres,
     redact::redact_secrets,
@@ -133,6 +134,21 @@ pub unsafe extern "C" fn engram_pack_wire_budget(ptr: *const u8, len: usize) -> 
     };
     let packed = pack_wire_budget(&parsed.candidates, parsed.budget_bytes);
     match serde_json::to_string(&packed) {
+        Ok(json) => into_c_string(json),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn engram_evaluate_conformal_scope(ptr: *const u8, len: usize) -> *mut c_char {
+    let Some(input) = (unsafe { read_utf8(ptr, len) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(parsed) = serde_json::from_str::<ConformalInput>(&input) else {
+        return std::ptr::null_mut();
+    };
+    let evaluated = evaluate_conformal_scope(&parsed);
+    match serde_json::to_string(&evaluated) {
         Ok(json) => into_c_string(json),
         Err(_) => std::ptr::null_mut(),
     }

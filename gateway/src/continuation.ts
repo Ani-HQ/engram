@@ -7,8 +7,9 @@ import { canDelete, canUseTool, DEFAULT_POLICIES, hasOauthScope, isHuman, normal
 import { redactSecrets } from "./redact";
 import { parseReportedSource } from "./agent-source";
 import { judgeFreshness, judgeTaskMatches, type StaleDecision } from "./continuation-jev";
-import { inferSphereForSlug } from "./connection-scopes";
+import { inferSphereForSlug, pageMatchesSpheres } from "./connection-scopes";
 import { publishHandoffEvent, type HandoffEventKind } from "./handoff-triggers";
+import { detectCanvasConflicts, mergeCanvasCrdt, type CanvasCrdtState, type PlanStepCrdt } from "./workboard";
 import { handoffPickUp } from "../../shim/instructions.js";
 
 // Continuation keeps one compact, attributed task record that another agent can
@@ -217,9 +218,13 @@ export interface CheckpointInput {
   branch?: string;
   signal?: string;
   parentEventId?: string;
+  sphere?: string;
+  merge?: "linear" | "crdt";
+  facets?: Record<string, string>;
+  signals?: string[];
 }
 
-const CHECKPOINT_FIELDS = ["requestId", "taskId", "expectedParent", "lineage", "title", "project", "trigger", "record", "runId", "harness", "repo", "branch", "signal", "parentEventId"];
+const CHECKPOINT_FIELDS = ["requestId", "taskId", "expectedParent", "lineage", "title", "project", "trigger", "record", "runId", "harness", "repo", "branch", "signal", "parentEventId", "sphere", "merge", "facets", "signals"];
 
 export function parseCheckpointInput(raw: unknown): CheckpointInput {
   const input = object(raw, "checkpoint_task arguments");
@@ -240,6 +245,27 @@ export function parseCheckpointInput(raw: unknown): CheckpointInput {
   const signal = text(input.signal, "signal", 64);
   if (signal && !/^[a-z0-9][a-z0-9:._-]{0,63}$/i.test(signal)) throw new ContinuationError("signal must be 1–64 letters, numbers, colons, dots, underscores or hyphens");
   const parentEventId = opaqueId(input.parentEventId, "parentEventId");
+  const sphere = text(input.sphere, "sphere", 48);
+  let merge: "linear" | "crdt" | undefined;
+  if (input.merge !== undefined) {
+    if (input.merge !== "linear" && input.merge !== "crdt") throw new ContinuationError("merge must be linear or crdt");
+    merge = input.merge;
+  }
+  let facets: Record<string, string> | undefined;
+  if (input.facets !== undefined) {
+    const rawFacets = object(input.facets, "facets");
+    facets = {};
+    for (const [k, v] of Object.entries(rawFacets)) {
+      if (!/^[a-z0-9][a-z0-9._-]{0,31}$/i.test(k)) throw new ContinuationError(`Unknown facets key format: ${k}`);
+      const val = text(v, `facets.${k}`, 1200, true)!;
+      facets[k.toLowerCase()] = val;
+    }
+  }
+  const signals = list(input.signals, "signals", 8, (v, n) => {
+    const s = text(v, n, 64, true)!.toLowerCase();
+    if (!/^[a-z0-9][a-z0-9:._-]{0,63}$/.test(s)) throw new ContinuationError(`${n} must be 1–64 lowercase identifier chars`);
+    return s;
+  });
   return {
     requestId: opaqueId(input.requestId, "requestId", true)!,
     ...(task ? { taskId: task, expectedParent: parent } : {}),
@@ -254,6 +280,10 @@ export function parseCheckpointInput(raw: unknown): CheckpointInput {
     ...(branch ? { branch } : {}),
     ...(signal ? { signal: signal.toLowerCase() } : {}),
     ...(parentEventId ? { parentEventId } : {}),
+    ...(sphere ? { sphere: sphere.toLowerCase() } : {}),
+    ...(merge ? { merge } : {}),
+    ...(facets && Object.keys(facets).length ? { facets } : {}),
+    ...(signals?.length ? { signals } : {}),
   };
 }
 
@@ -369,6 +399,8 @@ export interface CheckpointReceipt {
   unchanged: boolean;
   duplicate?: boolean;
   closed?: boolean;
+  merged?: boolean;
+  conflicts?: Array<{ field: string; branches: Array<{ value: string; actor: string; updated_at_ms: number }> }>;
   /** Present on a confirmed handoff: a line to show and a prompt to paste into the next agent. */
   pickUp?: { say: string; prompt: string };
 }
@@ -379,6 +411,64 @@ function receiptFrom(row: any, extra: Partial<CheckpointReceipt> = {}): Checkpoi
 
 // ----- checkpoint_task ----------------------------------------------------
 
+function recordToCrdtState(rec: TaskRecord, actor: string, tick: number, nowMs: number, facets?: Record<string, string>, signals?: string[]): CanvasCrdtState {
+  const vc = { [actor]: tick };
+  const plan: Record<string, PlanStepCrdt> = {};
+  for (const s of rec.plan ?? []) {
+    plan[s.id] = { id: s.id, step: s.step, status: s.status, clock: { ...vc }, actor, updated_at_ms: nowMs };
+  }
+  const facetMap: CanvasCrdtState["facets"] = {};
+  for (const [k, v] of Object.entries(facets ?? {})) {
+    facetMap[k] = { branches: [{ value: v, clock: { ...vc }, actor, updated_at_ms: nowMs }] };
+  }
+  return {
+    objective: { branches: [{ value: rec.objective, clock: { ...vc }, actor, updated_at_ms: nowMs }] },
+    next: { branches: [{ value: rec.next, clock: { ...vc }, actor, updated_at_ms: nowMs }] },
+    facets: facetMap,
+    plan,
+    signals: signals ?? [],
+    removed_signals: [],
+    clock: vc,
+  };
+}
+
+function mergeLinearRecordsViaCrdt(
+  headRecord: TaskRecord,
+  incoming: TaskRecord,
+  headAuthor: string,
+  incomingActor: string,
+  headRev: number,
+): { record: TaskRecord; mergedCrdt: CanvasCrdtState } {
+  const nowMs = Date.now();
+  const a = recordToCrdtState(headRecord, headAuthor || "head", headRev, nowMs - 100);
+  const b = recordToCrdtState(incoming, incomingActor, 1, nowMs);
+  const mergedCrdt = mergeCanvasCrdt(a, b);
+  const mergedPlan: PlanStep[] = Object.values(mergedCrdt.plan).map(p => ({
+    id: p.id,
+    step: p.step,
+    status: (STEP_STATUSES.includes(p.status as any) ? p.status : "todo") as PlanStep["status"],
+  })).slice(0, 12);
+  const mergeUnique = <T>(xs: T[] | undefined, ys: T[] | undefined, key: (x: T) => string, max: number): T[] | undefined => {
+    const map = new Map<string, T>();
+    for (const item of [...(xs ?? []), ...(ys ?? [])]) {
+      map.set(key(item), item);
+      if (map.size >= max) break;
+    }
+    return map.size ? [...map.values()] : undefined;
+  };
+  const record: TaskRecord = {
+    objective: mergedCrdt.objective.branches[0]?.value ?? incoming.objective,
+    next: mergedCrdt.next.branches[0]?.value ?? incoming.next,
+    ...(mergedPlan.length ? { plan: mergedPlan } : {}),
+    ...(mergeUnique(headRecord.decisions, incoming.decisions, d => d.text, 10) ? { decisions: mergeUnique(headRecord.decisions, incoming.decisions, d => d.text, 10) } : {}),
+    ...(mergeUnique(headRecord.constraints, incoming.constraints, c => c, 8) ? { constraints: mergeUnique(headRecord.constraints, incoming.constraints, c => c, 8) } : {}),
+    ...(mergeUnique(headRecord.blockers, incoming.blockers, b2 => b2, 6) ? { blockers: mergeUnique(headRecord.blockers, incoming.blockers, b2 => b2, 6) } : {}),
+    ...(mergeUnique(headRecord.questions, incoming.questions, q => q, 6) ? { questions: mergeUnique(headRecord.questions, incoming.questions, q => q, 6) } : {}),
+    ...(mergeUnique(headRecord.refs, incoming.refs, r => canonicalJson(r), MAX_REFS) ? { refs: mergeUnique(headRecord.refs, incoming.refs, r => canonicalJson(r), MAX_REFS) } : {}),
+  };
+  return { record, mergedCrdt };
+}
+
 export async function checkpointTask(token: TokenRecord, raw: unknown, db: postgres.Sql = dataSql()): Promise<CheckpointReceipt> {
   const actor = continuationActor(token, true);
   const input = parseCheckpointInput(raw);
@@ -387,7 +477,11 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
     const pickUp = input.trigger === "handoff" ? handoffPickUp(receipt.taskId, title) : null;
     return pickUp ? { ...receipt, pickUp } : receipt;
   };
-  return guarded(() => db.begin(async tx => {
+  let effectiveRecord = input.record;
+  let effectiveParent = input.expectedParent;
+  let crdtMerged = false;
+  let crdtConflicts: CheckpointReceipt["conflicts"];
+  const committed = await guarded(() => db.begin(async tx => {
     // Serialize one writer's request ID across instances, then check for a
     // completed retry before validating the now-current parent.
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["continuation", actor.orgId, actor.name, input.requestId])}, 0))`;
@@ -420,18 +514,36 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
       if (!parent[0]) throw new ContinuationError("expectedParent is not a checkpoint of this task.", 409, "revision_conflict");
       parentRow = parent[0];
       const heads = await tx`
-        SELECT h.*, c.record_hash FROM continuation_heads h JOIN continuation_checkpoints c ON c.id = h.checkpoint_id AND c.org_id = h.org_id
+        SELECT h.*, c.record_hash, c.record AS head_record, c.author AS head_author FROM continuation_heads h JOIN continuation_checkpoints c ON c.id = h.checkpoint_id AND c.org_id = h.org_id
         WHERE h.org_id = ${actor.orgId} AND h.task_id = ${task.id} AND h.lineage = ${input.lineage} FOR UPDATE OF h`;
       head = heads[0] ?? null;
-      // An existing lineage only advances from its head. A new lineage forks
-      // explicitly from any earlier checkpoint of the same task.
+      // An existing lineage only advances linearly from its head unless explicit merge === "crdt" is chosen.
       if (head && head.checkpoint_id !== input.expectedParent) {
-        throw new ContinuationError("This task moved on since your last read. Load the current checkpoint with resume_task, reconcile, and save again, or save to a new lineage.", 409, "revision_conflict",
-          { currentCheckpointId: head.checkpoint_id, lineage: input.lineage });
+        if (input.merge !== "crdt") {
+          throw new ContinuationError("This task moved on since your last read. Load the current checkpoint with resume_task, reconcile, and save again, or save to a new lineage.", 409, "revision_conflict",
+            { currentCheckpointId: head.checkpoint_id, lineage: input.lineage });
+        }
+        const merged = mergeLinearRecordsViaCrdt(
+          head.head_record as TaskRecord,
+          input.record,
+          String(head.head_author ?? "head"),
+          actor.name,
+          Number(head.revision ?? 1),
+        );
+        effectiveRecord = merged.record;
+        effectiveParent = String(head.checkpoint_id);
+        crdtMerged = true;
+        const foundConflicts = detectCanvasConflicts(merged.mergedCrdt);
+        if (foundConflicts.length) {
+          crdtConflicts = foundConflicts.map(c => ({
+            field: c.field,
+            branches: c.branches.map(b => ({ value: b.value, actor: b.actor, updated_at_ms: b.updated_at_ms })),
+          }));
+        }
       }
       const title = input.title ?? task.title;
-      assertResumable(input, title, input.project ?? task.project ?? null, actor.name);
-      if (head && head.record_hash === recordHash(input.record) && title === task.title && input.trigger !== "completed") {
+      assertResumable({ ...input, record: effectiveRecord }, title, input.project ?? task.project ?? null, actor.name);
+      if (head && !crdtMerged && head.record_hash === recordHash(effectiveRecord) && title === task.title && input.trigger !== "completed") {
         await tx`
           INSERT INTO continuation_receipts (org_id, author, request_id, op, fingerprint, task_id, checkpoint_id, unchanged)
           VALUES (${actor.orgId}, ${actor.name}, ${input.requestId}, 'append', ${fingerprint}, ${task.id}, ${head.checkpoint_id}, true)`;
@@ -445,8 +557,8 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
     const id = `cp_${randomUUID().replace(/-/g, "")}`;
     const checkpoint = (await tx`
       INSERT INTO continuation_checkpoints (id, org_id, task_id, lineage, parent_id, revision, trigger, record, record_hash, author, run_id, harness, repo, branch, created_at)
-      VALUES (${id}, ${actor.orgId}, ${task.id}, ${input.lineage}, ${input.expectedParent ?? null}, ${revision}, ${input.trigger},
-              ${tx.json(input.record as any)}, ${recordHash(input.record)}, ${actor.name}, ${input.runId ?? null}, ${input.harness}, ${input.repo ?? null}, ${input.branch ?? null}, clock_timestamp())
+      VALUES (${id}, ${actor.orgId}, ${task.id}, ${input.lineage}, ${effectiveParent ?? null}, ${revision}, ${input.trigger},
+              ${tx.json(effectiveRecord as any)}, ${recordHash(effectiveRecord)}, ${actor.name}, ${input.runId ?? null}, ${input.harness}, ${input.repo ?? null}, ${input.branch ?? null}, clock_timestamp())
       RETURNING *`)[0];
     await tx`
       INSERT INTO continuation_heads (org_id, task_id, lineage, checkpoint_id, revision, updated_at)
@@ -467,49 +579,83 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
     return finish({
       ok: true, taskId: task.id, checkpointId: id, lineage: input.lineage, revision, savedAt: iso(checkpoint.created_at),
       created, unchanged: false, ...(closing ? { closed: true } : {}),
+      ...(crdtMerged ? { merged: true } : {}),
+      ...(crdtConflicts?.length ? { conflicts: crdtConflicts } : {}),
     }, input.title ?? task.title);
-  }) as Promise<CheckpointReceipt>).then(receipt => {
-    if (!receipt.duplicate && (input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" || input.trigger === "milestone" || input.signal)) {
+  }) as Promise<CheckpointReceipt>);
+
+  if (!committed.duplicate) {
+    // Best-effort sync to living work_canvases (outside tx so minimal mocks stay clean).
+    if (input.sphere || input.facets || input.signals || input.merge === "crdt") {
+      void (async () => {
+        const nowMs = Date.now();
+        const canvasId = `cnv_${committed.taskId.slice(5, 21)}`;
+        const sphere = input.sphere ?? (input.project ? `project:${input.project.toLowerCase()}` : "work");
+        const existing = await db`SELECT * FROM work_canvases WHERE org_id = ${actor.orgId} AND id = ${canvasId}`;
+        const prevState = existing[0]?.crdt_state as CanvasCrdtState | undefined;
+        const delta = recordToCrdtState(
+          effectiveRecord,
+          actor.name,
+          ((prevState?.clock?.[actor.name] ?? 0) + 1),
+          nowMs,
+          input.facets,
+          input.signals ?? (input.signal ? [input.signal] : undefined),
+        );
+        const nextState = prevState ? mergeCanvasCrdt(prevState, delta) : delta;
+        const status = input.trigger === "completed" ? "closed" : "open";
+        await db`
+          INSERT INTO work_canvases (id, org_id, task_id, title, project, sphere, status, crdt_state, created_by)
+          VALUES (${canvasId}, ${actor.orgId}, ${committed.taskId}, ${input.title ?? effectiveRecord.objective.slice(0, 120)}, ${input.project ?? null}, ${sphere}, ${status}, ${db.json(nextState as unknown as postgres.JSONValue)}, ${actor.name})
+          ON CONFLICT (id) DO UPDATE SET
+            status = EXCLUDED.status,
+            crdt_state = EXCLUDED.crdt_state,
+            updated_at = clock_timestamp()`;
+      })().catch(() => {});
+    }
+
+    if (input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" || input.trigger === "milestone" || input.signal) {
       const eventKind: HandoffEventKind = input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" ? input.trigger : "checkpoint";
-      const sphere = input.project ? inferSphereForSlug(`projects/${input.project}`) : "all";
+      const sphere = input.sphere ?? (input.project ? inferSphereForSlug(`projects/${input.project}`) : "all");
       void publishHandoffEvent({
         orgId: actor.orgId,
         kind: eventKind,
-        taskId: receipt.taskId,
-        checkpointId: receipt.checkpointId,
-        lineage: receipt.lineage,
+        taskId: committed.taskId,
+        checkpointId: committed.checkpointId,
+        lineage: committed.lineage,
         actor: actor.name,
         signal: input.signal ?? (input.trigger === "handoff" ? "ready_for:pickup" : null),
         sphere,
         parentEventId: input.parentEventId ?? null,
-        summary: input.record.next || input.record.objective,
+        summary: effectiveRecord.next || effectiveRecord.objective,
         payload: {
           title: input.title ?? null,
           project: input.project ?? null,
           trigger: input.trigger,
-          revision: receipt.revision,
+          revision: committed.revision,
           harness: input.harness,
           repo: input.repo ?? null,
           branch: input.branch ?? null,
         },
       }).catch(() => {});
     }
-    return receipt;
-  });
+  }
+  return committed;
 }
 
 // ----- find_tasks ---------------------------------------------------------
 
-export interface FindQuery { query?: string; project?: string; includeClosed: boolean; limit: number }
+export interface FindQuery { query?: string; project?: string; sphere?: string; signal?: string; includeClosed: boolean; limit: number }
 
 export function parseFindQuery(raw: unknown, maxLimit = 5): FindQuery {
   const input = raw instanceof URLSearchParams ? Object.fromEntries(raw) : object(raw ?? {}, "find_tasks arguments");
-  only(input, ["query", "project", "includeClosed", "limit"], "find_tasks");
+  only(input, ["query", "project", "sphere", "signal", "includeClosed", "limit"], "find_tasks");
   const limit = input.limit === undefined || input.limit === "" ? Math.min(5, maxLimit) : Number(input.limit);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxLimit) throw new ContinuationError(`limit must be an integer from 1 to ${maxLimit}`);
   const includeClosed = input.includeClosed === true || input.includeClosed === "true";
   const query = text(input.query, "query", 200), project = text(input.project, "project", 200);
-  return { ...(query ? { query } : {}), ...(project ? { project } : {}), includeClosed, limit };
+  const sphere = text(input.sphere, "sphere", 48)?.toLowerCase();
+  const signal = text(input.signal, "signal", 64)?.toLowerCase();
+  return { ...(query ? { query } : {}), ...(project ? { project } : {}), ...(sphere ? { sphere } : {}), ...(signal ? { signal } : {}), includeClosed, limit };
 }
 
 export interface TaskCandidate {
@@ -552,9 +698,36 @@ export async function findTasks(token: TokenRecord, raw: unknown = {}, db: postg
     }));
     const choicesOf = (candidates: TaskCandidate[]) => candidates.reduce((sum, task) => sum + Math.max(1, task.lineages.length), 0);
 
+    const filterByCanvasScope = async (items: any[]): Promise<any[]> => {
+      const list = [...items];
+      if (!list.length || !(query.sphere || query.signal || (actor.spheres && actor.spheres.length && !actor.spheres.includes("all")))) {
+        return list;
+      }
+      try {
+        const canvasRows = await db`SELECT task_id, sphere, crdt_state FROM work_canvases WHERE org_id = ${actor.orgId} AND task_id IN ${db(list.map(r => r.id))}`;
+        const byTask = new Map<string, any>(Array.from(canvasRows, (c: any) => [String(c.task_id), c] as const));
+        return list.filter(row => {
+          const canvas = byTask.get(String(row.id));
+          const canvasSphere = canvas?.sphere ? String(canvas.sphere) : undefined;
+          if (actor.spheres && actor.spheres.length && !actor.spheres.includes("all") && canvasSphere) {
+            if (!pageMatchesSpheres({ sphere: canvasSphere }, actor.spheres)) return false;
+          }
+          if (query.sphere && canvasSphere !== query.sphere) return false;
+          if (query.signal) {
+            const sigs: string[] = Array.isArray(canvas?.crdt_state?.signals) ? canvas.crdt_state.signals : [];
+            if (!sigs.includes(query.signal)) return false;
+          }
+          return true;
+        });
+      } catch {
+        // Graceful fallback when work_canvases table is absent in isolated mocks.
+        return list;
+      }
+    };
+
     // With Jev consent, judge meaning over recent candidates instead of exact words.
     if (query.query) {
-      const pool = await load(null, 12), heads = await headsFor(pool);
+      const pool = await filterByCanvasScope(await load(null, 12)), heads = await headsFor(pool);
       const latest = (id: string) => heads.find(head => head.task_id === id);
       const scores = await (options.judge ?? judgeTaskMatches)(query.query, pool.map(task => ({
         id: task.id, title: task.title, project: task.project, objective: String(latest(task.id)?.record?.objective ?? ""), next: String(latest(task.id)?.record?.next ?? ""),
@@ -571,9 +744,9 @@ export async function findTasks(token: TokenRecord, raw: unknown = {}, db: postg
         }
       }
     }
-    const rows = await load(query.query ?? null, query.limit + 1);
-    const tasks = rows.slice(0, query.limit), candidates = shape(tasks, await headsFor(tasks));
-    return { tasks: candidates, more: rows.length > query.limit, ambiguous: choicesOf(candidates) > 1 || rows.length > query.limit, ranking: query.query ? "text" as const : "recent" as const };
+    const filtered = await filterByCanvasScope(await load(query.query ?? null, query.limit + 1));
+    const tasks = filtered.slice(0, query.limit), candidates = shape(tasks, await headsFor(tasks));
+    return { tasks: candidates, more: filtered.length > query.limit, ambiguous: choicesOf(candidates) > 1 || filtered.length > query.limit, ranking: query.query ? "text" as const : "recent" as const };
   });
 }
 

@@ -1,3 +1,4 @@
+pub mod conformal;
 pub mod crdt;
 pub mod git_verify;
 pub mod lattice;

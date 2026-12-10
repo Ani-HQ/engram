@@ -8,8 +8,10 @@ import { brainClient } from "./brain";
 import { currentContext } from "./context";
 import { withMemoryWriteLock } from "./write-coordination";
 import { canUseTool, hasOauthScope, normalizeToken } from "./policies";
-import { pageMatchesSpheres } from "./connection-scopes";
+import { inferSphereForSlug, pageMatchesSpheres } from "./connection-scopes";
 import { markRolledEntries, upsertMemoryEntry, type MemoryEntry } from "./memory-entries";
+import { evaluateWriteScoping, quarantineWriteEntry, recordSessionRead } from "./conformal-scoping";
+import { evaluatePolicyRules, listScopingPolicies, type ScopingPolicyRecord } from "./policy-compiler";
 import { afterRemember, rerankRecallHits, suggestTopic } from "./reflex";
 import { redactSecrets } from "./redact";
 import { BillingError, requireHostedWriteAccess } from "./billing";
@@ -266,6 +268,7 @@ function syntheticToolDefs(): any[] {
         properties: {
           text: { type: "string", maxLength: MAX_REMEMBER_BYTES, description: "A concise decision, correction or handoff. At most 8192 UTF-8 bytes; split larger notes." },
           topic: { type: "string", maxLength: MAX_TOPIC_BYTES, description: "Project or recurring topic, at most 512 UTF-8 bytes. Entries accumulate under it." },
+          sphere: { type: "string", maxLength: 64, description: "Optional compartment sphere such as personal, work, or projects." },
         },
         required: ["text"],
       },
@@ -278,6 +281,7 @@ function syntheticToolDefs(): any[] {
         properties: {
           query: { type: "string", description: "What you are trying to remember." },
           full: { type: "boolean", description: "Also return the best match's body, truncated." },
+          sphere: { type: "string", maxLength: 64, description: "Optional sphere filter for scoped recall." },
         },
         required: ["query"],
       },
@@ -384,6 +388,10 @@ function continuationToolDefs(): any[] {
           branch: { type: "string", maxLength: 200 },
           signal: { type: "string", maxLength: 64, description: "Optional handoff signal such as ready_for:deploy or ready_for:design." },
           parentEventId: { type: "string", maxLength: 64, description: "Optional triggering handoff event ID for hop-TTL tracking." },
+          sphere: { type: "string", maxLength: 64, description: "Optional compartment sphere such as personal, work, or projects." },
+          merge: { type: "string", enum: ["linear", "crdt"], description: "Merge mode for parallel canvas updates. Defaults to linear." },
+          facets: { type: "object", additionalProperties: { type: "string", maxLength: 4000 }, description: "Optional parallel CRDT workboard facets (architecture, design, ops, etc.)." },
+          signals: { type: "array", maxItems: 8, items: { type: "string", maxLength: 64 }, description: "Optional open capability pickup signals." },
         },
         required: ["requestId", "record"],
       },
@@ -400,6 +408,8 @@ function continuationToolDefs(): any[] {
           project: { type: "string", maxLength: 200 },
           includeClosed: { type: "boolean", default: false },
           limit: { type: "integer", minimum: 1, maximum: 5, default: 5 },
+          sphere: { type: "string", maxLength: 64 },
+          signal: { type: "string", maxLength: 64 },
         },
       },
     },
@@ -644,15 +654,85 @@ export function truncateEnds(text: string, max: number): string {
   );
 }
 
-async function remember(token: TokenRecord, args: Record<string, unknown>): Promise<any> {
+async function remember(token: TokenRecord, args: Record<string, unknown>, sessionKey?: string): Promise<any> {
   const text = typeof args.text === "string" ? args.text.trim() : "";
   if (Buffer.byteLength(text, "utf8") > MAX_REMEMBER_BYTES) return toolError("remember text exceeds 8192 UTF-8 bytes. Save a concise decision, correction, or handoff; split larger notes into separate entries.");
   if (typeof args.topic === "string" && Buffer.byteLength(args.topic, "utf8") > MAX_TOPIC_BYTES) return toolError("remember topic exceeds 512 UTF-8 bytes. Use a short project name or slug.");
   const explicit = typeof args.topic === "string" && args.topic.trim() ? args.topic : undefined;
+  const explicitSphere = typeof args.sphere === "string" && args.sphere.trim() ? args.sphere.trim().toLowerCase() : undefined;
   const routed = explicit ?? (text ? await suggestTopic(text) : null);
   const topic = explicit ?? routed ?? undefined;
+
+  const actor = normalizeToken(token);
+  const scoping = text
+    ? await evaluateWriteScoping({ actor, sessionKey, text, topic: topic ?? null, explicitSphere: explicitSphere ?? null }).catch(() => null)
+    : null;
+  if (scoping?.decision === "deny") {
+    return toolError("denied: blocked by workspace scoping policy.");
+  }
+  const activePolicies = await listScopingPolicies(actor.orgId).catch(() => [] as ScopingPolicyRecord[]);
+  const scopedConnection = Boolean(actor.spheres && actor.spheres.length && !actor.spheres.includes("all"));
+  const mustQuarantine = Boolean(
+    scoping && (
+      scoping.reason === "policy_requires_approval" ||
+      scoping.reason === "outside_connection_sphere_clearance" ||
+      scoping.reason === "session_taint_overlap" ||
+      scoping.mixedSensitivity
+    ),
+  );
+  const enforceQuarantine = Boolean(
+    scoping && (
+      mustQuarantine ||
+      (scoping.decision === "quarantine" && (
+        Boolean(explicitSphere) ||
+        scopedConnection ||
+        scoping.tainted ||
+        activePolicies.length > 0 ||
+        (scoping.targetSphere === "personal" && scoping.confidence >= 0.50)
+      ))
+    ),
+  );
+  if (scoping && enforceQuarantine && text) {
+    const slug = slugForRemember(text, topic);
+    const stamped = `- ${new Date().toISOString()} — ${text}`;
+    const recorded = await upsertMemoryEntry({
+      slug,
+      rawText: stamped,
+      tokenName: token.name,
+      topicHint: topic,
+      repo: optionalArg(args.repo),
+      harness: optionalArg(args.harness),
+      sessionId: optionalArg(args.session_id) ?? optionalArg(args.sessionId),
+      sphere: scoping.targetSphere,
+      provenance: scoping.provenance as unknown as Record<string, unknown>,
+      quarantineState: "quarantined",
+    });
+    const { reviewId } = await quarantineWriteEntry({
+      orgId: token.orgId,
+      entryId: recorded?.id ?? `pending_${slug}`,
+      slug,
+      text,
+      scoping,
+    }).catch(() => ({ reviewId: null }));
+    return jsonResult({
+      ok: true,
+      slug,
+      appended: false,
+      quarantined: true,
+      sphere: scoping.targetSphere,
+      reason: scoping.reason,
+      ...(reviewId !== null ? { review_id: reviewId } : {}),
+      ...(recorded ? { entry_id: recorded.id } : {}),
+    });
+  }
+
   let saved: MemoryEntry | null = null;
-  const result = await withMemoryWriteLock(() => rememberUnsynchronized(token, { ...args, topic }, entry => { saved = entry; }));
+  const result = await withMemoryWriteLock(() => rememberUnsynchronized(
+    token,
+    { ...args, topic },
+    entry => { saved = entry; },
+    scoping ? { sphere: explicitSphere ?? scoping.targetSphere, provenance: scoping.provenance as unknown as Record<string, unknown>, explicitSphere } : { explicitSphere },
+  ));
   // Mirroring can acquire another workspace's lock. Finish the source write
   // first, avoiding opposite-direction share rules holding each other hostage.
   if (saved) {
@@ -662,7 +742,12 @@ async function remember(token: TokenRecord, args: Record<string, unknown>): Prom
   return result;
 }
 
-async function rememberUnsynchronized(token: TokenRecord, args: Record<string, unknown>, savedEntry: (entry: MemoryEntry) => void): Promise<any> {
+async function rememberUnsynchronized(
+  token: TokenRecord,
+  args: Record<string, unknown>,
+  savedEntry: (entry: MemoryEntry) => void,
+  scopingMeta?: { sphere?: string; provenance?: Record<string, unknown>; explicitSphere?: string },
+): Promise<any> {
   const text = typeof args.text === "string" ? args.text.trim() : "";
   if (!text) return toolError("remember requires a non-empty 'text'");
   const topic = typeof args.topic === "string" ? args.topic : undefined;
@@ -713,6 +798,9 @@ async function rememberUnsynchronized(token: TokenRecord, args: Record<string, u
         repo: optionalArg(args.repo),
         harness: optionalArg(args.harness),
         sessionId: optionalArg(args.session_id) ?? optionalArg(args.sessionId),
+        sphere: scopingMeta?.sphere,
+        provenance: scopingMeta?.provenance,
+        quarantineState: "clear",
       });
       if (archived) {
         const { entries: rolled } = splitTopicEntries(savedBody);
@@ -726,6 +814,7 @@ async function rememberUnsynchronized(token: TokenRecord, args: Record<string, u
         appended,
         ...(recorded ? { entry_id: recorded.id } : {}),
         ...(archived ? { archived } : {}),
+        ...(scopingMeta?.explicitSphere ? { sphere: scopingMeta.explicitSphere } : {}),
       });
     }
   }
@@ -737,9 +826,21 @@ async function rememberUnsynchronized(token: TokenRecord, args: Record<string, u
   );
 }
 
-async function recall(args: Record<string, unknown>, spheres?: readonly string[]): Promise<any> {
+async function recall(
+  args: Record<string, unknown>,
+  spheres?: readonly string[],
+  actor?: TokenRecord,
+  sessionKey?: string,
+  activePolicies: readonly ScopingPolicyRecord[] = [],
+): Promise<any> {
   const query = typeof args.query === "string" ? args.query.trim() : "";
   if (!query) return toolError("recall requires a non-empty 'query'");
+
+  const explicitSphere = typeof args.sphere === "string" && args.sphere.trim() ? args.sphere.trim().toLowerCase() : undefined;
+  if (explicitSphere && spheres && spheres.length && !spheres.includes("all") && !pageMatchesSpheres({ sphere: explicitSphere }, spheres)) {
+    return toolError("denied: this connection is not scoped for that compartment.");
+  }
+  const effectiveSpheres = explicitSphere ? [explicitSphere] : spheres;
 
   // The limit is engram's, not the caller's: recall exists to return a small answer.
   const hits = parseToolJson(await brainClient().callTool({
@@ -747,9 +848,25 @@ async function recall(args: Record<string, unknown>, spheres?: readonly string[]
     arguments: { query, limit: RECALL_CANDIDATES },
   }));
   const snapshots = await approvedTeamContextPages();
-  const sharedHits = searchContextSnapshots(snapshots, query);
+  const sharedHits = explicitSphere && explicitSphere !== "work" ? [] : searchContextSnapshots(snapshots, query);
   const candidates = readRows(hits)
-    .filter(hit => !isSharedContextSlug(hit?.slug) && pageMatchesSpheres({ slug: hit?.slug, tags: Array.isArray(hit?.tags) ? hit.tags : undefined }, spheres))
+    .filter(hit => {
+      const slug = String(hit?.slug ?? "");
+      if (isSharedContextSlug(slug)) return false;
+      const tags = Array.isArray(hit?.tags) ? hit.tags : undefined;
+      if (!pageMatchesSpheres({ slug, tags }, effectiveSpheres)) return false;
+      if (actor && activePolicies.length) {
+        const verdict = evaluatePolicyRules(activePolicies, {
+          actor,
+          sphere: inferSphereForSlug(slug),
+          slug,
+          text: typeof hit?.chunk_text === "string" ? hit.chunk_text : undefined,
+          operation: "read",
+        });
+        if (verdict.verdict === "deny") return false;
+      }
+      return true;
+    })
     .slice(0, RECALL_CANDIDATES);
   const localTop = await rerankRecallHits(query, candidates, RECALL_LIMIT);
   // Approved snapshots are searched locally, never sent to the recipient's
@@ -782,6 +899,18 @@ async function recall(args: Record<string, unknown>, spheres?: readonly string[]
     if (page) {
       const body = typeof page.compiled_truth === "string" ? page.compiled_truth : "";
       full = { slug: best?.slug, body: truncateEnds(body, MAX_FULL_BODY) };
+      if (actor && slug && !isSharedContextSlug(slug) && inferSphereForSlug(slug) === "personal") {
+        await recordSessionRead(actor.orgId, sessionKey ?? actor.name, actor.name, "personal", body).catch(() => {});
+      }
+    }
+  }
+  if (actor) {
+    const personalSnippets = results
+      .filter(r => r.slug && !isSharedContextSlug(String(r.slug)) && inferSphereForSlug(String(r.slug)) === "personal")
+      .map(r => `${String(r.title ?? "")} ${String(r.snippet ?? "")}`.trim())
+      .filter(Boolean);
+    if (personalSnippets.length) {
+      await recordSessionRead(actor.orgId, sessionKey ?? actor.name, actor.name, "personal", personalSnippets.join("\n")).catch(() => {});
     }
   }
 
@@ -823,6 +952,7 @@ async function callToolUnbounded(
   token: TokenRecord,
   name: string,
   args: Record<string, unknown>,
+  sessionKey?: string,
 ): Promise<any> {
   const actor = normalizeToken(token);
   const ctx = currentContext();
@@ -847,7 +977,8 @@ async function callToolUnbounded(
     const targetSlug = name === "remember"
       ? slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined)
       : argSlug;
-    if (targetSlug && !isSharedContextSlug(targetSlug) && !pageMatchesSpheres({ slug: targetSlug }, actor.spheres)) {
+    const explicitSphere = name === "remember" ? (optionalArg(forwardedArgs.sphere)?.toLowerCase() ?? undefined) : undefined;
+    if (targetSlug && !isSharedContextSlug(targetSlug) && !pageMatchesSpheres({ slug: targetSlug, sphere: explicitSphere }, actor.spheres)) {
       await audit(actor.name, name, summarizeArgs(forwardedArgs), "denied", targetSlug);
       return toolError("denied: this connection is not scoped for that compartment.");
     }
@@ -954,9 +1085,10 @@ async function callToolUnbounded(
 
   if (SYNTHETIC_TOOLS.has(name)) {
     try {
+      const activePolicies = name === "recall" ? await listScopingPolicies(actor.orgId).catch(() => [] as ScopingPolicyRecord[]) : [];
       const result = name === "remember"
-        ? await remember(token, forwardedArgs)
-        : await recall(forwardedArgs, actor.spheres);
+        ? await remember(token, forwardedArgs, sessionKey)
+        : await recall(forwardedArgs, actor.spheres, actor, sessionKey, activePolicies);
       // remember derives its own slug from the topic, so read it back off the result
       // rather than re-deriving it and risking the two drifting apart.
       const written = name === "remember" ? slugFromResult(result) : null;
@@ -980,6 +1112,20 @@ async function callToolUnbounded(
   }
 
   try {
+    const activePolicies = await listScopingPolicies(actor.orgId).catch(() => [] as ScopingPolicyRecord[]);
+    if (argSlug && !isSharedContextSlug(argSlug) && activePolicies.length) {
+      const slugVerdict = evaluatePolicyRules(activePolicies, {
+        actor,
+        sphere: inferSphereForSlug(argSlug),
+        slug: argSlug,
+        text: typeof forwardedArgs.content === "string" ? forwardedArgs.content : undefined,
+        operation: writing ? "write" : "read",
+      });
+      if (slugVerdict.verdict === "deny") {
+        await audit(actor.name, name, summarizeArgs(forwardedArgs), "denied", argSlug);
+        return toolError("denied: blocked by workspace scoping policy.");
+      }
+    }
     let result: any;
     if (name === "get_page" && isSharedContextSlug(argSlug)) {
       const page = (await approvedTeamContextPages()).find(page => page.slug === argSlug);
@@ -992,7 +1138,23 @@ async function callToolUnbounded(
       if (!result?.isError) {
         const data = parseToolJson(result), rows = readRows(data);
         const sphereScoped = Boolean(actor.spheres && actor.spheres.length && !actor.spheres.includes("all"));
-        const local = rows.filter(row => !isSharedContextSlug(row?.slug) && (!sphereScoped || pageMatchesSpheres({ slug: row?.slug, tags: Array.isArray(row?.tags) ? row.tags : undefined }, actor.spheres)));
+        const local = rows.filter(row => {
+          const slug = String(row?.slug ?? "");
+          if (isSharedContextSlug(slug)) return false;
+          const tags = Array.isArray(row?.tags) ? row.tags : undefined;
+          if (sphereScoped && !pageMatchesSpheres({ slug, tags }, actor.spheres)) return false;
+          if (activePolicies.length) {
+            const verdict = evaluatePolicyRules(activePolicies, {
+              actor,
+              sphere: inferSphereForSlug(slug),
+              slug,
+              text: typeof row?.chunk_text === "string" ? row.chunk_text : undefined,
+              operation: "read",
+            });
+            if (verdict.verdict === "deny") return false;
+          }
+          return true;
+        });
         if (snapshots.length || rows.length !== local.length) {
           if (name === "search") {
             const shared = searchContextSnapshots(snapshots, typeof forwardedArgs.query === "string" ? forwardedArgs.query : "");
@@ -1004,6 +1166,11 @@ async function callToolUnbounded(
         }
       }
     } else result = await brainClient().callTool({ name, arguments: name === "get_page" ? contextReadArguments(forwardedArgs) : forwardedArgs });
+    if (name === "get_page" && !result?.isError && argSlug && !isSharedContextSlug(argSlug) && inferSphereForSlug(argSlug) === "personal") {
+      const pageData = parseToolJson(result);
+      const sample = typeof pageData?.compiled_truth === "string" ? pageData.compiled_truth : "";
+      await recordSessionRead(actor.orgId, sessionKey ?? actor.name, actor.name, "personal", sample).catch(() => {});
+    }
     await audit(token.name, name, summarizeArgs(forwardedArgs), result?.isError ? "error" : "ok", argSlug);
     return name === "search" ? capSearchResult(result) : result;
   } catch (e) {
@@ -1016,7 +1183,7 @@ async function callToolUnbounded(
  * billing and versioned write authorization remain inside the execution path. */
 export async function callTool(token: TokenRecord, name: string, args: Record<string, unknown>, context: McpCallContext = {}): Promise<any> {
   if (context.verification !== undefined && name !== "whoami") return toolError("Verification control is available only through whoami.");
-  const result = await callToolUnbounded(token, name, args);
+  const result = await callToolUnbounded(token, name, args, context.credentialKey ?? token.name);
   const projected = boundMcpResult(name, args ?? {}, result, contextMaxBytes(context.maxBytes));
   return applyContextBudget(normalizeToken(token), name, args ?? {}, projected, context);
 }

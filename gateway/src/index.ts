@@ -33,6 +33,7 @@ import {
 import { getOrg, resolveOrg, withOrg } from "./orgs";
 import { planWorkspaceCall, runLinkedPlan } from "./linked-workspaces";
 import { mcpMethodNotAllowed } from "./mcp-http";
+import { applyCanvasMutation, getCanvas, listCanvases, WorkboardError } from "./workboard";
 import { hasOauthScope, normalizeToken } from "./policies";
 import {
   listTools,
@@ -127,7 +128,7 @@ async function handleMcp(req: Request, profile: string | null = null): Promise<R
           const serverInfo = connectorBranding(resourceHost(req));
           return rpcResult(msg.id, {
             protocolVersion,
-            capabilities: { tools: {}, resources: { subscribe: true, listChanged: false } },
+            capabilities: { tools: {}, resources: { subscribe: true, listChanged: false }, tasks: {} },
             serverInfo,
             ...(protocolVersion === "2026-07-28" ? { _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } } : {}),
             instructions: SERVER_INSTRUCTIONS,
@@ -154,6 +155,62 @@ async function handleMcp(req: Request, profile: string | null = null): Promise<R
           const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
           unsubscribeMcpResource(memoryContext.credentialKey!, actor.orgId, uri);
           return rpcResult(msg.id, {});
+        }
+        case "tasks/list": {
+          const canvases = await listCanvases(actor, {
+            status: typeof msg.params?.status === "string" ? msg.params.status : undefined,
+            sphere: typeof msg.params?.sphere === "string" ? msg.params.sphere : undefined,
+            signal: typeof msg.params?.signal === "string" ? msg.params.signal : undefined,
+            limit: typeof msg.params?.limit === "number" ? msg.params.limit : 20,
+          });
+          return rpcResult(msg.id, {
+            tasks: canvases.map(c => ({
+              taskId: c.id,
+              linkedContinuationTaskId: c.taskId,
+              title: c.title,
+              status: c.status === "open" ? "working" : "completed",
+              statusMessage: c.crdtState.next.branches[0]?.value ?? "",
+              sphere: c.sphere,
+              signals: c.crdtState.signals,
+              hasConflicts: c.conflicts.length > 0,
+              lastUpdatedAt: c.updatedAt,
+            })),
+          });
+        }
+        case "tasks/get": {
+          const taskId = typeof msg.params?.taskId === "string" ? msg.params.taskId.trim() : "";
+          if (!taskId) return rpcError(msg.id, -32602, "taskId is required");
+          try {
+            const canvas = await getCanvas(actor, taskId);
+            if (!canvas) return rpcError(msg.id, -32002, "Task not found.");
+            return rpcResult(msg.id, {
+              taskId: canvas.id,
+              status: canvas.status === "open" ? "working" : "completed",
+              title: canvas.title,
+              sphere: canvas.sphere,
+              canvas,
+            });
+          } catch (error) {
+            if (error instanceof WorkboardError) return rpcError(msg.id, -32002, error.message);
+            throw error;
+          }
+        }
+        case "tasks/cancel": {
+          const taskId = typeof msg.params?.taskId === "string" ? msg.params.taskId.trim() : "";
+          if (!taskId) return rpcError(msg.id, -32602, "taskId is required");
+          try {
+            const updated = await applyCanvasMutation(actor, {
+              canvasId: taskId,
+              requestId: `cancel_${taskId}_${Date.now()}`,
+              status: "closed",
+            });
+            return rpcResult(msg.id, { taskId: updated.canvas.id, status: "cancelled" });
+          } catch (error) {
+            if (error instanceof WorkboardError) {
+              return rpcError(msg.id, error.status === 403 ? -32001 : -32002, error.message);
+            }
+            throw error;
+          }
         }
         case "tools/list":
           return rpcResult(msg.id, {

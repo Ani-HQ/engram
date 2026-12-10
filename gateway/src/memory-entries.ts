@@ -20,6 +20,9 @@ export interface MemoryEntry {
   repo: string | null;
   harness: string | null;
   sessionId: string | null;
+  sphere?: string;
+  provenance?: Record<string, unknown>;
+  quarantineState?: "clear" | "quarantined" | "approved" | "rejected";
 }
 
 export interface ParsedEntry {
@@ -80,6 +83,9 @@ export async function upsertMemoryEntry(input: {
   repo?: string | null;
   harness?: string | null;
   sessionId?: string | null;
+  sphere?: string;
+  provenance?: Record<string, unknown>;
+  quarantineState?: "clear" | "quarantined" | "approved" | "rejected";
 }): Promise<MemoryEntry | null> {
   const parsed = parseRememberBullet(input.rawText);
   const recordedAt = input.recordedAt ?? parsed.recordedAt;
@@ -87,15 +93,23 @@ export async function upsertMemoryEntry(input: {
   const id = idFromFingerprint(fingerprint);
   const archiveSlug = input.archiveSlug ?? (input.slug.endsWith("-archive") ? input.slug : null);
   const liveSlug = canonicalTopicSlug(input.slug);
+  const sphere = input.sphere ?? "general";
+  const provenance = input.provenance ?? {};
+  const quarantineState = input.quarantineState ?? "clear";
+  const db = dataSql();
+  const provenanceValue = typeof (db as any).json === "function"
+    ? db.json(provenance as unknown as postgres.JSONValue)
+    : JSON.stringify(provenance);
   try {
-    const rows = await dataSql()`
+    const rows = await db`
       INSERT INTO memory_entries (
         id, fingerprint, slug, archive_slug, recorded_at, token_name, raw_text, topic_hint, status,
-        repo, harness, session_id
+        repo, harness, session_id, sphere, provenance, quarantine_state
       ) VALUES (
         ${id}, ${fingerprint}, ${liveSlug}, ${archiveSlug},
         ${recordedAt}, ${input.tokenName ?? null}, ${parsed.text}, ${input.topicHint ?? null}, 'active',
-        ${input.repo ?? null}, ${input.harness ?? null}, ${input.sessionId ?? null}
+        ${input.repo ?? null}, ${input.harness ?? null}, ${input.sessionId ?? null},
+        ${sphere}, ${provenanceValue}, ${quarantineState}
       )
       ON CONFLICT (fingerprint) DO UPDATE SET
         slug = EXCLUDED.slug,
@@ -105,6 +119,9 @@ export async function upsertMemoryEntry(input: {
         repo = COALESCE(EXCLUDED.repo, memory_entries.repo),
         harness = COALESCE(EXCLUDED.harness, memory_entries.harness),
         session_id = COALESCE(EXCLUDED.session_id, memory_entries.session_id),
+        sphere = CASE WHEN EXCLUDED.sphere <> 'general' THEN EXCLUDED.sphere ELSE memory_entries.sphere END,
+        provenance = CASE WHEN EXCLUDED.provenance <> '{}'::jsonb THEN EXCLUDED.provenance ELSE memory_entries.provenance END,
+        quarantine_state = EXCLUDED.quarantine_state,
         updated_at = now()
       RETURNING *`;
     return rows[0] ? rowToEntry(rows[0]) : null;
@@ -158,17 +175,20 @@ export async function getMemoryEntry(id: string): Promise<MemoryEntry | null> {
   }
 }
 
-export async function listActiveEntries(limit = 200, afterId?: string): Promise<MemoryEntry[]> {
+export async function listActiveEntries(limit = 200, afterId?: string, options: { includeQuarantined?: boolean } = {}): Promise<MemoryEntry[]> {
   try {
     const rows = afterId
       ? await dataSql()`
           SELECT * FROM memory_entries
-          WHERE status = 'active' AND id > ${afterId}
+          WHERE status = 'active'
+            AND (${Boolean(options.includeQuarantined)} OR coalesce(quarantine_state, 'clear') NOT IN ('quarantined', 'rejected'))
+            AND id > ${afterId}
           ORDER BY id
           LIMIT ${limit}`
       : await dataSql()`
           SELECT * FROM memory_entries
           WHERE status = 'active'
+            AND (${Boolean(options.includeQuarantined)} OR coalesce(quarantine_state, 'clear') NOT IN ('quarantined', 'rejected'))
           ORDER BY id
           LIMIT ${limit}`;
     return rows.map(rowToEntry);
@@ -218,5 +238,8 @@ function rowToEntry(row: any): MemoryEntry {
     repo: row.repo ? String(row.repo) : null,
     harness: row.harness ? String(row.harness) : null,
     sessionId: row.session_id ? String(row.session_id) : null,
+    ...(row.sphere ? { sphere: String(row.sphere) } : {}),
+    ...(row.provenance && typeof row.provenance === "object" ? { provenance: row.provenance } : {}),
+    ...(row.quarantine_state ? { quarantineState: row.quarantine_state } : {}),
   };
 }
