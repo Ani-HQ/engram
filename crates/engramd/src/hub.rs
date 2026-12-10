@@ -44,18 +44,33 @@ impl HubState {
         for item in items {
             let args: Value = serde_json::from_str(&item.arguments_json).unwrap_or_else(|_| json!({}));
             match call_cloud_tool(&cred, &item.tool_name, args) {
-                Ok(res) if res.get("error").is_none() => {
-                    let _ = self.store.mark_wal_sent(item.id);
-                    sent += 1;
-                }
                 Ok(res) => {
-                    let msg = res
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("mcp_tool_error");
-                    let _ = self.store.mark_wal_retry(item.id, msg);
-                    failed += 1;
+                    let has_rpc_error = res.get("error").is_some();
+                    let has_tool_error = res
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !has_rpc_error && !has_tool_error {
+                        let _ = self.store.mark_wal_sent(item.id);
+                        sent += 1;
+                    } else {
+                        let msg = res
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                res.get("result")
+                                    .and_then(|r| r.get("content"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|c| c.get("text"))
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("mcp_tool_error");
+                        let _ = self.store.mark_wal_retry(item.id, msg);
+                        failed += 1;
+                    }
                 }
                 Err(err) => {
                     let _ = self.store.mark_wal_retry(item.id, &err);
@@ -144,13 +159,24 @@ impl HubState {
                 .and_then(Value::as_str)
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("hook_{}_{}", now_ms(), std::process::id()));
-            let args = json!({
+            let mut args = json!({
                 "tool": format!("hook.{event}"),
                 "summary": safe_summary,
                 "status": "completed",
-                "repo": git.as_ref().and_then(|g| g.repo.clone()),
-                "branch": git.as_ref().and_then(|g| g.branch.clone()),
+                "actionKey": req_id,
+                "eventId": req_id,
             });
+            if let Some(obj) = args.as_object_mut() {
+                if let Some(rt) = payload.get("runtime").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    obj.insert("harness".into(), Value::String(rt.to_string()));
+                }
+                if let Some(repo) = git.as_ref().and_then(|g| g.repo.as_ref()) {
+                    obj.insert("resource".into(), Value::String(repo.clone()));
+                }
+                if let Some(branch) = git.as_ref().and_then(|g| g.branch.as_ref()) {
+                    obj.insert("detail".into(), Value::String(format!("branch: {branch}")));
+                }
+            }
             wal_id = self
                 .store
                 .enqueue_wal(&req_id, "record_action", &args.to_string())

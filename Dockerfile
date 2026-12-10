@@ -1,5 +1,5 @@
 # engram: native Rust + Postgres/pgvector memory engine + gateway (gbrain retired).
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./

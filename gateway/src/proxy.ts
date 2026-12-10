@@ -1166,10 +1166,26 @@ async function callToolUnbounded(
         }
       }
     } else result = await brainClient().callTool({ name, arguments: name === "get_page" ? contextReadArguments(forwardedArgs) : forwardedArgs });
-    if (name === "get_page" && !result?.isError && argSlug && !isSharedContextSlug(argSlug) && inferSphereForSlug(argSlug) === "personal") {
+    if (name === "get_page" && !result?.isError && argSlug && !isSharedContextSlug(argSlug)) {
       const pageData = parseToolJson(result);
       const sample = typeof pageData?.compiled_truth === "string" ? pageData.compiled_truth : "";
-      await recordSessionRead(actor.orgId, sessionKey ?? actor.name, actor.name, "personal", sample).catch(() => {});
+      const pageSphere = inferSphereForSlug(argSlug);
+      if (activePolicies.length) {
+        const postReadVerdict = evaluatePolicyRules(activePolicies, {
+          actor,
+          sphere: pageSphere,
+          slug: argSlug,
+          text: sample,
+          operation: "read",
+        });
+        if (postReadVerdict.verdict === "deny") {
+          await audit(actor.name, name, summarizeArgs(forwardedArgs), "denied", argSlug);
+          return toolError("denied: blocked by workspace scoping policy.");
+        }
+      }
+      if (pageSphere === "personal") {
+        await recordSessionRead(actor.orgId, sessionKey ?? actor.name, actor.name, "personal", sample).catch(() => {});
+      }
     }
     await audit(token.name, name, summarizeArgs(forwardedArgs), result?.isError ? "error" : "ok", argSlug);
     return name === "search" ? capSearchResult(result) : result;

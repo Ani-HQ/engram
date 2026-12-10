@@ -274,16 +274,16 @@ export function backTranslatePolicy(ir: PolicyRuleIR): string {
 function actorSubjectCandidates(actor: TokenRecord): Set<string> {
   const out = new Set<string>(["all", `agent:${actor.name.toLowerCase()}`]);
   if (actor.profile) out.add(`profile:${actor.profile.toLowerCase()}`);
-  const labelSource = actor.connectionLabel ?? actor.source?.label ?? actor.name;
-  const normLabel = labelSource.trim().toLowerCase().replace(/\s+/g, "-");
-  if (normLabel) out.add(`label:${normLabel}`);
-  const harness = actor.source?.harness?.toLowerCase();
-  if (harness) out.add(`provider:${harness}`);
-  for (const prov of ["chatgpt", "claude", "grok", "gemini", "codex", "cursor"]) {
-    if (normLabel.includes(prov) || actor.name.toLowerCase().includes(prov)) {
-      out.add(`provider:${prov}`);
+  for (const rawLabel of [actor.connectionLabel, actor.source?.label, actor.name]) {
+    if (!rawLabel) continue;
+    const normLabel = rawLabel.trim().toLowerCase().replace(/\s+/g, "-");
+    if (normLabel) out.add(`label:${normLabel}`);
+    for (const prov of ["chatgpt", "claude", "grok", "gemini", "codex", "cursor"]) {
+      if (normLabel.includes(prov)) out.add(`provider:${prov}`);
     }
   }
+  const harness = actor.source?.harness?.toLowerCase();
+  if (harness) out.add(`provider:${harness}`);
   return out;
 }
 
@@ -323,13 +323,18 @@ export function evaluatePolicyRules(
     const { ir } = rule;
     if (!ir.operations.includes(ctx.operation)) continue;
     if (!ir.subjects.includes("all") && !ir.subjects.some(s => actorSubjects.has(s))) continue;
-    if (!ir.spheres.includes("all") && !ir.spheres.includes(sphereLower)) continue;
-
-    if (ir.topicPatterns.length) {
-      const matchedTopic = ir.topicPatterns.some(pat =>
-        (slugLower && topicMatchesPattern(slugLower, pat))
-        || (textLower && topicMatchesPattern(textLower, pat.replace(/\/\*$/, ""))));
-      if (!matchedTopic) continue;
+    const hasSpecificSphere = !ir.spheres.includes("all");
+    const hasTopicPattern = ir.topicPatterns.length > 0;
+    const matchedSphere = !hasSpecificSphere || ir.spheres.includes(sphereLower);
+    const matchedTopic = hasTopicPattern && ir.topicPatterns.some(pat =>
+      (slugLower && topicMatchesPattern(slugLower, pat))
+      || (textLower && topicMatchesPattern(textLower, pat.replace(/\/\*$/, ""))));
+    // Fail-closed union when both a sphere and topic keywords were named ("personal or health notes").
+    if (hasSpecificSphere && hasTopicPattern) {
+      if (!ir.spheres.includes(sphereLower) && !matchedTopic) continue;
+    } else {
+      if (!matchedSphere) continue;
+      if (hasTopicPattern && !matchedTopic) continue;
     }
 
     if (ir.excludeTerms.some(term => textLower.includes(term) || slugLower.includes(term))) {
