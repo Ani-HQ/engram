@@ -5,7 +5,7 @@ import type postgres from "postgres";
 // - Confirmed NL -> Symbolic IR scoping policies with 1:1 toggle parity (ADR D4)
 // - Split-conformal calibration feedback from Approvals (ADR D1, D4)
 // - Hashed soft session-taint ledger (ADR D3)
-export const PHASE2_SCHEMA_VERSION = 2026121002;
+export const PHASE2_SCHEMA_VERSION = 2026121101;
 
 export async function ensurePhase2Schema(db: postgres.Sql): Promise<void> {
   await db`

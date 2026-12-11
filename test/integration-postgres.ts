@@ -623,6 +623,60 @@ try {
       check(scenes.scenesConsolidated >= 1 && scenes.cellsProcessed >= 2, "consolidateMemScenes synthesizes compartment-isolated MemScenes inside real Postgres");
     });
     await stopBrains();
+
+    // Legacy gbrain auto-import must preserve tags, effective_date, and soft-deletes (deleted_at)
+    const { brainClient } = await import("../gateway/src/brain");
+    const { resetNativeMemorySchemaCache } = await import("../gateway/src/native-brain-schema");
+    const legacyBrain = poolFor(orgB.brainDb);
+    resetNativeMemorySchemaCache(orgB.brainDb);
+    await legacyBrain`DROP TABLE IF EXISTS pages, page_tags, native_chunks, native_page_versions, native_pages, native_temporal_edges, native_mem_scenes CASCADE`;
+    await legacyBrain`
+      CREATE TABLE pages (
+        id serial PRIMARY KEY,
+        source_id text NOT NULL DEFAULT 'default',
+        slug text NOT NULL,
+        type text NOT NULL DEFAULT 'note',
+        title text NOT NULL DEFAULT '',
+        compiled_truth text NOT NULL DEFAULT '',
+        timeline text NOT NULL DEFAULT '',
+        frontmatter jsonb NOT NULL DEFAULT '{}'::jsonb,
+        tags jsonb NOT NULL DEFAULT '[]'::jsonb,
+        content_hash text NOT NULL,
+        effective_date text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        deleted_at timestamptz
+      )`;
+    await legacyBrain`CREATE TABLE page_tags (slug text NOT NULL, tag text NOT NULL)`;
+    await legacyBrain`
+      INSERT INTO pages (source_id, slug, type, title, compiled_truth, tags, content_hash, effective_date, deleted_at)
+      VALUES
+        ('default', 'work/legacy-kept', 'note', 'Legacy Kept', ${"# Legacy Kept\n\nPreserved architecture note."}, ${legacyBrain.json(["arch"])}, ${"a".repeat(64)}, '2026-08-01', NULL),
+        ('default', 'personal/legacy-forgotten', 'note', 'Forgotten Secret', ${"# Forgotten\n\nDeleted canary-forgotten-991."}, ${legacyBrain.json([])}, ${"b".repeat(64)}, NULL, '2026-09-01T00:00:00Z')`;
+    await legacyBrain`INSERT INTO page_tags (slug, tag) VALUES ('work/legacy-kept', 'side-tag')`;
+
+    const actorB = normalizeToken({ name: "orgb-legacy-owner", orgId: orgB.id, role: "owner", canWrite: true });
+    await withOrg(orgB, actorB, async () => {
+      await ensureBrain(orgB);
+      const keptRes = await callTool(actorB, "get_page", { slug: "work/legacy-kept" });
+      equal(keptRes.isError, undefined, "Legacy non-deleted page imports cleanly");
+      const kept = JSON.parse(keptRes.content[0].text);
+      check(Array.isArray(kept.tags) && kept.tags.includes("arch") && kept.tags.includes("side-tag"), "Legacy tags from both pages.tags and page_tags are preserved");
+      equal(kept.effective_date, "2026-08-01", "Legacy effective_date is preserved");
+
+      const forgottenRes = await callTool(actorB, "get_page", { slug: "personal/legacy-forgotten" });
+      equal(forgottenRes.isError, true, "Soft-deleted legacy page must not resurrect during auto-import");
+      const recallForgotten = JSON.parse((await callTool(actorB, "recall", { query: "canary-forgotten-991" })).content[0].text);
+      check(!recallForgotten.results.some((r: any) => r.slug === "personal/legacy-forgotten"), "Soft-deleted legacy page must not appear in recall");
+      equal(Number((await legacyBrain`SELECT count(*)::int AS n FROM native_chunks WHERE slug = 'personal/legacy-forgotten'`)[0].n), 0, "Soft-deleted legacy page must have zero indexed chunks");
+
+      const restoredRes = JSON.parse((await brainClient().callTool({ name: "restore_page", arguments: { slug: "personal/legacy-forgotten" } })).content[0].text);
+      equal(restoredRes.status, "restored", "Explicit restore_page un-deletes an imported soft-deleted page");
+      const afterRestore = await callTool(actorB, "get_page", { slug: "personal/legacy-forgotten" });
+      equal(afterRestore.isError, undefined, "Restored page becomes readable");
+      check(Number((await legacyBrain`SELECT count(*)::int AS n FROM native_chunks WHERE slug = 'personal/legacy-forgotten'`)[0].n) >= 1, "Restored page re-indexes chunks for recall");
+    });
+    await stopBrains();
   }
 
   process.stdout.write(JSON.stringify({ ok: true, checks, postgres: "real", coverage: ["repeatable migrations", "physical tenant databases", "token and live session isolation", "action union and filters", "trial persistence", "public aggregate privacy and unpublishing", "CLI workspace creation and owner login", "concurrent action lifecycle and delivery idempotency", "fresh and stale public activity", "private grouped activity and contributor methods", "durable insight queue and provider budget", "task continuation checkpoints, conflicts and lifecycle", "private native request pairing, reviewer authority, delivery lifecycle and job linkage", "native bi-temporal pgvector + Rust PPR memory engine"] }) + "\n");

@@ -308,43 +308,124 @@ function vectorSqlLiteral(vec: readonly number[]): string {
   return `[${vec.map(v => Number(v.toFixed(6))).join(",")}]`;
 }
 
+async function indexNativeChunks(
+  db: postgres.Sql,
+  hasVector: boolean,
+  input: { pageId: number; slug: string; title: string; sphere: string; compiledTruth: string },
+): Promise<void> {
+  const chunks = chunkCompiledTruth(input.compiledTruth);
+  for (const chunk of chunks) {
+    const sig = extractGraphSignals(chunk.text);
+    const vec = embedText64(`${input.title}\n${chunk.text}`);
+    const chunkId = `nck_${sha256Hex(`${input.pageId}:${chunk.index}`).slice(0, 24)}`;
+    if (hasVector) {
+      await db`
+        INSERT INTO native_chunks (id, page_id, slug, sphere, chunk_index, char_offset, char_length, chunk_text, entities, wiki_links, embedding_64, embedding)
+        VALUES (${chunkId}, ${input.pageId}, ${input.slug}, ${input.sphere}, ${chunk.index}, ${chunk.offset}, ${chunk.length}, ${chunk.text}, ${db.json(sig.entities)}, ${db.json(sig.wiki_links)}, ${db.json(vec)}, ${vectorSqlLiteral(vec)}::vector)
+        ON CONFLICT (id) DO NOTHING`;
+    } else {
+      await db`
+        INSERT INTO native_chunks (id, page_id, slug, sphere, chunk_index, char_offset, char_length, chunk_text, entities, wiki_links, embedding_64)
+        VALUES (${chunkId}, ${input.pageId}, ${input.slug}, ${input.sphere}, ${chunk.index}, ${chunk.offset}, ${chunk.length}, ${chunk.text}, ${db.json(sig.entities)}, ${db.json(sig.wiki_links)}, ${db.json(vec)})
+        ON CONFLICT (id) DO NOTHING`;
+    }
+  }
+}
+
+function collectLegacyTags(...sources: unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const src of sources) {
+    if (!Array.isArray(src)) continue;
+    for (const item of src) {
+      const tag = typeof item === "string" ? item.trim() : "";
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
 async function importLegacyGbrainPages(db: postgres.Sql, hasVector: boolean): Promise<void> {
   const reg = await db`SELECT to_regclass('public.pages') AS name`.catch(() => []);
   if (!reg[0]?.name) return;
 
+  const pageTagsReg = await db`SELECT to_regclass('public.page_tags') AS name`.catch(() => []);
+  const tagsByPageId = new Map<string, string[]>();
+  const tagsBySlug = new Map<string, string[]>();
+  if (pageTagsReg[0]?.name) {
+    const tagRows = await db`SELECT to_jsonb(pt) AS data FROM page_tags pt`.catch(() => []);
+    for (const row of tagRows) {
+      const td = (row.data && typeof row.data === "object" ? row.data : {}) as Record<string, unknown>;
+      const tag = typeof td.tag === "string" ? td.tag.trim() : typeof td.name === "string" ? td.name.trim() : "";
+      if (!tag) continue;
+      const pageId = td.page_id !== undefined && td.page_id !== null ? String(td.page_id).trim() : "";
+      const tagSlug = typeof td.slug === "string" ? td.slug.trim() : "";
+      if (pageId) {
+        const list = tagsByPageId.get(pageId) ?? [];
+        list.push(tag);
+        tagsByPageId.set(pageId, list);
+      }
+      if (tagSlug) {
+        const list = tagsBySlug.get(tagSlug) ?? [];
+        list.push(tag);
+        tagsBySlug.set(tagSlug, list);
+      }
+    }
+  }
+
   for (let batch = 0; batch < 200; batch++) {
     const legacyRows = await db`
-      SELECT p.source_id, p.slug, p.type, p.title, p.compiled_truth, p.timeline, p.frontmatter, p.content_hash, p.updated_at
+      SELECT to_jsonb(p) AS data
       FROM pages p
       WHERE coalesce(trim(p.slug), '') <> ''
         AND NOT EXISTS (
-          SELECT 1 FROM native_pages np WHERE np.source_id = coalesce(p.source_id, 'default') AND np.slug = trim(p.slug)
+          SELECT 1 FROM native_pages np
+          WHERE np.source_id = coalesce(to_jsonb(p)->>'source_id', 'default')
+            AND np.slug = trim(p.slug)
         )
-      ORDER BY p.updated_at DESC, p.slug ASC
+      ORDER BY p.slug ASC
       LIMIT 500`.catch(() => []);
     if (!legacyRows.length) break;
 
     let importedInBatch = 0;
     for (const row of legacyRows) {
-      const slug = String(row.slug ?? "").trim();
+      const d = (row.data && typeof row.data === "object" ? row.data : {}) as Record<string, unknown>;
+      const slug = String(d.slug ?? "").trim();
       if (!slug) continue;
-      const sourceId = String(row.source_id ?? "default");
-      const compiledTruth = String(row.compiled_truth ?? "");
-      const title = String(row.title ?? slug);
-      const type = String(row.type ?? "note");
-      const timeline = String(row.timeline ?? "");
-      const frontmatter = row.frontmatter && typeof row.frontmatter === "object" ? row.frontmatter : {};
-      const contentHash = typeof row.content_hash === "string" && /^[a-f0-9]{64}$/.test(row.content_hash)
-        ? row.content_hash
+      const sourceId = typeof d.source_id === "string" && d.source_id.trim() ? d.source_id.trim() : "default";
+      const compiledTruth = String(d.compiled_truth ?? "");
+      const title = typeof d.title === "string" && d.title.trim() ? d.title : slug;
+      const type = typeof d.type === "string" && d.type.trim() ? d.type : "note";
+      const timeline = typeof d.timeline === "string" ? d.timeline : "";
+      const frontmatter = d.frontmatter && typeof d.frontmatter === "object" && !Array.isArray(d.frontmatter)
+        ? (d.frontmatter as Record<string, unknown>)
+        : {};
+      const legacyIdKey = d.id !== undefined && d.id !== null ? String(d.id).trim() : "";
+      const tags = collectLegacyTags(
+        d.tags,
+        frontmatter.tags,
+        legacyIdKey ? tagsByPageId.get(legacyIdKey) : undefined,
+        tagsBySlug.get(slug),
+      );
+      const contentHash = typeof d.content_hash === "string" && /^[a-f0-9]{64}$/.test(d.content_hash)
+        ? d.content_hash
         : sha256Hex(compiledTruth);
+      const effectiveDate = typeof d.effective_date === "string" && d.effective_date.trim()
+        ? d.effective_date.trim()
+        : null;
+      const updatedAt = d.updated_at ? new Date(String(d.updated_at)) : new Date();
+      const createdAt = d.created_at ? new Date(String(d.created_at)) : updatedAt;
+      const deletedAt = d.deleted_at ? new Date(String(d.deleted_at)) : null;
       const sphere = inferSphereForSlug(slug);
       const [inserted] = await db`
         INSERT INTO native_pages (
-          source_id, slug, type, title, compiled_truth, timeline, frontmatter, tags, sphere, content_hash, created_at, updated_at
+          source_id, slug, type, title, compiled_truth, timeline, frontmatter, tags, sphere, content_hash, effective_date, deleted_at, created_at, updated_at
         ) VALUES (
           ${sourceId}, ${slug}, ${type}, ${title}, ${compiledTruth}, ${timeline},
-          ${db.json(frontmatter)}, ${db.json([])}, ${sphere}, ${contentHash},
-          ${row.updated_at ?? new Date()}, ${row.updated_at ?? new Date()}
+          ${db.json(frontmatter as postgres.JSONValue)}, ${db.json(tags)}, ${sphere}, ${contentHash}, ${effectiveDate}, ${deletedAt},
+          ${createdAt}, ${updatedAt}
         )
         ON CONFLICT (source_id, slug) DO NOTHING
         RETURNING id`;
@@ -353,21 +434,9 @@ async function importLegacyGbrainPages(db: postgres.Sql, hasVector: boolean): Pr
       const pageId = Number(inserted.id);
       await db`
         INSERT INTO native_page_versions (source_id, slug, title, type, compiled_truth, timeline, frontmatter, tags, content_hash, valid_from, tx_from)
-        VALUES (${sourceId}, ${slug}, ${title}, ${type}, ${compiledTruth}, ${timeline}, ${db.json(frontmatter)}, ${db.json([])}, ${contentHash}, ${row.updated_at ?? new Date()}, ${row.updated_at ?? new Date()})`;
-      const chunks = chunkCompiledTruth(compiledTruth);
-      for (const chunk of chunks) {
-        const sig = extractGraphSignals(chunk.text);
-        const vec = embedText64(`${title}\n${chunk.text}`);
-        const chunkId = `nck_${sha256Hex(`${pageId}:${chunk.index}`).slice(0, 24)}`;
-        if (hasVector) {
-          await db`
-            INSERT INTO native_chunks (id, page_id, slug, sphere, chunk_index, char_offset, char_length, chunk_text, entities, wiki_links, embedding_64, embedding)
-            VALUES (${chunkId}, ${pageId}, ${slug}, ${sphere}, ${chunk.index}, ${chunk.offset}, ${chunk.length}, ${chunk.text}, ${db.json(sig.entities)}, ${db.json(sig.wiki_links)}, ${db.json(vec)}, ${vectorSqlLiteral(vec)}::vector)`;
-        } else {
-          await db`
-            INSERT INTO native_chunks (id, page_id, slug, sphere, chunk_index, char_offset, char_length, chunk_text, entities, wiki_links, embedding_64)
-            VALUES (${chunkId}, ${pageId}, ${slug}, ${sphere}, ${chunk.index}, ${chunk.offset}, ${chunk.length}, ${chunk.text}, ${db.json(sig.entities)}, ${db.json(sig.wiki_links)}, ${db.json(vec)})`;
-        }
+        VALUES (${sourceId}, ${slug}, ${title}, ${type}, ${compiledTruth}, ${timeline}, ${db.json(frontmatter as postgres.JSONValue)}, ${db.json(tags)}, ${contentHash}, ${createdAt}, ${updatedAt})`;
+      if (!deletedAt) {
+        await indexNativeChunks(db, hasVector, { pageId, slug, title, sphere, compiledTruth });
       }
     }
     if (importedInBatch === 0 || legacyRows.length < 500) break;
@@ -1006,10 +1075,25 @@ export function createNativeBrainClient(org: BrainOrg, injectedDb?: postgres.Sql
   async function restorePage(args: Record<string, unknown>) {
     const slug = normalizeSlug(args.slug);
     if (!slug) return toolErr("page_not_found: empty slug");
-    return withMemoryWriteLock(() => runDb(async db => {
-      const rows = await db`SELECT id FROM native_pages WHERE source_id = 'default' AND slug = ${slug}`;
+    return withMemoryWriteLock(() => runDb(async (db, hasVector) => {
+      const rows = await db`
+        SELECT id, slug, title, sphere, compiled_truth
+        FROM native_pages
+        WHERE source_id = 'default' AND slug = ${slug}`;
       if (!rows[0]) return toolErr(`page_not_found: ${slug}`);
-      await db`UPDATE native_pages SET deleted_at = NULL, updated_at = clock_timestamp() WHERE id = ${rows[0].id}`;
+      const pageId = Number(rows[0].id);
+      await db`UPDATE native_pages SET deleted_at = NULL, updated_at = clock_timestamp() WHERE id = ${pageId}`;
+      const chunkCount = Number((await db`SELECT count(*)::int AS n FROM native_chunks WHERE page_id = ${pageId}`)[0]?.n ?? 0);
+      const compiledTruth = String(rows[0].compiled_truth ?? "");
+      if (chunkCount === 0 && compiledTruth.trim()) {
+        await indexNativeChunks(db, hasVector, {
+          pageId,
+          slug: String(rows[0].slug),
+          title: String(rows[0].title ?? slug),
+          sphere: String(rows[0].sphere ?? "general"),
+          compiledTruth,
+        });
+      }
       return toolJson({ status: "restored", slug });
     }));
   }

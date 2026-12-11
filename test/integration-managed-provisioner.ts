@@ -66,9 +66,57 @@ async function checkProvisionerJobBootstrap(template: string, admin: postgres.Sq
     assert.deepEqual(retry.provisioning, { ready: 0, failed: 0, pending: 0 }); checks++;
     assert.equal(Number((await db`SELECT count(*) AS n FROM jev_operator_access`)[0].n), 1); checks++;
     assert.deepEqual((await db`SELECT s.enabled,o.policies->'jevProcessing' AS consent FROM workspace_jev_settings s JOIN orgs o ON o.id=s.org_id WHERE s.org_id=1`)[0], { enabled: false, consent: false }); checks++;
+
+    // Existing ready tenant DBs (org >= 2) must be migrated on hosted upgrades
+    // when PHASE2_SCHEMA_VERSION / gateway schema advances without --reprovision-all.
+    const existingTenantId = 710002, existingTenantDb = `brain_org_${existingTenantId}`;
+    await admin.unsafe(`DROP DATABASE IF EXISTS ${existingTenantDb} WITH (FORCE)`);
+    await admin.unsafe(`DROP ROLE IF EXISTS engram_tenant_${existingTenantId}`);
+    await admin.unsafe(`CREATE DATABASE ${existingTenantDb} OWNER ${provisioner}`);
+    const tenantExt = postgres(template.replace("__DB__", existingTenantDb), { max: 1, onnotice() {} });
+    try {
+      for (const extension of ["vector", "pg_trgm", "pgcrypto"]) await tenantExt.unsafe(`CREATE EXTENSION IF NOT EXISTS ${extension}`);
+    } finally {
+      await tenantExt.end({ timeout: 1 });
+    }
+    await db`INSERT INTO orgs (id, name, slug, kind, brain_db, data_db, home_dir, provisioning_status)
+      VALUES (${existingTenantId}, 'Existing Ready Tenant', 'existing-ready-tenant', 'personal', ${existingTenantDb}, ${existingTenantDb}, ${`org-${existingTenantId}`}, 'pending')`;
+    const firstTenantRun = await child(`const {main}=await import('./gateway/src/jobs/provision');await main();`);
+    assert.deepEqual(firstTenantRun.provisioning, { ready: 1, failed: 0, pending: 0 }); checks++;
+
+    const downgrade = await child(`
+      const postgres = (await import('postgres')).default;
+      const { tenantDbUrl } = await import('./gateway/src/tenant-db');
+      const t = postgres(tenantDbUrl('${existingTenantDb}'), { max: 1, onnotice() {} });
+      try {
+        await t\`DROP TABLE IF EXISTS work_canvas_ops, work_canvas_promotions, work_canvases\`;
+        await t\`ALTER TABLE memory_entries DROP COLUMN IF EXISTS sphere, DROP COLUMN IF EXISTS provenance, DROP COLUMN IF EXISTS quarantine_state\`;
+        console.log(JSON.stringify({ ok: true }));
+      } finally { await t.end({ timeout: 1 }); }
+    `);
+    assert.equal(downgrade.ok, true); checks++;
+    await db`UPDATE engram_schema_state SET phase2_version = 2026121002 WHERE id = true`;
+
+    const upgradeRun = await child(`const {main}=await import('./gateway/src/jobs/provision');await main();`);
+    assert.deepEqual(upgradeRun.provisioning, { ready: 0, failed: 0, pending: 0 }); checks++;
+    const verified = await child(`
+      const postgres = (await import('postgres')).default;
+      const { tenantDbUrl } = await import('./gateway/src/tenant-db');
+      const t = postgres(tenantDbUrl('${existingTenantDb}'), { max: 1, onnotice() {} });
+      try {
+        const tables = await t\`SELECT to_regclass('public.work_canvases') AS c, to_regclass('public.work_canvas_ops') AS ops, to_regclass('public.work_canvas_promotions') AS p\`;
+        const cols = await t\`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'memory_entries' AND column_name IN ('sphere', 'provenance', 'quarantine_state') ORDER BY column_name\`;
+        console.log(JSON.stringify({ ok: true, tables: tables[0], cols: cols.map(c => c.column_name) }));
+      } finally { await t.end({ timeout: 1 }); }
+    `);
+    assert.equal(verified.ok, true); checks++;
+    assert.ok(verified.tables.c && verified.tables.ops && verified.tables.p, "Ready tenant DB must receive new workboard tables on hosted upgrade"); checks++;
+    assert.deepEqual(verified.cols, ["provenance", "quarantine_state", "sphere"], "Ready tenant memory_entries must receive sphere/provenance/quarantine_state columns on hosted upgrade"); checks++;
     return checks;
   } finally {
     await Promise.all([db?.end({ timeout: 1 }), reader?.end({ timeout: 1 })]);
+    await admin.unsafe("DROP DATABASE IF EXISTS brain_org_710002 WITH (FORCE)").catch(() => {});
+    await admin.unsafe("DROP ROLE IF EXISTS engram_tenant_710002").catch(() => {});
     if (isolated) {
       await admin.unsafe("DROP DATABASE IF EXISTS engram_gateway WITH (FORCE)");
       await admin.unsafe(`ALTER DATABASE ${saved} RENAME TO engram_gateway`);

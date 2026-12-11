@@ -624,6 +624,27 @@ export async function migrate(options: { force?: boolean } = {}) {
   await ensureCloudInteropSchema(sql);
   await ensurePhase2Schema(sql);
   await protectGatewayMetadata(sql);
+  if (databaseSecurity.authority === "provisioner") {
+    const readyWorkspaces = await sql`
+      SELECT o.id, o.brain_db, o.data_db, o.home_dir
+      FROM orgs o
+      JOIN pg_database d ON d.datname = o.data_db
+      WHERE o.provisioning_status = 'ready'
+        AND o.data_db <> 'engram_gateway'
+        AND o.data_db <> 'pending'
+        AND o.brain_db <> 'pending'
+      ORDER BY o.id`;
+    for (const workspace of readyWorkspaces) {
+      const id = Number(workspace.id);
+      const expectedBrain = `brain_org_${id}`;
+      if (!Number.isSafeInteger(id) || id < 2 || workspace.brain_db !== expectedBrain || workspace.data_db !== expectedBrain || workspace.home_dir !== `org-${id}`) {
+        throw new Error("Invalid workspace storage binding during migration");
+      }
+      const tenantReady = await assertTenantDatabaseReady(expectedBrain).then(() => true, () => false);
+      if (!tenantReady) await ensureDatabase(expectedBrain);
+      await migrateTenantDataTables(expectedBrain);
+    }
+  }
   await markSchemaReady(sql);
   if (databaseSecurity.authority === "inline") {
     const workspaces = await sql`SELECT id, brain_db, data_db, home_dir FROM orgs WHERE brain_db != 'pending' AND data_db != 'pending'`;
