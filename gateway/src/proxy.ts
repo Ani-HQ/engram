@@ -860,7 +860,7 @@ async function recall(
           actor,
           sphere: inferSphereForSlug(slug),
           slug,
-          text: typeof hit?.chunk_text === "string" ? hit.chunk_text : undefined,
+          text: [hit?.title, hit?.chunk_text].filter(v => typeof v === "string" && v).join("\n") || undefined,
           operation: "read",
         });
         if (verdict.verdict === "deny") return false;
@@ -1148,7 +1148,7 @@ async function callToolUnbounded(
               actor,
               sphere: inferSphereForSlug(slug),
               slug,
-              text: typeof row?.chunk_text === "string" ? row.chunk_text : undefined,
+              text: [row?.title, row?.chunk_text].filter(v => typeof v === "string" && v).join("\n") || undefined,
               operation: "read",
             });
             if (verdict.verdict === "deny") return false;

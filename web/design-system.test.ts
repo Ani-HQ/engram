@@ -316,6 +316,9 @@ describe('conflictChoiceCard and policyTogglePreview', () => {
     }) as Element;
     expect(hasClass(panel, 'ds-policy-preview')).toBe(true);
     expect(panel.textContent).toContain('Block provider:openai from reading personal memories.');
+    expect(panel.textContent).toContain('Applies to (comma-separated)');
+    expect(panel.textContent).toContain('Topics & keywords (optional)');
+    expect(panel.textContent).toContain('Exceptions — skip rule when present (optional)');
     const allowBtn = all(panel).find(n => n.tag === 'button' && n.textContent === 'Allow');
     allowBtn?.dispatch('click');
     expect(changedTo?.effect).toBe('allow');

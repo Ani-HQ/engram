@@ -1063,9 +1063,9 @@ export function policyTogglePreview({
 
   const parseTokens = value => value.split(',').map(v => v.trim()).filter(Boolean);
   for (const [key, title, placeholder] of [
-    ['subjects', 'Subjects (comma-separated)', 'provider:openai, provider:anthropic, all'],
-    ['topicPatterns', 'Topic patterns (optional)', 'health/*, finance/*'],
-    ['excludeTerms', 'Keyword filters (optional)', 'salary, password'],
+    ['subjects', 'Applies to (comma-separated)', 'group:team, label:business-chatgpt, provider:claude, all'],
+    ['topicPatterns', 'Topics & keywords (optional)', 'travel/*, health/*, salary'],
+    ['excludeTerms', 'Exceptions — skip rule when present (optional)', 'public-status, approved-summary'],
   ]) {
     const fieldWrap = document.createElement('label');
     fieldWrap.setAttribute('class', 'field ds-policy-field');

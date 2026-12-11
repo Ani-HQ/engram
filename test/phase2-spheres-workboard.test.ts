@@ -166,6 +166,136 @@ describe("Phase 2: NL Policy IR, Conformal Auto-Scoping & CRDT Workboard", () =>
     }).verdict).toBe("abstain");
   });
 
+  test("never share personal travel plans with the team blocks read access for team/work actors while keeping personal agents & work notes open", () => {
+    const travelIr = compileNaturalLanguagePolicy("never share my personal travel plans with the team.");
+    expect(travelIr).toEqual({
+      version: 1,
+      effect: "deny",
+      subjects: ["group:team"],
+      spheres: ["personal"],
+      operations: ["read"],
+      topicPatterns: ["travel/*"],
+      excludeTerms: [],
+    });
+    expect(backTranslatePolicy(travelIr)).toBe(
+      "Deny read access to spheres [personal] matching topics [travel/*] for [group:team].",
+    );
+
+    const travelRule = {
+      id: "spol_travel",
+      orgId: 1,
+      name: "Protect personal travel plans",
+      sourceNl: "never share my personal travel plans with the team.",
+      backTranslation: backTranslatePolicy(travelIr),
+      ir: travelIr,
+      toggles: policyIrToToggles(travelIr),
+      enabled: true,
+      confirmedBy: "owner@example.test",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const teammateToken = {
+      name: "teammate-claude",
+      orgId: 1,
+      role: "member" as const,
+      canWrite: true,
+      kind: "token" as const,
+      email: "teammate@example.test",
+      scopes: ["memory:read", "memory:write"],
+    };
+    const personalAgentToken = {
+      name: "personal-chatgpt",
+      orgId: 1,
+      role: "agent" as const,
+      canWrite: true,
+      kind: "oauth" as const,
+      email: "owner@example.test",
+      scopes: ["memory:read", "memory:write"],
+      profile: "personal",
+      spheres: ["personal"],
+      connectionLabel: "Personal ChatGPT",
+    };
+
+    // Blocks team members & work-scoped agents reading personal/general travel notes
+    expect(evaluatePolicyRules([travelRule], {
+      actor: teammateToken as any,
+      sphere: "personal",
+      slug: "personal/travel-kyoto",
+      operation: "read",
+    }).verdict).toBe("deny");
+
+    expect(evaluatePolicyRules([travelRule], {
+      actor: oauthAgentToken as any,
+      sphere: "general",
+      slug: "notes/kyoto-trip",
+      text: "Flight itinerary to Kyoto",
+      operation: "read",
+    }).verdict).toBe("deny");
+
+    // Work travel reimbursement and non-travel personal notes stay open
+    expect(evaluatePolicyRules([travelRule], {
+      actor: teammateToken as any,
+      sphere: "work",
+      slug: "work/travel-reimbursement",
+      operation: "read",
+    }).verdict).toBe("abstain");
+
+    expect(evaluatePolicyRules([travelRule], {
+      actor: teammateToken as any,
+      sphere: "personal",
+      slug: "personal/groceries",
+      text: "Buy coffee beans",
+      operation: "read",
+    }).verdict).toBe("abstain");
+
+    // Owner's personal-scoped agent retains both read & write access
+    expect(evaluatePolicyRules([travelRule], {
+      actor: personalAgentToken as any,
+      sphere: "personal",
+      slug: "personal/travel-kyoto",
+      operation: "read",
+    }).verdict).toBe("abstain");
+
+    expect(evaluatePolicyRules([travelRule], {
+      actor: personalAgentToken as any,
+      sphere: "personal",
+      slug: "personal/travel-kyoto",
+      operation: "write",
+    }).verdict).toBe("abstain");
+
+    // Open-vocabulary topic extraction and friendly toggle shorthand
+    const visaIr = compileNaturalLanguagePolicy("never share my personal visa documents with coworkers");
+    expect(visaIr).toEqual({
+      version: 1,
+      effect: "deny",
+      subjects: ["group:team"],
+      spheres: ["personal"],
+      operations: ["read"],
+      topicPatterns: ["visa/*"],
+      excludeTerms: [],
+    });
+
+    const shorthandIr = compilePolicyFromToggles({
+      effect: "deny",
+      subjects: ["team", "claude"],
+      spheres: ["personal"],
+      read: true,
+      write: false,
+      topicPatterns: "travel/*, passport/*",
+      excludeTerms: "",
+    });
+    expect(shorthandIr).toEqual({
+      version: 1,
+      effect: "deny",
+      subjects: ["group:team", "provider:claude"],
+      spheres: ["personal"],
+      operations: ["read"],
+      topicPatterns: ["passport/*", "travel/*"],
+      excludeTerms: [],
+    });
+  });
+
   test("/api/spheres requires owner human session and rejects unconfirmed NL policies", async () => {
     const { db, storedPolicies } = makeFakeSpheresDb();
 

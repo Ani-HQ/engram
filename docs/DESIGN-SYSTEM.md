@@ -652,7 +652,8 @@ at `<= 720px` with actor pills, UTC timestamps, wrap-safe `<pre>` values, and ex
 Natural-language compartment rules use `policyTogglePreview()` (`.ds-policy-preview`,
 `.ds-policy-sentence`, `.ds-choice-chip`) so each compiled rule shows its live deterministic
 back-translation (`aria-live="polite"`) paired 1:1 with `Allow`/`Block`/`Require approval`
-segments, Read/Write `.ds-switch` controls, compartment pills, and explicit confirmation
+segments, Read/Write `.ds-switch` controls, compartment pills, truthful `Applies to`,
+`Topics & keywords`, and `Exceptions` inputs, and explicit confirmation
 before persistence. Interactive chips and inline switches preserve the 44px minimum target
 on phones (`<= 600px`) and stop transitions under reduced motion.
 

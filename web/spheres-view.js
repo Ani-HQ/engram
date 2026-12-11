@@ -4,9 +4,9 @@ import { loadingState, observeLoadingMotion, pill, policyTogglePreview, showToas
 import { workButton as button, workEmpty, workNotice, workIdentity } from "./work-board-dom.js";
 
 const RULE_EXAMPLES = [
-  "Never let Business ChatGPT read personal notes",
-  "Only let Claude read and write work and projects",
-  "Require approval before any agent writes personal health notes",
+  "Never share my personal travel plans with the team",
+  "Never let Business ChatGPT read personal or health notes",
+  "Require approval before any agent writes personal finance notes",
 ];
 
 /**
@@ -73,7 +73,7 @@ export function spheresView({
       value: nlDraft,
       maxlength: 280,
       disabled: !isOwner || compiling || confirming,
-      placeholder: "Example: Never let Business ChatGPT read personal or health notes",
+      placeholder: "Example: Never share my personal travel plans with the team",
       "aria-label": "Natural language scoping rule",
       oninput: event => { nlDraft = event.target.value; },
     });

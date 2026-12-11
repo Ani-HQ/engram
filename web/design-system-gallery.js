@@ -485,8 +485,14 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       { actor: 'claude-code', value: 'Roll out Postgres session ledger in US region first', updated_at_ms: Date.parse('2026-12-10T10:15:00Z') },
       { actor: 'codex', value: 'Roll out Postgres session ledger globally with read replica fallback', updated_at_ms: Date.parse('2026-12-10T10:16:00Z') },
     ];
-    let dsToggles = { effect: 'deny', subjects: ['provider:openai'], spheres: ['personal'], read: true, write: false, topicPatterns: [], excludeTerms: [] };
-    const dsSentence = next => `${next.effect === 'allow' ? 'Allow' : next.effect === 'require_approval' ? 'Require approval before' : 'Never let'} ${next.subjects.join(', ')} ${[next.read && 'read', next.write && 'write'].filter(Boolean).join(' and ')} ${next.spheres.join(', ')} memories.`;
+    let dsToggles = { effect: 'deny', subjects: ['group:team'], spheres: ['personal'], read: true, write: false, topicPatterns: ['travel/*'], excludeTerms: [] };
+    const dsSentence = next => {
+      const verb = next.effect === 'allow' ? 'Allow' : next.effect === 'require_approval' ? 'Require explicit human approval for' : 'Deny';
+      const ops = [next.read && 'read', next.write && 'write'].filter(Boolean).join(' and ') || 'read and write';
+      const topics = Array.isArray(next.topicPatterns) && next.topicPatterns.length ? ` matching topics [${next.topicPatterns.join(', ')}]` : '';
+      const excl = Array.isArray(next.excludeTerms) && next.excludeTerms.length ? ` excluding [${next.excludeTerms.join(', ')}]` : '';
+      return `${verb} ${ops} access to spheres [${next.spheres.join(', ')}]${topics} for [${next.subjects.join(', ')}]${excl}.`;
+    };
     const renderDsWidgets = () => {
       host.replaceChildren(
         conflictChoiceCard({

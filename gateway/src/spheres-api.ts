@@ -107,9 +107,15 @@ export async function handleSpheresApi(
     const body = await readJsonBody(req);
     if (body instanceof Response) return body;
     try {
-      const ir = typeof body.nl === "string"
-        ? compileNaturalLanguagePolicy(body.nl)
-        : compilePolicyFromToggles(body.toggles);
+      let ir;
+      if (typeof body.nl === "string") {
+        const wsSpheres = await listWorkspaceSpheres(actor.orgId, db);
+        ir = compileNaturalLanguagePolicy(body.nl, {
+          customSpheres: wsSpheres.map(s => s.slug),
+        });
+      } else {
+        ir = compilePolicyFromToggles(body.toggles);
+      }
       return json({
         ir,
         toggles: policyIrToToggles(ir),
