@@ -24,6 +24,7 @@ import {
 } from "./handoff-triggers";
 import { canonicalResource, resourceHost } from "./oauth";
 import { isHuman, normalizeToken, type TokenRecord } from "./policies";
+import { publishWorkspaceEvent } from "./live-stream";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const CONNECTION_ID_RE = /^(?:token:[1-9]\d{0,9}|oauth:[a-f0-9]{64})$/;
@@ -102,6 +103,7 @@ export async function handleInteropApi(
       spheres: normalizeSpheres(body.spheres),
       updatedBy: actor.email ?? actor.name,
     }, db);
+    publishWorkspaceEvent(actor.orgId, "spheres");
     return json({ connection: updated });
   }
 
@@ -137,8 +139,8 @@ export async function handleInteropApi(
       spheres: normalizeSpheres(body.spheres),
       createdBy: actor.email ?? actor.name,
     }, db);
-    return json({
-      profile: {
+    publishWorkspaceEvent(actor.orgId, "spheres");
+    return json({ profile: {
         ...profile,
         mcpUrl: canonicalResource(host, profile.slug),
         protectedResourceMetadataUrl: `${host}/.well-known/oauth-protected-resource/mcp/p/${profile.slug}`,
@@ -155,6 +157,7 @@ export async function handleInteropApi(
     if (!slug) return json({ error: "Invalid profile slug." }, 400);
     const deleted = await deleteMcpProfile(actor.orgId, slug, db);
     if (!deleted) return json({ error: "Profile not found." }, 404);
+    publishWorkspaceEvent(actor.orgId, "spheres");
     return json({ ok: true, slug });
   }
 

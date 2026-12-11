@@ -15,6 +15,7 @@ const {
   evaluateConformalScope,
   evaluateWriteScoping,
   extractSensitiveShingleHashes,
+  rerouteSlugToSphere,
   tsEvaluateConformalScope,
 } = await import("../gateway/src/conformal-scoping");
 const {
@@ -519,5 +520,12 @@ describe("Phase 2: NL Policy IR, Conformal Auto-Scoping & CRDT Workboard", () =>
     expect(Object.keys(result.targetCanvas.crdtState.facets)).toEqual(["architecture"]);
     expect(result.targetCanvas.crdtState.facets.architecture.branches[0].value).not.toContain("sk-1234567890");
     expect(result.targetCanvas.crdtState.facets.architecture.branches[0].value).toContain("REDACTED_API_KEY");
+  });
+
+  test("rerouteSlugToSphere moves quarantined slugs cleanly across compartments", () => {
+    expect(rerouteSlugToSphere("work/team-standup", "work", "personal")).toBe("personal/team-standup");
+    expect(rerouteSlugToSphere("personal/health/notes", "personal", "personal")).toBe("personal/health/notes");
+    expect(rerouteSlugToSphere("notes/deploy", "work", "projects")).toBe("projects/deploy");
+    expect(rerouteSlugToSphere("standalone", "work", "personal")).toBe("personal/standalone");
   });
 });

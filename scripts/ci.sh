@@ -37,7 +37,7 @@ fi
 
 step "shim connect works without node_modules"; node shim/index.js connect --list
 step "bun install --frozen-lockfile"; bun install --frozen-lockfile
-step "Rust engram-core, engramd and engram-hook tests"; cargo test --workspace
+step "Rust engram-core, engramd and engram-hook tests"; cargo test --workspace && cargo build --release -p engram-core-ffi
 step "TypeScript typecheck"; bun run typecheck
 step "bun test"; bun test
 step "insights evaluation checks"; bun test/eval-insights.ts

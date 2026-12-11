@@ -43,5 +43,22 @@ export function reviewPlan(item, entry) {
   }
   if (["topic_route", "uncertain_relation"].includes(item.kind)) return { supported: true, title: "Record a review decision", target: "meta/review-decisions",
     change: `Record approval of this ${item.kind.replaceAll("_", " ")} proposal in the review log.`, note: "The current review action does not move or rewrite the source memory." };
+  if (item.kind === "sphere_quarantine") {
+    const proposedSphere = typeof payload.proposedSphere === "string" && payload.proposedSphere.trim() ? payload.proposedSphere.trim().toLowerCase() : "personal";
+    const reason = typeof payload.reason === "string" ? payload.reason.replaceAll("_", " ") : "compartment review";
+    const predictionSet = Array.isArray(payload.predictionSet) ? payload.predictionSet.map(String) : [];
+    return {
+      supported: true,
+      quarantine: true,
+      proposedSphere,
+      predictionSet,
+      tainted: Boolean(payload.tainted),
+      mixedSensitivity: Boolean(payload.mixedSensitivity),
+      title: "Confirm compartment before indexing",
+      target: payload.slug || entry?.slug || proposedSphere,
+      change: `Confirm the target compartment before indexing into shared recall (suggested: ${proposedSphere}; reason: ${reason}).`,
+      note: "Approving writes this memory into the confirmed compartment and calibrates automatic routing. Rejecting keeps it out of shared recall.",
+    };
+  }
   return { supported: false, title: "Proposal details", target: null, change: "This proposal type has no supported approval action.", note: "You can defer or reject it without changing memory." };
 }

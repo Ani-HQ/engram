@@ -282,3 +282,45 @@ describe('flex counters', () => {
     expect(frames).toHaveLength(0); expect(value.textContent).toBe('99K'); expect(value.attrs.title).toBe('99,000');
   });
 });
+
+describe('conflictChoiceCard and policyTogglePreview', () => {
+  test('renders MV-Register conflict branches cleanly and wires selection callback', async () => {
+    const { conflictChoiceCard } = await import('./design-system.js');
+    const chosen: string[] = [];
+    const card = conflictChoiceCard({
+      field: 'facets.architecture',
+      branches: [
+        { actor: 'claude', value: 'Use Postgres ledger', updated_at_ms: Date.parse('2026-12-10T10:00:00Z') },
+        { actor: 'codex', value: 'Use SQLite edge cache', updated_at_ms: Date.parse('2026-12-10T10:01:00Z') },
+      ],
+      onResolve: branch => chosen.push(branch.actor),
+    }) as Element;
+    expect(hasClass(card, 'ds-conflict-card')).toBe(true);
+    expect(card.textContent).toContain('Facet · architecture');
+    expect(card.textContent).toContain('2 versions');
+    const buttons = all(card).filter(n => n.tag === 'button');
+    expect(buttons).toHaveLength(2);
+    buttons[1].dispatch('click');
+    expect(chosen).toEqual(['codex']);
+  });
+
+  test('renders 1:1 NL policy toggles and deterministic back-translation', async () => {
+    const { policyTogglePreview } = await import('./design-system.js');
+    let confirmed = false;
+    let changedTo: any = null;
+    const panel = policyTogglePreview({
+      toggles: { effect: 'deny', subjects: ['provider:openai'], spheres: ['personal'], read: true, write: false, topicPatterns: [], excludeTerms: [] },
+      backTranslation: 'Block provider:openai from reading personal memories.',
+      onChange: next => { changedTo = next; },
+      onConfirm: () => { confirmed = true; },
+    }) as Element;
+    expect(hasClass(panel, 'ds-policy-preview')).toBe(true);
+    expect(panel.textContent).toContain('Block provider:openai from reading personal memories.');
+    const allowBtn = all(panel).find(n => n.tag === 'button' && n.textContent === 'Allow');
+    allowBtn?.dispatch('click');
+    expect(changedTo?.effect).toBe('allow');
+    const confirmBtn = all(panel).find(n => n.tag === 'button' && n.textContent === 'Confirm & enable policy');
+    confirmBtn?.dispatch('click');
+    expect(confirmed).toBe(true);
+  });
+});

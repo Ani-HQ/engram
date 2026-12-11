@@ -866,3 +866,248 @@ export function commandPalette(groups = [], { placeholder = 'Type a command or s
   function close() { if (dialog.open) dialog.close(); }
   return { open, close, element: dialog, setGroups(next) { groups = next; if (dialog.open) renderList(); } };
 }
+
+const isDomNode = value => Boolean(value && typeof value === 'object' && (typeof value.nodeType === 'number' || typeof value.setAttribute === 'function'));
+
+/** Side-by-side MV-Register branch chooser for concurrent CRDT field edits. */
+export function conflictChoiceCard({ field = '', branches = [], glyph = null, onResolve = null, disabled = false, resolvingIndex = -1 } = {}) {
+  const card = document.createElement('section');
+  card.setAttribute('class', 'ds-panel ds-conflict-card');
+  const label = String(field).startsWith('facets.') ? `Facet · ${String(field).slice(7)}` : String(field || 'Field');
+  card.setAttribute('aria-label', `Concurrent edits on ${label}`);
+
+  const head = document.createElement('div');
+  head.setAttribute('class', 'ds-panel-header ds-conflict-head');
+  const titleWrap = document.createElement('div');
+  titleWrap.setAttribute('class', 'ds-conflict-title');
+  if (isDomNode(glyph)) titleWrap.append(typeof glyph.cloneNode === 'function' ? glyph.cloneNode(true) : glyph);
+  const heading = document.createElement('h4');
+  heading.textContent = label;
+  titleWrap.append(heading);
+  head.append(titleWrap, pill(`${branches.length} versions`, { tone: 'warning' }));
+
+  const grid = document.createElement('div');
+  grid.setAttribute('class', 'ds-conflict-branches');
+  branches.forEach((branch, index) => {
+    const col = document.createElement('article');
+    col.setAttribute('class', 'ds-conflict-branch');
+    const meta = document.createElement('div');
+    meta.setAttribute('class', 'ds-conflict-meta');
+    const actor = pill(branch?.actor || 'agent', { tone: 'neutral' });
+    const stamp = document.createElement('time');
+    const ts = Number(branch?.updated_at_ms);
+    if (Number.isFinite(ts) && ts > 0) {
+      const iso = new Date(ts).toISOString();
+      stamp.setAttribute('datetime', iso);
+      stamp.textContent = iso.slice(0, 16).replace('T', ' ') + ' UTC';
+    } else {
+      stamp.textContent = 'Concurrent edit';
+    }
+    meta.append(actor, stamp);
+
+    const value = document.createElement('pre');
+    value.setAttribute('class', 'ds-conflict-value');
+    value.textContent = String(branch?.value ?? '');
+
+    col.append(meta, value);
+    if (typeof onResolve === 'function') {
+      const action = document.createElement('button');
+      action.type = 'button';
+      const busy = resolvingIndex === index;
+      action.setAttribute('class', 'ds-button small');
+      action.disabled = Boolean(disabled || resolvingIndex >= 0);
+      if (busy) {
+        action.setAttribute('aria-busy', 'true');
+        const spinner = document.createElement('span');
+        spinner.setAttribute('class', 'ds-spinner');
+        spinner.setAttribute('aria-hidden', 'true');
+        const copy = document.createElement('span');
+        copy.textContent = 'Keeping…';
+        action.append(spinner, copy);
+      } else {
+        action.textContent = 'Keep this version';
+      }
+      action.addEventListener('click', () => onResolve(branch, index));
+      col.append(action);
+    }
+    grid.append(col);
+  });
+
+  const body = document.createElement('div');
+  body.setAttribute('class', 'ds-panel-body ds-stack');
+  body.append(grid);
+  card.append(head, body);
+  return card;
+}
+
+/** 1:1 toggle inspection card for compiled natural-language scoping rules. */
+export function policyTogglePreview({
+  toggles = { effect: 'deny', subjects: ['all'], spheres: ['personal'], read: true, write: false, topicPatterns: [], excludeTerms: [] },
+  backTranslation = '',
+  spheres = ['personal', 'work', 'projects'],
+  editable = true,
+  onChange = null,
+  onConfirm = null,
+  confirming = false,
+  confirmLabel = 'Confirm & enable policy',
+  glyph = null,
+} = {}) {
+  const draft = {
+    effect: toggles?.effect || 'deny',
+    subjects: Array.isArray(toggles?.subjects) && toggles.subjects.length ? [...toggles.subjects] : ['all'],
+    spheres: Array.isArray(toggles?.spheres) && toggles.spheres.length ? [...toggles.spheres] : ['personal'],
+    read: toggles?.read !== false,
+    write: Boolean(toggles?.write),
+    topicPatterns: Array.isArray(toggles?.topicPatterns) ? [...toggles.topicPatterns] : [],
+    excludeTerms: Array.isArray(toggles?.excludeTerms) ? [...toggles.excludeTerms] : [],
+  };
+
+  const panel = document.createElement('section');
+  panel.setAttribute('class', 'ds-panel ds-policy-preview');
+  panel.setAttribute('aria-label', 'Compiled scoping rule preview');
+
+  const header = document.createElement('div');
+  header.setAttribute('class', 'ds-panel-header ds-policy-head');
+  const titleWrap = document.createElement('div');
+  titleWrap.setAttribute('class', 'ds-conflict-title');
+  if (isDomNode(glyph)) titleWrap.append(typeof glyph.cloneNode === 'function' ? glyph.cloneNode(true) : glyph);
+  const heading = document.createElement('h3');
+  heading.textContent = 'Compiled rule preview';
+  titleWrap.append(heading);
+  header.append(titleWrap, pill(draft.effect === 'allow' ? 'Allow' : draft.effect === 'require_approval' ? 'Review first' : 'Block', { tone: draft.effect === 'allow' ? 'success' : draft.effect === 'require_approval' ? 'warning' : 'danger' }));
+
+  const body = document.createElement('div');
+  body.setAttribute('class', 'ds-panel-body ds-stack');
+
+  const sentence = document.createElement('p');
+  sentence.setAttribute('class', 'ds-policy-sentence');
+  sentence.setAttribute('aria-live', 'polite');
+  sentence.textContent = backTranslation || 'Adjust the toggles below to preview the exact scoping sentence.';
+  body.append(sentence);
+
+  const controls = document.createElement('div');
+  controls.setAttribute('class', 'ds-policy-controls');
+
+  const notifyChange = next => { if (typeof onChange === 'function') onChange(next); };
+
+  const effectGroup = document.createElement('div');
+  effectGroup.setAttribute('class', 'ds-segmented');
+  effectGroup.setAttribute('role', 'group');
+  effectGroup.setAttribute('aria-label', 'Rule action');
+  for (const [val, label] of [['deny', 'Block'], ['require_approval', 'Require approval'], ['allow', 'Allow']]) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('class', 'small');
+    btn.setAttribute('aria-pressed', String(draft.effect === val));
+    btn.disabled = !editable || confirming;
+    btn.textContent = label;
+    btn.addEventListener('click', () => notifyChange({ ...draft, effect: val }));
+    effectGroup.append(btn);
+  }
+  const effectWrap = document.createElement('div');
+  effectWrap.setAttribute('class', 'ds-policy-field');
+  const effectLabel = document.createElement('span'); effectLabel.textContent = 'Rule action';
+  effectWrap.append(effectLabel, effectGroup);
+  controls.append(effectWrap);
+
+  const opWrap = document.createElement('div');
+  opWrap.setAttribute('class', 'ds-policy-field');
+  const opLabel = document.createElement('span'); opLabel.textContent = 'Operations';
+  const opRow = document.createElement('div'); opRow.setAttribute('class', 'ds-row');
+  for (const [key, label] of [['read', 'Read memory'], ['write', 'Write memory']]) {
+    const lbl = document.createElement('label');
+    lbl.setAttribute('class', 'ds-switch-inline');
+    const sw = document.createElement('input');
+    sw.type = 'checkbox';
+    sw.setAttribute('class', 'ds-switch');
+    sw.setAttribute('role', 'switch');
+    sw.checked = Boolean(draft[key]);
+    sw.disabled = !editable || confirming;
+    sw.addEventListener('change', () => {
+      const next = { ...draft, [key]: sw.checked };
+      if (!next.read && !next.write) next[key === 'read' ? 'write' : 'read'] = true;
+      notifyChange(next);
+    });
+    const textNode = document.createElement('span');
+    textNode.textContent = label;
+    lbl.append(sw, textNode);
+    opRow.append(lbl);
+  }
+  opWrap.append(opLabel, opRow);
+  controls.append(opWrap);
+
+  const sphereWrap = document.createElement('div');
+  sphereWrap.setAttribute('class', 'ds-policy-field');
+  const sphereLabel = document.createElement('span'); sphereLabel.textContent = 'Compartments';
+  const sphereRow = document.createElement('div'); sphereRow.setAttribute('class', 'ds-chip-row');
+  const allSpheres = [...new Set([...spheres, ...draft.spheres.filter(s => s !== 'all')])];
+  for (const s of allSpheres) {
+    const chip = document.createElement('label');
+    chip.setAttribute('class', 'ds-choice-chip');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = draft.spheres.includes(s) || draft.spheres.includes('all');
+    cb.disabled = !editable || confirming;
+    cb.addEventListener('change', () => {
+      const selected = new Set(draft.spheres.filter(x => x !== 'all'));
+      if (cb.checked) selected.add(s); else selected.delete(s);
+      if (!selected.size) selected.add(s);
+      notifyChange({ ...draft, spheres: [...selected] });
+    });
+    const name = document.createElement('span'); name.textContent = s;
+    chip.append(cb, name);
+    sphereRow.append(chip);
+  }
+  sphereWrap.append(sphereLabel, sphereRow);
+  controls.append(sphereWrap);
+
+  const parseTokens = value => value.split(',').map(v => v.trim()).filter(Boolean);
+  for (const [key, title, placeholder] of [
+    ['subjects', 'Subjects (comma-separated)', 'provider:openai, provider:anthropic, all'],
+    ['topicPatterns', 'Topic patterns (optional)', 'health/*, finance/*'],
+    ['excludeTerms', 'Keyword filters (optional)', 'salary, password'],
+  ]) {
+    const fieldWrap = document.createElement('label');
+    fieldWrap.setAttribute('class', 'field ds-policy-field');
+    const titleSpan = document.createElement('span'); titleSpan.textContent = title;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = draft[key].join(', ');
+    input.placeholder = placeholder;
+    input.disabled = !editable || confirming;
+    input.addEventListener('change', () => notifyChange({ ...draft, [key]: parseTokens(input.value) }));
+    fieldWrap.append(titleSpan, input);
+    controls.append(fieldWrap);
+  }
+
+  body.append(controls);
+  panel.append(header, body);
+
+  if (typeof onConfirm === 'function') {
+    const footer = document.createElement('div');
+    footer.setAttribute('class', 'ds-panel-footer');
+    const note = document.createElement('span');
+    note.setAttribute('class', 'ds-hint');
+    note.textContent = 'Confirmation saves this exact rule to the workspace policy engine.';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('class', 'ds-button primary small');
+    btn.disabled = !editable || confirming;
+    if (confirming) {
+      btn.setAttribute('aria-busy', 'true');
+      const spinner = document.createElement('span');
+      spinner.setAttribute('class', 'ds-spinner');
+      spinner.setAttribute('aria-hidden', 'true');
+      const copy = document.createElement('span');
+      copy.textContent = 'Enabling…';
+      btn.append(spinner, copy);
+    } else {
+      btn.textContent = confirmLabel;
+    }
+    btn.addEventListener('click', () => onConfirm(draft));
+    footer.append(note, btn);
+    panel.append(footer);
+  }
+
+  return panel;
+}

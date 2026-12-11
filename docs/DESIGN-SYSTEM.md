@@ -642,3 +642,17 @@ The `/design-system#token-history` gallery mounts the actual panel with fixed
 original-date and undated counts, more than six known products, missing product
 reports, the earlier unknown rolling-window mode, and token sharing off. No
 logs or workspace data are read by the examples.
+
+## CRDT Conflict Resolution & Scoping Rule Preview (`conflictChoiceCard`, `policyTogglePreview`)
+
+Workboard concurrent MV-Register edits use `conflictChoiceCard()` (`.ds-conflict-card`,
+`.ds-conflict-branches`) to show every conflicting branch side-by-side on desktop and stacked
+at `<= 720px` with actor pills, UTC timestamps, wrap-safe `<pre>` values, and explicit `"Keep this version"` actions.
+
+Natural-language compartment rules use `policyTogglePreview()` (`.ds-policy-preview`,
+`.ds-policy-sentence`, `.ds-choice-chip`) so each compiled rule shows its live deterministic
+back-translation (`aria-live="polite"`) paired 1:1 with `Allow`/`Block`/`Require approval`
+segments, Read/Write `.ds-switch` controls, compartment pills, and explicit confirmation
+before persistence. Interactive chips and inline switches preserve the 44px minimum target
+on phones (`<= 600px`) and stop transitions under reduced motion.
+

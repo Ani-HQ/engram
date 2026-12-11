@@ -137,6 +137,19 @@ const realContextAccess = await import("../../gateway/src/context-sharing-access
 mock.module("../../gateway/src/context-sharing-access", () => ({ ...realContextAccess, listApprovedTeamItems: async () => [] }));
 const realUsage = await import("../../gateway/src/memory-usage");
 mock.module("../../gateway/src/memory-usage", () => ({ ...realUsage, applyContextBudget: async (_token: any, _name: any, _args: any, result: any) => result }));
+const realConformal = await import("../../gateway/src/conformal-scoping");
+mock.module("../../gateway/src/conformal-scoping", () => ({
+  ...realConformal,
+  evaluateWriteScoping: async () => null,
+  quarantineWriteEntry: async () => ({ reviewId: null }),
+  recordSessionRead: async () => {},
+}));
+const realPolicyCompiler = await import("../../gateway/src/policy-compiler");
+mock.module("../../gateway/src/policy-compiler", () => ({
+  ...realPolicyCompiler,
+  listScopingPolicies: async () => [],
+  listWorkspaceSpheres: async () => realPolicyCompiler.BUILTIN_SPHERES ?? [],
+}));
 const { callTool: scopedCallTool, slugForRemember, shrinkToolDef, SERVER_INSTRUCTIONS } =
   await import("../../gateway/src/proxy");
 

@@ -135,4 +135,29 @@ describe("private workspace API requests", () => {
     expect(calls[0].url).toBe("/api/provisioning");
     expect(new Headers(calls[0].options.headers).get("X-Engram-Workspace")).toBe("7");
   });
+
+  test("pins spheres, interop scopes, quarantine resolution, and workboard calls to workspace", async () => {
+    const selected = workspaceApi(9);
+    await selected.spheres();
+    await selected.compileSpherePolicy({ nl: "Never let ChatGPT read personal" });
+    await selected.resolveQuarantine(12, { action: "approve", targetSphere: "personal" });
+    await selected.updateConnectionScopes("token:5", { accessMode: "read_only", spheres: ["work"] });
+    await selected.workboardCanvases({ status: "open" });
+    await selected.resolveWorkboardConflict("cnv_abc", { field: "next", value: "v2", requestId: "req1" });
+    await selected.promoteWorkboardCanvas("cnv_abc", { targetOrgId: 12, selectedFacets: ["architecture"] });
+    expect(calls.map(c => c.url)).toEqual([
+      "/api/spheres",
+      "/api/spheres/policies/compile",
+      "/api/spheres/quarantine/12/resolve",
+      "/api/interop/connections/token%3A5/scopes",
+      "/api/workboard/canvases?status=open",
+      "/api/workboard/canvases/cnv_abc/resolve",
+      "/api/workboard/canvases/cnv_abc/promote",
+    ]);
+    for (const call of calls) {
+      expect(new Headers(call.options.headers).get("X-Engram-Workspace")).toBe("9");
+      expect(new Headers(call.options.headers).get("X-Engram-Console")).toBe("1");
+    }
+    expect(calls[3].options.method).toBe("PATCH");
+  });
 });

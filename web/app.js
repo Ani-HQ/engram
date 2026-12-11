@@ -33,6 +33,8 @@ import { handoffsView } from "./handoffs-view.js";
 import { executionAttentionView } from "./execution-attention-view.js";
 import { jobsBoardView } from "./jobs-board-view.js";
 import { executionRuntimeView } from "./execution-runtime-view.js";
+import { workboardView } from "./workboard-view.js";
+import { spheresView } from "./spheres-view.js";
 import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
@@ -48,8 +50,8 @@ const palette = commandPalette([], { placeholder: "Search pages and actions…" 
 function paletteGroups() {
   if (!state.session) return [];
   const go = (hash, label, glyph, keywords = "") => ({ label, glyph: icon(glyph, { size: 16 }), keywords, run: () => { location.hash = hash; } });
-  const pages = [go("inbox", "Attention", "bell", "permissions blocked decisions inbox"), go("jobs", "Jobs", "layers", "projects tasks work board"), go("activity", "Activity", "activity", "history tasks timeline"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
-  if (["owner", "member"].includes(state.session.role)) pages.push(go("sharing", "Sharing", "share-2", "team excerpts"), go("workspace", "Workspace settings", "settings-2", "members"));
+  const pages = [go("inbox", "Attention", "bell", "permissions blocked decisions inbox"), go("jobs", "Jobs", "layers", "projects tasks work board"), go("workboard", "Workboard", "workflow", "canvases facets handoffs crdt conflicts"), go("activity", "Activity", "activity", "history tasks timeline"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
+  if (["owner", "member"].includes(state.session.role)) pages.push(go("spheres", "Spheres", "shield-check", "compartments policy rules scopes"), go("sharing", "Sharing", "share-2", "team excerpts"), go("workspace", "Workspace settings", "settings-2", "members"));
   if (approvalsAvailable()) pages.push(go("approvals", "Memory approvals", "inbox", "requests teammates ask"));
   if (state.session.role === "owner") pages.push(go("showcase", "Public profile", "globe"), go("billing", "Plan & billing", "credit-card", "subscription"));
   if (isOperator()) pages.push(go("analytics", "Site analytics", "filter", "visitors sign-ups traffic funnel"));
@@ -100,6 +102,9 @@ const connectionKeyRequests = new Map();
 const connectionMutations = new Map();
 let signupPolicy = null, signupPolicyRequest = null, authPanel = null, signupAdmin = null, jevSettingsPanel = null, pendingInviteEntry = null;
 let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPanel = null, sharingSwitchError = null, handoffsPanel = null;
+let workboardPanel = null, spheresPanel = null, workboardCanvasId = null;
+let liveWorkspaceSource = null, liveStreamWorkspaceId = null, liveStreamConnected = false;
+const liveRefreshTimers = new Map();
 let workPanel = null, runtimePanel = null, workRequestId = null, workJobId = null;
 let mountedWorkKey = null;
 const workViewState = new Map();
@@ -255,6 +260,12 @@ function writeRoute() {
     history.replaceState(null, "", `#${state.view}${query.size ? `?${query}` : ""}`);
     return;
   }
+  if (state.view === "workboard") {
+    const query = new URLSearchParams();
+    if (workboardCanvasId) query.set("canvas", workboardCanvasId);
+    history.replaceState(null, "", `#workboard${query.size ? `?${query}` : ""}`);
+    return;
+  }
   if (state.view === "device") { history.replaceState(null, "", deviceHref(state.device.code)); return; }
   if (state.view === "activity") {
     const hrefs = activitySectionHrefs();
@@ -275,9 +286,10 @@ function readRoute() {
     return;
   }
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
-  state.view = ["inbox", "jobs", "activity", "memory", "connect", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
+  state.view = ["inbox", "jobs", "workboard", "activity", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
   workRequestId = state.view === "inbox" ? params.get("request") || null : null;
   workJobId = state.view === "jobs" ? params.get("job") || null : null;
+  workboardCanvasId = state.view === "workboard" ? params.get("canvas") || null : null;
   state.activityTab = destination.activityTab;
   if (state.view !== "connect") connectionFocusPending = null;
   if (activityChecksActive()) {
@@ -375,6 +387,8 @@ function render() {
   approvalsPanel?.dispose(); approvalsPanel = null;
   linkedPanel?.dispose(); linkedPanel = null;
   handoffsPanel?.dispose(); handoffsPanel = null;
+  workboardPanel?.dispose(); workboardPanel = null;
+  spheresPanel?.dispose(); spheresPanel = null;
   disposeWorkViews();
   authPanel?.dispose(); authPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -388,18 +402,18 @@ function render() {
     return;
   }
   const orgs = state.session.orgs?.length ? state.session.orgs : [state.session.org];
-  const navigation = [["inbox", "Attention", "bell"], ["jobs", "Jobs", "layers"], ["activity", "Activity", "activity"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
-  if (["owner", "member"].includes(state.session.role)) navigation.push(["sharing", "Sharing", "share-2"]);
+  const navigation = [["inbox", "Attention", "bell"], ["jobs", "Jobs", "layers"], ["workboard", "Workboard", "workflow"], ["activity", "Activity", "activity"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
+  if (["owner", "member"].includes(state.session.role)) navigation.push(["spheres", "Spheres", "shield-check"], ["sharing", "Sharing", "share-2"]);
   if (approvalsAvailable()) navigation.push(["approvals", "Memory approvals", "inbox"]);
   if (state.session.role === "owner") navigation.push(["showcase", "Public profile", "globe"]);
   if (["owner", "member"].includes(state.session.role)) navigation.push(["workspace", "Workspace", "settings-2"]);
   if (state.session.role === "owner") navigation.push(["billing", "Plan & billing", "file-text"]);
   if (isOperator()) navigation.push(["analytics", "Site analytics", "filter"]);
-  const titles = { inbox: "Attention", jobs: "Jobs", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", memory: "Memory", connect: "Connections", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
+  const titles = { inbox: "Attention", jobs: "Jobs", workboard: "Workboard", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", memory: "Memory", connect: "Connections", spheres: "Spheres", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
   const navigationLink = ([key, label, name]) => el("a", { href: `#${key}`, "aria-current": state.view === key ? "page" : null, onclick: () => { if (navigationOpen) { setNavigationOpen(false); document.querySelector('#main')?.focus({ preventScroll: true }); } } }, icon(name, { size: 18 }), el("span", {}, label));
   const workspaceNavigation = navigation.filter(([key]) => !["showcase", "workspace", "billing", "analytics"].includes(key));
   const manageNavigation = navigation.filter(([key]) => ["showcase", "workspace", "billing", "analytics"].includes(key));
-  const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
+  const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "workboard" ? workboardPageView() : state.view === "spheres" ? spheresPageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
   const accessSlot = el("div", { id: "friend-access-slot" }), setupSlot = el("div", { id: "setup-slot" }, setupPanel());
   const mainContent = state.view === "sharing" ? [setupSlot, content, accessSlot] : [accessSlot, setupSlot, content];
   root.replaceChildren(
@@ -533,7 +547,7 @@ function activityView() {
   const description = checking ? "Review recorded work for loose ends, find related activity, and prepare a handoff."
     : memory ? "Memory calls recorded by Engram in this workspace." : state.activityKind === "tasks" ? "Steps, progress, and outcomes reported by your agents." : "Memory calls and agent-reported work across this workspace.";
   return [heading("Activity", description, !checking && el("div", { class: "activity-refresh-controls" },
-    el("span", { class: "activity-refresh-label" }, state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : "Auto-updates every 5s"),
+    el("span", { class: "activity-refresh-label" }, state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : liveStreamConnected ? "Live updates" : "Auto-updates every 5s"),
     iconButton("refresh-cw", "Refresh activity", () => loadActivity(), { id: "activity-refresh" }))),
     activitySections({ tab: state.activityTab, ...activitySectionHrefs() }),
     checking ? el("section", { class: "activity-checks", "aria-label": "Activity checks" }, activityChecksView()) : activityHistoryView(),
@@ -666,7 +680,7 @@ function refreshActivityResults() {
     }
   }
   const refreshLabel = document.querySelector(".activity-refresh-label");
-  if (refreshLabel) refreshLabel.replaceChildren(...[state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : "Auto-updates every 5s"].filter(Boolean));
+  if (refreshLabel) refreshLabel.replaceChildren(...[state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : liveStreamConnected ? "Live updates" : "Auto-updates every 5s"].filter(Boolean));
   syncActivityControls();
 }
 async function loadActivity({ append = false, quiet = false } = {}) {
@@ -909,7 +923,7 @@ async function openInsightSource(id, actionId) {
 function memoryView() {
   const tabs = el("div", { class: "memory-tabs", role: "group", "aria-label": "Memory views" }, ["saved", "review"].map(tab => button([icon(tab === "saved" ? "file-text" : "inbox", { size: 15 }), tab === "saved" ? "Saved memory" : "Review proposals"], () => { if (state.memoryTab === tab) return; state.memoryTab = tab; state.error = ""; state.more = false; ++generation; writeRoute(); render(); loadView(); }, { "aria-pressed": String(state.memoryTab === tab) })));
   if (state.memoryTab === "review") return [heading("Memory", "Review proposed relationships and organization before they change shared memory."), tabs,
-    el("div", { class: "filters" }, select("Review state", state.reviewState, [["pending", "Pending"], ["deferred", "Deferred"], ["applied", "Applied"], ["rejected", "Rejected"]], value => { state.reviewState = value; writeRoute(); loadReviews(); })),
+    el("div", { class: "filters" }, select("Review state", state.reviewState, [["pending", "Pending"], ["deferred", "Deferred"], ["approved", "Approved"], ["applied", "Applied"], ["rejected", "Rejected"]], value => { state.reviewState = value; writeRoute(); loadReviews(); })),
     el("div", { id: "review-results", class: "ds-results", "aria-busy": String(state.loading) }, reviewResults())];
   return [heading("Memory", "Decisions, preferences, and project context saved in this workspace.", state.session.canWrite !== false && button([icon("plus", { size: 15 }), "Add memory"], captureMemory, { class: "primary small" })),
     tabs,
@@ -1004,30 +1018,57 @@ async function reviewDetail(id) {
     const data = await api.review(id, workspaceId);
     if (!dialog.open || requestId !== detailGeneration || workspaceId !== state.session?.org.id) return;
     const { item, entry } = data, plan = reviewPlan(item, entry), feedback = el("p", { role: "status", "aria-live": "polite", tabindex: -1, class: "detail-note" });
-    const allowed = reviewAllowed(state.session), pending = item.state === "pending";
+    const isQuarantine = item.kind === "sphere_quarantine";
+    const allowed = isQuarantine ? state.session?.role === "owner" : reviewAllowed(state.session);
+    const pending = item.state === "pending";
+    let sphereSelect = null;
+    if (isQuarantine && pending && allowed) {
+      const sphereRes = await api.spheres(workspaceId).catch(() => ({ spheres: [] }));
+      if (!dialog.open || requestId !== detailGeneration || workspaceId !== state.session?.org.id) return;
+      const options = [...new Set(["personal", "work", "projects", ...(sphereRes?.spheres || []).map(s => s.slug), plan.proposedSphere].filter(Boolean))];
+      sphereSelect = el("select", { "aria-label": "Target compartment" }, options.map(s => el("option", { value: s }, s)));
+      sphereSelect.value = plan.proposedSphere || "personal";
+    }
     const controls = el("div", { class: "review-actions" });
-    for (const [action, label] of [["approve", "Apply proposed change"], ["defer", "Defer"], ["reject", "Reject"]]) {
+    const actionLabels = isQuarantine
+      ? [["approve", "Approve into compartment"], ["defer", "Defer"], ["reject", "Reject"]]
+      : [["approve", "Apply proposed change"], ["defer", "Defer"], ["reject", "Reject"]];
+    for (const [action, label] of actionLabels) {
       controls.append(button(label, async event => {
         if (!allowed || !pending || (action === "approve" && !plan.supported)) return;
-        const version = detailGeneration, submit = event.currentTarget; controls.querySelectorAll("button").forEach(node => node.disabled = true); busy(submit, "Saving…", true); controls.setAttribute('aria-busy', 'true'); feedback.setAttribute('role', 'status'); feedback.textContent = "Saving decision…";
+        const version = detailGeneration, submit = event.currentTarget; controls.querySelectorAll("button").forEach(node => node.disabled = true); if (sphereSelect) sphereSelect.disabled = true; busy(submit, "Saving…", true); controls.setAttribute('aria-busy', 'true'); feedback.setAttribute('role', 'status'); feedback.textContent = "Saving decision…";
         try {
-          await api.resolveReview(id, action, workspaceId);
+          if (isQuarantine && action !== "defer") {
+            await api.resolveQuarantine(id, { action, targetSphere: sphereSelect?.value || plan.proposedSphere }, workspaceId);
+          } else {
+            await api.resolveReview(id, action, workspaceId);
+          }
           if (workspaceId !== state.session?.org.id || version !== detailGeneration) return;
-          closeDetail(); toast(action === "approve" ? "Proposed change applied" : action === "defer" ? "Proposal deferred" : "Proposal rejected"); loadReviews();
+          closeDetail(); toast(isQuarantine && action === "approve" ? `Approved into ${sphereSelect?.value || plan.proposedSphere}` : action === "approve" ? "Proposed change applied" : action === "defer" ? "Proposal deferred" : "Proposal rejected"); loadReviews();
         } catch (error) {
           if (workspaceId !== state.session?.org.id || version !== detailGeneration) return;
           if (error instanceof AuthError) return expired();
-          busy(submit, label, false); controls.setAttribute('aria-busy', 'false'); feedback.setAttribute('role', 'alert'); feedback.textContent = errorMessage(error); controls.querySelectorAll("button").forEach(node => node.disabled = node.dataset.approval === "true" && !plan.supported); feedback.focus();
+          busy(submit, label, false); if (sphereSelect) sphereSelect.disabled = false; controls.setAttribute('aria-busy', 'false'); feedback.setAttribute('role', 'alert'); feedback.textContent = errorMessage(error); controls.querySelectorAll("button").forEach(node => node.disabled = node.dataset.approval === "true" && !plan.supported); feedback.focus();
         }
       }, { class: action === "approve" ? "primary small" : "small", disabled: !allowed || !pending || (action === "approve" && !plan.supported), "data-approval": String(action === "approve") }));
     }
+    const quarantineMeta = isQuarantine ? el("div", { class: "ds-row" },
+      pill(`Proposed: ${plan.proposedSphere}`, { tone: "accent" }),
+      plan.predictionSet?.length > 0 && pill(`Prediction set: ${plan.predictionSet.join(", ")}`, { tone: "neutral" }),
+      plan.tainted && pill("Taint guard triggered", { tone: "warning" }),
+      plan.mixedSensitivity && pill("Mixed sensitivity", { tone: "warning" })) : null;
     showDetail("Memory review", [el("h2", { id: "detail-title" }, `${item.kind.replaceAll("_", " ")} proposal`),
       el("p", { class: "detail-note" }, `Review #${item.id} · ${item.state}`, confidenceLabel(item.confidence) ? ` · ${confidenceLabel(item.confidence)}` : ""),
+      quarantineMeta,
       el("div", { class: "review-proposal" }, el("h3", {}, plan.title), el("p", {}, plan.change), el("p", { class: "detail-note" }, plan.note), plan.target && el("code", {}, plan.target)),
-      el("div", { class: "review-comparison" }, entry && el("section", {}, el("h3", {}, "Current source memory"), button(entry.slug, () => memoryDetail(entry.slug), { class: "text small" }), el("pre", {}, entry.rawText)), item.payload?.otherText && el("section", {}, el("h3", {}, "Related memory excerpt"), item.payload.otherSlug && button(item.payload.otherSlug, () => memoryDetail(item.payload.otherSlug), { class: "text small" }), el("pre", {}, item.payload.otherText))),
+      sphereSelect && field("Target compartment", sphereSelect),
+      el("div", { class: "review-comparison" },
+        entry && el("section", {}, el("h3", {}, "Current source memory"), button(entry.slug, () => memoryDetail(entry.slug), { class: "text small" }), el("pre", {}, entry.rawText)),
+        !entry && item.payload?.excerpt && el("section", {}, el("h3", {}, "Quarantined memory excerpt"), el("pre", {}, item.payload.excerpt)),
+        item.payload?.otherText && el("section", {}, el("h3", {}, "Related memory excerpt"), item.payload.otherSlug && button(item.payload.otherSlug, () => memoryDetail(item.payload.otherSlug), { class: "text small" }), el("pre", {}, item.payload.otherText))),
       el("details", {}, el("summary", {}, "Full proposal data"), el("pre", {}, JSON.stringify(item.payload, null, 2))),
       pending && controls, feedback,
-      el("p", { class: "review-actions-note" }, !allowed ? "Your workspace policy limits review decisions to an owner or eligible member." : pending ? "Defer and reject leave memory unchanged. This interface has no undo action for applied proposals; inspect the change above before applying it." : `Resolved${item.resolvedBy ? ` by ${item.resolvedBy}` : ""}. Deferred proposals are kept for reference; reopening is not available in the current review API.`),
+      el("p", { class: "review-actions-note" }, !allowed ? (isQuarantine ? "Only a workspace owner can resolve compartment quarantines." : "Your workspace policy limits review decisions to an owner or eligible member.") : pending ? "Defer and reject leave memory unchanged. This interface has no undo action for applied proposals; inspect the change above before applying it." : `Resolved${item.resolvedBy ? ` by ${item.resolvedBy}` : ""}. Deferred proposals are kept for reference; reopening is not available in the current review API.`),
     ]);
   } catch (error) {
     if (!dialog.open || requestId !== detailGeneration || workspaceId !== state.session?.org.id) return;
@@ -1697,8 +1738,11 @@ async function switchOrg(orgId) {
   announcements.textContent = "";
   accountFocusTarget = null;
   sessionMutation = true; setSessionControlsBusy(true);
+  stopLiveWorkspaceStream();
   disposeWorkViews();
-  workRequestId = null; workJobId = null;
+  workRequestId = null; workJobId = null; workboardCanvasId = null;
+  workboardPanel?.dispose(); workboardPanel = null;
+  spheresPanel?.dispose(); spheresPanel = null;
   ++accessRequest; clearTimeout(accessRefreshTimer); accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -1712,7 +1756,7 @@ async function switchOrg(orgId) {
   try {
     const session = await api.switchOrg(Number(orgId));
     if (epoch !== authEpoch) return false;
-    state.session = session; state.activities = []; state.activityStats = {}; state.freshIds = new Set(); state.memories = []; state.tokens = []; state.connections = null; setAgentIdentities([]); state.connectionError = ""; state.connectionFetchedAt = 0; state.connectionList = "current"; connectionDraft = null; connectionFocusPending = null; state.agents = []; state.tools = []; state.showcase = null; state.showcaseDraft = null; state.insights = null; state.insightsQuery = ""; state.insightsActivityId = ""; state.insightBusy = false; state.insightError = ""; state.reviews = []; state.reviewMore = false; pendingInsightRun = false; Object.keys(state.filters).forEach(key => state.filters[key] = ""); writeRoute(); render(); await loadView();
+    state.session = session; state.activities = []; state.activityStats = {}; state.freshIds = new Set(); state.memories = []; state.tokens = []; state.connections = null; setAgentIdentities([]); state.connectionError = ""; state.connectionFetchedAt = 0; state.connectionList = "current"; connectionDraft = null; connectionFocusPending = null; state.agents = []; state.tools = []; state.showcase = null; state.showcaseDraft = null; state.insights = null; state.insightsQuery = ""; state.insightsActivityId = ""; state.insightBusy = false; state.insightError = ""; state.reviews = []; state.reviewMore = false; pendingInsightRun = false; Object.keys(state.filters).forEach(key => state.filters[key] = ""); writeRoute(); render(); connectLiveWorkspaceStream(); await loadView();
     return true;
   } catch (error) {
     if (epoch !== authEpoch) return false;
@@ -1727,6 +1771,50 @@ async function switchOrg(orgId) {
   }
 }
 
+function setWorkboardCanvas(id) {
+  if (state.view !== "workboard") return;
+  if ((workboardCanvasId || null) === (id || null)) return;
+  workboardCanvasId = id || null;
+  const query = new URLSearchParams();
+  if (workboardCanvasId) query.set("canvas", workboardCanvasId);
+  history.pushState(null, "", `#workboard${query.size ? `?${query}` : ""}`);
+}
+function workboardPageView() {
+  const workspaceId = state.session.org.id, epoch = authEpoch;
+  const isCurrent = () => !sessionMutation && authEpoch === epoch && state.view === "workboard" && state.session?.org.id === workspaceId;
+  const fail = error => { if (error instanceof AuthError && isCurrent()) expired(); };
+  const teamWorkspaces = (state.session.orgs || []).filter(org => org.kind === "team");
+  workboardPanel = workboardView({
+    api: workspaceApi(workspaceId),
+    isCurrent,
+    fail,
+    workspaceKind: state.session.org.kind,
+    role: state.session.role,
+    canWrite: state.session.canWrite !== false,
+    teamWorkspaces,
+    canvasId: workboardCanvasId,
+    onSelectCanvas: id => setWorkboardCanvas(id),
+    onCloseCanvas: () => setWorkboardCanvas(null),
+  });
+  return [heading("Workboard", "Free-flowing CRDT canvases where agents contribute parallel facets, signal handoffs, and resolve conflicts without overwrites."), workboardPanel.element];
+}
+function spheresPageView() {
+  const title = heading("Spheres & Scoping", "Organize memory compartments with plain-English policies and per-agent clearances.");
+  if (!["owner", "member"].includes(state.session.role)) {
+    return [title, empty("Managed by your workspace owner", "Use your human console session to inspect or edit compartment scoping.", null, "shield-check")];
+  }
+  const workspaceId = state.session.org.id, epoch = authEpoch;
+  const isCurrent = () => !sessionMutation && authEpoch === epoch && state.view === "spheres" && state.session?.org.id === workspaceId;
+  spheresPanel = spheresView({
+    api: workspaceApi(workspaceId),
+    origin: location.origin,
+    copy: copy,
+    role: state.session.role,
+    isCurrent,
+    fail: error => { if (error instanceof AuthError && isCurrent()) expired(); },
+  });
+  return [title, spheresPanel.element];
+}
 function isOperator() { return state.session?.capabilities?.manageSignupInvites === true; }
 function disposeWorkViews() {
   if (workPanel && mountedWorkKey) workViewState.set(mountedWorkKey, { panel: workPanel.snapshot?.(), scroll: window.scrollY });
@@ -1848,10 +1936,76 @@ async function loadAccount() {
   } catch (error) { if (requestId === generation) { if (error instanceof AuthError) return expired(); state.error = errorMessage(error); state.account = null; } }
   finally { if (requestId === generation) { state.loading = false; render(); } }
 }
+function updateLiveRefreshIndicator() {
+  const label = document.querySelector(".activity-refresh-label");
+  if (!label || state.activities.length > 100) return;
+  const textNode = [...label.childNodes].find(n => n.nodeType === 3);
+  if (textNode) textNode.textContent = liveStreamConnected ? "Live updates" : "Auto-updates every 5s";
+}
+function stopLiveWorkspaceStream() {
+  for (const t of liveRefreshTimers.values()) clearTimeout(t);
+  liveRefreshTimers.clear();
+  liveWorkspaceSource?.close();
+  liveWorkspaceSource = null;
+  liveStreamWorkspaceId = null;
+  if (liveStreamConnected) {
+    liveStreamConnected = false;
+    updateLiveRefreshIndicator();
+  }
+}
+function connectLiveWorkspaceStream() {
+  if (typeof EventSource !== "function" || document.hidden || !state.session || workspacePending(state.session) || sessionMutation) {
+    stopLiveWorkspaceStream();
+    return;
+  }
+  const orgId = state.session.org.id, epoch = authEpoch;
+  if (liveWorkspaceSource && liveStreamWorkspaceId === orgId && liveWorkspaceSource.readyState !== 2) return;
+  stopLiveWorkspaceStream();
+  liveStreamWorkspaceId = orgId;
+  const source = new EventSource(`/api/live/stream?workspace=${encodeURIComponent(String(orgId))}`);
+  liveWorkspaceSource = source;
+  const scheduleKindRefresh = kind => {
+    clearTimeout(liveRefreshTimers.get(kind));
+    liveRefreshTimers.set(kind, setTimeout(() => {
+      if (source !== liveWorkspaceSource || epoch !== authEpoch || state.session?.org.id !== orgId || sessionMutation || document.hidden) return;
+      if (kind === "activity" && activityHistoryActive() && !state.loading && !dialog.open) loadActivity({ quiet: true });
+      else if (kind === "workboard" && state.view === "workboard") workboardPanel?.refreshQuietly?.();
+      else if (kind === "spheres" && state.view === "spheres") spheresPanel?.refreshQuietly?.();
+      else if (kind === "memory" && state.view === "memory" && !dialog.open) {
+        if (state.memoryTab === "review") loadReviews(); else loadMemories();
+      }
+    }, 120));
+  };
+  source.addEventListener("open", () => {
+    if (source !== liveWorkspaceSource) return;
+    liveStreamConnected = true;
+    updateLiveRefreshIndicator();
+  });
+  source.addEventListener("connected", () => {
+    if (source !== liveWorkspaceSource) return;
+    liveStreamConnected = true;
+    updateLiveRefreshIndicator();
+  });
+  source.addEventListener("update", event => {
+    if (source !== liveWorkspaceSource || epoch !== authEpoch || state.session?.org.id !== orgId) return;
+    let payload = null;
+    try { payload = JSON.parse(event.data); } catch {}
+    if (payload?.kind) scheduleKindRefresh(payload.kind);
+  });
+  source.addEventListener("error", () => {
+    if (source !== liveWorkspaceSource) return;
+    liveStreamConnected = false;
+    updateLiveRefreshIndicator();
+  });
+}
+
 async function signOut() {
   if (sessionMutation) return;
   sessionMutation = true; ++authEpoch; setSessionControlsBusy(true);
+  stopLiveWorkspaceStream();
   disposeWorkViews(); workViewState.clear();
+  workboardPanel?.dispose(); workboardPanel = null;
+  spheresPanel?.dispose(); spheresPanel = null;
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -1862,7 +2016,10 @@ async function signOut() {
 }
 function expired(message = "") {
   ++authEpoch;
+  stopLiveWorkspaceStream();
   disposeWorkViews(); workViewState.clear();
+  workboardPanel?.dispose(); workboardPanel = null;
+  spheresPanel?.dispose(); spheresPanel = null;
   ++accessRequest; clearTimeout(accessRefreshTimer); accessSnapshot = null; accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -1882,7 +2039,7 @@ function renderAuth(mode = "email", message = "") {
   jevSettingsPanel?.dispose(); jevSettingsPanel = null;
   authPanel = signupView({ mode, policy: signupPolicy, message, api, inviteEntry: pendingInviteEntry, inviteSubmitted: () => { pendingInviteEntry = null; },
     changeMode: next => { pendingInviteEntry = null; history.replaceState(null, "", next === "create" ? "#invite" : "#signin"); renderAuth(next); },
-    signedIn: session => { state.session = session; resumePendingDevice(); readRoute(); render(); loadView(); },
+    signedIn: session => { state.session = session; resumePendingDevice(); readRoute(); render(); connectLiveWorkspaceStream(); loadView(); },
     retryPolicy: async () => { const epoch = authEpoch; try { await loadSignupPolicy(); } catch {} if (!state.session && epoch === authEpoch) renderAuth(mode, message); },
   });
   root.replaceChildren(...[state.demo && el("div", { class: "demo" }, "Preview · Sample data. Sign-in and connections are simulated."), authPanel.element].filter(Boolean));
@@ -1924,7 +2081,7 @@ async function loadViewData() {
   else if (activityHandoffsActive()) return;
   else if (state.view === "memory") { if (state.memoryTab === "review") await loadReviews(); else await loadMemories(); }
   else if (state.view === "showcase") await loadShowcase();
-  else if (["sharing", "inbox", "jobs"].includes(state.view)) return;
+  else if (["sharing", "inbox", "jobs", "workboard", "spheres"].includes(state.view)) return;
   else if (state.view === "device") await loadDevice();
   else if (["workspace", "billing"].includes(state.view)) await loadAccount();
   else await loadConnections();
@@ -1966,6 +2123,11 @@ window.addEventListener("hashchange", () => {
     else { if (workJobId) workPanel.openJob(workJobId); else workPanel.closeDetail(); }
     return;
   }
+  if (state.view === "workboard" && nextView === "workboard" && workboardPanel) {
+    readRoute();
+    if (workboardCanvasId) workboardPanel.openCanvas(workboardCanvasId, { notify: false }); else workboardPanel.closeDetail({ notify: false });
+    return;
+  }
   clearTimeout(searchTimer); clearTimeout(insightTimer); ++generation; closeDetail(); state.insightBusy = false; state.error = ""; state.more = false; readRoute(); render(); window.scrollTo(0, 0); document.querySelector("#main")?.focus({ preventScroll: true }); loadView();
 });
 window.addEventListener("resize", () => requestAnimationFrame(revealCurrentNavigation), { passive: true });
@@ -1982,21 +2144,22 @@ document.addEventListener("keydown", event => {
     const search = document.querySelector(".search"); if (search) { event.preventDefault(); search.focus(); }
   }
 });
-setInterval(() => { if (!document.hidden && state.session && !workspacePending(state.session) && !sessionMutation && activityHistoryActive() && !state.loading && !dialog.open) loadActivity({ quiet: true }); }, 5000);
+setInterval(() => { if (!document.hidden && !liveStreamConnected && state.session && !workspacePending(state.session) && !sessionMutation && activityHistoryActive() && !state.loading && !dialog.open) loadActivity({ quiet: true }); }, 5000);
 function refreshReturnedConnections() {
   if (!document.hidden && state.view === "connect" && ["owner", "member"].includes(state.session?.role) && !sessionMutation && !state.loading && !connectionKeyRequests.size && Date.now() - state.connectionFetchedAt > 3000) loadConnections();
 }
 window.addEventListener("focus", refreshReturnedConnections);
 document.addEventListener("visibilitychange", () => {
   document.documentElement.dataset.pageHidden = String(document.hidden);
-  if (document.hidden) { previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); }
-  else { if (workspacePending(state.session)) { scheduleProvisioning(0); return; } if (friendAccessPresentation(state.session?.access)) refreshFriendAccess(); previewWatcher?.resume(); refreshReturnedConnections(); if (currentActivity && dialog.open) fetchActivityDetail({ quiet: true }); if (activityChecksActive() && ["queued", "running"].includes(state.insights?.job?.status)) loadInsights({ jobId: state.insights.job.id, quiet: true }); }
+  if (document.hidden) { stopLiveWorkspaceStream(); previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); }
+  else { if (workspacePending(state.session)) { scheduleProvisioning(0); return; } connectLiveWorkspaceStream(); if (friendAccessPresentation(state.session?.access)) refreshFriendAccess(); previewWatcher?.resume(); refreshReturnedConnections(); if (currentActivity && dialog.open) fetchActivityDetail({ quiet: true }); if (activityChecksActive() && ["queued", "running"].includes(state.insights?.job?.status)) loadInsights({ jobId: state.insights.job.id, quiet: true }); }
 });
-window.addEventListener("pagehide", () => { disposeWorkViews(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
+window.addEventListener("pagehide", () => { stopLiveWorkspaceStream(); disposeWorkViews(); workboardPanel?.dispose(); spheresPanel?.dispose(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
 window.addEventListener("pageshow", event => {
   if (!event.persisted) return;
-  if (state.session && ["inbox", "jobs"].includes(state.view)) render();
+  if (state.session && ["inbox", "jobs", "workboard", "spheres"].includes(state.view)) render();
   if (workspacePending(state.session)) { scheduleProvisioning(0); return; }
+  connectLiveWorkspaceStream();
   if (friendAccessPresentation(state.session?.access)) refreshFriendAccess();
   previewWatcher?.resume();
   if (currentActivity && dialog.open) fetchActivityDetail({ quiet: true });
@@ -2019,7 +2182,7 @@ async function boot() {
     state.session = joining ? await api.acceptInvite(hash.slice(5)) : await api.me();
     if (joining) history.replaceState(null, "", "#activity");
     resumePendingDevice();
-    state.demo = Boolean(state.session.demo); readRoute(); render(); await loadView();
+    state.demo = Boolean(state.session.demo); readRoute(); render(); connectLiveWorkspaceStream(); await loadView();
   } catch (error) { await openAuth(recovery ? [error instanceof AuthError ? "" : errorMessage(error), recovery.message].filter(Boolean).join(" ") : error instanceof AuthError ? "" : errorMessage(error)); }
 }
 let stopLoadingMotion = observeLoadingMotion(document.body);

@@ -1,4 +1,4 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands } from './design-system.js';
+import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -471,5 +471,40 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       updateStatHero(stats[1], { value: Number(stats[1].querySelector('.ds-stat-hero-value').dataset.value) + 3 });
     });
     document.getElementById('flex-live')?.addEventListener('click', () => { live = !live; updateStatHero(hero, { live: live ? { active: true, text: '2 working now (sample)', marks: marks() } : { active: false, text: 'No fresh running reports', marks: [] } }); });
+  }
+}
+
+{
+  const host = document.getElementById('workboard-spheres-ds-example');
+  if (host) {
+    const conflictNote = document.createElement('p');
+    conflictNote.className = 'ds-hint';
+    conflictNote.setAttribute('role', 'status');
+    conflictNote.textContent = 'Illustrative conflict card: click either version to preview selection state locally.';
+    const branches = [
+      { actor: 'claude-code', value: 'Roll out Postgres session ledger in US region first', updated_at_ms: Date.parse('2026-12-10T10:15:00Z') },
+      { actor: 'codex', value: 'Roll out Postgres session ledger globally with read replica fallback', updated_at_ms: Date.parse('2026-12-10T10:16:00Z') },
+    ];
+    let dsToggles = { effect: 'deny', subjects: ['provider:openai'], spheres: ['personal'], read: true, write: false, topicPatterns: [], excludeTerms: [] };
+    const dsSentence = next => `${next.effect === 'allow' ? 'Allow' : next.effect === 'require_approval' ? 'Require approval before' : 'Never let'} ${next.subjects.join(', ')} ${[next.read && 'read', next.write && 'write'].filter(Boolean).join(' and ')} ${next.spheres.join(', ')} memories.`;
+    const renderDsWidgets = () => {
+      host.replaceChildren(
+        conflictChoiceCard({
+          field: 'next',
+          branches,
+          glyph: icon('circle-alert', { size: 15 }),
+          onResolve: branch => { conflictNote.textContent = `Selected sample version from ${branch.actor}. No real canvas was changed.`; },
+        }),
+        conflictNote,
+        policyTogglePreview({
+          toggles: dsToggles,
+          backTranslation: dsSentence(dsToggles),
+          glyph: icon('shield-check', { size: 15 }),
+          onChange: next => { dsToggles = next; renderDsWidgets(); },
+          onConfirm: next => { conflictNote.textContent = `Previewed confirmation: ${dsSentence(next)} (No server change.)`; },
+        }),
+      );
+    };
+    renderDsWidgets();
   }
 }

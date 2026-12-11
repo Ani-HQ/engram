@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import type postgres from "postgres";
+import { brainClient, ensureBrain } from "./brain";
 import { inferSphereForSlug, pageMatchesSpheres } from "./connection-scopes";
+import { currentOrg } from "./context";
 import { dataSql, sql } from "./db";
 import { nativeEvaluateConformalScope } from "./native-core";
 import { evaluatePolicyRules, listScopingPolicies, type ScopingPolicyRecord } from "./policy-compiler";
 import type { TokenRecord } from "./policies";
 import { enqueueReviewItem, getReviewItem, setReviewState } from "./review/store";
 import { sha256 } from "./hash";
+import { withMemoryWriteLock } from "./write-coordination";
 
 const SEED_CALIBRATION = [
   0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.22,
@@ -474,20 +477,100 @@ export async function quarantineWriteEntry(
   return { reviewId: review?.id ?? null };
 }
 
+const KNOWN_TOP_SPHERES = new Set(["personal", "work", "projects", "general", "notes"]);
+
+/** Re-routes a quarantined page slug into the confirmed target compartment without losing its leaf path. */
+export function rerouteSlugToSphere(slug: string, proposedSphere: string, resolvedSphere: string): string {
+  const safeSphere = resolvedSphere.trim().toLowerCase().replace(/[^a-z0-9:_-]/g, "") || "personal";
+  const parts = slug
+    .trim()
+    .split("/")
+    .map(p => p.trim())
+    .filter(p => p && p !== "." && p !== "..");
+  if (!parts.length) return `${safeSphere}/approved-memory`;
+  const first = parts[0].toLowerCase();
+  if (first === safeSphere) return parts.join("/");
+  if (KNOWN_TOP_SPHERES.has(first) || first === proposedSphere.trim().toLowerCase()) {
+    return [safeSphere, ...(parts.slice(1).length ? parts.slice(1) : ["entry"])].join("/");
+  }
+  return [safeSphere, ...parts].join("/");
+}
+
+function parseBrainJson(result: any): any {
+  if (!result || result.isError) return null;
+  const text = Array.isArray(result.content)
+    ? result.content.find((c: any) => c?.type === "text")?.text
+    : null;
+  if (typeof text !== "string") return null;
+  try { return JSON.parse(text); } catch { return null; }
+}
+
 export async function resolveQuarantinedEntry(
   actor: TokenRecord,
   reviewId: number,
   input: { action: "approve" | "reject"; targetSphere?: string },
   centralDb: postgres.Sql = sql,
   tenantDb: postgres.Sql = dataSql(),
-): Promise<{ ok: boolean; reviewId: number; state: string; sphere: string }> {
+): Promise<{ ok: boolean; reviewId: number; state: string; sphere: string; slug: string }> {
   const item = await getReviewItem(reviewId);
   if (!item || item.kind !== "sphere_quarantine") {
     throw new Error("Quarantine item not found.");
   }
+  if (item.state !== "pending") {
+    throw new Error("Quarantine item was already resolved.");
+  }
   const proposedSphere = typeof item.payload?.proposedSphere === "string" ? item.payload.proposedSphere : "personal";
   const resolvedSphere = (input.targetSphere?.trim().toLowerCase() || (input.action === "approve" ? proposedSphere : "personal"));
   const state = input.action === "approve" ? "approved" : "rejected";
+
+  const entryRows = item.entryId
+    ? await tenantDb`SELECT id, slug, raw_text FROM memory_entries WHERE id = ${item.entryId} LIMIT 1`
+    : [];
+  const rawSlug = typeof entryRows[0]?.slug === "string"
+    ? entryRows[0].slug
+    : (typeof item.payload?.slug === "string" ? item.payload.slug : `${proposedSphere}/entry`);
+  const rawText = typeof entryRows[0]?.raw_text === "string" && entryRows[0].raw_text.trim()
+    ? entryRows[0].raw_text.trim()
+    : (typeof item.payload?.excerpt === "string" ? item.payload.excerpt.trim() : "");
+  const targetSlug = input.action === "approve"
+    ? rerouteSlugToSphere(rawSlug, proposedSphere, resolvedSphere)
+    : rawSlug;
+
+  // Materialize approved memory into native_pages BEFORE marking the review approved
+  // so a failed brain write leaves the quarantine proposal recoverable.
+  const org = currentOrg();
+  if (input.action === "approve" && rawText && org) {
+    await ensureBrain(org);
+    const bullet = rawText.startsWith("- ") ? rawText : `- ${new Date().toISOString()} — ${rawText}`;
+    await withMemoryWriteLock(async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const existing = parseBrainJson(await brainClient().callTool({
+          name: "get_page",
+          arguments: { slug: targetSlug },
+        }));
+        const expectedHash = typeof existing?.content_hash === "string" ? existing.content_hash : null;
+        const prior = typeof existing?.compiled_truth === "string" && existing.compiled_truth.trim()
+          ? existing.compiled_truth.trimEnd()
+          : "";
+        if (prior.includes(rawText)) return;
+        const leafTitle = targetSlug.split("/").pop()?.replace(/[-_]+/g, " ") || "Approved memory";
+        const title = (typeof existing?.title === "string" && existing.title.trim()) ? existing.title.trim() : leafTitle;
+        const body = prior ? `${prior}\n\n${bullet}` : `# ${title}\n\n${bullet}`;
+        const content = `---\ntitle: ${JSON.stringify(title)}\n---\n\n${body}\n`;
+        const putRes = await brainClient().callTool({
+          name: "put_page",
+          arguments: { slug: targetSlug, content, expected_hash: expectedHash },
+        });
+        if (!putRes?.isError) return;
+        const errText = Array.isArray(putRes?.content)
+          ? putRes.content.map((c: any) => c?.text ?? "").join(" ")
+          : "put_page rejected";
+        if (errText.includes("ENGRAM_CAS_CONFLICT") && attempt < 2) continue;
+        throw new Error(`Could not write approved memory to ${targetSlug}: ${errText}`);
+      }
+    });
+  }
+
   const updated = await setReviewState(reviewId, state, actor.email ?? actor.name);
   if (!updated) throw new Error("Quarantine item was already resolved.");
 
@@ -496,6 +579,7 @@ export async function resolveQuarantinedEntry(
       UPDATE memory_entries
       SET quarantine_state = ${state},
           sphere = ${resolvedSphere},
+          slug = ${targetSlug},
           updated_at = now()
       WHERE id = ${item.entryId}`;
   }
@@ -509,5 +593,5 @@ export async function resolveQuarantinedEntry(
     INSERT INTO conformal_calibration (org_id, predicted_sphere, true_sphere, nonconformity, tainted)
     VALUES (${actor.orgId}, ${proposedSphere}, ${resolvedSphere}, ${nonconformity}, ${tainted})`;
 
-  return { ok: true, reviewId, state, sphere: resolvedSphere };
+  return { ok: true, reviewId, state, sphere: resolvedSphere, slug: targetSlug };
 }

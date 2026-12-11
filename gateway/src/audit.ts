@@ -1,6 +1,7 @@
 import { failureCode } from "./diagnostics";
 import { requireContext } from "./context";
 import { sql } from "./db";
+import { publishWorkspaceEvent } from "./live-stream";
 import { redactSecrets } from "./redact";
 
 // Writing a page is a contribution; reading or deleting one is not. Attribution is
@@ -25,6 +26,7 @@ export async function audit(
     await sql`
       INSERT INTO audit_log (token_name, tool, arg_summary, outcome, slug, org_id)
       VALUES (${tokenName}, ${tool}, ${redactSecrets(argSummary)}, ${outcome}, ${slug ?? null}, ${orgId})`;
+    publishWorkspaceEvent(orgId, "activity", { tool });
   } catch (e) {
     console.error("[audit] write failed:", failureCode(e));
   }

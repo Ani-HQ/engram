@@ -7,6 +7,7 @@ import { redactSecrets } from "./redact";
 import { parseReportedSource } from "./agent-source";
 import { canonicalAgentProduct } from "../../web/agent-product.js";
 import { publicTaskSummaries } from "./public-task-summary";
+import { publishWorkspaceEvent } from "./live-stream";
 
 export type ActionStatus = "completed" | "failed" | "running";
 
@@ -253,6 +254,7 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
   // Optional, bounded Jev work starts only after the authenticated report is
   // durable. It never delays a report or runs because someone views a profile.
   try { publicTaskSummaries.accept(actor, result.action, fingerprint); } catch { /* Keep the fixed public fallback. */ }
+  publishWorkspaceEvent(actor.orgId, "activity", { actionId: result.action.id });
   return result;
 }
 

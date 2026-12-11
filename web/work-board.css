@@ -48,3 +48,20 @@
   .work-board-detail .ds-action-bar-actions > button { flex: 1 1 auto; }
   .work-board-item .work-board-actions { width: 100%; }
 }
+
+.workboard-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ds-space-3); }
+.workboard-facet-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: var(--ds-space-3); }
+.workboard-facet-copy { margin: 0; font-size: var(--ds-text-sm); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workboard-composer-host:empty { display: none; }
+.workboard-composer-host { margin-bottom: var(--ds-space-4); }
+.spheres-nl-form { display: flex; flex-wrap: wrap; gap: var(--ds-space-3); align-items: center; }
+.spheres-nl-form > input { flex: 1 1 260px; min-width: 0; }
+.spheres-policy-body { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); }
+.spheres-policy-sentence { margin: 0; font-size: var(--ds-text-sm); line-height: 1.5; overflow-wrap: anywhere; }
+.spheres-policy-actions { margin-left: auto; }
+.spheres-connection-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); }
+@media (max-width: 600px) {
+  .workboard-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .spheres-policy-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+  .spheres-nl-form > button { width: 100%; justify-content: center; }
+}

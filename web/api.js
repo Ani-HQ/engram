@@ -25,6 +25,8 @@ function query(path, params = {}) {
 }
 const scoped = workspaceId => ({ headers: workspaceId ? { "X-Engram-Workspace": String(workspaceId) } : {} });
 const post = (path, body, workspaceId) => request(path, { ...scoped(workspaceId), method: "POST", body: JSON.stringify(body) });
+const patch = (path, body, workspaceId) => request(path, { ...scoped(workspaceId), method: "PATCH", body: JSON.stringify(body) });
+const del = (path, workspaceId) => request(path, { ...scoped(workspaceId), method: "DELETE" });
 
 export const api = {
   attention: (params, workspaceId) => request(query("/api/attention", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
@@ -111,11 +113,39 @@ export const api = {
   reopenTask: (id, workspaceId) => post(`/api/tasks/${encodeURIComponent(id)}/reopen`, {}, workspaceId),
   deleteTask: (id, workspaceId) => request(`/api/tasks/${encodeURIComponent(id)}`, { ...scoped(workspaceId), method: "DELETE" }),
   restoreTask: (id, workspaceId) => post(`/api/tasks/${encodeURIComponent(id)}/restore`, {}, workspaceId),
+  spheres: workspaceId => request("/api/spheres", { ...scoped(workspaceId), cache: "no-store" }),
+  createSphere: (payload, workspaceId) => post("/api/spheres", payload, workspaceId),
+  compileSpherePolicy: (payload, workspaceId) => post("/api/spheres/policies/compile", payload, workspaceId),
+  createSpherePolicy: (payload, workspaceId) => post("/api/spheres/policies", payload, workspaceId),
+  setSpherePolicyEnabled: (id, enabled, workspaceId) => patch(`/api/spheres/policies/${encodeURIComponent(id)}`, { enabled }, workspaceId),
+  deleteSpherePolicy: (id, workspaceId) => del(`/api/spheres/policies/${encodeURIComponent(id)}`, workspaceId),
+  resolveQuarantine: (id, payload, workspaceId) => post(`/api/spheres/quarantine/${encodeURIComponent(id)}/resolve`, payload, workspaceId),
+  interopConnections: workspaceId => request("/api/interop/connections", { ...scoped(workspaceId), cache: "no-store" }),
+  updateConnectionScopes: (connectionId, payload, workspaceId) => patch(`/api/interop/connections/${encodeURIComponent(connectionId)}/scopes`, payload, workspaceId),
+  interopProfiles: workspaceId => request("/api/interop/profiles", { ...scoped(workspaceId), cache: "no-store" }),
+  createInteropProfile: (payload, workspaceId) => post("/api/interop/profiles", payload, workspaceId),
+  deleteInteropProfile: (slug, workspaceId) => del(`/api/interop/profiles/${encodeURIComponent(slug)}`, workspaceId),
+  workboardCanvases: (params, workspaceId) => request(query("/api/workboard/canvases", params), { ...scoped(workspaceId), cache: "no-store" }),
+  workboardCanvas: (id, workspaceId) => request(`/api/workboard/canvases/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store" }),
+  saveWorkboardCanvas: (payload, workspaceId) => post("/api/workboard/canvases", payload, workspaceId),
+  resolveWorkboardConflict: (id, payload, workspaceId) => post(`/api/workboard/canvases/${encodeURIComponent(id)}/resolve`, payload, workspaceId),
+  promoteWorkboardCanvas: (id, payload, workspaceId) => post(`/api/workboard/canvases/${encodeURIComponent(id)}/promote`, payload, workspaceId),
 };
 
 // Callbacks retain the workspace that created them, even if the session cookie
 // changes before a request reaches the server. The server verifies this header.
 export function workspaceApi(workspaceId) {
-  const methods = ["linkedWorkspaces", "linkWorkspace", "unlinkWorkspace", "approvals", "previewApproval", "approveRequest", "declineRequest", "revokeApprovalGrant", "shareRules", "renewShareRule", "stopShareRule", "analytics", "sharing", "sharingPreview", "sharingCommit", "revokeSharing", "rotateSharingToken", "jev", "saveJev", "renameWorkspace", "signupInvites", "issueSignupInvite", "signupInviteLink", "revokeSignupInvite", "provisioning", "onboarding", "billing", "checkout", "billingPortal", "members", "invite", "removeMember", "savePolicies", "setTokenWrite", "setTokenSource", "showcase", "saveShowcase", "actions", "activities", "activity", "pages", "search", "page", "capture", "tokens", "connections", "wiring", "mintToken", "revokeToken", "device", "approveDevice", "denyDevice", "insights", "runInsights", "reviews", "review", "resolveReview", "tasks", "task", "exportTasks", "closeTask", "reopenTask", "deleteTask", "restoreTask"];
+  const methods = [
+    "linkedWorkspaces", "linkWorkspace", "unlinkWorkspace", "approvals", "previewApproval", "approveRequest", "declineRequest", "revokeApprovalGrant",
+    "shareRules", "renewShareRule", "stopShareRule", "analytics", "sharing", "sharingPreview", "sharingCommit", "revokeSharing", "rotateSharingToken",
+    "jev", "saveJev", "renameWorkspace", "signupInvites", "issueSignupInvite", "signupInviteLink", "revokeSignupInvite", "provisioning", "onboarding",
+    "billing", "checkout", "billingPortal", "members", "invite", "removeMember", "savePolicies", "setTokenWrite", "setTokenSource", "showcase", "saveShowcase",
+    "actions", "activities", "activity", "pages", "search", "page", "capture", "tokens", "connections", "wiring", "mintToken", "revokeToken",
+    "device", "approveDevice", "denyDevice", "insights", "runInsights", "reviews", "review", "resolveReview", "tasks", "task", "exportTasks",
+    "closeTask", "reopenTask", "deleteTask", "restoreTask",
+    "spheres", "createSphere", "compileSpherePolicy", "createSpherePolicy", "setSpherePolicyEnabled", "deleteSpherePolicy", "resolveQuarantine",
+    "interopConnections", "updateConnectionScopes", "interopProfiles", "createInteropProfile", "deleteInteropProfile",
+    "workboardCanvases", "workboardCanvas", "saveWorkboardCanvas", "resolveWorkboardConflict", "promoteWorkboardCanvas",
+  ];
   return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "jobs", "job"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
 }

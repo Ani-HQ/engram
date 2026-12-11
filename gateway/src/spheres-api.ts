@@ -2,6 +2,7 @@ import type postgres from "postgres";
 import { resolveQuarantinedEntry } from "./conformal-scoping";
 import { currentOrg } from "./context";
 import { sql } from "./db";
+import { publishWorkspaceEvent } from "./live-stream";
 import { isHuman, normalizeToken, type TokenRecord } from "./policies";
 import {
   backTranslatePolicy,
@@ -94,6 +95,7 @@ export async function handleSpheresApi(
         actor.email ?? actor.name,
         db,
       );
+      publishWorkspaceEvent(actor.orgId, "spheres");
       return json({ sphere }, 201);
     } catch (error) {
       if (error instanceof PolicyCompilerError) return json({ error: error.message }, error.status);
@@ -144,6 +146,7 @@ export async function handleSpheresApi(
         actor.email ?? actor.name,
         db,
       );
+      publishWorkspaceEvent(actor.orgId, "spheres");
       return json({ policy: { ...policy, toggles: policyIrToToggles(policy.ir) } }, 201);
     } catch (error) {
       if (error instanceof PolicyCompilerError) return json({ error: error.message }, error.status);
@@ -160,11 +163,13 @@ export async function handleSpheresApi(
       if (typeof body.enabled !== "boolean") return json({ error: "Provide boolean enabled." }, 400);
       const updated = await setScopingPolicyEnabled(actor.orgId, policyId, body.enabled, db);
       if (!updated) return json({ error: "Scoping policy not found." }, 404);
+      publishWorkspaceEvent(actor.orgId, "spheres");
       return json({ policy: { ...updated, toggles: policyIrToToggles(updated.ir) } });
     }
     if (req.method === "DELETE") {
       const deleted = await deleteScopingPolicy(actor.orgId, policyId, db);
       if (!deleted) return json({ error: "Scoping policy not found." }, 404);
+      publishWorkspaceEvent(actor.orgId, "spheres");
       return json({ ok: true, id: policyId });
     }
   }
@@ -186,6 +191,8 @@ export async function handleSpheresApi(
         { action, targetSphere: typeof body.targetSphere === "string" ? body.targetSphere : undefined },
         db,
       );
+      publishWorkspaceEvent(actor.orgId, "memory", { reviewId });
+      publishWorkspaceEvent(actor.orgId, "spheres", { reviewId });
       return json(resolved);
     } catch (error) {
       return json({ error: error instanceof Error ? error.message : "Failed to resolve quarantine item." }, 400);

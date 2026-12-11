@@ -4,6 +4,7 @@ import { requireHostedWriteAccess } from "./billing";
 import { pageMatchesSpheres } from "./connection-scopes";
 import { dataSql, sql, usingOrgPool } from "./db";
 import { publishHandoffEvent } from "./handoff-triggers";
+import { publishWorkspaceEvent } from "./live-stream";
 import { nativeMergeCanvasCrdt } from "./native-core";
 import { getOrg, memberInOrg, type Org } from "./orgs";
 import { canUseTool, DEFAULT_POLICIES, hasOauthScope, isHuman, normalizeToken, parsePolicies, type TokenRecord } from "./policies";
@@ -377,6 +378,7 @@ export async function applyCanvasMutation(
     }
   }
 
+  publishWorkspaceEvent(actor.orgId, "workboard", { canvasId: res.canvas.id });
   return res;
 }
 
@@ -391,7 +393,7 @@ export async function resolveCanvasConflict(
   const value = cleanText(input.value, "value", 1200);
   const nowMs = Date.now();
 
-  return tenantDb.begin(async tx => {
+  const resolved = await tenantDb.begin(async tx => {
     const db = tx as unknown as postgres.Sql;
     const rows = await db`SELECT * FROM work_canvases WHERE org_id = ${actor.orgId} AND id = ${canvasId} FOR UPDATE`;
     if (!rows[0]) throw new WorkboardError("Canvas not found.", 404, "not_found");
@@ -434,6 +436,8 @@ export async function resolveCanvasConflict(
 
     return mapCanvasRow(saved);
   });
+  publishWorkspaceEvent(actor.orgId, "workboard", { canvasId });
+  return resolved;
 }
 
 export async function listCanvases(
@@ -590,5 +594,7 @@ export async function promoteCanvasToTeam(
     ? await writeTarget(options.targetDb)
     : await usingOrgPool(targetOrg.dataDb, writeTarget);
 
+  publishWorkspaceEvent(sourceOrg.id, "workboard", { canvasId: sourceCanvas.id });
+  publishWorkspaceEvent(targetOrg.id, "workboard", { canvasId: targetCanvas.id });
   return { promotionId, targetOrgId: targetOrg.id, targetCanvas };
 }

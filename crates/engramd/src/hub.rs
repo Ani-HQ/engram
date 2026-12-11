@@ -388,7 +388,7 @@ impl HubState {
     }
 }
 
-fn serve_http_stream<S: Read + Write>(mut stream: S, state: &HubState, require_bearer: bool) {
+fn serve_http_stream<S: Read + Write>(mut stream: S, state: &Arc<HubState>, require_bearer: bool) {
     let mut reader = BufReader::new(&mut stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -472,6 +472,16 @@ fn serve_http_stream<S: Read + Write>(mut stream: S, state: &HubState, require_b
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+
+    if method == "POST"
+        && path == "/hook"
+        && json_body.get("walQueuedId").and_then(Value::as_i64).is_some()
+    {
+        let flush_state = Arc::clone(state);
+        thread::spawn(move || {
+            let _ = flush_state.drain_wal(5);
+        });
+    }
 }
 
 pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {

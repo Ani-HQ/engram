@@ -51,5 +51,11 @@ describe("memory review change previews", () => {
     expect(reviewPlan({ kind: "stale", payload: {} }, entry).change).toContain("stale tag");
     expect(reviewPlan({ kind: "supersede", entryId: "entry-1", payload: {} }, entry).change).toContain("superseded");
     expect(reviewPlan({ kind: "topic_route", payload: {} }, entry).note).toContain("does not move or rewrite");
+    const quarantine = reviewPlan({ kind: "sphere_quarantine", payload: { slug: "work/standup", proposedSphere: "personal", reason: "session_taint_overlap", predictionSet: ["personal", "work"], tainted: true } }, null);
+    expect(quarantine.supported).toBe(true);
+    expect(quarantine.quarantine).toBe(true);
+    expect(quarantine.proposedSphere).toBe("personal");
+    expect(quarantine.predictionSet).toEqual(["personal", "work"]);
+    expect(quarantine.tainted).toBe(true);
   });
 });
