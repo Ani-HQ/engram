@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "b3a51c3",
+      "at": "2026-12-12T07:19:27Z",
+      "kind": "improved",
+      "title": "Console, design system, and macOS menu bar launch polish",
+      "summary": "Refines active navigation, command menu, Spheres rule previews, Workboard cards, mobile headers, and upgrades the macOS menu bar app into a live workspace popover."
+    },
+    {
       "sha": "762507b",
       "at": "2026-12-11T20:16:09Z",
       "kind": "improved",
