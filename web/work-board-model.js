@@ -98,6 +98,6 @@ export function operationFields(operation = {}) {
 
 export function groupJobs(items = []) {
   const groups = new Map();
-  for (const job of items) { const project = job.project || 'No project supplied'; if (!groups.has(project)) groups.set(project, []); groups.get(project).push(job); }
+  for (const job of items) { const project = job.project || 'General'; if (!groups.has(project)) groups.set(project, []); groups.get(project).push(job); }
   return [...groups].map(([project, jobs]) => ({ project, jobs }));
 }

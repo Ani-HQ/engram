@@ -1004,6 +1004,7 @@ export function policyTogglePreview({
     btn.addEventListener('click', () => notifyChange({ ...draft, effect: val }));
     effectGroup.append(btn);
   }
+  slidingIndicator(effectGroup, { key: 'policy-effect' });
   const effectWrap = document.createElement('div');
   effectWrap.setAttribute('class', 'ds-policy-field');
   const effectLabel = document.createElement('span'); effectLabel.textContent = 'Rule action';

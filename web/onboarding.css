@@ -80,15 +80,17 @@
 /* "Connect an agent" dialog (connection-setup-view.js): client tabs in a
    .ds-window, numbered .ds-steps, and the access key as a settings card. */
 .connection-setup .connection-window { box-shadow: none; background: var(--ds-paper); }
-.connection-setup .connection-tabs { padding-inline: var(--ds-space-2); background: var(--ds-surface-raised); scroll-snap-type: x proximity; }
+.connection-setup .connection-tabs { padding-inline: var(--ds-space-2); background: var(--ds-surface-raised); scroll-snap-type: x proximity; scroll-padding-inline: var(--ds-space-3); scrollbar-width: thin; scrollbar-color: var(--ds-line-strong) transparent; }
 .connection-setup .connection-tabs > [role='tab'] { scroll-snap-align: start; }
 .connection-setup .connection-tabs > [role='tab']:disabled { opacity: .6; }
 .connection-setup .ds-window-panel > .ds-steps { min-width: 0; }
 .connection-setup .ds-steps .ds-command { margin-top: var(--ds-space-1); }
 .connection-setup .ds-steps .connection-setup-endpoint { gap: var(--ds-space-3); margin-top: var(--ds-space-1); }
-.connection-setup .ds-steps .connection-setup-disclosure > summary { width: fit-content; color: var(--ds-muted); font-size: var(--ds-text-sm); }
+.connection-setup .ds-steps .connection-setup-disclosure > summary, .setup-secondary > summary { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; color: var(--ds-muted); border-radius: var(--ds-radius-control); font-size: var(--ds-text-sm); cursor: pointer; }
+@media (hover: hover) { .connection-setup .ds-steps .connection-setup-disclosure > summary:hover, .setup-secondary > summary:hover { color: var(--ds-ink); background: var(--ds-hover-bg); } }
 .connection-setup .ds-steps .connection-setup-disclosure > pre { margin-top: var(--ds-space-3); }
-.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; }
+.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; border-radius: var(--ds-radius-control); cursor: pointer; }
+@media (hover: hover) { .connection-setup .connection-key > summary:hover { background: var(--ds-hover-bg); } }
 .connection-setup .connection-key > summary > .icon { color: var(--ds-accent); }
 .connection-setup .connection-create-form { display: block; margin: 0; }
 .connection-setup .connection-create-form .ds-settings-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }

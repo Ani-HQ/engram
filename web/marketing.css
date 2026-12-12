@@ -107,12 +107,12 @@
 .m-card-art ul { display: grid; gap: var(--ds-space-2); margin: 0; padding: 0; list-style: none; }
 .m-page-art li { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: var(--ds-space-3); padding: var(--ds-space-2) var(--ds-space-3); color: var(--ds-ink); background: var(--ds-surface-raised); border-radius: var(--ds-radius-control); }
 .m-page-art time { color: var(--ds-muted); font-variant-numeric: tabular-nums; }
-.m-page-art li:first-child { box-shadow: inset 2px 0 0 var(--ds-accent); }
+.m-page-art li:first-child { background: color-mix(in srgb, var(--ds-accent) 7%, var(--ds-surface-raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ds-accent) 28%, var(--ds-hairline-strong)); }
 .m-art-caption { color: var(--ds-muted); }
 .m-search-art { margin-top: auto; }
 .m-art-input { display: flex; align-items: center; gap: var(--ds-space-2); min-height: 32px; padding: 0 var(--ds-space-3); color: var(--ds-ink); border: 1px solid var(--ds-input-border); border-radius: var(--ds-radius-control); }
 .m-art-input .ds-icon { color: var(--ds-muted); }
-.m-art-hit { display: grid; gap: 2px; padding: var(--ds-space-2) var(--ds-space-3); background: var(--ds-surface-raised); border-radius: var(--ds-radius-control); box-shadow: inset 2px 0 0 var(--ds-accent); }
+.m-art-hit { display: grid; gap: 2px; padding: var(--ds-space-2) var(--ds-space-3); background: color-mix(in srgb, var(--ds-accent) 7%, var(--ds-surface-raised)); border-radius: var(--ds-radius-control); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ds-accent) 28%, var(--ds-hairline-strong)); }
 .m-art-hit strong { color: var(--ds-accent); font-weight: 500; }
 .m-art-hit span { color: var(--ds-ink); }
 .m-trail-art { margin-top: auto; }
@@ -291,7 +291,7 @@
   .marketing-page .m-hero h1 { font-size: clamp(36px, 11vw, 48px); }
   .m-hero .m-actions, .m-final .m-actions { flex-direction: column; align-items: stretch; width: 100%; }
   .m-announce-text { white-space: normal; }
-  .ds-announce { align-items: flex-start; border-radius: var(--ds-radius-card); }
+  .ds-announce { align-items: center; padding: 6px 12px 6px 8px; border-radius: var(--ds-radius-pill); }
   .ds-announce-text { white-space: normal; text-align: left; }
   .m-section { padding-block: var(--ds-space-16); }
   .m-section-head { margin-bottom: var(--ds-space-8); }

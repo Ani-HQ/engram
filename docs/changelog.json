@@ -2,6 +2,79 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "762507b",
+      "at": "2026-12-11T20:16:09Z",
+      "kind": "improved",
+      "title": "Plain-English scoping rules handle teams and topics accurately",
+      "summary": "Natural-language policy rules recognize team and subject groups, travel and health topics, and outbound sharing verbs cleanly before previewing 1:1 toggles."
+    },
+    {
+      "sha": "22fee42",
+      "at": "2026-12-11T10:58:47Z",
+      "kind": "fixed",
+      "title": "Seamless schema upgrades for existing hosted workspaces",
+      "summary": "Provisioned tenant databases migrate automatically on deploy and preserve archived and soft-deleted pages without resurrecting forgotten notes."
+    },
+    {
+      "sha": "3b0937a",
+      "at": "2026-12-11T09:38:00Z",
+      "kind": "new",
+      "title": "Spheres, CRDT Workboard console views, and live updates",
+      "summary": "Adds dedicated console screens for Workboard canvases, Spheres compartments and clearances, compartment quarantine review, and real-time Server-Sent Events."
+    },
+    {
+      "sha": "f9f9521",
+      "at": "2026-12-10T11:54:38Z",
+      "kind": "new",
+      "title": "Live local daemon and macOS menu bar hub",
+      "summary": "Introduces `engramd` with OS Keychain token storage, offline SQLite write-ahead queue, Claude Code hooks, and a native macOS menu bar app."
+    },
+    {
+      "sha": "e1b40bb",
+      "at": "2026-12-10T06:19:37Z",
+      "kind": "improved",
+      "title": "Native bi-temporal pgvector memory engine",
+      "summary": "Engram runs natively inside Postgres with bi-temporal history, Personalized PageRank graph retrieval, and Rust policy boundary evaluation."
+    },
+    {
+      "sha": "0bbefa2",
+      "at": "2026-12-10T05:48:41Z",
+      "kind": "new",
+      "title": "Compartments, quarantine review, and multi-agent canvases",
+      "summary": "Introduces Personal, Work, Projects, and custom compartments, uncertain-classification quarantine review, and conflict-free shared Workboard canvases."
+    },
+    {
+      "sha": "1198fc9",
+      "at": "2026-12-10T04:54:48Z",
+      "kind": "new",
+      "title": "Pre-scoped MCP connector URLs and OAuth scope picker",
+      "summary": "ChatGPT, Claude, and other OAuth clients can choose workspace compartments on sign-in or connect via pre-scoped `/mcp/p/<profile>` endpoints."
+    },
+    {
+      "sha": "5e8c0a0",
+      "at": "2026-12-04T13:31:23Z",
+      "kind": "new",
+      "title": "Live coding activity and unified public profiles",
+      "summary": "Shows real-time agent session progress, token counters, and a unified public activity dashboard.",
+      "pr": 112
+    },
+    {
+      "sha": "18b193e",
+      "at": "2026-11-29T13:39:05Z",
+      "kind": "new",
+      "title": "Attention inbox and Jobs board",
+      "summary": "Paired local sessions surface prompts, permissions, and blockers in Attention alongside multi-step project state in Jobs.",
+      "pr": 107
+    },
+    {
+      "sha": "6f6ae9c",
+      "at": "2026-11-28T14:21:35Z",
+      "kind": "new",
+      "title": "Antigravity agent integration",
+      "summary": "Adds dedicated runtime integration and identity marks for Antigravity workspaces.",
+      "pr": 105
+    },
+    {
       "sha": "8f34e39",
       "at": "2026-10-28T17:14:50Z",
       "kind": "improved",

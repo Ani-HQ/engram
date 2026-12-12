@@ -514,3 +514,43 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
     renderDsWidgets();
   }
 }
+
+{
+  const host = document.getElementById('shell-rail');
+  if (host) {
+    const items = [
+      { id: 'attention', label: 'Attention', glyph: 'bell' },
+      { id: 'workboard', label: 'Workboard', glyph: 'workflow' },
+      { id: 'activity', label: 'Activity', glyph: 'activity' },
+      { id: 'memory', label: 'Memory', glyph: 'brain' },
+      { id: 'spheres', label: 'Spheres', glyph: 'shield-check' },
+    ];
+    let current = 'attention';
+    const buildRail = expanded => {
+      const nav = document.createElement('nav');
+      nav.className = 'ds-rail ds-gallery-rail';
+      nav.setAttribute('aria-label', expanded ? 'Expanded navigation rail example' : 'Collapsed navigation rail example');
+      if (expanded) nav.dataset.expanded = 'true';
+      for (const item of items) {
+        const link = document.createElement('a');
+        link.href = '#shell';
+        link.title = item.label;
+        if (item.id === current) link.setAttribute('aria-current', 'page');
+        const label = document.createElement('span');
+        label.textContent = item.label;
+        link.append(icon(item.glyph, { size: 18 }), label);
+        link.addEventListener('click', event => {
+          event.preventDefault();
+          current = item.id;
+          renderRails();
+        });
+        nav.append(link);
+      }
+      return nav;
+    };
+    const renderRails = () => {
+      host.replaceChildren(buildRail(false), buildRail(true));
+    };
+    renderRails();
+  }
+}

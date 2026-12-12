@@ -62,11 +62,11 @@ export function planCards(catalog, cloudHref = "/app#start", cloudLabel = "Start
   return h("div", { class: "plan-grid" }, catalog.plans.map(plan => h("section", { class: `plan-card ds-card ${plan.id === "cloud" ? "cloud-plan" : ""}`, "data-tone": plan.id === "cloud" ? "lilac" : null },
     h("div", { class: "plan-label" }, icon(plan.id === "cloud" ? "cloud" : "terminal", { size: 18 }), plan.name),
     h("p", { class: "plan-description" }, plan.description),
-    h("div", { class: "plan-price" }, h("strong", {}, beta && plan.id === "cloud" ? "60 days free" : `$${plan.monthlyPrice}`), h("span", {}, plan.id === "cloud" ? beta ? "with an invite" : "/ workspace / month" : "/ Engram licence")),
+    h("div", { class: "plan-price" }, h("strong", {}, beta && plan.id === "cloud" ? "60 days free" : `$${plan.monthlyPrice}`), h("span", {}, plan.id === "cloud" ? beta ? "with an invite" : "/ workspace / month" : "/ Engram license")),
     h("p", { class: "field-hint" }, plan.id === "cloud" ? beta ? "Closed beta · invited access" : "USD · launch pricing · taxes may apply" : "You cover your infrastructure costs."),
     h("ul", { class: "plan-features" }, plan.features.map(feature => h("li", {}, icon("check", { size: 14 }), beta && plan.id === "cloud" && feature === "Cancel any time" ? "Single-use invitation and email verification" : feature))),
     link(plan.id === "cloud" ? cloudLabel : "Self-host Engram", plan.id === "cloud" ? cloudHref : "/self-host", plan.id === "cloud" ? "button primary" : "button"),
-    h("p", { class: "field-hint" }, plan.id === "cloud" ? beta ? "Starts after email verification. No card needed. Jev is separate." : "No card needed to try it. Subscribe when you're ready." : "Open source · MIT licence"),
+    h("p", { class: "field-hint" }, plan.id === "cloud" ? beta ? "Starts after email verification. No card needed. Jev is separate." : "No card needed to try it. Subscribe when you're ready." : "Open source · MIT license"),
   )));
 }
 
@@ -85,12 +85,12 @@ function billingPlans(catalog, { hosted, trial }) {
       return h("article", { class: "ds-plan-card", "data-current": current ? "true" : null, "aria-label": `${plan.name}${current ? ", current plan" : ""}` },
         h("h3", { class: "ds-plan-name" }, icon(cloud ? "cloud" : "terminal", { size: 16 }), plan.name, current && pill(cloud && trial ? "Current · trial" : "Current plan", { tone: "accent" })),
         h("p", { class: "ds-plan-description" }, plan.description),
-        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud ? "/ workspace / month" : "/ Engram licence")),
+        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud ? "/ workspace / month" : "/ Engram license")),
         h("p", { class: "ds-plan-note" }, cloud ? "USD · launch pricing · taxes may apply" : "You cover your infrastructure costs."),
         h("ul", { class: "ds-plan-features" }, (plan.features || []).map(feature => h("li", {}, icon("check", { size: 14 }), feature))),
         current ? h("button", { type: "button", class: "small", disabled: true }, "Current plan")
           : cloud ? link("Explore Engram Cloud", "/hosted", "button small") : link("Self-host Engram", "/self-host", "button small"),
-        h("p", { class: "ds-plan-note" }, cloud ? "Billed per workspace. Other workspaces are billed separately." : "Open source · MIT licence"));
+        h("p", { class: "ds-plan-note" }, cloud ? "Billed per workspace. Other workspaces are billed separately." : "Open source · MIT license"));
     })));
 }
 

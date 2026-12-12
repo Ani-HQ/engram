@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { evidenceList, taskRecord, loadingState, observeLoadingMotion } from './design-system.js';
+import { evidenceList, taskRecord, loadingState, observeLoadingMotion, slidingIndicator } from './design-system.js';
 import { continuePrompt } from './handoffs-view.js';
 import { attentionStatus, filterJobs, groupJobs, jobState, stableWorkOrder, workFreshness, workTime } from './work-board-model.js';
 import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, productName, refreshWorkTimes } from './work-board-dom.js';
@@ -27,7 +27,9 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
   const tabs = [['attention', 'Needs attention'], ['open', 'Open'], ['finished', 'Finished'], ['all', 'All']].map(([value, label]) => button(label, () => { state.status = value; renderList(); }, { class: 'small', 'data-status': value, 'aria-pressed': String(state.status === value) }));
   const project = workSelect('Project', value => { state.project = value; renderList(); });
   const agent = workSelect('Agent', value => { state.agent = value; renderList(); });
-  listSide.append(h('div', { class: 'ds-toolbar' }, h('div', { class: 'ds-segmented work-board-switcher', role: 'group', 'aria-label': 'Job status' }, tabs), refresh),
+  const statusGroup = h('div', { class: 'ds-segmented work-board-switcher', role: 'group', 'aria-label': 'Job status' }, tabs);
+  slidingIndicator(statusGroup, { key: 'jobs-status' });
+  listSide.append(h('div', { class: 'ds-toolbar' }, statusGroup, refresh),
     h('div', { class: 'work-board-filters' }, h('label', { class: 'field work-board-search' }, h('span', {}, 'Search'), search), project.field, agent.field), count, results,
     h('div', { class: 'work-board-actions' }, more));
   const element = h('div', { class: 'work-board jobs-board-view' }, layout, h('p', { class: 'field-hint work-board-coverage' }, 'Jobs come from saved task records. Activity without an explicit job link stays in Activity. Quiet updates do not establish that work stopped.'), announce);
@@ -96,7 +98,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     renderedDetail = signature;
     const content = tab === 'overview' ? overviewContent() : tab === 'activity' ? activityContent() : contextContent();
     preserveWorkFocus(detail, () => detail.replaceChildren(...[
-      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), h('p', { class: 'field-hint' }, job.project || 'No project supplied'), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
+      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), h('p', { class: 'field-hint' }, job.project || 'General'), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
         h('div', { class: 'ds-focus-meta' }, workState(jobState(job), { glyph: job.state === 'completed' ? 'circle-check' : 'circle-dot' }), h('span', { title: workTime(job.lastSignalAt) }, workFreshness(job.lastSignalAt, now())))),
       detailError ? workNotice(`Could not refresh this job. Showing the last received context. ${detailError}`, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : null,
       pending.length ? workNotice(`${pending.length} ${pending.length === 1 ? 'request needs' : 'requests need'} attention. Other contributors may still be working.`, { tone: 'warning', action: requestLink(pending[0]) }) : null,

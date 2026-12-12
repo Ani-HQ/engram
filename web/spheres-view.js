@@ -67,6 +67,30 @@ export function spheresView({
     }
   }
 
+  async function compileRule(nlText) {
+    const nl = String(nlText || "").trim();
+    if (!nl) {
+      compileError = "Enter a rule sentence or choose an example below.";
+      renderNlComposer();
+      return;
+    }
+    compiling = true;
+    compileError = "";
+    renderNlComposer();
+    try {
+      const compiled = await api.compileSpherePolicy({ nl });
+      if (!current()) return;
+      compileDraft = compiled;
+    } catch (err) {
+      if (!current()) return;
+      fail(err);
+      compileError = err?.message || "Could not compile that rule. Try naming the agent and compartment (e.g. personal, work, projects).";
+    } finally {
+      compiling = false;
+      if (current()) renderNlComposer();
+    }
+  }
+
   function renderNlComposer() {
     const input = h("input", {
       type: "text",
@@ -109,6 +133,37 @@ export function spheresView({
         },
         onConfirm: async () => {
           if (!isOwner || confirming || !compileDraft || !current()) return;
+          const draftSignature = compileDraft.ir ? JSON.stringify(compileDraft.ir) : compileDraft.backTranslation;
+          const existing = policies.find(p => (p.ir && compileDraft.ir && JSON.stringify(p.ir) === draftSignature) || p.backTranslation === compileDraft.backTranslation);
+          if (existing) {
+            if (existing.enabled) {
+              nlDraft = "";
+              compileDraft = null;
+              showToast("This rule is already active", { glyph: icon("circle-check", { size: 16 }) });
+              renderNlComposer();
+              return;
+            }
+            confirming = true;
+            compileError = "";
+            renderNlComposer();
+            try {
+              const updated = await api.setSpherePolicyEnabled(existing.id, true);
+              if (!current()) return;
+              if (updated?.policy) policies = policies.map(p => p.id === existing.id ? updated.policy : p);
+              nlDraft = "";
+              compileDraft = null;
+              showToast("Existing rule re-enabled", { glyph: icon("circle-check", { size: 16 }) });
+              renderPolicies();
+            } catch (err) {
+              if (!current()) return;
+              fail(err);
+              compileError = err?.message || "Could not enable scoping policy.";
+            } finally {
+              confirming = false;
+              if (current()) renderNlComposer();
+            }
+            return;
+          }
           confirming = true;
           compileError = "";
           renderNlComposer();
@@ -142,7 +197,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-nl-title" }, "Plain-English scoping rules"),
-          h("p", {}, "Write who can read or write each compartment. Preview converts your sentence 1:1 into explicit toggles and a deterministic check before saving."))),
+          h("p", {}, "Write who can read or save to each compartment. Preview your sentence as explicit toggles before turning it on."))),
       h("div", { class: "ds-settings-row-full ds-stack" },
         !isOwner && workNotice("Only a workspace owner can create or modify scoping rules.", { tone: "neutral" }),
         h("form", {
@@ -150,38 +205,22 @@ export function spheresView({
           onsubmit: async event => {
             event.preventDefault();
             if (!isOwner || compiling || confirming || !current()) return;
-            const nl = nlDraft.trim();
-            if (!nl) {
-              compileError = "Enter a rule sentence or choose an example below.";
-              renderNlComposer();
+            if (!nlDraft.trim()) {
+              await compileRule("");
               input.focus();
               return;
             }
-            compiling = true;
-            compileError = "";
-            renderNlComposer();
-            try {
-              const compiled = await api.compileSpherePolicy({ nl });
-              if (!current()) return;
-              compileDraft = compiled;
-            } catch (err) {
-              if (!current()) return;
-              fail(err);
-              compileError = err?.message || "Could not compile that rule. Try naming the agent and compartment (e.g. personal, work, projects).";
-            } finally {
-              compiling = false;
-              if (current()) renderNlComposer();
-            }
+            await compileRule(nlDraft);
           },
         }, input, previewBtn),
         isOwner && h("div", { class: "ds-chip-row", "aria-label": "Example rules" },
           RULE_EXAMPLES.map(example => button(example, () => {
+            if (!isOwner || compiling || confirming || !current()) return;
             nlDraft = example;
-            compileError = "";
-            renderNlComposer();
-          }, { class: "small" }))),
-        compileError && workNotice(compileError, { tone: "danger" })),
-      compileDraft && previewSlot,
+            void compileRule(example);
+          }, { class: "small spheres-example-chip" }))),
+        ...(compileError ? [workNotice(compileError, { tone: "danger" })] : [])),
+      ...(compileDraft ? [previewSlot] : []),
     );
   }
 
@@ -190,7 +229,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-policies-title" }, "Active scoping rules"),
-          h("p", {}, "Evaluated by the Rust boundary engine on every recall, search, page read, and remember call.")),
+          h("p", {}, "Checked on every recall, search, page read, and save.")),
         pill(`${policies.filter(p => p.enabled).length} active`, { tone: policies.some(p => p.enabled) ? "accent" : "neutral" })),
       h("div", { class: "ds-settings-row-full ds-stack" },
         loading && !policies.length ? loadingState({ label: "Loading scoping rules…", compact: true })
@@ -222,6 +261,7 @@ export function spheresView({
                     }
                   },
                 });
+                const hasNl = Boolean(policy.sourceNl && policy.backTranslation && policy.sourceNl.trim() !== policy.backTranslation.trim());
                 return h("article", { class: "ds-panel spheres-policy-row" },
                   h("div", { class: "ds-panel-body spheres-policy-body" },
                     h("div", { class: "ds-stack" },
@@ -230,7 +270,8 @@ export function spheresView({
                           tone: policy.ir?.effect === "allow" ? "success" : policy.ir?.effect === "require_approval" ? "warning" : "danger",
                         }),
                         ...(policy.ir?.spheres || []).map(s => pill(s, { tone: "neutral" }))),
-                      h("p", { class: "spheres-policy-sentence" }, policy.backTranslation || policy.name)),
+                      hasNl && h("strong", { class: "spheres-policy-title" }, policy.sourceNl),
+                      h("p", { class: "spheres-policy-sentence", "data-muted": hasNl ? "true" : null }, policy.backTranslation || policy.name)),
                     h("div", { class: "ds-row spheres-policy-actions" },
                       toggle,
                       isOwner && button([icon("trash-2", { size: 14 }), "Remove"], async () => {
@@ -257,7 +298,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-connections-title" }, "Per-agent compartment clearances"),
-          h("p", {}, "Tighten any connected key or OAuth app without rotating credentials. Enforced immediately on MCP reads and writes.")),
+          h("p", {}, "Limit any connected key or sign-in to specific compartments without rotating credentials.")),
         button([icon("refresh-cw", { size: 14 }), "Refresh"], () => load(), { class: "small" })),
       h("div", { class: "ds-settings-row-full ds-stack" },
         loading && !connections.length ? loadingState({ label: "Loading connected agents…", compact: true })
@@ -373,7 +414,7 @@ export function spheresView({
             h("strong", {}, s.label || s.slug),
             pill(s.sensitivity || "standard", { tone: s.sensitivity === "restricted" ? "warning" : "neutral" })))),
         isOwner && h("form", {
-          class: "workboard-form-grid spheres-add-form",
+          class: "ds-stack spheres-add-form",
           onsubmit: async event => {
             event.preventDefault();
             if (creatingSphere || !current()) return;
@@ -400,10 +441,12 @@ export function spheresView({
             }
           },
         },
-          h("label", { class: "field" }, h("span", {}, "Slug"), slugInput),
-          h("label", { class: "field" }, h("span", {}, "Display name"), labelInput),
-          h("label", { class: "field" }, h("span", {}, "Sensitivity"), sensSelect),
-          h("button", { type: "submit", class: "small", disabled: creatingSphere }, creatingSphere ? "Adding…" : "Add compartment"))));
+          h("div", { class: "spheres-compartment-grid" },
+            h("label", { class: "field" }, h("span", {}, "Slug"), slugInput),
+            h("label", { class: "field" }, h("span", {}, "Display name"), labelInput),
+            h("label", { class: "field" }, h("span", {}, "Sensitivity"), sensSelect)),
+          h("div", { class: "ds-row" },
+            h("button", { type: "submit", class: "small", disabled: creatingSphere }, creatingSphere ? "Adding…" : "Add compartment")))))
   }
 
   function renderProfiles() {

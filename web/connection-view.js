@@ -55,7 +55,16 @@ export function connectionInventory(data, { actions, onInspect, list = "current"
       connectionMark(connection, state, "lg"),
       h("div", { class: "connection-copy" }, h("div", { class: "connection-name" }, h("strong", {}, name(connection)), " ", identityNote(connection), h("span", { class: `connection-state status-label ${state.state}`, "data-tone": state.state === "reconnect" ? "danger" : "neutral", title: state.explanation }, state.label)),
         h("p", { title: connectionClient(connection).detail }, connection.kind === "oauth" ? "Sign-in" : "Access key", connection.kind === "token" && connection.name !== name(connection) ? ` · ${connection.name}` : "", ` · Client: ${connectionClient(connection).label}`),
-        h("p", { class: "connection-counts" }, state.lastContactAt ? ["Last contact ", time(state.lastContactAt)] : "No agent calls recorded yet", ` · ${count(connection.memoryCalls)} memory ${Number(connection.memoryCalls) === 1 ? "call" : "calls"} · ${count(connection.taskReports)} task ${Number(connection.taskReports) === 1 ? "report" : "reports"} · `, h("span", { class: "connection-reporting-state", title: reporting.detail }, reporting.label)),
+        h("p", { class: "connection-counts" },
+          !state.lastContactAt && !Number(connection.memoryCalls) && !Number(connection.taskReports)
+            ? (reporting.state === "read-only"
+              ? ["No agent calls recorded yet · ", h("span", { class: "connection-reporting-state", title: reporting.detail }, reporting.label)]
+              : "No agent calls recorded yet")
+            : [
+                state.lastContactAt ? ["Last contact ", time(state.lastContactAt)] : "No agent calls recorded yet",
+                ` · ${count(connection.memoryCalls)} memory ${Number(connection.memoryCalls) === 1 ? "call" : "calls"} · ${count(connection.taskReports)} task ${Number(connection.taskReports) === 1 ? "report" : "reports"}`,
+                ...(reporting.state !== "no-reports" ? [" · ", h("span", { class: "connection-reporting-state", title: reporting.detail }, reporting.label)] : []),
+              ]),
         connection.archivedAt && h("p", {}, "Archived ", time(connection.archivedAt))),
       h("div", { class: "connection-row-end" },
         actions?.(connection) || button(state.state === "reconnect" ? "Reconnect" : "Details", () => onInspect?.(connection), { class: "text small" })));

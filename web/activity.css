@@ -237,7 +237,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(180deg); }
 .activity-panel .activity-row + .activity-row { border-top: 1px solid var(--ds-hairline); }
 .activity-panel .activity-row-aside { display: grid; grid-template-columns: 150px 72px; align-items: start; text-align: right; }
 .activity-panel .activity-row-aside > .activity-status { justify-self: end; }
-.activity-panel .activity-row.is-running { box-shadow: inset 2px 0 0 var(--ds-accent); }
+.activity-panel .activity-row.is-running { background: rgb(119 217 173 / .035); }
 .activity-list-footer.ds-panel-foot { justify-content: space-between; margin: 0; }
 .activity-list-footer.ds-panel-foot button { min-height: 26px; }
 .activity-skeleton .ds-panel-head { font-family: var(--ds-font-mono); }

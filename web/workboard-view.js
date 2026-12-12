@@ -1,6 +1,6 @@
 import { h } from "./profile.js";
 import { icon } from "./icons.js";
-import { conflictChoiceCard, loadingState, observeLoadingMotion, pill, showToast, taskRecord } from "./design-system.js";
+import { conflictChoiceCard, loadingState, observeLoadingMotion, pill, showToast, slidingIndicator, taskRecord } from "./design-system.js";
 import { workButton as button, workEmpty, workNotice, workSection, workSelect, updateOptions, preserveWorkFocus } from "./work-board-dom.js";
 import { workAgo, workTime } from "./work-board-model.js";
 
@@ -54,7 +54,7 @@ export function workboardView({
 
   const search = h("input", {
     type: "search",
-    placeholder: "Search canvases, signals, or facets…",
+    placeholder: "Search canvases, updates, or handoffs…",
     "aria-label": "Search workboard",
     value: filters.query,
     oninput: event => { filters.query = event.target.value; renderList(); },
@@ -68,7 +68,10 @@ export function workboardView({
     filters.status = value;
     renderList();
   }, { class: "small", "data-status": value, "aria-pressed": String(filters.status === value) }));
+  const statusGroup = h("div", { class: "ds-segmented work-board-switcher", role: "group", "aria-label": "Canvas status" }, statusButtons);
+  slidingIndicator(statusGroup, { key: "workboard-status" });
   const sphereFilter = workSelect("Compartment", value => { filters.sphere = value; renderList(); });
+  sphereFilter.field.classList.add("workboard-filter-compact");
   const refreshBtn = button([icon("refresh-cw", { size: 14 }), "Refresh"], () => load(), { class: "small", "data-work-focus": "refresh-workboard" });
   const newBtn = canWrite ? button([icon("plus", { size: 14 }), "New canvas"], () => {
     composerOpen = !composerOpen;
@@ -77,11 +80,11 @@ export function workboardView({
 
   listSide.append(
     h("div", { class: "ds-toolbar" },
-      h("div", { class: "ds-segmented work-board-switcher", role: "group", "aria-label": "Canvas status" }, statusButtons),
+      statusGroup,
       h("div", { class: "ds-row" }, refreshBtn, newBtn)),
     composerHost,
-    h("div", { class: "work-board-filters" },
-      h("label", { class: "field work-board-search" }, h("span", {}, "Search"), search),
+    h("div", { class: "work-board-filters workboard-filters-compact" },
+      h("label", { class: "field work-board-search" }, h("span", { class: "ds-sr-only" }, "Search"), search),
       sphereFilter.field),
     count,
     results,
@@ -89,7 +92,7 @@ export function workboardView({
 
   const element = h("div", { class: "work-board workboard-view" },
     layout,
-    h("p", { class: "field-hint work-board-coverage" }, "Concurrent agent updates merge causally using CRDT vector clocks. When two agents edit the same field without seeing each other's write, both versions remain selectable here."),
+    h("p", { class: "field-hint work-board-coverage" }, "Parallel edits merge automatically. When two agents edit the same field at once, both versions stay selectable here."),
     announce,
   );
   const motion = observeLoadingMotion(element);
@@ -209,11 +212,17 @@ export function workboardView({
     const facetKeys = Object.keys(c.crdtState?.facets || {});
     const signals = c.crdtState?.signals || [];
     const conflicts = c.conflicts?.length || 0;
+    const active = c.id === selectedId;
     return h("article", {
       class: "ds-focus-row work-board-item ds-row-hover",
       role: "listitem",
       "data-canvas-id": c.id,
-      "data-selected": String(c.id === selectedId),
+      "data-selected": String(active),
+      onclick: event => {
+        if (event.target?.closest?.("button, a, input, select, textarea, label, summary")) return;
+        if (active) closeDetail();
+        else openCanvas(c.id);
+      },
     },
       h("div", { class: "ds-focus-content" },
         h("h3", { class: "ds-focus-title" }, c.title),
@@ -225,9 +234,9 @@ export function workboardView({
           conflicts > 0 && pill(`${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}`, { tone: "warning" }),
           ...signals.slice(0, 3).map(sig => pill(sig, { tone: "success" }))),
         h("p", { class: "ds-focus-meta", title: workTime(c.updatedAt) },
-          `${facetKeys.length} ${facetKeys.length === 1 ? "facet" : "facets"} · Updated ${workAgo(c.updatedAt)}`),
+          `${facetKeys.length} ${facetKeys.length === 1 ? "contribution" : "contributions"} · Updated ${workAgo(c.updatedAt)}`),
         h("div", { class: "work-board-actions" },
-          button("Open canvas", () => openCanvas(c.id), { class: "small", "data-work-focus": `canvas-${c.id}` }))));
+          button(active ? "Close canvas" : "Open canvas", () => active ? closeDetail() : openCanvas(c.id), { class: "small", "data-work-focus": `canvas-${c.id}` }))));
   }
 
   function renderList() {
@@ -250,7 +259,7 @@ export function workboardView({
     } else if (!visible.length && !error) {
       messages.append(workEmpty(
         hasFilter ? "No matching canvases" : "No shared canvases yet",
-        hasFilter ? "Try clearing your search or status filter." : "Create a shared canvas so Claude Code, Codex, ChatGPT, and Antigravity can contribute facets, handoff signals, and conflict-free plans.",
+        hasFilter ? "Try clearing your search or status filter." : "Create a shared canvas so Claude Code, Codex, ChatGPT, and Antigravity can track progress, signal handoffs, and work in parallel.",
         hasFilter
           ? button("Clear filters", () => { filters.status = "all"; filters.sphere = ""; filters.query = ""; search.value = ""; renderList(); }, { class: "small" })
           : (canWrite ? button([icon("plus", { size: 14 }), "Create first canvas"], () => { composerOpen = true; renderComposer(); }, { class: "primary small" }) : null),
@@ -383,7 +392,7 @@ export function workboardView({
           }
         },
       },
-        h("div", { class: "ds-panel-header" }, h("h4", {}, "Contribute or hand off")),
+        h("div", { class: "ds-panel-header" }, h("h4", {}, "Update or hand off")),
         h("div", { class: "ds-panel-body ds-stack" },
           h("div", { class: "workboard-form-grid" },
             h("label", { class: "field" }, h("span", {}, "Objective"), objInput),
@@ -480,7 +489,7 @@ export function workboardView({
           next: nextBranch?.value || "No next step set yet.",
           plan: planSteps,
         }, { headingLevel: 4 })),
-      workSection("Parallel agent facets", facetsNode),
+      workSection("Agent contributions", facetsNode),
       handoffEditor,
       promoteSection,
     ].filter(Boolean)));

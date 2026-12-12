@@ -1,6 +1,16 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join, extname } from "node:path";
 
+export function runtimeSyntaxErrors(source: string, extension: string): string[] {
+  if (extension !== ".js" && extension !== ".mjs") return [];
+  try {
+    new Bun.Transpiler({ loader: "js" }).scan(source);
+    return [];
+  } catch {
+    return ["invalid JavaScript syntax"];
+  }
+}
+
 // External ordinary hyperlinks are allowed. Network-loaded code, styles,
 // fonts/media, preconnect hints and direct external JS transports are not.
 export function remoteRuntimeReferences(source: string, extension: string): string[] {
@@ -35,7 +45,8 @@ if (import.meta.main) {
       const extension = extname(item.name);
       if (![".html", ".css", ".js", ".mjs"].includes(extension) || item.name.endsWith(".test.js")) continue;
       checked++;
-      for (const reason of remoteRuntimeReferences(readFileSync(target, "utf8"), extension)) failures.push(`${target}: ${reason}`);
+      const source = readFileSync(target, "utf8");
+      for (const reason of [...remoteRuntimeReferences(source, extension), ...runtimeSyntaxErrors(source, extension)]) failures.push(`${target}: ${reason}`);
     }
   }
   inspect("web");

@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { evidenceList, loadingState, observeLoadingMotion } from './design-system.js';
+import { evidenceList, loadingState, observeLoadingMotion, slidingIndicator } from './design-system.js';
 import { attentionKinds, attentionStatus, attentionAvailability, filterAttention, isWaitingAttention, operationFields, stableWorkOrder, workTime, workAgo, workDeadline } from './work-board-model.js';
 import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, productName, codeScope, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, refreshWorkTimes } from './work-board-dom.js';
 
@@ -33,7 +33,9 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   const project = workSelect('Project', value => { state.project = value; renderList(); });
   const agent = workSelect('Agent', value => { state.agent = value; renderList(); });
   const filters = h('div', { class: 'work-board-filters' }, h('label', { class: 'field work-board-search' }, h('span', {}, 'Search'), search), kind.field, project.field, agent.field);
-  listSide.append(h('div', { class: 'ds-toolbar' }, h('div', { class: 'ds-segmented work-board-switcher', role: 'group', 'aria-label': 'Attention history' }, tabs), refresh), filters, count, results);
+  const statusGroup = h('div', { class: 'ds-segmented work-board-switcher', role: 'group', 'aria-label': 'Attention history' }, tabs);
+  slidingIndicator(statusGroup, { key: 'attention-status' });
+  listSide.append(h('div', { class: 'ds-toolbar' }, statusGroup, refresh), filters, count, results);
   const element = h('div', { class: 'work-board execution-attention-view' }, coverage, layout, announce);
   const motion = observeLoadingMotion(element);
 
@@ -60,11 +62,11 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const filtered = filterAttention(rows, state), hasFilters = Boolean(state.query || state.kind || state.project || state.agent);
     count.textContent = data ? `${filtered.length} ${filtered.length === 1 ? 'request' : 'requests'}${hasFilters ? filtered.length === 1 ? ' matches your filters' : ' match your filters' : ''}` : '';
     const paired = data?.coverage?.paired;
-    coverage.textContent = data ? `${Number.isFinite(paired) ? `${paired} paired ${paired === 1 ? 'runtime' : 'runtimes'}. ` : ''}Remote decisions require a paired, supported session. Other agent sessions may still need attention in their native app. Pair a supported runtime below.${data.moreReported || data.moreRequests ? ' Showing a limited set of received requests. Open Jobs or the native sessions for additional work.' : ''}` : '';
+    coverage.textContent = data ? `${Number.isFinite(paired) ? `${paired} paired ${paired === 1 ? 'session' : 'sessions'}. ` : ''}Pair a supported local session below to answer prompts here. Unpaired agents still ask in their own window.${data.moreReported || data.moreRequests ? ' Showing a limited set of received requests. Open Jobs or the native sessions for additional work.' : ''}` : '';
     listMessage.replaceChildren();
     if (listError) listMessage.append(workNotice(data ? `Could not refresh. Showing the last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
     if (!data && !listError) listMessage.append(loadingState({ label: 'Loading attention requests…', lines: 3 }));
-    if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try another filter or clear the current selection.' : state.status === 'history' ? 'Decided, cancelled and ended requests remain here with their history.' : 'Requests from paired runtimes appear here. Sessions without an approval adapter may still be waiting in their native app.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
+    if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try another filter or clear the current selection.' : state.status === 'history' ? 'Decided, cancelled and ended requests remain here with their history.' : 'Prompts from paired sessions appear here. Other sessions may still be waiting in their own window.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
     keyedWorkRows(list, filtered, requestCard, cache);
     refreshWorkTimes(list, clock());
   }

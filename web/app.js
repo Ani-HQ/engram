@@ -309,7 +309,7 @@ function setupState() {
   const workspaceId = state.session.org.id;
   if (!setupByWorkspace.has(workspaceId)) {
     let dismissed = false;
-    try { dismissed = sessionStorage.getItem(`engram-setup-dismissed:${workspaceId}`) === "1"; } catch {}
+    try { dismissed = localStorage.getItem(`engram-setup-dismissed:${workspaceId}`) === "1" || sessionStorage.getItem(`engram-setup-dismissed:${workspaceId}`) === "1"; } catch {}
     setupByWorkspace.set(workspaceId, { data: state.session.onboarding, visible: !dismissed && shouldOfferOnboarding(state.session.onboarding), agentId: "", checking: false, error: "" });
   }
   const setup = setupByWorkspace.get(workspaceId), ownerEmail = state.session.role === "owner" ? state.session.email : null;
@@ -351,6 +351,7 @@ function openSetup({ agentSetup = false } = {}) {
   setup.visible = true;
   setup.sharingOpened = state.view === "sharing";
   if (agentSetup) setup.disclosures = { ...setup.disclosures, completedAgent: true, agentHelp: true };
+  try { localStorage.removeItem(`engram-setup-dismissed:${state.session.org.id}`); } catch {}
   try { sessionStorage.removeItem(`engram-setup-dismissed:${state.session.org.id}`); } catch {}
   if (state.view === "connect") { location.hash = "activity"; return; }
   renderSetup(true);
@@ -361,6 +362,7 @@ function dismissSetup() {
   const setup = setupState(); if (!setup) return;
   setup.visible = false;
   setup.sharingOpened = false;
+  try { localStorage.setItem(`engram-setup-dismissed:${state.session.org.id}`, "1"); } catch {}
   try { sessionStorage.setItem(`engram-setup-dismissed:${state.session.org.id}`, "1"); } catch {}
   renderSetup(); document.querySelector(".setup-resume")?.focus({ preventScroll: true });
 }
@@ -431,20 +433,22 @@ function render() {
         el("span", { class: "ds-crumb-sep crumb-page-sep", "aria-hidden": "true" }, "/"),
         el("span", { class: "ds-crumb crumb-page", "aria-current": "page" }, titles[state.view] || "Workspace")),
       el("div", { class: "topbar-actions" },
-        !["connect", "device"].includes(state.view) && setupState() && button([icon("circle-play", { size: 14 }), "Getting started"], openSetup, { class: "text small setup-resume", "aria-label": "Open getting started guide", "aria-controls": "setup-slot" }),
+        !["connect", "device"].includes(state.view) && setupState() && !onboardingProgress(setupState()?.data).done && button([icon("circle-play", { size: 14 }), "Getting started"], openSetup, { class: "text small setup-resume", "aria-label": "Open getting started guide", "aria-controls": "setup-slot" }),
         state.session.role === "owner" && state.view !== "showcase" && button([icon("share-2", { size: 14 }), "Share activity"], () => { location.hash = "showcase"; }, { class: "ds-topbar-action topbar-share" }),
         el("a", { class: "ds-topbar-action topbar-feedback", href: "mailto:ani@odstdio.com?subject=Engram%20feedback" }, "Feedback"),
         el("button", { type: "button", class: "ds-search-trigger", onclick: () => palette.open(), "aria-label": "Open command menu", "aria-keyshortcuts": "Meta+K Control+K" }, icon("search", { size: 14 }), el("span", {}, "Search…"), el("kbd", {}, isMac ? "⌘K" : "Ctrl K")),
         el("a", { class: "ds-topbar-button", href: "/support", target: "_blank", rel: "noopener", "aria-label": "Help and support", title: "Help & support" }, icon("life-buoy", { size: 15 })),
         el("details", { class: "account-menu" },
           el("summary", { class: "ds-topbar-button", "aria-label": "Account" }, el("span", { class: "account-initial", "aria-hidden": "true" }, (state.session.email || state.session.name || "E").slice(0, 1).toUpperCase())),
-          el("div", { class: "account-menu-panel", role: "menu" },
+          el("div", { class: "account-menu-panel", role: "menu", onclick: event => { if (event.target.closest?.("a, button")) event.currentTarget.closest("details")?.removeAttribute("open"); } },
             el("div", { class: "account-menu-head" }, el("strong", { title: state.session.email || state.session.name }, state.session.email || state.session.name), el("span", {}, `${state.session.role.slice(0, 1).toUpperCase()}${state.session.role.slice(1)} · ${state.session.org.name}`)),
+            setupState() && button([icon("circle-play", { size: 14 }), "Getting started"], openSetup, { role: "menuitem" }),
             el("a", { href: "/privacy", role: "menuitem" }, icon("shield-check", { size: 14 }), "Privacy & data"),
             el("a", { href: "/support", role: "menuitem" }, icon("life-buoy", { size: 14 }), "Help & support"),
             button([icon("keyboard", { size: 14 }), "Command menu", el("kbd", {}, isMac ? "⌘K" : "Ctrl K")], () => palette.open(), { role: "menuitem" }),
             button([icon("log-out", { size: 14 }), "Sign out"], signOut, { role: "menuitem", class: "account-sign-out" }))))),
     el("div", { class: "app-shell", "data-shell": "rail" },
+      el("div", { class: "app-rail-backdrop", "aria-hidden": "true", "data-navigation-open": String(navigationOpen), onclick: () => setNavigationOpen(false, true) }),
       el("nav", { class: "ds-rail app-rail", id: "workspace-navigation", "aria-label": "Main navigation", "data-navigation-open": String(navigationOpen) },
         workspaceNavigation.map(navigationLink),
         manageNavigation.length > 0 && el("div", { class: "ds-rail-sep", role: "separator" }),
@@ -468,8 +472,9 @@ function render() {
 }
 function setNavigationOpen(open, restoreFocus = false) {
   navigationOpen = Boolean(open);
-  const sidebar = document.querySelector('.app-rail'), toggle = document.querySelector('.mobile-navigation-toggle');
+  const sidebar = document.querySelector('.app-rail'), backdrop = document.querySelector('.app-rail-backdrop'), toggle = document.querySelector('.mobile-navigation-toggle');
   if (sidebar) sidebar.dataset.navigationOpen = String(navigationOpen);
+  if (backdrop) backdrop.dataset.navigationOpen = String(navigationOpen);
   if (toggle) { toggle.setAttribute('aria-expanded', String(navigationOpen)); toggle.replaceChildren(icon(navigationOpen ? 'x' : 'menu', { size: 18 })); if (restoreFocus) toggle.focus(); }
 }
 function revealCurrentNavigation() {
@@ -922,6 +927,7 @@ async function openInsightSource(id, actionId) {
 }
 function memoryView() {
   const tabs = el("div", { class: "memory-tabs", role: "group", "aria-label": "Memory views" }, ["saved", "review"].map(tab => button([icon(tab === "saved" ? "file-text" : "inbox", { size: 15 }), tab === "saved" ? "Saved memory" : "Review proposals"], () => { if (state.memoryTab === tab) return; state.memoryTab = tab; state.error = ""; state.more = false; ++generation; writeRoute(); render(); loadView(); }, { "aria-pressed": String(state.memoryTab === tab) })));
+  slidingIndicator(tabs, { variant: "underline", key: "memory-tabs", offset: 0 });
   if (state.memoryTab === "review") return [heading("Memory", "Review proposed relationships and organization before they change shared memory."), tabs,
     el("div", { class: "filters" }, select("Review state", state.reviewState, [["pending", "Pending"], ["deferred", "Deferred"], ["approved", "Approved"], ["applied", "Applied"], ["rejected", "Rejected"]], value => { state.reviewState = value; writeRoute(); loadReviews(); })),
     el("div", { id: "review-results", class: "ds-results", "aria-busy": String(state.loading) }, reviewResults())];
@@ -991,10 +997,23 @@ function captureMemory() {
   } }, el("h2", { id: "detail-title" }, "Add memory"), field("Title", title), field("Memory", text), feedback, save));
 }
 function reviewResults() {
-  return [state.error && notice(state.error, loadReviews),
-    ...state.reviews.map(item => button([el("span", {}, el("strong", {}, `${item.kind.replaceAll("_", " ")} proposal`), el("small", {}, item.payload?.otherSlug || item.payload?.slug || `Review #${item.id}`)), el("span", { class: "review-state" }, item.state, " · ", day(item.createdAt))], () => reviewDetail(item.id), { class: "review-row" })),
+  const formatProposalTitle = kind => kind === "sphere_quarantine" ? "Compartment quarantine" : `${kind.replaceAll("_", " ").replace(/^./, c => c.toUpperCase())} proposal`;
+  const rows = state.reviews.map(item => button([
+    el("span", { class: "memory-icon", "aria-hidden": "true" }, icon(item.kind === "sphere_quarantine" ? "triangle-alert" : "inbox", { size: 16 })),
+    el("span", { class: "memory-row-copy" },
+      el("span", { class: "memory-row-title" }, el("strong", { class: "action-title" }, formatProposalTitle(item.kind))),
+      el("span", { class: "muted" }, item.payload?.otherSlug || item.payload?.slug || `Review #${item.id}`)),
+    el("span", { class: "memory-date" }, `${String(item.state || "pending").replace(/^./, c => c.toUpperCase())} · ${day(item.createdAt)}`),
+    icon("chevron-right", { size: 15, class: "memory-row-chevron" }),
+  ], () => reviewDetail(item.id), { class: "memory-row ds-row-hover" }));
+  const panel = rows.length && el("div", { class: "ds-panel-list memory-panel" },
+    el("div", { class: "ds-panel-head", "aria-hidden": "true" }, el("span", {}, "Proposal"), el("span", {}, "Status")),
+    el("div", { class: "memory-rows" }, rows),
+    el("div", { class: "ds-panel-foot" },
+      el("span", {}, `${state.reviews.length} ${state.reviews.length === 1 ? "proposal" : "proposals"}${state.reviewMore ? " shown" : ""}`),
+      state.reviewMore && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadReviews({ append: true }), { class: "small", disabled: state.loading })));
+  return [state.error && notice(state.error, loadReviews), panel,
     !state.reviews.length && !state.error && (state.loading ? skeletonRows(3) : empty("No proposals here", state.reviewState === "pending" ? "New memory proposals appear here when reconciliation finds a relationship or a change worth reviewing. Nothing is applied automatically." : `There are no ${state.reviewState} proposals in this workspace.`)),
-    state.reviewMore && button("Load more", () => loadReviews({ append: true }), { class: "small", disabled: state.loading }),
   ];
 }
 function refreshReviews() {
@@ -1796,7 +1815,7 @@ function workboardPageView() {
     onSelectCanvas: id => setWorkboardCanvas(id),
     onCloseCanvas: () => setWorkboardCanvas(null),
   });
-  return [heading("Workboard", "Free-flowing CRDT canvases where agents contribute parallel facets, signal handoffs, and resolve conflicts without overwrites."), workboardPanel.element];
+  return [heading("Workboard", "Shared canvases where agents update progress, pass handoffs, and work in parallel without overwriting each other."), workboardPanel.element];
 }
 function spheresPageView() {
   const title = heading("Spheres & Scoping", "Organize memory compartments with plain-English policies and per-agent clearances.");
@@ -2135,10 +2154,19 @@ document.addEventListener("click", event => {
   const link = event.target.closest?.("a.wikilink");
   if (link && state.session) { event.preventDefault(); memoryDetail(link.dataset.slug); }
 });
-document.addEventListener("pointerdown", () => { inputMode = "pointer"; document.documentElement.dataset.input = inputMode; }, { passive: true });
+document.addEventListener("pointerdown", event => {
+  inputMode = "pointer"; document.documentElement.dataset.input = inputMode;
+  const openMenu = document.querySelector(".account-menu[open]");
+  if (openMenu && !openMenu.contains(event.target)) openMenu.removeAttribute("open");
+}, { passive: true });
 document.addEventListener("keydown", event => {
   inputMode = "keyboard"; document.documentElement.dataset.input = inputMode;
-  if (event.key === "Escape" && navigationOpen && !dialog.open) { event.preventDefault(); setNavigationOpen(false, true); }
+  if (event.key === "Escape") {
+    const openMenu = document.querySelector(".account-menu[open]");
+    if (openMenu) { event.preventDefault(); openMenu.removeAttribute("open"); openMenu.querySelector("summary")?.focus(); return; }
+    if (navigationOpen && !dialog.open) { event.preventDefault(); setNavigationOpen(false, true); return; }
+    if (!dialog.open && setupState()?.visible) { event.preventDefault(); dismissSetup(); return; }
+  }
   if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k" && state.session && !workspacePending(state.session)) { event.preventDefault(); palette.setGroups(paletteGroups()); palette.open(); }
   if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !dialog.open && !document.activeElement?.isContentEditable && !document.activeElement?.closest('[role="combobox"], [role="listbox"]') && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
     const search = document.querySelector(".search"); if (search) { event.preventDefault(); search.focus(); }
