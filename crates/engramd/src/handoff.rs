@@ -1224,6 +1224,16 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
             }
         }
         "gemini" => Some("gemini-cli"),
+        "agy" => {
+            if matches!(
+                first_sub,
+                "mcp" | "doctor" | "config" | "auth" | "version" | "help"
+            ) {
+                None
+            } else {
+                Some("antigravity")
+            }
+        }
         "aider" => Some("aider"),
         "goose" => Some("goose"),
         "opencode" => Some("opencode"),
@@ -1265,6 +1275,162 @@ fn lookup_codex_threads_by_cwd(home: &Path) -> HashMap<String, (String, Option<S
     map
 }
 
+#[derive(Debug, Clone)]
+struct AntigravityLiveSession {
+    conversation_id: String,
+    workspace_path: String,
+    seen_ms: i64,
+    status_badge: Option<&'static str>,
+}
+
+fn file_uri_to_local_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let raw_path = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    let path = PathBuf::from(text);
+    if path != Path::new("/") && path.is_dir() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn is_antigravity_ide_running(ps_text: &str) -> bool {
+    ps_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("--type=renderer")
+            || lower.contains("--type=utility")
+            || lower.contains("--type=gpu-process")
+            || lower.contains("crashpad")
+        {
+            return false;
+        }
+        lower.contains("/antigravity.app/contents/macos/antigravity")
+            || lower.contains("--override_ide_name antigravity")
+            || lower.contains("--app_data_dir antigravity")
+    })
+}
+
+fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<AntigravityLiveSession> {
+    let mut out = Vec::new();
+    if !db_path.is_file() {
+        return out;
+    }
+    let ro_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match rusqlite::Connection::open_with_flags(db_path, ro_flags) {
+        Ok(c) => c,
+        Err(_) => {
+            let uri = format!("file:{}?mode=ro&immutable=1", db_path.to_string_lossy());
+            let uri_flags = ro_flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+            let Ok(c) = rusqlite::Connection::open_with_flags(&uri, uri_flags) else {
+                return out;
+            };
+            c
+        }
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(80));
+    let window_secs = (ACTIVE_SESSION_WINDOW_MS / 1000).max(60);
+    let now_secs = (now_ms / 1000).max(1);
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT
+            conversation_id,
+            workspace_uris,
+            status,
+            CASE WHEN not_fully_idle != 0 THEN 1 ELSE 0 END AS busy,
+            COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) AS mod_sec
+         FROM conversation_summaries
+         WHERE killed = 0
+           AND parent_conversation_id = ''
+           AND (
+             not_fully_idle != 0
+             OR status LIKE '%RUNNING%'
+             OR status LIKE '%WAITING%'
+             OR (?1 - COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0)) <= ?2
+           )
+         ORDER BY last_modified_time DESC
+         LIMIT 25",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![now_secs, window_secs], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2).unwrap_or_default(),
+            row.get::<_, i64>(3).unwrap_or(0),
+            row.get::<_, i64>(4).unwrap_or(0),
+        ))
+    }) else {
+        return out;
+    };
+
+    let mut seen_workspaces: HashSet<String> = HashSet::new();
+    for row in rows.flatten() {
+        let (conv_id, uris_json, status, busy, mod_sec) = row;
+        let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_json) else {
+            continue;
+        };
+        let status_upper = status.to_ascii_uppercase();
+        let is_waiting = status_upper.contains("WAITING");
+        let is_running = busy != 0 || status_upper.contains("RUNNING");
+        let is_active = is_waiting || is_running;
+        let seen_ms = if is_active {
+            now_ms
+        } else if mod_sec > 0 {
+            (mod_sec.saturating_mul(1000)).min(now_ms)
+        } else {
+            continue;
+        };
+        if !is_active && now_ms.saturating_sub(seen_ms) > ACTIVE_SESSION_WINDOW_MS {
+            continue;
+        }
+        let status_badge = if is_waiting {
+            Some("Waiting")
+        } else if is_running {
+            Some("Running")
+        } else {
+            None
+        };
+        for uri in uris {
+            let Some(local_dir) = file_uri_to_local_path(&uri) else {
+                continue;
+            };
+            let rk = canonical_repo_key(&local_dir);
+            if seen_workspaces.insert(rk) {
+                out.push(AntigravityLiveSession {
+                    conversation_id: conv_id.clone(),
+                    workspace_path: local_dir.to_string_lossy().to_string(),
+                    seen_ms,
+                    status_badge,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn sync_live_os_sessions_if_due(state: &HubState) {
     // Keep isolated unit tests (`http_port: None`) strictly hermetic.
     if state.http_port.is_none() || !cfg!(target_os = "macos") {
@@ -1288,6 +1454,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
         return;
     }
     let ps_text = String::from_utf8_lossy(&ps_out.stdout);
+    let antigravity_running = is_antigravity_ide_running(&ps_text);
     let mut pid_to_rt: HashMap<String, &'static str> = HashMap::new();
     for line in ps_text.lines() {
         let trimmed = line.trim_start();
@@ -1296,7 +1463,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
         };
         if !pid_str.chars().all(|c| c.is_ascii_digit()) {
             continue;
-        }
+        };
         let rest_trimmed = rest.trim_start();
         let (comm, args) = rest_trimmed
             .split_once(char::is_whitespace)
@@ -1306,55 +1473,87 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             pid_to_rt.insert(pid_str.to_string(), rt);
         }
     }
-    if pid_to_rt.is_empty() {
+    if pid_to_rt.is_empty() && !antigravity_running {
         return;
     }
 
-    let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
-    let Ok(lsof_out) = Command::new("/usr/sbin/lsof")
-        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv])
-        .output()
-    else {
-        return;
-    };
-    let lsof_text = String::from_utf8_lossy(&lsof_out.stdout);
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
-    let codex_threads = if pid_to_rt.values().any(|r| *r == "codex") {
-        lookup_codex_threads_by_cwd(&home)
-    } else {
-        HashMap::new()
-    };
+    let mut discovered: Vec<(
+        String,
+        String,
+        &'static str,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<&'static str>,
+    )> = Vec::new();
 
-    let mut current_pid: Option<String> = None;
-    let mut discovered: Vec<(String, String, &'static str, Option<String>, Option<String>)> = Vec::new();
-    for line in lsof_text.lines() {
-        if let Some(p) = line.strip_prefix('p') {
-            current_pid = Some(p.trim().to_string());
-        } else if let Some(dir) = line.strip_prefix('n') {
-            let Some(ref pid) = current_pid else {
-                continue;
+    if !pid_to_rt.is_empty() {
+        let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
+        if let Ok(lsof_out) = Command::new("/usr/sbin/lsof")
+            .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv])
+            .output()
+        {
+            let lsof_text = String::from_utf8_lossy(&lsof_out.stdout);
+            let codex_threads = if pid_to_rt.values().any(|r| *r == "codex") {
+                lookup_codex_threads_by_cwd(&home)
+            } else {
+                HashMap::new()
             };
-            let Some(&rt) = pid_to_rt.get(pid) else {
-                continue;
-            };
-            let p = Path::new(dir.trim());
-            if dir.trim() == "/" || !p.is_dir() {
-                continue;
+
+            let mut current_pid: Option<String> = None;
+            for line in lsof_text.lines() {
+                if let Some(p) = line.strip_prefix('p') {
+                    current_pid = Some(p.trim().to_string());
+                } else if let Some(dir) = line.strip_prefix('n') {
+                    let Some(ref pid) = current_pid else {
+                        continue;
+                    };
+                    let Some(&rt) = pid_to_rt.get(pid) else {
+                        continue;
+                    };
+                    let p = Path::new(dir.trim());
+                    if dir.trim() == "/" || !p.is_dir() {
+                        continue;
+                    };
+                    let git = inspect_git_fast(p);
+                    let ws_root = git
+                        .as_ref()
+                        .map(|g| g.repo_root.clone())
+                        .unwrap_or_else(|| dir.trim().to_string());
+                    let repo_key = canonical_repo_key(Path::new(&ws_root));
+                    let (sid, head_sha) = if rt == "codex" {
+                        (
+                            codex_threads.get(&repo_key).map(|(tid, _)| tid.clone()),
+                            git.as_ref().and_then(|g| g.head_sha.clone()),
+                        )
+                    } else {
+                        (None, git.as_ref().and_then(|g| g.head_sha.clone()))
+                    };
+                    if let Some(ref g) = git {
+                        let _ = state.store.record_workspace(
+                            &ws_root,
+                            g.repo.as_deref(),
+                            g.branch.as_deref(),
+                        );
+                    }
+                    discovered.push((repo_key, ws_root, rt, sid, head_sha, now, None));
+                }
             }
+        }
+    }
+
+    if antigravity_running {
+        let agy_db = home.join(".gemini/antigravity/conversation_summaries.db");
+        for sess in lookup_antigravity_sessions_in_db(&agy_db, now) {
+            let p = Path::new(&sess.workspace_path);
             let git = inspect_git_fast(p);
             let ws_root = git
                 .as_ref()
                 .map(|g| g.repo_root.clone())
-                .unwrap_or_else(|| dir.trim().to_string());
+                .unwrap_or_else(|| sess.workspace_path.clone());
             let repo_key = canonical_repo_key(Path::new(&ws_root));
-            let (sid, head_sha) = if rt == "codex" {
-                (
-                    codex_threads.get(&repo_key).map(|(tid, _)| tid.clone()),
-                    git.as_ref().and_then(|g| g.head_sha.clone()),
-                )
-            } else {
-                (None, git.as_ref().and_then(|g| g.head_sha.clone()))
-            };
+            let head_sha = git.as_ref().and_then(|g| g.head_sha.clone());
             if let Some(ref g) = git {
                 let _ = state.store.record_workspace(
                     &ws_root,
@@ -1362,12 +1561,20 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                     g.branch.as_deref(),
                 );
             }
-            discovered.push((repo_key, ws_root, rt, sid, head_sha));
+            discovered.push((
+                repo_key,
+                ws_root,
+                "antigravity",
+                Some(sess.conversation_id),
+                head_sha,
+                sess.seen_ms,
+                sess.status_badge,
+            ));
         }
     }
 
     if let Ok(mut guard) = state.active_sessions.lock() {
-        for (repo_key, ws_root, rt, sid, head_sha) in discovered {
+        for (repo_key, ws_root, rt, sid, head_sha, seen_ms, status_badge) in discovered {
             let session_key = format!("{repo_key}::{rt}");
             let label = runtime_display_label(rt);
             let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
@@ -1377,12 +1584,12 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 label,
                 session_id: sid.clone(),
                 last_event: "LiveProcess".to_string(),
-                last_seen_ms: now,
+                last_seen_ms: seen_ms,
                 recent_tools: Vec::new(),
                 last_head_sha: head_sha.clone(),
             });
             entry.cwd = ws_root;
-            if entry.session_id.is_none() && sid.is_some() {
+            if sid.is_some() && (entry.session_id.is_none() || rt == "antigravity") {
                 entry.session_id = sid;
             }
             if entry.last_head_sha.is_none() && head_sha.is_some() {
@@ -1391,7 +1598,17 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             if entry.last_event == "SessionEnd" {
                 entry.last_event = "LiveProcess".to_string();
             }
-            entry.last_seen_ms = now;
+            if rt == "antigravity" {
+                entry
+                    .recent_tools
+                    .retain(|t| t != "Running" && t != "Waiting");
+                if let Some(badge) = status_badge {
+                    if entry.recent_tools.is_empty() {
+                        entry.recent_tools.push(badge.to_string());
+                    }
+                }
+            }
+            entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
         }
     }
 }
@@ -2863,6 +3080,73 @@ mod tests {
         assert_eq!(active.len(), 2, "Codex and Claude Code in the same repo must both stay visible");
         assert!(active.iter().any(|s| s["runtime"] == "codex"));
         assert!(active.iter().any(|s| s["runtime"] == "claude-code"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_sqlite_live_session_discovery_parses_uris_and_filters_stale_or_subagents() {
+        assert!(is_antigravity_ide_running(
+            "59450 /Applications/An /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity"
+        ));
+        assert!(!is_antigravity_ide_running(
+            "59422 /Applications/An /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer) --type=renderer"
+        ));
+        assert_eq!(classify_os_agent_process("agy", "agy chat"), Some("antigravity"));
+        assert_eq!(classify_os_agent_process("agy", "agy mcp list"), None);
+
+        let tmp = std::env::temp_dir().join(format!("engram-agy-live-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_space = tmp.join("My Repo");
+        let ws_stale = tmp.join("stale-repo");
+        fs::create_dir_all(&ws_space).unwrap();
+        fs::create_dir_all(&ws_stale).unwrap();
+
+        let db_path = tmp.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                workspace_uris text NOT NULL,
+                status text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle numeric NOT NULL DEFAULT 0,
+                killed numeric NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let encoded_uri = format!(
+            "file://{}",
+            ws_space.to_string_lossy().replace(' ', "%20")
+        );
+        let stale_uri = format!("file://{}", ws_stale.to_string_lossy());
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', 1, 0, '2026-12-13 18:25:00+00:00')",
+            rusqlite::params!["conv-running", serde_json::to_string(&vec![&encoded_uri]).unwrap(), "CASCADE_RUN_STATUS_RUNNING"],
+        )
+        .unwrap();
+        // Subagent row (`parent_conversation_id != ''`) must be ignored.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-sub', ?1, 'CASCADE_RUN_STATUS_RUNNING', 'conv-running', 1, 0, '2026-12-13 18:25:00+00:00')",
+            rusqlite::params![serde_json::to_string(&vec![&stale_uri]).unwrap()],
+        )
+        .unwrap();
+        // Stale idle row (> 10 minutes old) must be ignored.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-stale', ?1, 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '2026-12-11 10:00:00+00:00')",
+            rusqlite::params![serde_json::to_string(&vec![&stale_uri]).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let now_test_ms = 1797186400_000i64; // 2026-12-13T18:26:40Z
+        let found = lookup_antigravity_sessions_in_db(&db_path, now_test_ms);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].conversation_id, "conv-running");
+        assert_eq!(found[0].workspace_path, ws_space.to_string_lossy());
+        assert_eq!(found[0].status_badge, Some("Running"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
