@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "08d88f5",
+      "at": "2026-12-13T18:08:55Z",
+      "kind": "new",
+      "title": "Universal agent remote control, live steering, PWA push alerts, and interactive guide",
+      "summary": "Adds 1-click permission approvals and mid-flight steering across `codex`, `claude-code`, `cursor`, `gemini-cli`, `devin`, and `openclaw` in the Mac menu bar and Attention console, installable Home Screen PWA with RFC 8291/8292 Web Push notifications, automatic agent discovery and graceful handoffs on macOS, compartment taxonomy with built-in agent skills, and the interactive `/guide` walkthrough."
+    },
+    {
       "sha": "b3a51c3",
       "at": "2026-12-12T07:19:27Z",
       "kind": "improved",
