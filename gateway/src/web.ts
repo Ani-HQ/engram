@@ -4,6 +4,7 @@ import { extname, isAbsolute, relative, resolve } from "node:path";
 import { audit, provenance, provenanceFor, recentActivity } from "./audit";
 import { ActionError, listActions, recordAction } from "./actions";
 import { handleActivitiesApi } from "./activities";
+import { publicAgentCatalog } from "./agent-catalog";
 import { handleConnectionsApi } from "./connections";
 import { handleInteropApi } from "./interop-api";
 import { handleSpheresApi, handleWorkboardApi } from "./spheres-api";
@@ -208,6 +209,11 @@ async function routeWeb(req: Request): Promise<Response> {
   }
   if (url.pathname === "/api/signup-policy" && ["GET", "HEAD"].includes(req.method)) {
     return new Response(req.method === "HEAD" ? null : JSON.stringify(signupPolicy()), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  }
+  if (url.pathname === "/api/agent-catalog" && ["GET", "HEAD"].includes(req.method)) {
+    return new Response(req.method === "HEAD" ? null : JSON.stringify(publicAgentCatalog()), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+    });
   }
   const showcase = await handlePublicShowcase(req);
   if (showcase) return showcase;
@@ -728,9 +734,18 @@ async function serveStatic(pathname: string, head = false): Promise<Response> {
 }
 
 function fileResponse(pathname: string, head = false, publicBrandAsset = false, status = 200): Response {
+  const isSw = pathname.endsWith("/sw.js") || pathname.endsWith("\\sw.js");
   return new Response(head ? null : Bun.file(pathname), {
     status,
-    headers: { "Content-Type": contentTypeFor(pathname), "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'", ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}) },
+    headers: {
+      "Content-Type": contentTypeFor(pathname),
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "same-origin",
+      "Content-Security-Policy": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      ...(isSw ? { "Service-Worker-Allowed": "/" } : {}),
+      ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}),
+    },
   });
 }
 

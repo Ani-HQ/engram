@@ -1,5 +1,6 @@
 import { failureCode } from "./diagnostics";
 import { ensureBrain } from "./brain";
+import { inferSphereForSlug } from "./connection-scopes";
 import type postgres from "postgres";
 import { requireHostedWriteAccess } from "./billing";
 import { currentContext, currentOrg } from "./context";
@@ -35,6 +36,8 @@ export interface ShareMatch {
   until: string | null;
   trailIds: string[];
   excludeTrailIds: string[];
+  spheres?: string[];
+  clients?: string[];
 }
 
 export interface ShareRule {
@@ -58,21 +61,25 @@ export interface ShareableItem {
   topic: string | null;
   harness: string | null;
   at: string | null;
+  sphere?: string | null;
+  client?: string | null;
 }
 
 export function parseShareMatch(value: unknown, options: { allowStoredAll?: boolean } = {}): ShareMatch {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("A structured sharing match is required.");
   const raw = value as Record<string, unknown>;
-  const allowed = ["repos","topics","harnesses","since","until","trailIds","trail_ids","excludeTrailIds","exclude_trail_ids","matchAll"];
+  const allowed = ["repos","topics","harnesses","since","until","trailIds","trail_ids","excludeTrailIds","exclude_trail_ids","spheres","clients","matchAll"];
   if (Object.keys(raw).some(key => !allowed.includes(key))) throw new Error("Unsupported sharing filter. Natural-language instructions require a reviewed sharing preview.");
-  for (const key of ["repos","topics","harnesses","trailIds","trail_ids","excludeTrailIds","exclude_trail_ids"]) {
+  for (const key of ["repos","topics","harnesses","trailIds","trail_ids","excludeTrailIds","exclude_trail_ids","spheres","clients"]) {
     const list = raw[key];
     if (list !== undefined && (!Array.isArray(list) || list.length > 100 || list.some(item => typeof item !== "string" || !item.trim() || item.trim().length > 300))) throw new Error(`Sharing filter ${key} must be an array of nonempty strings.`);
   }
   if ((raw.trailIds !== undefined && raw.trail_ids !== undefined) || (raw.excludeTrailIds !== undefined && raw.exclude_trail_ids !== undefined)) throw new Error("Use one spelling for each sharing filter.");
   if (raw.matchAll !== undefined && raw.matchAll !== true) throw new Error("Sharing everything requires matchAll: true.");
   for (const key of ["since","until"]) if (raw[key] != null && (typeof raw[key] !== "string" || !Number.isFinite(Date.parse(raw[key] as string)))) throw new Error(`Sharing filter ${key} must be a valid date.`);
-  const match = {
+  const spheres = stringList(raw.spheres).map(s => s.toLowerCase());
+  const clients = stringList(raw.clients).map(s => s.toLowerCase().replace(/^client:/, ""));
+  const match: ShareMatch = {
     repos: stringList(raw.repos),
     topics: stringList(raw.topics),
     harnesses: stringList(raw.harnesses),
@@ -80,9 +87,11 @@ export function parseShareMatch(value: unknown, options: { allowStoredAll?: bool
     until: raw.until == null ? null : new Date(raw.until as string).toISOString(),
     trailIds: stringList(raw.trailIds ?? raw.trail_ids),
     excludeTrailIds: stringList(raw.excludeTrailIds ?? raw.exclude_trail_ids),
+    ...(spheres.length ? { spheres } : {}),
+    ...(clients.length ? { clients } : {}),
   };
   if (match.since && match.until && match.since > match.until) throw new Error("Sharing date range must start before it ends.");
-  const constrained = match.repos.length || match.topics.length || match.harnesses.length || match.trailIds.length || match.since || match.until;
+  const constrained = match.repos.length || match.topics.length || match.harnesses.length || match.trailIds.length || spheres.length || clients.length || match.since || match.until;
   if (!constrained && raw.matchAll !== true && !options.allowStoredAll) throw new Error("Choose a sharing filter, or explicitly confirm matchAll: true.");
   if (constrained && raw.matchAll === true) throw new Error("Choose sharing filters or matchAll, not both.");
   return match;
@@ -96,6 +105,8 @@ export function ruleMatches(match: ShareMatch, item: ShareableItem): boolean {
   if (match.repos.length && !includesNormalized(match.repos, item.repo)) return false;
   if (match.harnesses.length && !includesNormalized(match.harnesses, item.harness)) return false;
   if (match.topics.length && !topicMatches(match.topics, item.topic)) return false;
+  if (match.spheres?.length && !sphereMatches(match.spheres, item.sphere ?? null)) return false;
+  if (match.clients?.length && !includesNormalized(match.clients, item.client ?? clientFromSlug(item.topic))) return false;
   if (match.since && (!item.at || item.at < match.since)) return false;
   if (match.until && (!item.at || item.at > match.until)) return false;
   return true;
@@ -109,6 +120,8 @@ export function itemFromTrail(trail: Trail): ShareableItem {
     topic: trail.repo,
     harness: trail.harness,
     at: trail.endedAt ?? trail.startedAt,
+    sphere: trail.repo ? `project:${trail.repo.split("/").pop()?.toLowerCase() ?? "repo"}` : "work",
+    client: null,
   };
 }
 
@@ -120,6 +133,8 @@ export function itemFromEntry(entry: MemoryEntry & { repo?: string | null; harne
     topic: entry.topicHint ?? entry.slug,
     harness: entry.harness ?? null,
     at: entry.recordedAt,
+    sphere: entry.sphere ?? inferSphereForSlug(entry.slug),
+    client: clientFromSlug(entry.slug),
   };
 }
 
@@ -423,9 +438,13 @@ async function writeSharedTrail(source: Trail, level: ShareLevel): Promise<Trail
 async function writeSharedEntry(entry: MemoryEntry, token: TokenRecord): Promise<string> {
   const { callTool } = await import("./proxy");
   const text = `${entry.rawText} — shared from ${token.email || token.name}`;
+  const slugLower = (entry.slug ?? "").trim().toLowerCase().replace(/^\/+/, "");
+  const topic = /^(?:clients?|projects?|repos?|work|spheres)\//.test(slugLower)
+    ? `shared/${slugLower}/${entry.id}`
+    : `shared/${entry.id}`;
   const result = await callTool(token, "remember", {
     text,
-    topic: `shared/${entry.id}`,
+    topic,
   });
   if (result.isError) throw new Error("could not share memory entry");
   const parsed = parseToolJson(result);
@@ -529,6 +548,25 @@ function includesNormalized(list: string[], value: string | null): boolean {
   if (!value) return false;
   const needle = value.toLowerCase();
   return list.some(item => needle === item.toLowerCase() || needle.endsWith(`/${item.toLowerCase()}`) || item.toLowerCase().endsWith(`/${needle}`));
+}
+
+function clientFromSlug(slug: string | null | undefined): string | null {
+  if (!slug) return null;
+  const clean = slug.trim().toLowerCase().replace(/^\/+/, "");
+  const m = /^clients?\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(clean);
+  return m?.[1] ?? null;
+}
+
+function sphereMatches(wanted: string[], actual: string | null): boolean {
+  if (!actual) return false;
+  const norm = actual.trim().toLowerCase();
+  return wanted.some(w => {
+    const target = w.trim().toLowerCase();
+    if (target === norm) return true;
+    if (target === "clients" && norm.startsWith("client:")) return true;
+    if (target === "projects" && norm.startsWith("project:")) return true;
+    return false;
+  });
 }
 
 function topicMatches(topics: string[], value: string | null): boolean {

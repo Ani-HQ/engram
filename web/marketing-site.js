@@ -27,12 +27,15 @@ function closeMenus(except) { for (const t of triggers) if (t !== except) setMen
 for (const trigger of triggers) {
   const item = trigger.parentElement;
   let timer;
+  let hoverOpenedAt = 0;
   trigger.addEventListener("click", () => {
-    const open = trigger.getAttribute("aria-expanded") !== "true";
+    const currentlyOpen = trigger.getAttribute("aria-expanded") === "true";
+    if (currentlyOpen && Date.now() - hoverOpenedAt < 400) return;
+    const open = !currentlyOpen;
     closeMenus(trigger);
     setMenu(trigger, open);
   });
-  item.addEventListener("pointerenter", () => { if (!finePointer.matches) return; clearTimeout(timer); closeMenus(trigger); setMenu(trigger, true); });
+  item.addEventListener("pointerenter", () => { if (!finePointer.matches) return; clearTimeout(timer); if (trigger.getAttribute("aria-expanded") !== "true") hoverOpenedAt = Date.now(); closeMenus(trigger); setMenu(trigger, true); });
   item.addEventListener("pointerleave", () => { if (!finePointer.matches) return; timer = setTimeout(() => setMenu(trigger, false), 120); });
   item.addEventListener("focusout", event => { if (!item.contains(event.relatedTarget)) setMenu(trigger, false); });
 }

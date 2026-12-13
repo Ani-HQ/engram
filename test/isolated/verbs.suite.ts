@@ -78,6 +78,11 @@ const brain = {
         content: [{ type: "text", text: JSON.stringify(searchHits.slice(0, args.limit ?? 10)) }],
       };
     }
+    if (request.name === "list_pages") {
+      return {
+        content: [{ type: "text", text: JSON.stringify([...pages.keys()].map(slug => ({ slug }))) }],
+      };
+    }
     return { content: [{ type: "text", text: "{}" }] };
   },
 };
@@ -679,5 +684,74 @@ describe("attribution", () => {
     await callTool(token, "recall", { query: "anything" });
 
     expect(auditCalls.map(call => call[4])).toEqual([null, null]);
+  });
+});
+
+describe("compartment taxonomy & anti-client-creep recall", () => {
+  test("remember files personal/work/project/client notes into clean namespaces with enriched frontmatter", async () => {
+    const clientRes = await callTool(token, "remember", {
+      text: "Acme billing cadence is net 30",
+      topic: "billing",
+      client: "Acme",
+    });
+    expect(payload(clientRes)).toMatchObject({
+      ok: true,
+      slug: "clients/acme/billing",
+      sphere: "client:acme",
+      client: "acme",
+    });
+    const clientPage = pages.get("clients/acme/billing")!;
+    expect(clientPage).toContain('sphere: "client:acme"');
+    expect(clientPage).toContain('client: "acme"');
+    expect(clientPage).toContain("client:acme");
+
+    const personalRes = await callTool(token, "remember", {
+      text: "Tokyo ramen spots in Shibuya",
+      topic: "tokyo",
+      sphere: "personal",
+    });
+    expect(payload(personalRes)).toMatchObject({
+      ok: true,
+      slug: "personal/tokyo",
+      sphere: "personal",
+    });
+  });
+
+  test("recall with client prevents other clients from creeping in, and recall with project excludes clients", async () => {
+    searchHits = [
+      hit({ slug: "clients/acme/pricing", title: "Acme Pricing", chunk_text: "Acme enterprise tier pricing is $4k/mo", score: 0.9 }),
+      hit({ slug: "clients/globex/pricing", title: "Globex Pricing", chunk_text: "Globex discount pricing is confidential", score: 0.95 }),
+      hit({ slug: "projects/engram/pricing", title: "Engram Pricing", chunk_text: "Standard Cloud is $19/mo", score: 0.8 }),
+      hit({ slug: "personal/travel", title: "Personal Trip", chunk_text: "Pricing flights to Tokyo", score: 0.99 }),
+    ];
+
+    const acmeRecall = payload(await callTool(token, "recall", { query: "pricing", client: "acme" }));
+    const acmeSlugs = acmeRecall.results.map((r: any) => r.slug);
+    expect(acmeSlugs).toContain("clients/acme/pricing");
+    expect(acmeSlugs).not.toContain("clients/globex/pricing");
+    expect(acmeSlugs).not.toContain("personal/travel");
+    const acmeEntry = acmeRecall.results.find((r: any) => r.slug === "clients/acme/pricing");
+    expect(acmeEntry.sphere).toBe("client:acme");
+    expect(acmeEntry.client).toBe("acme");
+
+    const projectRecall = payload(await callTool(token, "recall", { query: "pricing", project: "engram" }));
+    const projSlugs = projectRecall.results.map((r: any) => r.slug);
+    expect(projSlugs).toEqual(["projects/engram/pricing"]);
+
+    const projectWithClients = payload(await callTool(token, "recall", { query: "pricing", project: "engram", include_clients: true }));
+    expect(projectWithClients.results.some((r: any) => String(r.slug).startsWith("clients/"))).toBe(true);
+  });
+
+  test("whoami returns compartments taxonomy only when requested", async () => {
+    await callTool(token, "remember", { text: "Acme note", topic: "notes", client: "acme" });
+    await callTool(token, "remember", { text: "Engram architecture", topic: "arch", project: "engram" });
+
+    const basic = payload(await callTool(token, "whoami", {}));
+    expect(basic.taxonomy).toBeUndefined();
+
+    const full = payload(await callTool(token, "whoami", { compartments: true }));
+    expect(full.taxonomy.activeClients).toEqual(["acme"]);
+    expect(full.taxonomy.activeProjects).toEqual(["engram"]);
+    expect(full.taxonomy.namespaces.clients).toBe("clients/<client>/<topic>");
   });
 });

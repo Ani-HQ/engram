@@ -3,10 +3,10 @@ import { sql } from "./db";
 import { redactSecrets } from "./redact";
 
 export const PROFILE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-export const BUILTIN_SPHERES = ["all", "work", "personal", "projects"] as const;
+export const BUILTIN_SPHERES = ["all", "work", "personal", "projects", "clients"] as const;
 export type AccessMode = "read" | "read_write";
 
-const SPHERE_ENTRY_RE = /^(?:all|work|personal|projects|(?:project|sphere):[a-z0-9][a-z0-9-]{0,31})$/;
+const SPHERE_ENTRY_RE = /^(?:all|work|personal|projects|clients|(?:project|client|sphere):[a-z0-9][a-z0-9-]{0,31})$/;
 const MAX_SPHERES = 16;
 const MAX_LABEL_CHARS = 60;
 
@@ -90,10 +90,15 @@ export function inferSphereForSlug(slug: string): string {
   const lower = slug.trim().toLowerCase().replace(/^\/+/, "");
   if (!lower) return "all";
   if (/^(?:personal|private|home|journal|health|finance)(?:\/|$)/.test(lower)) return "personal";
-  if (/^(?:work|team|company|business|eng|ops|deploy|clients?)(?:\/|$)/.test(lower)) return "work";
+  const clientMatch = /^clients?\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(lower);
+  if (clientMatch) return `client:${clientMatch[1]}`;
+  if (/^clients?(?:\/|$)/.test(lower)) return "clients";
+  if (/^(?:work|team|company|business|eng|ops|deploy)(?:\/|$)/.test(lower)) return "work";
   const projectMatch = /^(?:projects?|repos?)\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(lower);
   if (projectMatch) return `project:${projectMatch[1]}`;
   if (/^(?:projects?|repos?)(?:\/|$)/.test(lower)) return "projects";
+  const sphereMatch = /^spheres\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(lower);
+  if (sphereMatch) return `sphere:${sphereMatch[1]}`;
   return "general";
 }
 
@@ -102,6 +107,7 @@ export function inferSphereForSlug(slug: string): string {
  * - "all" permits every slug/tag.
  * - Explicit sensitive prefixes ("personal/*", "private/*") require "personal" or "all".
  * - Explicit "work/*" prefixes require "work" or "all".
+ * - Client paths match "clients" or the specific "client:<slug>" clearance.
  * - Project paths match "projects" or the specific "project:<slug>" clearance.
  * - Uncategorized ("general") pages remain readable when any non-empty sphere
  *   is granted unless tags explicitly classify them into an ungranted sphere.
@@ -118,6 +124,8 @@ export function pageMatchesSpheres(
     if (explicit && explicit !== "all" && explicit !== "general") {
       if (granted.has(explicit)) return true;
       if (explicit.startsWith("project:") && granted.has("projects")) return true;
+      if (explicit.startsWith("client:") && granted.has("clients")) return true;
+      if (explicit.startsWith("sphere:") && granted.has(explicit.slice("sphere:".length))) return true;
       return false;
     }
   }
@@ -129,6 +137,12 @@ export function pageMatchesSpheres(
     }
     if (tag === "work" || tag === "business" || tag === "sphere:work") {
       if (!granted.has("work")) return false;
+    }
+    if (tag === "clients" || tag === "sphere:clients") {
+      if (!granted.has("clients")) return false;
+    }
+    if (tag.startsWith("client:") && !granted.has("clients") && !granted.has(tag)) {
+      return false;
     }
     if (tag.startsWith("project:") && !granted.has("projects") && !granted.has(tag)) {
       return false;
@@ -143,8 +157,11 @@ export function pageMatchesSpheres(
   const inferred = inferSphereForSlug(slug);
   if (inferred === "personal") return granted.has("personal");
   if (inferred === "work") return granted.has("work");
+  if (inferred === "clients") return granted.has("clients");
+  if (inferred.startsWith("client:")) return granted.has("clients") || granted.has(inferred);
   if (inferred === "projects") return granted.has("projects");
   if (inferred.startsWith("project:")) return granted.has("projects") || granted.has(inferred);
+  if (inferred.startsWith("sphere:")) return granted.has(inferred) || granted.has(inferred.slice("sphere:".length));
   return true;
 }
 

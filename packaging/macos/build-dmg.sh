@@ -40,10 +40,31 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-  echo "== Signing $APP_NAME with $APPLE_SIGNING_IDENTITY"
-  codesign --deep --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+  echo "== Signing inner binaries and $APP_NAME with $APPLE_SIGNING_IDENTITY"
+  for bin in "$APP/Contents/MacOS/engramd" "$APP/Contents/MacOS/engram-hook" "$APP/Contents/MacOS/EngramMenuBar"; do
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+  done
+  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+  codesign --verify --deep --strict "$APP"
 fi
 
+mkdir -p "$(dirname "$OUT_DMG")"
 rm -f "$OUT_DMG"
 hdiutil create -volname "Engram" -srcfolder "$APP" -ov -format UDZO "$OUT_DMG" >/dev/null
+
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  echo "== Signing $OUT_DMG"
+  codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT_DMG"
+  codesign --verify --strict "$OUT_DMG"
+fi
+
+if [ "${BUILD_RELEASE_ASSETS:-0}" = "1" ]; then
+  OUT_DIR="$(cd "$(dirname "$OUT_DMG")" && pwd)"
+  DMG_BASE="$(basename "$OUT_DMG")"
+  TAR_BASE="engram-darwin-aarch64.tar.gz"
+  COPYFILE_DISABLE=1 tar -C "$APP/Contents/MacOS" -czf "$OUT_DIR/$TAR_BASE" engramd engram-hook
+  (cd "$OUT_DIR" && shasum -a 256 "$DMG_BASE" "$TAR_BASE" > SHA256SUMS.txt)
+  echo "Built $OUT_DIR/$TAR_BASE and $OUT_DIR/SHA256SUMS.txt"
+fi
+
 echo "Built $OUT_DMG ($(wc -c < "$OUT_DMG" | tr -d ' ') bytes)"

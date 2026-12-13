@@ -1,5 +1,5 @@
 // Private work views. Labels describe supplied evidence, never inferred execution.
-const supportedProducts = new Set(['claude-code', 'openclaw', 'codex']);
+const supportedProducts = new Set(['claude-code', 'openclaw', 'codex', 'cursor', 'gemini-cli', 'devin']);
 const waitingStates = new Set(['pending', 'decision_queued', 'decision_returned', 'acknowledged']);
 export const attentionKinds = { permission: 'Permission needed', question: 'Question', blocked: 'Blocked', failed: 'Failed' };
 

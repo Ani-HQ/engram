@@ -215,7 +215,12 @@ function syntheticToolDefs(): any[] {
     {
       name: "whoami",
       description: TOOL_DESCRIPTIONS.whoami,
-      inputSchema: { type: "object", properties: {} },
+      inputSchema: {
+        type: "object",
+        properties: {
+          compartments: { type: "boolean", description: "Include allowed spheres and visible project/client namespaces." },
+        },
+      },
     },
     {
       name: "list_workspaces",
@@ -268,7 +273,9 @@ function syntheticToolDefs(): any[] {
         properties: {
           text: { type: "string", maxLength: MAX_REMEMBER_BYTES, description: "A concise decision, correction or handoff. At most 8192 UTF-8 bytes; split larger notes." },
           topic: { type: "string", maxLength: MAX_TOPIC_BYTES, description: "Project or recurring topic, at most 512 UTF-8 bytes. Entries accumulate under it." },
-          sphere: { type: "string", maxLength: 64, description: "Optional compartment sphere such as personal, work, or projects." },
+          sphere: { type: "string", maxLength: 64, description: "Compartment sphere: personal, work, projects, clients, project:<slug>, client:<slug>, or custom." },
+          project: { type: "string", maxLength: 128, description: "Optional project or repo slug (files under projects/<project>/...)." },
+          client: { type: "string", maxLength: 128, description: "Optional client slug (isolates under clients/<client>/...)." },
         },
         required: ["text"],
       },
@@ -282,6 +289,9 @@ function syntheticToolDefs(): any[] {
           query: { type: "string", description: "What you are trying to remember." },
           full: { type: "boolean", description: "Also return the best match's body, truncated." },
           sphere: { type: "string", maxLength: 64, description: "Optional sphere filter for scoped recall." },
+          project: { type: "string", maxLength: 128, description: "Scope recall to a project and exclude unrelated clients unless include_clients is true." },
+          client: { type: "string", maxLength: 128, description: "Scope recall to one client and block other clients from creeping into context." },
+          include_clients: { type: "boolean", description: "Include clients/* notes when recalling by project (defaults to false)." },
         },
         required: ["query"],
       },
@@ -503,23 +513,145 @@ function firstWords(text: string, count: number): string {
   return text.trim().split(/\s+/).slice(0, count).join(" ");
 }
 
-// A topic with a slash is taken as an explicit slug path, so agents can write into a
-// folder they already use; anything else is a project name. Either way the result is
-// re-homed if it landed under a prefix gbrain hides from search.
-export function slugForRemember(text: string, topic?: string): string {
-  let slug: string;
-  if (topic && topic.trim()) {
-    const path = topic.trim().toLowerCase()
-      .replace(/\s+/g, "-")
-      .replace(/[^a-z0-9/._-]+/g, "")
-      .replace(/-*\/-*/g, "/")
-      .replace(/-{2,}/g, "-")
-      .replace(/^[-/]+|[-/]+$/g, "");
-    slug = path.includes("/") ? path : `projects/${kebab(topic) || "untitled"}`;
-  } else {
-    const day = new Date().toISOString().slice(0, 10);
-    slug = `notes/${day}-${kebab(firstWords(text, 6)) || "note"}`;
+export interface SlugTaxonomy {
+  sphere: string;
+  namespace: "personal" | "work" | "projects" | "clients" | "spheres" | "shared" | "notes";
+  project?: string;
+  client?: string;
+  sharedFrom?: string;
+}
+
+function optionalSlugAtom(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = kebab(value.trim()).slice(0, 32).replace(/-+$/g, "");
+  return /^[a-z0-9][a-z0-9-]{0,31}$/.test(cleaned) ? cleaned : null;
+}
+
+export function parseSlugTaxonomy(
+  rawSlug: string,
+  tags?: readonly string[] | null,
+  explicitSphere?: string | null,
+): SlugTaxonomy {
+  const slug = rawSlug.trim().toLowerCase().replace(/^\/+/, "");
+  const cleanTags = (tags ?? []).map(t => String(t).trim().toLowerCase()).filter(Boolean);
+  let sharedFrom: string | undefined;
+  let innerSlug = slug;
+  if (isSharedContextSlug(slug)) {
+    sharedFrom = "approved-share";
+  } else if (slug.startsWith("shared/")) {
+    sharedFrom = "shared";
+    innerSlug = slug.slice("shared/".length);
   }
+
+  const tagProject = cleanTags.find(t => t.startsWith("project:"))?.slice("project:".length);
+  const tagClient = cleanTags.find(t => t.startsWith("client:"))?.slice("client:".length);
+  const expLower = explicitSphere?.trim().toLowerCase();
+  const expProject = expLower?.startsWith("project:") ? expLower.slice("project:".length) : undefined;
+  const expClient = expLower?.startsWith("client:") ? expLower.slice("client:".length) : undefined;
+
+  const projectMatch = /^(?:projects?|repos?)\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(innerSlug);
+  const clientMatch = /^clients?\/([a-z0-9][a-z0-9-]{0,31})(?:\/|$)/.exec(innerSlug);
+  const project = projectMatch?.[1] ?? optionalSlugAtom(expProject) ?? optionalSlugAtom(tagProject) ?? undefined;
+  const client = clientMatch?.[1] ?? optionalSlugAtom(expClient) ?? optionalSlugAtom(tagClient) ?? undefined;
+
+  let sphere = expLower && expLower !== "all" && expLower !== "general"
+    ? expLower
+    : (sharedFrom === "approved-share" ? "work" : inferSphereForSlug(innerSlug));
+  if (sphere === "general") {
+    if (client) sphere = `client:${client}`;
+    else if (project) sphere = `project:${project}`;
+    else if (cleanTags.some(t => t === "personal" || t === "private" || t === "sphere:personal")) sphere = "personal";
+    else if (cleanTags.some(t => t === "clients" || t === "sphere:clients")) sphere = "clients";
+    else if (cleanTags.some(t => t === "work" || t === "business" || t === "sphere:work")) sphere = "work";
+    else if (cleanTags.some(t => t === "projects" || t === "sphere:projects")) sphere = "projects";
+    else {
+      const customTag = cleanTags.find(t => t.startsWith("sphere:"));
+      if (customTag) sphere = customTag;
+    }
+  }
+
+  let namespace: SlugTaxonomy["namespace"] = "notes";
+  if (sharedFrom) namespace = "shared";
+  else if (sphere === "personal") namespace = "personal";
+  else if (sphere === "clients" || sphere.startsWith("client:")) namespace = "clients";
+  else if (sphere === "work") namespace = "work";
+  else if (sphere === "projects" || sphere.startsWith("project:")) namespace = "projects";
+  else if (sphere.startsWith("sphere:")) namespace = "spheres";
+
+  return {
+    sphere,
+    namespace,
+    ...(project ? { project } : {}),
+    ...(client ? { client } : {}),
+    ...(sharedFrom ? { sharedFrom } : {}),
+  };
+}
+
+// A topic with a slash is taken as an explicit slug path, so agents can write into a
+// folder they already use; anything else is a project name (unless sphere/project/client
+// options route it into a canonical compartment). Either way the result is re-homed if it
+// landed under a prefix hidden from search.
+export function slugForRemember(
+  text: string,
+  topic?: string,
+  options?: { sphere?: string; project?: string; client?: string },
+): string {
+  const topicPath = topic && topic.trim()
+    ? topic.trim().toLowerCase()
+        .replace(/\s+/g, "-")
+        .replace(/[^a-z0-9/._-]+/g, "")
+        .replace(/-*\/-*/g, "/")
+        .replace(/-{2,}/g, "-")
+        .replace(/^[-/]+|[-/]+$/g, "")
+    : "";
+  const day = new Date().toISOString().slice(0, 10);
+  const datedNote = `notes/${day}-${kebab(firstWords(text, 6)) || "note"}`;
+
+  const explicitSphere = options?.sphere?.trim().toLowerCase();
+  const explicitClient = optionalSlugAtom(options?.client)
+    ?? (explicitSphere?.startsWith("client:") ? optionalSlugAtom(explicitSphere.slice("client:".length)) : null);
+  const explicitProject = optionalSlugAtom(options?.project)
+    ?? (explicitSphere?.startsWith("project:") ? optionalSlugAtom(explicitSphere.slice("project:".length)) : null);
+
+  let slug: string;
+  if (!explicitSphere && !explicitProject && !explicitClient) {
+    if (topic && topic.trim()) {
+      slug = topicPath.includes("/") ? topicPath : `projects/${kebab(topic) || "untitled"}`;
+    } else {
+      slug = datedNote;
+    }
+  } else if (topicPath.startsWith("shared/") || isSharedContextSlug(topicPath)) {
+    slug = topicPath;
+  } else if (explicitClient) {
+    if (!topicPath) slug = `clients/${explicitClient}/${datedNote}`;
+    else if (topicPath === explicitClient || topicPath === `clients/${explicitClient}`) slug = `clients/${explicitClient}`;
+    else if (topicPath.startsWith(`clients/${explicitClient}/`)) slug = topicPath;
+    else slug = `clients/${explicitClient}/${topicPath.replace(/^clients\//, "") || "untitled"}`;
+  } else if (explicitProject) {
+    if (!topicPath) slug = `projects/${explicitProject}/${datedNote}`;
+    else if (topicPath === explicitProject || topicPath === `projects/${explicitProject}`) slug = `projects/${explicitProject}`;
+    else if (topicPath.startsWith(`projects/${explicitProject}/`)) slug = topicPath;
+    else slug = `projects/${explicitProject}/${topicPath.replace(/^projects\//, "") || "untitled"}`;
+  } else if (explicitSphere === "personal") {
+    if (!topicPath) slug = `personal/${datedNote}`;
+    else if (topicPath.includes("/") && inferSphereForSlug(topicPath) === "personal") slug = topicPath;
+    else slug = `personal/${topicPath.replace(/^(?:personal|projects)\//, "") || "untitled"}`;
+  } else if (explicitSphere === "work") {
+    if (!topicPath) slug = `work/${datedNote}`;
+    else if (topicPath.includes("/") && inferSphereForSlug(topicPath) === "work") slug = topicPath;
+    else slug = `work/${topicPath.replace(/^(?:work|projects)\//, "") || "untitled"}`;
+  } else if (explicitSphere === "clients") {
+    if (!topicPath) slug = `clients/${datedNote}`;
+    else slug = topicPath.startsWith("clients/") ? topicPath : `clients/${topicPath}`;
+  } else if (explicitSphere === "projects") {
+    if (!topicPath) slug = `projects/${datedNote}`;
+    else slug = topicPath.startsWith("projects/") ? topicPath : `projects/${topicPath}`;
+  } else {
+    const custom = kebab((explicitSphere ?? "custom").replace(/^sphere:/, "")) || "custom";
+    if (!topicPath) slug = `spheres/${custom}/${datedNote}`;
+    else slug = topicPath.startsWith(`spheres/${custom}/`) ? topicPath : `spheres/${custom}/${topicPath}`;
+  }
+
   return EXCLUDED_PREFIXES.some(prefix => slug.startsWith(prefix)) ? `projects/${slug}` : slug;
 }
 
@@ -658,14 +790,29 @@ async function remember(token: TokenRecord, args: Record<string, unknown>, sessi
   const text = typeof args.text === "string" ? args.text.trim() : "";
   if (Buffer.byteLength(text, "utf8") > MAX_REMEMBER_BYTES) return toolError("remember text exceeds 8192 UTF-8 bytes. Save a concise decision, correction, or handoff; split larger notes into separate entries.");
   if (typeof args.topic === "string" && Buffer.byteLength(args.topic, "utf8") > MAX_TOPIC_BYTES) return toolError("remember topic exceeds 512 UTF-8 bytes. Use a short project name or slug.");
+  if (typeof args.project === "string" && Buffer.byteLength(args.project, "utf8") > 128) return toolError("remember project exceeds 128 UTF-8 bytes. Use a short project slug.");
+  if (typeof args.client === "string" && Buffer.byteLength(args.client, "utf8") > 128) return toolError("remember client exceeds 128 UTF-8 bytes. Use a short client slug.");
   const explicit = typeof args.topic === "string" && args.topic.trim() ? args.topic : undefined;
-  const explicitSphere = typeof args.sphere === "string" && args.sphere.trim() ? args.sphere.trim().toLowerCase() : undefined;
+  const explicitSphereInput = typeof args.sphere === "string" && args.sphere.trim() ? args.sphere.trim().toLowerCase() : undefined;
+  const explicitProject = optionalSlugAtom(args.project)
+    ?? (explicitSphereInput?.startsWith("project:") ? optionalSlugAtom(explicitSphereInput.slice("project:".length)) : null)
+    ?? undefined;
+  const explicitClient = optionalSlugAtom(args.client)
+    ?? (explicitSphereInput?.startsWith("client:") ? optionalSlugAtom(explicitSphereInput.slice("client:".length)) : null)
+    ?? undefined;
+  const derivedSphere = explicitClient
+    ? `client:${explicitClient}`
+    : explicitProject
+      ? `project:${explicitProject}`
+      : explicitSphereInput;
+  const explicitRouting = Boolean(explicitSphereInput || explicitProject || explicitClient);
+  const slugOptions = explicitRouting ? { sphere: explicitSphereInput, project: explicitProject, client: explicitClient } : undefined;
   const routed = explicit ?? (text ? await suggestTopic(text) : null);
   const topic = explicit ?? routed ?? undefined;
 
   const actor = normalizeToken(token);
   const scoping = text
-    ? await evaluateWriteScoping({ actor, sessionKey, text, topic: topic ?? null, explicitSphere: explicitSphere ?? null }).catch(() => null)
+    ? await evaluateWriteScoping({ actor, sessionKey, text, topic: topic ?? null, explicitSphere: derivedSphere ?? null }).catch(() => null)
     : null;
   if (scoping?.decision === "deny") {
     return toolError("denied: blocked by workspace scoping policy.");
@@ -684,7 +831,7 @@ async function remember(token: TokenRecord, args: Record<string, unknown>, sessi
     scoping && (
       mustQuarantine ||
       (scoping.decision === "quarantine" && (
-        Boolean(explicitSphere) ||
+        Boolean(derivedSphere) ||
         scopedConnection ||
         scoping.tainted ||
         activePolicies.length > 0 ||
@@ -693,7 +840,7 @@ async function remember(token: TokenRecord, args: Record<string, unknown>, sessi
     ),
   );
   if (scoping && enforceQuarantine && text) {
-    const slug = slugForRemember(text, topic);
+    const slug = slugForRemember(text, topic, slugOptions);
     const stamped = `- ${new Date().toISOString()} — ${text}`;
     const recorded = await upsertMemoryEntry({
       slug,
@@ -721,6 +868,8 @@ async function remember(token: TokenRecord, args: Record<string, unknown>, sessi
       quarantined: true,
       sphere: scoping.targetSphere,
       reason: scoping.reason,
+      ...(explicitProject ? { project: explicitProject } : {}),
+      ...(explicitClient ? { client: explicitClient } : {}),
       ...(reviewId !== null ? { review_id: reviewId } : {}),
       ...(recorded ? { entry_id: recorded.id } : {}),
     });
@@ -731,7 +880,13 @@ async function remember(token: TokenRecord, args: Record<string, unknown>, sessi
     token,
     { ...args, topic },
     entry => { saved = entry; },
-    scoping ? { sphere: explicitSphere ?? scoping.targetSphere, provenance: scoping.provenance as unknown as Record<string, unknown>, explicitSphere } : { explicitSphere },
+    {
+      sphere: derivedSphere ?? scoping?.targetSphere,
+      provenance: scoping?.provenance as unknown as Record<string, unknown> | undefined,
+      explicitSphere: derivedSphere,
+      slugOptions,
+      explicitRouting,
+    },
   ));
   // Mirroring can acquire another workspace's lock. Finish the source write
   // first, avoiding opposite-direction share rules holding each other hostage.
@@ -746,13 +901,20 @@ async function rememberUnsynchronized(
   token: TokenRecord,
   args: Record<string, unknown>,
   savedEntry: (entry: MemoryEntry) => void,
-  scopingMeta?: { sphere?: string; provenance?: Record<string, unknown>; explicitSphere?: string },
+  scopingMeta?: {
+    sphere?: string;
+    provenance?: Record<string, unknown>;
+    explicitSphere?: string;
+    slugOptions?: { sphere?: string; project?: string; client?: string };
+    explicitRouting?: boolean;
+  },
 ): Promise<any> {
   const text = typeof args.text === "string" ? args.text.trim() : "";
   if (!text) return toolError("remember requires a non-empty 'text'");
   const topic = typeof args.topic === "string" ? args.topic : undefined;
 
-  const slug = slugForRemember(text, topic);
+  const slug = slugForRemember(text, topic, scopingMeta?.slugOptions);
+  const taxonomy = parseSlugTaxonomy(slug, null, scopingMeta?.explicitSphere ?? scopingMeta?.sphere);
   // Stamped once, outside the loop: a retry re-files the same entry rather than
   // stamping a second, later one.
   const entry = `- ${new Date().toISOString()} — ${text}`;
@@ -773,9 +935,28 @@ async function rememberUnsynchronized(
     // the title and every other field on the first append. Rebuild the header from
     // what get_page returned; YAML is a superset of JSON, so stringify is a safe
     // encoder for every value gbrain can hand back.
+    const baseFrontmatter = existing?.frontmatter && typeof existing.frontmatter === "object" && !Array.isArray(existing.frontmatter)
+      ? { ...(existing.frontmatter as Record<string, unknown>) }
+      : {};
+    const existingTags: string[] = Array.isArray(baseFrontmatter.tags)
+      ? baseFrontmatter.tags.map(t => String(t).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const taxonomyTags = [
+      ...(taxonomy.sphere && taxonomy.sphere !== "general" ? [`sphere:${taxonomy.sphere}`] : []),
+      ...(taxonomy.project ? [`project:${taxonomy.project}`] : []),
+      ...(taxonomy.client ? [`client:${taxonomy.client}`] : []),
+    ];
+    const mergedTags = [...new Set([...existingTags, ...taxonomyTags])];
+    const nextFrontmatter = {
+      ...baseFrontmatter,
+      ...(taxonomy.sphere && taxonomy.sphere !== "general" ? { sphere: taxonomy.sphere } : {}),
+      ...(taxonomy.project ? { project: taxonomy.project } : {}),
+      ...(taxonomy.client ? { client: taxonomy.client } : {}),
+      ...(mergedTags.length ? { tags: mergedTags } : {}),
+    };
     const content = prior?.startsWith("---")
       ? `${body}\n`
-      : `---\n${yamlHeader(title, existing?.frontmatter)}\n---\n\n${body}\n`;
+      : `---\n${yamlHeader(title, nextFrontmatter)}\n---\n\n${body}\n`;
 
     try { await writeVersionedPage(slug,content,pageVersion(existing)); }
     catch (error) { if (error instanceof Error && error.message === "ENGRAM_CAS_CONFLICT") continue; throw error; }
@@ -814,7 +995,11 @@ async function rememberUnsynchronized(
         appended,
         ...(recorded ? { entry_id: recorded.id } : {}),
         ...(archived ? { archived } : {}),
-        ...(scopingMeta?.explicitSphere ? { sphere: scopingMeta.explicitSphere } : {}),
+        ...(scopingMeta?.explicitRouting ? {
+          ...(taxonomy.sphere && taxonomy.sphere !== "general" ? { sphere: taxonomy.sphere } : {}),
+          ...(taxonomy.project ? { project: taxonomy.project } : {}),
+          ...(taxonomy.client ? { client: taxonomy.client } : {}),
+        } : {}),
       });
     }
   }
@@ -837,7 +1022,19 @@ async function recall(
   if (!query) return toolError("recall requires a non-empty 'query'");
 
   const explicitSphere = typeof args.sphere === "string" && args.sphere.trim() ? args.sphere.trim().toLowerCase() : undefined;
+  const requestedClient = optionalSlugAtom(args.client)
+    ?? (explicitSphere?.startsWith("client:") ? optionalSlugAtom(explicitSphere.slice("client:".length)) : null);
+  const requestedProject = optionalSlugAtom(args.project)
+    ?? (explicitSphere?.startsWith("project:") ? optionalSlugAtom(explicitSphere.slice("project:".length)) : null);
+  const includeClients = args.include_clients === true;
+
   if (explicitSphere && spheres && spheres.length && !spheres.includes("all") && !pageMatchesSpheres({ sphere: explicitSphere }, spheres)) {
+    return toolError("denied: this connection is not scoped for that compartment.");
+  }
+  if (requestedClient && spheres && spheres.length && !spheres.includes("all") && !pageMatchesSpheres({ sphere: `client:${requestedClient}` }, spheres)) {
+    return toolError("denied: this connection is not scoped for that compartment.");
+  }
+  if (requestedProject && spheres && spheres.length && !spheres.includes("all") && !pageMatchesSpheres({ sphere: `project:${requestedProject}` }, spheres)) {
     return toolError("denied: this connection is not scoped for that compartment.");
   }
   const effectiveSpheres = explicitSphere ? [explicitSphere] : spheres;
@@ -848,17 +1045,34 @@ async function recall(
     arguments: { query, limit: RECALL_CANDIDATES },
   }));
   const snapshots = await approvedTeamContextPages();
-  const sharedHits = explicitSphere && explicitSphere !== "work" ? [] : searchContextSnapshots(snapshots, query);
+  const sharedHitsRaw = explicitSphere && explicitSphere !== "work" ? [] : searchContextSnapshots(snapshots, query);
+  const sharedHits = requestedClient
+    ? sharedHitsRaw.filter(h => parseSlugTaxonomy(String(h?.slug ?? "")).client === requestedClient)
+    : (requestedProject && !includeClients)
+      ? sharedHitsRaw.filter(h => !parseSlugTaxonomy(String(h?.slug ?? "")).client)
+      : sharedHitsRaw;
   const candidates = readRows(hits)
     .filter(hit => {
       const slug = String(hit?.slug ?? "");
       if (isSharedContextSlug(slug)) return false;
       const tags = Array.isArray(hit?.tags) ? hit.tags : undefined;
       if (!pageMatchesSpheres({ slug, tags }, effectiveSpheres)) return false;
+      const tax = parseSlugTaxonomy(slug, tags);
+      // Anti-client-creep guardrails:
+      // 1) Client-scoped recall excludes other clients and personal memories.
+      if (requestedClient) {
+        if (tax.sphere === "personal") return false;
+        if (tax.client && tax.client !== requestedClient) return false;
+        if (tax.namespace === "clients" && tax.client !== requestedClient) return false;
+      } else if (requestedProject) {
+        // 2) Project-scoped recall isolates clients/* unless explicitly opted in.
+        if (tax.sphere === "personal" && explicitSphere !== "personal") return false;
+        if (!includeClients && (Boolean(tax.client) || tax.namespace === "clients")) return false;
+      }
       if (actor && activePolicies.length) {
         const verdict = evaluatePolicyRules(activePolicies, {
           actor,
-          sphere: inferSphereForSlug(slug),
+          sphere: tax.sphere,
           slug,
           text: [hit?.title, hit?.chunk_text].filter(v => typeof v === "string" && v).join("\n") || undefined,
           operation: "read",
@@ -866,6 +1080,14 @@ async function recall(
         if (verdict.verdict === "deny") return false;
       }
       return true;
+    })
+    .map(hit => {
+      if (!requestedClient && !requestedProject) return hit;
+      const slug = String(hit?.slug ?? "");
+      const tags = Array.isArray(hit?.tags) ? hit.tags : undefined;
+      const tax = parseSlugTaxonomy(slug, tags);
+      const boost = (requestedClient && tax.client === requestedClient) || (requestedProject && tax.project === requestedProject) ? 0.5 : 0;
+      return boost ? { ...hit, score: (Number(hit?.score) || 0) + boost } : hit;
     })
     .slice(0, RECALL_CANDIDATES);
   const localTop = await rerankRecallHits(query, candidates, RECALL_LIMIT);
@@ -876,9 +1098,24 @@ async function recall(
     : localTop;
 
   const results = top.map((hit: any) => {
+    const slugStr = String(hit?.slug ?? "");
+    const tags = Array.isArray(hit?.tags) ? hit.tags : undefined;
+    const tax = parseSlugTaxonomy(slugStr, tags);
     const snippet = truncate(typeof hit?.chunk_text === "string" ? hit.chunk_text : "", MAX_SNIPPET);
     const passage = projectRecallPassage(hit?.recall_passage, snippet);
-    return { slug: hit?.slug, title: hit?.title, snippet, ...(passage ? { recall_passage: passage } : {}) };
+    const showTaxonomy = tax.sphere !== "general" || Boolean(tax.project) || Boolean(tax.client) || Boolean(tax.sharedFrom);
+    return {
+      slug: hit?.slug,
+      title: hit?.title,
+      snippet,
+      ...(showTaxonomy ? {
+        sphere: tax.sphere,
+        ...(tax.project ? { project: tax.project } : {}),
+        ...(tax.client ? { client: tax.client } : {}),
+        ...(tax.sharedFrom ? { sharedFrom: tax.sharedFrom } : {}),
+      } : {}),
+      ...(passage ? { recall_passage: passage } : {}),
+    };
   });
   try {
     const { attributionForSlugs } = await import("./trails");
@@ -967,17 +1204,26 @@ async function callToolUnbounded(
 
   // The namespace is reserved even for missing/revoked grants. Never fall back
   // to a physical page with the same slug or allow a recipient to mutate it.
+  const rememberSlugOptions = name === "remember"
+    ? {
+        sphere: optionalArg(forwardedArgs.sphere)?.toLowerCase() ?? undefined,
+        project: optionalSlugAtom(forwardedArgs.project) ?? undefined,
+        client: optionalSlugAtom(forwardedArgs.client) ?? undefined,
+      }
+    : undefined;
+  const rememberResolvedSlug = name === "remember"
+    ? slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined, rememberSlugOptions)
+    : null;
   if (writing && (Object.values(forwardedArgs).some(isSharedContextSlug) ||
-      (name === "remember" && isSharedContextSlug(slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined))))) {
+      (rememberResolvedSlug && isSharedContextSlug(rememberResolvedSlug)))) {
     return toolError("Approved shared context is read-only. Its owner manages access.");
   }
 
   // Enforce live-editable connection compartment clearances on slug-targeted calls.
   if (actor.spheres && actor.spheres.length && !actor.spheres.includes("all")) {
-    const targetSlug = name === "remember"
-      ? slugForRemember(String(forwardedArgs.text ?? ""), optionalArg(forwardedArgs.topic) ?? undefined)
-      : argSlug;
-    const explicitSphere = name === "remember" ? (optionalArg(forwardedArgs.sphere)?.toLowerCase() ?? undefined) : undefined;
+    const targetSlug = name === "remember" ? rememberResolvedSlug : argSlug;
+    const explicitSphereRaw = name === "remember" ? (optionalArg(forwardedArgs.sphere)?.toLowerCase() ?? undefined) : undefined;
+    const explicitSphere = explicitSphereRaw ?? (rememberSlugOptions?.client ? `client:${rememberSlugOptions.client}` : rememberSlugOptions?.project ? `project:${rememberSlugOptions.project}` : undefined);
     if (targetSlug && !isSharedContextSlug(targetSlug) && !pageMatchesSpheres({ slug: targetSlug, sphere: explicitSphere }, actor.spheres)) {
       await audit(actor.name, name, summarizeArgs(forwardedArgs), "denied", targetSlug);
       return toolError("denied: this connection is not scoped for that compartment.");
@@ -1007,12 +1253,19 @@ async function callToolUnbounded(
 
   if (name === "whoami") {
     await audit(token.name, name, summarizeArgs(forwardedArgs), "ok", null);
+    const compartments = forwardedArgs.compartments === true
+      ? await visibleTaxonomy(actor).catch(() => null)
+      : null;
     return {
       content: [{
         type: "text",
         // Name the workspace so an agent with several Engram connections can
         // tell which one it is using. Only the connection's own workspace.
-        text: JSON.stringify({ ...whoamiBody(token, currentContext()?.org), ...await linkedSummary(actor, currentContext()?.org) }),
+        text: JSON.stringify({
+          ...whoamiBody(token, currentContext()?.org),
+          ...await linkedSummary(actor, currentContext()?.org),
+          ...(compartments ? { taxonomy: compartments } : {}),
+        }),
       }],
     };
   }
@@ -1209,6 +1462,34 @@ async function linkedSummary(actor: TokenRecord, org?: { id: number; kind: strin
   if (!org || org.kind !== "personal" || !link) return {};
   try { return { linked: (await activeLinks(org, link)).map(target => ({ name: target.name, slug: target.slug, access: "read-only" })) }; }
   catch { return {}; }
+}
+
+async function visibleTaxonomy(actor: TokenRecord) {
+  const pages = readRows(parseToolJson(await brainClient().callTool({
+    name: "list_pages",
+    arguments: { limit: 100 },
+  })));
+  const activeProjects = new Set<string>();
+  const activeClients = new Set<string>();
+  for (const page of pages) {
+    const slug = typeof page?.slug === "string" ? page.slug : "";
+    const tags = Array.isArray(page?.tags) ? page.tags : undefined;
+    if (!slug || !pageMatchesSpheres({ slug, tags }, actor.spheres)) continue;
+    const tax = parseSlugTaxonomy(slug, tags);
+    if (tax.project) activeProjects.add(tax.project);
+    if (tax.client) activeClients.add(tax.client);
+  }
+  return {
+    allowedSpheres: actor.spheres?.length ? actor.spheres : ["all"],
+    namespaces: {
+      personal: "personal/<topic>",
+      work: "work/<topic>",
+      projects: "projects/<project>/<topic>",
+      clients: "clients/<client>/<topic>",
+    },
+    activeProjects: [...activeProjects].sort(),
+    activeClients: [...activeClients].sort(),
+  };
 }
 
 export function whoamiBody(token: TokenRecord, org?: { name: string; slug: string; kind: string }) {

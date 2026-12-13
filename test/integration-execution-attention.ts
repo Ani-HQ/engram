@@ -9,7 +9,9 @@ import { recordAction } from "../gateway/src/actions";
 import { getOrg, withOrg } from "../gateway/src/orgs";
 import { DEFAULT_POLICIES, normalizeToken } from "../gateway/src/policies";
 import { operationDigest } from "../gateway/src/execution-attention-model";
-import { createRuntimePairing, decideExecutionRequest, getExecutionRequest, handleAttentionApi, handleExecutionRuntimeApi, listExecutionRequests, revokeExecutionRuntime } from "../gateway/src/execution-attention";
+import { createRuntimePairing, decideExecutionRequest, getExecutionRequest, handleAttentionApi, handleExecutionRuntimeApi, listAttentionPushState, listExecutionRequests, revokeExecutionRuntime, subscribeAttentionPush, unsubscribeAttentionPush } from "../gateway/src/execution-attention";
+import { b64uEncode } from "../gateway/src/web-push";
+import { randomBytes } from "node:crypto";
 import { getJob, listJobs } from "../gateway/src/jobs-board";
 
 export async function checkExecutionAttention(db: postgres.Sql): Promise<number> {
@@ -134,6 +136,56 @@ export async function checkExecutionAttention(db: postgres.Sql): Promise<number>
     await db`DELETE FROM org_members WHERE org_id = ${a} AND email = ${email}`;
     await db`INSERT INTO org_members (org_id,email,role) VALUES (${a},${email},'owner')`;
     equal((await handleExecutionRuntimeApi(request("heartbeat", "POST", { protocolVersion: 1, capable: true, version: "2026.9.8", mode: "gateway-approval" }, secondPair.secret), db)).status, 401, "Removing and readding a member never revives old native reviewer authority");
+
+    const cursorPairReq = await inA(owner, () => createRuntimePairing(owner, { product: "cursor", host: "MacBook", profile: "default", mode: "cursor-before-shell" }, db));
+    const cursorPaired = await (await handleExecutionRuntimeApi(request("pair", "POST", { pairingCode: cursorPairReq.pairingCode }), db)).json();
+    equal((await handleExecutionRuntimeApi(request("heartbeat", "POST", { protocolVersion: 1, capable: true, version: "0.1.0", mode: "cursor-before-shell" }, cursorPaired.secret), db)).status, 200, "Cursor runtime capability heartbeat is accepted");
+    const cursorOp = { tool: "Bash", command: "npm publish", arguments: { command: "npm publish" }, cwd: "/work/engram" };
+    const cursorPub = await (await handleExecutionRuntimeApi(request("requests", "POST", { nativeRequestId: "cursor-req-1", sessionId: "cursor-sess-1", kind: "permission", title: "Run command", summary: "npm publish", operation: cursorOp, operationDigest: operationDigest(cursorOp), project: "engram" }, cursorPaired.secret), db)).json();
+    const steeredDecide = await inA(owner, () => decideExecutionRequest(owner, cursorPub.requestId, { choice: "deny", operationDigest: operationDigest(cursorOp), steeringNote: "Run bun test && bun run dry-run first", rememberRule: true }, db));
+    equal(steeredDecide.request.steeringNote, "Run bun test && bun run dry-run first", "Steering note is persisted on permission decision");
+    equal(steeredDecide.request.rememberRule, true, "Remember-rule flag is persisted on permission decision");
+    const cursorPoll = await (await handleExecutionRuntimeApi(request(`requests/cursor-req-1/decision?sessionId=cursor-sess-1&operationDigest=${operationDigest(cursorOp)}`, "GET", undefined, cursorPaired.secret), db)).json();
+    equal(cursorPoll.decision.steeringNote, "Run bun test && bun run dry-run first", "Runtime receives steering note with decision");
+    equal(cursorPoll.decision.rememberRule, true, "Runtime receives rememberRule flag with decision");
+    equal((await inA(another, () => handleAttentionApi(new Request(`https://integration.example/api/attention/runtimes/${cursorPairReq.runtime.id}/steer`, { method: "POST", headers: { "x-engram-workspace": String(a) }, body: JSON.stringify({ note: "Switch branch" }) }), another, db))).status, 403, "Unpaired owner cannot steer another reviewer's runtime");
+    const steerQueued = await inA(owner, () => handleAttentionApi(new Request(`https://integration.example/api/attention/runtimes/${cursorPairReq.runtime.id}/steer`, { method: "POST", headers: { "x-engram-workspace": String(a) }, body: JSON.stringify({ note: "Focus on crates/engramd tests next", project: "engram", rememberRule: true }) }), owner, db));
+    equal(steerQueued.status, 201, "Paired reviewer can queue mid-flight steering instruction");
+    const claimed = await (await handleExecutionRuntimeApi(request("steers/claim", "POST", {}, cursorPaired.secret), db)).json();
+    equal(claimed.steers.length, 1, "Paired runtime claims queued mid-flight steer once");
+    equal(claimed.steers[0].note, "Focus on crates/engramd tests next", "Claimed steer carries sanitized note");
+    const claimedAgain = await (await handleExecutionRuntimeApi(request("steers/claim", "POST", {}, cursorPaired.secret), db)).json();
+    equal(claimedAgain.steers.length, 0, "Delivered steer is not delivered twice");
+
+    // Web Push subscription isolation + automatic permission push dispatch + 410 pruning
+    const uaPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const p256dh = b64uEncode(new Uint8Array(await crypto.subtle.exportKey("raw", uaPair.publicKey)));
+    const authSecret = b64uEncode(randomBytes(16));
+    const subSaved = await inA(owner, () => subscribeAttentionPush(owner, {
+      endpoint: "https://web.push.apple.com/integration-device-1",
+      keys: { p256dh, auth: authSecret },
+      deviceLabel: "Ani iPhone PWA",
+    }, db));
+    ok(subSaved.publicKey.length >= 80, "VAPID public key is auto-provisioned in PostgreSQL");
+    equal((await inA(another, () => listAttentionPushState(another, db))).subscriptions.length, 0, "Another workspace member cannot see reviewer push devices");
+    let pushDeliveries = 0;
+    let nextPushStatus = 201;
+    const pushOp = { tool: "Bash", command: "git push origin main", arguments: { command: "git push origin main" }, cwd: "/work/engram" };
+    await handleExecutionRuntimeApi(
+      request("requests", "POST", { nativeRequestId: "cursor-push-1", sessionId: "cursor-sess-push", kind: "permission", title: "Run command", summary: "git push origin main", operation: pushOp, operationDigest: operationDigest(pushOp), project: "engram" }, cursorPaired.secret),
+      db,
+      { fetchImpl: (async () => { pushDeliveries++; return new Response("", { status: nextPushStatus }); }) as typeof fetch },
+    );
+    equal(pushDeliveries, 1, "Publishing a new permission request dispatches encrypted Web Push to paired reviewer");
+    nextPushStatus = 410;
+    await handleExecutionRuntimeApi(
+      request("requests", "POST", { nativeRequestId: "cursor-push-2", sessionId: "cursor-sess-push", kind: "permission", title: "Run command", summary: "git push origin main", operation: pushOp, operationDigest: operationDigest(pushOp), project: "engram" }, cursorPaired.secret),
+      db,
+      { fetchImpl: (async () => { pushDeliveries++; return new Response("", { status: nextPushStatus }); }) as typeof fetch },
+    );
+    equal((await inA(owner, () => listAttentionPushState(owner, db))).subscriptions.length, 0, "410 Gone push endpoint is automatically pruned");
+    const subAgain = await inA(owner, () => subscribeAttentionPush(owner, { endpoint: "https://fcm.googleapis.com/fcm/send/dev-2", keys: { p256dh, auth: authSecret }, deviceLabel: "Android PWA" }, db));
+    equal((await inA(owner, () => unsubscribeAttentionPush(owner, { id: subAgain.subscription.id }, db))).removed, true, "Reviewer can unsubscribe a push device cleanly");
     return checks;
   } finally { await Promise.all([closeOrgPool(`brain_org_${a}`), closeOrgPool(`brain_org_${b}`)]); }
 }

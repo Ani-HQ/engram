@@ -53,7 +53,7 @@ export function spheresView({
   const motion = observeLoadingMotion(root);
 
   const sphereNames = () => {
-    const names = new Set(["personal", "work", "projects", ...spheres.map(s => s.slug)]);
+    const names = new Set(["personal", "work", "projects", "clients", ...spheres.map(s => s.slug)]);
     return [...names];
   };
 

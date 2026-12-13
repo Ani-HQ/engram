@@ -1,0 +1,1162 @@
+use crate::catalog::{
+    discover_local_agents, load_catalog, refresh_catalog_from_host, AgentLaunchSpec,
+    AgentCatalogPayload, DiscoveredLocalAgent,
+};
+use crate::cloud::{console_request, post_public_json, retire_token};
+use crate::config_patch::{
+    find_catalog_entry, patch_harness_with_entry, unpatch_harness_with_entry,
+};
+use crate::handoff::{
+    canonical_repo_key, discover_terminals, discover_workspaces, fetch_active_tasks,
+    handle_drain_cancel, handle_drain_force, handle_handoff_launch, list_active_sessions_json,
+    list_pending_drains_json,
+};
+use crate::hub::HubState;
+use crate::keychain::RootCredential;
+use crate::remote_control::{
+    approval_mode_for_harness, enqueue_steer_note, ensure_runtime_approval_paired,
+    list_local_pending_approvals_json, remote_approvals_enabled, resolve_local_or_cloud_permission,
+    revoke_runtime_approval_if_paired,
+};
+use crate::store::now_ms;
+use engram_core::url_policy::validate_engram_endpoint;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const CATALOG_REFRESH_INTERVAL_MS: i64 = 5 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceFlowState {
+    pub host: String,
+    #[serde(skip_serializing)]
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri_complete: String,
+    pub connect_all: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub workspace_name: Option<String>,
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+pub(crate) fn computer_name() -> String {
+    if let Ok(explicit) = std::env::var("ENGRAM_DEVICE_NAME") {
+        let clean = sanitize_computer_name(&explicit);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    if let Ok(out) = std::process::Command::new("/bin/hostname").output() {
+        if out.status.success() {
+            let clean = sanitize_computer_name(&String::from_utf8_lossy(&out.stdout));
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    "This Mac".into()
+}
+
+fn sanitize_computer_name(raw: &str) -> String {
+    let stripped = raw.trim().trim_end_matches(".local").trim_end_matches(".LOCAL");
+    let clean: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    clean
+}
+
+pub(crate) fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn current_catalog(state: &HubState, cred: Option<&RootCredential>) -> AgentCatalogPayload {
+    let now = now_ms();
+    if let Some(c) = cred {
+        let last = state
+            .last_catalog_refresh_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= CATALOG_REFRESH_INTERVAL_MS {
+            state
+                .last_catalog_refresh_ms
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(fresh) = refresh_catalog_from_host(&state.data_dir, &c.host) {
+                return fresh;
+            }
+        }
+    }
+    load_catalog(&state.data_dir)
+}
+
+fn current_engramd_bin() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn hub_mcp_url_for(state: &HubState, harness: &str) -> String {
+    let port = state.http_port.unwrap_or(41937);
+    format!("http://127.0.0.1:{port}/mcp/{harness}")
+}
+
+fn ensure_harness_token(
+    cred: &mut RootCredential,
+    session: &str,
+    workspace_id: Option<i64>,
+    harness: &str,
+    label: &str,
+    device: &str,
+    state: &HubState,
+) {
+    if cred.harness_tokens.contains_key(harness) {
+        return;
+    }
+    let base_name = format!("{label} on {device}");
+    for attempt in 1..=8 {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!(" ({attempt})")
+        };
+        let max_len = 100 - suffix.len();
+        let truncated: String = base_name.chars().take(max_len).collect();
+        let token_name = format!("{}{suffix}", truncated.trim_end());
+        let payload = json!({
+            "name": token_name,
+            "canWrite": true,
+            "harness": harness,
+            "sourceLabel": label,
+        });
+        if let Ok(resp) = console_request(
+            &cred.host,
+            session,
+            workspace_id,
+            "POST",
+            "/api/tokens",
+            Some(&payload),
+        ) {
+            if resp.status == 200 || resp.status == 201 {
+                if let Some(tok) = resp.body.get("token").and_then(Value::as_str) {
+                    if tok.starts_with("eng_") {
+                        cred.harness_tokens.insert(harness.to_string(), tok.to_string());
+                        cred.updated_at_ms = now_ms() as u64;
+                        let _ = state.credentials.save(cred);
+                    }
+                }
+                return;
+            }
+            if resp.status != 400 {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+pub fn handle_admin_request(
+    state: &Arc<HubState>,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+) -> (u16, Value) {
+    let parsed_body: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(_) => return (400, json!({ "error": "invalid_json" })),
+        }
+    };
+
+    match (method, path) {
+        ("GET", "/admin/overview") => handle_overview(state),
+        ("POST", "/admin/device/start") => handle_device_start(state, &parsed_body),
+        ("POST", "/admin/agents/connect") => handle_agents_connect(state, &parsed_body),
+        ("POST", "/admin/agents/disconnect") => handle_agents_disconnect(state, &parsed_body),
+        ("POST", "/admin/permissions/scope") => handle_permissions_scope(state, &parsed_body),
+        ("POST", "/admin/policies/compile") => handle_policies_compile(state, &parsed_body),
+        ("POST", "/admin/policies/save") => handle_policies_save(state, &parsed_body),
+        ("POST", "/admin/approvals/resolve") => handle_approvals_resolve(state, &parsed_body),
+        ("POST", "/admin/handoffs/launch") => handle_handoff_launch(state, &parsed_body),
+        ("POST", "/admin/handoffs/drain/force") => handle_drain_force(state, &parsed_body),
+        ("POST", "/admin/handoffs/drain/cancel") => handle_drain_cancel(state, &parsed_body),
+        ("POST", "/admin/sessions/steer") => handle_session_steer(state, &parsed_body),
+        ("POST", "/admin/preferences/terminal") => handle_set_terminal_preference(state, &parsed_body),
+        ("POST", "/admin/preferences/autocapture") => handle_set_autocapture_preference(state, &parsed_body),
+        ("POST", "/admin/preferences/remote-approvals") => handle_set_remote_approvals_preference(state, &parsed_body),
+        ("POST", "/admin/auth/unlink") => handle_auth_unlink(state),
+        _ => (404, json!({ "error": "not_found" })),
+    }
+}
+
+fn build_local_entry_json(
+    agent: &DiscoveredLocalAgent,
+    launch: Option<&AgentLaunchSpec>,
+    matched_conn: Option<&Value>,
+    scope_by_id: &HashMap<String, (String, Vec<String>)>,
+) -> Value {
+    let conn_id = matched_conn
+        .and_then(|c| c.get("id").and_then(Value::as_str))
+        .map(str::to_string);
+    let token_name = matched_conn
+        .and_then(|c| c.get("name").and_then(Value::as_str))
+        .map(str::to_string);
+    let (access_mode, spheres) = if let Some(ref cid) = conn_id {
+        if let Some((am, sp)) = scope_by_id.get(cid) {
+            (am.clone(), sp.clone())
+        } else {
+            let can_write = matched_conn
+                .and_then(|c| c.get("canWrite").and_then(Value::as_bool))
+                .unwrap_or(true);
+            (
+                if can_write { "read_write" } else { "read" }.to_string(),
+                vec!["all".to_string()],
+            )
+        }
+    } else {
+        ("read_write".to_string(), vec!["all".to_string()])
+    };
+    let launch_mode = launch
+        .map(|l| l.mode.as_str())
+        .filter(|m| !m.is_empty())
+        .unwrap_or("clipboard_only");
+    let prompt_auto_injected = (launch_mode == "terminal_cli"
+        && matches!(
+            launch.and_then(|l| l.prompt_delivery.as_deref()),
+            Some("positional" | "flag")
+        ))
+        || agent.harness == "cursor";
+
+    json!({
+        "harness": agent.harness,
+        "label": agent.label,
+        "category": agent.category,
+        "iconSymbol": agent.icon_symbol,
+        "installed": agent.installed,
+        "connected": agent.connected,
+        "connectionMode": agent.connection_mode,
+        "configPath": agent.config_path,
+        "detectedVia": agent.detected_via,
+        "connectionId": conn_id,
+        "tokenName": token_name,
+        "accessMode": access_mode,
+        "spheres": spheres,
+        "canManageScope": conn_id.is_some(),
+        "launchMode": launch_mode,
+        "promptAutoInjected": prompt_auto_injected,
+        "supportsRemoteApprovals": approval_mode_for_harness(&agent.harness).is_some(),
+    })
+}
+
+fn handle_overview(state: &HubState) -> (u16, Value) {
+    let mut cred = state.credentials.load().ok().flatten();
+    let catalog = current_catalog(state, cred.as_ref());
+    let home = home_dir();
+    let discovered = discover_local_agents(&home, &catalog.harnesses);
+    let recent_workspaces = discover_workspaces(&home, &state.store);
+    let terminals = discover_terminals(&home);
+    let preferred_terminal = state
+        .store
+        .get_preference("preferred_terminal")
+        .unwrap_or_else(|| "auto".to_string());
+    let auto_capture_commits = state
+        .store
+        .get_preference("auto_capture_commits")
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    let remote_approvals_on = remote_approvals_enabled(state);
+
+    let stats = state.store.stats().unwrap_or(crate::store::StoreStats {
+        cache_entries: 0,
+        wal_pending: 0,
+        wal_failed: 0,
+    });
+    let device_auth = state.device_flow.lock().ok().and_then(|g| g.clone());
+
+    let mut companion_linked = false;
+    let mut workspace: Option<Value> = cred.as_ref().and_then(|c| {
+        c.workspace_id.map(|id| {
+            json!({
+                "id": id,
+                "name": c.workspace_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
+                "role": "member",
+            })
+        })
+    });
+    let mut spheres: Vec<Value> = vec![
+        json!({ "slug": "personal", "label": "Personal", "sensitivity": "restricted" }),
+        json!({ "slug": "work", "label": "Work", "sensitivity": "standard" }),
+        json!({ "slug": "projects", "label": "Projects", "sensitivity": "standard" }),
+    ];
+    let mut remote_connections: Vec<Value> = Vec::new();
+    let mut scope_by_id: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let (mut approvals, local_cloud_req_ids) = list_local_pending_approvals_json(state);
+    let local_cloud_set: HashSet<String> = local_cloud_req_ids.into_iter().collect();
+    let mut active_tasks: Vec<Value> = Vec::new();
+    let mut cloud_error: Option<String> = None;
+
+    if let Some(ref mut c) = cred {
+        if let Some(session) = c.companion_session.clone() {
+            match console_request(&c.host, &session, c.workspace_id, "GET", "/api/me", None) {
+                Ok(me_resp) if me_resp.status == 200 => {
+                    companion_linked = true;
+                    let org = me_resp.body.get("org");
+                    let ws_id = org.and_then(|o| o.get("id")).and_then(Value::as_i64);
+                    let ws_name = org
+                        .and_then(|o| o.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let role = me_resp
+                        .body
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("member");
+                    if let Some(id) = ws_id {
+                        workspace = Some(json!({
+                            "id": id,
+                            "name": ws_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
+                            "role": role,
+                        }));
+                        if c.workspace_id != Some(id) || c.workspace_name != ws_name {
+                            c.workspace_id = Some(id);
+                            c.workspace_name = ws_name;
+                            let _ = state.credentials.save(c);
+                        }
+                    }
+                    let ws = c.workspace_id;
+                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/connections", None) {
+                        if r.status == 200 {
+                            if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
+                                remote_connections = list.clone();
+                            }
+                        }
+                    }
+                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/interop/connections", None) {
+                        if r.status == 200 {
+                            if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
+                                for item in list {
+                                    if let Some(cid) = item.get("connectionId").and_then(Value::as_str) {
+                                        let am = item
+                                            .get("accessMode")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("read_write")
+                                            .to_string();
+                                        let sp = item
+                                            .get("spheres")
+                                            .and_then(Value::as_array)
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(Value::as_str)
+                                                    .map(str::to_string)
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_else(|| vec!["all".to_string()]);
+                                        scope_by_id.insert(cid.to_string(), (am, sp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/spheres", None) {
+                        if r.status == 200 {
+                            if let Some(list) = r.body.get("spheres").and_then(Value::as_array) {
+                                if !list.is_empty() {
+                                    spheres = list.clone();
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/review?state=pending&limit=10", None) {
+                        if r.status == 200 {
+                            if let Some(items) = r.body.get("items").and_then(Value::as_array) {
+                                for item in items {
+                                    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("proposal");
+                                    let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+                                    if id > 0 {
+                                        let title = if kind == "sphere_quarantine" {
+                                            "Compartment quarantine"
+                                        } else {
+                                            "Memory proposal"
+                                        };
+                                        let subtitle = item
+                                            .get("slug")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Pending review");
+                                        approvals.push(json!({
+                                            "kind": if kind == "sphere_quarantine" { "quarantine" } else { "review" },
+                                            "id": id.to_string(),
+                                            "title": title,
+                                            "subtitle": subtitle,
+                                            "targetSphere": item.get("targetSphere").and_then(Value::as_str),
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/attention?status=pending", None) {
+                        if r.status == 200 {
+                            if let Some(reqs) = r.body.get("requests").and_then(Value::as_array) {
+                                for req_item in reqs {
+                                    let can_decide = req_item.get("canDecide").and_then(Value::as_bool).unwrap_or(false);
+                                    if !can_decide {
+                                        continue;
+                                    }
+                                    if let Some(id) = req_item.get("id").and_then(Value::as_str) {
+                                        if local_cloud_set.contains(id) {
+                                            continue;
+                                        }
+                                        let op = req_item.get("operation");
+                                        approvals.push(json!({
+                                            "kind": "attention",
+                                            "id": id,
+                                            "title": req_item.get("title").and_then(Value::as_str).unwrap_or("Runtime request"),
+                                            "subtitle": req_item.get("summary").and_then(Value::as_str).unwrap_or("Needs decision"),
+                                            "harness": req_item.get("product").and_then(Value::as_str),
+                                            "agentLabel": req_item.get("product").and_then(Value::as_str),
+                                            "project": req_item.get("project").and_then(Value::as_str),
+                                            "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
+                                            "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
+                                            "cwd": op.and_then(|o| o.get("cwd")).and_then(Value::as_str),
+                                            "operationDigest": req_item.get("operationDigest").and_then(Value::as_str),
+                                            "targetSphere": Value::Null,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    active_tasks = fetch_active_tasks(&c.host, &session, ws, &recent_workspaces);
+                }
+                Ok(me_resp) if me_resp.status == 401 => {
+                    c.companion_session = None;
+                    let _ = state.credentials.save(c);
+                    cloud_error = Some("companion_session_expired".into());
+                }
+                Ok(me_resp) => {
+                    cloud_error = Some(format!("cloud_http_{}", me_resp.status));
+                }
+                Err(e) => {
+                    cloud_error = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut matched_conn_ids: HashSet<String> = HashSet::new();
+    let local_agents_json: Vec<Value> = discovered
+        .iter()
+        .map(|agent| {
+            let matched = remote_connections.iter().find(|conn| {
+                let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
+                let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
+                if status != "authorized" || archived {
+                    return false;
+                }
+                let conn_harness = conn
+                    .get("harness")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if conn_harness == agent.harness
+                    || (agent.harness == "claude-code" && conn_harness == "claude")
+                {
+                    return true;
+                }
+                let name = conn.get("name").and_then(Value::as_str).unwrap_or("");
+                name.starts_with(&format!("{} on ", agent.label))
+            });
+            if let Some(cid) = matched.and_then(|c| c.get("id").and_then(Value::as_str)) {
+                matched_conn_ids.insert(cid.to_string());
+            }
+            let launch_spec = find_catalog_entry(&catalog.harnesses, &agent.harness)
+                .map(|e| e.effective_launch());
+            build_local_entry_json(agent, launch_spec.as_ref(), matched, &scope_by_id)
+        })
+        .collect();
+
+    let cloud_connections_json: Vec<Value> = remote_connections
+        .iter()
+        .filter_map(|conn| {
+            let cid = conn.get("id").and_then(Value::as_str)?;
+            if matched_conn_ids.contains(cid) {
+                return None;
+            }
+            let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
+            let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
+            if status != "authorized" || archived {
+                return None;
+            }
+            let kind = conn.get("kind").and_then(Value::as_str).unwrap_or("token");
+            let harness = conn.get("harness").and_then(Value::as_str).unwrap_or("");
+            let (access_mode, sp) = scope_by_id.get(cid).cloned().unwrap_or_else(|| {
+                let cw = conn.get("canWrite").and_then(Value::as_bool).unwrap_or(true);
+                (
+                    if cw { "read_write" } else { "read" }.to_string(),
+                    vec!["all".to_string()],
+                )
+            });
+            Some(json!({
+                "id": cid,
+                "kind": kind,
+                "name": conn.get("name").and_then(Value::as_str).unwrap_or("Connection"),
+                "displayName": conn.get("displayName").and_then(Value::as_str).unwrap_or("Connection"),
+                "harness": if harness.is_empty() { Value::Null } else { json!(harness) },
+                "accessMode": access_mode,
+                "spheres": sp,
+            }))
+        })
+        .collect();
+
+    let active_sessions = list_active_sessions_json(state);
+    let pending_drains = list_pending_drains_json(state);
+    let mut session_by_repo: HashMap<String, String> = HashMap::new();
+    for s in &active_sessions {
+        if let (Some(rk), Some(lbl)) = (
+            s.get("repoKey").and_then(Value::as_str),
+            s.get("label").and_then(Value::as_str),
+        ) {
+            session_by_repo.insert(rk.to_string(), lbl.to_string());
+        }
+    }
+    for t in &mut active_tasks {
+        let active_agent = t
+            .get("suggestedCwd")
+            .and_then(Value::as_str)
+            .and_then(|cwd| session_by_repo.get(&canonical_repo_key(std::path::Path::new(cwd))))
+            .cloned();
+        if let (Some(obj), Some(agent)) = (t.as_object_mut(), active_agent) {
+            obj.insert("activeAgent".into(), json!(agent));
+        }
+    }
+
+    let cred_after = state.credentials.load().ok().flatten();
+    (
+        200,
+        json!({
+            "ok": true,
+            "daemon": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "backend": state.credentials.backend().as_str(),
+                "cloudConfigured": cred_after.is_some(),
+                "companionLinked": companion_linked,
+                "host": cred_after.as_ref().map(|c| c.host.clone()),
+                "cacheEntries": stats.cache_entries,
+                "walPending": stats.wal_pending,
+                "walFailed": stats.wal_failed,
+                "catalogVersion": catalog.version,
+            },
+            "workspace": workspace,
+            "cloudError": cloud_error,
+            "deviceAuth": device_auth,
+            "localAgents": local_agents_json,
+            "cloudConnections": cloud_connections_json,
+            "spheres": spheres,
+            "approvals": approvals,
+            "activeTasks": active_tasks,
+            "recentWorkspaces": recent_workspaces,
+            "terminals": terminals,
+            "preferredTerminal": preferred_terminal,
+            "autoCaptureCommits": auto_capture_commits,
+            "remoteApprovalsEnabled": remote_approvals_on,
+            "pairedRuntimesCount": cred_after.as_ref().map(|c| c.runtime_approvals.len()).unwrap_or(0),
+            "activeSessions": active_sessions,
+            "pendingDrains": pending_drains,
+        }),
+    )
+}
+
+fn handle_device_start(state: &Arc<HubState>, body: &Value) -> (u16, Value) {
+    let raw_host = body
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .credentials
+                .load()
+                .ok()
+                .flatten()
+                .map(|c| c.host)
+        })
+        .unwrap_or_else(|| "https://engram.ani.computer".to_string());
+    let valid_host = match validate_engram_endpoint(&raw_host) {
+        Ok(h) => h,
+        Err(e) => return (400, json!({ "error": e })),
+    };
+
+    let connect_all = body.get("connectAll").and_then(Value::as_bool).unwrap_or(true);
+    let home = home_dir();
+    let catalog = load_catalog(&state.data_dir);
+    let discovered = discover_local_agents(&home, &catalog.harnesses);
+    let target_agents: Vec<Value> = if connect_all {
+        discovered
+            .iter()
+            .filter(|a| a.installed)
+            .map(|a| json!({ "harness": a.harness, "label": a.label }))
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let device = computer_name();
+    let start_payload = json!({
+        "device": device,
+        "companion": true,
+        "agents": target_agents,
+    });
+    let resp = match post_public_json(&valid_host, "/api/device/start", &start_payload) {
+        Ok(r) => r,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+    if resp.status != 200 {
+        let msg = resp
+            .body
+            .get("message")
+            .or_else(|| resp.body.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("Could not start device authorization");
+        return (resp.status, json!({ "error": msg }));
+    }
+
+    let device_code = resp.body.get("deviceCode").and_then(Value::as_str).unwrap_or("");
+    let user_code = resp.body.get("userCode").and_then(Value::as_str).unwrap_or("");
+    let uri_complete = resp
+        .body
+        .get("verificationUriComplete")
+        .or_else(|| resp.body.get("verificationUri"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if device_code.is_empty() || user_code.is_empty() || !uri_complete.starts_with(&valid_host) {
+        return (502, json!({ "error": "Gateway returned an invalid device verification URL." }));
+    }
+
+    let flow = DeviceFlowState {
+        host: valid_host.clone(),
+        device_code: device_code.to_string(),
+        user_code: user_code.to_string(),
+        verification_uri_complete: uri_complete.to_string(),
+        connect_all,
+        status: "pending".into(),
+        error: None,
+        workspace_name: None,
+    };
+    if let Ok(mut guard) = state.device_flow.lock() {
+        *guard = Some(flow.clone());
+    }
+
+    let poll_state = Arc::clone(state);
+    let interval_secs = resp.body.get("interval").and_then(Value::as_u64).unwrap_or(3).max(2);
+    let dc_owned = device_code.to_string();
+    thread::spawn(move || {
+        poll_device_flow_until_done(poll_state, valid_host, dc_owned, interval_secs, connect_all);
+    });
+
+    (200, json!({ "ok": true, "deviceAuth": flow }))
+}
+
+fn poll_device_flow_until_done(
+    state: Arc<HubState>,
+    host: String,
+    device_code: String,
+    mut interval_secs: u64,
+    connect_all: bool,
+) {
+    for _ in 0..180 {
+        if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        {
+            let guard = state.device_flow.lock().ok();
+            let active = guard
+                .as_ref()
+                .and_then(|g| g.as_ref())
+                .map(|f| f.device_code == device_code && f.status == "pending")
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_secs(interval_secs));
+        let poll_resp = match post_public_json(&host, "/api/device/poll", &json!({ "deviceCode": device_code })) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let status = poll_resp
+            .body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        match status {
+            "pending" => continue,
+            "slow_down" => {
+                interval_secs = (interval_secs + 2).min(15);
+                continue;
+            }
+            "approved" => {
+                let mut cred = state
+                    .credentials
+                    .load()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| RootCredential {
+                        host: host.clone(),
+                        ..Default::default()
+                    });
+                cred.host = host.clone();
+                if let Some(ws) = poll_resp.body.get("workspace") {
+                    cred.workspace_id = ws.get("id").and_then(Value::as_i64);
+                    cred.workspace_name = ws
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                if let Some(sess) = poll_resp.body.get("companionSession").and_then(Value::as_str) {
+                    cred.companion_session = Some(sess.to_string());
+                }
+                if let Some(tokens) = poll_resp.body.get("tokens").and_then(Value::as_array) {
+                    for tok_entry in tokens {
+                        if let (Some(h), Some(t)) = (
+                            tok_entry.get("harness").and_then(Value::as_str),
+                            tok_entry.get("token").and_then(Value::as_str),
+                        ) {
+                            cred.harness_tokens.insert(h.to_string(), t.to_string());
+                            if cred.token.is_empty() {
+                                cred.token = t.to_string();
+                            }
+                        }
+                    }
+                }
+                cred.updated_at_ms = now_ms() as u64;
+                if let Err(err) = state.credentials.save(&cred) {
+                    if let Ok(mut guard) = state.device_flow.lock() {
+                        if let Some(f) = guard.as_mut() {
+                            f.status = "error".into();
+                            f.error = Some(err);
+                        }
+                    }
+                    return;
+                }
+
+                if connect_all {
+                    let home = home_dir();
+                    let catalog = load_catalog(&state.data_dir);
+                    let hook_bin = current_engramd_bin();
+                    let device = computer_name();
+                    let sess_opt = cred.companion_session.clone();
+                    let ws_opt = cred.workspace_id;
+                    for agent in discover_local_agents(&home, &catalog.harnesses) {
+                        if agent.installed || cred.harness_tokens.contains_key(&agent.harness) {
+                            if let Some(ref sess) = sess_opt {
+                                let _ = ensure_runtime_approval_paired(
+                                    &mut cred,
+                                    sess,
+                                    ws_opt,
+                                    &agent.harness,
+                                    &device,
+                                    &state,
+                                    false,
+                                );
+                            }
+                            if let Some(entry) = find_catalog_entry(&catalog.harnesses, &agent.harness) {
+                                let url = hub_mcp_url_for(&state, &entry.harness);
+                                let _ = patch_harness_with_entry(
+                                    &home,
+                                    entry,
+                                    &url,
+                                    hook_bin.as_deref(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = state.store.clear_cache();
+                if let Ok(mut guard) = state.device_flow.lock() {
+                    if let Some(f) = guard.as_mut() {
+                        f.status = "approved".into();
+                        f.workspace_name = cred.workspace_name.clone();
+                    }
+                }
+                return;
+            }
+            terminal => {
+                if let Ok(mut guard) = state.device_flow.lock() {
+                    if let Some(f) = guard.as_mut() {
+                        f.status = terminal.to_string();
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn handle_agents_connect(state: &HubState, body: &Value) -> (u16, Value) {
+    let all_installed = body.get("allInstalled").and_then(Value::as_bool).unwrap_or(false);
+    let single_harness = body
+        .get("harness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let catalog = load_catalog(&state.data_dir);
+    let home = home_dir();
+    let targets: Vec<String> = if all_installed {
+        discover_local_agents(&home, &catalog.harnesses)
+            .into_iter()
+            .filter(|a| a.installed)
+            .map(|a| a.harness)
+            .collect()
+    } else if let Some(h) = single_harness {
+        vec![h.to_string()]
+    } else {
+        return (400, json!({ "error": "Provide harness or allInstalled." }));
+    };
+
+    let mut cred = state.credentials.load().ok().flatten();
+    let session_info = cred
+        .as_ref()
+        .and_then(|c| c.companion_session.clone().map(|s| (s, c.workspace_id)));
+    let device = computer_name();
+    let hook_bin = current_engramd_bin();
+
+    let mut results: Vec<Value> = Vec::new();
+    for h in targets {
+        let Some(entry) = find_catalog_entry(&catalog.harnesses, &h) else {
+            return (400, json!({ "error": format!("Unsupported harness '{h}'") }));
+        };
+        if let (Some(c), Some((sess, ws_id))) = (cred.as_mut(), session_info.as_ref()) {
+            ensure_harness_token(c, sess, *ws_id, &entry.harness, &entry.label, &device, state);
+            let _ = ensure_runtime_approval_paired(c, sess, *ws_id, &entry.harness, &device, state, false);
+        }
+        let url = hub_mcp_url_for(state, &entry.harness);
+        match patch_harness_with_entry(&home, entry, &url, hook_bin.as_deref(), true) {
+            Ok(plan) => results.push(json!(plan)),
+            Err(err) => return (500, json!({ "error": err })),
+        }
+    }
+
+    (200, json!({ "ok": true, "patched": results }))
+}
+
+fn handle_agents_disconnect(state: &HubState, body: &Value) -> (u16, Value) {
+    let Some(harness) = body
+        .get("harness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (400, json!({ "error": "Provide harness." }));
+    };
+    let catalog = load_catalog(&state.data_dir);
+    let Some(entry) = find_catalog_entry(&catalog.harnesses, harness) else {
+        return (400, json!({ "error": format!("Unsupported harness '{harness}'") }));
+    };
+    let home = home_dir();
+    let plan = match unpatch_harness_with_entry(&home, entry, true) {
+        Ok(p) => p,
+        Err(err) => return (500, json!({ "error": err })),
+    };
+
+    let revoke = body.get("revokeToken").and_then(Value::as_bool).unwrap_or(true);
+    if revoke {
+        if let Ok(Some(mut cred)) = state.credentials.load() {
+            revoke_runtime_approval_if_paired(&mut cred, &entry.harness, state);
+            if let Some(old_token) = cred.harness_tokens.remove(&entry.harness) {
+                let _ = retire_token(&cred.host, &old_token);
+                cred.updated_at_ms = now_ms() as u64;
+                if cred.token == old_token {
+                    cred.token = cred.harness_tokens.values().next().cloned().unwrap_or_default();
+                }
+                let _ = state.credentials.save(&cred);
+            }
+        }
+    }
+    let _ = state.store.clear_cache();
+    (200, json!({ "ok": true, "unpatched": plan }))
+}
+
+fn handle_permissions_scope(state: &HubState, body: &Value) -> (u16, Value) {
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return (401, json!({ "error": "Sign in first to manage permissions." }));
+    };
+    let Some(ref session) = cred.companion_session else {
+        return (401, json!({ "error": "Companion session missing; link Mac in menu bar." }));
+    };
+    let Some(conn_id) = body.get("connectionId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return (400, json!({ "error": "connectionId is required." }));
+    };
+    let access_mode = body
+        .get("accessMode")
+        .and_then(Value::as_str)
+        .unwrap_or("read_write");
+    let spheres = body.get("spheres").cloned().unwrap_or_else(|| json!(["all"]));
+
+    let encoded_id = encode_uri_component(conn_id);
+    let scope_payload = json!({
+        "accessMode": access_mode,
+        "spheres": spheres,
+    });
+    match console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "PATCH",
+        &format!("/api/interop/connections/{encoded_id}/scopes"),
+        Some(&scope_payload),
+    ) {
+        Ok(resp) if resp.status < 300 => {
+            if let Some(token_name) = body.get("tokenName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let can_write = access_mode != "read";
+                let _ = console_request(
+                    &cred.host,
+                    session,
+                    cred.workspace_id,
+                    "POST",
+                    "/api/tokens/write",
+                    Some(&json!({ "name": token_name, "canWrite": can_write })),
+                );
+            }
+            let _ = state.store.clear_cache();
+            (200, resp.body)
+        }
+        Ok(resp) => (resp.status, resp.body),
+        Err(e) => (502, json!({ "error": e })),
+    }
+}
+
+fn handle_policies_compile(state: &HubState, body: &Value) -> (u16, Value) {
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return (401, json!({ "error": "Sign in first to compile rules." }));
+    };
+    let Some(ref session) = cred.companion_session else {
+        return (401, json!({ "error": "Companion session missing." }));
+    };
+    match console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "POST",
+        "/api/spheres/policies/compile",
+        Some(body),
+    ) {
+        Ok(resp) => (resp.status, resp.body),
+        Err(e) => (502, json!({ "error": e })),
+    }
+}
+
+fn handle_policies_save(state: &HubState, body: &Value) -> (u16, Value) {
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return (401, json!({ "error": "Sign in first to save rules." }));
+    };
+    let Some(ref session) = cred.companion_session else {
+        return (401, json!({ "error": "Companion session missing." }));
+    };
+    match console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "POST",
+        "/api/spheres/policies",
+        Some(body),
+    ) {
+        Ok(resp) => {
+            if resp.status < 300 {
+                let _ = state.store.clear_cache();
+            }
+            (resp.status, resp.body)
+        }
+        Err(e) => (502, json!({ "error": e })),
+    }
+}
+
+fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() || !matches!(decision, "approve" | "reject" | "deny") {
+        return (400, json!({ "error": "Invalid approval decision." }));
+    }
+
+    if matches!(kind, "permission" | "attention") {
+        let digest = body.get("operationDigest").and_then(Value::as_str);
+        let steering_note = body.get("steeringNote").and_then(Value::as_str);
+        let remember_rule = body
+            .get("rememberRule")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return resolve_local_or_cloud_permission(
+            state,
+            id,
+            decision,
+            digest,
+            steering_note,
+            remember_rule,
+        );
+    }
+
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return (401, json!({ "error": "Sign in first to resolve items." }));
+    };
+    let Some(ref session) = cred.companion_session else {
+        return (401, json!({ "error": "Companion session missing." }));
+    };
+
+    match kind {
+        "quarantine" => {
+            let action = if decision == "approve" { "approve" } else { "reject" };
+            let mut payload = json!({ "action": action });
+            if let Some(sp) = body.get("targetSphere").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                payload["targetSphere"] = json!(sp);
+            }
+            match console_request(
+                &cred.host,
+                session,
+                cred.workspace_id,
+                "POST",
+                &format!("/api/spheres/quarantine/{id}/resolve"),
+                Some(&payload),
+            ) {
+                Ok(resp) => (resp.status, resp.body),
+                Err(e) => (502, json!({ "error": e })),
+            }
+        }
+        "review" => {
+            let act = if decision == "approve" { "approve" } else { "reject" };
+            let id_num: i64 = match id.parse() {
+                Ok(n) => n,
+                Err(_) => return (400, json!({ "error": "Invalid review ID." })),
+            };
+            match console_request(
+                &cred.host,
+                session,
+                cred.workspace_id,
+                "POST",
+                &format!("/api/review/{act}"),
+                Some(&json!({ "id": id_num })),
+            ) {
+                Ok(resp) => (resp.status, resp.body),
+                Err(e) => (502, json!({ "error": e })),
+            }
+        }
+        _ => (400, json!({ "error": "Unsupported approval kind." })),
+    }
+}
+
+fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {
+    let Some(note) = body
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (400, json!({ "error": "Enter a steering message." }));
+    };
+    let runtime = body.get("runtime").and_then(Value::as_str);
+    let session_id = body.get("sessionId").and_then(Value::as_str);
+    let repo_key = body.get("repoKey").and_then(Value::as_str);
+    let project = body.get("project").and_then(Value::as_str);
+    let remember_rule = body
+        .get("rememberRule")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    match enqueue_steer_note(state, runtime, session_id, repo_key, project, note, remember_rule) {
+        Some(steer_id) => {
+            let state_ref = state;
+            let _ = state_ref.drain_wal(5);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "steerId": steer_id,
+                    "rememberRule": remember_rule,
+                }),
+            )
+        }
+        None => (400, json!({ "error": "Steering message was empty." })),
+    }
+}
+
+fn handle_set_remote_approvals_preference(state: &HubState, body: &Value) -> (u16, Value) {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let val = if enabled { "true" } else { "false" };
+    if let Err(e) = state.store.set_preference("remote_approvals_enabled", val) {
+        return (500, json!({ "error": e }));
+    }
+    (200, json!({ "ok": true, "remoteApprovalsEnabled": enabled }))
+}
+
+fn handle_set_terminal_preference(state: &HubState, body: &Value) -> (u16, Value) {
+    let raw = body
+        .get("terminal")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(raw.as_str(), "auto" | "ghostty" | "warp" | "iterm" | "terminal") {
+        return (400, json!({ "error": "Unsupported terminal preference." }));
+    }
+    if let Err(e) = state.store.set_preference("preferred_terminal", &raw) {
+        return (500, json!({ "error": e }));
+    }
+    (200, json!({ "ok": true, "preferredTerminal": raw }))
+}
+
+fn handle_set_autocapture_preference(state: &HubState, body: &Value) -> (u16, Value) {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let val = if enabled { "true" } else { "false" };
+    if let Err(e) = state.store.set_preference("auto_capture_commits", val) {
+        return (500, json!({ "error": e }));
+    }
+    (200, json!({ "ok": true, "autoCaptureCommits": enabled }))
+}
+
+fn handle_auth_unlink(state: &HubState) -> (u16, Value) {
+    if let Ok(Some(mut cred)) = state.credentials.load() {
+        cred.companion_session = None;
+        cred.updated_at_ms = now_ms() as u64;
+        if cred.token.is_empty() && cred.harness_tokens.is_empty() {
+            let _ = state.credentials.delete();
+        } else {
+            let _ = state.credentials.save(&cred);
+        }
+    }
+    if let Ok(mut guard) = state.device_flow.lock() {
+        *guard = None;
+    }
+    let _ = state.store.clear_cache();
+    (200, json!({ "ok": true, "unlinked": true }))
+}

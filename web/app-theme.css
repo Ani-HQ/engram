@@ -348,8 +348,8 @@ html[data-design-system] .ds-skeleton::after { display: none; }
   .app-bar .topbar-feedback, .app-bar .topbar-share, .app-bar .crumb-page, .app-bar .crumb-page-sep { display: none; }
   .ds-search-trigger { width: auto; } .ds-search-trigger > span, .ds-search-trigger > kbd { display: none; }
   .app-rail-backdrop[data-navigation-open='true'] { display: block; position: fixed; inset: var(--ds-topbar-height) 0 0; z-index: 24; background: rgb(0 0 0 / .48); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
-  .app-shell .ds-rail { width: min(280px, 85vw); transform: translateX(-100%); transition: transform var(--ds-duration-slow) var(--ds-ease-out); box-shadow: none; }
-  .app-shell .ds-rail[data-navigation-open='true'] { transform: none; box-shadow: 16px 0 48px rgb(0 0 0 / .5); }
+  .app-shell .ds-rail, .app-shell .ds-rail:is(:hover, :focus-within) { width: min(280px, 85vw); transform: translateX(-100%); visibility: hidden; pointer-events: none; transition: transform var(--ds-duration-slow) var(--ds-ease-out), visibility 0s linear var(--ds-duration-slow); box-shadow: none; }
+  .app-shell .ds-rail[data-navigation-open='true'], .app-shell .ds-rail[data-navigation-open='true']:is(:hover, :focus-within) { transform: none; visibility: visible; pointer-events: auto; transition: transform var(--ds-duration-slow) var(--ds-ease-out), visibility 0s; box-shadow: 16px 0 48px rgb(0 0 0 / .5); }
   .app-shell .ds-rail a > span, .app-shell .ds-rail button > span { opacity: 1; }
   .app-shell[data-shell='rail'] .main-column { margin-left: 0; }
   .app-shell[data-shell='rail'] .workspace { padding: var(--ds-space-6) var(--ds-space-4) var(--ds-space-12); }

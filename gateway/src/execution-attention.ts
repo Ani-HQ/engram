@@ -11,6 +11,22 @@ import {
   ExecutionAttentionError, MODES, canonicalOperation, digest, effectiveRequestStatus, hashSecret, iso, object, only, opaque,
   parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, text, transitionNative,
 } from "./execution-attention-model";
+import {
+  dispatchPushToReviewer,
+  listReviewerPushState,
+  removeReviewerPushSubscription,
+  saveReviewerPushSubscription,
+  type PushSendOptions,
+} from "./web-push";
+
+const PRODUCT_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  openclaw: "OpenClaw",
+  codex: "Codex",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI",
+  devin: "Devin",
+};
 
 export { ExecutionAttentionError } from "./execution-attention-model";
 const HEADERS = { "Cache-Control": "no-store" };
@@ -64,6 +80,7 @@ export function publicAttentionRequest(row: any, runtime: any, actor: TokenRecor
     operation: row.operation, operationDigest: row.operation_digest, scopeRedacted: !!row.scope_redacted,
     status: effectiveRequestStatus(row, now), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), expiresAt: iso(row.expires_at),
     decidedAt: iso(row.decided_at), decision: row.decision ?? null, decidedBy: row.decided_by_email ?? null,
+    steeringNote: row.steering_note ?? null, rememberRule: !!row.remember_rule,
     canDecide: !unavailable, decisionUnavailableReason: unavailable,
     source: row.kind === "permission" ? "native" : "reported", lastConfirmedAt: iso(runtime.last_seen_at),
   };
@@ -141,9 +158,12 @@ export async function getExecutionRequest(token: TokenRecord, value: string, db:
 }
 export async function decideExecutionRequest(token: TokenRecord, value: string, raw: unknown, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor); requestId(value);
-  const input = object(raw); only(input, ["choice", "operationDigest"]);
+  const input = object(raw); only(input, ["choice", "operationDigest", "steeringNote", "rememberRule"]);
   if (!["approve", "deny"].includes(input.choice)) throw new ExecutionAttentionError("choice must be approve or deny");
   const boundDigest = digest(input.operationDigest);
+  const steeringNote = text(input.steeringNote, "steeringNote", 1000);
+  if (input.rememberRule !== undefined && typeof input.rememberRule !== "boolean") throw new ExecutionAttentionError("rememberRule must be a boolean");
+  const rememberRule = Boolean(input.rememberRule && steeringNote);
   await db.begin(async tx => {
     const member = await reviewerMembership(actor, tx as unknown as postgres.Sql, true);
     const row = (await tx`SELECT * FROM execution_requests WHERE org_id = ${actor.orgId} AND id = ${value} FOR UPDATE`)[0];
@@ -152,15 +172,53 @@ export async function decideExecutionRequest(token: TokenRecord, value: string, 
     if (!runtime || runtime.reviewer_email !== actor.email || String(runtime.reviewer_member_id) !== String(member.id)) throw new ExecutionAttentionError("Only the paired native reviewer can decide", 403, "reviewer_required");
     if (boundDigest !== row.operation_digest) throw new ExecutionAttentionError("The action scope changed. Review the current request.", 409, "scope_mismatch");
     if (row.decision) {
-      if (row.decision === input.choice && row.decided_by_email === actor.email) return;
+      if (row.decision === input.choice && row.decided_by_email === actor.email && (row.steering_note ?? null) === steeringNote) return;
       throw new ExecutionAttentionError("This request was already decided", 409, "already_decided");
     }
     const unavailable = reviewUnavailable(row, runtime, actor);
     if (unavailable) throw new ExecutionAttentionError(unavailable, 409, "decision_unavailable");
-    await tx`UPDATE execution_requests SET decision = ${input.choice}, decision_id = ${id("edc")}, decided_by_email = ${actor.email!}, decided_at = clock_timestamp(), status = 'decision_queued', updated_at = clock_timestamp() WHERE id = ${value} AND org_id = ${actor.orgId}`;
-    await event(tx as unknown as postgres.Sql, row, "decision_queued", input.choice === "approve" ? "Approval saved; waiting for the native agent." : "Denial saved; waiting for the native agent.", actor.email!);
+    await tx`UPDATE execution_requests SET decision = ${input.choice}, decision_id = ${id("edc")}, steering_note = ${steeringNote}, remember_rule = ${rememberRule}, decided_by_email = ${actor.email!}, decided_at = clock_timestamp(), status = 'decision_queued', updated_at = clock_timestamp() WHERE id = ${value} AND org_id = ${actor.orgId}`;
+    const detail = input.choice === "approve"
+      ? (steeringNote ? `Approval saved with steering note: ${steeringNote}` : "Approval saved; waiting for the native agent.")
+      : (steeringNote ? `Denial saved with steering instruction: ${steeringNote}` : "Denial saved; waiting for the native agent.");
+    await event(tx as unknown as postgres.Sql, row, "decision_queued", detail, actor.email!);
   });
   return getExecutionRequest(actor, value, db);
+}
+export async function listAttentionPushState(token: TokenRecord, db: postgres.Sql = sql) {
+  const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
+  return listReviewerPushState(actor.orgId, actor.email!, db);
+}
+export async function subscribeAttentionPush(token: TokenRecord, raw: unknown, db: postgres.Sql = sql, options: { allowLoopbackForTest?: boolean } = {}) {
+  const actor = requirePerson(token); checkWorkspace(actor);
+  const member = await reviewerMembership(actor, db);
+  return saveReviewerPushSubscription(actor.orgId, actor.email!, member.id, raw, db, options);
+}
+export async function unsubscribeAttentionPush(token: TokenRecord, raw: unknown, db: postgres.Sql = sql, options: { allowLoopbackForTest?: boolean } = {}) {
+  const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
+  return removeReviewerPushSubscription(actor.orgId, actor.email!, raw, db, options);
+}
+export async function sendTestAttentionPush(token: TokenRecord, db: postgres.Sql = sql, options: PushSendOptions = {}) {
+  const actor = requirePerson(token); checkWorkspace(actor);
+  const member = await reviewerMembership(actor, db);
+  const delivery = await dispatchPushToReviewer(
+    actor.orgId,
+    actor.email!,
+    member.id,
+    {
+      kind: "attention_test",
+      title: "Engram push alerts active",
+      body: "Permission prompts from your paired agents will notify this device.",
+      tag: `engram-push-test-${actor.orgId}`,
+      url: "/app#inbox",
+    },
+    db,
+    options,
+  );
+  if (delivery.sent === 0 && delivery.removed === 0 && delivery.failed === 0) {
+    throw new ExecutionAttentionError("Enable push alerts on a device before sending a test notification.", 409, "no_push_subscriptions");
+  }
+  return delivery;
 }
 export async function revokeExecutionRuntime(token: TokenRecord, value: string, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor); runtimeId(value);
@@ -191,7 +249,7 @@ async function heartbeat(runtime: any, raw: unknown, db: postgres.Sql) {
   await db`UPDATE execution_runtimes SET last_seen_at = clock_timestamp(), capable = ${input.capable}, version = ${version} WHERE id = ${runtime.id} AND org_id = ${runtime.org_id} AND revoked_at IS NULL`;
   return { accepted: true, serverNow: new Date().toISOString() };
 }
-async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql) {
+async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql, pushOptions: PushSendOptions = {}) {
   const input = parseNativeRequest(raw);
   if (input.taskId) {
     const actor = normalizeToken({ name: runtime.id, orgId: Number(runtime.org_id), role: "agent", canWrite: false });
@@ -208,7 +266,7 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     });
   }
   if (!runtime.capable) throw new ExecutionAttentionError("Verify the native approval adapter before publishing requests", 409, "capability_unverified");
-  return db.begin(async tx => {
+  const result = await db.begin(async tx => {
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${canonicalOperation([runtime.id, input.sessionId, input.nativeRequestId])}, 0))`;
     const previous = (await tx`SELECT * FROM execution_requests WHERE org_id = ${runtime.org_id} AND runtime_id = ${runtime.id} AND session_id = ${input.sessionId} AND native_request_id = ${input.nativeRequestId}`)[0];
     if (previous) {
@@ -221,6 +279,28 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id}`;
     return { requestId: request.id, status: request.status, duplicate: false };
   });
+  if (!result.duplicate && input.kind === "permission") {
+    const label = PRODUCT_LABELS[runtime.product] || runtime.product;
+    const cmdText = typeof input.operation?.command === "string" && input.operation.command.trim()
+      ? `${input.title}: ${input.operation.command.trim()}`
+      : input.summary || input.title;
+    await dispatchPushToReviewer(
+      Number(runtime.org_id),
+      String(runtime.reviewer_email),
+      runtime.reviewer_member_id,
+      {
+        kind: "attention_permission",
+        requestId: result.requestId,
+        title: `${label} needs permission${input.project ? ` · ${input.project}` : ""}`,
+        body: input.scopeRedacted ? "Sensitive prompt — review in your native agent window." : cmdText,
+        tag: `engram-req-${result.requestId}`,
+        url: `/app#inbox?request=${encodeURIComponent(result.requestId)}`,
+      },
+      db,
+      pushOptions,
+    ).catch(() => null);
+  }
+  return result;
 }
 async function nativeRequest(runtime: any, native: string, sessionId: string, db: postgres.Sql, lock = false) {
   opaque(native, "nativeRequestId"); opaque(sessionId, "sessionId");
@@ -245,7 +325,83 @@ async function pollNativeDecision(runtime: any, native: string, params: URLSearc
     if (!fresh.capable) throw new ExecutionAttentionError("Native capability is unavailable", 409);
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${fresh.id} AND org_id = ${fresh.org_id}`;
     const status = effectiveRequestStatus(row);
-    return { requestId: row.id, status, decision: row.decision && ["decision_queued", "decision_returned", "acknowledged"].includes(status) ? { id: row.decision_id, choice: row.decision, operationDigest: row.operation_digest, sessionId: row.session_id, nativeRequestId: row.native_request_id } : null };
+    return {
+      requestId: row.id,
+      status,
+      decision: row.decision && ["decision_queued", "decision_returned", "acknowledged"].includes(status)
+        ? {
+            id: row.decision_id,
+            choice: row.decision,
+            operationDigest: row.operation_digest,
+            sessionId: row.session_id,
+            nativeRequestId: row.native_request_id,
+            ...(row.steering_note ? { steeringNote: row.steering_note } : {}),
+            ...(row.remember_rule ? { rememberRule: true } : {}),
+          }
+        : null,
+    };
+  });
+}
+export async function queueRuntimeSteer(token: TokenRecord, value: string, raw: unknown, db: postgres.Sql = sql) {
+  const actor = requirePerson(token); checkWorkspace(actor); runtimeId(value);
+  const input = object(raw); only(input, ["note", "sessionId", "project", "rememberRule"]);
+  const note = text(input.note, "note", 1000, true)!;
+  const sessionId = input.sessionId == null || input.sessionId === "" ? null : opaque(input.sessionId, "sessionId");
+  const project = text(input.project, "project", 160);
+  if (input.rememberRule !== undefined && typeof input.rememberRule !== "boolean") throw new ExecutionAttentionError("rememberRule must be a boolean");
+  const rememberRule = Boolean(input.rememberRule);
+  const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+  return db.begin(async tx => {
+    const member = await reviewerMembership(actor, tx as unknown as postgres.Sql, true);
+    const runtime = (await tx`SELECT * FROM execution_runtimes WHERE org_id = ${actor.orgId} AND id = ${value} FOR UPDATE`)[0];
+    if (!runtime) throw new ExecutionAttentionError("Runtime not found", 404);
+    if (runtime.reviewer_email !== actor.email || String(runtime.reviewer_member_id) !== String(member.id)) throw new ExecutionAttentionError("Only the paired native reviewer can steer this runtime", 403, "reviewer_required");
+    if (!runtimeLive(runtime)) throw new ExecutionAttentionError("The paired runtime is not reporting a live channel", 409, "runtime_offline");
+    const pending = await tx`SELECT count(*)::int AS n FROM execution_steers WHERE org_id = ${actor.orgId} AND runtime_id = ${value} AND status = 'queued' AND expires_at > now()`;
+    if (Number(pending[0]?.n) >= 20) throw new ExecutionAttentionError("Wait for queued steering notes to deliver before sending more", 409, "steer_queue_full");
+    const row = (await tx`INSERT INTO execution_steers (id, org_id, runtime_id, session_id, project, note, remember_rule, created_by_email, expires_at)
+      VALUES (${id("est")}, ${actor.orgId}, ${value}, ${sessionId}, ${project}, ${note}, ${rememberRule}, ${actor.email!}, ${expiresAt}) RETURNING *`)[0];
+    return {
+      steer: {
+        id: row.id,
+        runtimeId: row.runtime_id,
+        sessionId: row.session_id ?? null,
+        project: row.project ?? null,
+        note: row.note,
+        rememberRule: !!row.remember_rule,
+        status: row.status,
+        createdAt: iso(row.created_at),
+        expiresAt: iso(row.expires_at),
+      },
+    };
+  });
+}
+async function claimRuntimeSteers(runtime: any, db: postgres.Sql) {
+  return db.begin(async tx => {
+    const fresh = (await tx`SELECT r.* FROM execution_runtimes r
+      JOIN org_members m ON m.id = r.reviewer_member_id AND m.org_id = r.org_id AND m.email = r.reviewer_email
+      WHERE r.id = ${runtime.id} AND r.org_id = ${runtime.org_id} AND r.secret_hash = ${runtime.secret_hash}
+        AND r.revoked_at IS NULL AND m.role IN ('owner','member') FOR UPDATE OF r FOR KEY SHARE OF m`)[0];
+    if (!fresh) throw new ExecutionAttentionError("The runtime was revoked before delivery", 401, "runtime_revoked");
+    if (!fresh.capable) throw new ExecutionAttentionError("Native capability is unavailable", 409);
+    await tx`UPDATE execution_steers SET status = 'expired' WHERE org_id = ${fresh.org_id} AND runtime_id = ${fresh.id} AND status = 'queued' AND expires_at <= now()`;
+    const rows = await tx`SELECT * FROM execution_steers WHERE org_id = ${fresh.org_id} AND runtime_id = ${fresh.id} AND status = 'queued' AND expires_at > now() ORDER BY created_at ASC, id ASC LIMIT 10 FOR UPDATE`;
+    if (rows.length > 0) {
+      const ids = rows.map(r => r.id);
+      await tx`UPDATE execution_steers SET status = 'delivered', delivered_at = clock_timestamp() WHERE org_id = ${fresh.org_id} AND id IN ${tx(ids)}`;
+    }
+    await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${fresh.id} AND org_id = ${fresh.org_id}`;
+    return {
+      steers: rows.map(r => ({
+        id: r.id,
+        sessionId: r.session_id ?? null,
+        project: r.project ?? null,
+        note: r.note,
+        rememberRule: !!r.remember_rule,
+        createdBy: r.created_by_email,
+        createdAt: iso(r.created_at),
+      })),
+    };
   });
 }
 async function acknowledgeNative(runtime: any, native: string, raw: unknown, db: postgres.Sql) {
@@ -273,12 +429,24 @@ export async function handleAttentionApi(req: Request, token: TokenRecord, db: p
     requirePerson(token);
     if (req.method !== "GET" && req.headers.get("x-engram-workspace") !== String(token.orgId)) throw new ExecutionAttentionError("Pin the selected workspace before deciding or pairing a runtime.", 409, "workspace_pin_required");
     const path = new URL(req.url).pathname, params = new URL(req.url).searchParams;
+    if (path === "/api/attention/push") {
+      if (req.method === "GET") return json(await listAttentionPushState(token, db));
+      if (req.method === "POST") return json(await subscribeAttentionPush(token, await body(req), db), 201);
+    }
+    if (path === "/api/attention/push/unsubscribe" && req.method === "POST") {
+      return json(await unsubscribeAttentionPush(token, await body(req), db));
+    }
+    if (path === "/api/attention/push/test" && req.method === "POST") {
+      return json(await sendTestAttentionPush(token, db));
+    }
     if (path === "/api/attention/runtimes") {
       if (req.method === "GET") return json(await listExecutionRuntimes(token, db));
       if (req.method === "POST") return json(await createRuntimePairing(token, await body(req), db), 201);
     }
     const revoke = path.match(/^\/api\/attention\/runtimes\/(ert_[a-f0-9]{32})\/revoke$/);
     if (revoke && req.method === "POST") return json(await revokeExecutionRuntime(token, revoke[1], db));
+    const steer = path.match(/^\/api\/attention\/runtimes\/(ert_[a-f0-9]{32})\/steer$/);
+    if (steer && req.method === "POST") return json(await queueRuntimeSteer(token, steer[1], await body(req), db), 201);
     if (path === "/api/attention" && req.method === "GET") return json(await listExecutionRequests(token, params, db));
     const detail = path.match(/^\/api\/attention\/((?:ear_[a-f0-9]{32}|erp_[a-f0-9]{32}_[a-f0-9]{32}_[bqf]_[a-f0-9-]+))(\/decision)?$/);
     if (detail && !detail[2] && req.method === "GET") return json(await getExecutionRequest(token, detail[1], db));
@@ -286,13 +454,14 @@ export async function handleAttentionApi(req: Request, token: TokenRecord, db: p
     return json({ error: "not found" }, 404);
   } catch (error) { return executionError(error); }
 }
-export async function handleExecutionRuntimeApi(req: Request, db: postgres.Sql = sql): Promise<Response> {
+export async function handleExecutionRuntimeApi(req: Request, db: postgres.Sql = sql, pushOptions: PushSendOptions = {}): Promise<Response> {
   try {
     const url = new URL(req.url);
     if (url.pathname === "/api/execution-runtime/pair" && req.method === "POST") return json(await exchangePairing(await body(req), db), 201);
     const runtime = await runtimeForSecret(req, db);
     if (url.pathname === "/api/execution-runtime/heartbeat" && req.method === "POST") return json(await heartbeat(runtime, await body(req), db));
-    if (url.pathname === "/api/execution-runtime/requests" && req.method === "POST") return json(await publishNativeRequest(runtime, await body(req), db), 201);
+    if (url.pathname === "/api/execution-runtime/steers/claim" && req.method === "POST") return json(await claimRuntimeSteers(runtime, db));
+    if (url.pathname === "/api/execution-runtime/requests" && req.method === "POST") return json(await publishNativeRequest(runtime, await body(req), db, pushOptions), 201);
     const path = url.pathname.match(/^\/api\/execution-runtime\/requests\/([^/]+)\/(decision|ack)$/);
     if (path) {
       let native: string; try { native = decodeURIComponent(path[1]); } catch { throw new ExecutionAttentionError("Invalid request ID"); }

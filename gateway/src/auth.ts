@@ -4,6 +4,7 @@ import type postgres from "postgres";
 import { sql } from "./db";
 import { sha256 } from "./hash";
 import { parseReportedSource } from "./agent-source";
+import { loadConnectionScope } from "./connection-scopes";
 import { authenticateJwt, canonicalResource, isJwt, resourceHost } from "./oauth";
 import { findMemberByEmail, normalizeEmail } from "./orgs";
 import { normalizeToken, type ActorRole, type TokenRecord } from "./policies";
@@ -56,7 +57,7 @@ function validOrgId(value: unknown): value is number {
 async function lookupToken(hash: string, db: postgres.Sql): Promise<TokenRecord | null> {
   try {
     const rows = await db`
-      SELECT t.name, t.org_id, t.role, t.can_write, t.harness, t.source_label, t.issuer_kind, t.issued_by_email
+      SELECT t.id, t.name, t.org_id, t.role, t.can_write, t.harness, t.source_label, t.issuer_kind, t.issued_by_email
       FROM tokens t
       LEFT JOIN org_members m ON m.id = t.issued_by_member_id
         AND m.org_id = t.org_id AND m.email = t.issued_by_email
@@ -66,15 +67,22 @@ async function lookupToken(hash: string, db: postgres.Sql): Promise<TokenRecord 
     if (rows.length !== 1) return null;
     const orgId = Number(rows[0].org_id);
     if (!validOrgId(orgId)) return null;
+    const rawId = rows[0].id;
+    const tokenId = rawId !== undefined && rawId !== null ? Number(rawId) : NaN;
+    const connectionId = Number.isSafeInteger(tokenId) && tokenId > 0 ? `token:${tokenId}` : undefined;
+    const livePolicy = connectionId ? await loadConnectionScope(orgId, connectionId, db) : null;
     db`UPDATE tokens SET last_used_at = now() WHERE sha256_hash = ${hash} AND org_id = ${orgId} AND revoked_at IS NULL`.catch(() => {});
     return normalizeToken({
       name: String(rows[0].name),
       orgId,
       role: rows[0].role,
-      canWrite: rows[0].can_write !== false,
+      canWrite: (rows[0].can_write !== false) && (livePolicy?.accessMode !== "read"),
       kind: "token",
       issuedByEmail: rows[0].issuer_kind === "member" && rows[0].issued_by_email ? String(rows[0].issued_by_email) : null,
       homeOrgId: orgId,
+      ...(livePolicy ? { spheres: livePolicy.spheres } : {}),
+      ...(connectionId ? { connectionId } : {}),
+      ...(livePolicy?.label ? { connectionLabel: livePolicy.label } : {}),
       ...(rows[0].harness ? { source: { harness: String(rows[0].harness), label: rows[0].source_label ? String(rows[0].source_label) : null, kind: "registered" as const } } : {}),
     });
   } catch {

@@ -2,23 +2,339 @@ import AppKit
 import Foundation
 import SwiftUI
 
-struct DaemonStatus: Decodable {
+struct AdminOverview: Decodable {
     let ok: Bool
+    let daemon: DaemonInfo
+    let workspace: WorkspaceInfo?
+    let cloudError: String?
+    let deviceAuth: DeviceFlowInfo?
+    let localAgents: [LocalAgentEntry]
+    let cloudConnections: [CloudConnectionEntry]
+    let spheres: [SphereEntry]
+    let approvals: [ApprovalEntry]
+    let activeTasks: [HandoffTaskEntry]
+    let recentWorkspaces: [WorkspaceFolderEntry]
+    let terminals: [TerminalAppEntry]
+    let preferredTerminal: String
+    let autoCaptureCommits: Bool
+    let remoteApprovalsEnabled: Bool
+    let pairedRuntimesCount: Int
+    let activeSessions: [ActiveSessionEntry]
+    let pendingDrains: [PendingDrainEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, daemon, workspace, cloudError, deviceAuth
+        case localAgents, cloudConnections, spheres, approvals
+        case activeTasks, recentWorkspaces, terminals, preferredTerminal, autoCaptureCommits
+        case remoteApprovalsEnabled, pairedRuntimesCount
+        case activeSessions, pendingDrains
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        daemon = try c.decode(DaemonInfo.self, forKey: .daemon)
+        workspace = try c.decodeIfPresent(WorkspaceInfo.self, forKey: .workspace)
+        cloudError = try c.decodeIfPresent(String.self, forKey: .cloudError)
+        deviceAuth = try c.decodeIfPresent(DeviceFlowInfo.self, forKey: .deviceAuth)
+        localAgents = try c.decodeIfPresent([LocalAgentEntry].self, forKey: .localAgents) ?? []
+        cloudConnections = try c.decodeIfPresent([CloudConnectionEntry].self, forKey: .cloudConnections) ?? []
+        spheres = try c.decodeIfPresent([SphereEntry].self, forKey: .spheres) ?? []
+        approvals = try c.decodeIfPresent([ApprovalEntry].self, forKey: .approvals) ?? []
+        activeTasks = try c.decodeIfPresent([HandoffTaskEntry].self, forKey: .activeTasks) ?? []
+        recentWorkspaces = try c.decodeIfPresent([WorkspaceFolderEntry].self, forKey: .recentWorkspaces) ?? []
+        terminals = try c.decodeIfPresent([TerminalAppEntry].self, forKey: .terminals) ?? []
+        preferredTerminal = try c.decodeIfPresent(String.self, forKey: .preferredTerminal) ?? "auto"
+        autoCaptureCommits = try c.decodeIfPresent(Bool.self, forKey: .autoCaptureCommits) ?? true
+        remoteApprovalsEnabled = try c.decodeIfPresent(Bool.self, forKey: .remoteApprovalsEnabled) ?? true
+        pairedRuntimesCount = try c.decodeIfPresent(Int.self, forKey: .pairedRuntimesCount) ?? 0
+        activeSessions = try c.decodeIfPresent([ActiveSessionEntry].self, forKey: .activeSessions) ?? []
+        pendingDrains = try c.decodeIfPresent([PendingDrainEntry].self, forKey: .pendingDrains) ?? []
+    }
+}
+
+struct DaemonInfo: Decodable {
     let version: String
     let pid: Int
     let backend: String
     let cloudConfigured: Bool
+    let companionLinked: Bool
     let host: String?
     let cacheEntries: Int
     let walPending: Int
     let walFailed: Int
+    let catalogVersion: Int
 }
 
-struct ToolEntry: Identifiable, Equatable {
-    let id: String
+struct WorkspaceInfo: Decodable {
+    let id: Int
     let name: String
-    let configPaths: [String]
-    var connected: Bool
+    let role: String?
+}
+
+struct DeviceFlowInfo: Decodable {
+    let host: String
+    let userCode: String
+    let verificationUriComplete: String
+    let connectAll: Bool
+    let status: String
+    let error: String?
+    let workspaceName: String?
+}
+
+struct LocalAgentEntry: Decodable, Identifiable, Equatable {
+    var id: String { harness }
+    let harness: String
+    let label: String
+    let category: String
+    let iconSymbol: String
+    let installed: Bool
+    let connected: Bool
+    let connectionMode: String
+    let configPath: String
+    let detectedVia: String?
+    let connectionId: String?
+    let tokenName: String?
+    let accessMode: String
+    let spheres: [String]
+    let canManageScope: Bool
+    let launchMode: String
+    let promptAutoInjected: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case harness, label, category, iconSymbol, installed, connected
+        case connectionMode, configPath, detectedVia, connectionId, tokenName
+        case accessMode, spheres, canManageScope, launchMode, promptAutoInjected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        harness = try c.decode(String.self, forKey: .harness)
+        label = try c.decode(String.self, forKey: .label)
+        category = try c.decode(String.self, forKey: .category)
+        iconSymbol = try c.decode(String.self, forKey: .iconSymbol)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        connected = try c.decode(Bool.self, forKey: .connected)
+        connectionMode = try c.decode(String.self, forKey: .connectionMode)
+        configPath = try c.decode(String.self, forKey: .configPath)
+        detectedVia = try c.decodeIfPresent(String.self, forKey: .detectedVia)
+        connectionId = try c.decodeIfPresent(String.self, forKey: .connectionId)
+        tokenName = try c.decodeIfPresent(String.self, forKey: .tokenName)
+        accessMode = try c.decodeIfPresent(String.self, forKey: .accessMode) ?? "read_write"
+        spheres = try c.decodeIfPresent([String].self, forKey: .spheres) ?? ["all"]
+        canManageScope = try c.decodeIfPresent(Bool.self, forKey: .canManageScope) ?? false
+        launchMode = try c.decodeIfPresent(String.self, forKey: .launchMode) ?? "clipboard_only"
+        promptAutoInjected = try c.decodeIfPresent(Bool.self, forKey: .promptAutoInjected) ?? false
+    }
+}
+
+struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
+    let id: String
+    let taskId: String?
+    let canvasId: String?
+    let title: String
+    let objective: String
+    let next: String
+    let project: String?
+    let repo: String?
+    let branch: String?
+    let sphere: String
+    let assignedTo: String?
+    let signals: [String]
+    let updatedAt: String
+    let suggestedCwd: String?
+    let activeAgent: String?
+}
+
+struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
+    var id: String { "\(repoKey):\(runtime)" }
+    let repoKey: String
+    let cwd: String
+    let runtime: String
+    let label: String
+    let sessionId: String?
+    let lastEvent: String
+    let lastSeenMs: Int64
+    let recentTools: [String]
+
+    var repoName: String {
+        let name = URL(fileURLWithPath: cwd).lastPathComponent
+        return name.isEmpty ? "workspace" : name
+    }
+}
+
+struct PendingDrainEntry: Decodable, Identifiable, Equatable {
+    let id: String
+    let repoKey: String
+    let cwd: String
+    let sourceRuntime: String
+    let sourceLabel: String
+    let targetHarness: String?
+    let targetLabel: String
+    let status: String
+    let promptInjected: Bool
+    let remainingSecs: Int
+    let capturedTaskId: String?
+    let resultMessage: String?
+    let resultPrompt: String?
+}
+
+struct WorkspaceFolderEntry: Decodable, Identifiable, Equatable {
+    var id: String { path }
+    let path: String
+    let label: String
+    let displayPath: String
+    let repo: String?
+    let branch: String?
+}
+
+struct TerminalAppEntry: Decodable, Identifiable, Equatable {
+    let id: String
+    let label: String
+    let appPath: String
+}
+
+struct HandoffLaunchResponse: Decodable {
+    let ok: Bool
+    let status: String?
+    let drainId: String?
+    let sourceLabel: String?
+    let taskId: String?
+    let canvasId: String?
+    let title: String?
+    let prompt: String
+    let cwd: String
+    let displayCwd: String
+    let launchMethod: String
+    let promptAutoInjected: Bool
+    let copiedToClipboard: Bool
+    let launchedApp: String?
+    let message: String
+}
+
+struct HandoffTarget: Identifiable, Equatable {
+    let id: String
+    let harness: String?
+    let label: String
+    let connectionId: String?
+    let tokenName: String?
+    let spheres: [String]
+    let canManageScope: Bool
+    let launchMode: String
+    let promptAutoInjected: Bool
+    let isLocal: Bool
+
+    var actionCaption: String {
+        if promptAutoInjected {
+            if launchMode == "ide_workspace" { return "Open folder & prefill" }
+            if launchMode == "web_prefill" { return "Open web chat & prefill" }
+            return "Open terminal & start"
+        }
+        switch launchMode {
+        case "terminal_cli": return "Open terminal + ⌘V"
+        case "ide_workspace": return "Open folder + ⌘V"
+        case "desktop_app": return "Open app + ⌘V"
+        case "web_prefill": return "Open web chat & prefill"
+        default: return "Copy prompt (⌘V)"
+        }
+    }
+}
+
+struct CloudConnectionEntry: Decodable, Identifiable, Equatable {
+    let id: String
+    let kind: String
+    let name: String
+    let displayName: String
+    let harness: String?
+    let accessMode: String
+    let spheres: [String]
+}
+
+struct SphereEntry: Decodable, Identifiable, Equatable {
+    var id: String { slug }
+    let slug: String
+    let label: String?
+    let sensitivity: String?
+}
+
+struct ApprovalEntry: Decodable, Identifiable, Equatable {
+    var id: String { "\(kind):\(rawId)" }
+    let kind: String
+    let rawId: String
+    let title: String
+    let subtitle: String
+    let targetSphere: String?
+    let harness: String?
+    let agentLabel: String?
+    let project: String?
+    let tool: String?
+    let command: String?
+    let cwd: String?
+    let operationDigest: String?
+
+    var isPermission: Bool {
+        kind == "permission" || kind == "attention"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case rawId = "id"
+        case title
+        case subtitle
+        case targetSphere
+        case harness
+        case agentLabel
+        case project
+        case tool
+        case command
+        case cwd
+        case operationDigest
+    }
+}
+
+struct CompiledRulePreview: Equatable {
+    let sourceNl: String
+    let backTranslation: String
+    let ir: [String: AnyCodableValue]
+    let toggles: [String: AnyCodableValue]
+}
+
+enum AnyCodableValue: Codable, Equatable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case array([AnyCodableValue])
+    case object([String: AnyCodableValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() { self = .null; return }
+        if let b = try? container.decode(Bool.self) { self = .bool(b); return }
+        if let n = try? container.decode(Double.self) { self = .number(n); return }
+        if let s = try? container.decode(String.self) { self = .string(s); return }
+        if let arr = try? container.decode([AnyCodableValue].self) { self = .array(arr); return }
+        if let obj = try? container.decode([String: AnyCodableValue].self) { self = .object(obj); return }
+        self = .null
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .number(let n): try container.encode(n)
+        case .bool(let b): try container.encode(b)
+        case .array(let a): try container.encode(a)
+        case .object(let o): try container.encode(o)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
+struct CompileRuleResponse: Decodable {
+    let ir: [String: AnyCodableValue]
+    let toggles: [String: AnyCodableValue]
+    let backTranslation: String
 }
 
 private enum Brand {
@@ -30,29 +346,51 @@ private enum Brand {
     static let accent = Color(red: 0.467, green: 0.851, blue: 0.678)      // #77D9AD
     static let accentInk = Color(red: 0.063, green: 0.149, blue: 0.106)   // #10261B
     static let warning = Color(red: 0.929, green: 0.776, blue: 0.525)     // #EDC686
+    static let danger = Color(red: 0.929, green: 0.463, blue: 0.463)      // #ED7676
     static let hairline = Color(red: 0.165, green: 0.192, blue: 0.184)    // #2A312F
 }
 
 @MainActor
 final class DaemonController: ObservableObject {
-    @Published var status: DaemonStatus?
+    @Published var overview: AdminOverview?
     @Published var lastMessage: String = "Checking local hub..."
     @Published var isBusy: Bool = false
-    @Published var patchingToolId: String?
-    @Published var tools: [ToolEntry] = []
+    @Published var busyHarness: String?
+    @Published var busyApprovalId: String?
+    @Published var selectedHostPreset: String = "https://engram.ani.computer"
+    @Published var ruleInput: String = ""
+    @Published var compiledRule: CompiledRulePreview?
+    @Published var isCompilingRule: Bool = false
+    @Published var ruleError: String?
+    @Published var showDelegateComposer: Bool = false
+    @Published var delegatePrompt: String = ""
+    @Published var delegateSphere: String = "work"
+    @Published var delegateCwd: String = ""
+    @Published var delegateTargetId: String = ""
+    @Published var taskSelectedFolders: [String: String] = [:]
+    @Published var customFolders: [WorkspaceFolderEntry] = []
+    @Published var isLaunchingHandoff: Bool = false
+    @Published var busyTaskId: String?
+    @Published var expandedSteerApprovalIds: Set<String> = []
+    @Published var approvalSteerNotes: [String: String] = [:]
+    @Published var approvalSaveRules: Set<String> = []
+    @Published var expandedSteerSessionIds: Set<String> = []
+    @Published var sessionSteerNotes: [String: String] = [:]
+    @Published var sessionSaveRules: Set<String> = []
+    @Published var busySessionSteerId: String?
 
     private var daemonProcess: Process?
     private var spawnedDaemon: Bool = false
     private var pollTimer: Timer?
+    private var tickCount: Int = 0
+    private var seenLaunchedDrainIds = Set<String>()
     private let port: Int = 41937
 
     init() {
-        scanTools()
         probeAndStartIfNeeded()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.refresh()
-                self?.scanTools()
+                self?.timerTick()
             }
         }
     }
@@ -62,6 +400,29 @@ final class DaemonController: ObservableObject {
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
             proc.terminate()
         }
+    }
+
+    private func timerTick() {
+        tickCount += 1
+        let pendingFlow = overview?.deviceAuth?.status == "pending"
+        let draining = overview?.pendingDrains.contains {
+            $0.status == "waiting_for_checkpoint" || $0.status == "launching"
+        } ?? false
+        let hasLiveActivity = !(overview?.approvals.isEmpty ?? true) || !(overview?.activeSessions.isEmpty ?? true)
+        if pendingFlow || draining || hasLiveActivity || tickCount % 2 == 0 {
+            refreshOverview()
+        }
+    }
+
+    private func hubToken() -> String? {
+        let dataDir: URL = {
+            if let explicit = ProcessInfo.processInfo.environment["ENGRAMD_DATA_DIR"], !explicit.isEmpty {
+                return URL(fileURLWithPath: explicit)
+            }
+            return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/engram")
+        }()
+        let tokenFile = dataDir.appendingPathComponent("hub.token")
+        return try? String(contentsOf: tokenFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func locateBinary(_ name: String) -> URL? {
@@ -79,21 +440,19 @@ final class DaemonController: ObservableObject {
     }
 
     func probeAndStartIfNeeded() {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/status") else { return }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return }
         var req = URLRequest(url: url, timeoutInterval: 1.0)
         req.httpMethod = "GET"
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             Task { @MainActor in
                 guard let self else { return }
-                if let data, let decoded = try? JSONDecoder().decode(DaemonStatus.self, from: data), decoded.ok {
-                    self.status = decoded
-                    self.lastMessage = decoded.cloudConfigured
-                        ? "Connected to \(decoded.host ?? "Engram Cloud")"
-                        : "Local hub ready"
+                let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data != nil
+                if ok {
+                    self.refreshOverview()
                 } else {
                     self.startDaemonIfNeeded()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        self.refresh()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                        self.refreshOverview()
                     }
                 }
             }
@@ -103,7 +462,7 @@ final class DaemonController: ObservableObject {
     func startDaemonIfNeeded() {
         if let proc = daemonProcess, proc.isRunning { return }
         guard let bin = locateBinary("engramd") else {
-            lastMessage = "engramd binary not found in app bundle or ~/.local/bin"
+            lastMessage = "engramd binary not found in bundle or ~/.local/bin"
             return
         }
         let proc = Process()
@@ -121,24 +480,278 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    func refresh() {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/status") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 1.5)
-        req.httpMethod = "GET"
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
+    private func sendAdmin(
+        method: String,
+        path: String,
+        body: [String: Any]? = nil,
+        completion: @escaping @Sendable (Int, Data?, Error?) -> Void
+    ) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return }
+        guard let token = hubToken(), !token.isEmpty else {
+            Task { @MainActor in
+                self.lastMessage = "Waiting for ~/.local/share/engram/hub.token"
+            }
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: path.hasPrefix("/admin/handoffs/") ? 18.0 : 8.0)
+        req.httpMethod = method
+        req.setValue(token, forHTTPHeaderField: "X-Engram-Hub-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        URLSession.shared.dataTask(with: req) { data, resp, error in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            completion(code, data, error)
+        }.resume()
+    }
+
+    func refreshOverview() {
+        sendAdmin(method: "GET", path: "/admin/overview") { [weak self] code, data, error in
             Task { @MainActor in
                 guard let self else { return }
-                if let data, let decoded = try? JSONDecoder().decode(DaemonStatus.self, from: data) {
-                    self.status = decoded
-                    self.lastMessage = decoded.cloudConfigured
-                        ? "Connected to \(decoded.host ?? "Engram Cloud")"
-                        : "Local hub ready (sign in to sync)"
+                if code == 200, let data, let decoded = try? JSONDecoder().decode(AdminOverview.self, from: data) {
+                    self.overview = decoded
+                    for d in decoded.pendingDrains where d.status == "launched" {
+                        if !self.seenLaunchedDrainIds.contains(d.id) {
+                            self.seenLaunchedDrainIds.insert(d.id)
+                            if let p = d.resultPrompt, !p.isEmpty {
+                                self.copyToPasteboard(p)
+                            }
+                            if let msg = d.resultMessage, !msg.isEmpty {
+                                self.lastMessage = msg
+                            }
+                        }
+                    }
+                    if let h = decoded.daemon.host, !h.isEmpty {
+                        self.selectedHostPreset = h
+                    }
+                    if decoded.daemon.companionLinked {
+                        let wsName = decoded.workspace?.name ?? "Engram Workspace"
+                        self.lastMessage = "\(wsName) · Live"
+                    } else if decoded.deviceAuth?.status == "pending" {
+                        self.lastMessage = "Waiting for browser approval (\(decoded.deviceAuth?.userCode ?? ""))"
+                    } else if decoded.daemon.cloudConfigured {
+                        self.lastMessage = "Link Mac for permissions & Spheres"
+                    } else {
+                        self.lastMessage = "Sign in to sync your workspace"
+                    }
                 } else if let error {
-                    self.status = nil
+                    self.overview = nil
                     self.lastMessage = "Hub offline: \(error.localizedDescription)"
                 }
             }
-        }.resume()
+        }
+    }
+
+    func startDeviceSignIn(host: String, connectAll: Bool = true) {
+        isBusy = true
+        lastMessage = "Starting browser sign-in..."
+        sendAdmin(method: "POST", path: "/admin/device/start", body: [
+            "host": host,
+            "connectAll": connectAll,
+        ]) { [weak self] code, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isBusy = false
+                if code == 200,
+                   let data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let flow = json["deviceAuth"] as? [String: Any],
+                   let uriStr = flow["verificationUriComplete"] as? String,
+                   let uri = URL(string: uriStr) {
+                    NSWorkspace.shared.open(uri)
+                    self.refreshOverview()
+                } else {
+                    self.lastMessage = "Could not start sign-in (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func connectAgent(_ harness: String) {
+        busyHarness = harness
+        sendAdmin(method: "POST", path: "/admin/agents/connect", body: ["harness": harness]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.busyHarness = nil
+                self.lastMessage = code == 200 ? "Connected \(harness)" : "Could not connect \(harness)"
+                self.refreshOverview()
+            }
+        }
+    }
+
+    func connectAllInstalled() {
+        isBusy = true
+        sendAdmin(method: "POST", path: "/admin/agents/connect", body: ["allInstalled": true]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isBusy = false
+                self.lastMessage = code == 200 ? "Connected detected agents" : "Failed connecting agents"
+                self.refreshOverview()
+            }
+        }
+    }
+
+    func disconnectAgent(_ harness: String) {
+        busyHarness = harness
+        sendAdmin(method: "POST", path: "/admin/agents/disconnect", body: ["harness": harness, "revokeToken": true]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.busyHarness = nil
+                self.lastMessage = code == 200 ? "Disconnected \(harness)" : "Could not disconnect \(harness)"
+                self.refreshOverview()
+            }
+        }
+    }
+
+    func updateScope(connectionId: String, tokenName: String?, accessMode: String, spheres: [String]) {
+        var payload: [String: Any] = [
+            "connectionId": connectionId,
+            "accessMode": accessMode,
+            "spheres": spheres,
+        ]
+        if let tokenName, !tokenName.isEmpty {
+            payload["tokenName"] = tokenName
+        }
+        sendAdmin(method: "POST", path: "/admin/permissions/scope", body: payload) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if code == 200 {
+                    self.lastMessage = "Permissions updated"
+                    self.refreshOverview()
+                } else {
+                    self.lastMessage = "Could not save permissions (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func previewRule() {
+        let nl = ruleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nl.isEmpty else { return }
+        isCompilingRule = true
+        ruleError = nil
+        sendAdmin(method: "POST", path: "/admin/policies/compile", body: ["nl": nl]) { [weak self] code, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isCompilingRule = false
+                if code == 200, let data, let decoded = try? JSONDecoder().decode(CompileRuleResponse.self, from: data) {
+                    self.compiledRule = CompiledRulePreview(
+                        sourceNl: nl,
+                        backTranslation: decoded.backTranslation,
+                        ir: decoded.ir,
+                        toggles: decoded.toggles
+                    )
+                } else if let data,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let err = obj["error"] as? String {
+                    self.ruleError = err
+                } else {
+                    self.ruleError = "Could not compile rule."
+                }
+            }
+        }
+    }
+
+    func saveCompiledRule() {
+        guard let rule = compiledRule else { return }
+        isCompilingRule = true
+        let irData = try? JSONEncoder().encode(rule.ir)
+        let togglesData = try? JSONEncoder().encode(rule.toggles)
+        let irObj = irData.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+        let togglesObj = togglesData.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+        let payload: [String: Any] = [
+            "sourceNl": rule.sourceNl,
+            "ir": irObj,
+            "toggles": togglesObj,
+            "backTranslation": rule.backTranslation,
+            "confirmed": true,
+            "enabled": true,
+        ]
+        sendAdmin(method: "POST", path: "/admin/policies/save", body: payload) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isCompilingRule = false
+                if code < 300 {
+                    self.compiledRule = nil
+                    self.ruleInput = ""
+                    self.lastMessage = "Scoping rule enabled"
+                    self.refreshOverview()
+                } else {
+                    self.ruleError = "Could not enable rule (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func resolveApproval(_ item: ApprovalEntry, decision: String) {
+        busyApprovalId = item.id
+        var payload: [String: Any] = [
+            "kind": item.kind,
+            "id": item.rawId,
+            "decision": decision,
+        ]
+        if let target = item.targetSphere, !target.isEmpty {
+            payload["targetSphere"] = target
+        }
+        if let digest = item.operationDigest, !digest.isEmpty {
+            payload["operationDigest"] = digest
+        }
+        let steer = (approvalSteerNotes[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !steer.isEmpty {
+            payload["steeringNote"] = steer
+            if approvalSaveRules.contains(item.id) {
+                payload["rememberRule"] = true
+            }
+        }
+        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.busyApprovalId = nil
+                if code < 300 {
+                    self.approvalSteerNotes.removeValue(forKey: item.id)
+                    self.approvalSaveRules.remove(item.id)
+                    self.expandedSteerApprovalIds.remove(item.id)
+                    self.lastMessage = !steer.isEmpty ? "Decision + steering sent" : "Decision saved"
+                } else {
+                    self.lastMessage = "Could not apply decision"
+                }
+                self.refreshOverview()
+            }
+        }
+    }
+
+    func steerActiveSession(_ session: ActiveSessionEntry) {
+        let note = (sessionSteerNotes[session.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return }
+        busySessionSteerId = session.id
+        var payload: [String: Any] = [
+            "runtime": session.runtime,
+            "repoKey": session.repoKey,
+            "project": session.repoName,
+            "note": note,
+            "rememberRule": sessionSaveRules.contains(session.id),
+        ]
+        if let sid = session.sessionId, !sid.isEmpty {
+            payload["sessionId"] = sid
+        }
+        sendAdmin(method: "POST", path: "/admin/sessions/steer", body: payload) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.busySessionSteerId = nil
+                if code < 300 {
+                    self.sessionSteerNotes.removeValue(forKey: session.id)
+                    self.sessionSaveRules.remove(session.id)
+                    self.expandedSteerSessionIds.remove(session.id)
+                    self.lastMessage = "Steering queued for \(session.label)"
+                } else {
+                    self.lastMessage = "Could not queue steering note"
+                }
+                self.refreshOverview()
+            }
+        }
     }
 
     func syncNow() {
@@ -150,71 +763,334 @@ final class DaemonController: ObservableObject {
             Task { @MainActor in
                 self?.isBusy = false
                 self?.lastMessage = "Queue synced"
-                self?.refresh()
+                self?.refreshOverview()
             }
         }.resume()
     }
 
-    func patchHarness(_ harness: String) {
-        guard let bin = locateBinary("engramd") else {
-            lastMessage = "engramd binary not found"
-            return
-        }
-        patchingToolId = harness
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let proc = Process()
-            proc.executableURL = bin
-            proc.arguments = ["patch", "--harness", harness, "--url", "http://127.0.0.1:\(self?.port ?? 41937)/mcp", "--apply"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = pipe
-            let ok: Bool
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                ok = proc.terminationStatus == 0
-            } catch {
-                ok = false
-            }
+    func unlinkMac() {
+        sendAdmin(method: "POST", path: "/admin/auth/unlink", body: [:]) { [weak self] _, _, _ in
             Task { @MainActor in
-                self?.patchingToolId = nil
-                self?.lastMessage = ok ? "Connected \(harness) to local hub" : "Could not connect \(harness)"
-                self?.scanTools()
-                self?.refresh()
+                self?.compiledRule = nil
+                self?.refreshOverview()
             }
         }
     }
 
-    func scanTools() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let definitions: [(String, String, [String])] = [
-            ("claude-code", "Claude Code", ["\(home)/.claude.json", "\(home)/.claude/settings.json"]),
-            ("codex", "Codex", ["\(home)/.codex/config.toml"]),
-            ("cursor", "Cursor", ["\(home)/.cursor/mcp.json"]),
-            ("claude-desktop", "Claude Desktop", ["\(home)/Library/Application Support/Claude/claude_desktop_config.json"]),
-            ("vscode", "VS Code", ["\(home)/Library/Application Support/Code/User/mcp.json"]),
-            ("windsurf", "Windsurf", ["\(home)/.codeium/windsurf/mcp_config.json"]),
-        ]
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let scanned = definitions.map { id, name, paths in
-                let isWired = paths.contains { path in
-                    guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
-                    return content.localizedCaseInsensitiveContains("engram")
+    func availableTargets(_ ov: AdminOverview) -> [HandoffTarget] {
+        var targets: [HandoffTarget] = []
+        for agent in ov.localAgents where agent.connected || agent.installed {
+            guard agent.connected else { continue }
+            targets.append(HandoffTarget(
+                id: "local:\(agent.harness)",
+                harness: agent.harness,
+                label: agent.label,
+                connectionId: agent.connectionId,
+                tokenName: agent.tokenName,
+                spheres: agent.spheres,
+                canManageScope: agent.canManageScope,
+                launchMode: agent.launchMode,
+                promptAutoInjected: agent.promptAutoInjected,
+                isLocal: true
+            ))
+        }
+        for conn in ov.cloudConnections {
+            let lower = (conn.harness ?? conn.displayName).lowercased()
+            let hasChatGPTApp = FileManager.default.fileExists(atPath: "/Applications/ChatGPT.app")
+            let hasClaudeApp = FileManager.default.fileExists(atPath: "/Applications/Claude.app")
+            let (inferredMode, autoInjected): (String, Bool) = {
+                if lower.contains("chatgpt") {
+                    return hasChatGPTApp ? ("desktop_app", false) : ("web_prefill", true)
                 }
-                return ToolEntry(id: id, name: name, configPaths: paths, connected: isWired)
+                if lower.contains("claude") {
+                    return hasClaudeApp ? ("desktop_app", false) : ("web_prefill", true)
+                }
+                return ("clipboard_only", false)
+            }()
+            targets.append(HandoffTarget(
+                id: "cloud:\(conn.id)",
+                harness: conn.harness,
+                label: conn.displayName,
+                connectionId: conn.id,
+                tokenName: conn.kind == "token" ? conn.name : nil,
+                spheres: conn.spheres,
+                canManageScope: true,
+                launchMode: inferredMode,
+                promptAutoInjected: autoInjected,
+                isLocal: false
+            ))
+        }
+        return targets
+    }
+
+    func availableFolders(_ ov: AdminOverview) -> [WorkspaceFolderEntry] {
+        var out: [WorkspaceFolderEntry] = []
+        var seen = Set<String>()
+        for f in customFolders + ov.recentWorkspaces {
+            if seen.insert(f.path).inserted {
+                out.append(f)
             }
+        }
+        return out
+    }
+
+    func isClearedForSphere(_ agentSpheres: [String], taskSphere: String) -> Bool {
+        let granted = agentSpheres.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        if granted.isEmpty || granted.contains("all") { return true }
+        let target = taskSphere.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if target.isEmpty || target == "all" || target == "general" { return true }
+        if granted.contains(target) { return true }
+        if target.hasPrefix("project:") && granted.contains("projects") { return true }
+        if target.hasPrefix("client:") && granted.contains("clients") { return true }
+        if target.hasPrefix("sphere:") && granted.contains(String(target.dropFirst(7))) { return true }
+        return false
+    }
+
+    func chooseFolder(onPicked: @escaping @MainActor (String) -> Void) {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select Project Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            let path = url.path
+            let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+            let display = path.hasPrefix(homePath) ? "~" + String(path.dropFirst(homePath.count)) : path
+            let entry = WorkspaceFolderEntry(
+                path: path,
+                label: url.lastPathComponent.isEmpty ? "Folder" : url.lastPathComponent,
+                displayPath: display,
+                repo: nil,
+                branch: nil
+            )
+            customFolders.removeAll { $0.path == path }
+            customFolders.insert(entry, at: 0)
+            onPicked(path)
+        }
+    }
+
+    func setPreferredTerminal(_ terminalId: String) {
+        sendAdmin(method: "POST", path: "/admin/preferences/terminal", body: ["terminal": terminalId]) { [weak self] code, _, _ in
             Task { @MainActor in
-                if self?.tools != scanned {
-                    self?.tools = scanned
+                if code == 200 {
+                    self?.lastMessage = "Terminal set to \(terminalId == "auto" ? "Auto" : terminalId.capitalized)"
+                    self?.refreshOverview()
                 }
+            }
+        }
+    }
+
+    func setAutoCaptureCommits(_ enabled: Bool) {
+        sendAdmin(method: "POST", path: "/admin/preferences/autocapture", body: ["enabled": enabled]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                if code == 200 {
+                    self?.lastMessage = enabled ? "Git commit auto-capture enabled" : "Git commit auto-capture paused"
+                    self?.refreshOverview()
+                }
+            }
+        }
+    }
+
+    func setRemoteApprovalsEnabled(_ enabled: Bool) {
+        sendAdmin(method: "POST", path: "/admin/preferences/remote-approvals", body: ["enabled": enabled]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                if code == 200 {
+                    self?.lastMessage = enabled ? "Remote permission prompts enabled" : "Remote permission prompts paused"
+                    self?.refreshOverview()
+                }
+            }
+        }
+    }
+
+    func copyToPasteboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    func copyPickUpPrompt(for task: HandoffTaskEntry) {
+        let prompt: String
+        if let tid = task.taskId, !tid.isEmpty {
+            let cleanTitle = task.title.replacingOccurrences(of: "\"", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            prompt = "Pick up my engram task \"\(cleanTitle)\" (\(tid)). Load it with resume_task, recheck the repo and tests, then keep going from its next step."
+        } else {
+            prompt = task.next.isEmpty ? task.objective : "\(task.title)\n\nNext step: \(task.next)"
+        }
+        copyToPasteboard(prompt)
+        lastMessage = "Pick-up prompt copied (⌘V)"
+    }
+
+    func launchQuickDelegate(ov: AdminOverview) {
+        let note = delegatePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return }
+        let targets = availableTargets(ov)
+        let selectedTarget = targets.first { $0.id == delegateTargetId } ?? targets.first
+        let folderPath = !delegateCwd.isEmpty ? delegateCwd : (availableFolders(ov).first?.path ?? "")
+        let needsGrant = selectedTarget.map { !isClearedForSphere($0.spheres, taskSphere: delegateSphere) && $0.canManageScope } ?? false
+
+        launchHandoff(
+            taskId: nil,
+            canvasId: nil,
+            title: nil,
+            objective: note,
+            next: nil,
+            project: nil,
+            sphere: delegateSphere,
+            cwd: folderPath,
+            target: selectedTarget,
+            grantSphere: needsGrant,
+            clearQuickComposer: true
+        )
+    }
+
+    func launchTaskHandoff(task: HandoffTaskEntry, target: HandoffTarget, cwd: String?, grantSphere: Bool) {
+        launchHandoff(
+            taskId: task.taskId,
+            canvasId: task.canvasId,
+            title: task.title,
+            objective: nil,
+            next: nil,
+            project: task.project,
+            sphere: task.sphere,
+            cwd: cwd ?? taskSelectedFolders[task.id] ?? task.suggestedCwd ?? "",
+            target: target,
+            grantSphere: grantSphere,
+            busyId: task.id
+        )
+    }
+
+    private func launchHandoff(
+        taskId: String?,
+        canvasId: String?,
+        title: String?,
+        objective: String?,
+        next: String?,
+        project: String?,
+        sphere: String,
+        cwd: String,
+        target: HandoffTarget?,
+        grantSphere: Bool,
+        clearQuickComposer: Bool = false,
+        busyId: String? = nil
+    ) {
+        isLaunchingHandoff = true
+        busyTaskId = busyId
+        lastMessage = "Preparing handoff to \(target?.label ?? "agent")..."
+
+        var payload: [String: Any] = [
+            "sphere": sphere,
+            "grantSphere": grantSphere,
+        ]
+        if let taskId, !taskId.isEmpty { payload["taskId"] = taskId }
+        if let canvasId, !canvasId.isEmpty { payload["canvasId"] = canvasId }
+        if let title, !title.isEmpty { payload["title"] = title }
+        if let objective, !objective.isEmpty { payload["objective"] = objective }
+        if let next, !next.isEmpty { payload["next"] = next }
+        if let project, !project.isEmpty { payload["project"] = project }
+        if !cwd.isEmpty { payload["cwd"] = cwd }
+        if let target {
+            if let harness = target.harness, !harness.isEmpty {
+                payload["targetHarness"] = harness
+            }
+            payload["targetLabel"] = target.label
+            if let cid = target.connectionId, !cid.isEmpty {
+                payload["connectionId"] = cid
+            }
+            if let tn = target.tokenName, !tn.isEmpty {
+                payload["tokenName"] = tn
+            }
+        }
+
+        sendAdmin(method: "POST", path: "/admin/handoffs/launch", body: payload) { [weak self] code, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLaunchingHandoff = false
+                self.busyTaskId = nil
+                if code == 200,
+                   let data,
+                   let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
+                   decoded.ok {
+                    if decoded.status == "draining" {
+                        self.lastMessage = decoded.message
+                        if clearQuickComposer {
+                            self.delegatePrompt = ""
+                            self.showDelegateComposer = false
+                        }
+                        self.refreshOverview()
+                    } else {
+                        if !decoded.prompt.isEmpty {
+                            self.copyToPasteboard(decoded.prompt)
+                        }
+                        self.lastMessage = decoded.message
+                        if clearQuickComposer {
+                            self.delegatePrompt = ""
+                            self.showDelegateComposer = false
+                        }
+                        self.refreshOverview()
+                        if decoded.launchMethod != "clipboard_only" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                NSApp.keyWindow?.close()
+                            }
+                        }
+                    }
+                } else if let data,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let err = obj["error"] as? String {
+                    self.lastMessage = err
+                } else {
+                    self.lastMessage = "Could not launch handoff (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func forceLaunchDrain(_ drainId: String) {
+        isLaunchingHandoff = true
+        lastMessage = "Launching next agent now..."
+        sendAdmin(method: "POST", path: "/admin/handoffs/drain/force", body: ["drainId": drainId]) { [weak self] code, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLaunchingHandoff = false
+                if code == 200,
+                   let data,
+                   let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
+                   decoded.ok {
+                    self.seenLaunchedDrainIds.insert(drainId)
+                    if !decoded.prompt.isEmpty {
+                        self.copyToPasteboard(decoded.prompt)
+                    }
+                    self.lastMessage = decoded.message
+                    self.refreshOverview()
+                    if decoded.launchMethod != "clipboard_only" {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            NSApp.keyWindow?.close()
+                        }
+                    }
+                } else {
+                    self.lastMessage = "Could not force launch (HTTP \(code))"
+                    self.refreshOverview()
+                }
+            }
+        }
+    }
+
+    func cancelDrain(_ drainId: String) {
+        sendAdmin(method: "POST", path: "/admin/handoffs/drain/cancel", body: ["drainId": drainId]) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if code == 200 {
+                    self.lastMessage = "Graceful handoff cancelled"
+                }
+                self.refreshOverview()
             }
         }
     }
 
     func consoleURL(hash: String? = nil) -> URL? {
-        let rawHost = (status?.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? status!.host!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : "https://engram.ani.computer"
+        let rawHost = (overview?.daemon.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? overview!.daemon.host!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selectedHostPreset
         let trimmed = rawHost.hasSuffix("/") ? String(rawHost.dropLast()) : rawHost
         let appBase = trimmed.hasSuffix("/app") ? trimmed : "\(trimmed)/app"
         let full = hash.map { "\(appBase)#\($0)" } ?? appBase
@@ -224,6 +1100,12 @@ final class DaemonController: ObservableObject {
     func openConsole(hash: String? = nil) {
         if let url = consoleURL(hash: hash) {
             NSApp.keyWindow?.close()
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openExternalURL(_ string: String) {
+        if let url = URL(string: string) {
             NSWorkspace.shared.open(url)
         }
     }
@@ -239,27 +1121,86 @@ final class DaemonController: ObservableObject {
 
 struct MenuBarPopoverView: View {
     @ObservedObject var controller: DaemonController
+    @State private var expandedId: String?
+    @State private var showOtherTools: Bool = false
 
     private var statusColor: Color {
-        guard let st = controller.status, st.ok else { return Brand.warning }
-        return st.walFailed > 0 ? Brand.warning : Brand.accent
+        guard let ov = controller.overview, ov.ok else { return Brand.warning }
+        return ov.daemon.walFailed > 0 ? Brand.warning : Brand.accent
     }
 
     private var statusLabel: String {
-        guard let st = controller.status, st.ok else { return "Offline" }
-        return st.walFailed > 0 ? "Sync warning" : "Online"
+        guard let ov = controller.overview, ov.ok else { return "Offline" }
+        return ov.daemon.walFailed > 0 ? "Sync warning" : "Online"
+    }
+
+    private var detectedAgents: [LocalAgentEntry] {
+        (controller.overview?.localAgents ?? []).filter { $0.installed || $0.connected }
+    }
+
+    private var undetectedAgents: [LocalAgentEntry] {
+        (controller.overview?.localAgents ?? []).filter { !$0.installed && !$0.connected }
+    }
+
+    private var unconnectedDetectedCount: Int {
+        detectedAgents.filter { !$0.connected || $0.connectionMode != "hub" }.count
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             headerSection
-            statsSection
-            quickJumpSection
-            localAgentsSection
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Rectangle()
+                .fill(Brand.hairline)
+                .frame(height: 1)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let ov = controller.overview {
+                        if !ov.daemon.companionLinked {
+                            linkMacCard(ov)
+                        }
+                        if !ov.approvals.isEmpty {
+                            approvalsSection(ov.approvals)
+                        }
+                        if !ov.activeSessions.isEmpty {
+                            activeSessionsSection(ov.activeSessions)
+                        }
+                        if ov.daemon.companionLinked || ov.daemon.cloudConfigured {
+                            handoffsSection(ov)
+                        }
+                        localAgentsSection(ov)
+                        if !ov.cloudConnections.isEmpty {
+                            cloudConnectionsSection(ov)
+                        }
+                        if ov.daemon.companionLinked {
+                            quickRuleSection
+                        }
+                        quickJumpSection
+                        statsSection(ov.daemon)
+                    } else {
+                        offlineSection
+                    }
+                }
+                .padding(14)
+            }
+            .frame(height: 490)
+            .clipped()
+
+            Rectangle()
+                .fill(Brand.hairline)
+                .frame(height: 1)
+
             footerSection
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
-        .frame(width: 320)
+        .frame(width: 384)
         .background(Brand.canvas)
         .foregroundStyle(Brand.ink)
         .preferredColorScheme(.dark)
@@ -309,45 +1250,1248 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private var statsSection: some View {
-        HStack(spacing: 8) {
-            if let st = controller.status {
-                StatChip(label: "Cache", value: "\(st.cacheEntries)")
-                StatChip(label: "Queue", value: "\(st.walPending)")
-                StatChip(label: "Auth", value: st.backend == "macos-keychain" ? "Keychain" : st.backend)
-            } else {
-                Button {
-                    controller.probeAndStartIfNeeded()
-                } label: {
-                    Label("Start Local Hub", systemImage: "play.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(maxWidth: .infinity)
+    private func linkMacCard(_ ov: AdminOverview) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let flow = ov.deviceAuth, flow.status == "pending" {
+                HStack {
+                    Text("Approve this Mac in your browser")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    ProgressView().controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Brand.accent)
-                .foregroundStyle(Brand.accentInk)
-            }
-
-            if controller.status != nil {
-                Button {
-                    controller.syncNow()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                        Text(controller.isBusy ? "Syncing" : "Sync")
+                HStack {
+                    Text(flow.userCode)
+                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Brand.accent)
+                    Spacer()
+                    Button("Open Browser") {
+                        controller.openExternalURL(flow.verificationUriComplete)
                     }
+                    .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Brand.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Brand.hairline, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                }
+            } else {
+                Text("One-click setup")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("Found \(detectedAgents.count) AI tools on this Mac. Sign in once in your browser to connect them and control compartments here.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 6) {
+                    HostPill(
+                        title: "Engram Cloud",
+                        selected: controller.selectedHostPreset == "https://engram.ani.computer"
+                    ) {
+                        controller.selectedHostPreset = "https://engram.ani.computer"
+                    }
+                    HostPill(
+                        title: "Local :8787",
+                        selected: controller.selectedHostPreset == "http://127.0.0.1:8787"
+                    ) {
+                        controller.selectedHostPreset = "http://127.0.0.1:8787"
+                    }
+                }
+
+                Button {
+                    controller.startDeviceSignIn(host: controller.selectedHostPreset, connectAll: true)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                        Text(controller.isBusy ? "Starting sign-in..." : "Sign in & Connect Mac")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Brand.accent)
+                    .foregroundStyle(Brand.accentInk)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(controller.isBusy)
+            }
+        }
+        .padding(10)
+        .background(Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Brand.accent.opacity(0.32), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func approvalsSection(_ approvals: [ApprovalEntry]) -> some View {
+        let hasPermission = approvals.contains { $0.isPermission }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(hasPermission ? "REMOTE CONTROL · NEEDS APPROVAL (\(approvals.count))" : "NEEDS APPROVAL (\(approvals.count))")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.warning)
+                Spacer()
+            }
+
+            ForEach(approvals.prefix(4)) { item in
+                let steerOpen = controller.expandedSteerApprovalIds.contains(item.id)
+                let steerText = controller.approvalSteerNotes[item.id] ?? ""
+                let hasSteer = !steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let saveRule = controller.approvalSaveRules.contains(item.id)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    if item.isPermission {
+                        HStack(spacing: 5) {
+                            Text(item.agentLabel ?? item.harness ?? "Agent")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Brand.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Brand.accent.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            if let proj = item.project, !proj.isEmpty {
+                                Text(proj)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            if let tool = item.tool, !tool.isEmpty {
+                                Text("· \(tool)")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            Spacer()
+                        }
+
+                        Text(item.command ?? item.subtitle)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7)
+                            .background(Brand.canvas)
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        Text(item.title)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(item.subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.muted)
+                            .lineLimit(2)
+                    }
+
+                    if item.isPermission && steerOpen {
+                        VStack(alignment: .leading, spacing: 5) {
+                            TextField(
+                                "Tell agent what to do instead…",
+                                text: Binding(
+                                    get: { controller.approvalSteerNotes[item.id] ?? "" },
+                                    set: { controller.approvalSteerNotes[item.id] = $0 }
+                                )
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Brand.canvas)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.accent.opacity(0.4), lineWidth: 1))
+                            .onSubmit {
+                                controller.resolveApproval(item, decision: "deny")
+                            }
+
+                            Button {
+                                if saveRule {
+                                    controller.approvalSaveRules.remove(item.id)
+                                } else {
+                                    controller.approvalSaveRules.insert(item.id)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: saveRule ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
+                                    Text("Save steering instruction to project memory")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Brand.muted)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Button(hasSteer ? "Approve + Note" : "Approve") {
+                            controller.resolveApproval(item, decision: "approve")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                        Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
+                            controller.resolveApproval(item, decision: item.isPermission ? "deny" : "reject")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Brand.raised)
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                        if item.isPermission {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    if steerOpen {
+                                        controller.expandedSteerApprovalIds.remove(item.id)
+                                    } else {
+                                        controller.expandedSteerApprovalIds.insert(item.id)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.turn.up.right.diamond")
+                                        .font(.system(size: 9))
+                                    Text(steerOpen ? "Hide" : "Steer")
+                                        .font(.system(size: 10, weight: .medium))
+                                }
+                                .foregroundStyle(steerOpen ? Brand.accent : Brand.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Brand.raised)
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+                    }
+                    .disabled(controller.busyApprovalId == item.id)
+                }
+                .padding(9)
+                .background(Brand.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    private func activeSessionsSection(_ sessions: [ActiveSessionEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("LIVE AGENTS (\(sessions.count))")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Brand.muted)
+
+            ForEach(sessions.prefix(8)) { session in
+                let steerOpen = controller.expandedSteerSessionIds.contains(session.id)
+                let noteText = controller.sessionSteerNotes[session.id] ?? ""
+                let saveRule = controller.sessionSaveRules.contains(session.id)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Brand.accent)
+                            .frame(width: 6, height: 6)
+                        Text(session.label)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+                        Text("· \(session.repoName)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Brand.muted)
+                            .lineLimit(1)
+                        if let lastTool = session.recentTools.last, !lastTool.isEmpty {
+                            Text("· \(lastTool)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Brand.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                if steerOpen {
+                                    controller.expandedSteerSessionIds.remove(session.id)
+                                } else {
+                                    controller.expandedSteerSessionIds.insert(session.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "paperplane")
+                                    .font(.system(size: 9))
+                                Text(steerOpen ? "Close" : "Steer")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(steerOpen ? Brand.accent : Brand.ink)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if steerOpen {
+                        HStack(spacing: 5) {
+                            TextField(
+                                "Steer \(session.label) (e.g. run tests first)…",
+                                text: Binding(
+                                    get: { controller.sessionSteerNotes[session.id] ?? "" },
+                                    set: { controller.sessionSteerNotes[session.id] = $0 }
+                                )
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Brand.canvas)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .onSubmit {
+                                controller.steerActiveSession(session)
+                            }
+
+                            Button("Send") {
+                                controller.steerActiveSession(session)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .disabled(noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.busySessionSteerId == session.id)
+                        }
+
+                        Button {
+                            if saveRule {
+                                controller.sessionSaveRules.remove(session.id)
+                            } else {
+                                controller.sessionSaveRules.insert(session.id)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: saveRule ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
+                                Text("Also save as \(session.repoName) convention in memory")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .background(Brand.surface)
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+        }
+    }
+
+    private func handoffsSection(_ ov: AdminOverview) -> some View {
+        let targets = controller.availableTargets(ov)
+        let folders = controller.availableFolders(ov)
+        let selectedTarget = targets.first { $0.id == controller.delegateTargetId } ?? targets.first
+        let selectedFolderPath = !controller.delegateCwd.isEmpty ? controller.delegateCwd : (folders.first?.path ?? "")
+        let selectedFolderLabel = folders.first(where: { $0.path == selectedFolderPath })?.label ?? "Home folder"
+        let needsGrant = selectedTarget.map { !controller.isClearedForSphere($0.spheres, taskSphere: controller.delegateSphere) } ?? false
+        let showComposer = controller.showDelegateComposer || (ov.activeTasks.isEmpty && !targets.isEmpty)
+
+        let activeDrains = ov.pendingDrains.filter {
+            $0.status == "waiting_for_checkpoint" || $0.status == "launching"
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("TASKS & HANDOFFS")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.muted)
+                Spacer()
+                if !ov.terminals.isEmpty {
+                    let termEntries: [NativeMenuEntry] = [
+                        .item(
+                            title: "Auto (\(ov.terminals.first?.label ?? "Terminal"))",
+                            checked: ov.preferredTerminal == "auto",
+                            action: { controller.setPreferredTerminal("auto") }
+                        ),
+                        .divider,
+                    ] + ov.terminals.map { term in
+                        NativeMenuEntry.item(
+                            title: term.label,
+                            checked: ov.preferredTerminal == term.id,
+                            action: { controller.setPreferredTerminal(term.id) }
+                        )
+                    } + [
+                        .divider,
+                        .item(
+                            title: "Remote permission prompts",
+                            checked: ov.remoteApprovalsEnabled,
+                            action: { controller.setRemoteApprovalsEnabled(!ov.remoteApprovalsEnabled) }
+                        ),
+                        .item(
+                            title: "Auto-capture git commits",
+                            checked: ov.autoCaptureCommits,
+                            action: { controller.setAutoCaptureCommits(!ov.autoCaptureCommits) }
+                        ),
+                    ]
+                    NativeMenuButton(entries: { termEntries }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 9))
+                            Text(ov.preferredTerminal == "auto" ? (ov.terminals.first?.label ?? "Terminal") : ov.preferredTerminal.capitalized)
+                                .font(.system(size: 10, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8))
+                                .foregroundStyle(Brand.muted)
+                        }
+                        .foregroundStyle(Brand.ink)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Brand.raised)
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .fixedSize()
+                }
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        controller.showDelegateComposer.toggle()
+                    }
+                } label: {
+                    Text(controller.showDelegateComposer ? "Close" : "+ Delegate")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(activeDrains) { drain in
+                gracefulDrainBanner(drain)
+            }
+
+            if showComposer {
+                VStack(alignment: .leading, spacing: 7) {
+                    TextField("Delegate task (e.g. Run tests & deploy staging)", text: $controller.delegatePrompt)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Brand.canvas)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .onSubmit {
+                            controller.launchQuickDelegate(ov: ov)
+                        }
+
+                    HStack(spacing: 5) {
+                        NativeMenuButton(entries: {
+                            var items: [NativeMenuEntry] = folders.map { folder in
+                                .item(
+                                    title: "\(folder.label) · \(folder.displayPath)",
+                                    checked: selectedFolderPath == folder.path,
+                                    action: { controller.delegateCwd = folder.path }
+                                )
+                            }
+                            if !folders.isEmpty { items.append(.divider) }
+                            items.append(.item(title: "Choose Folder…") {
+                                controller.chooseFolder { picked in
+                                    controller.delegateCwd = picked
+                                }
+                            })
+                            items.append(.item(title: "Home folder", checked: selectedFolderPath.isEmpty) {
+                                controller.delegateCwd = ""
+                            })
+                            return items
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Brand.accent)
+                                Text(selectedFolderLabel)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .fixedSize()
+
+                        NativeMenuButton(entries: {
+                            var items: [NativeMenuEntry] = ["work", "projects", "personal", "clients"].map { slug in
+                                .item(
+                                    title: slug.capitalized,
+                                    checked: controller.delegateSphere == slug,
+                                    action: { controller.delegateSphere = slug }
+                                )
+                            }
+                            let custom = ov.spheres.filter { !["work", "projects", "personal", "clients"].contains($0.slug) }
+                            if !custom.isEmpty {
+                                items.append(.divider)
+                                items.append(contentsOf: custom.map { sp in
+                                    .item(
+                                        title: sp.label ?? sp.slug,
+                                        checked: controller.delegateSphere == sp.slug,
+                                        action: { controller.delegateSphere = sp.slug }
+                                    )
+                                })
+                            }
+                            return items
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "shield")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Brand.accent)
+                                Text(controller.delegateSphere)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .fixedSize()
+
+                        Spacer()
+                    }
+
+                    HStack(spacing: 6) {
+                        NativeMenuButton(entries: {
+                            targets.map { t in
+                                .item(
+                                    title: "\(t.label) · \(t.actionCaption)",
+                                    checked: selectedTarget?.id == t.id,
+                                    action: { controller.delegateTargetId = t.id }
+                                )
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Brand.accent)
+                                Text(selectedTarget?.label ?? "Select agent")
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .fixedSize()
+
+                        Spacer()
+
+                        Button {
+                            controller.launchQuickDelegate(ov: ov)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if controller.isLaunchingHandoff && controller.busyTaskId == nil {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.system(size: 9))
+                                }
+                                Text("Launch")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(
+                            controller.isLaunchingHandoff
+                            || controller.delegatePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || targets.isEmpty
+                        )
+                    }
+
+                    if needsGrant, let target = selectedTarget {
+                        Text(
+                            target.canManageScope
+                                ? "\(target.label) will be granted \(controller.delegateSphere) scope on Launch."
+                                : "Note: \(target.label) is not scoped for \(controller.delegateSphere)."
+                        )
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Brand.warning)
+                    }
+                }
+                .padding(9)
+                .background(Brand.surface)
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if !ov.activeTasks.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(ov.activeTasks.prefix(4)) { task in
+                        handoffTaskRow(task, ov: ov, targets: targets, folders: folders)
+                    }
+                }
+            }
+        }
+    }
+
+    private func gracefulDrainBanner(_ drain: PendingDrainEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(
+                    drain.status == "launching"
+                        ? "Launching \(drain.targetLabel)…"
+                        : "Waiting for \(drain.sourceLabel) → \(drain.targetLabel)"
+                )
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Brand.ink)
+                .lineLimit(1)
+                Spacer()
+                if drain.status == "waiting_for_checkpoint" {
+                    Text("\(drain.remainingSecs)s")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Brand.warning)
+                }
+            }
+
+            Text(
+                drain.promptInjected
+                    ? "Handoff directive sent via hook — waiting for final checkpoint_task."
+                    : "Hook queued to ask \(drain.sourceLabel) to wrap up & save context on its next step."
+            )
+            .font(.system(size: 10))
+            .foregroundStyle(Brand.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if drain.status == "waiting_for_checkpoint" {
+                HStack(spacing: 6) {
+                    Button {
+                        controller.forceLaunchDrain(drain.id)
+                    } label: {
+                        Text("Launch now")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        controller.cancelDrain(drain.id)
+                    } label: {
+                        Text("Cancel")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+                }
+            }
+        }
+        .padding(9)
+        .background(Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Brand.warning.opacity(0.45), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func handoffTaskRow(
+        _ task: HandoffTaskEntry,
+        ov: AdminOverview,
+        targets: [HandoffTarget],
+        folders: [WorkspaceFolderEntry]
+    ) -> some View {
+        let chosenCwd = controller.taskSelectedFolders[task.id] ?? task.suggestedCwd ?? ""
+        let chosenFolderLabel: String = {
+            if let matched = folders.first(where: { $0.path == chosenCwd }) {
+                return matched.label
+            }
+            if !chosenCwd.isEmpty {
+                return URL(fileURLWithPath: chosenCwd).lastPathComponent
+            }
+            return task.project ?? "Folder"
+        }()
+        let clearedTargets = targets.filter { controller.isClearedForSphere($0.spheres, taskSphere: task.sphere) }
+        let blockedTargets = targets.filter { !controller.isClearedForSphere($0.spheres, taskSphere: task.sphere) }
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(task.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Brand.ink)
+                    .lineLimit(1)
+                Spacer()
+                if let active = task.activeAgent, !active.isEmpty {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(Brand.accent)
+                            .frame(width: 5, height: 5)
+                        Text(active)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(Brand.accent)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Brand.accent.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                Text(task.sphere)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Brand.accent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Brand.accent.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+
+            if !task.next.isEmpty || !task.objective.isEmpty {
+                Text(task.next.isEmpty ? task.objective : task.next)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Brand.muted)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                NativeMenuButton(entries: {
+                    var items: [NativeMenuEntry] = folders.map { folder in
+                        .item(
+                            title: "\(folder.label) · \(folder.displayPath)",
+                            checked: chosenCwd == folder.path,
+                            action: { controller.taskSelectedFolders[task.id] = folder.path }
+                        )
+                    }
+                    if !folders.isEmpty { items.append(.divider) }
+                    items.append(.item(title: "Choose Folder…") {
+                        controller.chooseFolder { picked in
+                            controller.taskSelectedFolders[task.id] = picked
+                        }
+                    })
+                    items.append(.item(title: "Home folder", checked: chosenCwd.isEmpty) {
+                        controller.taskSelectedFolders[task.id] = ""
+                    })
+                    return items
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 9))
+                            .foregroundStyle(Brand.accent)
+                        Text(chosenFolderLabel)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8))
+                            .foregroundStyle(Brand.muted)
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Brand.ink)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .fixedSize()
+
+                if let assigned = task.assignedTo, !assigned.isEmpty {
+                    Text("→ \(assigned)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Brand.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if controller.busyTaskId == task.id {
+                    ProgressView().controlSize(.small)
+                } else {
+                    NativeMenuButton(entries: {
+                        var items: [NativeMenuEntry] = []
+                        if targets.isEmpty {
+                            items.append(.item(title: "Connect an agent below first", disabled: true) {})
+                        } else {
+                            for target in clearedTargets {
+                                items.append(.item(title: "\(target.label) — \(target.actionCaption)") {
+                                    controller.launchTaskHandoff(
+                                        task: task,
+                                        target: target,
+                                        cwd: chosenCwd.isEmpty ? nil : chosenCwd,
+                                        grantSphere: false
+                                    )
+                                })
+                            }
+                            if !blockedTargets.isEmpty {
+                                if !clearedTargets.isEmpty { items.append(.divider) }
+                                for target in blockedTargets {
+                                    let title = target.canManageScope
+                                        ? "Grant \(task.sphere) & launch \(target.label)"
+                                        : "\(target.label) (unscoped for \(task.sphere))"
+                                    items.append(.item(title: title) {
+                                        controller.launchTaskHandoff(
+                                            task: task,
+                                            target: target,
+                                            cwd: chosenCwd.isEmpty ? nil : chosenCwd,
+                                            grantSphere: target.canManageScope
+                                        )
+                                    })
+                                }
+                            }
+                            items.append(.divider)
+                        }
+                        items.append(.item(title: "Copy pick-up prompt") {
+                            controller.copyPickUpPrompt(for: task)
+                        })
+                        return items
+                    }) {
+                        HStack(spacing: 4) {
+                            Text("Hand off")
+                                .font(.system(size: 10, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .fixedSize()
+                }
+            }
+        }
+        .padding(9)
+        .background(Brand.surface)
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func localAgentsSection(_ ov: AdminOverview) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("ON THIS MAC")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.muted)
+                Spacer()
+                if unconnectedDetectedCount > 0 {
+                    Button {
+                        controller.connectAllInstalled()
+                    } label: {
+                        Text("Connect all (\(unconnectedDetectedCount))")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Brand.accent)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("\(detectedAgents.filter(\.connected).count)/\(detectedAgents.count) active")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.muted)
+                }
+            }
+
+            if detectedAgents.isEmpty {
+                Text("No AI coding apps or CLIs found yet.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.muted)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Brand.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(detectedAgents.enumerated()), id: \.element.id) { index, agent in
+                        if index > 0 {
+                            Divider().background(Brand.hairline)
+                        }
+                        localAgentRow(agent, spheres: ov.spheres, companionLinked: ov.daemon.companionLinked)
+                    }
+                }
+                .background(Brand.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Brand.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if !undetectedAgents.isEmpty {
+                DisclosureGroup(isExpanded: $showOtherTools) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(undetectedAgents.enumerated()), id: \.element.id) { idx, tool in
+                            if idx > 0 {
+                                Divider().background(Brand.hairline)
+                            }
+                            HStack(spacing: 8) {
+                                Image(systemName: tool.iconSymbol)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Brand.muted)
+                                    .frame(width: 16)
+                                Text(tool.label)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Brand.muted)
+                                Spacer()
+                                Button("Connect") {
+                                    controller.connectAgent(tool.harness)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Brand.raised)
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                    }
+                    .background(Brand.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } label: {
+                    Text("Other supported tools (\(undetectedAgents.count))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.muted)
+                }
+            }
+        }
+    }
+
+    private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool) -> some View {
+        let isExpanded = expandedId == "local:\(agent.harness)"
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: agent.iconSymbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(agent.connected ? Brand.accent : Brand.muted)
+                    .frame(width: 16)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(agent.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Brand.ink)
+                    Text(agentSubtitle(agent))
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if controller.busyHarness == agent.harness {
+                    ProgressView().controlSize(.small)
+                } else if agent.connected && agent.connectionMode == "hub" {
+                    Button {
+                        controller.delegateTargetId = "local:\(agent.harness)"
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            controller.showDelegateComposer = true
+                        }
+                    } label: {
+                        Image(systemName: "paperplane")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delegate task to \(agent.label)")
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            expandedId = isExpanded ? nil : "local:\(agent.harness)"
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(agent.accessMode == "read" ? "Read only" : "Permissions")
+                                .font(.system(size: 10, weight: .medium))
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9))
+                        }
+                        .foregroundStyle(Brand.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Brand.accent.opacity(0.1))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button(agent.connected ? "Switch to Hub" : "Connect") {
+                        controller.connectAgent(agent.harness)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Brand.ink)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if agent.connected && agent.connectionMode == "hub" {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        expandedId = isExpanded ? nil : "local:\(agent.harness)"
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if companionLinked, let connId = agent.connectionId {
+                        scopeEditor(
+                            connectionId: connId,
+                            tokenName: agent.tokenName,
+                            currentMode: agent.accessMode,
+                            currentSpheres: agent.spheres,
+                            availableSpheres: spheres
+                        )
+                    } else if companionLinked {
+                        Text("Reconnect once to bind a dedicated scoped token for this tool.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Brand.muted)
+                    } else {
+                        Text("Link your Mac above to edit compartment permissions inline.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Brand.muted)
+                    }
+
+                    HStack {
+                        Button("Disconnect") {
+                            controller.disconnectAgent(agent.harness)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Brand.danger)
+                        Spacer()
+                        if !agent.connected || agent.connectionId == nil {
+                            Button("Rebind token") {
+                                controller.connectAgent(agent.harness)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.accent)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 9)
+                .padding(.top, 2)
+                .background(Brand.raised)
+            }
+        }
+    }
+
+    private func cloudConnectionsSection(_ ov: AdminOverview) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("CLOUD & WORKSPACE AGENTS")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Brand.muted)
+
+            VStack(spacing: 0) {
+                ForEach(Array(ov.cloudConnections.enumerated()), id: \.element.id) { index, conn in
+                    if index > 0 {
+                        Divider().background(Brand.hairline)
+                    }
+                    let isExpanded = expandedId == "cloud:\(conn.id)"
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 8) {
+                            Image(systemName: conn.kind == "oauth" ? "globe" : "key.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Brand.accent)
+                                .frame(width: 16)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(conn.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("\(conn.accessMode == "read" ? "Read only" : "Read & write") · \(sphereSummary(conn.spheres))")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            Spacer()
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Brand.muted)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                expandedId = isExpanded ? nil : "cloud:\(conn.id)"
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+
+                        if isExpanded {
+                            scopeEditor(
+                                connectionId: conn.id,
+                                tokenName: conn.kind == "token" ? conn.name : nil,
+                                currentMode: conn.accessMode,
+                                currentSpheres: conn.spheres,
+                                availableSpheres: ov.spheres
+                            )
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 9)
+                            .padding(.top, 2)
+                            .background(Brand.raised)
+                        }
+                    }
+                }
+            }
+            .background(Brand.surface)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private func scopeEditor(
+        connectionId: String,
+        tokenName: String?,
+        currentMode: String,
+        currentSpheres: [String],
+        availableSpheres: [SphereEntry]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                HostPill(title: "Read & write", selected: currentMode != "read") {
+                    controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: "read_write", spheres: currentSpheres)
+                }
+                HostPill(title: "Read only", selected: currentMode == "read") {
+                    controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: "read", spheres: currentSpheres)
+                }
+                Spacer()
+            }
+
+            let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 5)], alignment: .leading, spacing: 5) {
+                SphereToggleChip(label: "All spheres", selected: allSelected) {
+                    controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
+                }
+                ForEach(availableSpheres) { sp in
+                    let isOn = !allSelected && currentSpheres.contains(sp.slug)
+                    SphereToggleChip(label: sp.label ?? sp.slug.capitalized, selected: isOn) {
+                        var next: [String]
+                        if allSelected {
+                            next = [sp.slug]
+                        } else if currentSpheres.contains(sp.slug) {
+                            next = currentSpheres.filter { $0 != sp.slug }
+                            if next.isEmpty { next = ["all"] }
+                        } else {
+                            next = currentSpheres.filter { $0 != "all" } + [sp.slug]
+                        }
+                        controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: next)
+                    }
+                }
+            }
+        }
+    }
+
+    private var quickRuleSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("QUICK PRIVACY RULE")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Brand.muted)
+
+            HStack(spacing: 6) {
+                TextField("Never let Cursor read personal notes", text: $controller.ruleInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Brand.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .onSubmit {
+                        controller.previewRule()
+                    }
+
+                Button(controller.isCompilingRule ? "..." : "Preview") {
+                    controller.previewRule()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Brand.surface)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                .disabled(controller.isCompilingRule || controller.ruleInput.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            if let err = controller.ruleError {
+                Text(err)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Brand.danger)
+            }
+
+            if let rule = controller.compiledRule {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(rule.backTranslation)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.ink)
+                    HStack {
+                        Button("Enable rule") {
+                            controller.saveCompiledRule()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                        Button("Cancel") {
+                            controller.compiledRule = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.muted)
+                    }
+                }
+                .padding(8)
+                .background(Brand.surface)
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.accent.opacity(0.32), lineWidth: 1))
             }
         }
     }
@@ -375,67 +2519,42 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private var localAgentsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("LOCAL AGENTS")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
-                Text("\(controller.tools.filter(\.connected).count)/\(controller.tools.count) connected")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Brand.muted)
-            }
-
-            VStack(spacing: 0) {
-                ForEach(Array(controller.tools.enumerated()), id: \.element.id) { index, tool in
-                    if index > 0 {
-                        Divider().background(Brand.hairline)
-                    }
-                    HStack(spacing: 8) {
-                        Image(systemName: tool.connected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 12))
-                            .foregroundStyle(tool.connected ? Brand.accent : Brand.muted.opacity(0.6))
-                        Text(tool.name)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                        Spacer()
-                        if controller.patchingToolId == tool.id {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else if tool.connected {
-                            Text("Connected")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(Brand.accent)
-                        } else {
-                            Button("Connect") {
-                                controller.patchHarness(tool.id)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Brand.raised)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(Brand.hairline, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .disabled(controller.patchingToolId != nil)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+    private func statsSection(_ daemon: DaemonInfo) -> some View {
+        HStack(spacing: 8) {
+            StatChip(label: "Cache", value: "\(daemon.cacheEntries)")
+            StatChip(label: "Queue", value: "\(daemon.walPending)")
+            StatChip(label: "Auth", value: daemon.backend == "macos-keychain" ? "Keychain" : "Vault")
+            Button {
+                controller.syncNow()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text(controller.isBusy ? "Syncing" : "Sync")
                 }
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Brand.surface)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
             }
-            .background(Brand.surface)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Brand.hairline, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .buttonStyle(.plain)
+            .disabled(controller.isBusy)
         }
+    }
+
+    private var offlineSection: some View {
+        Button {
+            controller.probeAndStartIfNeeded()
+        } label: {
+            Label("Start Local Hub", systemImage: "play.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Brand.accent)
+                .foregroundStyle(Brand.accentInk)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private var footerSection: some View {
@@ -453,6 +2572,21 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
 
+            if controller.overview?.daemon.companionLinked == true {
+                Button {
+                    controller.unlinkMac()
+                } label: {
+                    Image(systemName: "link.badge.plus")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Brand.muted)
+                        .frame(width: 30, height: 30)
+                        .background(Brand.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Unlink companion session")
+            }
+
             Button {
                 controller.shutdownForQuit()
             } label: {
@@ -461,15 +2595,81 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(Brand.muted)
                     .frame(width: 30, height: 30)
                     .background(Brand.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Brand.hairline, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .help("Quit Engram Menu Bar")
         }
+    }
+
+    private func agentSubtitle(_ agent: LocalAgentEntry) -> String {
+        if !agent.connected {
+            return "Detected on Mac"
+        }
+        if agent.connectionMode != "hub" {
+            return "Direct config · click Switch to Hub"
+        }
+        let modeLabel = agent.accessMode == "read" ? "Read only" : "Read & write"
+        return "\(modeLabel) · \(sphereSummary(agent.spheres))"
+    }
+
+    private func sphereSummary(_ spheres: [String]) -> String {
+        if spheres.isEmpty || spheres.contains("all") {
+            return "All spheres"
+        }
+        return spheres.joined(separator: ", ")
+    }
+}
+
+private struct HostPill: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Brand.accent : Brand.muted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(selected ? Brand.accent.opacity(0.12) : Brand.raised)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(selected ? Brand.accent.opacity(0.35) : Brand.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SphereToggleChip: View {
+    let label: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 9))
+                Text(label)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(selected ? Brand.accent : Brand.muted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Brand.accent.opacity(0.12) : Brand.surface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(selected ? Brand.accent.opacity(0.35) : Brand.hairline, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -490,11 +2690,7 @@ private struct StatChip: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Brand.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
     }
 }
 
@@ -516,7 +2712,7 @@ private struct QuickLinkButton: View {
                 Spacer()
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .background(hovered ? Brand.raised : Brand.surface)
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -529,6 +2725,99 @@ private struct QuickLinkButton: View {
     }
 }
 
+private enum NativeMenuEntry {
+    case item(title: String, checked: Bool = false, disabled: Bool = false, action: @MainActor () -> Void)
+    case divider
+}
+
+@MainActor
+private final class MenuClosureBox: NSObject {
+    let action: @MainActor () -> Void
+    init(_ action: @escaping @MainActor () -> Void) {
+        self.action = action
+    }
+    @objc func invoke(_ sender: Any?) {
+        action()
+    }
+}
+
+private struct MenuAnchorRepresentable: NSViewRepresentable {
+    @Binding var viewRef: NSView?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            if self.viewRef !== view {
+                self.viewRef = view
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if self.viewRef !== nsView {
+                self.viewRef = nsView
+            }
+        }
+    }
+}
+
+private struct NativeMenuButton<Label: View>: View {
+    let entries: () -> [NativeMenuEntry]
+    @ViewBuilder let label: () -> Label
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button {
+            showMenu()
+        } label: {
+            label()
+        }
+        .buttonStyle(.plain)
+        .background(MenuAnchorRepresentable(viewRef: $anchorView))
+    }
+
+    @MainActor
+    private func showMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.appearance = NSAppearance(named: .darkAqua)
+        var retainedBoxes: [MenuClosureBox] = []
+
+        for entry in entries() {
+            switch entry {
+            case .divider:
+                menu.addItem(.separator())
+            case .item(let title, let checked, let disabled, let action):
+                let box = MenuClosureBox(action)
+                retainedBoxes.append(box)
+                let item = NSMenuItem(
+                    title: title,
+                    action: disabled ? nil : #selector(MenuClosureBox.invoke(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = box
+                item.representedObject = box
+                item.state = checked ? .on : .off
+                item.isEnabled = !disabled
+                menu.addItem(item)
+            }
+        }
+
+        if let view = anchorView, view.window != nil {
+            let point = NSPoint(x: 0, y: view.bounds.height + 4)
+            withExtendedLifetime(retainedBoxes) {
+                _ = menu.popUp(positioning: nil, at: point, in: view)
+            }
+        } else {
+            withExtendedLifetime(retainedBoxes) {
+                _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            }
+        }
+    }
+}
+
 @main
 struct EngramMenuBarApp: App {
     @StateObject private var controller = DaemonController()
@@ -537,7 +2826,13 @@ struct EngramMenuBarApp: App {
         MenuBarExtra {
             MenuBarPopoverView(controller: controller)
         } label: {
-            Label("Engram", systemImage: controller.status?.ok == true ? "waveform.path.ecg" : "waveform.path.ecg.rectangle")
+            let pendingCount = controller.overview?.approvals.count ?? 0
+            HStack(spacing: 3) {
+                Image(systemName: controller.overview?.ok == true ? "waveform.path.ecg" : "waveform.path.ecg.rectangle")
+                if pendingCount > 0 {
+                    Text("\(pendingCount)")
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }

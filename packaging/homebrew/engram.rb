@@ -1,6 +1,6 @@
 cask "engram" do
   version "0.1.0"
-  sha256 :no_check # Replace with exact release DMG sha256 on tagged GitHub release
+  sha256 "bf1f7dcf90caec8bcd621b4f0cceab51aae90012fc319e63457fd4139b15f25c"
 
   url "https://github.com/Ani-HQ/engram/releases/download/v#{version}/Engram-macOS-arm64.dmg"
   name "Engram"

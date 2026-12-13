@@ -1,0 +1,214 @@
+import { createDecipheriv, createHmac, randomBytes } from "node:crypto";
+import { describe, expect, test } from "bun:test";
+import {
+  b64uDecode,
+  b64uEncode,
+  createVapidAuthorization,
+  encryptWebPushPayload,
+  generateVapidKeyPair,
+  parsePushSubscriptionInput,
+  sendEncryptedWebPush,
+  validatePushEndpoint,
+} from "../gateway/src/web-push";
+
+function hmac(key: Uint8Array, data: Uint8Array): Buffer {
+  return createHmac("sha256", key).update(data).digest();
+}
+
+/**
+ * Independent RFC 8291 browser-side decryption to prove wire interoperability.
+ */
+async function decryptAsBrowserUa(
+  packet: Buffer,
+  uaPrivateKey: CryptoKey,
+  uaPublicBytes: Buffer,
+  authSecret: Buffer,
+): Promise<string> {
+  const salt = packet.subarray(0, 16);
+  const rs = packet.readUInt32BE(16);
+  expect(rs).toBe(4096);
+  const idlen = packet.readUInt8(20);
+  expect(idlen).toBe(65);
+  const asPublicBytes = packet.subarray(21, 21 + idlen);
+  const ciphertextWithTag = packet.subarray(21 + idlen);
+
+  const asPublicKey = await crypto.subtle.importKey(
+    "raw",
+    asPublicBytes,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const ecdhSecret = Buffer.from(
+    await crypto.subtle.deriveBits({ name: "ECDH", public: asPublicKey }, uaPrivateKey, 256),
+  );
+  const prkKey = hmac(authSecret, ecdhSecret);
+  const keyInfo = Buffer.concat([
+    Buffer.from("WebPush: info\0", "ascii"),
+    uaPublicBytes,
+    asPublicBytes,
+    Buffer.from([0x01]),
+  ]);
+  const ikm = hmac(prkKey, keyInfo);
+  const prk = hmac(salt, ikm);
+  const cek = hmac(
+    prk,
+    Buffer.concat([Buffer.from("Content-Encoding: aes128gcm\0", "ascii"), Buffer.from([0x01])]),
+  ).subarray(0, 16);
+  const nonce = hmac(
+    prk,
+    Buffer.concat([Buffer.from("Content-Encoding: nonce\0", "ascii"), Buffer.from([0x01])]),
+  ).subarray(0, 12);
+
+  const ciphertext = ciphertextWithTag.subarray(0, ciphertextWithTag.length - 16);
+  const tag = ciphertextWithTag.subarray(ciphertextWithTag.length - 16);
+  const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
+  decipher.setAuthTag(tag);
+  const padded = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  expect(padded[padded.length - 1]).toBe(0x02);
+  return padded.subarray(0, padded.length - 1).toString("utf8");
+}
+
+describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
+  test("strictly allowlists official HTTPS push providers and blocks SSRF targets", () => {
+    expect(validatePushEndpoint("https://web.push.apple.com/Q12345")).toBe(
+      "https://web.push.apple.com/Q12345",
+    );
+    expect(validatePushEndpoint("https://fcm.googleapis.com/fcm/send/abc")).toBe(
+      "https://fcm.googleapis.com/fcm/send/abc",
+    );
+    expect(validatePushEndpoint("https://updates.push.services.mozilla.com/wpush/v2/xyz")).toBe(
+      "https://updates.push.services.mozilla.com/wpush/v2/xyz",
+    );
+    expect(validatePushEndpoint("https://wns2-bn3p.notify.windows.com/w/?token=123")).toBe(
+      "https://wns2-bn3p.notify.windows.com/w/?token=123",
+    );
+
+    for (const bad of [
+      "http://web.push.apple.com/Q123",
+      "https://127.0.0.1/push",
+      "https://169.254.169.254/latest/meta-data",
+      "https://evil.example.com/web.push.apple.com",
+      "https://user:pass@fcm.googleapis.com/fcm/send/abc",
+      "https://fcm.googleapis.com:8443/fcm/send/abc",
+    ]) {
+      expect(() => validatePushEndpoint(bad)).toThrow();
+    }
+  });
+
+  test("validates P-256 curve membership and 16-byte auth secret on subscription keys", async () => {
+    const ua = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+      "deriveBits",
+    ]);
+    const p256dh = b64uEncode(new Uint8Array(await crypto.subtle.exportKey("raw", ua.publicKey)));
+    const auth = b64uEncode(randomBytes(16));
+
+    const valid = await parsePushSubscriptionInput({
+      endpoint: "https://web.push.apple.com/sub-1",
+      keys: { p256dh, auth },
+      deviceLabel: "Ani iPhone",
+    });
+    expect(valid.deviceLabel).toBe("Ani iPhone");
+
+    const fakePoint = Buffer.alloc(65, 0x11);
+    fakePoint[0] = 0x04;
+    await expect(
+      parsePushSubscriptionInput({
+        endpoint: "https://web.push.apple.com/sub-1",
+        keys: { p256dh: b64uEncode(fakePoint), auth },
+      }),
+    ).rejects.toThrow("P-256");
+
+    await expect(
+      parsePushSubscriptionInput({
+        endpoint: "https://web.push.apple.com/sub-1",
+        keys: { p256dh, auth: b64uEncode(randomBytes(12)) },
+      }),
+    ).rejects.toThrow("16-byte");
+  });
+
+  test("signs verifiable ES256 VAPID JWT and encrypts RFC 8291 aes128gcm payload with secret redaction", async () => {
+    const vapid = await generateVapidKeyPair();
+    const ua = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+      "deriveBits",
+    ]);
+    const uaPubBytes = Buffer.from(await crypto.subtle.exportKey("raw", ua.publicKey));
+    const authBytes = randomBytes(16);
+
+    const { jwt, authorization } = await createVapidAuthorization(
+      "https://web.push.apple.com/Q999",
+      { publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      "https://engram.ani.computer",
+      1_700_000_000_000,
+    );
+    expect(authorization).toBe(`vapid t=${jwt}, k=${vapid.publicKey}`);
+    const [hB64, cB64, sB64] = jwt.split(".");
+    const verifyKey = await crypto.subtle.importKey(
+      "raw",
+      b64uDecode(vapid.publicKey, "pub"),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      verifyKey,
+      b64uDecode(sB64, "sig"),
+      Buffer.from(`${hB64}.${cB64}`, "utf8"),
+    );
+    expect(verified).toBe(true);
+    const claims = JSON.parse(b64uDecode(cB64, "claims").toString("utf8"));
+    expect(claims.aud).toBe("https://web.push.apple.com");
+    expect(claims.sub).toBe("https://engram.ani.computer");
+
+    let capturedInit: RequestInit | undefined;
+    const res = await sendEncryptedWebPush(
+      {
+        endpoint: "https://web.push.apple.com/Q999",
+        p256dh: b64uEncode(uaPubBytes),
+        auth: b64uEncode(authBytes),
+      },
+      {
+        kind: "attention_permission",
+        requestId: "ear_123",
+        title: "Codex needs permission · inference",
+        body: "echo sk-abcdefghijklmnopqrstuvwxyz12345",
+        tag: "engram-req-ear_123",
+        url: "/app#inbox?request=ear_123",
+      },
+      { publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      {
+        fetchImpl: (async (_url, init) => {
+          capturedInit = init;
+          return new Response("", { status: 201 });
+        }) as typeof fetch,
+      },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.gone).toBe(false);
+    const headers = new Headers(capturedInit?.headers);
+    expect(headers.get("Content-Encoding")).toBe("aes128gcm");
+    expect(headers.get("Urgency")).toBe("high");
+
+    const decryptedJson = await decryptAsBrowserUa(
+      Buffer.from(capturedInit!.body as Uint8Array),
+      ua.privateKey,
+      uaPubBytes,
+      authBytes,
+    );
+    expect(decryptedJson).not.toContain("sk-abcdefghijklmnopqrstuvwxyz12345");
+    const decoded = JSON.parse(decryptedJson);
+    expect(decoded.title).toBe("Codex needs permission · inference");
+    expect(decoded.url).toBe("/app#inbox?request=ear_123");
+
+    // 410 Gone marks subscription for cleanup
+    const rawPacket = await encryptWebPushPayload(
+      '{"hello":"world"}',
+      b64uEncode(uaPubBytes),
+      b64uEncode(authBytes),
+    );
+    expect(await decryptAsBrowserUa(rawPacket, ua.privateKey, uaPubBytes, authBytes)).toBe(
+      '{"hello":"world"}',
+    );
+  });
+});

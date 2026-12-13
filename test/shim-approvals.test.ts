@@ -50,6 +50,13 @@ describe('native execution approval bridge', () => {
     expect(fake.calls.every(call => call.headers.Authorization === `Bearer ${config().secret}`)).toBe(true);
     expect(JSON.stringify(result)).not.toContain('updatedPermissions'); expect(JSON.stringify(result)).not.toContain('updatedInput');
   });
+  test('denial with steeringNote forwards redacted steering guidance to the native agent', async () => {
+    const fake = relay('deny', { steeringNote: 'Use bun test instead of npm test (token sk-abcdefghijklmnopqrstuvwxyz12345)' });
+    const result = await bridge.permissionHook('claude', hook(), config(), fake);
+    expect(result.hookSpecificOutput.decision.behavior).toBe('deny');
+    expect(result.hookSpecificOutput.decision.message).toContain('Steering instruction: Use bun test instead of npm test');
+    expect(result.hookSpecificOutput.decision.message).not.toContain('sk-abcdefghijklmnopqrstuvwxyz12345');
+  });
   test('a mismatched decision never authorizes a changed command or another native session', async () => {
     const fake = relay('approve', { sessionId: 'another-session' });
     expect(await bridge.permissionHook('claude', hook(), config(), fake)).toEqual({});

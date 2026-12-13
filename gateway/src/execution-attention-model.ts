@@ -5,7 +5,14 @@ import { isHuman, normalizeToken, type TokenRecord } from "./policies";
 export class ExecutionAttentionError extends Error {
   constructor(message: string, public status = 400, public code = "invalid_request") { super(message); }
 }
-export const MODES = Object.freeze({ "claude-code": "permission-hook", openclaw: "gateway-approval", codex: "codex-permission-hook" });
+export const MODES = Object.freeze({
+  "claude-code": "permission-hook",
+  openclaw: "gateway-approval",
+  codex: "codex-permission-hook",
+  cursor: "cursor-before-shell",
+  "gemini-cli": "gemini-before-tool",
+  devin: "devin-pre-tool",
+});
 export const LIVE_RUNTIME_MS = 120_000;
 export const TERMINAL_REQUESTS = new Set(["completed", "denied", "expired", "cancelled", "answered_elsewhere", "response_window_ended"]);
 export const iso = (value: unknown): string | null => value ? new Date(value as string).toISOString() : null;

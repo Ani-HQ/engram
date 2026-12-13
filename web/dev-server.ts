@@ -1098,7 +1098,8 @@ async function serveStatic(url: URL, head = false): Promise<Response> {
   const publicBrandAsset = assetPath.startsWith("/brand/") || ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/site.webmanifest"].includes(assetPath);
   // Only this loopback sample-data server permits same-origin review frames.
   // Production's static responses keep frame-ancestors 'none'.
-  return new Response(content, { status, headers: { ...(type ? { "Content-Type": type } : {}), "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'", ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}) } });
+  const isSw = assetPath === "/sw.js";
+  return new Response(content, { status, headers: { ...(type ? { "Content-Type": type } : {}), "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'", ...(isSw ? { "Service-Worker-Allowed": "/" } : {}), ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}) } });
 }
 
 async function bodyObject(req: Request): Promise<any> {

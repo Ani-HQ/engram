@@ -5,7 +5,7 @@ import { sql } from "./db";
 import { sha256 } from "./hash";
 import { issueToken, type TokenRecord } from "./auth";
 import { normalizeEmail, publicUrlFrom, type Org } from "./orgs";
-import { isHuman } from "./policies";
+import { isHuman, type ActorRole } from "./policies";
 import { clientAddress } from "./site-analytics";
 
 // Browser-approved installer sign-in, in the spirit of RFC 8628. The terminal
@@ -14,8 +14,10 @@ import { clientAddress } from "./site-analytics";
 // Access keys are issued only once, when the approved request is collected.
 
 export const DEVICE_AGENT_LABELS = Object.freeze({
-  "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor",
-  openclaw: "OpenClaw", hermes: "Hermes Agent", amp: "Amp", devin: "Devin CLI",
+  "claude-code": "Claude Code", "claude-desktop": "Claude Desktop", codex: "Codex", cursor: "Cursor",
+  antigravity: "Antigravity", vscode: "VS Code", windsurf: "Windsurf", "gemini-cli": "Gemini CLI",
+  copilot: "GitHub Copilot", opencode: "OpenCode", openclaw: "OpenClaw", hermes: "Hermes Agent",
+  amp: "Amp", devin: "Devin CLI",
 } as const);
 // Each supported agent at most once per request.
 export const DEVICE_AGENT_LIMIT = Object.keys(DEVICE_AGENT_LABELS).length;
@@ -28,15 +30,17 @@ export const DEVICE_START_WINDOW_MINUTES = 10;
 // A ceiling across all clients bounds the table even if addresses are spoofed.
 export const DEVICE_START_GLOBAL_LIMIT = 1000;
 const TOKEN_NAME_LIMIT = 100;
+const SESSION_TTL_DAYS = 14;
 const MAX_BODY = 4096;
 // Allow a little network jitter before asking a client to slow down.
 const POLL_TOLERANCE_MS = 500;
 
 export type DeviceAgent = { harness: DeviceHarness; label: string | null };
-export type DeviceStart = { device: string; agents: DeviceAgent[] };
+export type DeviceStart = { device: string; agents: DeviceAgent[]; companion?: boolean };
 export type DeviceStatus = "pending" | "approved" | "denied" | "consumed" | "expired";
 export type DeviceRow = {
   id: number; status: "pending" | "approved" | "denied" | "consumed"; device: string; agents: DeviceAgent[];
+  companion?: boolean;
   userCode: string; orgId: number | null; decidedByEmail: string | null; createdAt: Date; expiresAt: Date; lastPolledAt: Date | null;
 };
 
@@ -55,8 +59,11 @@ function printable(value: unknown, max: number): string | null {
 export function parseDeviceStart(body: unknown): DeviceStart | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const input = body as Record<string, unknown>;
+  if (input.companion !== undefined && typeof input.companion !== "boolean") return null;
+  const companion = input.companion === true;
   const device = printable(input.device, 80);
-  if (!device || !Array.isArray(input.agents) || input.agents.length < 1 || input.agents.length > DEVICE_AGENT_LIMIT) return null;
+  const minAgents = companion ? 0 : 1;
+  if (!device || !Array.isArray(input.agents) || input.agents.length < minAgents || input.agents.length > DEVICE_AGENT_LIMIT) return null;
   const agents: DeviceAgent[] = [];
   for (const raw of input.agents) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -70,7 +77,7 @@ export function parseDeviceStart(body: unknown): DeviceStart | null {
     }
     agents.push({ harness: harness as DeviceHarness, label: parsedLabel });
   }
-  return { device, agents };
+  return companion ? { device, agents, companion: true } : { device, agents };
 }
 
 export function parseDeviceCode(body: unknown): string | null {
@@ -128,14 +135,29 @@ export function clientHash(req: Request, secret = process.env.ENGRAM_TENANT_CRED
   return createHmac("sha256", createHash("sha256").update(`engram-device-auth\n${secret}`).digest()).update(clientAddress(req)).digest("hex").slice(0, 32);
 }
 
-function parseAgents(value: unknown): DeviceAgent[] {
-  const list = typeof value === "string" ? JSON.parse(value) : value;
-  return Array.isArray(list) ? list.filter(agent => agent && Object.hasOwn(DEVICE_AGENT_LABELS, agent.harness)).map(agent => ({ harness: agent.harness, label: typeof agent.label === "string" ? agent.label : null })) : [];
+function parseStoredAgents(value: unknown): { agents: DeviceAgent[]; companion: boolean } {
+  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  const companion = Boolean(parsed && !Array.isArray(parsed) && typeof parsed === "object" && (parsed as Record<string, unknown>).companion === true);
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).agents)
+      ? (parsed as Record<string, unknown>).agents as unknown[]
+      : [];
+  const agents = list
+    .filter(agent => agent && typeof agent === "object" && Object.hasOwn(DEVICE_AGENT_LABELS, (agent as Record<string, unknown>).harness as string))
+    .map(agent => {
+      const rec = agent as Record<string, unknown>;
+      return { harness: rec.harness as DeviceHarness, label: typeof rec.label === "string" ? rec.label : null };
+    });
+  return { agents, companion };
 }
 
 function toRow(row: any): DeviceRow {
+  const { agents, companion } = parseStoredAgents(row.agents);
   return {
-    id: Number(row.id), status: row.status, device: String(row.device), agents: parseAgents(row.agents), userCode: String(row.user_code),
+    id: Number(row.id), status: row.status, device: String(row.device), agents,
+    ...(companion ? { companion: true } : {}),
+    userCode: String(row.user_code),
     orgId: row.org_id === null || row.org_id === undefined ? null : Number(row.org_id), decidedByEmail: row.decided_by_email ? String(row.decided_by_email) : null,
     createdAt: new Date(row.created_at), expiresAt: new Date(row.expires_at), lastPolledAt: row.last_polled_at ? new Date(row.last_polled_at) : null,
   };
@@ -158,9 +180,10 @@ export async function startDeviceAuthorization(input: DeviceStart, client: strin
   const expiresAt = new Date(now.getTime() + DEVICE_CODE_TTL_SECONDS * 1000);
   for (let attempt = 0; attempt < 5; attempt++) {
     const userCode = generateUserCode();
+    const storedAgents = input.companion ? { companion: true, agents: input.agents } : input.agents;
     const rows = await db`
       INSERT INTO device_authorizations (device_code_hash, user_code, device, agents, client_hash, created_at, expires_at)
-      VALUES (${sha256(deviceCode)}, ${userCode}, ${input.device}, ${db.json(input.agents)}, ${client}, ${now}, ${expiresAt})
+      VALUES (${sha256(deviceCode)}, ${userCode}, ${input.device}, ${db.json(storedAgents)}, ${client}, ${now}, ${expiresAt})
       ON CONFLICT (user_code) DO NOTHING RETURNING id`;
     if (!rows.length) continue;
     const base = publicUrl.replace(/\/$/, ""), shown = formatUserCode(userCode);
@@ -175,7 +198,7 @@ export async function startDeviceAuthorization(input: DeviceStart, client: strin
 
 export type PollResult =
   | { status: "pending" | "slow_down" | "denied" | "expired" | "consumed" }
-  | { status: "approved"; host: string; mcp: string; workspace: { id: number; name: string }; tokens: { harness: DeviceHarness; name: string; token: string }[] };
+  | { status: "approved"; host: string; mcp: string; workspace: { id: number; name: string }; tokens: { harness: DeviceHarness; name: string; token: string }[]; companionSession?: string; role?: ActorRole };
 
 export async function pollDeviceAuthorization(deviceCode: string, publicUrl: string, deps: DeviceDeps = {}): Promise<PollResult> {
   const db = deps.db ?? sql, now = deps.now?.() ?? new Date();
@@ -194,9 +217,16 @@ export async function pollDeviceAuthorization(deviceCode: string, publicUrl: str
     const org = row.orgId ? (await tx`SELECT id, name FROM orgs WHERE id = ${row.orgId}`)[0] : null;
     const email = row.decidedByEmail ? normalizeEmail(row.decidedByEmail) : null;
     let tokens: { harness: DeviceHarness; name: string; token: string }[] = [];
+    let companionSession: string | undefined;
+    let approverRole: ActorRole | undefined;
     try {
       if (!org || !email) throw new Error("approval is incomplete");
-      tokens = await tx.savepoint(async sp => {
+      const issuedResult = await tx.savepoint(async sp => {
+        const [member] = await sp`
+          SELECT id, role FROM org_members
+          WHERE org_id = ${row.orgId} AND email = ${email} AND role IN ('owner', 'member')
+          FOR UPDATE`;
+        if (!member) throw new Error("approver is not a current workspace member");
         const taken = new Set((await sp`SELECT name FROM tokens WHERE org_id = ${row.orgId}`).map(item => String(item.name)));
         const issued: { harness: DeviceHarness; name: string; token: string }[] = [];
         for (const agent of row.agents) {
@@ -206,8 +236,27 @@ export async function pollDeviceAuthorization(deviceCode: string, publicUrl: str
           const token = await issueToken(row.orgId!, name, true, email, sp as unknown as postgres.Sql, { harness: agent.harness, label: agent.label });
           issued.push({ harness: agent.harness, name, token });
         }
-        return issued;
+        let sessionSecret: string | undefined;
+        const role = (member.role === "owner" ? "owner" : "member") as ActorRole;
+        if (row.companion) {
+          sessionSecret = `ens_${randomBytes(24).toString("base64url")}`;
+          const sessionName = `Engram Menu Bar on ${row.device}`.slice(0, TOKEN_NAME_LIMIT);
+          await sp`
+            INSERT INTO sessions (org_id, name, role, email, sha256_hash, expires_at)
+            VALUES (
+              ${row.orgId},
+              ${sessionName},
+              ${role},
+              ${email},
+              ${sha256(sessionSecret)},
+              ${new Date(now.getTime() + SESSION_TTL_DAYS * 86_400_000)}
+            )`;
+        }
+        return { issued, sessionSecret, role };
       });
+      tokens = issuedResult.issued;
+      companionSession = issuedResult.sessionSecret;
+      approverRole = issuedResult.role;
     } catch (error) {
       // Approval no longer holds (for example, the approver left the workspace).
       console.error("[device] key issue failed:", failureCode(error));
@@ -216,13 +265,21 @@ export async function pollDeviceAuthorization(deviceCode: string, publicUrl: str
     }
     await tx`UPDATE device_authorizations SET status = 'consumed', consumed_at = ${now}, last_polled_at = ${now} WHERE id = ${row.id}`;
     const host = publicUrl.replace(/\/$/, "");
-    return { status: "approved" as const, host, mcp: `${host}/mcp`, workspace: { id: Number(org.id), name: String(org.name) }, tokens };
+    return {
+      status: "approved" as const,
+      host,
+      mcp: `${host}/mcp`,
+      workspace: { id: Number(org.id), name: String(org.name) },
+      tokens,
+      ...(companionSession ? { companionSession, role: approverRole } : {}),
+    };
   }) as Promise<PollResult>;
 }
 
 export function publicDeviceRequest(row: DeviceRow, now: Date) {
   return {
     userCode: formatUserCode(row.userCode), device: row.device,
+    ...(row.companion ? { companion: true } : {}),
     agents: row.agents.map(agent => ({ harness: agent.harness, label: agent.label ?? DEVICE_AGENT_LABELS[agent.harness] })),
     createdAt: row.createdAt.toISOString(), expiresAt: row.expiresAt.toISOString(), status: deviceStatus(row, now),
   };

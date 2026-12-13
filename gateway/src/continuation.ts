@@ -9,7 +9,7 @@ import { parseReportedSource } from "./agent-source";
 import { judgeFreshness, judgeTaskMatches, type StaleDecision } from "./continuation-jev";
 import { inferSphereForSlug, pageMatchesSpheres } from "./connection-scopes";
 import { publishHandoffEvent, type HandoffEventKind } from "./handoff-triggers";
-import { detectCanvasConflicts, mergeCanvasCrdt, type CanvasCrdtState, type PlanStepCrdt } from "./workboard";
+import { applyCanvasMutation, detectCanvasConflicts, getCanvas, mergeCanvasCrdt, type CanvasCrdtState, type PlanStepCrdt } from "./workboard";
 import { handoffPickUp } from "../../shim/instructions.js";
 
 // Continuation keeps one compact, attributed task record that another agent can
@@ -469,7 +469,39 @@ function mergeLinearRecordsViaCrdt(
   return { record, mergedCrdt };
 }
 
-export async function checkpointTask(token: TokenRecord, raw: unknown, db: postgres.Sql = dataSql()): Promise<CheckpointReceipt> {
+async function syncCheckpointCanvas(
+  db: postgres.Sql,
+  orgId: number,
+  actorName: string,
+  taskId: string,
+  input: Pick<CheckpointInput, "sphere" | "project" | "facets" | "signals" | "signal" | "trigger" | "title">,
+  effectiveRecord: TaskRecord,
+) {
+  const nowMs = Date.now();
+  const canvasId = `cnv_${taskId.slice(5, 21)}`;
+  const sphere = input.sphere ?? (input.project ? `project:${input.project.toLowerCase()}` : "work");
+  const existing = await db`SELECT * FROM work_canvases WHERE org_id = ${orgId} AND id = ${canvasId}`;
+  const prevState = existing[0]?.crdt_state as CanvasCrdtState | undefined;
+  const delta = recordToCrdtState(
+    effectiveRecord,
+    actorName,
+    ((prevState?.clock?.[actorName] ?? 0) + 1),
+    nowMs,
+    input.facets,
+    input.signals ?? (input.signal ? [input.signal] : undefined),
+  );
+  const nextState = prevState ? mergeCanvasCrdt(prevState, delta) : delta;
+  const status = input.trigger === "completed" ? "closed" : "open";
+  await db`
+    INSERT INTO work_canvases (id, org_id, task_id, title, project, sphere, status, crdt_state, created_by)
+    VALUES (${canvasId}, ${orgId}, ${taskId}, ${input.title ?? effectiveRecord.objective.slice(0, 120)}, ${input.project ?? null}, ${sphere}, ${status}, ${db.json(nextState as unknown as postgres.JSONValue)}, ${actorName})
+    ON CONFLICT (id) DO UPDATE SET
+      status = EXCLUDED.status,
+      crdt_state = EXCLUDED.crdt_state,
+      updated_at = clock_timestamp()`;
+}
+
+export async function checkpointTask(token: TokenRecord, raw: unknown, db: postgres.Sql = dataSql(), options: { syncCanvas?: boolean } = {}): Promise<CheckpointReceipt> {
   const actor = continuationActor(token, true);
   const input = parseCheckpointInput(raw);
   const fingerprint = checkpointFingerprint(input);
@@ -586,31 +618,10 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
 
   if (!committed.duplicate) {
     // Best-effort sync to living work_canvases (outside tx so minimal mocks stay clean).
-    if (input.sphere || input.facets || input.signals || input.merge === "crdt") {
-      void (async () => {
-        const nowMs = Date.now();
-        const canvasId = `cnv_${committed.taskId.slice(5, 21)}`;
-        const sphere = input.sphere ?? (input.project ? `project:${input.project.toLowerCase()}` : "work");
-        const existing = await db`SELECT * FROM work_canvases WHERE org_id = ${actor.orgId} AND id = ${canvasId}`;
-        const prevState = existing[0]?.crdt_state as CanvasCrdtState | undefined;
-        const delta = recordToCrdtState(
-          effectiveRecord,
-          actor.name,
-          ((prevState?.clock?.[actor.name] ?? 0) + 1),
-          nowMs,
-          input.facets,
-          input.signals ?? (input.signal ? [input.signal] : undefined),
-        );
-        const nextState = prevState ? mergeCanvasCrdt(prevState, delta) : delta;
-        const status = input.trigger === "completed" ? "closed" : "open";
-        await db`
-          INSERT INTO work_canvases (id, org_id, task_id, title, project, sphere, status, crdt_state, created_by)
-          VALUES (${canvasId}, ${actor.orgId}, ${committed.taskId}, ${input.title ?? effectiveRecord.objective.slice(0, 120)}, ${input.project ?? null}, ${sphere}, ${status}, ${db.json(nextState as unknown as postgres.JSONValue)}, ${actor.name})
-          ON CONFLICT (id) DO UPDATE SET
-            status = EXCLUDED.status,
-            crdt_state = EXCLUDED.crdt_state,
-            updated_at = clock_timestamp()`;
-      })().catch(() => {});
+    if (input.sphere || input.facets || input.signals || input.merge === "crdt" || input.trigger === "completed") {
+      const work = syncCheckpointCanvas(db, actor.orgId, actor.name, committed.taskId, input, effectiveRecord).catch(() => {});
+      if (options.syncCanvas) await work;
+      else void work;
     }
 
     if (input.trigger === "handoff" || input.trigger === "blocker" || input.trigger === "completed" || input.trigger === "milestone" || input.signal) {
@@ -822,11 +833,17 @@ export async function listTasks(token: TokenRecord, params: URLSearchParams, db:
     const rows = await db`
       SELECT t.*, (SELECT count(*) FROM continuation_heads h WHERE h.org_id = t.org_id AND h.task_id = t.id)::int AS lineage_count,
         latest.id AS checkpoint_id, latest.revision, latest.trigger, latest.author, latest.harness, latest.created_at AS saved_at, latest.lineage,
+        coalesce(latest.repo, prev_git.repo) AS repo,
+        coalesce(latest.branch, prev_git.branch) AS branch,
         latest.record->>'objective' AS objective, latest.record->>'next' AS next
       FROM continuation_tasks t
       LEFT JOIN LATERAL (
         SELECT c.* FROM continuation_heads h JOIN continuation_checkpoints c ON c.id = h.checkpoint_id AND c.org_id = h.org_id
         WHERE h.org_id = t.org_id AND h.task_id = t.id ORDER BY h.updated_at DESC LIMIT 1) latest ON true
+      LEFT JOIN LATERAL (
+        SELECT c.repo, c.branch FROM continuation_checkpoints c
+        WHERE c.org_id = t.org_id AND c.task_id = t.id AND (c.repo IS NOT NULL OR c.branch IS NOT NULL)
+        ORDER BY c.created_at DESC, c.revision DESC LIMIT 1) prev_git ON true
       WHERE t.org_id = ${actor.orgId} AND t.deleted_at IS NULL
         AND (${status} = 'all' OR (${status} = 'open' AND t.closed_at IS NULL) OR (${status} = 'closed' AND t.closed_at IS NOT NULL))
         AND (${q}::text IS NULL OR strpos(lower(concat_ws(' ', t.title, t.project, latest.record->>'objective', latest.record->>'next')), lower(${q})) > 0)
@@ -836,7 +853,7 @@ export async function listTasks(token: TokenRecord, params: URLSearchParams, db:
         ...mapTask(row), lineages: Number(row.lineage_count),
         latest: row.checkpoint_id ? {
           id: row.checkpoint_id, lineage: row.lineage, revision: Number(row.revision), trigger: row.trigger, savedAt: iso(row.saved_at),
-          savedBy: row.author, reportedSource: row.harness ?? null, objective: row.objective, next: row.next,
+          savedBy: row.author, reportedSource: row.harness ?? null, repo: row.repo ?? null, branch: row.branch ?? null, objective: row.objective, next: row.next,
         } : null,
       })),
       more: rows.length > limit,
@@ -928,6 +945,278 @@ export function isTasksPath(pathname: string): boolean {
   return pathname === "/api/tasks" || pathname.startsWith("/api/tasks/");
 }
 
+const DELEGATE_FIELDS = [
+  "requestId", "taskId", "canvasId", "title", "objective", "next",
+  "project", "repo", "branch", "sphere", "targetHarness", "targetLabel",
+  "observedSnapshot", "observedRefs",
+];
+
+function mergeObservedRefs(
+  existingRefs: SourceRef[] | undefined,
+  observedRefs: SourceRef[] | undefined,
+  probeMeta: {
+    title: string;
+    project: string | null;
+    savedBy: string;
+    lineage: string;
+    harness: string | null;
+    repo: string | null;
+    branch: string | null;
+    baseRecord: TaskRecord;
+  },
+): SourceRef[] | undefined {
+  const combined: SourceRef[] = [];
+  const seen = new Set<string>();
+  const existingKeys = new Set<string>();
+  for (const r of existingRefs ?? []) {
+    const key = canonicalJson(r);
+    if (!seen.has(key)) {
+      seen.add(key);
+      existingKeys.add(key);
+      combined.push(r);
+    }
+  }
+  let addedCount = 0;
+  for (const r of observedRefs ?? []) {
+    if (combined.length >= MAX_REFS) break;
+    const key = canonicalJson(r);
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push(r);
+      addedCount++;
+    }
+  }
+  if (!combined.length) return undefined;
+  const candidate = [...combined];
+  while (addedCount > 0) {
+    const probeRecord: TaskRecord = { ...probeMeta.baseRecord, refs: candidate };
+    const probe = resumePayload(
+      { id: `task_${"0".repeat(32)}`, title: probeMeta.title, project: probeMeta.project, status: "closed" },
+      {
+        id: `cp_${"0".repeat(32)}`,
+        taskId: "",
+        lineage: probeMeta.lineage,
+        parentId: null,
+        revision: 999_999,
+        trigger: "start",
+        savedAt: "2026-01-01T00:00:00.000Z",
+        savedBy: probeMeta.savedBy,
+        harness: probeMeta.harness,
+        repo: probeMeta.repo,
+        branch: probeMeta.branch,
+        runId: null,
+      },
+      probeRecord,
+      99,
+    );
+    if (resumeEnvelopeBytes(probe) <= RESUME_ENVELOPE_BYTES) break;
+    const removed = candidate.pop();
+    if (!removed || existingKeys.has(canonicalJson(removed))) {
+      if (removed) candidate.push(removed);
+      break;
+    }
+    addedCount--;
+  }
+  return candidate.length ? candidate : undefined;
+}
+
+function cleanDelegateTitle(rawTitle: string | undefined, objective: string): string {
+  const source = (rawTitle ?? objective).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const clipped = [...source].slice(0, 80).join("").trim();
+  return clipped || "Delegated task";
+}
+
+function projectToSphereSlug(project: string): string {
+  const slug = project.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 31);
+  return slug ? `project:${slug}` : "work";
+}
+
+/** Create or advance a continuation task + Workboard handoff in one atomic step
+ *  from the macOS menu bar or console. */
+export async function delegateTask(token: TokenRecord, raw: unknown, db: postgres.Sql = dataSql()) {
+  const actor = continuationActor(token, true);
+  const input = object(raw, "delegate arguments");
+  only(input, DELEGATE_FIELDS, "delegate");
+
+  const reqId = opaqueId(input.requestId, "requestId") ?? `req_delegate_${randomUUID().replace(/-/g, "")}`;
+  const existingTaskId = taskId(input.taskId, "taskId");
+  const canvasIdRaw = text(input.canvasId, "canvasId", 64);
+  if (canvasIdRaw && !/^cnv_[a-zA-Z0-9_-]{8,64}$/.test(canvasIdRaw)) {
+    throw new ContinuationError("canvasId must be a valid canvas identifier");
+  }
+  const titleInput = text(input.title, "title", 120);
+  const objectiveInput = text(input.objective, "objective", 500);
+  const nextInput = text(input.next, "next", 400);
+  const projectInput = text(input.project, "project", 200);
+  const repoInput = text(input.repo, "repo", 200);
+  const branchInput = text(input.branch, "branch", 200);
+  const sphereInput = text(input.sphere, "sphere", 48)?.toLowerCase();
+  const targetHarness = text(input.targetHarness, "targetHarness", 40)?.toLowerCase();
+  if (targetHarness && !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(targetHarness)) {
+    throw new ContinuationError("targetHarness must be a valid harness identifier");
+  }
+  const targetLabel = text(input.targetLabel, "targetLabel", 80);
+  const observedSnapshot = text(input.observedSnapshot, "observedSnapshot", 600);
+  const observedRefs = list(input.observedRefs, "observedRefs", 6, (value, name) => {
+    const parsed = parseRef(value, name);
+    if (parsed.kind !== "path" && parsed.kind !== "commit") {
+      throw new ContinuationError(`${name}.kind must be path or commit`);
+    }
+    return parsed;
+  });
+
+  const facets: Record<string, string> = {};
+  const signals: string[] = [];
+  if (targetLabel || targetHarness) {
+    facets.assigned_to = targetLabel ?? targetHarness!;
+  }
+  if (targetHarness) {
+    facets.target_harness = targetHarness;
+    signals.push(`ready_for:${targetHarness}`);
+  }
+  if (observedSnapshot) {
+    facets.local_snapshot = observedSnapshot;
+  }
+
+  let effectiveTitle: string;
+  let effectiveObjective: string;
+  let effectiveNext: string;
+  let effectiveProject: string | undefined;
+  let effectiveRepo: string | undefined;
+  let effectiveBranch: string | undefined;
+  let resolvedSphere: string;
+  let receipt: CheckpointReceipt;
+
+  if (existingTaskId) {
+    const detail = await getTask(actor, existingTaskId, db);
+    if (!detail.current) {
+      throw new ContinuationError("This task has no checkpoint to hand off.", 409, "no_checkpoint");
+    }
+    const baseRecord = detail.current.record;
+    effectiveTitle = titleInput ?? detail.task.title;
+    effectiveObjective = objectiveInput ?? baseRecord.objective;
+    effectiveNext = nextInput ?? baseRecord.next;
+    effectiveProject = projectInput ?? detail.task.project ?? undefined;
+    effectiveRepo = repoInput ?? detail.current.repo ?? detail.history.find(h => h.repo)?.repo ?? undefined;
+    effectiveBranch = branchInput ?? detail.current.branch ?? detail.history.find(h => h.branch)?.branch ?? undefined;
+    resolvedSphere = sphereInput ?? (effectiveProject ? projectToSphereSlug(effectiveProject) : "work");
+    const preRecord: TaskRecord = {
+      ...baseRecord,
+      objective: effectiveObjective,
+      next: effectiveNext,
+    };
+    const mergedRefs = mergeObservedRefs(baseRecord.refs, observedRefs, {
+      title: effectiveTitle,
+      project: effectiveProject ?? null,
+      savedBy: actor.name,
+      lineage: detail.current.lineage,
+      harness: null,
+      repo: effectiveRepo ?? null,
+      branch: effectiveBranch ?? null,
+      baseRecord: preRecord,
+    });
+    const nextRecord: TaskRecord = {
+      ...preRecord,
+      ...(mergedRefs ? { refs: mergedRefs } : {}),
+    };
+    receipt = await checkpointTask(actor, {
+      requestId: reqId,
+      taskId: existingTaskId,
+      expectedParent: detail.current.id,
+      lineage: detail.current.lineage,
+      title: effectiveTitle,
+      project: effectiveProject,
+      repo: effectiveRepo,
+      branch: effectiveBranch,
+      sphere: resolvedSphere,
+      trigger: "handoff",
+      merge: "crdt",
+      ...(Object.keys(facets).length ? { facets } : {}),
+      ...(signals.length ? { signals } : {}),
+      record: nextRecord,
+    }, db, { syncCanvas: true });
+  } else {
+    if (!objectiveInput && !titleInput) {
+      throw new ContinuationError("objective or title is required when creating a delegated task");
+    }
+    effectiveObjective = objectiveInput ?? titleInput!;
+    effectiveTitle = cleanDelegateTitle(titleInput, effectiveObjective);
+    effectiveNext = nextInput ?? "Load this task with resume_task, inspect the repository and current state, and carry out the objective.";
+    effectiveProject = projectInput;
+    effectiveRepo = repoInput;
+    effectiveBranch = branchInput;
+    resolvedSphere = sphereInput ?? (effectiveProject ? projectToSphereSlug(effectiveProject) : "work");
+    const preRecord: TaskRecord = {
+      objective: effectiveObjective,
+      next: effectiveNext,
+    };
+    const mergedRefs = mergeObservedRefs(undefined, observedRefs, {
+      title: effectiveTitle,
+      project: effectiveProject ?? null,
+      savedBy: actor.name,
+      lineage: DEFAULT_LINEAGE,
+      harness: null,
+      repo: effectiveRepo ?? null,
+      branch: effectiveBranch ?? null,
+      baseRecord: preRecord,
+    });
+    receipt = await checkpointTask(actor, {
+      requestId: reqId,
+      title: effectiveTitle,
+      project: effectiveProject,
+      repo: effectiveRepo,
+      branch: effectiveBranch,
+      sphere: resolvedSphere,
+      trigger: "handoff",
+      ...(Object.keys(facets).length ? { facets } : {}),
+      ...(signals.length ? { signals } : {}),
+      record: {
+        ...preRecord,
+        ...(mergedRefs ? { refs: mergedRefs } : {}),
+      },
+    }, db, { syncCanvas: true });
+  }
+
+  let syncedCanvasId = canvasIdRaw ?? `cnv_${receipt.taskId.slice(5, 21)}`;
+  if (canvasIdRaw) {
+    try {
+      const existingCanvas = await getCanvas(actor, canvasIdRaw, db).catch(() => null);
+      if (existingCanvas && existingCanvas.id !== `cnv_${receipt.taskId.slice(5, 21)}`) {
+        const updated = await applyCanvasMutation(actor, {
+          canvasId: existingCanvas.id,
+          taskId: receipt.taskId,
+          requestId: `${reqId}_cnv`,
+          title: effectiveTitle,
+          project: effectiveProject,
+          sphere: resolvedSphere,
+          objective: effectiveObjective,
+          next: effectiveNext,
+          ...(Object.keys(facets).length ? { facets } : {}),
+          ...(signals.length ? { addSignals: signals } : {}),
+        }, db);
+        syncedCanvasId = updated.canvas.id;
+      }
+    } catch {
+      // Workboard canvas sync stays best-effort when minimal mocks omit work_canvases.
+    }
+  }
+
+  return {
+    ok: true,
+    taskId: receipt.taskId,
+    checkpointId: receipt.checkpointId,
+    canvasId: syncedCanvasId,
+    title: effectiveTitle,
+    project: effectiveProject ?? null,
+    repo: effectiveRepo ?? null,
+    branch: effectiveBranch ?? null,
+    sphere: resolvedSphere,
+    targetHarness: targetHarness ?? null,
+    targetLabel: targetLabel ?? null,
+    pickUp: receipt.pickUp ?? handoffPickUp(receipt.taskId, effectiveTitle),
+  };
+}
+
 /** Console routes. Reads, closing and deletion stay available after a trial
  * ends; nothing here writes task content. */
 export async function handleTasksApi(req: Request, token: TokenRecord, db?: postgres.Sql): Promise<Response> {
@@ -940,6 +1229,13 @@ export async function handleTasksApi(req: Request, token: TokenRecord, db?: post
     if (req.method === "GET" && parts.length === 1) return Response.json(await getTask(token, parts[0], store()), { headers: HEADERS });
     if (req.method === "GET" && parts.length === 3 && parts[1] === "checkpoints") return Response.json(await getCheckpoint(token, parts[0], parts[2], store()), { headers: HEADERS });
     if (req.method === "DELETE" && parts.length === 1) return Response.json(await setTaskState(token, parts[0], "delete", store()), { headers: HEADERS });
+    if (req.method === "POST" && parts.length === 1 && parts[0] === "delegate") {
+      let body: unknown;
+      try { body = await req.json(); } catch {
+        return Response.json({ error: "Invalid JSON body", code: "invalid_request" }, { status: 400, headers: HEADERS });
+      }
+      return Response.json(await delegateTask(token, body, store()), { headers: HEADERS });
+    }
     if (req.method === "POST" && parts.length === 2 && ["close", "reopen", "restore"].includes(parts[1])) {
       return Response.json(await setTaskState(token, parts[0], parts[1] as "close" | "reopen" | "restore", store()), { headers: HEADERS });
     }

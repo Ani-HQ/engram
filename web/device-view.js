@@ -104,27 +104,36 @@ export function deviceView({
     approved: () => finished({ glyph: "circle-check", heading: "Already approved", description: "Return to your terminal to finish setting up this computer.", actions: [connections] }),
     consumed: () => finished({ glyph: "badge-check", heading: "This computer is connected", description: "Its agents already received their access keys. You can review or revoke them in Connections.", actions: [connections] }),
     "approved-now": () => finished({
-      glyph: "shield-check", heading: "Computer approved", noticeTone: "success",
-      message: "Approved. Return to your terminal. Your agents are being set up.",
-      description: agents.length ? `Your terminal will finish connecting ${agentList(agents)} to ${workspaceName}.` : `Your terminal will finish connecting to ${workspaceName}.`,
+      glyph: "shield-check", heading: request?.companion ? "Menu bar approved" : "Computer approved", noticeTone: "success",
+      message: request?.companion
+        ? "Approved. You can close this tab and return to the Engram menu bar app."
+        : "Approved. Return to your terminal. Your agents are being set up.",
+      description: agents.length ? `Your ${request?.companion ? "menu bar app" : "terminal"} will finish connecting ${agentList(agents)} to ${workspaceName}.` : `Your ${request?.companion ? "menu bar app" : "terminal"} will finish connecting to ${workspaceName}.`,
       actions: [connections],
     }),
     "denied-now": () => finished({ glyph: "circle-x", tone: "danger", heading: "Request denied", message: "Nothing was connected. You can close this tab.", actions: [startOver] }),
     pending: () => {
       const approving = busy === "approve", denying = busy === "deny", disabled = Boolean(busy) || switching;
+      const isCompanion = Boolean(request?.companion);
+      const subtitle = isCompanion
+        ? `Engram Menu Bar on ${request.device} asked to connect installed agents and manage workspace permissions.`
+        : `A terminal on ${request.device} asked to connect its agents to Engram.`;
       return [
-        tile("terminal"),
-        title("Connect this computer?", `A terminal on ${request.device} asked to connect its agents to Engram.`),
+        tile(isCompanion ? "laptop" : "terminal"),
+        title("Connect this computer?", subtitle),
         h("div", { class: "ds-confirm-code" },
-          h("p", { class: "ds-confirm-code-label", id: "device-confirm-label" }, "Check this code matches your terminal"),
+          h("p", { class: "ds-confirm-code-label", id: "device-confirm-label" }, isCompanion ? "Check this code matches your menu bar" : "Check this code matches your terminal"),
           h("span", { class: "ds-confirm-code-value", "aria-describedby": "device-confirm-label" }, request.userCode || shown)),
         details([
           ["Computer", h("span", {}, request.device)],
-          ["Agents", agentsValue(agents)],
+          ...(agents.length ? [["Agents", agentsValue(agents)]] : []),
           ["Workspace", workspaceValue({ workspace, workspaces, switching, onSwitchWorkspace })],
           ["Requested", h("span", { title: new Date(request.createdAt).toLocaleString() }, requestedAgo(request.createdAt, now) || "Recently")],
         ]),
-        h("p", { class: "ds-hint device-grant" }, icon("key-round", { size: 14 }), h("span", {}, `Approving creates one access key for each agent, in your name, with read and write access to ${workspaceName}. You can revoke them in Connections.`)),
+        h("p", { class: "ds-hint device-grant" }, icon("key-round", { size: 14 }), h("span", {},
+          isCompanion
+            ? `Approving links the Engram menu bar app to ${workspaceName}${agents.length ? ` and creates keys for ${agentList(agents)}` : ""}. You can change permissions or revoke keys anytime.`
+            : `Approving creates one access key for each agent, in your name, with read and write access to ${workspaceName}. You can revoke them in Connections.`)),
         error && h("p", { class: "ds-notice", "data-tone": "danger", role: "alert" }, error),
         h("div", { class: "ds-decision-actions device-actions" },
           h("button", { type: "button", disabled, "aria-busy": String(denying), onclick: () => onDeny?.() }, denying ? [icon("loader-circle", { size: 14, class: "ds-spin" }), "Denying…"] : "Deny"),

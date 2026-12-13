@@ -132,6 +132,11 @@ export function extractGraphSignals(text: string): ExtractedGraphSignals {
       if (clean.length >= 2 && clean.length <= 32) entities.add(`project:${clean}`);
       continue;
     }
+    if (lower.startsWith("client:")) {
+      const clean = lower.slice("client:".length).replace(/[^a-z0-9-]+$/g, "");
+      if (clean.length >= 2 && clean.length <= 32) entities.add(`client:${clean}`);
+      continue;
+    }
     const cleanWord = lower.replace(/^[^a-z0-9_-]+|[^a-z0-9_-]+$/g, "");
     if (cleanWord.length >= 4 && cleanWord.length <= 32 && !STOPWORDS.has(cleanWord) && !/^\d+$/.test(cleanWord) && entities.size < 24) {
       entities.add(`term:${cleanWord}`);

@@ -944,7 +944,7 @@ export function conflictChoiceCard({ field = '', branches = [], glyph = null, on
 export function policyTogglePreview({
   toggles = { effect: 'deny', subjects: ['all'], spheres: ['personal'], read: true, write: false, topicPatterns: [], excludeTerms: [] },
   backTranslation = '',
-  spheres = ['personal', 'work', 'projects'],
+  spheres = ['personal', 'work', 'projects', 'clients'],
   editable = true,
   onChange = null,
   onConfirm = null,

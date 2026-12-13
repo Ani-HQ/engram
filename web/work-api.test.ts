@@ -16,7 +16,12 @@ describe("private work console API", () => {
       await api.pairExecutionRuntime(runtimePairPayload("claude-code", "Lenovo", "Default"));
       await api.executionRuntimes();
       await api.revokeExecutionRuntime("ert_one");
-      expect(calls.map(call => call.path)).toEqual(["/api/attention?status=all", "/api/attention/reported%3Atask%2Fone", "/api/attention/ear_one/decision", "/api/jobs?status=open&limit=100", "/api/jobs/task_one", "/api/attention/runtimes", "/api/attention/runtimes", "/api/attention/runtimes/ert_one/revoke"]);
+      await api.steerExecutionRuntime("ert_one", { note: "Run bun test first", rememberRule: true });
+      await api.attentionPush();
+      await api.subscribeAttentionPush({ endpoint: "https://web.push.apple.com/one", keys: { p256dh: "k", auth: "a" } });
+      await api.testAttentionPush();
+      await api.unsubscribeAttentionPush({ id: "eps_one" });
+      expect(calls.map(call => call.path)).toEqual(["/api/attention?status=all", "/api/attention/reported%3Atask%2Fone", "/api/attention/ear_one/decision", "/api/jobs?status=open&limit=100", "/api/jobs/task_one", "/api/attention/runtimes", "/api/attention/runtimes", "/api/attention/runtimes/ert_one/revoke", "/api/attention/runtimes/ert_one/steer", "/api/attention/push", "/api/attention/push", "/api/attention/push/test", "/api/attention/push/unsubscribe"]);
       for (const { options } of calls) {
         const headers = new Headers(options.headers);
         expect(headers.get("X-Engram-Workspace")).toBe("17");
@@ -39,7 +44,10 @@ describe("runtime pairing form", () => {
     expect(runtimePairPayload("claude-code", " Lenovo ", " Default ")).toEqual({ product: "claude-code", host: "Lenovo", profile: "Default", mode: "permission-hook" });
     expect(runtimePairPayload("openclaw", "Fleet", "Main").mode).toBe("gateway-approval");
     expect(runtimePairPayload("codex", "Mac", "Local").mode).toBe("codex-permission-hook");
-    for (const product of ["cursor", "antigravity", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
+    expect(runtimePairPayload("cursor", "Mac", "Local").mode).toBe("cursor-before-shell");
+    expect(runtimePairPayload("gemini-cli", "Mac", "Local").mode).toBe("gemini-before-tool");
+    expect(runtimePairPayload("devin", "Mac", "Local").mode).toBe("devin-pre-tool");
+    for (const product of ["antigravity", "windsurf", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
     expect(() => runtimePairPayload("codex", " ", "Main")).toThrow("machine");
   });
   test("the copyable command contains the host but no pairing credential or URL credentials", () => {

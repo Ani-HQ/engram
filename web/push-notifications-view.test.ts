@@ -1,0 +1,195 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  arrayBufferToBase64Url,
+  base64UrlToUint8Array,
+  detectPushEnvironment,
+  inferPushDeviceLabel,
+  pushNotificationsView,
+} from "./push-notifications-view.js";
+
+class Element {
+  tag: string;
+  attrs: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  children: Element[] = [];
+  events: Record<string, Function> = {};
+  parent: Element | null = null;
+  text = "";
+  open = false;
+  constructor(tag: string, text = "") {
+    this.tag = tag;
+    this.text = text;
+  }
+  setAttribute(key: string, value: string) {
+    this.attrs[key] = String(value);
+    if (key === "open") this.open = true;
+  }
+  getAttribute(key: string) {
+    return this.attrs[key] ?? null;
+  }
+  removeAttribute(key: string) {
+    delete this.attrs[key];
+  }
+  addEventListener(key: string, callback: Function) {
+    this.events[key] = callback;
+  }
+  append(...children: (Element | string)[]) {
+    for (const value of children) {
+      const child = value instanceof Element ? value : new Element("#text", String(value));
+      child.parent = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children: Element[]) {
+    this.children = [];
+    this.text = "";
+    this.append(...children);
+  }
+  set textContent(value: string) {
+    this.text = String(value);
+    this.children = [];
+  }
+  get textContent(): string {
+    return this.text + this.children.map(child => child.textContent).join("");
+  }
+  fire(type: string) {
+    return this.events[type]?.({ currentTarget: this, target: this, preventDefault() {} });
+  }
+}
+
+const nodes = (node: Element): Element[] => [node, ...node.children.flatMap(nodes)];
+const findButton = (root: Element, text: string) =>
+  nodes(root).find(node => node.tag === "button" && node.textContent === text);
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const original = { Node: globalThis.Node, document: globalThis.document };
+
+beforeEach(() => {
+  Object.assign(globalThis, {
+    Node: Element,
+    document: {
+      createElement: (tag: string) => new Element(tag),
+      createElementNS: (_ns: string, tag: string) => new Element(tag),
+      createTextNode: (text: string) => new Element("#text", text),
+    },
+  });
+});
+
+afterEach(() => {
+  Object.assign(globalThis, original);
+});
+
+describe("PWA & Web Push environment detection and UI", () => {
+  test("detects iOS Home Screen prerequisite, blocked permission, and capable browsers", () => {
+    const iosTab = detectPushEnvironment({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15",
+      standalone: false,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: false,
+      hasNotification: false,
+    });
+    expect(iosTab.state).toBe("ios_install_required");
+    expect(iosTab.reason).toContain("Add to Home Screen");
+
+    const iosPwa = detectPushEnvironment({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15",
+      standalone: true,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+      permission: "default",
+    });
+    expect(iosPwa.state).toBe("capable");
+    expect(inferPushDeviceLabel({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)",
+      standalone: true,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+    })).toBe("iPhone Home Screen");
+
+    const denied = detectPushEnvironment({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+      standalone: false,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+      permission: "denied",
+    });
+    expect(denied.state).toBe("permission_denied");
+  });
+
+  test("roundtrips base64url VAPID key buffers cleanly", () => {
+    const bytes = new Uint8Array([4, 17, 99, 250, 0, 128, 255]);
+    const b64u = arrayBufferToBase64Url(bytes.buffer);
+    expect([...base64UrlToUint8Array(b64u)]).toEqual([...bytes]);
+  });
+
+  test("subscribes, sends test alert, and unsubscribes while pinning workspace state", async () => {
+    const calls: any[] = [];
+    let subscribed = false;
+    const api = {
+      attentionPush: async () => ({
+        supported: true,
+        publicKey: "BExampleKey",
+        subscriptions: subscribed
+          ? [{ id: "eps_1", deviceLabel: "iPhone Home Screen", createdAt: "2026-12-13T10:00:00Z", lastUsedAt: null }]
+          : [],
+      }),
+      subscribeAttentionPush: async (body: any) => {
+        calls.push(["subscribe", body]);
+        subscribed = true;
+        return { publicKey: "BExampleKey", subscription: { id: "eps_1", deviceLabel: body.deviceLabel } };
+      },
+      testAttentionPush: async () => {
+        calls.push(["test"]);
+        return { sent: 1, removed: 0, failed: 0 };
+      },
+      unsubscribeAttentionPush: async (body: any) => {
+        calls.push(["unsubscribe", body]);
+        subscribed = false;
+        return { removed: true };
+      },
+    };
+    const browser = {
+      env: () => ({ state: "capable", isIos: true, standalone: true, permission: "granted", reason: "" }),
+      deviceLabel: () => "iPhone Home Screen",
+      currentEndpoint: async () => (subscribed ? "https://web.push.apple.com/sub-1" : null),
+      subscribe: async () => ({
+        endpoint: "https://web.push.apple.com/sub-1",
+        keys: { p256dh: "pub123", auth: "auth123" },
+      }),
+      unsubscribeLocal: async () => "https://web.push.apple.com/sub-1",
+    };
+
+    const view = pushNotificationsView({ api, browser, defaultOpen: true });
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(root.textContent).toContain("No devices subscribed");
+
+    await findButton(root, "Enable push alerts on this device")!.fire("click");
+    await tick();
+    expect(calls[0]).toEqual([
+      "subscribe",
+      {
+        endpoint: "https://web.push.apple.com/sub-1",
+        keys: { p256dh: "pub123", auth: "auth123" },
+        deviceLabel: "iPhone Home Screen",
+      },
+    ]);
+    expect(root.textContent).toContain("Active on this device");
+
+    await findButton(root, "Send test alert")!.fire("click");
+    await tick();
+    expect(root.textContent).toContain("Test push alert sent");
+
+    await findButton(root, "Turn off on this device")!.fire("click");
+    await tick();
+    expect(calls[2]).toEqual(["unsubscribe", { endpoint: "https://web.push.apple.com/sub-1" }]);
+    expect(root.textContent).toContain("turned off on this device");
+    view.dispose();
+  });
+});

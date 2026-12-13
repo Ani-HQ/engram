@@ -91,22 +91,27 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     if (decisionControls?.key !== key) {
       const note = h('p', { class: 'field-hint' });
       const buttons = h('div', { class: 'ds-action-bar-actions' });
-      const element = h('div', { class: 'ds-action-bar work-board-decision' }, note, buttons);
       const reviewedId = item.id, reviewedDigest = item.operationDigest;
       const scopeFocus = `${reviewedId}:${reviewedDigest}`;
+      const steerInput = canRespond && h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: 'Tell the agent what to do instead or next…', 'aria-label': 'Optional steering note', 'data-work-focus': `steer-request-${scopeFocus}` });
+      const rememberInput = canRespond && h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory', 'data-work-focus': `remember-request-${scopeFocus}` });
+      const steerBox = canRespond && h('div', { class: 'work-board-steer' },
+        h('label', { class: 'ds-field' }, h('span', {}, 'Optional steering note'), steerInput),
+        h('label', { class: 'ds-option' }, rememberInput, h('span', {}, h('strong', {}, 'Save steering note to memory'), h('small', {}, 'Records this instruction in workspace memory when your decision is saved.'))));
+      const element = h('div', { class: 'ds-action-bar work-board-decision' }, steerBox, note, buttons);
       const deny = canRespond && button('Deny', () => decide('deny', reviewedId, reviewedDigest), { class: 'small', 'data-work-focus': `deny-request-${scopeFocus}` });
       const approve = canRespond && button('Approve once', () => decide('approve', reviewedId, reviewedDigest), { class: 'primary small', 'data-work-focus': `approve-request-${scopeFocus}` });
       const check = canCheck && button('Check status', () => loadDetail({ reconcile: true }), { class: 'small', 'data-work-focus': 'check-request' });
       if (canRespond) buttons.append(deny, approve);
       if (canCheck) buttons.append(check);
       if (showNative) buttons.append(button('Show native session', () => { detail.querySelector('[data-native-session]')?.focus({ preventScroll: true }); }, { class: 'small text', 'data-work-focus': 'show-session' }));
-      decisionControls = { key, element, note, deny, approve, check };
+      decisionControls = { key, element, note, deny, approve, check, steerInput, rememberInput };
     }
-    const { element, note, deny, approve, check } = decisionControls;
+    const { element, note, deny, approve, check, steerInput, rememberInput } = decisionControls;
     const updateText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     updateText(note, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason);
     if (canRespond) {
-      for (const control of [deny, approve]) control.setAttribute('aria-disabled', String(decisionBusy || !availability.available));
+      for (const control of [deny, approve, steerInput, rememberInput].filter(Boolean)) control.setAttribute('aria-disabled', String(decisionBusy || !availability.available));
       updateText(approve, decisionBusy ? 'Sending decision…' : 'Approve once');
     }
     if (canCheck) { check.setAttribute('aria-disabled', String(detailBusy)); updateText(check, detailBusy ? 'Checking status…' : 'Check status'); }
@@ -138,6 +143,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       item.scopeRedacted ? workNotice('Review this request in the native agent.', { tone: 'warning' }) : null,
       workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null),
       actions,
+      item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, item.rememberRule ? 'Saved with this decision and recorded for workspace memory.' : 'Saved with this decision for the paired adapter.')) : null,
       item.reason ? workSection('Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Reason supplied by the native adapter.' : 'Agent-reported context.')) : null,
       item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'Open the linked job for its saved context and contributors.'), jobLink(item.taskId)) : null,
       workSection('Native session', item.handoff?.instructions ? h('p', {}, item.handoff.instructions) : null, h('div', { tabindex: '-1', 'data-native-session': '' }, evidenceList([
@@ -148,7 +154,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         ...(item.responseWindowEndsAt ? [{ label: 'Engram response window', value: workTime(item.responseWindowEndsAt) }] : []),
       ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Engram cannot provide.')),
       workSection('History', timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
-      h('details', { 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
+      h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
       h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean);
     preserveWorkFocus(detail, () => {
       if (![...detail.children].includes(actions)) { detail.replaceChildren(...content); return; }
@@ -205,13 +211,20 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     // A pending status read predates this decision. It must never restore the
     // earlier pending state after the mutation is accepted.
     const id = selectedId, digest = selectedDigest, version = ++detailVersion;
+    const rawSteer = String(decisionControls?.steerInput?.value || '').trim();
+    const rememberRule = Boolean(rawSteer && decisionControls?.rememberInput?.checked);
+    const decisionBody = rawSteer ? { choice, operationDigest: digest, steeringNote: rawSteer, ...(rememberRule ? { rememberRule: true } : {}) } : { choice, operationDigest: digest };
+    const projectHint = detailData.request.project || '';
     const pendingDecision = { state: 'sending', choice };
     decisionStates.set(id, pendingDecision);
     detailBusy = false; decisionBusy = true; detailError = ''; renderDetail();
     try {
-      const result = await api.decideAttention(id, { choice, operationDigest: digest });
+      const result = await api.decideAttention(id, decisionBody);
       if (!result?.request || result.request.id !== id || result.request.operationDigest !== digest || result.request.status === 'pending' || attentionStatus(result.request) === 'Status unconfirmed') throw new Error('The decision result was not confirmed.');
       if (decisionStates.get(id) === pendingDecision) { pendingDecision.state = 'confirmed'; pendingDecision.status = result.request.status; }
+      if (rememberRule && typeof api.capture === 'function') {
+        api.capture({ title: projectHint ? `${projectHint} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${rawSteer}` }).catch(() => null);
+      }
       if (!current() || id !== selectedId || version !== detailVersion) return;
       detailData = result; announce.textContent = attentionStatus(result.request);
       const index = rows.findIndex(item => item.id === id); if (index >= 0) rows[index] = result.request;

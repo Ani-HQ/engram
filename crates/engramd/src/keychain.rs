@@ -7,6 +7,7 @@ use engram_core::url_policy::validate_engram_endpoint;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,12 +15,57 @@ use std::process::Command;
 const KEYCHAIN_SERVICE: &str = "computer.ani.engramd.root";
 const KEYCHAIN_ACCOUNT: &str = "default";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeApprovalCredential {
+    pub runtime_id: String,
+    pub secret: String,
+    pub product: String,
+    pub mode: String,
+    pub host_name: String,
+    pub profile: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RootCredential {
     pub host: String,
+    #[serde(default)]
     pub token: String,
+    #[serde(default)]
     pub workspace_slug: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<i64>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub companion_session: Option<String>,
+    #[serde(default)]
+    pub harness_tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    pub runtime_approvals: BTreeMap<String, RuntimeApprovalCredential>,
+    #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+impl RootCredential {
+    pub fn token_for_harness(&self, harness: Option<&str>) -> Option<&str> {
+        if let Some(h) = harness {
+            if let Some(tok) = self.harness_tokens.get(h) {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+        let primary = self.token.trim();
+        if !primary.is_empty() {
+            return Some(primary);
+        }
+        self.harness_tokens
+            .values()
+            .map(|v| v.trim())
+            .find(|v| !v.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +100,14 @@ impl CredentialStore {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_isolated_for_test(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            force_file_vault: true,
+        }
+    }
+
     pub fn backend(&self) -> CredentialBackend {
         if self.force_file_vault {
             CredentialBackend::EncryptedFileVault
@@ -64,13 +118,65 @@ impl CredentialStore {
 
     pub fn save(&self, cred: &RootCredential) -> Result<(), String> {
         let valid_host = validate_engram_endpoint(&cred.host)?;
-        if cred.token.trim().len() < 12 {
+        let clean_primary = cred.token.trim().to_string();
+        if !clean_primary.is_empty() && clean_primary.len() < 12 {
             return Err("Root credential token is too short.".into());
+        }
+        let clean_session = cred
+            .companion_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref sess) = clean_session {
+            if sess.len() < 12 {
+                return Err("Companion session is too short.".into());
+            }
+        }
+        let mut clean_harnesses = BTreeMap::new();
+        for (k, v) in &cred.harness_tokens {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                continue;
+            }
+            if vt.len() < 12 {
+                return Err(format!("Token for '{kt}' is too short."));
+            }
+            clean_harnesses.insert(kt.to_string(), vt.to_string());
+        }
+        if clean_primary.is_empty() && clean_session.is_none() && clean_harnesses.is_empty() {
+            return Err("Root credential token is too short.".into());
+        }
+        let mut clean_runtimes = BTreeMap::new();
+        for (k, v) in &cred.runtime_approvals {
+            let kt = k.trim();
+            let rt_id = v.runtime_id.trim();
+            let sec = v.secret.trim();
+            if kt.is_empty() || rt_id.is_empty() || !sec.starts_with("epr_") || sec.len() < 24 {
+                continue;
+            }
+            clean_runtimes.insert(
+                kt.to_string(),
+                RuntimeApprovalCredential {
+                    runtime_id: rt_id.to_string(),
+                    secret: sec.to_string(),
+                    product: v.product.trim().to_string(),
+                    mode: v.mode.trim().to_string(),
+                    host_name: v.host_name.trim().to_string(),
+                    profile: v.profile.trim().to_string(),
+                },
+            );
         }
         let clean = RootCredential {
             host: valid_host,
-            token: cred.token.trim().to_string(),
+            token: clean_primary,
             workspace_slug: cred.workspace_slug.clone(),
+            workspace_id: cred.workspace_id,
+            workspace_name: cred.workspace_name.clone(),
+            companion_session: clean_session,
+            harness_tokens: clean_harnesses,
+            runtime_approvals: clean_runtimes,
             updated_at_ms: cred.updated_at_ms,
         };
         let encoded = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
@@ -200,6 +306,25 @@ impl CredentialStore {
     }
 }
 
+pub fn load_or_create_hub_token(data_dir: &Path) -> Result<String, String> {
+    let token_path = data_dir.join("hub.token");
+    if let Ok(existing) = fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let mut secret_bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut secret_bytes);
+    let generated = URL_SAFE_NO_PAD.encode(secret_bytes);
+    write_private_bytes(&token_path, generated.as_bytes())?;
+    Ok(generated)
+}
+
 pub fn write_private_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "Invalid target path.".to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -288,18 +413,31 @@ mod tests {
             data_dir: dir.clone(),
             force_file_vault: true,
         };
+        let mut harness_tokens = BTreeMap::new();
+        harness_tokens.insert("cursor".to_string(), "eng_cursor_1234567890abcdef".to_string());
         let cred = RootCredential {
             host: "https://engram.ani.computer".into(),
             token: "eng_1234567890abcdef1234567890".into(),
             workspace_slug: Some("personal".into()),
+            harness_tokens,
             updated_at_ms: 1700000000000,
+            ..Default::default()
         };
+        assert_eq!(cred.token_for_harness(Some("cursor")), Some("eng_cursor_1234567890abcdef"));
+        assert_eq!(cred.token_for_harness(Some("codex")), Some("eng_1234567890abcdef1234567890"));
         store.save(&cred).expect("save succeeds");
         let on_disk = fs::read_to_string(dir.join("root-credential.vault")).unwrap();
         assert!(!on_disk.contains("eng_1234567890"), "token must never appear plaintext on disk");
         let loaded = store.load().unwrap().expect("should load saved credential");
         assert_eq!(loaded.token, cred.token);
+        assert_eq!(loaded.token_for_harness(Some("cursor")), Some("eng_cursor_1234567890abcdef"));
         assert_eq!(loaded.host, "https://engram.ani.computer");
+
+        let hub_tok_1 = load_or_create_hub_token(&dir).unwrap();
+        let hub_tok_2 = load_or_create_hub_token(&dir).unwrap();
+        assert_eq!(hub_tok_1, hub_tok_2);
+        assert!(hub_tok_1.len() >= 32);
+
         store.delete().unwrap();
         assert!(store.load().unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);

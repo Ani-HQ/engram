@@ -32,9 +32,14 @@ export const api = {
   attention: (params, workspaceId) => request(query("/api/attention", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   attentionRequest: (id, workspaceId) => request(`/api/attention/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   decideAttention: (id, payload, workspaceId) => post(`/api/attention/${encodeURIComponent(id)}/decision`, payload, workspaceId),
+  attentionPush: workspaceId => request("/api/attention/push", { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  subscribeAttentionPush: (payload, workspaceId) => post("/api/attention/push", payload, workspaceId),
+  unsubscribeAttentionPush: (payload, workspaceId) => post("/api/attention/push/unsubscribe", payload, workspaceId),
+  testAttentionPush: workspaceId => post("/api/attention/push/test", {}, workspaceId),
   executionRuntimes: workspaceId => request("/api/attention/runtimes", { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   pairExecutionRuntime: (payload, workspaceId) => post("/api/attention/runtimes", payload, workspaceId),
   revokeExecutionRuntime: (id, workspaceId) => post(`/api/attention/runtimes/${encodeURIComponent(id)}/revoke`, {}, workspaceId),
+  steerExecutionRuntime: (id, payload, workspaceId) => post(`/api/attention/runtimes/${encodeURIComponent(id)}/steer`, payload, workspaceId),
   jobs: (params, workspaceId) => request(query("/api/jobs", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   job: (id, workspaceId) => request(`/api/jobs/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   sharing: workspaceId => request("/api/sharing", { ...scoped(workspaceId), cache: "no-store" }),
@@ -147,5 +152,5 @@ export function workspaceApi(workspaceId) {
     "interopConnections", "updateConnectionScopes", "interopProfiles", "createInteropProfile", "deleteInteropProfile",
     "workboardCanvases", "workboardCanvas", "saveWorkboardCanvas", "resolveWorkboardConflict", "promoteWorkboardCanvas",
   ];
-  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "jobs", "job"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
+  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "attentionPush", "subscribeAttentionPush", "unsubscribeAttentionPush", "testAttentionPush", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "steerExecutionRuntime", "jobs", "job"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
 }

@@ -4,6 +4,9 @@ import {
   isDeviceConsolePath, normalizeUserCode, parseDeviceCode, parseDeviceStart, pollTooFast, publicDeviceRequest, USER_CODE_ALPHABET,
 } from "../gateway/src/device-auth";
 import { requiresHostedEntitlement } from "../gateway/src/billing";
+import { publicAgentCatalog } from "../gateway/src/agent-catalog";
+import { authenticateStoredSecret } from "../gateway/src/auth";
+import { handleWeb } from "../gateway/src/web";
 import { normalizeToken } from "../gateway/src/policies";
 
 describe("device sign-in input", () => {
@@ -14,7 +17,17 @@ describe("device sign-in input", () => {
     });
     expect(parseDeviceStart({ device: "x".repeat(80), agents: [{ harness: "codex" }] })?.device).toHaveLength(80);
     const every = Object.keys(DEVICE_AGENT_LABELS).map(harness => ({ harness }));
-    expect(every.map(agent => agent.harness)).toEqual(["claude-code", "codex", "cursor", "openclaw", "hermes", "amp", "devin"]);
+    expect(every.map(agent => agent.harness)).toEqual([
+      "claude-code", "claude-desktop", "codex", "cursor",
+      "antigravity", "vscode", "windsurf", "gemini-cli",
+      "copilot", "opencode", "openclaw", "hermes",
+      "amp", "devin",
+    ]);
+    expect(parseDeviceStart({ device: "Ada's MacBook", agents: [], companion: true })).toEqual({
+      device: "Ada's MacBook",
+      agents: [],
+      companion: true,
+    });
     expect(parseDeviceStart({ device: "Laptop", agents: every })?.agents).toHaveLength(DEVICE_AGENT_LIMIT);
     expect(deviceTokenName("hermes", "Laptop")).toBe("Hermes Agent on Laptop");
     expect(deviceTokenName("devin", "Laptop")).toBe("Devin CLI on Laptop");
@@ -25,7 +38,8 @@ describe("device sign-in input", () => {
     for (const body of [
       null, [], "text", {}, { device: "", agents }, { device: "   ", agents }, { device: "x".repeat(81), agents }, { device: "bad\nname", agents }, { device: 7, agents },
       { device: "Laptop" }, { device: "Laptop", agents: [] }, { device: "Laptop", agents: Array(DEVICE_AGENT_LIMIT + 1).fill({ harness: "codex" }) },
-      { device: "Laptop", agents: [{ harness: "codex" }, { harness: "codex" }] }, { device: "Laptop", agents: [{ harness: "windsurf" }] },
+      { device: "Laptop", agents: [{ harness: "codex" }, { harness: "codex" }] }, { device: "Laptop", agents: [{ harness: "unknown-harness" }] },
+      { device: "Laptop", agents: [{ harness: "codex" }], companion: "yes" },
       { device: "Laptop", agents: [{ harness: "toString" }] }, { device: "Laptop", agents: ["codex"] },
       { device: "Laptop", agents: [{ harness: "codex", label: "y".repeat(81) }] }, { device: "Laptop", agents: [{ harness: "codex", label: 4 }] },
     ]) expect(parseDeviceStart(body)).toBeNull();
@@ -130,5 +144,55 @@ describe("routing boundaries", () => {
     expect(clientHash(req("203.0.113.1"), "k")).toBe(clientHash(req("203.0.113.1"), "k"));
     expect(clientHash(req("203.0.113.1"), "k")).not.toBe(clientHash(req("203.0.113.2"), "k"));
     expect(clientHash(req("203.0.113.1"), "k")).not.toContain("203.0.113");
+  });
+
+  test("agent catalog endpoint exposes declarative harness metadata", async () => {
+    const res = await handleWeb(new Request("https://engram.example/api/agent-catalog"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const data = await res.json();
+    expect(data).toEqual(publicAgentCatalog());
+    expect(data.harnesses.some((h: any) => h.harness === "antigravity" && h.patch.urlField === "serverUrl")).toBe(true);
+    expect(data.harnesses.some((h: any) => h.harness === "windsurf" && h.patch.format === "mcp-json")).toBe(true);
+  });
+
+  test("lookupToken merges connection_scopes spheres and read-only enforcement when token id is present", async () => {
+    const db = ((strings: TemplateStringsArray) => {
+      const q = strings.join(" ");
+      if (q.includes("FROM tokens")) {
+        return Promise.resolve([{
+          id: 42,
+          name: "Cursor on Mac",
+          org_id: 7,
+          role: "agent",
+          can_write: true,
+          harness: "cursor",
+          source_label: "Cursor",
+          issuer_kind: "member",
+          issued_by_email: "ada@example.test",
+        }]);
+      }
+      if (q.includes("FROM connection_scopes")) {
+        return Promise.resolve([{
+          org_id: 7,
+          connection_id: "token:42",
+          profile_slug: null,
+          label: "Work Cursor",
+          access_mode: "read",
+          spheres: ["work", "projects"],
+          updated_by: "ada@example.test",
+          updated_at: new Date().toISOString(),
+        }]);
+      }
+      return Promise.resolve([]);
+    }) as any;
+    const actor = await authenticateStoredSecret("eng_test_secret_value", db);
+    expect(actor).toMatchObject({
+      orgId: 7,
+      canWrite: false,
+      connectionId: "token:42",
+      connectionLabel: "Work Cursor",
+      spheres: ["work", "projects"],
+    });
   });
 });

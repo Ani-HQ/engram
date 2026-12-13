@@ -216,6 +216,14 @@ pub fn extract_graph_signals(text: &str) -> ExtractedGraphSignals {
             continue;
         }
 
+        if let Some(client) = lower.strip_prefix("client:") {
+            let clean = client.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if clean.len() >= 2 && clean.len() <= 32 {
+                entities.insert(format!("client:{clean}"));
+            }
+            continue;
+        }
+
         let clean_word = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
         if clean_word.len() >= 4
             && clean_word.len() <= 32

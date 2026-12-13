@@ -126,16 +126,34 @@ export async function checkDeviceAuth(db: postgres.Sql): Promise<number> {
   // Validation and rate limiting.
   equal((await start({ device: "", agents: [{ harness: "codex" }] })).status, 400, "A computer name is required");
   equal((await start({ device: "Laptop", agents: [{ harness: "codex" }, { harness: "codex" }] })).status, 400, "Duplicate agents are rejected");
-  equal((await start({ device: "Laptop", agents: [{ harness: "windsurf" }] })).status, 400, "Unsupported agents are rejected");
-  const everyAgent = ["claude-code", "codex", "cursor", "openclaw", "hermes", "amp", "devin"];
+  equal((await start({ device: "Laptop", agents: [{ harness: "unknown-harness" }] })).status, 400, "Unsupported agents are rejected");
+  const everyAgent = ["claude-code", "codex", "cursor", "antigravity", "windsurf", "openclaw", "hermes", "amp", "devin"];
   const labStart = await start({ device: "Agent lab", agents: everyAgent.map(harness => ({ harness })) });
   equal(labStart.status, 200, "Every one-step agent can be connected in one request");
   const lab = await labStart.json();
   equal((await consoleRequest(`/api/device/approve`, sessionA, 2, { userCode: lab.userCode })).status, 200, "The whole set is approved at once");
   await rewind(lab.deviceCode);
   const labKeys = (await (await poll(lab.deviceCode)).json()).tokens;
-  equal(labKeys.map((token: any) => token.name), ["Claude Code", "Codex", "Cursor", "OpenClaw", "Hermes Agent", "Amp", "Devin CLI"].map(label => `${label} on Agent lab`), "Each agent gets its own readable key name");
+  equal(labKeys.map((token: any) => token.name), ["Claude Code", "Codex", "Cursor", "Antigravity", "Windsurf", "OpenClaw", "Hermes Agent", "Amp", "Devin CLI"].map(label => `${label} on Agent lab`), "Each agent gets its own readable key name");
   for (const token of labKeys) equal((await authenticateStoredSecret(token.token))?.source?.harness, token.harness, "Each new agent key carries its agent source");
+
+  // Companion sign-in returns both a human session and per-agent tokens, and lookupToken applies connection_scopes.
+  const compStart = await start({ device: "Menu Bar Mac", companion: true, agents: [{ harness: "cursor" }] });
+  equal(compStart.status, 200, "Companion start accepts device + agents + companion flag");
+  const comp = await compStart.json();
+  equal((await consoleRequest(`/api/device?code=${comp.userCode}`, sessionA, 2).then(r => r.json())).companion, true, "Console detail flags companion requests");
+  equal((await consoleRequest(`/api/device/approve`, sessionA, 2, { userCode: comp.userCode })).status, 200, "Companion request approves for workspace 2");
+  await rewind(comp.deviceCode);
+  const compPoll = await (await poll(comp.deviceCode)).json();
+  equal(compPoll.status, "approved", "Companion poll returns approved");
+  check(typeof compPoll.companionSession === "string" && compPoll.companionSession.startsWith("ens_"), "Companion poll issues an ens_ session");
+  const compSessionActor = await authenticateStoredSecret(compPoll.companionSession);
+  equal([compSessionActor?.orgId, compSessionActor?.role, compSessionActor?.kind], [2, "member", "session"], "Companion session inherits approver membership and role");
+  const cursorRow = (await db`SELECT id FROM tokens WHERE org_id = 2 AND name = 'Cursor on Menu Bar Mac'`)[0];
+  await db`INSERT INTO connection_scopes (org_id, connection_id, access_mode, spheres, updated_by)
+    VALUES (2, ${`token:${cursorRow.id}`}, 'read', ${db.json(["work"])}, ${approver})`;
+  const scopedCursor = await authenticateStoredSecret(compPoll.tokens[0].token);
+  equal([scopedCursor?.canWrite, scopedCursor?.spheres, scopedCursor?.connectionId], [false, ["work"], `token:${cursorRow.id}`], "API tokens enforce connection_scopes access mode and spheres");
   const statuses = [];
   for (let i = 0; i < 11; i++) statuses.push((await start({ device: "Busy laptop", agents: [{ harness: "codex" }] }, "203.0.113.9")).status);
   equal([statuses.slice(0, 10).every(status => status === 200), statuses[10]], [true, 429], "Starts are limited per client address");

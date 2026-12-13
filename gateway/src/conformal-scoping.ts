@@ -110,7 +110,7 @@ function scoreTextLogits(text: string, topic?: string | null, explicitSphere?: s
   const addPrior = (hint: string, weight: number) => {
     const lower = hint.trim().toLowerCase();
     if (lower === "personal") logits[0] += weight;
-    else if (lower === "work") logits[1] += weight;
+    else if (lower === "work" || lower === "clients" || lower.startsWith("client:")) logits[1] += weight;
     else if (lower === "projects" || lower.startsWith("project:")) logits[2] += weight;
   };
   if (explicitSphere) addPrior(explicitSphere, 2.2);

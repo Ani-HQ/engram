@@ -23,6 +23,7 @@ import {
 import { authorizationServerMetadata, handleOauth } from "./oauth-as";
 import { parseMcpPath } from "./connection-scopes";
 import {
+  buildMemorySkillPrompt,
   closeMcpEventStreams,
   handleMcpEventStream,
   listMcpResources,
@@ -128,7 +129,7 @@ async function handleMcp(req: Request, profile: string | null = null): Promise<R
           const serverInfo = connectorBranding(resourceHost(req));
           return rpcResult(msg.id, {
             protocolVersion,
-            capabilities: { tools: {}, resources: { subscribe: true, listChanged: false }, tasks: {} },
+            capabilities: { tools: {}, resources: { subscribe: true, listChanged: false }, prompts: { listChanged: false }, tasks: {} },
             serverInfo,
             ...(protocolVersion === "2026-07-28" ? { _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } } : {}),
             instructions: SERVER_INSTRUCTIONS,
@@ -136,6 +137,34 @@ async function handleMcp(req: Request, profile: string | null = null): Promise<R
         }
         case "ping":
           return rpcResult(msg.id, {});
+        case "prompts/list":
+          return rpcResult(msg.id, {
+            prompts: [
+              {
+                name: "engram-memory-skill",
+                description: "Compartment taxonomy, anti-client-creep recall, and Workboard handoff rules for Engram.",
+                arguments: [
+                  { name: "project", description: "Optional current project or repository slug", required: false },
+                  { name: "client", description: "Optional current client slug", required: false },
+                ],
+              },
+            ],
+          });
+        case "prompts/get": {
+          const promptName = typeof msg.params?.name === "string" ? msg.params.name.trim() : "";
+          if (promptName !== "engram-memory-skill") {
+            return rpcError(msg.id, -32602, "Unknown prompt.");
+          }
+          const promptArgs = msg.params?.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {};
+          const text = await buildMemorySkillPrompt(actor, {
+            project: (promptArgs as Record<string, unknown>).project,
+            client: (promptArgs as Record<string, unknown>).client,
+          });
+          return rpcResult(msg.id, {
+            description: "Engram compartment taxonomy and anti-client-creep memory skill",
+            messages: [{ role: "user", content: { type: "text", text } }],
+          });
+        }
         case "resources/list":
           return rpcResult(msg.id, await listMcpResources(actor));
         case "resources/read": {

@@ -109,11 +109,32 @@ export async function checkContinuation(db: postgres.Sql): Promise<number> {
     const http = (path: string, method = "GET", actor: any = owner) => inA(actor, () => handleTasksApi(new Request(`https://integration.example${path}`, { method }), actor));
     const listed = await http("/api/tasks?status=all");
     equal([listed.status, listed.headers.get("cache-control")], [200, "no-store"], "The console lists tasks without caching");
-    ok((await listed.json()).tasks.some((task: any) => task.id === created.taskId), "The console list includes the task");
+    const listedBody = await listed.json();
+    const listedCreated = listedBody.tasks.find((task: any) => task.id === created.taskId);
+    ok(listedCreated, "The console list includes the task");
+    equal([listedCreated.latest?.repo, listedCreated.latest?.branch], ["Ani-HQ/engram", "feat/continuation-v1"], "Console list preserves latest repo and branch for handoffs");
     equal((await http(`/api/tasks/${created.taskId}/checkpoints/${created.checkpointId}`)).status, 200, "A single checkpoint is readable");
     equal((await http(`/api/tasks/${created.taskId}`, "DELETE", codex)).status, 403, "Agents cannot delete through HTTP");
     equal((await http("/api/tasks/not-a-task")).status, 400, "Malformed task IDs are rejected");
     equal((await http(`/api/tasks/${created.taskId}/explode`, "POST")).status, 404, "Unknown task actions are not found");
+
+    const delegatedRes = await inA(owner, () => handleTasksApi(new Request("https://integration.example/api/tasks/delegate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId: "req_int_delegate_1",
+        objective: "Verify deploy readiness from menu bar handoff",
+        project: "engram",
+        repo: "Ani-HQ/engram",
+        branch: "main",
+        sphere: "work",
+        targetHarness: "codex",
+        targetLabel: "Codex",
+      }),
+    }), owner));
+    equal(delegatedRes.status, 200, "Console /api/tasks/delegate creates a handoff task");
+    const delegatedBody = await delegatedRes.json();
+    ok(delegatedBody.taskId && delegatedBody.pickUp?.prompt?.includes(delegatedBody.taskId), "Delegated response returns taskId and resume_task pickup prompt");
 
     // Soft deletion removes the task everywhere; a delayed retry cannot revive it.
     await inA(owner, () => setTaskState(owner, created.taskId, "delete"));

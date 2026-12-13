@@ -46,8 +46,8 @@ const listResult = (requests = [request]) => ({ requests, coverage: { paired: 1,
 
 describe('work board evidence and capability boundaries', () => {
   test('remote decisions require the exact supported, current, reviewable native request', () => {
-    expect(attentionAvailability(request, { now }).available).toBe(true);
-    for (const override of [{ product: 'hermes' }, { product: 'cursor' }, { source: 'reported' }, { canDecide: false }, { operationDigest: null }, { scopeRedacted: true }, { status: 'decision_queued' }, { expiresAt: new Date(now - 1).toISOString() }]) expect(attentionAvailability({ ...request, ...override }, { now }).available).toBe(false);
+    for (const product of ['claude-code', 'codex', 'openclaw', 'cursor', 'gemini-cli', 'devin']) expect(attentionAvailability({ ...request, product }, { now }).available).toBe(true);
+    for (const override of [{ product: 'hermes' }, { product: 'antigravity' }, { product: 'windsurf' }, { source: 'reported' }, { canDecide: false }, { operationDigest: null }, { scopeRedacted: true }, { status: 'decision_queued' }, { expiresAt: new Date(now - 1).toISOString() }]) expect(attentionAvailability({ ...request, ...override }, { now }).available).toBe(false);
     expect(attentionAvailability(request, { now, stale: true }).available).toBe(false);
   });
   test('delivery, native acceptance and execution keep separate labels', () => {
@@ -84,6 +84,25 @@ describe('attention decision flow', () => {
     expect(root.textContent).not.toContain('Work resumed');
     expect(find(root, 'Approve once')).toBeUndefined();
     expect((globalThis.document as any).activeElement.textContent).toBe('Check status');
+  });
+  test('submits optional steering note and saves rule to workspace memory after decision confirmation', async () => {
+    const calls: any[] = [], captures: any[] = [];
+    const api = {
+      attention: async () => listResult(),
+      attentionRequest: async () => payload(),
+      decideAttention: async (id: string, body: any) => { calls.push({ id, body }); return payload({ ...request, status: 'decision_queued', canDecide: false, decision: body.choice, steeringNote: body.steeringNote, rememberRule: Boolean(body.rememberRule) } as any); },
+      capture: async (entry: any) => { captures.push(entry); return { ok: true }; },
+    };
+    const view = executionAttentionView({ api, requestId: request.id, now: () => now, pollMs: 0 }); mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    const steerField = root.querySelector('input[aria-label="Optional steering note"]')!;
+    const rememberBox = root.querySelector('input[aria-label="Save steering note to memory"]')! as any;
+    steerField.value = 'Run bun test --bail before publishing';
+    rememberBox.checked = true;
+    await find(root, 'Deny').fire('click');
+    expect(calls).toEqual([{ id: request.id, body: { choice: 'deny', operationDigest: request.operationDigest, steeringNote: 'Run bun test --bail before publishing', rememberRule: true } }]);
+    expect(captures).toEqual([{ title: 'Engram steering rule', text: 'Operator steering rule: Run bun test --bail before publishing' }]);
+    expect(root.textContent).toContain('Run bun test --bail before publishing');
   });
   test('uncertain mutation delivery offers status reconciliation and preserves the reviewed scope', async () => {
     let statusChecks = 0;

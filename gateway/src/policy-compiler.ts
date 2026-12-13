@@ -372,13 +372,17 @@ export function compileNaturalLanguagePolicy(
   if (/\bpersonal\b|\bprivate\b/.test(sphereScan)) spheres.add("personal");
   if (/\bwork\b|\bbusiness\b|\bcompany\b|\bcorporate\b/.test(sphereScan)) spheres.add("work");
   if (/\bprojects?\b/.test(sphereScan)) spheres.add("projects");
+  if (/\bclients\b/.test(sphereScan)) spheres.add("clients");
   for (const match of sphereScan.matchAll(/\bproject:([a-z0-9][a-z0-9-]{0,31})\b/g)) {
     spheres.add(`project:${match[1]}`);
+  }
+  for (const match of sphereScan.matchAll(/\bclient:([a-z0-9][a-z0-9-]{0,31})\b/g)) {
+    spheres.add(`client:${match[1]}`);
   }
   const customSphereSlugs = new Set<string>();
   for (const custom of options.customSpheres ?? []) {
     const slug = custom.trim().toLowerCase();
-    if (!slug || !SPHERE_SLUG_RE.test(slug) || ["personal", "work", "projects", "all"].includes(slug)) continue;
+    if (!slug || !SPHERE_SLUG_RE.test(slug) || ["personal", "work", "projects", "clients", "all"].includes(slug)) continue;
     if (new RegExp(`(^|[^a-z0-9])${escapeRegex(slug)}(?=$|[^a-z0-9])`).test(sphereScan)) {
       spheres.add(slug);
       customSphereSlugs.add(slug);
@@ -399,7 +403,7 @@ export function compileNaturalLanguagePolicy(
 
   const topicPatterns = new Set<string>();
   const coveredBucketWords = new Set<string>();
-  const topicText = sphereScan.replace(/\/mcp\/p\/[a-z0-9-]+/g, " ").replace(/\bproject:[a-z0-9-]+/g, " ");
+  const topicText = sphereScan.replace(/\/mcp\/p\/[a-z0-9-]+/g, " ").replace(/\b(?:project|client):[a-z0-9-]+/g, " ");
   for (const match of topicText.matchAll(/\b([a-z0-9][a-z0-9_-]{0,24}\/[a-z0-9_*-]{1,24})\b/g)) {
     const candidate = match[1].toLowerCase();
     if (TOPIC_PATTERN_RE.test(candidate)) topicPatterns.add(candidate);
@@ -565,6 +569,8 @@ export function evaluatePolicyRules(
     const hasTopicPattern = ir.topicPatterns.length > 0;
     const matchedSphere = !hasSpecificSphere
       || ir.spheres.includes(sphereLower)
+      || (sphereLower.startsWith("client:") && ir.spheres.includes("clients"))
+      || (sphereLower.startsWith("project:") && ir.spheres.includes("projects"))
       || (hasTopicPattern && sphereLower === "general" && ir.spheres.includes("personal"));
     const matchedTopic = hasTopicPattern && ir.topicPatterns.some(pat =>
       (slugLower && topicMatchesPattern(slugLower, pat))
@@ -620,6 +626,7 @@ export async function listWorkspaceSpheres(orgId: number, db: postgres.Sql = sql
     { orgId, slug: "personal", label: "Personal", sensitivity: "restricted", parentSlug: null, createdBy: null, createdAt: new Date(0).toISOString() },
     { orgId, slug: "work", label: "Work", sensitivity: "standard", parentSlug: null, createdBy: null, createdAt: new Date(0).toISOString() },
     { orgId, slug: "projects", label: "Projects", sensitivity: "shared", parentSlug: null, createdBy: null, createdAt: new Date(0).toISOString() },
+    { orgId, slug: "clients", label: "Clients", sensitivity: "restricted", parentSlug: null, createdBy: null, createdAt: new Date(0).toISOString() },
   ];
   try {
     const rows = await db`SELECT * FROM workspace_spheres WHERE org_id = ${orgId} ORDER BY slug ASC LIMIT 100`;

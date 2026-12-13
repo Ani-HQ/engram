@@ -79,6 +79,7 @@ Modeled on developer dashboards (Supabase's, via Mobbin), with Engram's palette.
 | `input.ds-switch` | Mint toggle for booleans. |
 | `kbd` | Key hints (⌘K, Esc, ↑ ↓). |
 | `.ds-settings`, `.ds-settings-card` (`-head`, `-row`, `-row-full`, `-label`, `-help`, `-control`, `-value`, `-switch`, `-foot`, `-note`) | Settings card: header, two-column rows (label and help left, control right), footer with Cancel / Save changes disabled until dirty. `data-tone="danger"` for a danger zone. |
+| `details.ds-disclosure-card`, `.ds-disclosure-body`, `details.ds-disclosure-inline`, `ul.ds-item-list`, `li.ds-item-card` | Native bordered disclosure card and inline disclosure button with a rotating chevron mask, plus hairline sub-item cards for paired runtimes and subscribed push alert devices. Gallery: `/design-system#work-boards`. |
 | `.ds-plan-grid`, `.ds-plan-card[data-current]` | Catalog-driven plan cards; the current plan gets a mint ring and a "Current plan" pill. Prices come from the API catalog only. |
 | `.ds-usage`, `.ds-usage-line` | Usage meter, shown only when a real limit exists. |
 | `.ds-preview-panel`, `.ds-preview-body` | Bordered live preview with a mono header, sticky beside an editor. |
@@ -119,6 +120,7 @@ Defined in the "Marketing kit" section of `web/design-system.css`, arranged by `
 | `[data-words]` | Hero headline that arrives word by word as each word's blur clears (70ms stagger). Screen readers get the original text; reduced motion shows it at once. |
 | `.ds-menu` | Header dropdown panel. Opens on hover with a fine pointer, on click, and closes on Escape or outside click. Inline on narrow screens. |
 | `[data-reveal]`, `data-reveal-delay` | Fade-up on scroll. Content is hidden only after the script adds `html.ds-js`, and never for reduced motion. |
+| `.ds-stage`, `-bar`, `-body`, `-foot`, `.ds-preset-chip`, `.ds-menubar-shell`, `.ds-cabinet`, `.ds-drawer`, `.ds-conduit-grid` | Interactive tutorial stage and high-fidelity UI replicas (menu bar popover, compartment drawers, signal conduits) used on `/guide` and demonstrated in `#tutorial-stage` in the gallery. Always labeled as interactive simulations with immediate keyboard response and full reduced-motion support. |
 
 Tokens: `--ds-hairline`, `--ds-hairline-strong`, `--ds-surface-raised`, `--ds-glow`, `--ds-glow-soft`, `--ds-dot`, `--ds-reveal-distance`, `--ds-duration-reveal`. Example content in mockups (pages, terminals, share lists) is labeled as an example and describes real behavior.
 
@@ -583,12 +585,32 @@ empty, error and loading examples. No gallery action contacts an agent.
 
 Execution decisions remain distinct from personal memory-sharing approvals.
 Approve once and Deny require a current server-authorized supported native
-request with a complete reviewable operation and exact digest. An error that
+request (`claude-code`, `codex`, `openclaw`, `cursor`, `gemini-cli` or `devin`)
+with a complete reviewable operation and exact digest. Pending permission
+decisions also include an optional steering note field and a `.ds-option`
+checkbox to record that instruction in workspace memory after the decision is
+confirmed; polling preserves typed drafts and focus. An error that
 leaves delivery uncertain replaces decision actions with Check status. Relay
 acceptance, returned hook response, native acknowledgement and execution keep
 separate words. A response window ending never claims a native expiry. Human
 waiting states stay static. Read-only reports show their provenance and native
 handoff instructions instead of unsupported controls.
+
+The Remote approval connections disclosure composes the existing fields,
+selects, panel, evidence list, notice and command patterns, and provides an
+inline "Steer live session" disclosure on online paired runtimes so the paired
+reviewer can queue a steering note for the next check-in without implying
+immediate execution.
+
+The Mobile & browser push alerts disclosure (`web/push-notifications-view.js`,
+mounted in `/design-system#work-boards`) composes the same shared panel,
+evidence list, notice, loading state and compact buttons for Web Push (`sw.js`
+and `site.webmanifest`). On iOS Safari outside standalone Home Screen mode it
+explains the Add to Home Screen prerequisite plainly; when browser notification
+permission is blocked it shows recovery instructions without prompting again;
+subscribed devices list their label, creation time, last alert timestamp and a
+Remove device control. Push payloads carry no credentials or raw secrets and
+link directly to `#inbox?request=<id>` for digest-verified review.
 
 Each job represents a saved task identity with explicitly linked activity.
 Overview, Activity and Context tabs use complete arrow/Home/End keyboard

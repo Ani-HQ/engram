@@ -1,0 +1,2869 @@
+use crate::admin::{current_catalog, encode_uri_component};
+use crate::catalog::{
+    default_launch_for_harness, find_binary, resolve_installed_app, AgentLaunchSpec,
+};
+use crate::cloud::{call_cloud_tool, console_request};
+use crate::config_patch::find_catalog_entry;
+use crate::hub::{ActiveSessionInfo, HubState, PendingHandoffDrain};
+use crate::store::{compact_home_display, now_ms, EncryptedLocalStore, LocalWorkspaceRecord};
+use engram_core::{git_verify::inspect_git_fast, redact::redact_secrets};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+
+const STALE_LAUNCH_SCRIPT_MS: i64 = 10 * 60 * 1000;
+const ACTIVE_SESSION_WINDOW_MS: i64 = 10 * 60 * 1000;
+const SESSION_RETENTION_MS: i64 = 30 * 60 * 1000;
+const OS_SCAN_CACHE_TTL_MS: i64 = 4 * 1000;
+const DRAIN_TIMEOUT_MS: i64 = 25 * 1000;
+const DRAIN_RETENTION_MS: i64 = 2 * 60 * 1000;
+const WORKSPACE_SCAN_ROOTS: &[&str] = &[
+    "repos",
+    "code",
+    "src",
+    "dev",
+    "Developer",
+    "Projects",
+    "projects",
+    "work",
+    "github",
+];
+
+pub fn shell_single_quote(input: &str) -> String {
+    let cleaned = input.replace('\0', "");
+    let escaped = cleaned.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+pub fn clean_task_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '"' || c == '`' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn format_handoff_pickup_prompt(task_id: &str, title: &str) -> String {
+    let name = clean_task_title(title);
+    let subject = if name.is_empty() {
+        task_id.to_string()
+    } else {
+        format!("\"{name}\" ({task_id})")
+    };
+    format!(
+        "Pick up my engram task {subject}. Load it with resume_task, recheck the repo and tests, then keep going from its next step."
+    )
+}
+
+pub fn spheres_allow(granted_spheres: &[String], target_sphere: &str) -> bool {
+    if granted_spheres.is_empty() {
+        return true;
+    }
+    let normalized_granted: Vec<String> = granted_spheres
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if normalized_granted.is_empty() || normalized_granted.iter().any(|s| s == "all") {
+        return true;
+    }
+    let target = target_sphere.trim().to_ascii_lowercase();
+    if target.is_empty() || target == "all" || target == "general" {
+        return true;
+    }
+    if normalized_granted.iter().any(|g| g == &target) {
+        return true;
+    }
+    if target.starts_with("project:") && normalized_granted.iter().any(|g| g == "projects") {
+        return true;
+    }
+    if target.starts_with("client:") && normalized_granted.iter().any(|g| g == "clients") {
+        return true;
+    }
+    if let Some(rest) = target.strip_prefix("sphere:") {
+        if normalized_granted.iter().any(|g| g == rest) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn discover_workspaces(home: &Path, store: &EncryptedLocalStore) -> Vec<LocalWorkspaceRecord> {
+    let mut out: Vec<LocalWorkspaceRecord> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    if let Ok(stored) = store.list_workspaces(25) {
+        for rec in stored {
+            let p = PathBuf::from(&rec.path);
+            if p.is_dir() {
+                let canon = fs::canonicalize(&p).unwrap_or(p);
+                if seen.insert(canon) {
+                    out.push(rec);
+                }
+            }
+        }
+    }
+
+    let mut inspected = 0usize;
+    let max_dirs = 160usize;
+    for root_name in WORKSPACE_SCAN_ROOTS {
+        if out.len() >= 25 || inspected >= max_dirs {
+            break;
+        }
+        let root_dir = home.join(root_name);
+        if !root_dir.is_dir() {
+            continue;
+        }
+        scan_git_roots(
+            &root_dir,
+            0,
+            3,
+            &mut inspected,
+            max_dirs,
+            &mut seen,
+            &mut out,
+        );
+    }
+
+    out.truncate(25);
+    out
+}
+
+fn scan_git_roots(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    inspected: &mut usize,
+    max_dirs: usize,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<LocalWorkspaceRecord>,
+) {
+    if *inspected >= max_dirs || out.len() >= 25 || depth > max_depth {
+        return;
+    }
+    *inspected += 1;
+
+    let git_marker = dir.join(".git");
+    if git_marker.exists() {
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if seen.insert(canon.clone()) {
+            let git = inspect_git_fast(&canon);
+            let label = canon
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("repo")
+                .to_string();
+            out.push(LocalWorkspaceRecord {
+                path: canon.to_string_lossy().to_string(),
+                label,
+                display_path: compact_home_display(&canon),
+                repo: git.as_ref().and_then(|g| g.repo.clone()),
+                branch: git.as_ref().and_then(|g| g.branch.clone()),
+                updated_at_ms: 0,
+            });
+        }
+        return;
+    }
+
+    if depth == max_depth {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_dir() {
+                return false;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            if name.starts_with('.') {
+                return false;
+            }
+            !matches!(
+                name,
+                "node_modules" | "target" | "Library" | "Trash" | "build" | "dist" | "venv"
+            )
+        })
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        if *inspected >= max_dirs || out.len() >= 25 {
+            break;
+        }
+        scan_git_roots(&sub, depth + 1, max_depth, inspected, max_dirs, seen, out);
+    }
+}
+
+pub fn suggest_cwd_for_task(
+    repo: Option<&str>,
+    project: Option<&str>,
+    workspaces: &[LocalWorkspaceRecord],
+) -> Option<String> {
+    let repo_clean = repo.map(str::trim).filter(|s| !s.is_empty());
+    let project_clean = project.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(r) = repo_clean {
+        let r_lower = r.to_ascii_lowercase();
+        let r_tail = r_lower.rsplit('/').next().unwrap_or(&r_lower);
+        if let Some(ws) = workspaces.iter().find(|w| {
+            w.repo
+                .as_deref()
+                .map(|wr| {
+                    let wl = wr.to_ascii_lowercase();
+                    wl == r_lower || wl.rsplit('/').next() == Some(r_tail)
+                })
+                .unwrap_or(false)
+        }) {
+            return Some(ws.path.clone());
+        }
+        if let Some(ws) = workspaces
+            .iter()
+            .find(|w| w.label.to_ascii_lowercase() == r_tail)
+        {
+            return Some(ws.path.clone());
+        }
+    }
+
+    if let Some(p) = project_clean {
+        let p_lower = p.to_ascii_lowercase();
+        if let Some(ws) = workspaces.iter().find(|w| {
+            w.label.to_ascii_lowercase() == p_lower
+                || w.repo
+                    .as_deref()
+                    .and_then(|r| r.rsplit('/').next())
+                    .map(|tail| tail.to_ascii_lowercase() == p_lower)
+                    .unwrap_or(false)
+        }) {
+            return Some(ws.path.clone());
+        }
+    }
+
+    None
+}
+
+pub fn discover_terminals(home: &Path) -> Vec<Value> {
+    let candidates = [
+        ("ghostty", "Ghostty", "/Applications/Ghostty.app"),
+        ("warp", "Warp", "/Applications/Warp.app"),
+        ("iterm", "iTerm", "/Applications/iTerm.app"),
+        (
+            "terminal",
+            "Terminal",
+            "/System/Applications/Utilities/Terminal.app",
+        ),
+    ];
+    candidates
+        .iter()
+        .filter_map(|(id, label, app)| {
+            resolve_installed_app(app, home).map(|resolved| {
+                json!({
+                    "id": id,
+                    "label": label,
+                    "appPath": resolved.to_string_lossy(),
+                })
+            })
+        })
+        .collect()
+}
+
+fn select_terminal_app(
+    requested: Option<&str>,
+    preferred: Option<&str>,
+    home: &Path,
+) -> Option<(&'static str, PathBuf)> {
+    let table: &[(&str, &str)] = &[
+        ("ghostty", "/Applications/Ghostty.app"),
+        ("iterm", "/Applications/iTerm.app"),
+        ("warp", "/Applications/Warp.app"),
+        ("terminal", "/System/Applications/Utilities/Terminal.app"),
+    ];
+    for choice in [requested, preferred].into_iter().flatten() {
+        let clean = choice.trim().to_ascii_lowercase();
+        if clean.is_empty() || clean == "auto" {
+            continue;
+        }
+        if let Some((id, app)) = table.iter().find(|(id, _)| *id == clean) {
+            if let Some(path) = resolve_installed_app(app, home) {
+                return Some((*id, path));
+            }
+        }
+    }
+    for (id, app) in table {
+        if let Some(path) = resolve_installed_app(app, home) {
+            return Some((*id, path));
+        }
+    }
+    None
+}
+
+pub fn fetch_active_tasks(
+    host: &str,
+    session: &str,
+    workspace_id: Option<i64>,
+    workspaces: &[LocalWorkspaceRecord],
+) -> Vec<Value> {
+    let mut by_task_id: HashMap<String, Value> = HashMap::new();
+    let mut ordered_keys: Vec<String> = Vec::new();
+    let mut standalone_canvases: Vec<Value> = Vec::new();
+
+    if let Ok(resp) = console_request(
+        host,
+        session,
+        workspace_id,
+        "GET",
+        "/api/tasks?status=open&limit=8",
+        None,
+    ) {
+        if resp.status == 200 {
+            if let Some(tasks) = resp.body.get("tasks").and_then(Value::as_array) {
+                for t in tasks {
+                    let Some(id) = t.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let title = t.get("title").and_then(Value::as_str).unwrap_or("Task");
+                    let project = t.get("project").and_then(Value::as_str);
+                    let latest = t.get("latest");
+                    let objective = latest
+                        .and_then(|l| l.get("objective"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let next = latest
+                        .and_then(|l| l.get("next"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let repo = latest.and_then(|l| l.get("repo")).and_then(Value::as_str);
+                    let branch = latest
+                        .and_then(|l| l.get("branch"))
+                        .and_then(Value::as_str);
+                    let updated_at = latest
+                        .and_then(|l| l.get("savedAt"))
+                        .and_then(Value::as_str)
+                        .or_else(|| t.get("updatedAt").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let sphere = project
+                        .map(|p| {
+                            let s: String = p
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '-' {
+                                        c
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .collect();
+                            let trimmed = s.trim_matches('-');
+                            if trimmed.is_empty() {
+                                "work".to_string()
+                            } else {
+                                format!("project:{}", trimmed.chars().take(31).collect::<String>())
+                            }
+                        })
+                        .unwrap_or_else(|| "work".to_string());
+                    let suggested = suggest_cwd_for_task(repo, project, workspaces);
+                    by_task_id.insert(
+                        id.to_string(),
+                        json!({
+                            "id": id,
+                            "taskId": id,
+                            "canvasId": Value::Null,
+                            "title": title,
+                            "objective": objective,
+                            "next": next,
+                            "project": project,
+                            "repo": repo,
+                            "branch": branch,
+                            "sphere": sphere,
+                            "assignedTo": Value::Null,
+                            "signals": [],
+                            "updatedAt": updated_at,
+                            "suggestedCwd": suggested,
+                        }),
+                    );
+                    ordered_keys.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = console_request(
+        host,
+        session,
+        workspace_id,
+        "GET",
+        "/api/workboard/canvases?status=open&limit=8",
+        None,
+    ) {
+        if resp.status == 200 {
+            if let Some(canvases) = resp.body.get("canvases").and_then(Value::as_array) {
+                for c in canvases {
+                    let Some(canvas_id) = c.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let linked_task = c.get("taskId").and_then(Value::as_str);
+                    let title = c
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Work canvas");
+                    let project = c.get("project").and_then(Value::as_str);
+                    let sphere = c.get("sphere").and_then(Value::as_str).unwrap_or("work");
+                    let crdt = c.get("crdtState");
+                    let objective = crdt
+                        .and_then(|s| s.get("objective"))
+                        .and_then(|r| r.get("branches"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|b| b.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let next = crdt
+                        .and_then(|s| s.get("next"))
+                        .and_then(|r| r.get("branches"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|b| b.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let assigned_to = crdt
+                        .and_then(|s| s.get("facets"))
+                        .and_then(|f| f.get("assigned_to"))
+                        .and_then(|r| r.get("branches"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(|b| b.get("value"))
+                        .and_then(Value::as_str);
+                    let signals: Vec<String> = crdt
+                        .and_then(|s| s.get("signals"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let updated_at = c
+                        .get("updatedAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+
+                    if let Some(tid) = linked_task {
+                        if let Some(entry) = by_task_id.get_mut(tid) {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert("canvasId".into(), json!(canvas_id));
+                                obj.insert("sphere".into(), json!(sphere));
+                                if !objective.is_empty() {
+                                    obj.insert("objective".into(), json!(objective));
+                                }
+                                if !next.is_empty() {
+                                    obj.insert("next".into(), json!(next));
+                                }
+                                if let Some(a) = assigned_to {
+                                    obj.insert("assignedTo".into(), json!(a));
+                                }
+                                if !signals.is_empty() {
+                                    obj.insert("signals".into(), json!(signals));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    let suggested = suggest_cwd_for_task(None, project, workspaces);
+                    standalone_canvases.push(json!({
+                        "id": canvas_id,
+                        "taskId": linked_task,
+                        "canvasId": canvas_id,
+                        "title": title,
+                        "objective": objective,
+                        "next": next,
+                        "project": project,
+                        "repo": Value::Null,
+                        "branch": Value::Null,
+                        "sphere": sphere,
+                        "assignedTo": assigned_to,
+                        "signals": signals,
+                        "updatedAt": updated_at,
+                        "suggestedCwd": suggested,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut combined: Vec<Value> = ordered_keys
+        .into_iter()
+        .filter_map(|k| by_task_id.remove(&k))
+        .collect();
+    combined.extend(standalone_canvases);
+    let mut seen_task_fingerprints: HashSet<String> = HashSet::new();
+    combined.retain(|item| {
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let objective = item
+            .get("objective")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let next = item
+            .get("next")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let project = item
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        seen_task_fingerprints.insert(format!("{title}|{objective}|{next}|{project}"))
+    });
+    combined.truncate(8);
+    combined
+}
+
+fn resolve_target_launch(
+    harness: Option<&str>,
+    target_label: Option<&str>,
+    catalog: &[crate::catalog::AgentCatalogEntry],
+    home: &Path,
+) -> (AgentLaunchSpec, Option<PathBuf>, Option<PathBuf>) {
+    if let Some(h) = harness {
+        if let Some(entry) = find_catalog_entry(catalog, h) {
+            let launch = entry.effective_launch();
+            let bin = launch
+                .binary
+                .as_deref()
+                .and_then(|b| find_binary(b, home));
+            let app = launch
+                .apps
+                .iter()
+                .find_map(|a| resolve_installed_app(a, home));
+            return (launch, bin, app);
+        }
+        let launch = default_launch_for_harness(h);
+        let bin = launch
+            .binary
+            .as_deref()
+            .and_then(|b| find_binary(b, home));
+        let app = launch
+            .apps
+            .iter()
+            .find_map(|a| resolve_installed_app(a, home));
+        return (launch, bin, app);
+    }
+
+    let hint = target_label.unwrap_or("").to_ascii_lowercase();
+    if hint.contains("chatgpt") {
+        if let Some(app) = resolve_installed_app("/Applications/ChatGPT.app", home) {
+            return (
+                AgentLaunchSpec {
+                    mode: "desktop_app".into(),
+                    apps: vec!["/Applications/ChatGPT.app".into()],
+                    ..Default::default()
+                },
+                None,
+                Some(app),
+            );
+        }
+    }
+    if hint.contains("claude") {
+        if let Some(app) = resolve_installed_app("/Applications/Claude.app", home) {
+            return (
+                AgentLaunchSpec {
+                    mode: "desktop_app".into(),
+                    apps: vec!["/Applications/Claude.app".into()],
+                    ..Default::default()
+                },
+                None,
+                Some(app),
+            );
+        }
+    }
+    (
+        AgentLaunchSpec {
+            mode: "clipboard_only".into(),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+}
+
+fn render_launcher_command_script(
+    bin_path: &Path,
+    cwd: &Path,
+    title: &str,
+    agent_label: &str,
+    launch: &AgentLaunchSpec,
+    prompt: &str,
+) -> String {
+    let bin_dir = bin_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut path_prefix = String::new();
+    if !bin_dir.is_empty() {
+        path_prefix = format!("{}:", shell_single_quote(&bin_dir));
+    }
+
+    let invoke_line = match launch.prompt_delivery.as_deref() {
+        Some("positional") => format!(
+            "{} {}",
+            shell_single_quote(&bin_path.to_string_lossy()),
+            shell_single_quote(prompt)
+        ),
+        Some("flag") => {
+            let flag = launch.prompt_flag.as_deref().unwrap_or("-i");
+            format!(
+                "{} {} {}",
+                shell_single_quote(&bin_path.to_string_lossy()),
+                shell_single_quote(flag),
+                shell_single_quote(prompt)
+            )
+        }
+        _ => format!(
+            "printf '\\033[33mPrompt copied to clipboard — press Cmd+V to paste.\\033[0m\\n\\n'\n{}",
+            shell_single_quote(&bin_path.to_string_lossy())
+        ),
+    };
+
+    format!(
+        "#!/bin/zsh -l\n\
+         rm -f -- \"$0\"\n\
+         export PATH={path_prefix}\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n\
+         cd -- {cwd} || exit 1\n\
+         printf '\\033[1;32m⚡ Engram Handoff\\033[0m · %s\\n' {title}\n\
+         printf '\\033[2mDirectory: %s · Agent: %s\\033[0m\\n\\n' \"$PWD\" {label}\n\
+         {invoke_line}\n\
+         exec \"${{SHELL:-/bin/zsh}}\" -l\n",
+        path_prefix = path_prefix,
+        cwd = shell_single_quote(&cwd.to_string_lossy()),
+        title = shell_single_quote(&clean_task_title(title)),
+        label = shell_single_quote(&clean_task_title(agent_label)),
+        invoke_line = invoke_line,
+    )
+}
+
+fn write_launch_script(data_dir: &Path, content: &str) -> Result<PathBuf, String> {
+    let dir = data_dir.join("launches");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let now = now_ms();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("command") {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mod_time) = meta.modified() {
+                        if let Ok(elapsed) = mod_time.elapsed() {
+                            if elapsed.as_millis() as i64 > STALE_LAUNCH_SCRIPT_MS {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let script_path = dir.join(format!("handoff-{now}-{}.command", std::process::id()));
+    let mut file = fs::File::create(&script_path).map_err(|e| e.to_string())?;
+    file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(script_path)
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+pub(crate) fn parse_mcp_json_text(res: &Value) -> Option<Value> {
+    let text = res
+        .get("result")?
+        .get("content")?
+        .as_array()?
+        .first()?
+        .get("text")?
+        .as_str()?;
+    serde_json::from_str::<Value>(text).ok()
+}
+
+pub fn canonical_repo_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn normalize_runtime_id(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "claude" | "claude-code" => "claude-code".to_string(),
+        "gemini" | "gemini-cli" => "gemini-cli".to_string(),
+        "agy" | "antigravity" => "antigravity".to_string(),
+        "" => "generic".to_string(),
+        _ => clean,
+    }
+}
+
+pub fn runtime_display_label(rt: &str) -> String {
+    match normalize_runtime_id(rt).as_str() {
+        "claude-code" => "Claude Code".to_string(),
+        "claude-desktop" => "Claude Desktop".to_string(),
+        "codex" => "Codex".to_string(),
+        "cursor" => "Cursor".to_string(),
+        "antigravity" => "Antigravity".to_string(),
+        "vscode" => "VS Code".to_string(),
+        "windsurf" => "Windsurf".to_string(),
+        "gemini-cli" => "Gemini CLI".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        "openclaw" => "OpenClaw".to_string(),
+        "hermes" => "Hermes Agent".to_string(),
+        "amp" => "Amp".to_string(),
+        "devin" => "Devin CLI".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn record_active_session_from_hook(
+    state: &HubState,
+    repo_key: &str,
+    ws_root: &str,
+    runtime: &str,
+    session_id: Option<&str>,
+    event: &str,
+    tool_hint: Option<&str>,
+    head_sha: Option<&str>,
+) -> Option<String> {
+    let now = now_ms();
+    let norm_rt = normalize_runtime_id(runtime);
+    let label = runtime_display_label(&norm_rt);
+    let clean_tool = tool_hint
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    *s,
+                    "PostToolUse"
+                        | "postToolUse"
+                        | "UserPromptSubmit"
+                        | "Stop"
+                        | "stop"
+                        | "SessionStart"
+                        | "sessionStart"
+                )
+        })
+        .map(redact_secrets);
+
+    let Ok(mut guard) = state.active_sessions.lock() else {
+        return None;
+    };
+    guard.retain(|_, v| now.saturating_sub(v.last_seen_ms) <= SESSION_RETENTION_MS);
+
+    let session_key = format!("{repo_key}::{norm_rt}");
+    let prev_sha = guard
+        .get(&session_key)
+        .or_else(|| guard.get(repo_key))
+        .and_then(|e| e.last_head_sha.clone());
+    // Clean up any legacy repo-only key if present.
+    guard.remove(repo_key);
+    let entry = guard
+        .entry(session_key)
+        .or_insert_with(|| ActiveSessionInfo {
+            repo_key: repo_key.to_string(),
+            cwd: ws_root.to_string(),
+            runtime: norm_rt.clone(),
+            label: label.clone(),
+            session_id: session_id.map(str::to_string),
+            last_event: event.to_string(),
+            last_seen_ms: now,
+            recent_tools: Vec::new(),
+            last_head_sha: head_sha.map(str::to_string),
+        });
+    entry.cwd = ws_root.to_string();
+    entry.runtime = norm_rt;
+    entry.label = label;
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        entry.session_id = Some(sid.to_string());
+    }
+    entry.last_event = event.to_string();
+    entry.last_seen_ms = now;
+    if let Some(sha) = head_sha.filter(|s| !s.is_empty()) {
+        entry.last_head_sha = Some(sha.to_string());
+    }
+    if let Some(t) = clean_tool {
+        let short_t: String = t.chars().take(60).collect();
+        if entry.recent_tools.last() != Some(&short_t) {
+            entry.recent_tools.push(short_t);
+            if entry.recent_tools.len() > 5 {
+                let overflow = entry.recent_tools.len() - 5;
+                entry.recent_tools.drain(0..overflow);
+            }
+        }
+    }
+    prev_sha
+}
+
+pub fn record_active_session_from_mcp(
+    state: &HubState,
+    harness: &str,
+    tool_name: &str,
+    args: &Value,
+) {
+    let norm_rt = normalize_runtime_id(harness);
+    if norm_rt == "generic" || norm_rt == "engram-menubar" {
+        return;
+    }
+    let arg_repo = args.get("repo").and_then(Value::as_str);
+    let arg_proj = args.get("project").and_then(Value::as_str);
+    let stored = state.store.list_workspaces(25).unwrap_or_default();
+
+    let matched_ws = suggest_cwd_for_task(arg_repo, arg_proj, &stored).or_else(|| {
+        if arg_repo.is_none() && arg_proj.is_none() && stored.len() == 1 {
+            Some(stored[0].path.clone())
+        } else {
+            None
+        }
+    });
+    let Some(ws_path) = matched_ws else {
+        return;
+    };
+    let p = Path::new(&ws_path);
+    if !p.is_dir() {
+        return;
+    }
+    let git = inspect_git_fast(p);
+    let ws_root = git
+        .as_ref()
+        .map(|g| g.repo_root.as_str())
+        .unwrap_or(ws_path.as_str());
+    let repo_key = canonical_repo_key(Path::new(ws_root));
+    let _ = record_active_session_from_hook(
+        state,
+        &repo_key,
+        ws_root,
+        &norm_rt,
+        None,
+        "McpToolCall",
+        Some(tool_name),
+        git.as_ref().and_then(|g| g.head_sha.as_deref()),
+    );
+}
+
+pub fn check_mcp_handoff_notice(
+    state: &HubState,
+    harness: &str,
+    args: &Value,
+) -> Option<String> {
+    let now = now_ms();
+    let norm_rt = normalize_runtime_id(harness);
+    let arg_repo = args
+        .get("repo")
+        .or_else(|| args.get("project"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut guard = state.pending_drains.lock().ok()?;
+    for drain in guard.values_mut() {
+        if drain.status != "waiting_for_checkpoint"
+            || drain.expires_at_ms <= now
+            || drain.mcp_notice_injected
+        {
+            continue;
+        }
+        let rt_match = drain.source_runtime == norm_rt;
+        let repo_match = arg_repo
+            .as_deref()
+            .and_then(|r| r.rsplit('/').next())
+            .map(|tail| drain.repo_key.to_ascii_lowercase().ends_with(&format!("/{tail}")))
+            .unwrap_or(false);
+        if !rt_match && !repo_match {
+            continue;
+        }
+        drain.mcp_notice_injected = true;
+        drain.prompt_injected = true;
+        return Some(format!(
+            "[Engram Graceful Handoff] User requested a handoff of this task to {}. Please call checkpoint_task(trigger: \"handoff\") now summarizing your current progress, decisions, blockers, and exact next step, then pause working on this task.",
+            drain.target_label
+        ));
+    }
+    None
+}
+
+pub fn check_hook_handoff_directive(
+    state: &HubState,
+    cwd: Option<&Path>,
+    repo_root: Option<&str>,
+    runtime: Option<&str>,
+    event: &str,
+) -> (Option<String>, bool) {
+    let now = now_ms();
+    let candidate_key = repo_root
+        .map(Path::new)
+        .or(cwd)
+        .map(canonical_repo_key);
+    let norm_rt = runtime.map(normalize_runtime_id);
+
+    let Ok(mut guard) = state.pending_drains.lock() else {
+        return (None, false);
+    };
+    for drain in guard.values_mut() {
+        if drain.status != "waiting_for_checkpoint" || drain.expires_at_ms <= now {
+            continue;
+        }
+        let repo_match = candidate_key
+            .as_deref()
+            .map(|k| k == drain.repo_key)
+            .unwrap_or(false);
+        let runtime_match = norm_rt
+            .as_deref()
+            .map(|r| r == drain.source_runtime)
+            .unwrap_or(false);
+        if !repo_match && !(candidate_key.is_none() && runtime_match) {
+            continue;
+        }
+        drain.prompt_injected = true;
+        let directive = format!(
+            "Engram graceful handoff requested by user: hand this task off to {}. Save a final checkpoint_task(trigger: \"handoff\") summarizing your current progress, decisions, blockers, and exact next step, then stop working on this task.",
+            drain.target_label
+        );
+        let mut block_stop_once = false;
+        if event == "Stop" && !drain.stop_hook_used {
+            drain.stop_hook_used = true;
+            block_stop_once = true;
+        }
+        return (Some(directive), block_stop_once);
+    }
+    (None, false)
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalRepoSnapshot {
+    pub summary: Option<String>,
+    pub short_prompt_note: Option<String>,
+    pub refs: Vec<Value>,
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else if max > 1 {
+        let mut out: String = chars[..max - 1].iter().collect();
+        out.push('…');
+        out
+    } else {
+        String::new()
+    }
+}
+
+pub fn capture_local_repo_snapshot(cwd: &Path, active: Option<&ActiveSessionInfo>) -> LocalRepoSnapshot {
+    let git = inspect_git_fast(cwd);
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut refs: Vec<Value> = Vec::new();
+
+    if let Some(ref g) = git {
+        let mut branch_bit = g
+            .branch
+            .as_deref()
+            .map(|b| format!("branch {b}"))
+            .unwrap_or_else(|| "detached HEAD".to_string());
+        if let Some(ref sha) = g.head_sha {
+            let short_sha: String = sha.chars().take(7).collect();
+            branch_bit.push_str(&format!(" ({short_sha})"));
+            if sha.len() >= 7 && sha.len() <= 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                refs.push(json!({ "kind": "commit", "sha": sha }));
+            }
+        }
+        summary_parts.push(branch_bit.clone());
+        prompt_parts.push(branch_bit);
+
+        if let Ok(out) = Command::new("/usr/bin/git")
+            .args(["-C", &cwd.to_string_lossy(), "status", "--porcelain=v1", "-uall"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let mut paths: Vec<String> = Vec::new();
+                for line in raw.lines() {
+                    if line.len() < 4 {
+                        continue;
+                    }
+                    let raw_path = line[3..].trim();
+                    let rel = raw_path
+                        .rsplit(" -> ")
+                        .next()
+                        .unwrap_or(raw_path)
+                        .trim_matches('"')
+                        .trim();
+                    if rel.is_empty()
+                        || rel.starts_with('/')
+                        || rel.starts_with('~')
+                        || rel.contains("..")
+                    {
+                        continue;
+                    }
+                    if !paths.contains(&rel.to_string()) {
+                        paths.push(rel.to_string());
+                    }
+                }
+                if !paths.is_empty() {
+                    let count = paths.len();
+                    let preview = paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                    summary_parts.push(format!("{count} modified file(s): {preview}"));
+                    prompt_parts.push(format!("{count} dirty file(s): {preview}"));
+                    for p in paths.into_iter().take(5) {
+                        if refs.len() < 6 {
+                            refs.push(json!({ "kind": "path", "path": p }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/bin/git")
+            .args(["-C", &cwd.to_string_lossy(), "diff", "--stat", "--no-color"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(last) = text.lines().last().map(str::trim).filter(|s| !s.is_empty()) {
+                    summary_parts.push(format!("diff: {last}"));
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/bin/git")
+            .args(["-C", &cwd.to_string_lossy(), "log", "-n", "2", "--pretty=format:%s"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let subjects: Vec<String> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(s, 72))
+                    .collect();
+                if !subjects.is_empty() {
+                    summary_parts.push(format!("recent commits: {}", subjects.join(" | ")));
+                }
+            }
+        }
+    }
+
+    if let Some(sess) = active {
+        if !sess.recent_tools.is_empty() {
+            summary_parts.push(format!(
+                "{} recent tools: {}",
+                sess.label,
+                sess.recent_tools.join(", ")
+            ));
+        }
+    }
+
+    let summary = if summary_parts.is_empty() {
+        None
+    } else {
+        Some(clip_chars(&redact_secrets(&summary_parts.join("; ")), 480))
+    };
+    let short_prompt_note = if prompt_parts.is_empty() {
+        None
+    } else {
+        Some(clip_chars(&redact_secrets(&prompt_parts.join("; ")), 220))
+    };
+
+    LocalRepoSnapshot {
+        summary,
+        short_prompt_note,
+        refs,
+    }
+}
+
+pub fn find_active_source_for_cwd(
+    state: &HubState,
+    cwd: &Path,
+    target_harness: Option<&str>,
+) -> Option<ActiveSessionInfo> {
+    let now = now_ms();
+    let repo_key = inspect_git_fast(cwd)
+        .map(|g| canonical_repo_key(Path::new(&g.repo_root)))
+        .unwrap_or_else(|| canonical_repo_key(cwd));
+    let target_norm = target_harness.map(normalize_runtime_id);
+
+    let guard = state.active_sessions.lock().ok()?;
+    guard
+        .values()
+        .filter(|info| {
+            info.repo_key == repo_key
+                && now.saturating_sub(info.last_seen_ms) <= ACTIVE_SESSION_WINDOW_MS
+                && info.last_event != "SessionEnd"
+                && target_norm.as_ref().map(|t| &info.runtime != t).unwrap_or(true)
+        })
+        .max_by_key(|info| info.last_seen_ms)
+        .cloned()
+}
+
+fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
+    let lower_args = args.to_ascii_lowercase();
+    if lower_args.contains("/applications/claude.app/")
+        || lower_args.contains("/applications/chatgpt.app/")
+        || lower_args.contains("/applications/codex.app/")
+        || lower_args.contains("crashpad")
+        || lower_args.contains("--type=renderer")
+        || lower_args.contains("--type=utility")
+        || lower_args.contains("--type=gpu-process")
+        || lower_args.contains("engram-hook")
+        || lower_args.contains("engramd")
+        || lower_args.contains("engram-mcp")
+    {
+        return None;
+    }
+
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let first = tokens.first().copied().unwrap_or(comm);
+    let first_base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+
+    // Handle direct binary or `node /path/to/bin/<cli>`
+    let (exe_name, sub_idx) = if matches!(first_base, "node" | "bun") {
+        let script = tokens.get(1).copied().unwrap_or("");
+        let base = Path::new(script)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        (base, 2usize)
+    } else {
+        (first_base, 1usize)
+    };
+
+    let first_sub = tokens
+        .iter()
+        .skip(sub_idx)
+        .find(|t| !t.starts_with('-'))
+        .copied()
+        .unwrap_or("");
+
+    match exe_name {
+        "codex" => {
+            if matches!(
+                first_sub,
+                "app-server"
+                    | "mcp"
+                    | "mcp-server"
+                    | "exec-server"
+                    | "doctor"
+                    | "login"
+                    | "logout"
+                    | "completion"
+                    | "features"
+                    | "queue"
+                    | "help"
+            ) || lower_args.contains("codex-code-mode-host")
+            {
+                None
+            } else {
+                Some("codex")
+            }
+        }
+        "claude" => {
+            if matches!(first_sub, "mcp" | "doctor" | "config" | "update" | "auth") {
+                None
+            } else {
+                Some("claude-code")
+            }
+        }
+        "gemini" => Some("gemini-cli"),
+        "aider" => Some("aider"),
+        "goose" => Some("goose"),
+        "opencode" => Some("opencode"),
+        "devin" => Some("devin"),
+        _ => None,
+    }
+}
+
+fn lookup_codex_threads_by_cwd(home: &Path) -> HashMap<String, (String, Option<String>)> {
+    let mut map = HashMap::new();
+    let db_path = home.join(".codex/state_5.sqlite");
+    if !db_path.is_file() {
+        return map;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return map;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(80));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, cwd, title FROM threads WHERE archived = 0 AND attached_thread_parent_id IS NULL ORDER BY updated_at DESC LIMIT 40",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2).ok().flatten(),
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        let (tid, cwd, title) = row;
+        let rk = canonical_repo_key(Path::new(&cwd));
+        map.entry(rk).or_insert((tid, title));
+    }
+    map
+}
+
+fn sync_live_os_sessions_if_due(state: &HubState) {
+    // Keep isolated unit tests (`http_port: None`) strictly hermetic.
+    if state.http_port.is_none() || !cfg!(target_os = "macos") {
+        return;
+    }
+    static LAST_OS_SCAN_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = now_ms();
+    let prev = LAST_OS_SCAN_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(prev) < OS_SCAN_CACHE_TTL_MS {
+        return;
+    }
+    LAST_OS_SCAN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+
+    let Ok(ps_out) = Command::new("/bin/ps")
+        .args(["-Ao", "pid=,comm=,args="])
+        .output()
+    else {
+        return;
+    };
+    if !ps_out.status.success() {
+        return;
+    }
+    let ps_text = String::from_utf8_lossy(&ps_out.stdout);
+    let mut pid_to_rt: HashMap<String, &'static str> = HashMap::new();
+    for line in ps_text.lines() {
+        let trimmed = line.trim_start();
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let rest_trimmed = rest.trim_start();
+        let (comm, args) = rest_trimmed
+            .split_once(char::is_whitespace)
+            .map(|(c, a)| (c, a.trim_start()))
+            .unwrap_or((rest_trimmed, rest_trimmed));
+        if let Some(rt) = classify_os_agent_process(comm, args) {
+            pid_to_rt.insert(pid_str.to_string(), rt);
+        }
+    }
+    if pid_to_rt.is_empty() {
+        return;
+    }
+
+    let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
+    let Ok(lsof_out) = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv])
+        .output()
+    else {
+        return;
+    };
+    let lsof_text = String::from_utf8_lossy(&lsof_out.stdout);
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let codex_threads = if pid_to_rt.values().any(|r| *r == "codex") {
+        lookup_codex_threads_by_cwd(&home)
+    } else {
+        HashMap::new()
+    };
+
+    let mut current_pid: Option<String> = None;
+    let mut discovered: Vec<(String, String, &'static str, Option<String>, Option<String>)> = Vec::new();
+    for line in lsof_text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            current_pid = Some(p.trim().to_string());
+        } else if let Some(dir) = line.strip_prefix('n') {
+            let Some(ref pid) = current_pid else {
+                continue;
+            };
+            let Some(&rt) = pid_to_rt.get(pid) else {
+                continue;
+            };
+            let p = Path::new(dir.trim());
+            if dir.trim() == "/" || !p.is_dir() {
+                continue;
+            }
+            let git = inspect_git_fast(p);
+            let ws_root = git
+                .as_ref()
+                .map(|g| g.repo_root.clone())
+                .unwrap_or_else(|| dir.trim().to_string());
+            let repo_key = canonical_repo_key(Path::new(&ws_root));
+            let (sid, head_sha) = if rt == "codex" {
+                (
+                    codex_threads.get(&repo_key).map(|(tid, _)| tid.clone()),
+                    git.as_ref().and_then(|g| g.head_sha.clone()),
+                )
+            } else {
+                (None, git.as_ref().and_then(|g| g.head_sha.clone()))
+            };
+            if let Some(ref g) = git {
+                let _ = state.store.record_workspace(
+                    &ws_root,
+                    g.repo.as_deref(),
+                    g.branch.as_deref(),
+                );
+            }
+            discovered.push((repo_key, ws_root, rt, sid, head_sha));
+        }
+    }
+
+    if let Ok(mut guard) = state.active_sessions.lock() {
+        for (repo_key, ws_root, rt, sid, head_sha) in discovered {
+            let session_key = format!("{repo_key}::{rt}");
+            let label = runtime_display_label(rt);
+            let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
+                repo_key,
+                cwd: ws_root.clone(),
+                runtime: rt.to_string(),
+                label,
+                session_id: sid.clone(),
+                last_event: "LiveProcess".to_string(),
+                last_seen_ms: now,
+                recent_tools: Vec::new(),
+                last_head_sha: head_sha.clone(),
+            });
+            entry.cwd = ws_root;
+            if entry.session_id.is_none() && sid.is_some() {
+                entry.session_id = sid;
+            }
+            if entry.last_head_sha.is_none() && head_sha.is_some() {
+                entry.last_head_sha = head_sha;
+            }
+            if entry.last_event == "SessionEnd" {
+                entry.last_event = "LiveProcess".to_string();
+            }
+            entry.last_seen_ms = now;
+        }
+    }
+}
+
+pub fn list_active_sessions_json(state: &HubState) -> Vec<Value> {
+    sync_live_os_sessions_if_due(state);
+    let now = now_ms();
+    let Ok(guard) = state.active_sessions.lock() else {
+        return Vec::new();
+    };
+    let mut list: Vec<&ActiveSessionInfo> = guard
+        .values()
+        .filter(|s| now.saturating_sub(s.last_seen_ms) <= ACTIVE_SESSION_WINDOW_MS && s.last_event != "SessionEnd")
+        .collect();
+    list.sort_by(|a, b| {
+        b.last_seen_ms
+            .cmp(&a.last_seen_ms)
+            .then_with(|| a.runtime.cmp(&b.runtime))
+            .then_with(|| a.repo_key.cmp(&b.repo_key))
+    });
+    list.into_iter().map(|s| json!(s)).collect()
+}
+
+pub fn list_pending_drains_json(state: &HubState) -> Vec<Value> {
+    let now = now_ms();
+    let Ok(guard) = state.pending_drains.lock() else {
+        return Vec::new();
+    };
+    let mut items: Vec<Value> = guard
+        .values()
+        .filter(|d| {
+            d.status == "waiting_for_checkpoint"
+                || d.status == "launching"
+                || d.completed_at_ms
+                    .map(|t| now.saturating_sub(t) <= DRAIN_RETENTION_MS)
+                    .unwrap_or(true)
+        })
+        .map(|d| {
+            let remaining_secs = ((d.expires_at_ms - now).max(0) + 999) / 1000;
+            json!({
+                "id": d.id,
+                "repoKey": d.repo_key,
+                "cwd": d.cwd,
+                "sourceRuntime": d.source_runtime,
+                "sourceLabel": d.source_label,
+                "targetHarness": d.target_harness,
+                "targetLabel": d.target_label,
+                "status": d.status,
+                "promptInjected": d.prompt_injected,
+                "remainingSecs": remaining_secs,
+                "capturedTaskId": d.captured_task_id,
+                "resultMessage": d.result_message,
+                "resultPrompt": d.result_prompt,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.get("id")
+            .and_then(Value::as_str)
+            .cmp(&b.get("id").and_then(Value::as_str))
+    });
+    items
+}
+
+pub fn on_checkpoint_saved(
+    state: &HubState,
+    arc_self: Option<&Arc<HubState>>,
+    harness: Option<&str>,
+    task_id: Option<&str>,
+    args: &Value,
+) {
+    let now = now_ms();
+    let norm_harness = harness.map(normalize_runtime_id);
+    let arg_repo = args.get("repo").and_then(Value::as_str).map(|s| s.to_ascii_lowercase());
+
+    let matched_id: Option<String> = {
+        let Ok(mut guard) = state.pending_drains.lock() else {
+            return;
+        };
+        let active_keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, d)| d.status == "waiting_for_checkpoint" && d.expires_at_ms > now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if active_keys.is_empty() {
+            return;
+        }
+        let chosen_key = active_keys.iter().find(|k| {
+            let d = &guard[*k];
+            let rt_ok = norm_harness
+                .as_deref()
+                .map(|h| h == d.source_runtime)
+                .unwrap_or(false);
+            let repo_ok = arg_repo
+                .as_deref()
+                .and_then(|r| r.rsplit('/').next())
+                .map(|tail| d.repo_key.to_ascii_lowercase().ends_with(&format!("/{tail}")))
+                .unwrap_or(false);
+            rt_ok || repo_ok
+        }).cloned().or_else(|| {
+            if active_keys.len() == 1 {
+                Some(active_keys[0].clone())
+            } else {
+                None
+            }
+        });
+
+        if let Some(ref key) = chosen_key {
+            if let Some(d) = guard.get_mut(key) {
+                d.status = "launching".to_string();
+                if let Some(tid) = task_id {
+                    d.captured_task_id = Some(tid.to_string());
+                }
+            }
+        }
+        chosen_key
+    };
+
+    if let (Some(drain_id), Some(arc)) = (matched_id, arc_self) {
+        let state_cloned = Arc::clone(arc);
+        let tid_owned = task_id.map(str::to_string);
+        thread::spawn(move || {
+            complete_drain_launch(state_cloned, drain_id, tid_owned);
+        });
+    }
+}
+
+pub fn complete_drain_launch(
+    state: Arc<HubState>,
+    drain_id: String,
+    captured_task_id: Option<String>,
+) {
+    let launch_body: Option<Value> = {
+        let Ok(guard) = state.pending_drains.lock() else {
+            return;
+        };
+        guard.get(&drain_id).map(|d| {
+            let mut body = d.launch_body.clone();
+            if let Some(ref tid) = captured_task_id.as_ref().or(d.captured_task_id.as_ref()) {
+                if let Some(obj) = body.as_object_mut() {
+                    if obj.get("taskId").and_then(Value::as_str).unwrap_or("").is_empty() {
+                        obj.insert("taskId".into(), json!(tid));
+                    }
+                }
+            }
+            body
+        })
+    };
+    let Some(body) = launch_body else {
+        return;
+    };
+
+    let (code, resp) = execute_handoff_launch_immediate(&state, &body);
+    let now = now_ms();
+    if let Ok(mut guard) = state.pending_drains.lock() {
+        if let Some(d) = guard.get_mut(&drain_id) {
+            if d.status == "cancelled" {
+                return;
+            }
+            d.completed_at_ms = Some(now);
+            if code < 300 {
+                d.status = "launched".to_string();
+                d.result_message = resp.get("message").and_then(Value::as_str).map(str::to_string);
+                d.result_prompt = resp.get("prompt").and_then(Value::as_str).map(str::to_string);
+            } else {
+                d.status = "failed".to_string();
+                d.result_message = resp.get("error").and_then(Value::as_str).map(str::to_string);
+            }
+        }
+    }
+}
+
+pub fn sweep_expired_drains(state: &Arc<HubState>) {
+    let now = now_ms();
+    let mut expired_ids: Vec<(String, Option<String>)> = Vec::new();
+    if let Ok(mut guard) = state.pending_drains.lock() {
+        for (id, d) in guard.iter_mut() {
+            if d.status == "waiting_for_checkpoint" && now >= d.expires_at_ms {
+                d.status = "launching".to_string();
+                expired_ids.push((id.clone(), d.captured_task_id.clone()));
+            }
+        }
+        guard.retain(|_, d| {
+            d.status == "waiting_for_checkpoint"
+                || d.status == "launching"
+                || d.completed_at_ms
+                    .map(|t| now.saturating_sub(t) <= DRAIN_RETENTION_MS)
+                    .unwrap_or(true)
+        });
+    }
+
+    for (drain_id, tid) in expired_ids {
+        let st = Arc::clone(state);
+        thread::spawn(move || {
+            complete_drain_launch(st, drain_id, tid);
+        });
+    }
+}
+
+pub fn handle_drain_force(state: &Arc<HubState>, body: &Value) -> (u16, Value) {
+    let Some(drain_id) = body.get("drainId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return (400, json!({ "error": "drainId is required" }));
+    };
+
+    let launch_body: Option<Value> = {
+        let Ok(mut guard) = state.pending_drains.lock() else {
+            return (500, json!({ "error": "drain lock error" }));
+        };
+        let Some(d) = guard.get_mut(drain_id) else {
+            return (404, json!({ "error": "Pending handoff not found" }));
+        };
+        if d.status == "cancelled" {
+            return (409, json!({ "error": "Handoff was cancelled" }));
+        }
+        d.status = "launching".to_string();
+        let mut lb = d.launch_body.clone();
+        if let Some(ref tid) = d.captured_task_id {
+            if let Some(obj) = lb.as_object_mut() {
+                if obj.get("taskId").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    obj.insert("taskId".into(), json!(tid));
+                }
+            }
+        }
+        Some(lb)
+    };
+    let Some(lb) = launch_body else {
+        return (404, json!({ "error": "Pending handoff not found" }));
+    };
+
+    let (code, resp) = execute_handoff_launch_immediate(state, &lb);
+    let now = now_ms();
+    if let Ok(mut guard) = state.pending_drains.lock() {
+        if let Some(d) = guard.get_mut(drain_id) {
+            d.completed_at_ms = Some(now);
+            if code < 300 {
+                d.status = "launched".to_string();
+                d.result_message = resp.get("message").and_then(Value::as_str).map(str::to_string);
+                d.result_prompt = resp.get("prompt").and_then(Value::as_str).map(str::to_string);
+            } else {
+                d.status = "failed".to_string();
+                d.result_message = resp.get("error").and_then(Value::as_str).map(str::to_string);
+            }
+        }
+    }
+    (code, resp)
+}
+
+pub fn handle_drain_cancel(state: &HubState, body: &Value) -> (u16, Value) {
+    let Some(drain_id) = body.get("drainId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return (400, json!({ "error": "drainId is required" }));
+    };
+    let Ok(mut guard) = state.pending_drains.lock() else {
+        return (500, json!({ "error": "drain lock error" }));
+    };
+    let Some(d) = guard.get_mut(drain_id) else {
+        return (404, json!({ "error": "Pending handoff not found" }));
+    };
+    d.status = "cancelled".to_string();
+    d.completed_at_ms = Some(now_ms());
+    (
+        200,
+        json!({
+            "ok": true,
+            "cancelled": true,
+            "message": "Graceful handoff cancelled",
+        }),
+    )
+}
+
+fn resolve_handoff_cwd(state: &HubState, body: &Value, home: &Path) -> PathBuf {
+    let project_in = body
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let workspaces = discover_workspaces(home, &state.store);
+    let requested_cwd = body
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    requested_cwd
+        .or_else(|| suggest_cwd_for_task(None, project_in, &workspaces).map(PathBuf::from))
+        .unwrap_or_else(|| home.to_path_buf())
+}
+
+pub fn handle_handoff_launch(state: &Arc<HubState>, body: &Value) -> (u16, Value) {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+    let force_immediate = body
+        .get("forceImmediate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let drain_active = body
+        .get("drainActive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let target_harness = body
+        .get("targetHarness")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let target_label = body
+        .get("targetLabel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cwd = resolve_handoff_cwd(state, body, &home);
+    if !dry_run && !force_immediate && drain_active {
+        if let Some(source) = find_active_source_for_cwd(state, &cwd, target_harness.as_deref()) {
+            let now = now_ms();
+            let drain_id = format!("drn_{}_{}", now, std::process::id());
+            let display_target = target_label
+                .or(target_harness.as_deref())
+                .unwrap_or("next agent")
+                .to_string();
+            let msg = format!(
+                "Asking {} to save checkpoint before launching {}…",
+                source.label, display_target
+            );
+            let drain = PendingHandoffDrain {
+                id: drain_id.clone(),
+                repo_key: source.repo_key.clone(),
+                cwd: cwd.to_string_lossy().to_string(),
+                source_runtime: source.runtime.clone(),
+                source_label: source.label.clone(),
+                target_harness: target_harness.clone(),
+                target_label: display_target.clone(),
+                launch_body: body.clone(),
+                status: "waiting_for_checkpoint".to_string(),
+                prompt_injected: false,
+                stop_hook_used: false,
+                mcp_notice_injected: false,
+                created_at_ms: now,
+                expires_at_ms: now + DRAIN_TIMEOUT_MS,
+                completed_at_ms: None,
+                captured_task_id: body
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                result_message: None,
+                result_prompt: None,
+            };
+            if let Ok(mut guard) = state.pending_drains.lock() {
+                guard.insert(drain_id.clone(), drain);
+            }
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "status": "draining",
+                    "drainId": drain_id,
+                    "sourceRuntime": source.runtime,
+                    "sourceLabel": source.label,
+                    "targetLabel": display_target,
+                    "expiresInSecs": DRAIN_TIMEOUT_MS / 1000,
+                    "title": body.get("title").and_then(Value::as_str).unwrap_or("Graceful handoff"),
+                    "prompt": "",
+                    "cwd": cwd.to_string_lossy(),
+                    "displayCwd": compact_home_display(&cwd),
+                    "launchMethod": "draining",
+                    "promptAutoInjected": false,
+                    "copiedToClipboard": false,
+                    "launchedApp": Value::Null,
+                    "message": msg,
+                }),
+            );
+        }
+    }
+
+    execute_handoff_launch_immediate(state, body)
+}
+
+pub fn execute_handoff_launch_immediate(state: &HubState, body: &Value) -> (u16, Value) {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+    let grant_sphere = body
+        .get("grantSphere")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let task_id_in = body
+        .get("taskId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let canvas_id_in = body
+        .get("canvasId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title_in = body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let objective_in = body
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_in = body
+        .get("next")
+        .or_else(|| body.get("note"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_in = body
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sphere_in = body
+        .get("sphere")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let target_harness = body
+        .get("targetHarness")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let target_label = body
+        .get("targetLabel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let connection_id = body
+        .get("connectionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let terminal_in = body
+        .get("terminal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cwd = resolve_handoff_cwd(state, body, &home);
+
+    let git = inspect_git_fast(&cwd);
+    let effective_repo = git.as_ref().and_then(|g| g.repo.clone());
+    let effective_branch = git.as_ref().and_then(|g| g.branch.clone());
+    let active_for_repo = {
+        let repo_key = git
+            .as_ref()
+            .map(|g| canonical_repo_key(Path::new(&g.repo_root)))
+            .unwrap_or_else(|| canonical_repo_key(&cwd));
+        state
+            .active_sessions
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.values()
+                    .filter(|s| s.repo_key == repo_key)
+                    .max_by_key(|s| s.last_seen_ms)
+                    .cloned()
+            })
+    };
+    let snapshot = capture_local_repo_snapshot(&cwd, active_for_repo.as_ref());
+    if cwd != home {
+        let _ = state.store.record_workspace(
+            &cwd.to_string_lossy(),
+            effective_repo.as_deref(),
+            effective_branch.as_deref(),
+        );
+    }
+
+    let derived_project = project_in.map(str::to_string).or_else(|| {
+        effective_repo
+            .as_deref()
+            .and_then(|r| r.rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if cwd != home {
+                    cwd.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+    });
+    let resolved_sphere = sphere_in.clone().unwrap_or_else(|| "work".to_string());
+
+    let cred = state.credentials.load().ok().flatten();
+    if grant_sphere {
+        if let (Some(c), Some(cid)) = (cred.as_ref(), connection_id) {
+            if let Some(ref session) = c.companion_session {
+                let mut current_spheres: Vec<String> = Vec::new();
+                let mut current_mode = "read_write".to_string();
+                if let Ok(r) = console_request(
+                    &c.host,
+                    session,
+                    c.workspace_id,
+                    "GET",
+                    "/api/interop/connections",
+                    None,
+                ) {
+                    if let Some(arr) = r.body.get("connections").and_then(Value::as_array) {
+                        if let Some(found) = arr
+                            .iter()
+                            .find(|item| item.get("connectionId").and_then(Value::as_str) == Some(cid))
+                        {
+                            current_mode = found
+                                .get("accessMode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("read_write")
+                                .to_string();
+                            current_spheres = found
+                                .get("spheres")
+                                .and_then(Value::as_array)
+                                .map(|sp| {
+                                    sp.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                if !spheres_allow(&current_spheres, &resolved_sphere) {
+                    let mut next_spheres: Vec<String> = current_spheres
+                        .into_iter()
+                        .filter(|s| s != "all")
+                        .collect();
+                    next_spheres.push(resolved_sphere.clone());
+                    let encoded = encode_uri_component(cid);
+                    let _ = console_request(
+                        &c.host,
+                        session,
+                        c.workspace_id,
+                        "PATCH",
+                        &format!("/api/interop/connections/{encoded}/scopes"),
+                        Some(&json!({
+                            "accessMode": current_mode,
+                            "spheres": next_spheres,
+                        })),
+                    );
+                }
+            }
+        }
+    }
+
+    let req_id = format!("req_hd_{}", now_ms());
+    let mut final_task_id = task_id_in.map(str::to_string);
+    let mut final_canvas_id = canvas_id_in.map(str::to_string);
+    let mut final_title = title_in
+        .or(objective_in)
+        .unwrap_or("Delegated task")
+        .to_string();
+    let mut final_prompt: Option<String> = None;
+
+    if let Some(ref c) = cred {
+        if let Some(ref session) = c.companion_session {
+            let mut delegate_body = json!({
+                "requestId": req_id,
+                "sphere": resolved_sphere,
+            });
+            if let Some(obj) = delegate_body.as_object_mut() {
+                if let Some(tid) = task_id_in {
+                    obj.insert("taskId".into(), json!(tid));
+                }
+                if let Some(cid) = canvas_id_in {
+                    obj.insert("canvasId".into(), json!(cid));
+                }
+                if let Some(t) = title_in {
+                    obj.insert("title".into(), json!(t));
+                }
+                if let Some(o) = objective_in {
+                    obj.insert("objective".into(), json!(o));
+                }
+                if let Some(n) = next_in {
+                    obj.insert("next".into(), json!(n));
+                }
+                if let Some(ref p) = derived_project {
+                    obj.insert("project".into(), json!(p));
+                }
+                if let Some(ref r) = effective_repo {
+                    obj.insert("repo".into(), json!(r));
+                }
+                if let Some(ref b) = effective_branch {
+                    obj.insert("branch".into(), json!(b));
+                }
+                if let Some(ref th) = target_harness {
+                    obj.insert("targetHarness".into(), json!(th));
+                }
+                if let Some(tl) = target_label {
+                    obj.insert("targetLabel".into(), json!(tl));
+                }
+                if let Some(ref obs) = snapshot.summary {
+                    obj.insert("observedSnapshot".into(), json!(obs));
+                }
+                if !snapshot.refs.is_empty() {
+                    obj.insert("observedRefs".into(), json!(snapshot.refs));
+                }
+            }
+
+            if let Ok(resp) = console_request(
+                &c.host,
+                session,
+                c.workspace_id,
+                "POST",
+                "/api/tasks/delegate",
+                Some(&delegate_body),
+            ) {
+                if resp.status < 300 {
+                    if let Some(tid) = resp.body.get("taskId").and_then(Value::as_str) {
+                        final_task_id = Some(tid.to_string());
+                    }
+                    if let Some(cid) = resp.body.get("canvasId").and_then(Value::as_str) {
+                        final_canvas_id = Some(cid.to_string());
+                    }
+                    if let Some(t) = resp.body.get("title").and_then(Value::as_str) {
+                        final_title = t.to_string();
+                    }
+                    if let Some(p) = resp
+                        .body
+                        .get("pickUp")
+                        .and_then(|pu| pu.get("prompt"))
+                        .and_then(Value::as_str)
+                    {
+                        final_prompt = Some(p.to_string());
+                    }
+                } else if resp.status != 404 {
+                    let msg = resp
+                        .body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Could not record task handoff");
+                    return (resp.status, json!({ "error": msg }));
+                }
+            }
+        }
+
+        // Fallback via MCP token if /api/tasks/delegate is unavailable or no companion session.
+        if final_prompt.is_none() && c.token_for_harness(target_harness.as_deref()).is_some() {
+            if let (Some(tid), None) = (task_id_in, objective_in) {
+                let _ = &tid;
+            }
+            if task_id_in.is_none() {
+                let obj_text = objective_in.or(title_in).unwrap_or("Continue delegated task");
+                let cp_args = json!({
+                    "requestId": req_id,
+                    "title": clean_task_title(title_in.unwrap_or(obj_text)),
+                    "project": derived_project,
+                    "trigger": "handoff",
+                    "harness": target_harness.clone().unwrap_or_else(|| "engram-menubar".to_string()),
+                    "repo": effective_repo,
+                    "branch": effective_branch,
+                    "sphere": resolved_sphere,
+                    "record": {
+                        "objective": obj_text,
+                        "next": next_in.unwrap_or("Load this task with resume_task, recheck the repo and tests, then keep going from its next step."),
+                    }
+                });
+                if let Ok(res) = call_cloud_tool(c, "checkpoint_task", cp_args) {
+                    if let Some(parsed) = parse_mcp_json_text(&res) {
+                        if let Some(tid) = parsed.get("taskId").and_then(Value::as_str) {
+                            final_task_id = Some(tid.to_string());
+                        }
+                        if let Some(p) = parsed
+                            .get("pickUp")
+                            .and_then(|pu| pu.get("prompt"))
+                            .and_then(Value::as_str)
+                        {
+                            final_prompt = Some(p.to_string());
+                        }
+                    }
+                }
+            } else if let Some(tid) = task_id_in {
+                final_prompt = Some(format_handoff_pickup_prompt(tid, &final_title));
+            }
+        }
+    }
+
+    let base_prompt = final_prompt.unwrap_or_else(|| {
+        if let Some(ref tid) = final_task_id {
+            format_handoff_pickup_prompt(tid, &final_title)
+        } else {
+            let mut parts = vec![objective_in.or(title_in).unwrap_or("Work on this repository").to_string()];
+            if let Some(n) = next_in {
+                parts.push(format!("Next step: {n}"));
+            }
+            parts.join("\n\n")
+        }
+    });
+    let prompt = if let Some(ref note) = snapshot.short_prompt_note {
+        format!("{base_prompt}\nObserved local state at handoff: {note}")
+    } else {
+        base_prompt.clone()
+    };
+
+    let copied = if dry_run {
+        true
+    } else {
+        copy_to_clipboard(&prompt)
+    };
+
+    let catalog = current_catalog(state, cred.as_ref());
+    let (launch, bin_path, app_path) = resolve_target_launch(
+        target_harness.as_deref(),
+        target_label,
+        &catalog.harnesses,
+        &home,
+    );
+    let display_label = target_label
+        .or_else(|| {
+            target_harness
+                .as_deref()
+                .and_then(|h| find_catalog_entry(&catalog.harnesses, h))
+                .map(|e| e.label.as_str())
+        })
+        .or(target_harness.as_deref())
+        .unwrap_or("agent");
+
+    let mut launch_method = "clipboard_only";
+    let mut prompt_auto_injected = false;
+    let mut launched_app: Option<String> = None;
+    let mut script_preview: Option<String> = None;
+    let mut deeplink_preview: Option<String> = None;
+
+    match launch.mode.as_str() {
+        "terminal_cli" if bin_path.is_some() => {
+            let bin = bin_path.as_ref().unwrap();
+            let script = render_launcher_command_script(
+                bin,
+                &cwd,
+                &final_title,
+                display_label,
+                &launch,
+                &prompt,
+            );
+            script_preview = Some(script.clone());
+            prompt_auto_injected =
+                matches!(launch.prompt_delivery.as_deref(), Some("positional" | "flag"));
+            let preferred_term = state.store.get_preference("preferred_terminal");
+            if let Some((term_id, term_app)) =
+                select_terminal_app(terminal_in, preferred_term.as_deref(), &home)
+            {
+                launch_method = "terminal_cli";
+                launched_app = Some(
+                    term_app
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(term_id)
+                        .to_string(),
+                );
+                if !dry_run {
+                    match write_launch_script(&state.data_dir, &script) {
+                        Ok(script_path) => {
+                            let status = Command::new("/usr/bin/open")
+                                .arg("-a")
+                                .arg(&term_app)
+                                .arg(&script_path)
+                                .status();
+                            if !status.map(|s| s.success()).unwrap_or(false) {
+                                return (
+                                    500,
+                                    json!({ "error": format!("Failed to open {}", term_app.display()) }),
+                                );
+                            }
+                        }
+                        Err(e) => return (500, json!({ "error": e })),
+                    }
+                }
+            } else if let Some(app) = app_path.as_ref() {
+                launch_method = "ide_workspace";
+                launched_app = Some(
+                    app.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("App")
+                        .to_string(),
+                );
+                if !dry_run {
+                    let _ = Command::new("/usr/bin/open")
+                        .arg("-a")
+                        .arg(app)
+                        .arg(&cwd)
+                        .status();
+                }
+            }
+        }
+        "ide_workspace" | "terminal_cli" if app_path.is_some() || bin_path.is_some() => {
+            launch_method = "ide_workspace";
+            if let Some(app) = app_path.as_ref() {
+                launched_app = Some(
+                    app.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("IDE")
+                        .to_string(),
+                );
+                let is_cursor = target_harness.as_deref() == Some("cursor")
+                    || app.to_string_lossy().contains("Cursor.app");
+                if is_cursor {
+                    let dl = build_cursor_prompt_deeplink(&cwd, &base_prompt, &prompt);
+                    deeplink_preview = Some(dl.clone());
+                    prompt_auto_injected = true;
+                    if !dry_run {
+                        let status = Command::new("/usr/bin/open")
+                            .arg("-a")
+                            .arg(app)
+                            .arg(&cwd)
+                            .status();
+                        if !status.map(|s| s.success()).unwrap_or(false) {
+                            return (
+                                500,
+                                json!({ "error": format!("Failed to open {}", app.display()) }),
+                            );
+                        }
+                        thread::spawn(move || {
+                            thread::sleep(std::time::Duration::from_millis(380));
+                            let _ = Command::new("/usr/bin/open").arg(&dl).status();
+                        });
+                    }
+                } else if !dry_run {
+                    let status = Command::new("/usr/bin/open")
+                        .arg("-a")
+                        .arg(app)
+                        .arg(&cwd)
+                        .status();
+                    if !status.map(|s| s.success()).unwrap_or(false) {
+                        return (
+                            500,
+                            json!({ "error": format!("Failed to open {}", app.display()) }),
+                        );
+                    }
+                }
+            } else if let Some(bin) = bin_path.as_ref() {
+                launched_app = Some(display_label.to_string());
+                if !dry_run {
+                    let _ = Command::new(bin).arg(&cwd).spawn();
+                }
+            }
+        }
+        "desktop_app" if app_path.is_some() => {
+            let app = app_path.as_ref().unwrap();
+            launch_method = "desktop_app";
+            launched_app = Some(
+                app.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string(),
+            );
+            if !dry_run {
+                let status = Command::new("/usr/bin/open").arg("-a").arg(app).status();
+                if !status.map(|s| s.success()).unwrap_or(false) {
+                    return (
+                        500,
+                        json!({ "error": format!("Failed to open {}", app.display()) }),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if launch_method == "clipboard_only" {
+        if let Some((web_label, web_url)) =
+            build_web_chat_deeplink(target_harness.as_deref(), target_label, &base_prompt)
+        {
+            launch_method = "web_prefill";
+            prompt_auto_injected = true;
+            launched_app = Some(web_label.to_string());
+            deeplink_preview = Some(web_url.clone());
+            if !dry_run {
+                let _ = Command::new("/usr/bin/open").arg(&web_url).status();
+            }
+        }
+    }
+
+    let message = match launch_method {
+        "terminal_cli" if prompt_auto_injected => {
+            format!("Launched {display_label} in {}", launched_app.as_deref().unwrap_or("Terminal"))
+        }
+        "terminal_cli" => {
+            format!("Opened {display_label} · Prompt copied (⌘V)")
+        }
+        "ide_workspace" if prompt_auto_injected => {
+            format!("Opened {display_label} in {} with prompt prefilled", compact_home_display(&cwd))
+        }
+        "ide_workspace" => {
+            format!("Opened {display_label} in {} · Prompt copied (⌘V)", compact_home_display(&cwd))
+        }
+        "web_prefill" => {
+            format!(
+                "Opened {} with prompt prefilled",
+                launched_app.as_deref().unwrap_or(display_label)
+            )
+        }
+        "desktop_app" => {
+            format!("Opened {display_label} · Prompt copied (⌘V)")
+        }
+        _ => "Handoff saved · Pick-up prompt copied (⌘V)".to_string(),
+    };
+
+    let _ = state.store.clear_cache();
+
+    let mut payload = json!({
+        "ok": true,
+        "status": "launched",
+        "taskId": final_task_id,
+        "canvasId": final_canvas_id,
+        "title": final_title,
+        "prompt": prompt,
+        "cwd": cwd.to_string_lossy(),
+        "displayCwd": compact_home_display(&cwd),
+        "launchMethod": launch_method,
+        "promptAutoInjected": prompt_auto_injected,
+        "copiedToClipboard": copied,
+        "launchedApp": launched_app,
+        "observedSnapshot": snapshot.summary,
+        "message": message,
+    });
+    if dry_run {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("scriptPreview".into(), json!(script_preview));
+            obj.insert("deeplinkPreview".into(), json!(deeplink_preview));
+        }
+    }
+    (200, payload)
+}
+
+pub fn sanitize_cursor_deeplink_prompt(base_prompt: &str, full_prompt: &str) -> String {
+    // Cursor's built-in deeplink security filter (`_o(e)`) rejects `.env` tokens in deep-link URLs.
+    let replaced = full_prompt
+        .replace(".env.", "dotenv.")
+        .replace(".env", "dotenv");
+    let candidate = if replaced.to_ascii_lowercase().contains(".env") {
+        base_prompt.replace(".env", "dotenv")
+    } else {
+        replaced
+    };
+    clip_chars(&redact_secrets(&candidate), 1600)
+}
+
+pub fn build_cursor_prompt_deeplink(cwd: &Path, base_prompt: &str, full_prompt: &str) -> String {
+    let clean = sanitize_cursor_deeplink_prompt(base_prompt, full_prompt);
+    let encoded_text = encode_uri_component(&clean);
+    if let Some(folder) = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!(
+            "cursor://anysphere.cursor-deeplink/prompt?text={encoded_text}&workspace={}",
+            encode_uri_component(folder)
+        )
+    } else {
+        format!("cursor://anysphere.cursor-deeplink/prompt?text={encoded_text}")
+    }
+}
+
+pub fn build_web_chat_deeplink(
+    target_harness: Option<&str>,
+    target_label: Option<&str>,
+    base_prompt: &str,
+) -> Option<(&'static str, String)> {
+    let hint = format!(
+        "{} {}",
+        target_harness.unwrap_or(""),
+        target_label.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let clipped = clip_chars(&redact_secrets(base_prompt), 1500);
+    let enc = encode_uri_component(&clipped);
+    if hint.contains("chatgpt") {
+        Some(("ChatGPT Web", format!("https://chatgpt.com/?q={enc}")))
+    } else if hint.contains("claude") && !hint.contains("claude-code") && !hint.contains("desktop") {
+        Some(("Claude Web", format!("https://claude.ai/new?q={enc}")))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::default_catalog;
+    use crate::keychain::{load_or_create_hub_token, CredentialStore};
+    use std::sync::{atomic::{AtomicBool, AtomicI64}, Arc, Mutex};
+
+    #[test]
+    fn posix_shell_single_quote_neutralizes_injection() {
+        let adversarial = "Pick up 'foo' $(touch /tmp/pwn) `id` \"bar\"\nrm -rf /";
+        let quoted = shell_single_quote(adversarial);
+        assert!(quoted.starts_with('\''));
+        assert!(quoted.ends_with('\''));
+        assert!(quoted.contains("'\\''foo'\\''"));
+        assert!(!quoted.contains('\0'));
+    }
+
+    #[test]
+    fn spheres_allow_enforces_compartment_isolation() {
+        assert!(spheres_allow(&["all".into()], "client:acme"));
+        assert!(spheres_allow(&["work".into(), "project:engram".into()], "work"));
+        assert!(spheres_allow(&["projects".into()], "project:engram"));
+        assert!(spheres_allow(&["client:acme".into()], "client:acme"));
+        assert!(spheres_allow(&["clients".into()], "client:acme"));
+        assert!(!spheres_allow(&["work".into()], "personal"));
+        assert!(!spheres_allow(&["work".into()], "client:acme"));
+        assert!(!spheres_allow(&["client:acme".into()], "client:beta"));
+    }
+
+    #[test]
+    fn renders_terminal_launcher_scripts_per_harness_mode() {
+        let catalog = default_catalog();
+        let claude = find_catalog_entry(&catalog.harnesses, "claude-code")
+            .unwrap()
+            .effective_launch();
+        let gemini = find_catalog_entry(&catalog.harnesses, "gemini-cli")
+            .unwrap()
+            .effective_launch();
+        let dir = Path::new("/tmp/my 'repo' $(test)");
+        let prompt = format_handoff_pickup_prompt("task_0123456789abcdef0123456789abcdef", "Deploy \"app\"");
+
+        let claude_script = render_launcher_command_script(
+            Path::new("/usr/local/bin/claude"),
+            dir,
+            "Deploy",
+            "Claude Code",
+            &claude,
+            &prompt,
+        );
+        assert!(claude_script.contains("cd -- '/tmp/my '\\''repo'\\'' $(test)'"));
+        assert!(claude_script.contains("'/usr/local/bin/claude' 'Pick up my engram task"));
+
+        let gemini_script = render_launcher_command_script(
+            Path::new("/opt/homebrew/bin/gemini"),
+            dir,
+            "Deploy",
+            "Gemini CLI",
+            &gemini,
+            &prompt,
+        );
+        assert!(gemini_script.contains("'/opt/homebrew/bin/gemini' '-i' 'Pick up my engram task"));
+    }
+
+    #[test]
+    fn handle_handoff_launch_dry_run_works_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("engram-handoff-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [7u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        let (code, body) = handle_handoff_launch(
+            &state,
+            &json!({
+                "title": "Verify build pipeline",
+                "objective": "Run full test suite",
+                "targetHarness": "claude-code",
+                "targetLabel": "Claude Code",
+                "cwd": tmp.to_string_lossy(),
+                "dryRun": true,
+            }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body.get("ok").and_then(Value::as_bool), Some(true));
+        assert!(body
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Run full test suite"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn layer1_snapshot_captures_dirty_files_and_layer2_drain_is_one_shot() {
+        let tmp = std::env::temp_dir().join(format!("engram-drain-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create a real local git repository with 1 commit and 1 dirty untracked file.
+        let run_git = |args: &[&str]| {
+            let status = Command::new("/usr/bin/git")
+                .args(["-C", &tmp.to_string_lossy()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "feat/handoff-test"]);
+        run_git(&["config", "user.email", "test@engram.local"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("README.md"), "# Test repo\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "Initial commit"]);
+        fs::write(tmp.join("dirty.rs"), "fn main() {}\n").unwrap();
+
+        let snap = capture_local_repo_snapshot(&tmp, None);
+        let summary = snap.summary.as_deref().unwrap_or("");
+        assert!(summary.contains("feat/handoff-test"));
+        assert!(summary.contains("dirty.rs"));
+        assert!(snap.refs.iter().any(|r| r.get("path").and_then(Value::as_str) == Some("dirty.rs")));
+        assert!(snap.refs.iter().any(|r| r.get("kind").and_then(Value::as_str) == Some("commit")));
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [9u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        // 1. Hook registers active Claude Code session in this repo.
+        let (hcode, _) = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "PostToolUse",
+                "tool_name": "Edit",
+                "session_id": "sess_123",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(hcode, 200);
+        assert_eq!(list_active_sessions_json(&state).len(), 1);
+
+        // 2. Launching a handoff to Codex enters "draining" instead of immediate launch.
+        let (lcode, lbody) = handle_handoff_launch(
+            &state,
+            &json!({
+                "title": "Finish feature",
+                "objective": "Wrap up work and hand off to Codex",
+                "cwd": tmp.to_string_lossy(),
+                "targetHarness": "codex",
+                "targetLabel": "Codex",
+            }),
+        );
+        assert_eq!(lcode, 200);
+        assert_eq!(lbody.get("status").and_then(Value::as_str), Some("draining"));
+        let drain_id = lbody.get("drainId").and_then(Value::as_str).unwrap().to_string();
+
+        // 3. Subsequent PostToolUse receives graceful handoffDirective without blocking.
+        let (_c2, post_resp) = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "PostToolUse",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert!(post_resp
+            .get("handoffDirective")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Codex"));
+        assert_eq!(post_resp.get("blockStopOnce").and_then(Value::as_bool), Some(false));
+
+        // 4. First Stop blocks ONCE so Claude saves checkpoint; second Stop does not loop.
+        let (_c3, stop1) = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "Stop",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(stop1.get("blockStopOnce").and_then(Value::as_bool), Some(true));
+        let (_c4, stop2) = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "Stop",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(stop2.get("blockStopOnce").and_then(Value::as_bool), Some(false));
+
+        // 5. checkpoint_task signal flips drain out of waiting_for_checkpoint cleanly.
+        on_checkpoint_saved(
+            &state,
+            None,
+            Some("claude-code"),
+            Some("task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            &json!({ "repo": "test/repo" }),
+        );
+        let drains = list_pending_drains_json(&state);
+        assert_eq!(drains[0].get("status").and_then(Value::as_str), Some("launching"));
+        assert_eq!(
+            drains[0].get("capturedTaskId").and_then(Value::as_str),
+            Some("task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let (ccode, cbody) = handle_drain_cancel(&state, &json!({ "drainId": drain_id }));
+        assert_eq!(ccode, 200);
+        assert_eq!(cbody.get("cancelled").and_then(Value::as_bool), Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cursor_and_web_deeplinks_prefill_prompts_and_sanitize_dotenv() {
+        let cwd = Path::new("/Users/dev/repos/engram");
+        let base = "Pick up my engram task \"Ship v0.1.0\" (task_1234). Load it with resume_task.";
+        let full = format!("{base}\nObserved local state at handoff: 2 dirty file(s): .env.example, src/main.rs");
+        let dl = build_cursor_prompt_deeplink(cwd, base, &full);
+        assert!(dl.starts_with("cursor://anysphere.cursor-deeplink/prompt?text="));
+        assert!(dl.contains("&workspace=engram"));
+        assert!(!dl.to_ascii_lowercase().contains(".env"));
+        assert!(dl.contains("dotenv"));
+
+        let (chatgpt_lbl, chatgpt_url) =
+            build_web_chat_deeplink(None, Some("Business ChatGPT"), base).unwrap();
+        assert_eq!(chatgpt_lbl, "ChatGPT Web");
+        assert!(chatgpt_url.starts_with("https://chatgpt.com/?q=Pick%20up"));
+
+        let (claude_lbl, claude_url) =
+            build_web_chat_deeplink(None, Some("Claude Web"), base).unwrap();
+        assert_eq!(claude_lbl, "Claude Web");
+        assert!(claude_url.starts_with("https://claude.ai/new?q=Pick%20up"));
+    }
+
+    #[test]
+    fn mcp_proxy_graceful_drain_and_git_commit_autocapture_and_turn1_brief() {
+        let tmp = std::env::temp_dir().join(format!("engram-upgrade-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("/usr/bin/git")
+                .args(["-C", &tmp.to_string_lossy()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@engram.local"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(tmp.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        run_git(&["add", "lib.rs"]);
+        run_git(&["commit", "-m", "Initial library setup"]);
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [11u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        // 1. Format Turn-1 Project Brief cleanly (human-readable, bounded, never raw JSON-RPC).
+        let brief = crate::hub::format_project_brief(
+            "engram",
+            Some("main"),
+            Some(&json!({
+                "tasks": [{
+                    "id": "task_1111",
+                    "title": "Finish release packaging",
+                    "lineages": [{ "next": "Sign DMG and upload release" }]
+                }]
+            })),
+            Some(&json!({
+                "results": [{
+                    "topic": "architecture",
+                    "snippet": "Use AES-256-GCM local hot cache and Rust daemon."
+                }]
+            })),
+        );
+        assert!(brief.contains("Engram project context (engram on main"));
+        assert!(brief.contains("Finish release packaging"));
+        assert!(brief.contains("AES-256-GCM local hot cache"));
+        assert!(!brief.contains("\"jsonrpc\""));
+
+        // 2. SessionStart records initial HEAD; making a real git commit and firing PostToolUse auto-captures commit milestone once!
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "SessionStart",
+                "session_id": "s_commit_test",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        fs::write(tmp.join("lib.rs"), "pub fn v2() {}\n").unwrap();
+        run_git(&["add", "lib.rs"]);
+        run_git(&["commit", "-m", "Add v2 capability"]);
+
+        let (_hc, hresp) = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "PostToolUse",
+                "tool_name": "Bash",
+                "session_id": "s_commit_test",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert!(hresp.get("walQueuedId").and_then(Value::as_i64).is_some());
+        let wal_items = state.store.due_wal_items(10).unwrap();
+        assert!(wal_items.iter().any(|w| w.tool_name == "remember" && w.arguments_json.contains("Add v2 capability")));
+        assert!(wal_items.iter().any(|w| w.tool_name == "record_action" && w.arguments_json.contains("\"git.commit\"")));
+        let count_before = wal_items.iter().filter(|w| w.tool_name == "remember").count();
+
+        // Second PostToolUse at same HEAD does not duplicate commit capture!
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "PostToolUse",
+                "tool_name": "Read",
+                "session_id": "s_commit_test",
+                "cwd": tmp.to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let wal_after = state.store.due_wal_items(10).unwrap();
+        assert_eq!(
+            wal_after.iter().filter(|w| w.tool_name == "remember").count(),
+            count_before
+        );
+
+        // 3. Hookless MCP agent (`vscode`) recorded via MCP tool traffic enters graceful drain & gets one-shot MCP notice!
+        record_active_session_from_mcp(&state, "vscode", "recall", &json!({}));
+        let (dcode, dbody) = handle_handoff_launch(
+            &state,
+            &json!({
+                "title": "Switch from VS Code to Codex",
+                "cwd": tmp.to_string_lossy(),
+                "targetHarness": "codex",
+                "targetLabel": "Codex",
+            }),
+        );
+        assert_eq!(dcode, 200);
+        assert_eq!(dbody.get("status").and_then(Value::as_str), Some("draining"));
+        assert_eq!(dbody.get("sourceRuntime").and_then(Value::as_str), Some("vscode"));
+
+        let notice1 = check_mcp_handoff_notice(&state, "vscode", &json!({}));
+        assert!(notice1.as_deref().unwrap_or("").contains("Codex"));
+        // One-shot: second non-checkpoint MCP tool call does not spam duplicate notices!
+        let notice2 = check_mcp_handoff_notice(&state, "vscode", &json!({}));
+        assert!(notice2.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multiple_agents_in_same_repo_coexist_and_os_classifier_filters_helpers() {
+        assert_eq!(
+            classify_os_agent_process(
+                "/Users/dev/.fnm/bin/codex",
+                "/Users/dev/.local/share/fnm/node-versions/v22.23.2/installation/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"
+            ),
+            Some("codex")
+        );
+        assert_eq!(
+            classify_os_agent_process("node", "node /Users/dev/.local/bin/codex"),
+            Some("codex")
+        );
+        assert_eq!(classify_os_agent_process("claude", "claude"), Some("claude-code"));
+        assert_eq!(
+            classify_os_agent_process(
+                "codex",
+                "/Users/dev/.codex/packages/app-server-daemon/bin/codex app-server --listen unix://"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_os_agent_process(
+                "/Applications/ChatGPT.app/Contents/MacOS/Codex",
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/Codex (Aperitif Renderer) --type=renderer"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_os_agent_process(
+                "/Applications/Claude.app/Contents/MacOS/Claude",
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=utility"
+            ),
+            None
+        );
+
+        let tmp = std::env::temp_dir().join(format!("engram-multiagent-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [17u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        let rk = canonical_repo_key(&tmp);
+        let dir_s = tmp.to_string_lossy().to_string();
+        record_active_session_from_hook(
+            &state,
+            &rk,
+            &dir_s,
+            "codex",
+            Some("01a2691f-8895-7ff1-8034-752267c0b67d"),
+            "PostToolUse",
+            Some("Bash"),
+            None,
+        );
+        record_active_session_from_hook(
+            &state,
+            &rk,
+            &dir_s,
+            "claude-code",
+            Some("claude_sess_1"),
+            "PostToolUse",
+            Some("Bash"),
+            None,
+        );
+
+        let active = list_active_sessions_json(&state);
+        assert_eq!(active.len(), 2, "Codex and Claude Code in the same repo must both stay visible");
+        assert!(active.iter().any(|s| s["runtime"] == "codex"));
+        assert!(active.iter().any(|s| s["runtime"] == "claude-code"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

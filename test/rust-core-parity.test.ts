@@ -108,8 +108,13 @@ describe("Phase 1B Rust engram-core native parity (Rust FFI === TS === JS shim)"
       { input: { slug: "notes/x", tags: ["personal"] }, granted: ["work"] },
       { input: { slug: "projects/alpha/spec" }, granted: ["project:alpha"] },
       { input: { slug: "projects/beta/spec" }, granted: ["project:alpha"] },
+      { input: { slug: "clients/acme/pricing" }, granted: ["client:acme"] },
+      { input: { slug: "clients/globex/pricing" }, granted: ["client:acme"] },
+      { input: { slug: "clients/acme/pricing" }, granted: ["work"] },
+      { input: { slug: "clients/acme/pricing" }, granted: ["clients"] },
       { input: { slug: "personal/journal" }, granted: ["all"] },
       { input: { sphere: "personal" }, granted: ["work"] },
+      { input: { sphere: "client:acme" }, granted: ["client:globex"] },
     ];
     for (const c of sphereCases) {
       expect(nativePageMatchesSpheres(c.input, c.granted)).toBe(tsPageMatchesSpheres(c.input, c.granted));

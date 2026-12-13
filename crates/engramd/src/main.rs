@@ -1,20 +1,26 @@
+mod admin;
+mod catalog;
 mod cloud;
 mod config_patch;
+mod handoff;
 mod hub;
 mod keychain;
+mod remote_control;
 mod store;
 
 use crate::config_patch::{patch_harness, supported_harnesses};
 use crate::hub::{run_hub, HubState};
-use crate::keychain::{CredentialStore, RootCredential};
+use crate::keychain::{load_or_create_hub_token, CredentialStore, RootCredential};
 use crate::store::{now_ms, EncryptedLocalStore};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use engram_core::{git_verify::inspect_git_fast, url_policy::validate_engram_endpoint};
-use rand::RngCore;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64},
+    Arc, Mutex,
+};
 
 fn default_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("ENGRAMD_DATA_DIR") {
@@ -41,16 +47,21 @@ fn open_state(http_port: Option<u16>) -> Result<Arc<HubState>, String> {
     let credentials = CredentialStore::new(data_dir.clone());
     let key = credentials.local_db_key()?;
     let store = EncryptedLocalStore::open(&data_dir.join("cache.sqlite"), key)?;
-    let mut secret_bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut secret_bytes);
-    let local_secret = URL_SAFE_NO_PAD.encode(secret_bytes);
+    let local_secret = load_or_create_hub_token(&data_dir)?;
     Ok(Arc::new(HubState {
+        data_dir,
         credentials,
         store,
         socket_path,
         http_port,
         local_secret,
         shutdown: AtomicBool::new(false),
+        device_flow: Mutex::new(None),
+        last_catalog_refresh_ms: AtomicI64::new(0),
+        active_sessions: Mutex::new(HashMap::new()),
+        pending_drains: Mutex::new(HashMap::new()),
+        pending_permissions: Mutex::new(HashMap::new()),
+        pending_steers: Mutex::new(Vec::new()),
     }))
 }
 
@@ -71,7 +82,7 @@ fn print_usage() {
     );
 }
 
-fn run_stdio_bridge(state: Arc<HubState>) -> Result<(), String> {
+fn run_stdio_bridge(state: Arc<HubState>, harness: Option<String>) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -80,7 +91,7 @@ fn run_stdio_bridge(state: Arc<HubState>) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let (status, response) = state.handle_request("POST", "/mcp", trimmed.as_bytes());
+        let (status, response) = state.handle_mcp_proxy(harness.as_deref(), trimmed.as_bytes());
         if status == 202 || response.is_null() {
             continue;
         }
@@ -94,6 +105,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
+        return;
+    }
+    if matches!(args[0].as_str(), "--version" | "-V" | "version") {
+        println!("engramd {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -125,7 +140,20 @@ fn main() {
             }
             open_state(port).and_then(run_hub)
         }
-        "stdio" => open_state(None).and_then(run_stdio_bridge),
+        "stdio" => {
+            let mut harness: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--harness" {
+                    i += 1;
+                    harness = args.get(i).cloned();
+                } else if let Some(h) = args[i].strip_prefix("--harness=") {
+                    harness = Some(h.to_string());
+                }
+                i += 1;
+            }
+            open_state(None).and_then(|st| run_stdio_bridge(st, harness))
+        }
         "status" => open_state(None).map(|state| {
             let (_code, body) = state.handle_request("GET", "/status", &[]);
             println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
@@ -162,10 +190,16 @@ fn main() {
                         i += 1;
                     }
                     validate_engram_endpoint(&host).and_then(|valid_host| {
+                        let existing = store.load().ok().flatten().unwrap_or_default();
                         store.save(&RootCredential {
                             host: valid_host.clone(),
                             token,
-                            workspace_slug: workspace,
+                            workspace_slug: workspace.or(existing.workspace_slug),
+                            workspace_id: existing.workspace_id,
+                            workspace_name: existing.workspace_name,
+                            companion_session: existing.companion_session,
+                            harness_tokens: existing.harness_tokens,
+                            runtime_approvals: existing.runtime_approvals,
                             updated_at_ms: now_ms() as u64,
                         })?;
                         println!("{}", json!({ "ok": true, "host": valid_host, "backend": store.backend().as_str() }));

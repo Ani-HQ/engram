@@ -9,6 +9,15 @@ Target runtime: {{RUNTIME_LABEL}}. This portable workflow is model-chosen
 guidance, not a native hook installation. No CLI or local binding is required
 when an Engram MCP connection already exists. Never ask for credentials in chat.
 
+## Compartments & client isolation
+
+Keep personal, internal work, project, and client memories cleanly segregated:
+- Pass `sphere` (`personal`, `work`, `projects`, `clients`) and optional `project` or `client` when calling `remember` so notes land deterministically under `personal/<topic>`, `work/<topic>`, `projects/<repo>/<topic>`, or `clients/<client>/<topic>`.
+- Prevent client creep: pass `client: "<client>"` on `recall` when working for a client (other clients and personal memories stay excluded), and pass `project: "<repo>"` for engineering work (client notes stay excluded unless `include_clients: true`).
+- Inspect allowed spheres and active project/client folders via `whoami({ compartments: true })` or `engram://taxonomy`. If a save returns `quarantined: true`, inform the user it is queued for owner approval in Attention instead of retrying.
+
+## Core workflow
+
 Discover only the Engram tools needed for this task. Engram is one of your
 sources: when in doubt about the project, past decisions, preferences, or another
 agent's work, check it before guessing or asking the user. Before substantive project

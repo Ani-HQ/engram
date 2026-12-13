@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026112901;
+export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026121302;
 
 // Execution permission tickets are central private control metadata. They never
 // become memory-sharing approvals or public-profile receipts.
@@ -8,7 +8,7 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
   await db`CREATE TABLE IF NOT EXISTS execution_runtimes (
     id text PRIMARY KEY,
     org_id int NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    product text NOT NULL CHECK (product IN ('claude-code','openclaw','codex')),
+    product text NOT NULL CHECK (product IN ('claude-code','openclaw','codex','cursor','gemini-cli','devin')),
     host text NOT NULL,
     profile text NOT NULL,
     mode text NOT NULL,
@@ -24,6 +24,8 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     revoked_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
   )`;
+  await db`ALTER TABLE execution_runtimes DROP CONSTRAINT IF EXISTS execution_runtimes_product_check`;
+  await db`ALTER TABLE execution_runtimes ADD CONSTRAINT execution_runtimes_product_check CHECK (product IN ('claude-code','openclaw','codex','cursor','gemini-cli','devin'))`;
   await db`CREATE INDEX IF NOT EXISTS execution_runtimes_org_idx ON execution_runtimes(org_id, created_at DESC)`;
   await db`CREATE TABLE IF NOT EXISTS execution_requests (
     id text PRIMARY KEY,
@@ -45,6 +47,8 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','decision_queued','decision_returned','acknowledged','started','completed','denied','expired','cancelled','answered_elsewhere','response_window_ended')),
     decision text CHECK (decision IN ('approve','deny')),
     decision_id text,
+    steering_note text,
+    remember_rule boolean NOT NULL DEFAULT false,
     decided_by_email text,
     decided_at timestamptz,
     expires_at timestamptz,
@@ -52,6 +56,8 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     UNIQUE(runtime_id, session_id, native_request_id)
   )`;
+  await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS steering_note text`;
+  await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS remember_rule boolean NOT NULL DEFAULT false`;
   await db`CREATE INDEX IF NOT EXISTS execution_requests_org_idx ON execution_requests(org_id, updated_at DESC)`;
   await db`CREATE INDEX IF NOT EXISTS execution_requests_task_idx ON execution_requests(org_id, task_id)`;
   await db`CREATE TABLE IF NOT EXISTS execution_request_events (
@@ -64,4 +70,40 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
   )`;
   await db`CREATE INDEX IF NOT EXISTS execution_request_events_request_idx ON execution_request_events(org_id, request_id, id)`;
+  await db`CREATE TABLE IF NOT EXISTS execution_steers (
+    id text PRIMARY KEY,
+    org_id int NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    runtime_id text NOT NULL REFERENCES execution_runtimes(id) ON DELETE CASCADE,
+    session_id text,
+    project text,
+    note text NOT NULL,
+    remember_rule boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','delivered','expired')),
+    created_by_email text NOT NULL,
+    delivered_at timestamptz,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+  )`;
+  await db`CREATE INDEX IF NOT EXISTS execution_steers_runtime_idx ON execution_steers(org_id, runtime_id, status, created_at ASC)`;
+  await db`CREATE TABLE IF NOT EXISTS execution_push_config (
+    id int PRIMARY KEY CHECK (id = 1),
+    public_key text NOT NULL,
+    private_jwk jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+  )`;
+  await db`CREATE TABLE IF NOT EXISTS execution_push_subscriptions (
+    id text PRIMARY KEY,
+    org_id int NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    reviewer_email text NOT NULL,
+    reviewer_member_id bigint NOT NULL,
+    endpoint text NOT NULL,
+    endpoint_hash text NOT NULL,
+    p256dh text NOT NULL,
+    auth text NOT NULL,
+    device_label text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    last_used_at timestamptz,
+    UNIQUE(org_id, reviewer_email, endpoint_hash)
+  )`;
+  await db`CREATE INDEX IF NOT EXISTS execution_push_subscriptions_reviewer_idx ON execution_push_subscriptions(org_id, reviewer_email, created_at DESC)`;
 }

@@ -33,6 +33,7 @@ import { handoffsView } from "./handoffs-view.js";
 import { executionAttentionView } from "./execution-attention-view.js";
 import { jobsBoardView } from "./jobs-board-view.js";
 import { executionRuntimeView } from "./execution-runtime-view.js";
+import { pushNotificationsView } from "./push-notifications-view.js";
 import { workboardView } from "./workboard-view.js";
 import { spheresView } from "./spheres-view.js";
 import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator } from "./design-system.js";
@@ -105,7 +106,7 @@ let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPan
 let workboardPanel = null, spheresPanel = null, workboardCanvasId = null;
 let liveWorkspaceSource = null, liveStreamWorkspaceId = null, liveStreamConnected = false;
 const liveRefreshTimers = new Map();
-let workPanel = null, runtimePanel = null, workRequestId = null, workJobId = null;
+let workPanel = null, runtimePanel = null, pushPanel = null, workRequestId = null, workJobId = null;
 let mountedWorkKey = null;
 const workViewState = new Map();
 let workspaceNameEpoch = 0;
@@ -1839,6 +1840,7 @@ function disposeWorkViews() {
   if (workPanel && mountedWorkKey) workViewState.set(mountedWorkKey, { panel: workPanel.snapshot?.(), scroll: window.scrollY });
   workPanel?.dispose(); workPanel = null;
   runtimePanel?.dispose(); runtimePanel = null;
+  pushPanel?.dispose(); pushPanel = null;
   mountedWorkKey = null;
 }
 function setWorkDetail(view, id) {
@@ -1864,10 +1866,14 @@ function workPageView() {
     : jobsBoardView({ ...options, jobId: workJobId, onSelectJob: id => setWorkDetail(view, id), onCloseJob: () => setWorkDetail(view, null) });
   mountedWorkKey = key;
   if (saved) requestAnimationFrame(() => { if (isCurrent()) window.scrollTo(0, saved.scroll || 0); });
-  if (view === "inbox") runtimePanel = executionRuntimeView({ api: scopedApi, isCurrent, fail, canPair: ["owner", "member"].includes(state.session.role) });
+  if (view === "inbox") {
+    const canPair = ["owner", "member"].includes(state.session.role);
+    pushPanel = pushNotificationsView({ api: scopedApi, isCurrent, fail, canSubscribe: canPair });
+    runtimePanel = executionRuntimeView({ api: scopedApi, isCurrent, fail, canPair });
+  }
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"
     ? "Decisions, questions and blockers from your agents."
-    : "The goals your agents are working on, with their context and history."), workPanel.element, runtimePanel?.element];
+    : "The goals your agents are working on, with their context and history."), workPanel.element, pushPanel?.element, runtimePanel?.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
 function approvalsPageView() {
@@ -2219,4 +2225,18 @@ window.addEventListener('pagehide', () => { stopLoadingMotion(); selectControls.
 window.addEventListener('pageshow', event => {
   if (event.persisted) { stopLoadingMotion = observeLoadingMotion(document.body); selectControls = observeSelects(document.body); }
 });
+if ("serviceWorker" in navigator && (location.protocol === "https:" || ["localhost", "127.0.0.1"].includes(location.hostname))) {
+  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => null);
+  navigator.serviceWorker.addEventListener("message", event => {
+    if (event.data?.type !== "engram:open-attention") return;
+    const reqId = typeof event.data.requestId === "string" && event.data.requestId ? event.data.requestId : null;
+    const targetHash = reqId ? `inbox?request=${encodeURIComponent(reqId)}` : "inbox";
+    if (location.hash.slice(1) !== targetHash) {
+      location.hash = targetHash;
+    } else if (state.view === "inbox" && reqId && workPanel?.openRequest) {
+      workPanel.openRequest(reqId);
+      workPanel.refresh?.();
+    }
+  });
+}
 boot();

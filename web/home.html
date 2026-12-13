@@ -2,12 +2,12 @@
 <html lang="en" data-design-system="signal">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Engram — Shared memory for your AI agents</title><meta name="description" content="Your agents forget. Engram remembers. One shared memory for Claude Code, Codex, Cursor and your other MCP agents: save a decision in one, recall it in the next.">
+  <title>Engram — Scoped shared memory for your AI agents</title><meta name="description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English.">
   <meta name="robots" content="index, follow"><link rel="canonical" href="https://engram.ani.computer/">
   <meta property="og:type" content="website"><meta property="og:site_name" content="Engram">
-  <meta property="og:title" content="Engram — Shared memory for your AI agents"><meta property="og:description" content="Your agents forget. Engram remembers. One shared memory for Claude Code, Codex, Cursor and your other MCP agents: save a decision in one, recall it in the next."><meta property="og:url" content="https://engram.ani.computer/">
+  <meta property="og:title" content="Engram — Scoped shared memory for your AI agents"><meta property="og:description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English."><meta property="og:url" content="https://engram.ani.computer/">
   <meta property="og:image" content="https://engram.ani.computer/brand/engram-social.png"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Engram: your agents, same drive. Shared memory and context across connected agents.">
-  <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Engram — Shared memory for your AI agents"><meta name="twitter:description" content="Your agents forget. Engram remembers. One shared memory for Claude Code, Codex, Cursor and your other MCP agents: save a decision in one, recall it in the next."><meta name="twitter:image" content="https://engram.ani.computer/brand/engram-social.png"><meta name="twitter:image:alt" content="Engram connects your AI agents to shared memory and task activity.">
+  <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Engram — Scoped shared memory for your AI agents"><meta name="twitter:description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English."><meta name="twitter:image" content="https://engram.ani.computer/brand/engram-social.png"><meta name="twitter:image:alt" content="Engram connects your AI agents to shared memory and task activity.">
   <meta name="application-name" content="Engram"><meta name="theme-color" content="#111313">
   <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180"><link rel="manifest" href="/site.webmanifest">
   <link rel="preload" href="/vendor/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
@@ -20,18 +20,22 @@
   <nav class="m-nav" id="site-nav" aria-label="Main navigation">
     <div class="m-nav-item"><button type="button" class="m-nav-trigger" data-menu-trigger aria-expanded="false" aria-controls="menu-product">Product<span class="ds-icon" data-icon="chevron-down" aria-hidden="true"></span></button>
       <div class="ds-menu" id="menu-product">
-        <a href="/how-it-works#remember"><span class="ds-icon-tile"><span class="ds-icon" data-icon="brain"></span></span><strong>Memory</strong><span>Readable pages your agents write to</span></a>
-        <a href="/how-it-works#recall"><span class="ds-icon-tile"><span class="ds-icon" data-icon="search"></span></span><strong>Recall</strong><span>Pick up context in any connected agent</span></a>
+        <a href="/how-it-works#remember"><span class="ds-icon-tile"><span class="ds-icon" data-icon="brain"></span></span><strong>Memory &amp; taxonomy</strong><span>Pages filed for personal, work, projects, and clients</span></a>
+        <a href="/how-it-works#spheres"><span class="ds-icon-tile"><span class="ds-icon" data-icon="shield-check"></span></span><strong>Spheres &amp; scoping</strong><span>Plain-English rules, per-agent clearances, no bleed</span></a>
+        <a href="/how-it-works#workboard"><span class="ds-icon-tile"><span class="ds-icon" data-icon="workflow"></span></span><strong>Workboard &amp; handoffs</strong><span>Live canvases as tasks move from agent to agent</span></a>
+        <a href="/how-it-works#recall"><span class="ds-icon-tile"><span class="ds-icon" data-icon="search"></span></span><strong>Scoped recall</strong><span>Recall matching snippets without client creep</span></a>
+        <a href="/how-it-works#sharing"><span class="ds-icon-tile"><span class="ds-icon" data-icon="share-2"></span></span><strong>Scoped sharing</strong><span>Approve exact excerpts or share scoped channels</span></a>
         <a href="/how-it-works#activity"><span class="ds-icon-tile"><span class="ds-icon" data-icon="activity"></span></span><strong>Activity</strong><span>Observed calls and reported work, kept apart</span></a>
-        <a href="/how-it-works#sharing"><span class="ds-icon-tile"><span class="ds-icon" data-icon="share-2"></span></span><strong>Scoped sharing</strong><span>Approve exact excerpts for a team or agent</span></a>
       </div></div>
     <div class="m-nav-item"><button type="button" class="m-nav-trigger" data-menu-trigger aria-expanded="false" aria-controls="menu-developers">Developers<span class="ds-icon" data-icon="chevron-down" aria-hidden="true"></span></button>
       <div class="ds-menu" id="menu-developers">
-        <a href="/how-it-works#connections"><span class="ds-icon-tile"><span class="ds-icon" data-icon="terminal"></span></span><strong>Connect an agent</strong><span>One command for your coding agents</span></a>
-        <a href="/self-host"><span class="ds-icon-tile"><span class="ds-icon" data-icon="database"></span></span><strong>Self-host</strong><span>MIT licensed, Docker Compose to start</span></a>
+        <a href="/guide"><span class="ds-icon-tile"><span class="ds-icon" data-icon="sparkles"></span></span><strong>5-minute interactive guide</strong><span>Hands-on walkthrough with live UI components</span></a>
+        <a href="/how-it-works#connections"><span class="ds-icon-tile"><span class="ds-icon" data-icon="plug-zap"></span></span><strong>Connect your agents</strong><span>Mac menu bar app, one-command CLI, and OAuth</span></a>
+        <a href="/self-host"><span class="ds-icon-tile"><span class="ds-icon" data-icon="database"></span></span><strong>Self-host</strong><span>MIT licensed, Rust + Postgres core in Docker Compose</span></a>
         <a href="https://github.com/Ani-HQ/engram/blob/main/docs/WIRING.md"><span class="ds-icon-tile"><span class="ds-icon" data-icon="file-text"></span></span><strong>Connection guide</strong><span>Exact setup for every client</span></a>
         <a href="/changelog"><span class="ds-icon-tile"><span class="ds-icon" data-icon="git-branch"></span></span><strong>Changelog</strong><span>What shipped, and when</span></a>
       </div></div>
+    <a class="m-nav-link" href="/guide">Guide</a>
     <a class="m-nav-link" href="/pricing">Pricing</a>
     <a class="m-nav-link" href="/support">Support</a>
     <div class="m-nav-mobile-actions"><a class="ds-button m-button" href="/app#signin">Sign in</a><a class="ds-button m-button" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a></div>
@@ -45,10 +49,10 @@
 </div></header>
 <main id="main" tabindex="-1">
 <section class="m-hero ds-dotgrid" data-variant="grid" data-spotlight aria-labelledby="home-title"><div class="m-wrap m-hero-inner">
-  <a class="ds-announce" href="/changelog" data-reveal><span class="ds-announce-label">New</span><span class="ds-announce-text">Spheres, plain-English scoping rules, and shared Workboard handoffs</span><span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
+  <a class="ds-announce" href="/changelog" data-reveal><span class="ds-announce-label">New</span><span class="ds-announce-text">Universal agent remote control, mobile push alerts, and live Workboard handoffs</span><span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
   <h1 id="home-title" data-words>Your agents forget. <span class="m-hero-accent">Engram remembers.</span></h1>
-  <p class="m-lead" data-reveal data-reveal-delay="120">One shared memory for Claude Code, Codex, Cursor and the rest of your MCP agents. Save a decision in one, recall it in the next, and stop re-explaining your project every session.</p>
-  <div class="m-actions" data-reveal data-reveal-delay="180"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/self-host"><span class="ds-icon" data-icon="terminal" aria-hidden="true"></span>Self-host for free</a></div>
+  <p class="m-lead" data-reveal data-reveal-delay="120">One shared memory, live workboard, and remote permission control across Claude, ChatGPT, Codex, Cursor, Antigravity and the rest of your agents. Keep personal, work, project and client context separate in plain English, approve or steer prompts from your Mac or phone, and hand off tasks seamlessly.</p>
+  <div class="m-actions" data-reveal data-reveal-delay="180"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/guide"><span class="ds-icon" data-icon="sparkles" aria-hidden="true"></span>Interactive 5-min guide</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/self-host"><span class="ds-icon" data-icon="terminal" aria-hidden="true"></span>Self-host for free</a></div>
   <p class="m-hero-note" data-reveal data-reveal-delay="240">Closed beta. New invites get 60 days of unlimited knowledge transfers, no card. <a href="/app#invite">Have an invite?</a></p>
   <div class="ds-attribution" data-reveal data-reveal-delay="300"><span class="ds-attribution-label">Powered by</span><span class="ds-attribution-links"><a class="ds-attribution-link ds-touch-target" href="https://typesafe.ai/" aria-label="Jev by TypeSafe AI"><img class="ds-product-logo" src="/vendor/brands/typesafe.png" width="24" height="24" alt=""><span>jev</span></a><span>and</span><a class="ds-attribution-link ds-touch-target" href="https://github.com/garrytan/gbrain" aria-label="gbrain by Garry Tan"><img class="ds-attribution-avatar" src="/vendor/brands/garry-tan.jpg" width="24" height="24" alt=""><span>gbrain</span></a></span></div>
 </div></section>
@@ -108,80 +112,91 @@
 </div></section>
 
 <section class="m-section" id="handoff" aria-labelledby="handoff-title"><div class="m-wrap">
-  <div class="m-section-head m-center" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="route" aria-hidden="true"></span>The handoff</span><h2 id="handoff-title">Decide in Claude Code. <span class="m-accent">Continue in Codex.</span></h2><p>One agent saves the decision. The next one recalls it. You never paste the same context twice.</p></div>
+  <div class="m-section-head m-center" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="route" aria-hidden="true"></span>The handoff</span><h2 id="handoff-title">Decide in Claude Code. <span class="m-accent">Continue in Codex.</span></h2><p>Every save lands in the right project or client compartment, and your Workboard tracks the live handoff without client notes creeping in.</p></div>
   <div class="m-handoff" data-handoff data-reveal>
     <div class="ds-window" data-pane>
       <div class="ds-window-bar"><span class="ds-window-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="ds-window-title"><img src="/vendor/simple-icons/claude.svg" alt="" class="m-invert" width="16" height="16">Claude Code</span><span class="m-pane-time">Monday</span></div>
-<pre class="ds-window-body"><span class="m-line" data-step="type" data-prompt="› ">› Remember: background-job retries must use a stable request ID.</span>
-<span class="m-line ds-term-muted" data-step="show">  ⏺ engram · remember</span>
-<span class="m-line ds-term-ok" data-step="show" data-delay="900">  ✓ Added a dated entry to projects/billing</span></pre>
+<pre class="ds-window-body"><span class="m-line" data-step="type" data-prompt="› ">› Save for project billing: retries use a stable request ID, then hand off deploy.</span>
+<span class="m-line ds-term-muted" data-step="show">  ⏺ engram · remember project:"billing" topic:"retries"</span>
+<span class="m-line ds-term-ok" data-step="show" data-delay="900">  ✓ Saved to projects/billing/retries · Workboard updated</span></pre>
     </div>
     <div class="m-handoff-link" aria-hidden="true"><span></span><img src="/brand/engram-mark.svg" alt="" width="28" height="28"><span></span></div>
     <div class="ds-window" data-pane>
       <div class="ds-window-bar"><span class="ds-window-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="ds-window-title"><img src="/vendor/brands/codex.svg" alt="" class="m-invert" width="16" height="16">Codex</span><span class="m-pane-time">Thursday</span></div>
-<pre class="ds-window-body"><span class="m-line" data-step="type" data-prompt="› ">› What did we decide about job retries?</span>
-<span class="m-line ds-term-muted" data-step="show">  ⏺ engram · recall "job retries"</span>
-<span class="m-line ds-term-ok" data-step="show">  ✓ 1 snippet from projects/billing</span>
-<span class="m-line" data-step="show">    “Background-job retries must use a stable request ID.”</span>
-<span class="m-line ds-term-muted" data-step="show" data-delay="200">  Got it. I’ll key the retry on the request ID.</span></pre>
+<pre class="ds-window-body"><span class="m-line" data-step="type" data-prompt="› ">› Pick up the billing deploy task and check retry rules.</span>
+<span class="m-line ds-term-muted" data-step="show">  ⏺ engram · recall "job retries" project:"billing"</span>
+<span class="m-line ds-term-ok" data-step="show">  ✓ [project:billing] projects/billing/retries (clients excluded)</span>
+<span class="m-line" data-step="show">    “Retries use a stable request ID.” · Workboard ready_for:deploy</span>
+<span class="m-line ds-term-muted" data-step="show" data-delay="200">  Got it. Keying retries on the request ID and continuing the deploy.</span></pre>
     </div>
     <p class="m-handoff-caption">Example session. You type the prompts; your agent decides when to call Engram. <button type="button" class="m-replay" data-handoff-replay><span class="ds-icon" data-icon="refresh-cw" aria-hidden="true"></span>Replay</button></p>
   </div>
 </div></section>
 
 <section class="m-section" id="features" aria-labelledby="features-title"><div class="m-wrap">
-  <div class="m-section-head m-center" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="layers" aria-hidden="true"></span>One shared drive for agent context</span><h2 id="features-title">Everything your agents need to stop starting over.</h2></div>
+  <div class="m-section-head m-center" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="layers" aria-hidden="true"></span>Scoped memory, live workboard</span><h2 id="features-title">Everything your agents need to work as one team.</h2></div>
   <div class="ds-bento">
-    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#remember" data-reveal>
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="brain"></span></span><h3>Memory you can actually read</h3><p>Decisions land on readable pages with tags, links and a timeline. Open the console and see exactly what was saved.</p><span class="m-card-more">How memory works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
-      <div class="m-card-art m-page-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="file-text"></span>projects/billing</div><ul><li><time>Oct 21</time><span>Retries use a stable request ID.</span></li><li><time>Oct 18</time><span>Verify webhook signatures before parsing.</span></li><li><time>Oct 12</time><span>Invoices stay in cents, never floats.</span></li></ul><span class="m-art-caption">Example page</span></div>
+    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#spheres" data-reveal>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="shield-check"></span></span><h3>Spheres and plain-English rules</h3><p>Scope who can read or write Personal, Work, Projects, and isolated Client compartments using plain English compiled 1:1 into explicit toggles.</p><span class="m-card-more">How Spheres work<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="sliders-horizontal"></span>Never let Business ChatGPT read personal notes</div><div class="m-art-rule"><strong>Compiled rule:</strong> Deny read access to sphere personal for Business ChatGPT.</div><div class="m-art-chips"><span class="m-art-chip" data-block>personal · blocked</span><span class="m-art-chip" data-on>work · read/write</span><span class="m-art-chip" data-on>client:acme · isolated</span></div><span class="m-art-caption">Example rule preview</span></div>
     </a>
-    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#recall" data-reveal data-reveal-delay="80">
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="search"></span></span><h3>Recall from any agent</h3><p>A second agent asks, Engram returns a few relevant snippets. Full pages are one call away.</p><span class="m-card-more">How recall works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
-      <div class="m-card-art m-search-art" aria-hidden="true"><div class="m-art-input"><span class="ds-icon" data-icon="search"></span>job retries</div><div class="m-art-hit"><strong>projects/billing</strong><span>Retries use a stable request ID.</span></div></div>
+    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#remember" data-reveal data-reveal-delay="80">
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="brain"></span></span><h3>Smart taxonomy and built-in skills</h3><p>Every connected agent receives clear filing rules so personal, project, and client notes stay separated automatically.</p><span class="m-card-more">How memory works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art m-page-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="folder"></span>Clean compartments</div><ul><li><time>personal</time><span>personal/tokyo-trip</span></li><li><time>project</time><span>projects/billing/retries</span></li><li><time>client</time><span>clients/acme/pricing</span></li></ul><span class="m-art-caption">Example compartment tree</span></div>
     </a>
-    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#activity" data-reveal>
+    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#recall" data-reveal>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="search"></span></span><h3>Scoped recall, zero client bleed</h3><p>Pass a project or client on recall and Engram keeps unrelated clients out of context, with labeled provenance on every snippet.</p><span class="m-card-more">How recall works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art m-search-art" aria-hidden="true"><div class="m-art-input"><span class="ds-icon" data-icon="search"></span>pricing · client: "acme"</div><div class="m-art-hit"><strong>clients/acme/pricing · client:acme</strong><span>Enterprise SLA net 30 (other clients excluded).</span></div></div>
+    </a>
+    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#workboard" data-reveal data-reveal-delay="80">
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="workflow"></span></span><h3>Free-flowing Workboard and handoffs</h3><p>Agents update shared task canvases as work progresses, merge parallel notes conflict-free, and pass the baton with an exact pick-up prompt.</p><span class="m-card-more">How Workboard works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="workflow"></span>Launch release canvas · work</div><div class="m-art-row" data-accent><span>Now: Cloud Build verified in production</span><span class="m-art-meta">claude</span></div><div class="m-art-row"><span>Next: Publish release notes &amp; test mobile</span><span class="m-art-meta">ready_for:design</span></div><span class="m-art-caption">Example Workboard canvas</span></div>
+    </a>
+    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#sharing" data-reveal>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="share-2"></span></span><h3>Share a slice, or a scoped channel</h3><p>Review exact excerpts before publishing a snapshot to a team, or share only an approved client or project channel without leaking your whole drive.</p><span class="m-card-more">How scoped sharing works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art m-share-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="users"></span>Share clients/acme with Platform team</div><ul><li data-on><span class="m-check"></span>Retries use a stable request ID.</li><li data-on><span class="m-check"></span>Acme billing terms: net 30 SLA.</li><li><span class="m-check"></span>Personal notes on the pricing call</li></ul><span class="m-art-button">Approve 2 excerpts</span></div>
+    </a>
+    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#activity" data-reveal data-reveal-delay="80">
       <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="activity"></span></span><h3>A trail you can trust</h3><p>Engram’s own calls are observed. Work in other tools appears when an agent reports it, and stays labeled unverified.</p><span class="m-card-more">What gets recorded<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
       <div class="m-card-art m-trail-art" aria-hidden="true"><div><span class="m-dot" data-tone="ok"></span><span>Codex recalled <b>job retries</b></span><span class="m-trail-tag" data-tone="ok">Observed</span></div><div><span class="m-dot"></span><span>Claude Code opened a pull request</span><span class="m-trail-tag">Reported</span></div></div>
     </a>
-    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#sharing" data-reveal data-reveal-delay="80">
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="share-2"></span></span><h3>Share a slice, not the whole drive</h3><p>Describe what a team or agent should see. Review the exact excerpts, approve them, and share a fixed snapshot. Everything else stays yours.</p><span class="m-card-more">How scoped sharing works<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
-      <div class="m-card-art m-share-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="users"></span>Share with Platform team</div><ul><li data-on><span class="m-check"></span>Retries use a stable request ID.</li><li data-on><span class="m-check"></span>Verify webhook signatures before parsing.</li><li><span class="m-check"></span>Personal notes on the pricing call</li></ul><span class="m-art-button">Approve 2 excerpts</span></div>
-    </a>
-    <a class="ds-spotlight ds-glow-border m-card" href="/self-host" data-reveal>
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="database"></span></span><h3>Open source. Run it yourself.</h3><p>The gateway, memory, activity and console are MIT licensed. Docker Compose is the starting point.</p><code class="m-card-code">docker compose up --build -d</code></div>
+    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#boundaries" data-reveal>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="key-round"></span></span><h3>Remote approvals &amp; steering</h3><p>Approve once, deny, or steer permission prompts from Codex, Claude Code, Cursor, Gemini CLI, Devin, and OpenClaw in your Mac menu bar or phone Home Screen app.</p><span class="m-card-more">Know the boundaries<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
     </a>
     <a class="ds-spotlight ds-glow-border m-card" href="/privacy" data-reveal data-reveal-delay="80">
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="shield-check"></span></span><h3>Optional AI stays off</h3><p>External AI processing starts off. Storage, keyword search and activity work without it until an owner turns it on.</p><span class="m-switch" aria-hidden="true"><span></span>External AI · Off</span></div>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="lock"></span></span><h3>Optional AI stays off</h3><p>Native Rust and PostgreSQL graph search, taxonomy scoping, and Workboard run with external AI providers switched off until enabled.</p><span class="m-switch" aria-hidden="true"><span></span>External AI · Off</span></div>
     </a>
-    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#boundaries" data-reveal data-reveal-delay="160">
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="key-round"></span></span><h3>One key per agent</h3><p>Every connection belongs to one workspace. Turn off write access for agents that should only read.</p><span class="m-card-more">Know the boundaries<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+    <a class="ds-spotlight ds-glow-border m-card" href="/self-host" data-reveal data-reveal-delay="160">
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="database"></span></span><h3>Open source. Run it yourself.</h3><p>The gateway, Rust memory engine, Postgres schema, Spheres, Workboard, and console are MIT licensed. Start with Docker Compose.</p><code class="m-card-code">docker compose up --build -d</code></div>
     </a>
   </div>
 </div></section>
 
 <section class="m-section" id="connect" aria-labelledby="connect-title"><div class="m-wrap m-split">
   <div class="m-split-copy" data-reveal>
-    <span class="ds-kicker"><span class="ds-icon" data-icon="terminal" aria-hidden="true"></span>Setup</span>
-    <h2 id="connect-title">Connected in one command.</h2>
-    <p>Guided setup checks identity and tool discovery before it writes your agent’s native config. Your key goes in at a hidden prompt, never into your shell history.</p>
+    <span class="ds-kicker"><span class="ds-icon" data-icon="plug-zap" aria-hidden="true"></span>Zero-hoop setup</span>
+    <h2 id="connect-title">Auto-discovered on Mac. One command anywhere else.</h2>
+    <p>Open the Engram menu bar app on macOS to discover agents already on your machine, connect them in one click with Keychain-stored credentials, and toggle Read/Write or Spheres live — or run one CLI command on Linux and headless machines.</p>
     <ul class="m-checks">
-      <li><span>Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI in one step</span></li>
-      <li><span>Claude and ChatGPT connectors sign in with OAuth</span></li>
-      <li><span><code>doctor</code> checks a connection without changing it</span></li>
+      <li><span>Signed Mac menu bar companion discovers installed local agents, stores keys in Keychain, and auto-wires sub-5ms lifecycle hooks</span></li>
+      <li><span>One CLI command connects Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Antigravity, Amp and Devin CLI</span></li>
+      <li><span>ChatGPT and Claude connectors sign in via OAuth with built-in compartment scope pickers</span></li>
     </ul>
-    <a class="m-text-link" href="/how-it-works#connections">See every client<span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
+    <div class="m-actions">
+      <a class="ds-button m-button m-button-ghost" href="https://github.com/Ani-HQ/engram/releases/latest/download/Engram-macOS-arm64.dmg"><span class="ds-icon" data-icon="download" aria-hidden="true"></span>Download for Mac (.dmg)</a>
+      <a class="m-text-link" href="/how-it-works#connections">See every client<span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
+    </div>
   </div>
   <div class="ds-window" id="setup-window" data-reveal data-reveal-delay="100">
-    <div class="ds-window-bar"><span class="ds-window-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="ds-window-title">Terminal</span><button type="button" class="ds-copy" data-copy-from="setup-window"><span class="ds-icon" data-icon="copy" aria-hidden="true"></span><span data-copy-label>Copy</span></button></div>
-    <div class="ds-window-tabs" role="tablist" aria-label="Setup command">
+    <div class="ds-window-bar"><span class="ds-window-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="ds-window-title">Setup</span><button type="button" class="ds-copy" data-copy-from="setup-window"><span class="ds-icon" data-icon="copy" aria-hidden="true"></span><span data-copy-label>Copy</span></button></div>
+    <div class="ds-window-tabs" role="tablist" aria-label="Setup method">
       <button type="button" role="tab" id="tab-all" aria-controls="panel-all" aria-selected="true">All at once</button>
       <button type="button" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="false" tabindex="-1">Claude Code</button>
       <button type="button" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false" tabindex="-1">Codex</button>
       <button type="button" role="tab" id="tab-cursor" aria-controls="panel-cursor" aria-selected="false" tabindex="-1">Cursor</button>
       <button type="button" role="tab" id="tab-doctor" aria-controls="panel-doctor" aria-selected="false" tabindex="-1">Check</button>
     </div>
-    <pre class="ds-window-body" role="tabpanel" id="panel-all" aria-labelledby="tab-all" tabindex="0" data-command="npx -y @ani-hq/engram-mcp@latest"><span class="ds-term-muted"># Connect every supported coding agent on this machine</span>
+    <pre class="ds-window-body" role="tabpanel" id="panel-all" aria-labelledby="tab-all" tabindex="0" data-command="npx -y @ani-hq/engram-mcp@latest"><span class="ds-term-muted"># Connect every supported coding agent on this machine, or use the Mac menu bar app</span>
 <span class="ds-term-prompt">$ </span>npx -y @ani-hq/engram-mcp@latest</pre>
     <pre class="ds-window-body" role="tabpanel" id="panel-claude" aria-labelledby="tab-claude" tabindex="0" hidden data-command="npx @ani-hq/engram-mcp setup claude"><span class="ds-term-muted"># Native HTTP MCP configuration</span>
 <span class="ds-term-prompt">$ </span>npx @ani-hq/engram-mcp setup claude</pre>
@@ -195,8 +210,8 @@
 </div></section>
 
 <section class="m-section m-stats-section" aria-label="Engram in numbers"><div class="m-wrap"><div class="m-stats">
-  <div class="ds-stat" data-reveal><span class="ds-stat-value">21</span><span class="ds-stat-label">agents and clients you can bring along</span></div>
-  <div class="ds-stat" data-reveal data-reveal-delay="80"><span class="ds-stat-value">1</span><span class="ds-stat-label">command to connect your coding agents</span></div>
+  <div class="ds-stat" data-reveal><span class="ds-stat-value">22</span><span class="ds-stat-label">agents and clients in the ecosystem</span></div>
+  <div class="ds-stat" data-reveal data-reveal-delay="80"><span class="ds-stat-value">1 click</span><span class="ds-stat-label">on Mac menu bar, or 1 command in terminal</span></div>
   <div class="ds-stat" data-reveal data-reveal-delay="160"><span class="ds-stat-value">60 days</span><span class="ds-stat-label">of unlimited knowledge transfers for new invites</span></div>
   <div class="ds-stat" data-reveal data-reveal-delay="240"><span class="ds-stat-value">$0</span><span class="ds-stat-label">to self-host, MIT licensed</span></div>
 </div></div></section>
@@ -204,8 +219,8 @@
 <section class="m-section" id="private" aria-labelledby="private-title"><div class="m-wrap">
   <div class="m-section-head m-center" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="shield-check" aria-hidden="true"></span>Privacy</span><h2 id="private-title">Shared with your agents. <span class="m-accent">Private by default.</span></h2></div>
   <div class="m-trio">
-    <div data-reveal><div class="m-pair" aria-hidden="true"><span class="ds-icon-tile"><img src="/brand/engram-mark.svg" alt="" width="18" height="18"></span><span>×</span><span class="ds-icon-tile"><span class="ds-icon" data-icon="users"></span></span></div><h3>Scoped to a workspace</h3><p>Connections belong to one workspace. Personal memory stays separate from a team’s shared space, and you choose what crosses over.</p></div>
-    <div data-reveal data-reveal-delay="80"><div class="m-pair" aria-hidden="true"><span class="ds-icon-tile"><img src="/brand/engram-mark.svg" alt="" width="18" height="18"></span><span>×</span><span class="ds-icon-tile"><span class="ds-icon" data-icon="eye-off"></span></span></div><h3>Nothing silently watched</h3><p>Engram observes calls to its own memory tools. It does not monitor every conversation or tool call your agents make.</p></div>
+    <div data-reveal><div class="m-pair" aria-hidden="true"><span class="ds-icon-tile"><img src="/brand/engram-mark.svg" alt="" width="18" height="18"></span><span>×</span><span class="ds-icon-tile"><span class="ds-icon" data-icon="users"></span></span></div><h3>Scoped by compartment</h3><p>Personal, Work, Projects, Clients, and custom Spheres enforce what each agent can read or write — plus plain-English rules and Keychain tokens on Mac.</p></div>
+    <div data-reveal data-reveal-delay="80"><div class="m-pair" aria-hidden="true"><span class="ds-icon-tile"><img src="/brand/engram-mark.svg" alt="" width="18" height="18"></span><span>×</span><span class="ds-icon-tile"><span class="ds-icon" data-icon="eye-off"></span></span></div><h3>Nothing silently watched</h3><p>Engram observes calls to its own memory and Workboard tools. It does not monitor every conversation or tool call your agents make.</p></div>
     <div data-reveal data-reveal-delay="160"><div class="m-pair" aria-hidden="true"><span class="ds-icon-tile"><img src="/brand/engram-mark.svg" alt="" width="18" height="18"></span><span>×</span><span class="ds-icon-tile"><span class="ds-icon" data-icon="code"></span></span></div><h3>Open source, your call</h3><p>Use hosted Engram or run it yourself under MIT. Self-hosting puts the infrastructure, updates and backups in your hands.</p></div>
   </div>
   <p class="m-center-link" data-reveal><a class="m-text-link" href="/privacy">Read the privacy details<span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a></p>
@@ -214,14 +229,15 @@
 <section class="m-section" id="faq" aria-labelledby="faq-title"><div class="m-wrap m-faq-layout">
   <div class="m-faq-head" data-reveal><h2 id="faq-title">Questions, answered.</h2><p>Looking for setup help? <a class="m-text-link" href="/support">Start with the support guide</a></p></div>
   <div class="ds-accordion" data-reveal>
-<details><summary>What exactly do my agents share?</summary><p>The memory pages and activity in the workspace they are authorized to use. Save useful context through Engram, then recall it from another connected agent. A separate workspace has separate memory storage and scoped access.</p></details>
-<details><summary>Does Engram automatically record everything?</summary><p>No. It observes requests to its own memory tools. External actions appear when an agent or integration reports them, and those reports remain labeled unverified. A connection alone does not capture every tool call or conversation.</p></details>
-<details><summary>Do I have to change the agent I use?</summary><p>Keep your existing MCP-compatible client. Guided setup supports Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp, Devin CLI, VS Code and Windsurf. Chat clients that need OAuth use their connector sign-in flow. <a href="/how-it-works#connections">See the connection options.</a></p></details>
-<details><summary>How do I get an invitation?</summary><p>Hosted Engram is in closed beta. <a href="https://x.com/anirudh_twt">Ask for an invite on X.</a> Open the single-use invite link and verify your chosen inbox; an email-bound invitation needs its invited address. New friend invitations include 60 days of unlimited knowledge transfers after verification. Jev is separate. Existing members <a href="/app#signin">sign in with email</a>.</p></details>
-<details><summary>What lives on this shared drive?</summary><p>Engram holds memory pages and project context: notes, decisions, and the useful details your agents save through MCP. Task activity appears alongside that memory. The shared-drive analogy describes a common place for agent context; it does not promise general file upload or automatic synchronization of every app.</p></details>
-<details><summary>Can I give an agent only part of my context?</summary><p>Yes. Create a scoped share in Sharing, review the exact excerpts, and configure its separate read-only agent connection. If the agent already has a broader workspace connection, disconnect or revoke that separately. You can also share approved excerpts with a team; everyone authorized there can read them. <a href="/how-it-works#sharing">See how scoped shares work.</a></p></details>
-<details><summary>Do scoped shares stay in sync?</summary><p>A reviewed share is a fixed snapshot. New or edited source text needs fresh review and approval. Revoking a share stops future service reads through it; it cannot recall text someone already read or exported.</p></details>
-<details><summary>Can I run it on my own machine?</summary><p>Yes. The MIT-licensed app includes the MCP gateway, memory, activity history, and web console. Docker Compose is the local starting point. You operate the infrastructure and any optional providers. <a href="/self-host">Read the self-hosting guide.</a></p></details>
+<details><summary>How do Spheres keep personal, project, and client notes apart?</summary><p>Memories are organized into explicit compartments (<code>personal/*</code>, <code>work/*</code>, <code>projects/&lt;repo&gt;/*</code>, <code>clients/&lt;client&gt;/*</code>) and enforced by your connection clearances and plain-English policy rules. Passing <code>client</code> on <code>recall</code> excludes other clients and personal memories, and passing <code>project</code> keeps client notes out unless you ask for them. Uncertain or tainted writes pause in Attention quarantine for your approval.</p></details>
+<details><summary>How do agents get organized without me micromanaging prompts?</summary><p>Every MCP connection receives bounded server taxonomy rules automatically, plus access to <code>engram://taxonomy</code>, the <code>engram-memory-skill</code> prompt, and managed local <code>SKILL.md</code> skills synced when you connect coding agents.</p></details>
+<details><summary>What is the Mac menu bar app for?</summary><p>The Developer-ID signed macOS companion runs <code>engramd</code> locally, discovers coding agents on your Mac automatically, connects and pairs them in one click with Keychain-stored tokens and auto-wired <code>engram-hook</code> lifecycle hooks, lets you answer permission prompts or steer live agents right from the menu bar, and launches graceful cross-agent handoffs with zero-paste prompt prefill.</p></details>
+<details><summary>Can I approve or steer my local coding agents from my phone?</summary><p>Yes. Add Engram to your phone’s Home Screen and enable Web Push alerts in Attention. When a paired agent (<code>codex</code>, <code>claude-code</code>, <code>cursor</code>, <code>gemini-cli</code>, <code>devin</code>, or <code>openclaw</code>) pauses for permission, you get a lock-screen alert bound to the exact SHA-256 operation digest so you can approve once, deny, or attach a steering instruction. Secret-bearing scopes are redacted and stay in your local terminal.</p></details>
+<details><summary>How does Workboard handle multiple agents on the same task?</summary><p>Agents checkpoint objectives, plans, blockers, and next steps onto shared Workboard canvases. Non-overlapping edits merge automatically, conflicting edits surface side by side for review instead of silently overwriting, and clicking <strong>Hand off</strong> in the Mac menu bar asks an active agent to save a final checkpoint before opening the next agent in your project folder.</p></details>
+<details><summary>Does Engram automatically record everything?</summary><p>No raw conversation surveillance. Engram observes requests to its own tools, while local <code>engram-hook</code> integration preloads a compact Turn-1 project brief and records real local git commit milestones into <code>projects/&lt;repo&gt;/commits</code> (pausable in one click) without reading full chat transcripts. Remote third-party claims stay labeled unverified.</p></details>
+<details><summary>Can I share a slice with a team like Slack Connect?</summary><p>Yes. Open Sharing to review and approve exact excerpts into a team workspace or an isolated read-only <code>/mcp/shared</code> credential, or configure scoped standing channel rules filtered by client, project, or sphere.</p></details>
+<details><summary>How do I get an invitation?</summary><p>Hosted Engram is in closed beta. <a href="https://x.com/anirudh_twt">Ask for an invite on X.</a> Open the single-use invite link and verify your chosen inbox to receive 60 days of unlimited knowledge transfers without a card. Jev is separate. Existing members <a href="/app#signin">sign in with email</a>.</p></details>
+<details><summary>Can I run it on my own machine?</summary><p>Yes. The MIT-licensed app includes the MCP gateway, Rust bi-temporal memory core, Spheres, Workboard, activity history, and web console. Docker Compose is the local starting point. <a href="/self-host">Read the self-hosting guide.</a></p></details>
   </div>
 </div></section>
 
@@ -236,7 +252,7 @@
 <div class="m-footer-main">
   <div class="m-footer-brand"><a class="m-wordmark" href="/"><img src="/brand/engram-mark.svg" width="31" height="31" alt="">engram</a><p>Shared memory for your AI agents. Decide once, recall anywhere.</p><p>As Engram earns revenue, we’ll use a portion to sponsor open-source projects.</p>
     <div class="m-socials"><a href="https://github.com/Ani-HQ/engram" aria-label="Engram on GitHub"><img src="/vendor/simple-icons/github.svg" alt="" width="18" height="18"></a><a href="https://x.com/anirudh_twt" aria-label="Engram on X"><span class="m-x-mark" aria-hidden="true">𝕏</span></a><a href="mailto:ani@odstdio.com" aria-label="Email us"><span class="ds-icon" data-icon="mail" aria-hidden="true"></span></a></div></div>
-  <nav aria-label="Product"><span>Product</span><a href="/how-it-works">How it works</a><a href="/how-it-works#sharing">Scoped sharing</a><a href="/pricing">Pricing</a><a href="/app#signin">Sign in</a><a href="/app#invite">Redeem an invite</a></nav>
+  <nav aria-label="Product"><span>Product</span><a href="/how-it-works">How it works</a><a href="/how-it-works#spheres">Spheres &amp; scoping</a><a href="/how-it-works#workboard">Workboard</a><a href="/how-it-works#sharing">Scoped sharing</a><a href="/pricing">Pricing</a><a href="/app#signin">Sign in</a><a href="/app#invite">Redeem an invite</a></nav>
   <nav aria-label="Developers"><span>Developers</span><a href="/self-host">Self-host Engram</a><a href="https://github.com/Ani-HQ/engram/blob/main/docs/WIRING.md">Connection guide</a><a href="https://github.com/Ani-HQ/engram">Source code</a><a href="/changelog">Changelog</a><a href="/design-system">Design system</a></nav>
   <nav aria-label="Company"><span>Company</span><a href="/support">Help &amp; support</a><a href="/privacy">Privacy &amp; data</a><a href="mailto:ani@odstdio.com">Email us</a><a href="https://x.com/anirudh_twt">Ask for an invite</a></nav>
 </div>

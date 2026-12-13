@@ -168,8 +168,10 @@ async function permissionHook(runtime, input, config, deps = {}) {
         writePrivate(file, entry);
         // Return a single-operation response only. No updated input, rules,
         // interrupt flag or session-wide permission grants are emitted.
+        const steer = typeof receipt.decision.steeringNote === 'string' && receipt.decision.steeringNote.trim()
+          ? redactSecrets(receipt.decision.steeringNote.trim()).slice(0, 1000) : '';
         const output = { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: entry.choice === 'approve' ? 'allow' : 'deny',
-          ...(entry.choice === 'deny' ? { message: 'This operation was denied by your Engram reviewer.' } : {}) } } };
+          ...(entry.choice === 'deny' ? { message: steer ? `This operation was denied by your Engram reviewer. Steering instruction: ${steer}` : 'This operation was denied by your Engram reviewer.' } : {}) } } };
         if (deps.deliver) {
           // The command owner flushes stdout before recording that a response
           // was returned. This is still not a native acceptance claim.

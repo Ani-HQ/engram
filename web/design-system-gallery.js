@@ -554,3 +554,57 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
     renderRails();
   }
 }
+
+{
+  const host = document.getElementById('tutorial-stage-example');
+  if (host) {
+    let connected = false;
+    const renderStageSample = () => {
+      const stage = document.createElement('div');
+      stage.className = 'ds-stage';
+      const bar = document.createElement('div');
+      bar.className = 'ds-stage-bar';
+      const title = document.createElement('span');
+      title.className = 'ds-stage-title';
+      title.append(icon('sparkles', { size: 14 }), 'Interactive stage sample');
+      bar.append(title, statusBadge(connected ? 'Simulated: connected' : 'Simulated: ready'));
+
+      const body = document.createElement('div');
+      body.className = 'ds-stage-body';
+      const shell = document.createElement('div');
+      shell.className = 'ds-menubar-shell';
+      const popover = document.createElement('div');
+      popover.className = 'ds-menubar-popover';
+      const row = document.createElement('div');
+      row.className = 'ds-replica-row';
+      row.dataset.connected = String(connected);
+      const main = document.createElement('div');
+      main.className = 'ds-replica-row-main';
+      main.append(visualIcon(agentVisual('claude-code'), 24));
+      const copy = document.createElement('div');
+      copy.className = 'ds-replica-row-copy';
+      const name = document.createElement('strong');
+      name.textContent = 'Claude Code';
+      const sub = document.createElement('span');
+      sub.textContent = connected ? 'Keychain token · Hooks wired' : 'Detected on this Mac';
+      copy.append(name, sub);
+      main.append(copy);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = connected ? 'ds-button small' : 'ds-button primary small';
+      btn.textContent = connected ? 'Disconnect' : 'Connect';
+      btn.addEventListener('click', () => { connected = !connected; renderStageSample(); });
+      row.append(main, btn);
+      popover.append(row);
+      shell.append(popover);
+      body.append(shell);
+
+      const foot = document.createElement('div');
+      foot.className = 'ds-stage-foot';
+      foot.textContent = 'Illustrative tutorial stage. No local files or credentials are touched.';
+      stage.append(bar, body, foot);
+      host.replaceChildren(stage);
+    };
+    renderStageSample();
+  }
+}

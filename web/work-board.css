@@ -24,6 +24,10 @@
 .work-board-notice { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--ds-space-3); }
 .work-board-notice > span { flex: 1 1 220px; min-width: 0; }
 .work-board-decision { position: static; }
+.work-board-steer { display: grid; gap: var(--ds-space-3); flex: 1 1 100%; width: 100%; min-width: 0; margin-bottom: var(--ds-space-2); }
+.work-board-steer :is(.ds-field, .field) > input { width: 100%; min-width: 0; }
+.work-board-detail .ds-action-bar:has(> .work-board-steer) { padding: var(--ds-space-4); background: var(--ds-paper); box-shadow: none; }
+.work-board-detail .ds-action-bar > .work-board-steer { flex: 1 1 100%; width: 100%; min-width: 0; margin: 0 0 var(--ds-space-1); padding-bottom: var(--ds-space-3); border-bottom: 1px solid var(--ds-hairline); color: var(--ds-ink); }
 .work-board-detail .ds-action-bar { flex-wrap: wrap; }
 .work-board-detail .ds-action-bar > p { flex: 1 1 200px; }
 .work-board-detail .ds-action-bar-actions { flex-wrap: wrap; }
@@ -56,12 +60,17 @@
 .workboard-composer-host:empty { display: none; }
 .workboard-composer-host { margin-bottom: var(--ds-space-4); }
 
-/* Restore crisp surface boundaries inside Workboard & Spheres (app-theme clears bare .ds-panel). */
+/* Restore crisp surface boundaries inside Attention, Jobs, Workboard & Spheres (app-theme clears bare .ds-panel). */
+.work-board > .work-board-layout > .work-board-detail,
 .workboard-view :is(.workboard-composer, .work-board-detail, .ds-conflict-card) { padding: var(--ds-space-5); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); }
+.work-board .work-board-item { border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); transition: border-color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out); }
+.work-board .work-board-item[data-selected='true'] { background: color-mix(in srgb, var(--ds-accent) 7%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 34%, var(--ds-hairline-strong)); }
 .workboard-view :is(.workboard-facet-card, .workboard-edit-form) { padding: var(--ds-space-4); background: var(--ds-paper); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); }
 .workboard-view .work-board-item { padding: var(--ds-space-4); background: var(--ds-paper); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); cursor: pointer; transition: border-color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out); }
 .workboard-view .work-board-item[data-selected='true'] { background: color-mix(in srgb, var(--ds-accent) 7%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 34%, var(--ds-hairline-strong)); }
 @media (hover: hover) and (pointer: fine) {
+  .work-board .work-board-item:hover { border-color: var(--ds-hairline-strong); }
+  .work-board .work-board-item[data-selected='true']:hover { background: color-mix(in srgb, var(--ds-accent) 10%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 44%, var(--ds-hairline-strong)); }
   .workboard-view .work-board-item:hover { background: var(--ds-surface-raised); border-color: var(--ds-input-border); }
   .workboard-view .work-board-item[data-selected='true']:hover { background: color-mix(in srgb, var(--ds-accent) 10%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 44%, var(--ds-hairline-strong)); }
 }

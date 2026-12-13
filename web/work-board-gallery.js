@@ -1,10 +1,11 @@
 import { h } from './profile.js';
 import { executionAttentionView } from './execution-attention-view.js';
 import { jobsBoardView } from './jobs-board-view.js';
+import { pushNotificationsView } from './push-notifications-view.js';
 
 // Inert local component examples. No request, decision or clipboard is sent.
 export function mountWorkBoardGallery() {
-  const inboxSlot = document.getElementById('attention-composition-example'), jobsSlot = document.getElementById('jobs-composition-example');
+  const inboxSlot = document.getElementById('attention-composition-example'), jobsSlot = document.getElementById('jobs-composition-example'), pushSlot = document.getElementById('push-alerts-example');
   if (!inboxSlot || !jobsSlot) return;
   const now = Date.parse('2026-11-29T12:00:00Z');
   const at = seconds => new Date(now + seconds * 1000).toISOString();
@@ -18,7 +19,7 @@ export function mountWorkBoardGallery() {
   const api = {
     attention: async () => { if (state === 'error') throw new Error('Illustrative refresh failure.'); if (state === 'loading') return new Promise(resolve => { pendingLoad = resolve; }); return list(); },
     attentionRequest: async id => payload(id),
-    decideAttention: async (_id, body) => { request.decision = body.choice; request.status = 'decision_queued'; return payload(); },
+    decideAttention: async (_id, body) => { request.decision = body.choice; request.steeringNote = body.steeringNote || null; request.rememberRule = Boolean(body.rememberRule && body.steeringNote); request.status = 'decision_queued'; return payload(); },
     jobs: async () => ({ jobs: [job], more: false, serverNow: at(0) }),
     job: async () => ({ job, current: checkpoint, history: [checkpoint], requests: [payload().request], actions: [] }),
   };
@@ -33,5 +34,48 @@ export function mountWorkBoardGallery() {
   } }, [['ready', 'Ready'], ['decision_queued', 'Decision queued'], ['acknowledged', 'Native acknowledgement'], ['started', 'Action started'], ['expired', 'Native expiry'], ['response_window_ended', 'Response window ended'], ['empty', 'Empty'], ['error', 'Error'], ['loading', 'Loading']].map(([value, text]) => h('option', { value }, text)));
   inboxSlot.append(h('label', { class: 'field' }, h('span', {}, 'Attention preview state'), select), h('p', { class: 'field-hint' }, 'Local demonstration. Review and decision buttons update only this example; no native request is approved.'), inbox.element);
   jobsSlot.append(h('p', { class: 'field-hint' }, 'Local demonstration. Saved context is illustrative. No agent is contacted.'), jobs.element);
-  window.addEventListener('pagehide', () => { inbox.dispose(); jobs.dispose(); }, { once: true });
+
+  let pushDemo = null;
+  if (pushSlot) {
+    let pushState = 'ready', pushPending = null;
+    const sampleDevices = () => pushState === 'active'
+      ? [{ id: 'eps_example1', deviceLabel: 'Example iPhone Home Screen', createdAt: at(-3600), lastUsedAt: at(-120) }]
+      : [];
+    const mountPush = () => {
+      pushDemo?.dispose();
+      const browser = {
+        env: () => pushState === 'ios_install'
+          ? { state: 'ios_install_required', isIos: true, standalone: false, reason: 'On iPhone or iPad, tap Share in Safari and choose Add to Home Screen first. iOS enables lock-screen Web Push alerts inside Home Screen apps.' }
+          : pushState === 'blocked'
+            ? { state: 'permission_denied', isIos: false, standalone: false, reason: 'Notifications are blocked for this site in your browser settings. Allow notifications in site settings, then refresh.' }
+            : { state: 'capable', isIos: false, standalone: true, permission: 'granted', reason: '' },
+        deviceLabel: () => 'Example iPhone Home Screen',
+        currentEndpoint: async () => pushState === 'active' ? 'https://web.push.apple.com/example' : null,
+        subscribe: async () => { pushState = 'active'; return { endpoint: 'https://web.push.apple.com/example', keys: { p256dh: 'example', auth: 'example' } }; },
+        unsubscribeLocal: async () => { pushState = 'ready'; return 'https://web.push.apple.com/example'; },
+      };
+      const pushApi = {
+        attentionPush: async () => {
+          if (pushState === 'error') throw new Error('Illustrative push load failure.');
+          if (pushState === 'loading') return new Promise(resolve => { pushPending = resolve; });
+          return { supported: true, publicKey: 'BExamplePublicKey0000000000000000000000000000000000000000000000000000000000000000000000', subscriptions: sampleDevices() };
+        },
+        subscribeAttentionPush: async () => ({ publicKey: 'BExample', subscription: sampleDevices()[0] }),
+        unsubscribeAttentionPush: async () => { pushState = 'ready'; return { removed: true }; },
+        testAttentionPush: async () => ({ sent: 1, removed: 0, failed: 0 }),
+      };
+      pushDemo = pushNotificationsView({ api: pushApi, browser, defaultOpen: true });
+    };
+    const pushSelect = h('select', { 'aria-label': 'Push alerts component preview state', onchange: event => {
+      pushState = event.target.value;
+      if (pushPending) { const resolve = pushPending; pushPending = null; resolve({ supported: true, publicKey: 'BExample', subscriptions: [] }); }
+      mountPush();
+      pushHost.replaceChildren(pushDemo.element);
+    } }, [['ready', 'Ready to enable'], ['active', 'Active on this device'], ['ios_install', 'iPhone Home Screen guidance'], ['blocked', 'Permission blocked'], ['loading', 'Loading'], ['error', 'Error']].map(([value, text]) => h('option', { value }, text)));
+    const pushHost = h('div', {});
+    mountPush();
+    pushHost.append(pushDemo.element);
+    pushSlot.append(h('label', { class: 'field' }, h('span', {}, 'Push alerts preview state'), pushSelect), h('p', { class: 'field-hint' }, 'Local demonstration. No browser notification permission is requested.'), pushHost);
+  }
+  window.addEventListener('pagehide', () => { inbox.dispose(); jobs.dispose(); pushDemo?.dispose(); }, { once: true });
 }

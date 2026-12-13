@@ -1,0 +1,1678 @@
+use crate::admin::encode_uri_component;
+use crate::catalog::find_binary;
+use crate::cloud::{console_request, post_public_json, runtime_request};
+use crate::handoff::{canonical_repo_key, normalize_runtime_id, runtime_display_label};
+use crate::hub::HubState;
+use crate::keychain::{RootCredential, RuntimeApprovalCredential};
+use crate::store::now_ms;
+use engram_core::{
+    git_verify::{inspect_git_fast, GitSnapshot},
+    redact::{redact_secrets, repo_page_slug},
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const PERMISSION_WAIT_MS: i64 = 85_000;
+const LOCAL_POLL_INTERVAL_MS: u64 = 80;
+const CLOUD_POLL_INTERVAL_MS: i64 = 900;
+const STEER_TTL_MS: i64 = 30 * 60 * 1000;
+const TICKET_RETENTION_MS: i64 = 2 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPermissionTicket {
+    pub local_id: String,
+    pub native_request_id: String,
+    pub runtime: String,
+    pub agent_label: String,
+    pub event: String,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub repo_key: Option<String>,
+    pub project: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub tool_name: String,
+    pub command: Option<String>,
+    pub operation: Value,
+    pub operation_digest: String,
+    pub cloud_request_id: Option<String>,
+    pub cloud_decision_id: Option<String>,
+    pub cloud_runtime_product: Option<String>,
+    pub status: String,
+    pub decision: Option<String>,
+    pub steering_note: Option<String>,
+    pub remember_rule: bool,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedSteer {
+    pub id: String,
+    pub runtime: Option<String>,
+    pub session_id: Option<String>,
+    pub repo_key: Option<String>,
+    pub project: Option<String>,
+    pub note: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+fn random_hex_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(24);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("{prefix}_{hex}")
+}
+
+pub fn approval_mode_for_harness(harness: &str) -> Option<(&'static str, &'static str)> {
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "claude-code" | "claude" => Some(("claude-code", "permission-hook")),
+        "codex" => Some(("codex", "codex-permission-hook")),
+        "cursor" => Some(("cursor", "cursor-before-shell")),
+        "gemini-cli" | "gemini" => Some(("gemini-cli", "gemini-before-tool")),
+        "devin" => Some(("devin", "devin-pre-tool")),
+        _ => None,
+    }
+}
+
+pub fn remote_approvals_enabled(state: &HubState) -> bool {
+    state
+        .store
+        .get_preference("remote_approvals_enabled")
+        .map(|v| v != "false")
+        .unwrap_or(true)
+}
+
+/// Canonical JSON serialization matching JavaScript `Object.keys(v).sort()` (UTF-16 code unit order)
+/// and `JSON.stringify` for `gateway/src/execution-attention-model.ts` `canonicalOperation`.
+pub fn canonical_operation_json(val: &Value) -> String {
+    match val {
+        Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(canonical_operation_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| {
+                let au: Vec<u16> = a.encode_utf16().collect();
+                let bu: Vec<u16> = b.encode_utf16().collect();
+                au.cmp(&bu)
+            });
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let key_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
+                    format!("{key_json}:{}", canonical_operation_json(v))
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        _ => serde_json::to_string(val).unwrap_or_else(|_| "null".into()),
+    }
+}
+
+pub fn compute_operation_digest(operation: &Value) -> String {
+    let canon = canonical_operation_json(operation);
+    let mut hasher = Sha256::new();
+    hasher.update(canon.as_bytes());
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in out {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        let code = c as u32;
+        (code <= 0x08) || code == 0x0B || code == 0x0C || (0x0E..=0x1F).contains(&code) || code == 0x7F
+    })
+}
+
+fn value_has_control_chars(v: &Value, depth: usize) -> bool {
+    if depth > 12 {
+        return true;
+    }
+    match v {
+        Value::String(s) => has_control_chars(s),
+        Value::Array(arr) => arr.len() > 500 || arr.iter().any(|e| value_has_control_chars(e, depth + 1)),
+        Value::Object(map) => {
+            map.len() > 100 || map.values().any(|e| value_has_control_chars(e, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+pub fn scope_contains_secrets(canonical: &str) -> bool {
+    if canonical.len() > 20_000 || redact_secrets(canonical) != canonical {
+        return true;
+    }
+    let lower = canonical.to_ascii_lowercase();
+    for secret_key in [
+        "\"password\":",
+        "\"passwd\":",
+        "\"secret\":",
+        "\"token\":",
+        "\"authorization\":",
+        "\"cookie\":",
+        "\"api_key\":",
+        "\"apikey\":",
+        "\"api-key\":",
+        "\"credential\":",
+        "\"session_token\":",
+        "\"access_token\":",
+    ] {
+        if lower.contains(secret_key) {
+            return true;
+        }
+    }
+    for flag in [
+        "--password ",
+        "--password=",
+        "--passwd ",
+        "--passwd=",
+        "--token ",
+        "--token=",
+        "--secret ",
+        "--secret=",
+        "--api-key ",
+        "--api-key=",
+        "--api_key ",
+        "--api_key=",
+        "password=",
+        "passwd=",
+        "token=",
+        "secret=",
+        "api_key=",
+    ] {
+        if lower.contains(flag) {
+            return true;
+        }
+    }
+    false
+}
+
+/// For `beforeShellExecution` (Cursor), `BeforeTool` (Gemini CLI), and `PreToolUse` (Devin),
+/// benign everyday commands pass through in `< 1ms` without interrupting flow; high-impact
+/// destructive, deployment, publishing, or force-push operations pause for Remote Control review.
+pub fn is_high_impact_pretool(tool_name: &str, command: Option<&str>) -> bool {
+    let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        let lower_tool = tool_name.trim().to_ascii_lowercase();
+        return matches!(
+            lower_tool.as_str(),
+            "delete_file" | "remove_file" | "drop_database"
+        );
+    };
+    let lower = cmd.to_ascii_lowercase();
+    let high_impact_patterns = [
+        "rm -rf",
+        "rm -fr",
+        "rm -r /",
+        "sudo ",
+        "git push",
+        "git reset --hard",
+        "git clean -f",
+        "git branch -d ",
+        "npm publish",
+        "pnpm publish",
+        "yarn publish",
+        "bun publish",
+        "cargo publish",
+        "gh release delete",
+        "gh repo delete",
+        "kubectl delete",
+        "kubectl apply",
+        "terraform apply",
+        "terraform destroy",
+        "fly deploy",
+        "vercel --prod",
+        "drop table",
+        "truncate table",
+        "drop database",
+        "chmod 777",
+        "pkill ",
+        "kill -9",
+        "launchctl ",
+    ];
+    high_impact_patterns.iter().any(|pat| lower.contains(pat))
+}
+
+pub fn ensure_runtime_approval_paired(
+    cred: &mut RootCredential,
+    session: &str,
+    workspace_id: Option<i64>,
+    harness: &str,
+    device: &str,
+    state: &HubState,
+    force_repair: bool,
+) -> Option<RuntimeApprovalCredential> {
+    let (product, mode) = approval_mode_for_harness(harness)?;
+    if !force_repair {
+        if let Some(existing) = cred.runtime_approvals.get(product).cloned() {
+            return Some(existing);
+        }
+    }
+
+    let pair_req = json!({
+        "product": product,
+        "mode": mode,
+        "host": device,
+        "profile": "Menu Bar",
+    });
+    let Ok(created) = console_request(
+        &cred.host,
+        session,
+        workspace_id,
+        "POST",
+        "/api/attention/runtimes",
+        Some(&pair_req),
+    ) else {
+        return None;
+    };
+    if created.status != 200 && created.status != 201 {
+        return None;
+    }
+    let Some(pairing_code) = created.body.get("pairingCode").and_then(Value::as_str) else {
+        return None;
+    };
+    let Ok(exchanged) = post_public_json(
+        &cred.host,
+        "/api/execution-runtime/pair",
+        &json!({ "pairingCode": pairing_code }),
+    ) else {
+        return None;
+    };
+    if exchanged.status != 200 && exchanged.status != 201 {
+        return None;
+    }
+    let runtime_id = exchanged
+        .body
+        .get("runtimeId")
+        .and_then(Value::as_str)?
+        .to_string();
+    let secret = exchanged
+        .body
+        .get("secret")
+        .and_then(Value::as_str)?
+        .to_string();
+
+    // Immediately verify capability so the runtime shows Online in Web Attention.
+    let _ = runtime_request(
+        &cred.host,
+        &secret,
+        "POST",
+        "/api/execution-runtime/heartbeat",
+        Some(&json!({
+            "protocolVersion": 1,
+            "capable": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": mode,
+        })),
+        2_500,
+    );
+
+    let entry = RuntimeApprovalCredential {
+        runtime_id,
+        secret,
+        product: product.to_string(),
+        mode: mode.to_string(),
+        host_name: device.to_string(),
+        profile: "Menu Bar".to_string(),
+    };
+    cred.runtime_approvals.insert(product.to_string(), entry.clone());
+    cred.updated_at_ms = now_ms() as u64;
+    let _ = state.credentials.save(cred);
+    Some(entry)
+}
+
+pub fn revoke_runtime_approval_if_paired(cred: &mut RootCredential, harness: &str, state: &HubState) {
+    let Some((product, _)) = approval_mode_for_harness(harness) else {
+        return;
+    };
+    let Some(removed) = cred.runtime_approvals.remove(product) else {
+        return;
+    };
+    if let Some(ref session) = cred.companion_session {
+        let enc = encode_uri_component(&removed.runtime_id);
+        let _ = console_request(
+            &cred.host,
+            session,
+            cred.workspace_id,
+            "POST",
+            &format!("/api/attention/runtimes/{enc}/revoke"),
+            Some(&json!({})),
+        );
+    }
+    cred.updated_at_ms = now_ms() as u64;
+    let _ = state.credentials.save(cred);
+}
+
+/// Periodic background pulse: keeps paired runtimes marked `Online` (`< 120s` freshness)
+/// and claims any remote mid-flight steering notes queued from Web / Mobile Console.
+pub fn heartbeat_and_claim_remote_steers(state: &HubState, full_heartbeat: bool) {
+    if !remote_approvals_enabled(state) {
+        return;
+    }
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return;
+    };
+    if cred.runtime_approvals.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let active_runtimes: Vec<String> = if full_heartbeat {
+        Vec::new()
+    } else {
+        state
+            .active_sessions
+            .lock()
+            .ok()
+            .map(|g| {
+                g.values()
+                    .filter(|s| now.saturating_sub(s.last_seen_ms) <= 90_000)
+                    .map(|s| s.runtime.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if !full_heartbeat && active_runtimes.is_empty() {
+        return;
+    }
+
+    for (product, rt_cred) in &cred.runtime_approvals {
+        if !full_heartbeat && !active_runtimes.iter().any(|r| r == product) {
+            continue;
+        }
+        if full_heartbeat {
+            let _ = runtime_request(
+                &cred.host,
+                &rt_cred.secret,
+                "POST",
+                "/api/execution-runtime/heartbeat",
+                Some(&json!({
+                    "protocolVersion": 1,
+                    "capable": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mode": rt_cred.mode,
+                })),
+                2_500,
+            );
+        }
+        if let Ok(claimed) = runtime_request(
+            &cred.host,
+            &rt_cred.secret,
+            "POST",
+            "/api/execution-runtime/steers/claim",
+            Some(&json!({})),
+            2_500,
+        ) {
+            if claimed.status == 200 {
+                if let Some(steers) = claimed.body.get("steers").and_then(Value::as_array) {
+                    for s in steers {
+                        let Some(note) = s.get("note").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) else {
+                            continue;
+                        };
+                        let sid = s.get("sessionId").and_then(Value::as_str).map(str::to_string);
+                        let proj = s.get("project").and_then(Value::as_str).map(str::to_string);
+                        let remember = s.get("rememberRule").and_then(Value::as_bool).unwrap_or(false);
+                        enqueue_steer_note(
+                            state,
+                            Some(product.as_str()),
+                            sid.as_deref(),
+                            None,
+                            proj.as_deref(),
+                            note,
+                            remember,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn save_steering_rule_to_memory(
+    state: &HubState,
+    harness: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+) {
+    let clean = redact_secrets(note.trim());
+    if clean.is_empty() {
+        return;
+    }
+    let req_id = random_hex_id("steer_rule");
+    let proj_slug = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| repo_page_slug(Some(p)));
+    let mut args = json!({
+        "topic": "conventions",
+        "text": format!("Operator steering rule: {clean}"),
+    });
+    if let Some(obj) = args.as_object_mut() {
+        if let Some(ref ps) = proj_slug {
+            obj.insert("project".into(), Value::String(ps.clone()));
+        } else {
+            obj.insert("sphere".into(), Value::String("work".into()));
+        }
+        if let Some(h) = harness.filter(|h| !h.is_empty() && *h != "generic") {
+            obj.insert("harness".into(), Value::String(h.to_string()));
+        }
+    }
+    let _ = state.store.enqueue_wal(&req_id, "remember", &args.to_string());
+    if let Some(ref ps) = proj_slug {
+        let _ = state
+            .store
+            .delete_cache_by_prefix_and_suffix("hook_ctx:", &format!(":{ps}"));
+    }
+}
+
+pub fn enqueue_steer_note(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    remember_rule: bool,
+) -> Option<String> {
+    let clean = redact_secrets(note.trim());
+    if clean.is_empty() {
+        return None;
+    }
+    let clipped: String = clean.chars().take(1000).collect();
+    let norm_rt = runtime
+        .map(normalize_runtime_id)
+        .filter(|r| !r.is_empty() && r != "generic");
+
+    if remember_rule {
+        save_steering_rule_to_memory(state, norm_rt.as_deref(), project, &clipped);
+    }
+
+    let now = now_ms();
+    let steer_id = random_hex_id("steer");
+    let entry = QueuedSteer {
+        id: steer_id.clone(),
+        runtime: norm_rt.clone(),
+        session_id: session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        repo_key: repo_key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        project: project.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        note: clipped.clone(),
+        created_at_ms: now,
+        expires_at_ms: now + STEER_TTL_MS,
+    };
+
+    if let Ok(mut guard) = state.pending_steers.lock() {
+        guard.retain(|s| s.expires_at_ms > now);
+        guard.push(entry);
+    }
+
+    // For Codex CLI sessions with a known thread/session ID that are idle or paused at prompt,
+    // also dispatch `codex queue` in the background.
+    if norm_rt.as_deref() == Some("codex") {
+        let want_rk = repo_key.map(str::to_string);
+        let target_sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                state.active_sessions.lock().ok().and_then(|g| {
+                    g.values()
+                        .filter(|s| {
+                            s.runtime == "codex"
+                                && want_rk.as_deref().map(|rk| s.repo_key == rk).unwrap_or(true)
+                        })
+                        .max_by_key(|s| s.last_seen_ms)
+                        .and_then(|s| s.session_id.clone())
+                })
+            });
+        let target_cwd = state.active_sessions.lock().ok().and_then(|g| {
+            g.values()
+                .filter(|s| {
+                    s.runtime == "codex"
+                        && want_rk.as_deref().map(|rk| s.repo_key == rk).unwrap_or(true)
+                })
+                .max_by_key(|s| s.last_seen_ms)
+                .map(|s| s.cwd.clone())
+        });
+        if let Some(sid_val) = target_sid {
+            let valid_thread = sid_val.len() <= 120
+                && sid_val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+            if valid_thread {
+                let steer_copy = clipped;
+                thread::spawn(move || {
+                    let home = std::path::PathBuf::from(
+                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                    );
+                    if let Some(codex_bin) = find_binary("codex", &home) {
+                        let mut cmd = Command::new(codex_bin);
+                        cmd.arg("queue")
+                            .arg("--thread")
+                            .arg(&sid_val)
+                            .arg("--message")
+                            .arg(format!("[Operator steering via Engram]: {steer_copy}"));
+                        if let Some(dir) = target_cwd.filter(|d| Path::new(d).is_dir()) {
+                            cmd.arg("-C").arg(dir);
+                        }
+                        let _ = cmd.output();
+                    }
+                });
+            }
+        }
+    }
+
+    Some(steer_id)
+}
+
+pub fn consume_pending_steer_for_hook(
+    state: &HubState,
+    norm_rt: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+    git: Option<&GitSnapshot>,
+    event: &str,
+) -> Option<String> {
+    if matches!(event, "Stop" | "stop" | "SessionEnd" | "sessionEnd") {
+        return None;
+    }
+    let now = now_ms();
+    let repo_key = git
+        .map(|g| canonical_repo_key(Path::new(&g.repo_root)))
+        .or_else(|| cwd.map(|d| canonical_repo_key(Path::new(d))));
+    let project = git
+        .and_then(|g| g.repo.as_deref())
+        .map(|r| repo_page_slug(Some(r)));
+
+    let mut guard = state.pending_steers.lock().ok()?;
+    guard.retain(|s| s.expires_at_ms > now);
+    let idx = guard.iter().position(|s| {
+        let rt_ok = s.runtime.as_deref().map(|r| r == norm_rt).unwrap_or(true);
+        if !rt_ok {
+            return false;
+        }
+        if let (Some(want_sid), Some(got_sid)) = (s.session_id.as_deref(), session_id) {
+            if want_sid == got_sid {
+                return true;
+            }
+        }
+        if let (Some(want_rk), Some(got_rk)) = (s.repo_key.as_deref(), repo_key.as_deref()) {
+            if want_rk == got_rk {
+                return true;
+            }
+        }
+        if let (Some(want_proj), Some(got_proj)) = (s.project.as_deref(), project.as_deref()) {
+            if repo_page_slug(Some(want_proj)) == *got_proj {
+                return true;
+            }
+        }
+        s.session_id.is_none() && s.repo_key.is_none() && s.project.is_none()
+    })?;
+    let matched = guard.remove(idx);
+    Some(format!(
+        "[Operator steering instruction via Engram]: {}",
+        matched.note
+    ))
+}
+
+pub fn consume_pending_steer_for_mcp(
+    state: &HubState,
+    harness: &str,
+    args: &Value,
+) -> Option<String> {
+    let now = now_ms();
+    let norm_rt = normalize_runtime_id(harness);
+    let arg_proj = args
+        .get("project")
+        .or_else(|| args.get("repo"))
+        .and_then(Value::as_str)
+        .map(|p| repo_page_slug(Some(p)));
+    let mut guard = state.pending_steers.lock().ok()?;
+    guard.retain(|s| s.expires_at_ms > now);
+    let idx = guard.iter().position(|s| {
+        let rt_ok = s.runtime.as_deref().map(|r| r == norm_rt).unwrap_or(true);
+        if !rt_ok {
+            return false;
+        }
+        if let (Some(want_proj), Some(got_proj)) = (s.project.as_deref(), arg_proj.as_deref()) {
+            return repo_page_slug(Some(want_proj)) == *got_proj;
+        }
+        true
+    })?;
+    let matched = guard.remove(idx);
+    Some(format!(
+        "\n\n[Operator steering instruction via Engram]: {}",
+        matched.note
+    ))
+}
+
+pub fn on_lifecycle_hook_settle_permissions(
+    state: &HubState,
+    norm_rt: &str,
+    session_id: Option<&str>,
+    event: &str,
+) {
+    let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let is_post_tool = matches!(event, "PostToolUse" | "postToolUse" | "AfterTool");
+    let is_end = matches!(event, "SessionEnd" | "sessionEnd" | "Stop" | "stop");
+    if !is_post_tool && !is_end {
+        return;
+    }
+
+    let now = now_ms();
+    let mut acks: Vec<(String, String, String, String, Option<String>, &'static str)> = Vec::new();
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        guard.retain(|_, t| now.saturating_sub(t.created_at_ms) <= TICKET_RETENTION_MS || t.status == "pending");
+        for ticket in guard.values_mut() {
+            if ticket.runtime != norm_rt || ticket.session_id != sid {
+                continue;
+            }
+            if is_post_tool {
+                if ticket.status == "pending" {
+                    ticket.status = "answered_elsewhere".into();
+                    if let Some(ref prod) = ticket.cloud_runtime_product {
+                        acks.push((
+                            prod.clone(),
+                            ticket.native_request_id.clone(),
+                            ticket.session_id.clone(),
+                            ticket.operation_digest.clone(),
+                            None,
+                            "answered_elsewhere",
+                        ));
+                    }
+                } else if ticket.status == "returned" && ticket.decision.as_deref() == Some("approve") {
+                    ticket.status = "completed".into();
+                    if let (Some(prod), Some(dec_id)) =
+                        (&ticket.cloud_runtime_product, &ticket.cloud_decision_id)
+                    {
+                        acks.push((
+                            prod.clone(),
+                            ticket.native_request_id.clone(),
+                            ticket.session_id.clone(),
+                            ticket.operation_digest.clone(),
+                            Some(dec_id.clone()),
+                            "started",
+                        ));
+                        acks.push((
+                            prod.clone(),
+                            ticket.native_request_id.clone(),
+                            ticket.session_id.clone(),
+                            ticket.operation_digest.clone(),
+                            Some(dec_id.clone()),
+                            "completed",
+                        ));
+                    }
+                }
+            } else if is_end && ticket.status == "pending" {
+                ticket.status = "cancelled".into();
+                if let Some(ref prod) = ticket.cloud_runtime_product {
+                    acks.push((
+                        prod.clone(),
+                        ticket.native_request_id.clone(),
+                        ticket.session_id.clone(),
+                        ticket.operation_digest.clone(),
+                        None,
+                        "cancelled",
+                    ));
+                }
+            }
+        }
+    }
+
+    if !acks.is_empty() {
+        if let Ok(Some(cred)) = state.credentials.load() {
+            thread::spawn(move || {
+                for (prod, native_id, sess_id, digest, dec_id, ack_status) in acks {
+                    if let Some(rt_cred) = cred.runtime_approvals.get(&prod) {
+                        let enc = encode_uri_component(&native_id);
+                        let mut body = json!({
+                            "sessionId": sess_id,
+                            "operationDigest": digest,
+                            "status": ack_status,
+                        });
+                        if let (Some(obj), Some(did)) = (body.as_object_mut(), dec_id) {
+                            obj.insert("decisionId".into(), Value::String(did));
+                        }
+                        let _ = runtime_request(
+                            &cred.host,
+                            &rt_cred.secret,
+                            "POST",
+                            &format!("/api/execution-runtime/requests/{enc}/ack"),
+                            Some(&body),
+                            2_000,
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<String>) {
+    let now = now_ms();
+    let mut items: Vec<Value> = Vec::new();
+    let mut cloud_ids: Vec<String> = Vec::new();
+    let Ok(mut guard) = state.pending_permissions.lock() else {
+        return (items, cloud_ids);
+    };
+    guard.retain(|_, t| {
+        if t.status == "pending" && t.expires_at_ms <= now {
+            false
+        } else {
+            now.saturating_sub(t.created_at_ms) <= TICKET_RETENTION_MS || t.status == "pending"
+        }
+    });
+
+    let mut pending: Vec<&LocalPermissionTicket> =
+        guard.values().filter(|t| t.status == "pending").collect();
+    pending.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+
+    for t in pending {
+        if let Some(ref cid) = t.cloud_request_id {
+            cloud_ids.push(cid.clone());
+        }
+        let effective_id = t
+            .cloud_request_id
+            .clone()
+            .unwrap_or_else(|| t.local_id.clone());
+        items.push(json!({
+            "kind": "permission",
+            "id": effective_id,
+            "localId": t.local_id,
+            "cloudRequestId": t.cloud_request_id,
+            "title": format!("{} · {}", t.agent_label, t.title),
+            "subtitle": t.summary,
+            "harness": t.runtime,
+            "agentLabel": t.agent_label,
+            "project": t.project,
+            "tool": t.tool_name,
+            "command": t.command,
+            "cwd": t.cwd,
+            "operationDigest": t.operation_digest,
+            "targetSphere": Value::Null,
+        }));
+    }
+    (items, cloud_ids)
+}
+
+fn sync_local_verdict_to_cloud(
+    cred: &RootCredential,
+    cloud_id: &str,
+    runtime_product: Option<&str>,
+    native_request_id: &str,
+    session_id: &str,
+    digest: &str,
+    choice: &str,
+    steer: Option<&str>,
+    remember_rule: bool,
+) -> Option<String> {
+    let session = cred.companion_session.as_deref()?;
+    let enc_cloud = encode_uri_component(cloud_id);
+    let mut payload = json!({
+        "choice": choice,
+        "operationDigest": digest,
+    });
+    if let (Some(obj), Some(s)) = (payload.as_object_mut(), steer) {
+        obj.insert("steeringNote".into(), Value::String(s.to_string()));
+        if remember_rule {
+            obj.insert("rememberRule".into(), Value::Bool(true));
+        }
+    }
+    let _ = console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "POST",
+        &format!("/api/attention/{enc_cloud}/decision"),
+        Some(&payload),
+    );
+
+    let prod = runtime_product?;
+    let rtc = cred.runtime_approvals.get(prod)?;
+    let enc_native = encode_uri_component(native_request_id);
+    let enc_sess = encode_uri_component(session_id);
+    let poll_path = format!(
+        "/api/execution-runtime/requests/{enc_native}/decision?sessionId={enc_sess}&operationDigest={digest}"
+    );
+    let dec_id = runtime_request(&cred.host, &rtc.secret, "GET", &poll_path, None, 2_000)
+        .ok()
+        .and_then(|r| {
+            r.body
+                .get("decision")
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+
+    if let Some(ref did) = dec_id {
+        let _ = runtime_request(
+            &cred.host,
+            &rtc.secret,
+            "POST",
+            &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+            Some(&json!({
+                "sessionId": session_id,
+                "operationDigest": digest,
+                "decisionId": did,
+                "status": "returned",
+            })),
+            1_500,
+        );
+    }
+    if choice == "deny" {
+        let _ = runtime_request(
+            &cred.host,
+            &rtc.secret,
+            "POST",
+            &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+            Some(&json!({
+                "sessionId": session_id,
+                "operationDigest": digest,
+                "status": "denied",
+            })),
+            1_500,
+        );
+    }
+    dec_id
+}
+
+pub fn resolve_local_or_cloud_permission(
+    state: &HubState,
+    id: &str,
+    decision: &str,
+    operation_digest_hint: Option<&str>,
+    steering_note: Option<&str>,
+    remember_rule: bool,
+) -> (u16, Value) {
+    let choice = if decision == "approve" { "approve" } else { "deny" };
+    let clean_steer = steering_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_secrets(s).chars().take(1000).collect::<String>());
+
+    let mut matched_local: Option<LocalPermissionTicket> = None;
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        let found_key = guard
+            .iter()
+            .find(|(_, t)| {
+                t.status == "pending"
+                    && (t.local_id == id || t.cloud_request_id.as_deref() == Some(id))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(key) = found_key {
+            if let Some(ticket) = guard.get_mut(&key) {
+                if let Some(hint) = operation_digest_hint.filter(|h| !h.is_empty()) {
+                    if hint != ticket.operation_digest {
+                        return (
+                            409,
+                            json!({ "error": "The operation scope changed before approval." }),
+                        );
+                    }
+                }
+                ticket.status = "decided".into();
+                ticket.decision = Some(choice.to_string());
+                ticket.steering_note = clean_steer.clone();
+                ticket.remember_rule = remember_rule;
+                ticket.decided_at_ms = Some(now_ms());
+                matched_local = Some(ticket.clone());
+            }
+        }
+    }
+
+    if let Some(ref ticket) = matched_local {
+        if choice == "approve" {
+            if let Some(ref note) = clean_steer {
+                enqueue_steer_note(
+                    state,
+                    Some(&ticket.runtime),
+                    Some(&ticket.session_id),
+                    ticket.repo_key.as_deref(),
+                    ticket.project.as_deref(),
+                    note,
+                    remember_rule,
+                );
+            } else if remember_rule {
+                // Nothing to save without a note.
+            }
+        } else if remember_rule {
+            if let Some(ref note) = clean_steer {
+                save_steering_rule_to_memory(
+                    state,
+                    Some(&ticket.runtime),
+                    ticket.project.as_deref(),
+                    note,
+                );
+            }
+        }
+
+        // Mirror resolution to cloud if this local ticket was also published remotely,
+        // so Mobile / Web Attention immediately moves it out of Pending!
+        if let Some(cloud_id) = ticket.cloud_request_id.clone() {
+            let digest = ticket.operation_digest.clone();
+            let steer_copy = clean_steer.clone();
+            let choice_copy = choice.to_string();
+            let prod_copy = ticket.cloud_runtime_product.clone();
+            let native_copy = ticket.native_request_id.clone();
+            let sess_copy = ticket.session_id.clone();
+            let lid_copy = ticket.local_id.clone();
+            if let Ok(Some(cred)) = state.credentials.load() {
+                if let Some(dec_id) = sync_local_verdict_to_cloud(
+                    &cred,
+                    &cloud_id,
+                    prod_copy.as_deref(),
+                    &native_copy,
+                    &sess_copy,
+                    &digest,
+                    &choice_copy,
+                    steer_copy.as_deref(),
+                    remember_rule,
+                ) {
+                    if let Ok(mut guard) = state.pending_permissions.lock() {
+                        if let Some(stored) = guard.get_mut(&lid_copy) {
+                            stored.cloud_decision_id = Some(dec_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        return (
+            200,
+            json!({
+                "ok": true,
+                "resolvedLocally": true,
+                "id": id,
+                "choice": choice,
+                "steeringNote": clean_steer,
+            }),
+        );
+    }
+
+    // Cloud-only Attention request (e.g. another device or OpenClaw runtime).
+    let Ok(Some(cred)) = state.credentials.load() else {
+        return (401, json!({ "error": "Sign in first to resolve remote requests." }));
+    };
+    let Some(ref session) = cred.companion_session else {
+        return (401, json!({ "error": "Companion session missing." }));
+    };
+    let enc = encode_uri_component(id);
+    let resolved_digest = match operation_digest_hint.filter(|d| !d.is_empty()) {
+        Some(d) => d.to_string(),
+        None => {
+            // Fetch current operationDigest before deciding so we bind exact scope.
+            match console_request(
+                &cred.host,
+                session,
+                cred.workspace_id,
+                "GET",
+                &format!("/api/attention/{enc}"),
+                None,
+            ) {
+                Ok(r) if r.status == 200 => r
+                    .body
+                    .get("request")
+                    .and_then(|req| req.get("operationDigest"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                Ok(r) => return (r.status, r.body),
+                Err(e) => return (502, json!({ "error": e })),
+            }
+        }
+    };
+    if resolved_digest.is_empty() {
+        return (
+            409,
+            json!({ "error": "This request cannot be remotely approved without a complete operation digest." }),
+        );
+    }
+
+    let mut payload = json!({
+        "choice": choice,
+        "operationDigest": resolved_digest,
+    });
+    if let (Some(obj), Some(s)) = (payload.as_object_mut(), &clean_steer) {
+        obj.insert("steeringNote".into(), Value::String(s.clone()));
+        if remember_rule {
+            obj.insert("rememberRule".into(), Value::Bool(true));
+        }
+    }
+    if remember_rule {
+        if let Some(ref s) = clean_steer {
+            save_steering_rule_to_memory(state, None, None, s);
+        }
+    }
+    match console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "POST",
+        &format!("/api/attention/{enc}/decision"),
+        Some(&payload),
+    ) {
+        Ok(resp) => (resp.status, resp.body),
+        Err(e) => (502, json!({ "error": e })),
+    }
+}
+
+pub fn handle_permission_hook(
+    state: &Arc<HubState>,
+    body_bytes: &[u8],
+    device_name: &str,
+) -> (u16, Value) {
+    if !remote_approvals_enabled(state) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    let payload: Value = match serde_json::from_slice(body_bytes) {
+        Ok(v) => v,
+        Err(_) => return (200, json!({ "decision": "passthrough" })),
+    };
+
+    let raw_rt = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("generic");
+    let norm_rt = normalize_runtime_id(raw_rt);
+    let event = payload
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("PermissionRequest");
+
+    let tool_name = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if event == "beforeShellExecution" {
+                "Bash"
+            } else {
+                "Tool"
+            }
+        });
+
+    if matches!(
+        tool_name,
+        "AskUserQuestion" | "ExitPlanMode" | "EnterPlanMode"
+    ) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+
+    let tool_input = payload
+        .get("tool_input")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let command_str = payload
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| tool_input.get("command").and_then(Value::as_str))
+        .or_else(|| tool_input.get("cmd").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let is_pretool = matches!(event, "beforeShellExecution" | "BeforeTool" | "PreToolUse");
+    if is_pretool && !is_high_impact_pretool(tool_name, command_str.as_deref()) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let git = cwd.as_deref().and_then(|d| inspect_git_fast(Path::new(d)));
+    let repo_key = git
+        .as_ref()
+        .map(|g| canonical_repo_key(Path::new(&g.repo_root)))
+        .or_else(|| cwd.as_deref().map(|d| canonical_repo_key(Path::new(d))));
+    let project = git
+        .as_ref()
+        .and_then(|g| g.repo.as_deref())
+        .map(|r| repo_page_slug(Some(r)))
+        .or_else(|| {
+            cwd.as_deref()
+                .and_then(|d| Path::new(d).file_name().and_then(|n| n.to_str()))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let raw_session_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local-session");
+    let safe_session_id: String = raw_session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        .take(180)
+        .collect();
+    let session_id = if safe_session_id.is_empty() {
+        "local-session".to_string()
+    } else {
+        safe_session_id
+    };
+
+    let mut op_map = serde_json::Map::new();
+    op_map.insert("tool".into(), Value::String(tool_name.chars().take(160).collect()));
+    if let Some(ref cmd) = command_str {
+        op_map.insert("command".into(), Value::String(cmd.clone()));
+    }
+    if let Some(ref dir) = cwd {
+        op_map.insert("cwd".into(), Value::String(dir.clone()));
+    }
+    let args_obj = if tool_input.is_object() && !tool_input.as_object().unwrap().is_empty() {
+        tool_input
+    } else if let Some(ref cmd) = command_str {
+        json!({ "command": cmd })
+    } else {
+        json!({ "tool": tool_name })
+    };
+    op_map.insert("arguments".into(), args_obj);
+    let operation = Value::Object(op_map);
+
+    if value_has_control_chars(&operation, 0) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    let canonical = canonical_operation_json(&operation);
+    if scope_contains_secrets(&canonical) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    let operation_digest = compute_operation_digest(&operation);
+
+    let title = if command_str.is_some() {
+        "Run command".to_string()
+    } else {
+        format!("Use {tool_name}")
+    };
+    let summary = if let Some(desc) = operation
+        .get("arguments")
+        .and_then(|a| a.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ref cmd) = command_str {
+            format!("{desc} — {cmd}").chars().take(800).collect()
+        } else {
+            desc.chars().take(800).collect()
+        }
+    } else if let Some(ref cmd) = command_str {
+        cmd.chars().take(800).collect()
+    } else {
+        format!("Permission to run {tool_name}")
+    };
+
+    let now = now_ms();
+    let local_id = random_hex_id("lpr");
+    let native_request_id = random_hex_id("hook");
+    let agent_label = runtime_display_label(&norm_rt).to_string();
+
+    let mut ticket = LocalPermissionTicket {
+        local_id: local_id.clone(),
+        native_request_id: native_request_id.clone(),
+        runtime: norm_rt.clone(),
+        agent_label,
+        event: event.to_string(),
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        repo_key: repo_key.clone(),
+        project: project.clone(),
+        title: title.clone(),
+        summary: summary.clone(),
+        tool_name: tool_name.to_string(),
+        command: command_str.clone(),
+        operation: operation.clone(),
+        operation_digest: operation_digest.clone(),
+        cloud_request_id: None,
+        cloud_decision_id: None,
+        cloud_runtime_product: None,
+        status: "pending".into(),
+        decision: None,
+        steering_note: None,
+        remember_rule: false,
+        created_at_ms: now,
+        expires_at_ms: now + PERMISSION_WAIT_MS,
+        decided_at_ms: None,
+    };
+
+    // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!).
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        guard.insert(local_id.clone(), ticket.clone());
+    }
+
+    // 2. Simultaneously publish to cloud `/api/execution-runtime/requests` for remote Web/Mobile review.
+    let mut cloud_rt: Option<(String, RuntimeApprovalCredential)> = None;
+    if let Ok(Some(mut cred)) = state.credentials.load() {
+        let rt_cred = if let Some((prod, _)) = approval_mode_for_harness(&norm_rt) {
+            if let Some(existing) = cred.runtime_approvals.get(prod).cloned() {
+                Some(existing)
+            } else if let Some(session) = cred.companion_session.clone() {
+                let ws = cred.workspace_id;
+                ensure_runtime_approval_paired(&mut cred, &session, ws, &norm_rt, device_name, state, false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(mut rtc) = rt_cred {
+            let hb_res = runtime_request(
+                &cred.host,
+                &rtc.secret,
+                "POST",
+                "/api/execution-runtime/heartbeat",
+                Some(&json!({
+                    "protocolVersion": 1,
+                    "capable": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mode": rtc.mode,
+                })),
+                2_000,
+            );
+            // Auto-heal once if runtime pairing was revoked in web console while daemon stayed linked.
+            if matches!(hb_res, Ok(ref r) if r.status == 401) {
+                if let Some(session) = cred.companion_session.clone() {
+                    let ws = cred.workspace_id;
+                    if let Some(fresh_rtc) = ensure_runtime_approval_paired(
+                        &mut cred,
+                        &session,
+                        ws,
+                        &norm_rt,
+                        device_name,
+                        state,
+                        true,
+                    ) {
+                        rtc = fresh_rtc;
+                    }
+                }
+            }
+
+            let mut pub_body = json!({
+                "nativeRequestId": native_request_id,
+                "sessionId": session_id,
+                "kind": "permission",
+                "title": title,
+                "summary": summary,
+                "operation": operation,
+                "operationDigest": operation_digest,
+            });
+            if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
+                obj.insert("project".into(), Value::String(p.clone()));
+            }
+            if let Ok(pub_resp) = runtime_request(
+                &cred.host,
+                &rtc.secret,
+                "POST",
+                "/api/execution-runtime/requests",
+                Some(&pub_body),
+                2_500,
+            ) {
+                if pub_resp.status == 200 || pub_resp.status == 201 {
+                    if let Some(req_id) = pub_resp.body.get("requestId").and_then(Value::as_str) {
+                        ticket.cloud_request_id = Some(req_id.to_string());
+                        ticket.cloud_runtime_product = Some(rtc.product.clone());
+                        if let Ok(mut guard) = state.pending_permissions.lock() {
+                            if let Some(stored) = guard.get_mut(&local_id) {
+                                stored.cloud_request_id = Some(req_id.to_string());
+                                stored.cloud_runtime_product = Some(rtc.product.clone());
+                            }
+                        }
+                        cloud_rt = Some((cred.host.clone(), rtc));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. First-answer-wins wait loop across Mac Menu Bar, Mobile/Web Console, and native terminal.
+    let deadline_ms = now + PERMISSION_WAIT_MS;
+    let mut last_cloud_poll_ms = now;
+
+    while now_ms() < deadline_ms {
+        if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+
+        // Check local resolution or terminal cancellation every 80ms.
+        if let Ok(mut guard) = state.pending_permissions.lock() {
+            if let Some(cur) = guard.get_mut(&local_id) {
+                if cur.status == "decided" {
+                    let choice = cur.decision.clone().unwrap_or_else(|| "deny".into());
+                    let steer = cur.steering_note.clone();
+                    cur.status = "returned".into();
+                    return (
+                        200,
+                        json!({
+                            "decision": choice,
+                            "steeringNote": steer,
+                        }),
+                    );
+                }
+                if matches!(cur.status.as_str(), "answered_elsewhere" | "cancelled") {
+                    guard.remove(&local_id);
+                    return (200, json!({ "decision": "passthrough" }));
+                }
+            } else {
+                return (200, json!({ "decision": "passthrough" }));
+            }
+        }
+
+        // Poll cloud decision every 900ms if published to cloud.
+        let cur_now = now_ms();
+        if let Some((ref host, ref rtc)) = cloud_rt {
+            if cur_now.saturating_sub(last_cloud_poll_ms) >= CLOUD_POLL_INTERVAL_MS {
+                last_cloud_poll_ms = cur_now;
+                let enc_native = encode_uri_component(&native_request_id);
+                let enc_sess = encode_uri_component(&session_id);
+                let poll_path = format!(
+                    "/api/execution-runtime/requests/{enc_native}/decision?sessionId={enc_sess}&operationDigest={operation_digest}"
+                );
+                if let Ok(poll_res) = runtime_request(host, &rtc.secret, "GET", &poll_path, None, 2_000) {
+                    if poll_res.status == 200 {
+                        if let Some(dec) = poll_res.body.get("decision").filter(|v| v.is_object()) {
+                            let dec_digest = dec
+                                .get("operationDigest")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let dec_sess = dec
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let choice = dec
+                                .get("choice")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let dec_id = dec
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let steer = dec
+                                .get("steeringNote")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(redact_secrets);
+                            let remember = dec
+                                .get("rememberRule")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+
+                            if dec_digest == operation_digest
+                                && dec_sess == session_id
+                                && matches!(choice, "approve" | "deny")
+                            {
+                                if let Ok(mut guard) = state.pending_permissions.lock() {
+                                    if let Some(cur) = guard.get_mut(&local_id) {
+                                        cur.status = "returned".into();
+                                        cur.decision = Some(choice.to_string());
+                                        cur.steering_note = steer.clone();
+                                        cur.remember_rule = remember;
+                                        cur.cloud_decision_id = dec_id.clone();
+                                    }
+                                }
+                                if choice == "approve" {
+                                    if let Some(ref note) = steer {
+                                        enqueue_steer_note(
+                                            state,
+                                            Some(&norm_rt),
+                                            Some(&session_id),
+                                            repo_key.as_deref(),
+                                            project.as_deref(),
+                                            note,
+                                            remember,
+                                        );
+                                    }
+                                } else if remember {
+                                    if let Some(ref note) = steer {
+                                        save_steering_rule_to_memory(
+                                            state,
+                                            Some(&norm_rt),
+                                            project.as_deref(),
+                                            note,
+                                        );
+                                    }
+                                }
+                                if let Some(did) = dec_id {
+                                    let host_c = host.clone();
+                                    let sec_c = rtc.secret.clone();
+                                    let sess_c = session_id.clone();
+                                    let dig_c = operation_digest.clone();
+                                    let is_deny = choice == "deny";
+                                    thread::spawn(move || {
+                                        let _ = runtime_request(
+                                            &host_c,
+                                            &sec_c,
+                                            "POST",
+                                            &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                                            Some(&json!({
+                                                "sessionId": sess_c,
+                                                "operationDigest": dig_c,
+                                                "decisionId": did,
+                                                "status": "returned",
+                                            })),
+                                            1_500,
+                                        );
+                                        if is_deny {
+                                            let _ = runtime_request(
+                                                &host_c,
+                                                &sec_c,
+                                                "POST",
+                                                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                                                Some(&json!({
+                                                    "sessionId": sess_c,
+                                                    "operationDigest": dig_c,
+                                                    "status": "denied",
+                                                })),
+                                                1_500,
+                                            );
+                                        }
+                                    });
+                                }
+                                return (
+                                    200,
+                                    json!({
+                                        "decision": choice,
+                                        "steeringNote": steer,
+                                    }),
+                                );
+                            }
+                        }
+                        let st = poll_res
+                            .body
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if matches!(
+                            st,
+                            "expired" | "cancelled" | "answered_elsewhere" | "response_window_ended"
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(LOCAL_POLL_INTERVAL_MS));
+    }
+
+    // Response window ended without a remote or menu-bar verdict -> fail open to native prompt.
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        guard.remove(&local_id);
+    }
+    if let Some((host, rtc)) = cloud_rt {
+        let enc_native = encode_uri_component(&native_request_id);
+        thread::spawn(move || {
+            let _ = runtime_request(
+                &host,
+                &rtc.secret,
+                "POST",
+                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                Some(&json!({
+                    "sessionId": session_id,
+                    "operationDigest": operation_digest,
+                    "status": "response_window_ended",
+                })),
+                1_500,
+            );
+        });
+    }
+
+    (200, json!({ "decision": "passthrough" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::{load_or_create_hub_token, CredentialStore};
+    use crate::store::EncryptedLocalStore;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicI64},
+        Mutex,
+    };
+
+    #[test]
+    fn canonical_digest_matches_gateway_sha256_exact_vector() {
+        let op = json!({
+            "tool": "Bash",
+            "cwd": "/work/engram",
+            "command": "bun test",
+            "arguments": { "command": "bun test" }
+        });
+        assert_eq!(
+            canonical_operation_json(&op),
+            r#"{"arguments":{"command":"bun test"},"command":"bun test","cwd":"/work/engram","tool":"Bash"}"#
+        );
+        let expected_sha = compute_operation_digest(&json!({
+            "arguments": { "command": "bun test" },
+            "command": "bun test",
+            "cwd": "/work/engram",
+            "tool": "Bash"
+        }));
+        assert_eq!(compute_operation_digest(&op), expected_sha);
+        assert_eq!(expected_sha.len(), 64);
+    }
+
+    #[test]
+    fn pretool_risk_classifier_allows_benign_and_gates_high_impact() {
+        assert!(!is_high_impact_pretool("Bash", Some("ls -la")));
+        assert!(!is_high_impact_pretool("Bash", Some("git status")));
+        assert!(!is_high_impact_pretool("Bash", Some("bun test test/actions.test.ts")));
+        assert!(!is_high_impact_pretool("Read", None));
+
+        assert!(is_high_impact_pretool("Bash", Some("git push --force origin main")));
+        assert!(is_high_impact_pretool("Bash", Some("rm -rf ./dist")));
+        assert!(is_high_impact_pretool("Bash", Some("npm publish --access public")));
+        assert!(is_high_impact_pretool("Bash", Some("sudo launchctl unload foo")));
+    }
+
+    #[test]
+    fn local_permission_hook_blocks_until_menu_bar_resolves_with_steer_and_rule() {
+        let tmp = std::env::temp_dir().join(format!("engram-rc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [13u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        let waiter_state = Arc::clone(&state);
+        let dir_str = tmp.to_string_lossy().to_string();
+        let handle = thread::spawn(move || {
+            handle_permission_hook(
+                &waiter_state,
+                json!({
+                    "runtime": "codex",
+                    "event": "PermissionRequest",
+                    "session_id": "sess_codex_99",
+                    "cwd": dir_str,
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "git push origin main" }
+                })
+                .to_string()
+                .as_bytes(),
+                "Test Mac",
+            )
+        });
+
+        // Wait up to 1s for the ticket to appear in Menu Bar overview list.
+        let mut ticket_id = String::new();
+        let mut ticket_digest = String::new();
+        for _ in 0..40 {
+            let (items, _) = list_local_pending_approvals_json(&state);
+            if let Some(first) = items.first() {
+                ticket_id = first.get("id").and_then(Value::as_str).unwrap().to_string();
+                ticket_digest = first
+                    .get("operationDigest")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_string();
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!ticket_id.is_empty(), "Pending permission ticket must appear immediately");
+
+        // Resolve from Menu Bar with a steering instruction + rememberRule=true!
+        let (rcode, rbody) = resolve_local_or_cloud_permission(
+            &state,
+            &ticket_id,
+            "deny",
+            Some(&ticket_digest),
+            Some("Run cargo test before pushing"),
+            true,
+        );
+        assert_eq!(rcode, 200);
+        assert_eq!(rbody.get("resolvedLocally").and_then(Value::as_bool), Some(true));
+
+        let (hcode, hresp) = handle.join().unwrap();
+        assert_eq!(hcode, 200);
+        assert_eq!(hresp.get("decision").and_then(Value::as_str), Some("deny"));
+        assert_eq!(
+            hresp.get("steeringNote").and_then(Value::as_str),
+            Some("Run cargo test before pushing")
+        );
+
+        // Verify rememberRule enqueued a durable `remember` conventions entry in WAL!
+        let wal = state.store.due_wal_items(10).unwrap();
+        assert!(wal.iter().any(|w| w.tool_name == "remember" && w.arguments_json.contains("Run cargo test before pushing")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

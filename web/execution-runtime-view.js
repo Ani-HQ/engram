@@ -2,7 +2,14 @@ import { h } from "./profile.js";
 import { evidenceList, identityMark, loadingState } from "./design-system.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 
-const products = { "claude-code": { label: "Claude Code", mode: "permission-hook" }, openclaw: { label: "OpenClaw", mode: "gateway-approval" }, codex: { label: "Codex", mode: "codex-permission-hook" } };
+const products = {
+  "claude-code": { label: "Claude Code", mode: "permission-hook" },
+  openclaw: { label: "OpenClaw", mode: "gateway-approval" },
+  codex: { label: "Codex", mode: "codex-permission-hook" },
+  cursor: { label: "Cursor", mode: "cursor-before-shell" },
+  "gemini-cli": { label: "Gemini CLI", mode: "gemini-before-tool" },
+  devin: { label: "Devin", mode: "devin-pre-tool" },
+};
 const button = (label, onclick, attrs = {}) => h("button", { type: "button", onclick, ...attrs }, label);
 const notice = (text, error = false) => h("p", { class: "ds-notice", role: error ? "alert" : "status", "data-tone": error ? "danger" : "neutral" }, text);
 export function runtimePairPayload(product, host, profile) {
@@ -18,23 +25,23 @@ export function runtimePairCommand(origin) {
 export function executionRuntimeView({ api, isCurrent = () => true, fail = () => {}, canPair = false, origin = location.origin }) {
   let disposed = false, request = 0, pairGeneration = 0, loading = false, pairing = false, expiryTimer, codeInput = null, loaded = false;
   const live = () => !disposed && isCurrent();
-  const secret = h("div", { class: "ds-heading-group" });
-  const feedback = h("div", {}), inventory = h("div", { class: "ds-heading-group" });
+  const secret = h("div", { class: "ds-stack" });
+  const feedback = h("div", {}), inventory = h("div", { class: "ds-stack" });
   const product = h("select", { required: true, "aria-label": "Agent to pair" }, Object.entries(products).map(([id, entry]) => h("option", { value: id }, entry.label)));
   const host = h("input", { required: true, maxlength: 120, autocomplete: "off", placeholder: "Lenovo", "aria-label": "Machine name" });
   const profile = h("input", { required: true, maxlength: 120, autocomplete: "off", placeholder: "Default", "aria-label": "Runtime profile" });
   const submit = h("button", { type: "submit", class: "primary" }, "Create pairing code");
   const refresh = button("Refresh runtimes", () => load(), { class: "small" });
-  const form = h("form", { class: "ds-heading-group", onsubmit: event => { event.preventDefault(); pair(); } },
+  const form = h("form", { class: "ds-stack", onsubmit: event => { event.preventDefault(); pair(); } },
     h("p", {}, "Pair a runtime you control. Only the person who creates its pairing can answer its requests in v1."),
-    h("label", { class: "field" }, "Agent", product), h("label", { class: "field" }, "Machine", host), h("label", { class: "field" }, "Runtime profile", profile),
-    h("p", { class: "field-hint" }, "Use a separate pairing for each machine and runtime profile. Codex requires a compatible local permission hook; pairing alone does not verify support."),
+    h("label", { class: "ds-field" }, "Agent", product), h("label", { class: "ds-field" }, "Machine", host), h("label", { class: "ds-field" }, "Runtime profile", profile),
+    h("p", { class: "field-hint" }, "On macOS, connecting agents in the Engram menu bar app pairs supported runtimes automatically. Use manual pairing here for Linux, remote VMs, or OpenClaw."),
     h("div", { class: "ds-toolbar" }, submit));
-  const details = h("details", { ontoggle: () => { if (details.open && !loaded && !loading) load(); if (!details.open) clearSecrets(); } },
+  const details = h("details", { class: "ds-disclosure-card", ontoggle: () => { if (details.open && !loaded && !loading) load(); if (!details.open) clearSecrets(); } },
     h("summary", {}, "Remote approval connections"),
-    h("div", { class: "ds-panel" }, h("div", { class: "ds-panel-body ds-heading-group" },
+    h("div", { class: "ds-disclosure-body" },
       h("p", {}, "Supported native adapters can send permission requests here. Other agents keep their native approval controls."),
-      feedback, inventory, h("div", { class: "ds-toolbar" }, refresh), canPair ? form : h("p", {}, "A signed-in workspace member must create the runtime pairing."), secret)));
+      feedback, inventory, h("div", { class: "ds-toolbar" }, refresh), canPair ? form : h("p", {}, "A signed-in workspace member must create the runtime pairing."), secret));
   function clearSecrets() { ++pairGeneration; clearTimeout(expiryTimer); if (codeInput) { codeInput.value = ""; codeInput.removeAttribute("value"); } codeInput = null; secret.replaceChildren(); }
   function pending(value) { pairing = value; submit.setAttribute("aria-disabled", String(value)); submit.setAttribute("aria-busy", String(value)); submit.textContent = value ? "Creating code…" : "Create pairing code"; }
   async function copy(value, node) {
@@ -86,12 +93,50 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       const result = await api.executionRuntimes();
       if (!live() || own !== request) return;
       const rows = result.runtimes || [];
-      inventory.replaceChildren(rows.length ? h("ul", { class: "ds-heading-group", "aria-label": "Remote approval connections" }, rows.map(runtime => {
+      inventory.replaceChildren(rows.length ? h("ul", { class: "ds-item-list", "aria-label": "Remote approval connections" }, rows.map(runtime => {
         const remove = button("Revoke connection", () => revoke(runtime, remove), { class: "small" });
-        return h("li", { class: "ds-panel" }, h("div", { class: "ds-panel-body ds-heading-group" },
-          h("div", { class: "ds-toolbar" }, identityMark(visualIcon(agentVisual(runtime.product)), { size: "sm" }), h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
+        const canSteer = runtime.canReview && runtime.status === "online" && typeof api.steerExecutionRuntime === "function";
+        const presence = runtime.status === "online" ? "recent" : runtime.status === "revoked" ? "reconnect" : "quiet";
+        const steerStatus = h("div", {});
+        const steerInput = canSteer ? h("input", { maxlength: 1000, autocomplete: "off", placeholder: "Tell this agent what to do next…", "aria-label": `Steering note for ${products[runtime.product]?.label || runtime.product} on ${runtime.host}` }) : null;
+        const steerRemember = canSteer ? h("input", { type: "checkbox" }) : null;
+        const steerSubmit = canSteer ? h("button", { type: "submit", class: "primary small" }, "Queue steering note") : null;
+        const steerForm = canSteer ? h("details", { class: "ds-disclosure-inline" },
+          h("summary", {}, "Steer live session"),
+          h("form", { class: "ds-stack", onsubmit: async event => {
+            event.preventDefault();
+            if (!live() || !steerInput || steerSubmit.getAttribute("aria-disabled") === "true") return;
+            const noteText = String(steerInput.value || "").trim();
+            if (!noteText) { steerStatus.replaceChildren(notice("Enter a steering instruction before sending.", true)); return; }
+            const rememberRule = Boolean(steerRemember?.checked);
+            steerSubmit.setAttribute("aria-disabled", "true"); steerSubmit.textContent = "Queueing…"; steerStatus.replaceChildren();
+            try {
+              await api.steerExecutionRuntime(runtime.id, { note: noteText, ...(rememberRule ? { rememberRule: true } : {}) });
+              if (rememberRule && typeof api.capture === "function") {
+                api.capture({ title: `${products[runtime.product]?.label || runtime.product} steering rule`, text: `Operator steering rule: ${noteText}` }).catch(() => null);
+              }
+              if (live()) {
+                steerInput.value = ""; if (steerRemember) steerRemember.checked = false;
+                steerStatus.replaceChildren(notice("Steering note queued for the next agent check-in. Queued delivery does not confirm execution."));
+              }
+            } catch (err) {
+              if (live()) { fail(err); steerStatus.replaceChildren(notice(err.message || "Could not queue the steering note.", true)); }
+            } finally {
+              if (live()) { steerSubmit.removeAttribute("aria-disabled"); steerSubmit.textContent = "Queue steering note"; }
+            }
+          } },
+            h("label", { class: "ds-field" }, "Steering instruction", steerInput),
+            h("label", { class: "ds-option" }, steerRemember, h("span", {}, h("strong", {}, "Save as workspace convention"), h("small", {}, "Also records this guidance in workspace memory for future sessions."))),
+            h("div", { class: "ds-toolbar" }, steerSubmit),
+            steerStatus)) : null;
+        return h("li", { class: "ds-item-card" },
+          h("div", { class: "ds-item-card-head" },
+            h("div", { class: "ds-item-card-title" },
+              identityMark(visualIcon(agentVisual(runtime.product)), { size: "sm", presence, label: `${products[runtime.product]?.label || runtime.product} (${runtime.status})` }),
+              h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
+            (runtime.canRevoke || runtime.canReview) && runtime.status !== "revoked" && remove),
           evidenceList([{ label: "Runtime profile", value: runtime.profile }, { label: "Approval channel", value: runtime.status === "online" ? "Reporting a live approval channel" : runtime.status === "revoked" ? "Revoked" : runtime.status === "quiet" ? "No recent approval contact" : "Waiting for adapter verification" }, { label: "Reviewer", value: runtime.reviewer || runtime.reviewerEmail || "Paired reviewer" }]),
-          (runtime.canRevoke || runtime.canReview) && runtime.status !== "revoked" && h("div", { class: "ds-toolbar" }, remove)));
+          steerForm);
       })) : notice("No remote approval connections paired yet."));
       loaded = true;
     } catch (error) { if (live() && own === request) { fail(error); if (!loaded) inventory.replaceChildren(notice("Remote approval connections could not be loaded. Try refreshing.", true)); else feedback.replaceChildren(notice("Could not refresh connections. The list shows the last confirmed result.", true)); } }

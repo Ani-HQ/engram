@@ -5,19 +5,28 @@ use std::sync::LazyLock;
 const MAX_SPHERES: usize = 16;
 
 static RE_SPHERE_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:all|work|personal|projects|(?:project|sphere):[a-z0-9][a-z0-9-]{0,31})$").unwrap()
+    Regex::new(r"^(?:all|work|personal|projects|clients|(?:project|client|sphere):[a-z0-9][a-z0-9-]{0,31})$").unwrap()
 });
 static RE_PERSONAL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:personal|private|home|journal|health|finance)(?:/|$)").unwrap()
 });
+static RE_CLIENT_NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^clients?/([a-z0-9][a-z0-9-]{0,31})(?:/|$)").unwrap()
+});
+static RE_CLIENT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^clients?(?:/|$)").unwrap()
+});
 static RE_WORK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:work|team|company|business|eng|ops|deploy|clients?)(?:/|$)").unwrap()
+    Regex::new(r"^(?:work|team|company|business|eng|ops|deploy)(?:/|$)").unwrap()
 });
 static RE_PROJECT_NAMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:projects?|repos?)/([a-z0-9][a-z0-9-]{0,31})(?:/|$)").unwrap()
 });
 static RE_PROJECT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:projects?|repos?)(?:/|$)").unwrap()
+});
+static RE_SPHERE_NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^spheres/([a-z0-9][a-z0-9-]{0,31})(?:/|$)").unwrap()
 });
 
 pub fn normalize_spheres<I, S>(input: I) -> Vec<String>
@@ -55,6 +64,12 @@ pub fn infer_sphere_for_slug(slug: &str) -> String {
     if RE_PERSONAL_PREFIX.is_match(lower) {
         return "personal".to_string();
     }
+    if let Some(caps) = RE_CLIENT_NAMED.captures(lower) {
+        return format!("client:{}", &caps[1]);
+    }
+    if RE_CLIENT_PREFIX.is_match(lower) {
+        return "clients".to_string();
+    }
     if RE_WORK_PREFIX.is_match(lower) {
         return "work".to_string();
     }
@@ -63,6 +78,9 @@ pub fn infer_sphere_for_slug(slug: &str) -> String {
     }
     if RE_PROJECT_PREFIX.is_match(lower) {
         return "projects".to_string();
+    }
+    if let Some(caps) = RE_SPHERE_NAMED.captures(lower) {
+        return format!("sphere:{}", &caps[1]);
     }
     "general".to_string()
 }
@@ -88,6 +106,14 @@ pub fn page_matches_spheres(
             if explicit.starts_with("project:") && granted.contains("projects") {
                 return true;
             }
+            if explicit.starts_with("client:") && granted.contains("clients") {
+                return true;
+            }
+            if let Some(rest) = explicit.strip_prefix("sphere:") {
+                if granted.contains(rest) {
+                    return true;
+                }
+            }
             return false;
         }
     }
@@ -102,6 +128,12 @@ pub fn page_matches_spheres(
                 return false;
             }
             if matches!(tag.as_str(), "work" | "business" | "sphere:work") && !granted.contains("work") {
+                return false;
+            }
+            if matches!(tag.as_str(), "clients" | "sphere:clients") && !granted.contains("clients") {
+                return false;
+            }
+            if tag.starts_with("client:") && !granted.contains("clients") && !granted.contains(&tag) {
                 return false;
             }
             if tag.starts_with("project:") && !granted.contains("projects") && !granted.contains(&tag) {
@@ -125,8 +157,13 @@ pub fn page_matches_spheres(
     match inferred.as_str() {
         "personal" => granted.contains("personal"),
         "work" => granted.contains("work"),
+        "clients" => granted.contains("clients"),
+        other if other.starts_with("client:") => granted.contains("clients") || granted.contains(other),
         "projects" => granted.contains("projects"),
         other if other.starts_with("project:") => granted.contains("projects") || granted.contains(other),
+        other if other.starts_with("sphere:") => {
+            granted.contains(other) || other.strip_prefix("sphere:").map_or(false, |rest| granted.contains(rest))
+        }
         _ => true,
     }
 }
@@ -148,12 +185,18 @@ mod tests {
         let work = vec!["work".to_string()];
         let personal = vec!["personal".to_string()];
         let alpha = vec!["project:alpha".to_string()];
+        let acme = vec!["client:acme".to_string()];
+        let clients = vec!["clients".to_string()];
         assert!(!page_matches_spheres(Some("personal/health"), None, None, &work));
         assert!(page_matches_spheres(Some("work/roadmap"), None, None, &work));
         assert!(!page_matches_spheres(Some("work/roadmap"), None, None, &personal));
         assert!(!page_matches_spheres(Some("notes/x"), Some(&["personal".into()]), None, &work));
         assert!(page_matches_spheres(Some("projects/alpha/spec"), None, None, &alpha));
         assert!(!page_matches_spheres(Some("projects/beta/spec"), None, None, &alpha));
+        assert!(page_matches_spheres(Some("clients/acme/pricing"), None, None, &acme));
+        assert!(!page_matches_spheres(Some("clients/globex/pricing"), None, None, &acme));
+        assert!(!page_matches_spheres(Some("clients/acme/pricing"), None, None, &work));
+        assert!(page_matches_spheres(Some("clients/acme/pricing"), None, None, &clients));
         assert!(write_requires_taint_scrutiny(&["personal".into(), "work".into()], "work"));
         assert!(!write_requires_taint_scrutiny(&["work".into()], "work"));
     }

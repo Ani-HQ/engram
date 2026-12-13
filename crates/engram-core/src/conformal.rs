@@ -119,7 +119,7 @@ fn score_text_logits(text: &str, topic: Option<&str>, explicit_sphere: Option<&s
         let lower = hint.trim().to_ascii_lowercase();
         if lower == "personal" {
             logits[0] += weight;
-        } else if lower == "work" {
+        } else if lower == "work" || lower == "clients" || lower.starts_with("client:") {
             logits[1] += weight;
         } else if lower == "projects" || lower.starts_with("project:") {
             logits[2] += weight;

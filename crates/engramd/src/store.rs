@@ -5,7 +5,7 @@ use aes_gcm::{
 use rand::RngCore;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,17 @@ pub struct StoreStats {
     pub cache_entries: i64,
     pub wal_pending: i64,
     pub wal_failed: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWorkspaceRecord {
+    pub path: String,
+    pub label: String,
+    pub display_path: String,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 /// Encrypted SQLite hot cache + durable offline write-ahead queue (ADR D9).
@@ -73,7 +84,14 @@ impl EncryptedLocalStore {
                created_at   INTEGER NOT NULL,
                next_retry   INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS wal_queue_due_idx ON wal_queue (status, next_retry ASC);",
+             CREATE INDEX IF NOT EXISTS wal_queue_due_idx ON wal_queue (status, next_retry ASC);
+             CREATE TABLE IF NOT EXISTS local_workspaces (
+               workspace_key TEXT PRIMARY KEY,
+               nonce         BLOB NOT NULL,
+               ciphertext    BLOB NOT NULL,
+               updated_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS local_workspaces_updated_idx ON local_workspaces (updated_at DESC);",
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -150,6 +168,25 @@ impl EncryptedLocalStore {
         String::from_utf8(plain).map(Some).map_err(|e| e.to_string())
     }
 
+    pub fn delete_cache(&self, cache_key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute("DELETE FROM hot_cache WHERE cache_key = ?1", params![cache_key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_cache_by_prefix_and_suffix(
+        &self,
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let pattern = format!("{prefix}%{suffix}");
+        conn.execute("DELETE FROM hot_cache WHERE cache_key LIKE ?1", params![pattern])
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(dead_code)]
     pub fn get_latest_for_repo(&self, repo: &str) -> Result<Option<String>, String> {
         let now = now_ms();
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
@@ -277,6 +314,129 @@ impl EncryptedLocalStore {
             wal_failed,
         })
     }
+
+    pub fn clear_cache(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute("DELETE FROM hot_cache WHERE cache_key NOT LIKE 'pref:%'", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_preference(&self, key: &str, value: &str) -> Result<(), String> {
+        let cache_key = format!("pref:{key}");
+        self.put_cache(&cache_key, None, value, 365 * 24 * 3600 * 1000)
+    }
+
+    pub fn get_preference(&self, key: &str) -> Option<String> {
+        self.get_cache(&format!("pref:{key}")).ok().flatten()
+    }
+
+    pub fn record_workspace(&self, path: &str, repo: Option<&str>, branch: Option<&str>) -> Result<(), String> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let path_str = canonical.to_string_lossy().to_string();
+        if path_str.trim().is_empty() {
+            return Ok(());
+        }
+        let label = canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        let display_path = compact_home_display(&canonical);
+        let now = now_ms();
+        let rec = LocalWorkspaceRecord {
+            path: path_str.clone(),
+            label,
+            display_path,
+            repo: repo.map(str::to_string),
+            branch: branch.map(str::to_string),
+            updated_at_ms: now,
+        };
+        let encoded = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        let (nonce, ciphertext) = self.encrypt(encoded.as_bytes())?;
+        let ws_key = workspace_key_hex(&path_str);
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO local_workspaces (workspace_key, nonce, ciphertext, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace_key) DO UPDATE SET
+               nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext,
+               updated_at = excluded.updated_at",
+            params![ws_key, &nonce[..], &ciphertext, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "DELETE FROM local_workspaces WHERE workspace_key IN (
+               SELECT workspace_key FROM local_workspaces ORDER BY updated_at DESC LIMIT -1 OFFSET 50
+             )",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_workspaces(&self, limit: usize) -> Result<Vec<LocalWorkspaceRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT nonce, ciphertext FROM local_workspaces
+                 ORDER BY updated_at DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for entry in rows {
+            let (nonce, ciphertext) = entry.map_err(|e| e.to_string())?;
+            if let Ok(plain) = self.decrypt(&nonce, &ciphertext) {
+                if let Ok(rec) = serde_json::from_slice::<LocalWorkspaceRecord>(&plain) {
+                    out.push(rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn workspace_key_hex(path: &str) -> String {
+    // Stable FNV-1a 128-bit digest split in two 64-bit lanes so no plaintext path
+    // appears anywhere in SQLite indices or primary keys.
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, b) in path.as_bytes().iter().enumerate() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (*b as u64).wrapping_add(idx as u64);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("ws_{h1:016x}{h2:016x}")
+}
+
+pub fn compact_home_display(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home));
+        if let Ok(stripped) = path.strip_prefix(&home_canon) {
+            let s = stripped.to_string_lossy();
+            return if s.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{s}")
+            };
+        }
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            let s = stripped.to_string_lossy();
+            return if s.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{s}")
+            };
+        }
+    }
+    path.to_string_lossy().to_string()
 }
 
 pub fn now_ms() -> i64 {
@@ -318,6 +478,22 @@ mod tests {
 
         store.mark_wal_sent(wal_id).unwrap();
         assert_eq!(store.stats().unwrap().wal_pending, 0);
+
+        // Verify local_workspaces stores repo path encrypted at rest with zero plaintext leaks.
+        store.record_workspace("/tmp/engram-secret-repo", Some("ani-hq/secret-repo"), Some("main")).unwrap();
+        let listed = store.list_workspaces(10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].repo.as_deref(), Some("ani-hq/secret-repo"));
+        let raw_bytes_after = std::fs::read(&path).unwrap();
+        let raw_lossy_after = String::from_utf8_lossy(&raw_bytes_after);
+        assert!(!raw_lossy_after.contains("engram-secret-repo"));
+        assert!(!raw_lossy_after.contains("ani-hq/secret-repo"));
+
+        // Verify preferences survive clear_cache.
+        store.set_preference("preferred_terminal", "ghostty").unwrap();
+        store.clear_cache().unwrap();
+        assert_eq!(store.get_preference("preferred_terminal").as_deref(), Some("ghostty"));
+
         let _ = std::fs::remove_file(&path);
     }
 }
