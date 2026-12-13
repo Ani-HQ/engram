@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "268d8d4",
+      "at": "2026-12-13T18:33:33Z",
+      "kind": "improved",
+      "title": "Live Antigravity IDE and `agy` CLI session discovery in the Mac menu bar",
+      "summary": "Surfaces running and recently active Antigravity IDE workspaces alongside terminal CLI sessions in the menu bar Live Agents strip without waiting for an MCP tool call."
+    },
+    {
       "sha": "08d88f5",
       "at": "2026-12-13T18:08:55Z",
       "kind": "new",
