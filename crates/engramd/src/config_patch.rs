@@ -135,6 +135,7 @@ fn hook_status_label(event: &str) -> &'static str {
         "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "AfterTool" => {
             "Engram: syncing task activity"
         }
+        "Notification" => "Engram: syncing agent alert",
         "Stop" | "AfterAgent" | "stop" => "Engram: checking handoffs & commits",
         "SessionEnd" | "sessionEnd" => "Engram: closing session record",
         _ => "Engram",
@@ -219,6 +220,7 @@ pub fn sync_harness_hooks(
                 "SessionStart",
                 "UserPromptSubmit",
                 "PermissionRequest",
+                "Notification",
                 "PostToolUse",
                 "PostToolUseFailure",
                 "Stop",
@@ -355,6 +357,8 @@ pub fn sync_harness_hooks(
                 });
                 if event == "SessionStart" {
                     json!({ "matcher": "startup|resume|compact|clear", "hooks": [handler] })
+                } else if event == "Notification" {
+                    json!({ "matcher": "elicitation_dialog|idle_prompt", "hooks": [handler] })
                 } else if matches!(
                     event,
                     "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"

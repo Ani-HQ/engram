@@ -267,6 +267,8 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     let harness: String?
     let agentLabel: String?
     let project: String?
+    let sessionId: String?
+    let repoKey: String?
     let tool: String?
     let command: String?
     let cwd: String?
@@ -274,6 +276,10 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
 
     var isPermission: Bool {
         kind == "permission" || kind == "attention"
+    }
+
+    var isQuestion: Bool {
+        kind == "question"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -285,6 +291,8 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case harness
         case agentLabel
         case project
+        case sessionId
+        case repoKey
         case tool
         case command
         case cwd
@@ -1326,11 +1334,21 @@ struct MenuBarPopoverView: View {
 
     private func approvalsSection(_ approvals: [ApprovalEntry]) -> some View {
         let hasPermission = approvals.contains { $0.isPermission }
+        let hasQuestion = approvals.contains { $0.isQuestion }
+        let headerTitle = if hasPermission && hasQuestion {
+            "REMOTE CONTROL · NEEDS ATTENTION (\(approvals.count))"
+        } else if hasPermission {
+            "REMOTE CONTROL · NEEDS APPROVAL (\(approvals.count))"
+        } else if hasQuestion {
+            "REMOTE CONTROL · AGENT QUESTION (\(approvals.count))"
+        } else {
+            "NEEDS APPROVAL (\(approvals.count))"
+        }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(hasPermission ? "REMOTE CONTROL · NEEDS APPROVAL (\(approvals.count))" : "NEEDS APPROVAL (\(approvals.count))")
+                Text(headerTitle)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.warning)
+                    .foregroundStyle(hasQuestion && !hasPermission ? Brand.accent : Brand.warning)
                 Spacer()
             }
 
@@ -1341,7 +1359,7 @@ struct MenuBarPopoverView: View {
                 let saveRule = controller.approvalSaveRules.contains(item.id)
 
                 VStack(alignment: .leading, spacing: 7) {
-                    if item.isPermission {
+                    if item.isPermission || item.isQuestion {
                         HStack(spacing: 5) {
                             Text(item.agentLabel ?? item.harness ?? "Agent")
                                 .font(.system(size: 10, weight: .semibold))
@@ -1355,7 +1373,11 @@ struct MenuBarPopoverView: View {
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Brand.muted)
                             }
-                            if let tool = item.tool, !tool.isEmpty {
+                            if item.isQuestion {
+                                Text("· Question")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.accent)
+                            } else if let tool = item.tool, !tool.isEmpty {
                                 Text("· \(tool)")
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Brand.muted)
@@ -1363,10 +1385,11 @@ struct MenuBarPopoverView: View {
                             Spacer()
                         }
 
-                        Text(item.command ?? item.subtitle)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        Text(item.isQuestion ? item.subtitle : (item.command ?? item.subtitle))
+                            .font(.system(size: 11, weight: .medium, design: item.isQuestion ? .default : .monospaced))
                             .foregroundStyle(Brand.ink)
-                            .lineLimit(3)
+                            .lineLimit(item.isQuestion ? 4 : 3)
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(7)
@@ -1382,10 +1405,10 @@ struct MenuBarPopoverView: View {
                             .lineLimit(2)
                     }
 
-                    if item.isPermission && steerOpen {
+                    if (item.isPermission || item.isQuestion) && steerOpen {
                         VStack(alignment: .leading, spacing: 5) {
                             TextField(
-                                "Tell agent what to do instead…",
+                                item.isQuestion ? "Queue a reply or steering note for next step…" : "Tell agent what to do instead…",
                                 text: Binding(
                                     get: { controller.approvalSteerNotes[item.id] ?? "" },
                                     set: { controller.approvalSteerNotes[item.id] = $0 }
@@ -1398,7 +1421,7 @@ struct MenuBarPopoverView: View {
                             .background(Brand.canvas)
                             .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.accent.opacity(0.4), lineWidth: 1))
                             .onSubmit {
-                                controller.resolveApproval(item, decision: "deny")
+                                controller.resolveApproval(item, decision: item.isQuestion ? "steer" : "deny")
                             }
 
                             Button {
@@ -1422,29 +1445,31 @@ struct MenuBarPopoverView: View {
                     }
 
                     HStack(spacing: 6) {
-                        Button(hasSteer ? "Approve + Note" : "Approve") {
-                            controller.resolveApproval(item, decision: "approve")
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        if item.isQuestion {
+                            if hasSteer {
+                                Button("Send steer") {
+                                    controller.resolveApproval(item, decision: "steer")
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Brand.accent)
+                                .foregroundStyle(Brand.accentInk)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            } else {
+                                Button("Open Attention") {
+                                    controller.openConsole(hash: "inbox")
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Brand.accent)
+                                .foregroundStyle(Brand.accentInk)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
 
-                        Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
-                            controller.resolveApproval(item, decision: item.isPermission ? "deny" : "reject")
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Brand.raised)
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-                        if item.isPermission {
                             Button {
                                 withAnimation(.easeOut(duration: 0.14)) {
                                     if steerOpen {
@@ -1468,6 +1493,66 @@ struct MenuBarPopoverView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
                             .buttonStyle(.plain)
+
+                            Button("Dismiss") {
+                                controller.resolveApproval(item, decision: "dismiss")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        } else {
+                            Button(hasSteer ? "Approve + Note" : "Approve") {
+                                controller.resolveApproval(item, decision: "approve")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
+                                controller.resolveApproval(item, decision: item.isPermission ? "deny" : "reject")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            if item.isPermission {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        if steerOpen {
+                                            controller.expandedSteerApprovalIds.remove(item.id)
+                                        } else {
+                                            controller.expandedSteerApprovalIds.insert(item.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.triangle.turn.up.right.diamond")
+                                            .font(.system(size: 9))
+                                        Text(steerOpen ? "Hide" : "Steer")
+                                            .font(.system(size: 10, weight: .medium))
+                                    }
+                                    .foregroundStyle(steerOpen ? Brand.accent : Brand.muted)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Brand.raised)
+                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
 
                         Spacer()
@@ -1478,7 +1563,7 @@ struct MenuBarPopoverView: View {
                 .background(Brand.surface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1)
+                        .strokeBorder((item.isQuestion ? Brand.accent : Brand.warning).opacity(0.35), lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }

@@ -15,10 +15,10 @@ use crate::handoff::{
 use crate::hub::HubState;
 use crate::keychain::RootCredential;
 use crate::remote_control::{
-    approval_mode_for_harness, enqueue_steer_note, ensure_runtime_approval_paired,
-    list_local_pending_approvals_json, reconcile_or_keep_cloud_attention_item,
-    remote_approvals_enabled, resolve_local_or_cloud_permission,
-    revoke_runtime_approval_if_paired,
+    approval_mode_for_harness, dismiss_local_or_cloud_question, enqueue_steer_note,
+    ensure_runtime_approval_paired, list_local_pending_approvals_json,
+    reconcile_or_keep_cloud_attention_item, remote_approvals_enabled,
+    resolve_local_or_cloud_permission, revoke_runtime_approval_if_paired,
 };
 use crate::store::now_ms;
 use engram_core::url_policy::validate_engram_endpoint;
@@ -474,8 +474,9 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                         if r.status == 200 {
                             if let Some(reqs) = r.body.get("requests").and_then(Value::as_array) {
                                 for req_item in reqs {
+                                    let req_kind = req_item.get("kind").and_then(Value::as_str).unwrap_or("permission");
                                     let can_decide = req_item.get("canDecide").and_then(Value::as_bool).unwrap_or(false);
-                                    if !can_decide {
+                                    if !can_decide && req_kind != "question" {
                                         continue;
                                     }
                                     if let Some(id) = req_item.get("id").and_then(Value::as_str) {
@@ -488,14 +489,17 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                             continue;
                                         }
                                         let op = req_item.get("operation");
+                                        let prod_raw = req_item.get("product").and_then(Value::as_str);
+                                        let prod_label = prod_raw.map(|p| runtime_display_label(&normalize_runtime_id(p)));
                                         approvals.push(json!({
-                                            "kind": "attention",
+                                            "kind": if req_kind == "question" { "question" } else { "attention" },
                                             "id": id,
-                                            "title": req_item.get("title").and_then(Value::as_str).unwrap_or("Runtime request"),
-                                            "subtitle": req_item.get("summary").and_then(Value::as_str).unwrap_or("Needs decision"),
-                                            "harness": req_item.get("product").and_then(Value::as_str),
-                                            "agentLabel": req_item.get("product").and_then(Value::as_str),
+                                            "title": req_item.get("title").and_then(Value::as_str).unwrap_or(if req_kind == "question" { "Agent question" } else { "Runtime request" }),
+                                            "subtitle": req_item.get("summary").and_then(Value::as_str).unwrap_or("Needs attention"),
+                                            "harness": prod_raw,
+                                            "agentLabel": prod_label,
                                             "project": req_item.get("project").and_then(Value::as_str),
+                                            "sessionId": req_item.get("sessionId").and_then(Value::as_str),
                                             "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
                                             "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
                                             "cwd": op.and_then(|o| o.get("cwd")).and_then(Value::as_str),
@@ -1119,8 +1123,17 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
     let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
     let id = body.get("id").and_then(Value::as_str).unwrap_or("");
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty() || !matches!(decision, "approve" | "reject" | "deny") {
+    if id.is_empty() || !matches!(decision, "approve" | "reject" | "deny" | "dismiss" | "steer") {
         return (400, json!({ "error": "Invalid approval decision." }));
+    }
+
+    if kind == "question" {
+        let steering_note = body.get("steeringNote").and_then(Value::as_str);
+        let remember_rule = body
+            .get("rememberRule")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return dismiss_local_or_cloud_question(state, id, steering_note, remember_rule);
     }
 
     if matches!(kind, "permission" | "attention") {

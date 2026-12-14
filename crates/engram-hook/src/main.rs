@@ -385,7 +385,60 @@ fn main() {
         .and_then(Value::as_str)
         .map(redact_secrets);
 
-    let daemon_payload = json!({
+    let notification_type = if event == "Notification" {
+        parsed
+            .get("notification_type")
+            .or_else(|| parsed.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>())
+    } else {
+        None
+    };
+    let notification_title = if event == "Notification" {
+        parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| redact_secrets(s).chars().take(160).collect::<String>())
+    } else {
+        None
+    };
+    let notification_message = if event == "Notification" {
+        parsed
+            .get("message")
+            .or_else(|| parsed.get("body"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| redact_secrets(s).chars().take(600).collect::<String>())
+    } else {
+        None
+    };
+    let last_assistant_message = if matches!(event, "Stop" | "stop" | "AfterAgent") {
+        parsed
+            .get("last_assistant_message")
+            .or_else(|| parsed.get("lastAssistantMessage"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                // Keep only the redacted trailing window needed to detect a direct closing question.
+                let chars: Vec<char> = s.chars().collect();
+                let tail: String = if chars.len() > 1400 {
+                    chars[chars.len() - 1400..].iter().collect()
+                } else {
+                    s.to_string()
+                };
+                redact_secrets(&tail)
+            })
+    } else {
+        None
+    };
+
+    let mut daemon_payload = json!({
         "runtime": runtime,
         "event": event,
         "session_id": extract_session_id(&parsed),
@@ -395,6 +448,20 @@ fn main() {
         "requestId": parsed.get("requestId").and_then(Value::as_str),
         "git": git,
     });
+    if let Some(obj) = daemon_payload.as_object_mut() {
+        if let Some(nt) = notification_type {
+            obj.insert("notification_type".into(), Value::String(nt));
+        }
+        if let Some(t) = notification_title {
+            obj.insert("title".into(), Value::String(t));
+        }
+        if let Some(m) = notification_message {
+            obj.insert("message".into(), Value::String(m));
+        }
+        if let Some(lam) = last_assistant_message {
+            obj.insert("last_assistant_message".into(), Value::String(lam));
+        }
+    }
 
     let timeout_ms = if is_startup_event(event) {
         SOCKET_TIMEOUT_STARTUP_MS

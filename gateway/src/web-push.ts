@@ -9,7 +9,7 @@ export interface VapidKeyBundle {
 }
 
 export interface PushNotificationPayload {
-  kind: "attention_permission" | "attention_test";
+  kind: "attention_permission" | "attention_question" | "attention_test";
   requestId?: string;
   title: string;
   body: string;

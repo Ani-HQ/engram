@@ -20,17 +20,24 @@ use std::thread;
 use std::time::Duration;
 
 const PERMISSION_WAIT_MS: i64 = 85_000;
+const QUESTION_TTL_MS: i64 = 30 * 60 * 1000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
 const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
 const TICKET_RETENTION_MS: i64 = 60 * 60 * 1000;
 
+fn default_ticket_kind() -> String {
+    "permission".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPermissionTicket {
     pub local_id: String,
     pub native_request_id: String,
+    #[serde(default = "default_ticket_kind")]
+    pub kind: String,
     pub runtime: String,
     pub agent_label: String,
     pub event: String,
@@ -994,7 +1001,7 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             .clone()
             .unwrap_or_else(|| t.local_id.clone());
         items.push(json!({
-            "kind": "permission",
+            "kind": t.kind,
             "id": effective_id,
             "localId": t.local_id,
             "cloudRequestId": t.cloud_request_id,
@@ -1003,6 +1010,8 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             "harness": t.runtime,
             "agentLabel": t.agent_label,
             "project": t.project,
+            "sessionId": t.session_id,
+            "repoKey": t.repo_key,
             "tool": t.tool_name,
             "command": t.command,
             "cwd": t.cwd,
@@ -1350,6 +1359,606 @@ pub fn resolve_local_or_cloud_permission(
     }
 }
 
+pub fn sanitize_question_text(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_secrets(raw);
+    let mut cleaned = String::with_capacity(redacted.len().min(max_chars));
+    let mut prev_newline = false;
+    for ch in redacted.chars() {
+        if cleaned.chars().count() >= max_chars {
+            break;
+        }
+        match ch {
+            '\r' => {}
+            '\n' => {
+                if !prev_newline && !cleaned.is_empty() {
+                    cleaned.push('\n');
+                    prev_newline = true;
+                }
+            }
+            '\t' => {
+                cleaned.push(' ');
+                prev_newline = false;
+            }
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {}
+            c => {
+                cleaned.push(c);
+                prev_newline = false;
+            }
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Vec<String>) {
+    let mut title = "Agent question".to_string();
+    let mut question_lines: Vec<String> = Vec::new();
+    let mut options: Vec<String> = Vec::new();
+
+    if let Some(questions) = tool_input.get("questions").and_then(Value::as_array) {
+        if let Some(first) = questions.first() {
+            if let Some(h) = first
+                .get("header")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                title = sanitize_question_text(h, 80);
+            }
+            if let Some(q) = first
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                question_lines.push(sanitize_question_text(q, 520));
+            }
+            if let Some(opts) = first.get("options").and_then(Value::as_array) {
+                for opt in opts.iter().take(6) {
+                    if let Some(lbl) = opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .or_else(|| opt.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        options.push(sanitize_question_text(lbl, 80));
+                    }
+                }
+            }
+            if questions.len() > 1 {
+                question_lines.push(format!("(+{} more questions)", questions.len() - 1));
+            }
+        }
+    }
+
+    if question_lines.is_empty() {
+        for key in ["question", "prompt", "message", "text"] {
+            if let Some(q) = tool_input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                question_lines.push(sanitize_question_text(q, 520));
+                break;
+            }
+        }
+    }
+
+    if !options.is_empty() {
+        question_lines.push(format!("Options: {}", options.join(" · ")));
+    }
+
+    let summary = if question_lines.is_empty() {
+        "Waiting for your answer in the native agent.".to_string()
+    } else {
+        sanitize_question_text(&question_lines.join("\n"), 700)
+    };
+    (title, summary, options)
+}
+
+fn line_has_real_question_mark(line: &str) -> bool {
+    let mut non_url_tokens: Vec<&str> = Vec::new();
+    for tok in line.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.contains("://")
+            || (tok.contains('?') && tok.contains('='))
+        {
+            continue;
+        }
+        non_url_tokens.push(tok);
+    }
+    let joined = non_url_tokens.join(" ");
+    let Some(pos) = joined.rfind('?') else {
+        return false;
+    };
+    let before = &joined[..pos];
+    let alnum_count = before.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum_count < 8 {
+        return false;
+    }
+    if joined.contains("? :") || joined.contains("?:") || joined.contains("??") {
+        return false;
+    }
+    true
+}
+
+fn is_option_like_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_digit() && (bytes[1] == b'.' || bytes[1] == b')') {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && (bytes[1] == b')' || bytes[1] == b'.')
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("(y/n") || lower.starts_with("option ")
+}
+
+/// Extracts a genuine closing question (plus optional trailing numbered/bulleted choices)
+/// from an agent's final turn message on `Stop` / `AfterAgent`. Returns `None` for normal
+/// declarative completion summaries, URLs, or code blocks.
+pub fn extract_direct_question_from_stop(last_msg: &str) -> Option<String> {
+    if last_msg.trim().is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw_line in last_msg.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().all(|c| matches!(c, '-' | '=' | '|' | ':' | ' ')) {
+            continue;
+        }
+        lines.push(trimmed.to_string());
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let tail_start = lines.len().saturating_sub(10);
+    let tail = &lines[tail_start..];
+
+    let q_idx = tail.iter().rposition(|l| line_has_real_question_mark(l))?;
+    let trailing = &tail[q_idx + 1..];
+    if !trailing.is_empty() {
+        if trailing.len() > 6 || !trailing.iter().all(|l| is_option_like_line(l) && l.len() <= 180) {
+            return None;
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if tail[q_idx].len() < 22 && q_idx > 0 && tail[q_idx - 1].len() <= 180 {
+        out_lines.push(tail[q_idx - 1].clone());
+    }
+    out_lines.push(tail[q_idx].clone());
+    for opt in trailing.iter().take(4) {
+        out_lines.push(opt.clone());
+    }
+    let combined = sanitize_question_text(&out_lines.join("\n"), 600);
+    if combined.is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+pub fn publish_native_question_alert(
+    state: Option<&Arc<HubState>>,
+    state_ref: &HubState,
+    norm_rt: &str,
+    event: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+    project_hint: Option<&str>,
+    tool_name: &str,
+    raw_title: &str,
+    raw_question: &str,
+    options: Vec<String>,
+    device_name: &str,
+) -> Option<String> {
+    let raw_trimmed = raw_question.trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+
+    let raw_session_id = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-session");
+    let safe_session_id: String = raw_session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        .take(180)
+        .collect();
+    let sid = if safe_session_id.is_empty() {
+        "local-session".to_string()
+    } else {
+        safe_session_id
+    };
+
+    let git = cwd.and_then(|d| inspect_git_fast(Path::new(d)));
+    let repo_key = git
+        .as_ref()
+        .map(|g| canonical_repo_key(Path::new(&g.repo_root)))
+        .or_else(|| cwd.map(|d| canonical_repo_key(Path::new(d))));
+    let project = project_hint
+        .map(|p| repo_page_slug(Some(p)))
+        .or_else(|| {
+            git.as_ref()
+                .and_then(|g| g.repo.as_deref())
+                .map(|r| repo_page_slug(Some(r)))
+        })
+        .or_else(|| {
+            cwd.and_then(|d| Path::new(d).file_name().and_then(|n| n.to_str()))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let contains_secret = scope_contains_secrets(raw_trimmed) || scope_contains_secrets(raw_title);
+    let title = if contains_secret {
+        "Agent question".to_string()
+    } else {
+        let t = sanitize_question_text(raw_title, 120);
+        if t.is_empty() { "Agent question".to_string() } else { t }
+    };
+    let summary = if contains_secret {
+        "Sensitive question — review in your native agent window.".to_string()
+    } else {
+        sanitize_question_text(raw_trimmed, 750)
+    };
+    if summary.is_empty() {
+        return None;
+    }
+
+    let safe_options: Vec<String> = if contains_secret {
+        Vec::new()
+    } else {
+        options
+            .into_iter()
+            .filter(|o| !scope_contains_secrets(o))
+            .map(|o| sanitize_question_text(&o, 100))
+            .filter(|o| !o.is_empty())
+            .take(6)
+            .collect()
+    };
+
+    let mut op_map = serde_json::Map::new();
+    op_map.insert(
+        "tool".into(),
+        Value::String(tool_name.chars().take(160).collect()),
+    );
+    if let Some(dir) = cwd {
+        if !scope_contains_secrets(dir) && !has_control_chars(dir) {
+            op_map.insert("cwd".into(), Value::String(dir.chars().take(2000).collect()));
+        }
+    }
+    let mut arg_obj = serde_json::Map::new();
+    arg_obj.insert("question".into(), Value::String(summary.clone()));
+    if !safe_options.is_empty() {
+        arg_obj.insert(
+            "options".into(),
+            Value::Array(safe_options.into_iter().map(Value::String).collect()),
+        );
+    }
+    op_map.insert("arguments".into(), Value::Object(arg_obj));
+    let operation = Value::Object(op_map);
+    if value_has_control_chars(&operation, 0) {
+        return None;
+    }
+    let operation_digest = compute_operation_digest(&operation);
+
+    let now = now_ms();
+    let local_id = random_hex_id("lqn");
+    let native_request_id = random_hex_id("hook");
+    let agent_label = runtime_display_label(norm_rt).to_string();
+
+    let is_generic_idle_notif = event == "Notification"
+        && summary
+            .to_ascii_lowercase()
+            .contains("waiting for your input");
+
+    let mut superseded_acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
+        Vec::new();
+    if let Ok(mut guard) = state_ref.pending_permissions.lock() {
+        for existing in guard.values() {
+            if existing.status != "pending"
+                || existing.runtime != norm_rt
+                || existing.session_id != sid
+            {
+                continue;
+            }
+            if existing.kind == "permission"
+                && event == "Notification"
+                && now.saturating_sub(existing.created_at_ms) <= 95_000
+            {
+                return None;
+            }
+            if existing.kind == "question" && now.saturating_sub(existing.created_at_ms) <= 20_000 {
+                if existing.summary == summary || is_generic_idle_notif {
+                    return None;
+                }
+            }
+        }
+
+        for old in guard.values_mut() {
+            if matches!(old.status.as_str(), "pending" | "response_window_ended")
+                && old.runtime == norm_rt
+                && old.session_id == sid
+            {
+                old.status = "answered_elsewhere".into();
+                if let Some(ref prod) = old.cloud_runtime_product {
+                    superseded_acks.push((
+                        prod.clone(),
+                        old.native_request_id.clone(),
+                        old.session_id.clone(),
+                        old.operation_digest.clone(),
+                        None,
+                        "answered_elsewhere",
+                        "Superseded by a newer question from the same session.",
+                    ));
+                }
+            }
+        }
+
+        let ticket = LocalPermissionTicket {
+            local_id: local_id.clone(),
+            native_request_id: native_request_id.clone(),
+            kind: "question".into(),
+            runtime: norm_rt.to_string(),
+            agent_label,
+            event: event.to_string(),
+            session_id: sid.clone(),
+            cwd: cwd.map(str::to_string),
+            repo_key,
+            project: project.clone(),
+            title: title.clone(),
+            summary: summary.clone(),
+            tool_name: tool_name.to_string(),
+            command: None,
+            operation: operation.clone(),
+            operation_digest: operation_digest.clone(),
+            cloud_request_id: None,
+            cloud_decision_id: None,
+            cloud_runtime_product: None,
+            status: "pending".into(),
+            decision: None,
+            steering_note: None,
+            remember_rule: false,
+            created_at_ms: now,
+            expires_at_ms: now + QUESTION_TTL_MS,
+            decided_at_ms: None,
+        };
+        guard.insert(local_id.clone(), ticket);
+    }
+
+    if !superseded_acks.is_empty() {
+        if let Ok(Some(cred_snap)) = state_ref.credentials.load() {
+            spawn_native_ack_batch(cred_snap, superseded_acks);
+        }
+    }
+
+    if let Some(arc_state) = state.cloned() {
+        let rt_owned = norm_rt.to_string();
+        let dev_owned = device_name.to_string();
+        let lid_owned = local_id.clone();
+        let nat_owned = native_request_id;
+        let sid_owned = sid;
+        let dig_owned = operation_digest;
+        thread::spawn(move || {
+            if !remote_approvals_enabled(&arc_state) {
+                return;
+            }
+            let Ok(Some(mut cred)) = arc_state.credentials.load() else {
+                return;
+            };
+            let rt_cred = if let Some((prod, _)) = approval_mode_for_harness(&rt_owned) {
+                if let Some(existing) = cred.runtime_approvals.get(prod).cloned() {
+                    Some(existing)
+                } else if let Some(session) = cred.companion_session.clone() {
+                    let ws = cred.workspace_id;
+                    ensure_runtime_approval_paired(
+                        &mut cred,
+                        &session,
+                        ws,
+                        &rt_owned,
+                        &dev_owned,
+                        &arc_state,
+                        false,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(mut rtc) = rt_cred else {
+                return;
+            };
+
+            let hb_res = runtime_request(
+                &cred.host,
+                &rtc.secret,
+                "POST",
+                "/api/execution-runtime/heartbeat",
+                Some(&json!({
+                    "protocolVersion": 1,
+                    "capable": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mode": rtc.mode,
+                })),
+                2_000,
+            );
+            if matches!(hb_res, Ok(ref r) if r.status == 401) {
+                if let Some(session) = cred.companion_session.clone() {
+                    let ws = cred.workspace_id;
+                    if let Some(fresh) = ensure_runtime_approval_paired(
+                        &mut cred,
+                        &session,
+                        ws,
+                        &rt_owned,
+                        &dev_owned,
+                        &arc_state,
+                        true,
+                    ) {
+                        rtc = fresh;
+                    }
+                }
+            }
+
+            let cloud_expires_at = format_utc_iso_ms(now + QUESTION_TTL_MS);
+            let mut pub_body = json!({
+                "nativeRequestId": nat_owned,
+                "sessionId": sid_owned,
+                "kind": "question",
+                "title": title,
+                "summary": summary,
+                "operation": operation,
+                "operationDigest": dig_owned,
+                "expiresAt": cloud_expires_at,
+            });
+            if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
+                obj.insert("project".into(), Value::String(p.clone()));
+            }
+            if let Ok(pub_resp) = runtime_request(
+                &cred.host,
+                &rtc.secret,
+                "POST",
+                "/api/execution-runtime/requests",
+                Some(&pub_body),
+                3_000,
+            ) {
+                if pub_resp.status == 200 || pub_resp.status == 201 {
+                    if let Some(req_id) = pub_resp.body.get("requestId").and_then(Value::as_str) {
+                        let mut already_settled: Option<&'static str> = None;
+                        if let Ok(mut guard) = arc_state.pending_permissions.lock() {
+                            if let Some(stored) = guard.get_mut(&lid_owned) {
+                                stored.cloud_request_id = Some(req_id.to_string());
+                                stored.cloud_runtime_product = Some(rtc.product.clone());
+                                if stored.status == "answered_elsewhere" {
+                                    already_settled = Some("answered_elsewhere");
+                                } else if stored.status == "cancelled" {
+                                    already_settled = Some("cancelled");
+                                }
+                            } else {
+                                already_settled = Some("answered_elsewhere");
+                            }
+                        }
+                        if let Some(st) = already_settled {
+                            let enc = encode_uri_component(&nat_owned);
+                            let _ = runtime_request(
+                                &cred.host,
+                                &rtc.secret,
+                                "POST",
+                                &format!("/api/execution-runtime/requests/{enc}/ack"),
+                                Some(&json!({
+                                    "sessionId": sid_owned,
+                                    "operationDigest": dig_owned,
+                                    "status": st,
+                                    "detail": "Resolved directly in the terminal or native agent.",
+                                })),
+                                2_000,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Some(local_id)
+}
+
+pub fn dismiss_local_or_cloud_question(
+    state: &HubState,
+    id: &str,
+    steering_note: Option<&str>,
+    remember_rule: bool,
+) -> (u16, Value) {
+    let clean_steer = steering_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_secrets(s).chars().take(1000).collect::<String>());
+
+    let mut matched: Option<LocalPermissionTicket> = None;
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        let found_key = guard
+            .iter()
+            .find(|(_, t)| {
+                t.kind == "question"
+                    && matches!(t.status.as_str(), "pending" | "response_window_ended")
+                    && (t.local_id == id || t.cloud_request_id.as_deref() == Some(id))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(key) = found_key {
+            if let Some(ticket) = guard.get_mut(&key) {
+                ticket.status = "answered_elsewhere".into();
+                ticket.decided_at_ms = Some(now_ms());
+                matched = Some(ticket.clone());
+            }
+        }
+    }
+
+    if let Some(ref ticket) = matched {
+        if let Some(ref note) = clean_steer {
+            enqueue_steer_note(
+                state,
+                Some(&ticket.runtime),
+                Some(&ticket.session_id),
+                ticket.repo_key.as_deref(),
+                ticket.project.as_deref(),
+                note,
+                remember_rule,
+            );
+        }
+        if let Some(ref prod) = ticket.cloud_runtime_product {
+            if let Ok(Some(cred)) = state.credentials.load() {
+                spawn_native_ack_batch(
+                    cred,
+                    vec![(
+                        prod.clone(),
+                        ticket.native_request_id.clone(),
+                        ticket.session_id.clone(),
+                        ticket.operation_digest.clone(),
+                        None,
+                        "answered_elsewhere",
+                        if clean_steer.is_some() {
+                            "Operator queued a steering reply from Engram."
+                        } else {
+                            "Dismissed by operator in Engram."
+                        },
+                    )],
+                );
+            }
+        }
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "dismissed": true,
+            "id": id,
+            "steeringNote": clean_steer,
+        }),
+    )
+}
+
 pub fn handle_permission_hook(
     state: &Arc<HubState>,
     body_bytes: &[u8],
@@ -1394,10 +2003,56 @@ pub fn handle_permission_hook_with_probe(
             }
         });
 
-    if matches!(
-        tool_name,
-        "AskUserQuestion" | "ExitPlanMode" | "EnterPlanMode"
-    ) {
+    if tool_name == "AskUserQuestion" {
+        let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+        let cwd = payload.get("cwd").and_then(Value::as_str);
+        let sid = payload.get("session_id").and_then(Value::as_str);
+        let (q_title, q_summary, q_opts) = extract_ask_user_question_text(&tool_input);
+        publish_native_question_alert(
+            Some(state),
+            state,
+            &norm_rt,
+            event,
+            sid,
+            cwd,
+            None,
+            tool_name,
+            &q_title,
+            &q_summary,
+            q_opts,
+            device_name,
+        );
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    if tool_name == "ExitPlanMode" {
+        let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+        let cwd = payload.get("cwd").and_then(Value::as_str);
+        let sid = payload.get("session_id").and_then(Value::as_str);
+        let plan_summary = tool_input
+            .get("plan")
+            .and_then(Value::as_str)
+            .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|l| sanitize_question_text(l.trim_start_matches('#').trim(), 240))
+            .filter(|s| !s.is_empty())
+            .map(|heading| format!("Plan ready for review: {heading}"))
+            .unwrap_or_else(|| "Waiting for you to review and approve the proposed plan.".to_string());
+        publish_native_question_alert(
+            Some(state),
+            state,
+            &norm_rt,
+            event,
+            sid,
+            cwd,
+            None,
+            tool_name,
+            "Plan ready for review",
+            &plan_summary,
+            vec!["Approve plan".into(), "Revise plan".into()],
+            device_name,
+        );
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    if tool_name == "EnterPlanMode" {
         return (200, json!({ "decision": "passthrough" }));
     }
 
@@ -1514,6 +2169,7 @@ pub fn handle_permission_hook_with_probe(
     let mut ticket = LocalPermissionTicket {
         local_id: local_id.clone(),
         native_request_id: native_request_id.clone(),
+        kind: "permission".into(),
         runtime: norm_rt.clone(),
         agent_label,
         event: event.to_string(),
@@ -2210,6 +2866,7 @@ mod tests {
         let base_ticket = LocalPermissionTicket {
             local_id: "lpr_postwin_1".into(),
             native_request_id: "hook_postwin_1".into(),
+            kind: "permission".into(),
             runtime: "codex".into(),
             agent_label: "Codex".into(),
             event: "PermissionRequest".into(),
@@ -2277,6 +2934,157 @@ mod tests {
             state.pending_permissions.lock().unwrap().get("lpr_postwin_4").unwrap().status,
             "answered_elsewhere"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exact_question_extraction_dedup_and_lifecycle_clearing() {
+        // 1. AskUserQuestion parses exact prompt + options.
+        let (title, summary, opts) = extract_ask_user_question_text(&json!({
+            "questions": [{
+                "header": "Deployment target",
+                "question": "Should we switch every local agent to production cloud?",
+                "options": [
+                    { "label": "Yes, prod only" },
+                    { "label": "Keep local dev" }
+                ]
+            }]
+        }));
+        assert_eq!(title, "Deployment target");
+        assert!(summary.contains("Should we switch every local agent to production cloud?"));
+        assert!(summary.contains("Options: Yes, prod only · Keep local dev"));
+        assert_eq!(opts, vec!["Yes, prod only", "Keep local dev"]);
+
+        // 2. Stop question detector captures closing questions + options and rejects URLs/code/non-questions.
+        assert_eq!(
+            extract_direct_question_from_stop(
+                "All checks passed.\n\nWhich rollout option do you want?\n1. Cloud only\n2. Dual mode"
+            )
+            .as_deref(),
+            Some("Which rollout option do you want?\n1. Cloud only\n2. Dual mode")
+        );
+        assert_eq!(
+            extract_direct_question_from_stop(
+                "Deployed https://engram.ani.computer/app?tab=inbox cleanly."
+            ),
+            None
+        );
+        assert_eq!(
+            extract_direct_question_from_stop(
+                "Updated logic:\n```ts\nconst ok = ready ? 1 : 0;\n```\nTests pass."
+            ),
+            None
+        );
+        assert_eq!(
+            extract_direct_question_from_stop(
+                "Why did it fail?\nFound the bug.\nPatched file A.\nUpdated tests.\nEverything is green."
+            ),
+            None
+        );
+
+        // 3. End-to-end local registration, deduplication, steer/dismiss, and auto-clear on UserPromptSubmit.
+        let tmp = std::env::temp_dir().join(format!(
+            "engramd_question_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [7u8; 32]).unwrap();
+        let creds = CredentialStore::new(tmp.clone());
+        let state = Arc::new(HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        let (code, resp) = handle_permission_hook(
+            &state,
+            &serde_json::to_vec(&json!({
+                "runtime": "claude-code",
+                "event": "PermissionRequest",
+                "session_id": "sess_q_1",
+                "tool_name": "AskUserQuestion",
+                "tool_input": {
+                    "questions": [{
+                        "header": "Target",
+                        "question": "Deploy to production now?",
+                        "options": [{ "label": "Yes" }, { "label": "Wait" }]
+                    }]
+                },
+                "cwd": "/work/engram"
+            }))
+            .unwrap(),
+            "Test Mac",
+        );
+        assert_eq!(code, 200);
+        assert_eq!(resp["decision"].as_str(), Some("passthrough"));
+
+        let (items, _) = list_local_pending_approvals_json(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"].as_str(), Some("question"));
+        assert!(items[0]["subtitle"].as_str().unwrap().contains("Deploy to production now?"));
+
+        // Follow-up generic idle Notification within 20s must not duplicate the exact question!
+        let dup = publish_native_question_alert(
+            Some(&state),
+            &state,
+            "claude-code",
+            "Notification",
+            Some("sess_q_1"),
+            Some("/work/engram"),
+            None,
+            "Notification",
+            "Claude Code",
+            "Claude is waiting for your input",
+            Vec::new(),
+            "Test Mac",
+        );
+        assert!(dup.is_none());
+
+        // Answering in terminal (`UserPromptSubmit`) clears the pending question automatically.
+        on_lifecycle_hook_settle_permissions(&state, "claude-code", Some("sess_q_1"), "UserPromptSubmit");
+        let (items_after, _) = list_local_pending_approvals_json(&state);
+        assert!(items_after.is_empty());
+
+        // Stop hook with a closing question publishes a fresh question, and dismiss + steer queues the steer note.
+        let (stop_code, _) = state.handle_hook_with_arc(
+            Some(&state),
+            &serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "Stop",
+                "session_id": "sess_q_2",
+                "cwd": "/work/engram",
+                "last_assistant_message": "Done staging.\n\nShould I activate traffic on engram.ani.computer now?"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(stop_code, 200);
+        let (codex_items, _) = list_local_pending_approvals_json(&state);
+        assert_eq!(codex_items.len(), 1);
+        assert_eq!(codex_items[0]["kind"].as_str(), Some("question"));
+        let q_id = codex_items[0]["id"].as_str().unwrap().to_string();
+
+        let (d_code, d_resp) = dismiss_local_or_cloud_question(
+            &state,
+            &q_id,
+            Some("Yes, activate traffic right away."),
+            false,
+        );
+        assert_eq!(d_code, 200);
+        assert_eq!(d_resp["dismissed"].as_bool(), Some(true));
+        assert!(list_local_pending_approvals_json(&state).0.is_empty());
+        assert_eq!(state.pending_steers.lock().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

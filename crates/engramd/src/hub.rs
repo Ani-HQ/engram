@@ -9,10 +9,11 @@ use crate::handoff::{
 };
 use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
-    consume_pending_steer_for_hook, consume_pending_steer_for_mcp, handle_permission_hook,
+    consume_pending_steer_for_hook, consume_pending_steer_for_mcp,
+    extract_direct_question_from_stop, handle_permission_hook,
     handle_permission_hook_with_probe, heartbeat_and_claim_remote_steers,
-    on_lifecycle_hook_settle_permissions, on_mcp_call_settle_permissions, LocalPermissionTicket,
-    QueuedSteer,
+    on_lifecycle_hook_settle_permissions, on_mcp_call_settle_permissions,
+    publish_native_question_alert, LocalPermissionTicket, QueuedSteer,
 };
 use crate::store::{now_ms, EncryptedLocalStore};
 use engram_core::{
@@ -182,6 +183,9 @@ impl HubState {
         if method == "POST" && path == "/hook/permission" {
             return handle_permission_hook(state, body_bytes, &computer_name());
         }
+        if method == "POST" && path == "/hook" {
+            return state.handle_hook_with_arc(Some(state), body_bytes);
+        }
         state.handle_request(method, path, body_bytes)
     }
 
@@ -251,6 +255,14 @@ impl HubState {
     }
 
     pub fn handle_hook(&self, body_bytes: &[u8]) -> (u16, Value) {
+        self.handle_hook_with_arc(None, body_bytes)
+    }
+
+    pub fn handle_hook_with_arc(
+        &self,
+        arc_self: Option<&Arc<Self>>,
+        body_bytes: &[u8],
+    ) -> (u16, Value) {
         let payload: Value = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
             Err(_) => return (400, json!({ "error": "invalid_json" })),
@@ -299,6 +311,74 @@ impl HubState {
         }
 
         on_lifecycle_hook_settle_permissions(self, &norm_rt, sid, event);
+
+        // Surface exact agent questions (Claude Notification hook or closing Stop question)
+        // in the Mac menu bar, Web Attention inbox, and iPhone Web Push immediately.
+        if event == "Notification" {
+            let notif_type = payload
+                .get("notification_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let notif_msg = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let notif_title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Agent needs input");
+            let should_notify = matches!(notif_type, "elicitation_dialog" | "idle_prompt")
+                || (!notif_msg.is_empty()
+                    && !matches!(notif_type, "auth_success" | "permission_prompt"));
+            if should_notify {
+                let body_text = if notif_msg.is_empty() {
+                    "Waiting for your answer in the native agent."
+                } else {
+                    notif_msg
+                };
+                publish_native_question_alert(
+                    arc_self,
+                    self,
+                    &norm_rt,
+                    event,
+                    sid,
+                    cwd,
+                    repo_slug.as_deref(),
+                    "Notification",
+                    notif_title,
+                    body_text,
+                    Vec::new(),
+                    &computer_name(),
+                );
+            }
+        } else if matches!(event, "Stop" | "stop" | "AfterAgent") {
+            if let Some(last_msg) = payload
+                .get("last_assistant_message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(question_text) = extract_direct_question_from_stop(last_msg) {
+                    let q_title = format!("{} asked a question", runtime_display_label(&norm_rt));
+                    publish_native_question_alert(
+                        arc_self,
+                        self,
+                        &norm_rt,
+                        event,
+                        sid,
+                        cwd,
+                        repo_slug.as_deref(),
+                        "Stop",
+                        &q_title,
+                        &question_text,
+                        Vec::new(),
+                        &computer_name(),
+                    );
+                }
+            }
+        }
 
         let (handoff_directive, block_stop_once) = check_hook_handoff_directive(
             self,

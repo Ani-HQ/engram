@@ -201,6 +201,43 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
     expect(decoded.title).toBe("Codex needs permission · inference");
     expect(decoded.url).toBe("/app#inbox?request=ear_123");
 
+    // Exact-question push alerts also encrypt cleanly and preserve question text without leaking secrets
+    let questionInit: RequestInit | undefined;
+    const qRes = await sendEncryptedWebPush(
+      {
+        endpoint: "https://web.push.apple.com/Q999",
+        p256dh: b64uEncode(uaPubBytes),
+        auth: b64uEncode(authBytes),
+      },
+      {
+        kind: "attention_question",
+        requestId: "ear_q_456",
+        title: "Claude Code has a question · engram",
+        body: "Should we deploy to production now?",
+        tag: "engram-req-ear_q_456",
+        url: "/app#inbox?request=ear_q_456",
+      },
+      { publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      {
+        fetchImpl: (async (_url, init) => {
+          questionInit = init;
+          return new Response("", { status: 201 });
+        }) as typeof fetch,
+      },
+    );
+    expect(qRes.ok).toBe(true);
+    const decryptedQ = JSON.parse(
+      await decryptAsBrowserUa(
+        Buffer.from(questionInit!.body as Uint8Array),
+        ua.privateKey,
+        uaPubBytes,
+        authBytes,
+      ),
+    );
+    expect(decryptedQ.kind).toBe("attention_question");
+    expect(decryptedQ.title).toBe("Claude Code has a question · engram");
+    expect(decryptedQ.body).toBe("Should we deploy to production now?");
+
     // 410 Gone marks subscription for cleanup
     const rawPacket = await encryptWebPushPayload(
       '{"hello":"world"}',

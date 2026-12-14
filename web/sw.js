@@ -39,9 +39,9 @@ self.addEventListener("push", event => {
       badge: "/brand/engram-192.png",
       tag,
       renotify: true,
-      requireInteraction: payload.kind === "attention_permission",
+      requireInteraction: payload.kind === "attention_permission" || payload.kind === "attention_question",
       data: { url, requestId },
-      actions: [{ action: "review", title: "Review & steer" }],
+      actions: [{ action: "review", title: payload.kind === "attention_question" ? "View question" : "Review & steer" }],
     }),
   );
 });

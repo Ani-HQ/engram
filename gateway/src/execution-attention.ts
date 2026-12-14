@@ -279,26 +279,29 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       if (previous.fingerprint !== input.fingerprint) throw new ExecutionAttentionError("A native request cannot change its scope or context", 409, "native_request_conflict");
       return { requestId: previous.id, status: effectiveRequestStatus(previous), duplicate: true };
     }
-    if (runtime.mode !== "gateway-approval" && input.kind === "permission") {
+    if (runtime.mode !== "gateway-approval" && (input.kind === "permission" || input.kind === "question")) {
       const superseded = await tx`UPDATE execution_requests SET status = 'answered_elsewhere', updated_at = clock_timestamp()
         WHERE org_id = ${runtime.org_id} AND runtime_id = ${runtime.id} AND session_id = ${input.sessionId} AND status IN ('pending', 'response_window_ended') RETURNING *`;
       for (const oldRow of superseded) {
         await event(tx as unknown as postgres.Sql, oldRow, "answered_elsewhere", "Resolved directly in the terminal or native agent; the session continued to a newer action.", `${runtime.product} on ${runtime.host}`);
       }
     }
-    const effectiveExpiresAt = input.expiresAt ?? (runtime.mode !== "gateway-approval" ? new Date(Date.now() + 120_000).toISOString() : null);
+    const defaultWindowMs = input.kind === "question" ? 30 * 60_000 : 120_000;
+    const effectiveExpiresAt = input.expiresAt ?? (runtime.mode !== "gateway-approval" ? new Date(Date.now() + defaultWindowMs).toISOString() : null);
     const request = (await tx`INSERT INTO execution_requests (id, org_id, runtime_id, native_request_id, session_id, fingerprint, kind, title, summary, reason, project, task_id, run_id, operation, operation_digest, scope_redacted, expires_at)
       VALUES (${id("ear")}, ${runtime.org_id}, ${runtime.id}, ${input.nativeRequestId}, ${input.sessionId}, ${input.fingerprint}, ${input.kind}, ${input.title}, ${input.summary}, ${input.reason}, ${input.project}, ${input.taskId}, ${input.runId}, ${tx.json(input.operation as unknown as postgres.JSONValue)}, ${input.operationDigest}, ${input.scopeRedacted}, ${effectiveExpiresAt}) RETURNING *`)[0];
-    await event(tx as unknown as postgres.Sql, request, "request_received", "Native permission request received.", `${runtime.product} on ${runtime.host}`);
+    const receivedDetail = input.kind === "question" ? "Agent question received." : "Native permission request received.";
+    await event(tx as unknown as postgres.Sql, request, "request_received", receivedDetail, `${runtime.product} on ${runtime.host}`);
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id}`;
     return { requestId: request.id, status: request.status, duplicate: false };
   });
   if (!result.duplicate) {
     publishWorkspaceEvent(Number(runtime.org_id), "attention", { requestId: result.requestId, status: result.status });
   }
-  if (!result.duplicate && input.kind === "permission") {
+  if (!result.duplicate && (input.kind === "permission" || input.kind === "question")) {
     const label = PRODUCT_LABELS[runtime.product] || runtime.product;
-    const cmdText = typeof input.operation?.command === "string" && input.operation.command.trim()
+    const isQuestion = input.kind === "question";
+    const cmdText = !isQuestion && typeof input.operation?.command === "string" && input.operation.command.trim()
       ? `${input.title}: ${input.operation.command.trim()}`
       : input.summary || input.title;
     await dispatchPushToReviewer(
@@ -306,10 +309,14 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       String(runtime.reviewer_email),
       runtime.reviewer_member_id,
       {
-        kind: "attention_permission",
+        kind: isQuestion ? "attention_question" : "attention_permission",
         requestId: result.requestId,
-        title: `${label} needs permission${input.project ? ` · ${input.project}` : ""}`,
-        body: input.scopeRedacted ? "Sensitive prompt — review in your native agent window." : cmdText,
+        title: isQuestion
+          ? `${label} has a question${input.project ? ` · ${input.project}` : ""}`
+          : `${label} needs permission${input.project ? ` · ${input.project}` : ""}`,
+        body: input.scopeRedacted
+          ? (isQuestion ? "Sensitive question — review in your native agent window." : "Sensitive prompt — review in your native agent window.")
+          : cmdText,
         tag: `engram-req-${result.requestId}`,
         url: `/app#inbox?request=${encodeURIComponent(result.requestId)}`,
       },
