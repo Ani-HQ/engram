@@ -63,6 +63,7 @@ function markStepTried(stepKey) {
     ['step-spheres', 'step3'],
     ['step-handoff', 'step4'],
     ['quick-start', 'quickstart'],
+    ['under-the-hood', 'underhood'],
   ];
   if (typeof IntersectionObserver === 'function') {
     const jumps = new Map(
@@ -1738,5 +1739,485 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       host.replaceChildren(bar, body, foot);
     };
     renderStep4();
+  }
+}
+
+// ── Under the Hood: 5 Radical Systems & Math Bets Explorer ───────────────────
+{
+  const host = document.getElementById('stage-under-hood');
+  if (host) {
+    const bets = [
+      {
+        id: 'ppr',
+        chip: '1 · Bi-temporal PPR + Submodular packing',
+        moduleLabel: 'crates/engram-core/src/graph_engine.rs',
+        badge: '(1 - 1/e)/2 knapsack',
+      },
+      {
+        id: 'conformal',
+        chip: '2 · Split Conformal taint lattice',
+        moduleLabel: 'crates/engram-core/src/conformal.rs · lattice.rs',
+        badge: 'C-ABI bun:ffi',
+      },
+      {
+        id: 'crdt',
+        chip: '3 · Vector-clock MV-Register CRDTs',
+        moduleLabel: 'crates/engram-core/src/crdt.rs',
+        badge: 'Zero silent overwrites',
+      },
+      {
+        id: 'webpush',
+        chip: '4 · Digest-bound RFC 8291 Web Push',
+        moduleLabel: 'crates/engramd/src/remote_control.rs · web-push.ts',
+        badge: 'SHA-256 + AES-128-GCM',
+      },
+      {
+        id: 'keychain',
+        chip: '5 · Keychain vault + live IDE/OS radar',
+        moduleLabel: 'crates/engramd/src/keychain.rs · handoff.rs',
+        badge: 'Zero plaintext dotfiles',
+      },
+    ];
+
+    let activeBet = 'ppr';
+    let tightBudget = false;
+    let timeTravel = false;
+    let conformalCase = 'mixed'; // 'clean' | 'mixed' | 'tainted'
+    let crdtMode = 'concurrent'; // 'concurrent' | 'causal'
+    let pushCase = 'verified'; // 'verified' | 'tampered' | 'secret'
+    let keychainTab = 'dotfiles'; // 'dotfiles' | 'radar'
+
+    const renderUnderHood = () => {
+      const current = bets.find(b => b.id === activeBet) || bets[0];
+      const jump = document.querySelector('[data-jump="underhood"]');
+
+      const bar = el('div', 'ds-stage-bar');
+      const title = el('span', 'ds-stage-title');
+      title.append(lucideSpan('code'), current.moduleLabel);
+      bar.append(title, pill(current.badge, { tone: 'accent' }));
+
+      const body = el('div', 'ds-stage-body');
+      const presetRow = el('div', 'ds-preset-row');
+      presetRow.setAttribute('role', 'group');
+      presetRow.setAttribute('aria-label', 'Under the hood systems bets');
+      for (const b of bets) {
+        const chip = el('button', 'ds-preset-chip', b.chip);
+        chip.type = 'button';
+        chip.setAttribute('aria-pressed', String(b.id === activeBet));
+        chip.addEventListener('click', () => {
+          activeBet = b.id;
+          if (jump) jump.dataset.done = 'true';
+          renderUnderHood();
+        });
+        presetRow.append(chip);
+      }
+      body.append(presetRow);
+
+      const dual = el('div', 'ds-dual-stage');
+
+      if (activeBet === 'ppr') {
+        const naive = el('div', 'ds-console-shell');
+        const nTop = el('div', 'ds-console-topbar');
+        nTop.append(el('span', '', 'Typical vector memory wrapper'), pill('Top-K cosine dump', { tone: 'danger' }));
+        const nBody = el('div', 'ds-console-body');
+        for (const [slug, tag, tone, desc] of [
+          ['projects/billing/retries-old', 'Stale · Poisoned', 'danger', '“Retry failed invoices via 60s cron.” (Superseded 12 days ago, still high cosine similarity!)'],
+          ['projects/billing/retries-dup', 'Duplicate #2', 'warning', 'Near-duplicate chunk repeating the same webhook retry paragraph — wastes 340 B of budget.'],
+          ['clients/acme/billing-terms', 'Client bleed', 'danger', 'Cross-compartment hit pulled in solely because “billing” matched cosine Top-K.'],
+        ]) {
+          const d = el('div', 'ds-drawer');
+          if (tone === 'danger') d.dataset.blocked = 'true';
+          const dh = el('div', 'ds-drawer-head');
+          const dp = el('span', 'ds-drawer-path');
+          dp.append(lucideSpan('circle-alert'), slug);
+          dh.append(dp, pill(tag, { tone }));
+          d.append(dh, el('p', 'ds-drawer-body', desc));
+          nBody.append(d);
+        }
+        naive.append(nTop, nBody);
+
+        const right = el('div', 'ds-console-shell');
+        const rTop = el('div', 'ds-console-topbar');
+        rTop.append(el('strong', '', 'Engram Rust Bi-Temporal PPR + Knapsack'), pill(tightBudget ? '420 / 450 B packed' : '810 / 900 B packed', { tone: 'success' }));
+        const rBody = el('div', 'ds-console-body');
+
+        const controls = el('div', 'ds-stage-actions');
+        const budgetBtn = el('button', 'ds-button small', tightBudget ? 'Budget: 450 B (tight)' : 'Budget: 900 B (standard)');
+        budgetBtn.type = 'button';
+        budgetBtn.addEventListener('click', () => {
+          tightBudget = !tightBudget;
+          if (jump) jump.dataset.done = 'true';
+          renderUnderHood();
+        });
+        const auditBtn = el('button', timeTravel ? 'ds-button primary small' : 'ds-button small', timeTravel ? 'Time-travel audit: ON' : 'Time-travel as-of: NOW');
+        auditBtn.type = 'button';
+        auditBtn.addEventListener('click', () => {
+          timeTravel = !timeTravel;
+          if (jump) jump.dataset.done = 'true';
+          renderUnderHood();
+        });
+        controls.append(budgetBtn, auditBtn);
+        rBody.append(controls);
+
+        const items = [
+          [
+            'projects/billing/retries@v2',
+            'PPR #1 · +3 entities',
+            'highlight',
+            'Valid now (tx_to: ∞): “Key retries on stable request_id; run --dry-run before migrations.”',
+          ],
+          ...(tightBudget
+            ? []
+            : [
+                [
+                  'projects/billing/webhooks',
+                  'PPR #2 · +2 entities',
+                  'highlight',
+                  'Diffused via [[retries]] wiki-link: “Verify Stripe HMAC before enqueueing billing_jobs.”',
+                ],
+              ]),
+          [
+            'projects/billing/retries@v1',
+            timeTravel ? 'Historical as-of T-14d' : 'Pruned (valid_to < now)',
+            timeTravel ? 'highlight' : 'excluded',
+            timeTravel
+              ? 'Audit replay: showing superseded cron decision active 14 days ago.'
+              : 'Bi-temporal edge closed when v2 superseded it — never pollutes current prompts.',
+          ],
+          [
+            'clients/acme/billing-terms',
+            '0.000 PPR mass',
+            'excluded',
+            'Sphere-clamped transition matrix zeros edges crossing into unauthorized client drawers.',
+          ],
+        ];
+        for (const [slug, tag, st, desc] of items) {
+          const d = el('div', 'ds-drawer');
+          if (st === 'highlight') d.dataset.highlight = 'true';
+          else d.dataset.excluded = 'true';
+          const dh = el('div', 'ds-drawer-head');
+          const dp = el('span', 'ds-drawer-path');
+          dp.append(lucideSpan(st === 'highlight' ? 'brain' : 'lock'), slug);
+          dh.append(dp, pill(tag, { tone: st === 'highlight' ? 'success' : 'neutral' }));
+          d.append(dh, el('p', 'ds-drawer-body', desc));
+          rBody.append(d);
+        }
+        right.append(rTop, rBody);
+        dual.append(naive, right);
+      } else if (activeBet === 'conformal') {
+        const naive = el('div', 'ds-console-shell');
+        const nTop = el('div', 'ds-console-topbar');
+        nTop.append(el('span', '', 'Prompt-only privacy (“please don’t leak”)'), pill('Probabilistic guess', { tone: 'danger' }));
+        const nBody = el('div', 'ds-console-body');
+        const nd = el('div', 'ds-drawer');
+        nd.dataset.blocked = 'true';
+        const ndh = el('div', 'ds-drawer-head');
+        const ndp = el('span', 'ds-drawer-path');
+        ndp.append(lucideSpan('triangle-alert'), 'clients/acme/meeting-notes');
+        ndh.append(ndp, pill('Leaked personal note!', { tone: 'danger' }));
+        nd.append(
+          ndh,
+          el(
+            'p',
+            'ds-drawer-body',
+            'An LLM classifier picks the single highest-argmax folder and silently writes “Move my Tuesday therapy appointment” straight into a team-visible client folder.'
+          )
+        );
+        nBody.append(nd);
+        naive.append(nTop, nBody);
+
+        const right = el('div', 'ds-console-shell');
+        const rTop = el('div', 'ds-console-topbar');
+        rTop.append(
+          el('strong', '', 'Split Conformal Prediction + Taint Lattice'),
+          pill(conformalCase === 'clean' ? '|C(x)| = 1 · Auto-filed' : '|C(x)| > 1 · Quarantined', {
+            tone: conformalCase === 'clean' ? 'success' : 'warning',
+          })
+        );
+        const rBody = el('div', 'ds-console-body');
+        const seg = el('div', 'ds-stage-actions');
+        for (const [k, lbl] of [
+          ['mixed', 'Mixed client + personal'],
+          ['clean', 'Clean billing rule'],
+          ['tainted', 'Tainted session write'],
+        ]) {
+          const b = el('button', conformalCase === k ? 'ds-button primary small' : 'ds-button small', lbl);
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            conformalCase = k;
+            if (jump) jump.dataset.done = 'true';
+            renderUnderHood();
+          });
+          seg.append(b);
+        }
+        rBody.append(seg);
+
+        const win = el('div', 'ds-window');
+        const wbar = el('div', 'ds-window-bar');
+        const dots = el('span', 'ds-window-dots');
+        dots.append(el('span'), el('span'), el('span'));
+        wbar.append(
+          dots,
+          el('span', 'ds-window-title', 'bun:ffi → engram_eval_conformal_json'),
+          pill('0.08 ms', { tone: 'neutral' })
+        );
+        const pre = el('pre', 'ds-window-body');
+        if (conformalCase === 'clean') {
+          pre.textContent =
+            'input: "Key billing retries on stable request_id header"\n' +
+            'alpha: 0.10  quantile_q_hat: 0.28\n' +
+            'prediction_set C(x): ["project:billing"]  // singleton!\n' +
+            'verdict: ALLOW → projects/billing/retries';
+        } else if (conformalCase === 'mixed') {
+          pre.textContent =
+            'input: "Acme Q2 SLA approved; also reschedule Tuesday therapy"\n' +
+            'alpha: 0.10  quantile_q_hat: 0.28\n' +
+            'prediction_set C(x): ["client:acme", "personal"]  // |C(x)| = 2\n' +
+            'verdict: QUARANTINE + paragraph_split (refuses to guess!)';
+        } else {
+          pre.textContent =
+            'session_taint: ["personal"] → target: "work/sprint-notes"\n' +
+            'effective_alpha: 0.05 (tightened under active personal taint)\n' +
+            'non_interference_check: TAINT_OVERLAP_DETECTED\n' +
+            'verdict: QUARANTINE → requires human clearance before cross-write';
+        }
+        win.append(wbar, pre);
+        rBody.append(win);
+        right.append(rTop, rBody);
+        dual.append(naive, right);
+      } else if (activeBet === 'crdt') {
+        const naive = el('div', 'ds-console-shell');
+        const nTop = el('div', 'ds-console-topbar');
+        nTop.append(el('span', '', 'Standard SQL task board'), pill('Silent lost update', { tone: 'danger' }));
+        const nBody = el('div', 'ds-console-body');
+        const nd = el('div', 'ds-drawer');
+        nd.dataset.blocked = 'true';
+        const ndh = el('div', 'ds-drawer-head');
+        const ndp = el('span', 'ds-drawer-path');
+        ndp.append(lucideSpan('circle-x'), 'UPDATE tasks SET next_step = ...');
+        ndh.append(ndp, pill('Claude overwritten', { tone: 'danger' }));
+        nd.append(
+          ndh,
+          el(
+            'p',
+            'ds-drawer-body',
+            'Claude Code and Codex checkpoint 140 ms apart. The second UPDATE overwrites the row; Claude’s security test step vanishes without a trace.'
+          )
+        );
+        nBody.append(nd);
+        naive.append(nTop, nBody);
+
+        const right = el('div', 'ds-console-shell');
+        const rTop = el('div', 'ds-console-topbar');
+        rTop.append(
+          el('strong', '', 'Rust Vector-Clock MV-Register + LWW-Set'),
+          pill(crdtMode === 'concurrent' ? '2 branches preserved' : 'Causal auto-fold ✓', {
+            tone: crdtMode === 'concurrent' ? 'warning' : 'success',
+          })
+        );
+        const rBody = el('div', 'ds-console-body');
+        const seg = el('div', 'ds-stage-actions');
+        for (const [k, lbl] of [
+          ['concurrent', 'Concurrent parallel writes'],
+          ['causal', 'Causal sequential handoff'],
+        ]) {
+          const b = el('button', crdtMode === k ? 'ds-button primary small' : 'ds-button small', lbl);
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            crdtMode = k;
+            if (jump) jump.dataset.done = 'true';
+            renderUnderHood();
+          });
+          seg.append(b);
+        }
+        rBody.append(seg);
+
+        const win = el('div', 'ds-window');
+        const wbar = el('div', 'ds-window-bar');
+        const dots = el('span', 'ds-window-dots');
+        dots.append(el('span'), el('span'), el('span'));
+        wbar.append(
+          dots,
+          el('span', 'ds-window-title', 'MvRegister::merge(&branch_a, &branch_b)'),
+          pill('Commutative', { tone: 'neutral' })
+        );
+        const pre = el('pre', 'ds-window-body');
+        pre.textContent =
+          crdtMode === 'concurrent'
+            ? 'branch_a (claude): clock {claude: 2, codex: 1} → "Add HMAC header tests"\n' +
+              'branch_b (codex):  clock {claude: 1, codex: 2} → "Deploy staging migration"\n' +
+              'dominance: incomparable (neither clock dominates)\n' +
+              'survivors: [branch_a, branch_b] → surfaced side-by-side in Workboard!'
+            : 'branch_a (claude): clock {claude: 2, codex: 1}\n' +
+              'branch_b (cursor): clock {claude: 2, codex: 2, cursor: 1} // read r4 first!\n' +
+              'dominance: clock_strictly_dominates(branch_b, branch_a) == true\n' +
+              'survivors: [branch_b] → clean zero-noise fast-forward!';
+        win.append(wbar, pre);
+        rBody.append(win);
+        right.append(rTop, rBody);
+        dual.append(naive, right);
+      } else if (activeBet === 'webpush') {
+        const naive = el('div', 'ds-console-shell');
+        const nTop = el('div', 'ds-console-topbar');
+        nTop.append(el('span', '', 'Stuck local CLI or unverified relay'), pill('Blocked or risky', { tone: 'danger' }));
+        const nBody = el('div', 'ds-console-body');
+        const nd = el('div', 'ds-drawer');
+        nd.dataset.blocked = 'true';
+        const ndh = el('div', 'ds-drawer-head');
+        const ndp = el('span', 'ds-drawer-path');
+        ndp.append(lucideSpan('terminal'), 'Codex / Gemini CLI in background tab');
+        ndh.append(ndp, pill('Idle 4 hours', { tone: 'warning' }));
+        nd.append(
+          ndh,
+          el(
+            'p',
+            'ds-drawer-body',
+            'You step out for coffee; an agent hits a single [y/n] prompt in Warp tab #6 and stalls your entire pipeline — or a naive relay forwards raw secrets to the cloud.'
+          )
+        );
+        nBody.append(nd);
+        naive.append(nTop, nBody);
+
+        const right = el('div', 'ds-console-shell');
+        const rTop = el('div', 'ds-console-topbar');
+        rTop.append(
+          el('strong', '', '<5ms Rust Hook + SHA-256 Digest + RFC 8291 Push'),
+          pill(
+            pushCase === 'verified'
+              ? 'Digest matched ✓'
+              : pushCase === 'tampered'
+                ? 'Mismatch rejected!'
+                : 'Scrubbed locally',
+            { tone: pushCase === 'verified' ? 'success' : 'danger' }
+          )
+        );
+        const rBody = el('div', 'ds-console-body');
+        const seg = el('div', 'ds-stage-actions');
+        for (const [k, lbl] of [
+          ['verified', 'Valid phone approval'],
+          ['tampered', 'Tampered scope test'],
+          ['secret', 'sk_live_* secret test'],
+        ]) {
+          const b = el('button', pushCase === k ? 'ds-button primary small' : 'ds-button small', lbl);
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            pushCase = k;
+            if (jump) jump.dataset.done = 'true';
+            renderUnderHood();
+          });
+          seg.append(b);
+        }
+        rBody.append(seg);
+
+        const win = el('div', 'ds-window');
+        const wbar = el('div', 'ds-window-bar');
+        const dots = el('span', 'ds-window-dots');
+        dots.append(el('span'), el('span'), el('span'));
+        wbar.append(
+          dots,
+          el('span', 'ds-window-title', 'engram-hook ↔ RFC 8291 Push'),
+          pill('ECDH P-256', { tone: 'neutral' })
+        );
+        const pre = el('pre', 'ds-window-body');
+        if (pushCase === 'verified') {
+          pre.textContent =
+            '1. engram-hook hashes (tool, cmd, cwd) → sha256:8f31c2a9…d41e (1.8 ms)\n' +
+            '2. Simultaneous fan-out: Mac menu bar (<10 ms) + iOS Web Push (VAPID ES256)\n' +
+            '3. Phone approves digest 8f31c2a9…d41e via isolated epr_* runtime key\n' +
+            '4. Local hook verifies SHA-256 byte-for-byte → unblocks terminal, dismisses menu bar!';
+        } else if (pushCase === 'tampered') {
+          pre.textContent =
+            'local_digest:    sha256:8f31c2a9…d41e ("psql -f 004_retry_key.sql")\n' +
+            'approved_digest: sha256:00dead99…f110 (scope altered in transit!)\n' +
+            'engram-hook: DIGEST_MISMATCH → remote approval hard-rejected locally.';
+        } else {
+          pre.textContent =
+            'detected: Authorization: Bearer sk_live_51N...\n' +
+            'redact.rs: secret-bearing scope flagged BEFORE leaving localhost\n' +
+            'remote_approvable: false → push alert notifies you without transmitting secret.';
+        }
+        win.append(wbar, pre);
+        rBody.append(win);
+        right.append(rTop, rBody);
+        dual.append(naive, right);
+      } else {
+        const naive = el('div', 'ds-console-shell');
+        const nTop = el('div', 'ds-console-topbar');
+        nTop.append(el('span', '', 'Standard MCP dotfile installers'), pill('Plaintext keys on disk', { tone: 'danger' }));
+        const nBody = el('div', 'ds-console-body');
+        const nd = el('div', 'ds-drawer');
+        nd.dataset.blocked = 'true';
+        const ndh = el('div', 'ds-drawer-head');
+        const ndp = el('span', 'ds-drawer-path');
+        ndp.append(lucideSpan('circle-alert'), '~/.claude.json · ~/.codex/config.toml');
+        ndh.append(ndp, pill('Exposed to backups', { tone: 'danger' }));
+        nd.append(
+          ndh,
+          el(
+            'p',
+            'ds-drawer-body',
+            'Typical setup scripts paste raw long-lived bearer tokens into 5+ JSON/TOML dotfiles in your home folder — readable by any script or dotfile backup.'
+          )
+        );
+        nBody.append(nd);
+        naive.append(nTop, nBody);
+
+        const right = el('div', 'ds-console-shell');
+        const rTop = el('div', 'ds-console-topbar');
+        rTop.append(
+          el('strong', '', 'macOS Keychain Vault + Live IDE & OS Radar'),
+          pill(keychainTab === 'dotfiles' ? '0 secrets on disk' : '3 live sessions', { tone: 'success' })
+        );
+        const rBody = el('div', 'ds-console-body');
+        const seg = el('div', 'ds-stage-actions');
+        for (const [k, lbl] of [
+          ['dotfiles', 'Inspect config written to disk'],
+          ['radar', 'Inspect live process + IDE radar'],
+        ]) {
+          const b = el('button', keychainTab === k ? 'ds-button primary small' : 'ds-button small', lbl);
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            keychainTab = k;
+            if (jump) jump.dataset.done = 'true';
+            renderUnderHood();
+          });
+          seg.append(b);
+        }
+        rBody.append(seg);
+
+        const win = el('div', 'ds-window');
+        const wbar = el('div', 'ds-window-bar');
+        const dots = el('span', 'ds-window-dots');
+        dots.append(el('span'), el('span'), el('span'));
+        wbar.append(
+          dots,
+          el('span', 'ds-window-title', keychainTab === 'dotfiles' ? '~/.codex/config.toml' : 'engramd live radar'),
+          pill(keychainTab === 'dotfiles' ? 'Keychain' : 'SQLite + OS', { tone: 'neutral' })
+        );
+        const pre = el('pre', 'ds-window-body');
+        pre.textContent =
+          keychainTab === 'dotfiles'
+            ? '[mcp_servers.engram]\n' +
+              'url = "http://127.0.0.1:41937/mcp/codex"\n' +
+              '# ↑ Zero API keys in dotfiles! engramd injects credentials from\n' +
+              '#   macOS Keychain (SecItemCopyMatching) + queues offline writes in SQLite WAL.'
+            : '• Antigravity IDE → read-only conversation_summaries.db + workspace URI → engram (Running)\n' +
+              '• Codex (Warp)    → process tree + ~/.codex/state_5.sqlite thread → billing (Bash)\n' +
+              '• Claude Code     → engram-hook heartbeat + git HEAD receipt → inference (Active)';
+        win.append(wbar, pre);
+        rBody.append(win);
+        right.append(rTop, rBody);
+        dual.append(naive, right);
+      }
+
+      body.append(dual);
+      const foot = el('div', 'ds-stage-foot');
+      foot.append(
+        el('span', '', 'Open source under MIT — inspect every Rust crate in crates/engram-core and crates/engramd on GitHub.'),
+        pill('35 Rust + 1,583 Bun tests', { tone: 'neutral' })
+      );
+      host.replaceChildren(bar, body, foot);
+    };
+    renderUnderHood();
   }
 }
