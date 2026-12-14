@@ -175,10 +175,11 @@ function makeContinuationMockDb(initialTask?: {
 }
 
 describe("agent catalog launch metadata & task delegation", () => {
-  test("agent catalog v2 declares safe launch metadata for every harness", () => {
+  test("agent catalog v3 declares safe launch metadata for every harness", () => {
     const cat = publicAgentCatalog();
     expect(cat.version).toBe(AGENT_CATALOG_VERSION);
-    expect(cat.version).toBe(2);
+    expect(cat.version).toBe(3);
+    expect(cat.harnesses.some(h => h.harness === "grok-bot")).toBe(true);
     for (const entry of cat.harnesses) {
       expect(["terminal_cli", "ide_workspace", "desktop_app", "clipboard_only"]).toContain(entry.launch.mode);
       if (entry.launch.binary) {

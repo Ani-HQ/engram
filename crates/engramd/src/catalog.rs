@@ -143,13 +143,46 @@ pub fn default_launch_for_harness(harness: &str) -> AgentLaunchSpec {
             prompt_flag: None,
             apps: vec![],
         },
-        "opencode" | "openclaw" | "hermes" | "amp" | "devin" => AgentLaunchSpec {
-            mode: "terminal_cli".into(),
-            binary: Some(harness.to_string()),
+        "grok-bot" => AgentLaunchSpec {
+            mode: "desktop_app".into(),
+            binary: None,
+            prompt_delivery: None,
+            prompt_flag: None,
+            apps: vec!["/Applications/Grok Bot.app".into()],
+        },
+        "chatgpt" => AgentLaunchSpec {
+            mode: "desktop_app".into(),
+            binary: None,
+            prompt_delivery: None,
+            prompt_flag: None,
+            apps: vec!["/Applications/ChatGPT.app".into()],
+        },
+        "capy" => AgentLaunchSpec {
+            mode: "desktop_app".into(),
+            binary: None,
+            prompt_delivery: None,
+            prompt_flag: None,
+            apps: vec!["/Applications/Capy.app".into()],
+        },
+        "zed" => AgentLaunchSpec {
+            mode: "ide_workspace".into(),
+            binary: Some("zed".into()),
             prompt_delivery: Some("clipboard".into()),
             prompt_flag: None,
-            apps: vec![],
+            apps: vec![
+                "/Applications/Zed.app".into(),
+                "/Applications/Zed Preview.app".into(),
+            ],
         },
+        "opencode" | "openclaw" | "hermes" | "amp" | "devin" | "goose" | "aider" | "cagent" => {
+            AgentLaunchSpec {
+                mode: "terminal_cli".into(),
+                binary: Some(harness.to_string()),
+                prompt_delivery: Some("clipboard".into()),
+                prompt_flag: None,
+                apps: vec![],
+            }
+        }
         _ => AgentLaunchSpec {
             mode: "clipboard_only".into(),
             ..Default::default()
@@ -180,7 +213,7 @@ pub struct DiscoveredLocalAgent {
 
 pub fn default_catalog() -> AgentCatalogPayload {
     let raw = serde_json::json!({
-        "version": 2,
+        "version": 3,
         "harnesses": [
             {
                 "harness": "antigravity",
@@ -512,6 +545,243 @@ pub fn default_catalog() -> AgentCatalogPayload {
                     "binary": "devin",
                     "promptDelivery": "clipboard"
                 }
+            },
+            {
+                "harness": "grok-bot",
+                "label": "Grok Bot",
+                "category": "desktop",
+                "iconSymbol": "bolt.horizontal.circle",
+                "detect": {
+                    "apps": ["/Applications/Grok Bot.app"],
+                    "binaries": ["grok-agents", "grokbot"],
+                    "homePaths": [".grokbot", ".grok", "Library/Application Support/Grok Bot"]
+                },
+                "patch": {
+                    "configRelPath": ".grok/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url",
+                    "typeValue": "http"
+                },
+                "launch": {
+                    "mode": "desktop_app",
+                    "apps": ["/Applications/Grok Bot.app"]
+                }
+            },
+            {
+                "harness": "chatgpt",
+                "label": "ChatGPT",
+                "category": "desktop",
+                "iconSymbol": "bubble.left",
+                "detect": {
+                    "apps": ["/Applications/ChatGPT.app"],
+                    "binaries": [],
+                    "homePaths": ["Library/Application Support/com.openai.chat"]
+                },
+                "patch": {
+                    "configRelPath": ".chatgpt/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "desktop_app",
+                    "apps": ["/Applications/ChatGPT.app"]
+                }
+            },
+            {
+                "harness": "zed",
+                "label": "Zed",
+                "category": "coding",
+                "iconSymbol": "bolt.fill",
+                "detect": {
+                    "apps": ["/Applications/Zed.app", "/Applications/Zed Preview.app"],
+                    "binaries": ["zed"],
+                    "homePaths": [".config/zed/settings.json", ".config/zed"]
+                },
+                "patch": {
+                    "configRelPath": ".config/zed/settings.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "context_servers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "ide_workspace",
+                    "binary": "zed",
+                    "promptDelivery": "clipboard",
+                    "apps": ["/Applications/Zed.app", "/Applications/Zed Preview.app"]
+                }
+            },
+            {
+                "harness": "goose",
+                "label": "Goose",
+                "category": "cli",
+                "iconSymbol": "bird",
+                "detect": {
+                    "apps": ["/Applications/Goose.app"],
+                    "binaries": ["goose"],
+                    "homePaths": [".config/goose/config.yaml", ".config/goose"]
+                },
+                "patch": {
+                    "configRelPath": ".config/goose/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "terminal_cli",
+                    "binary": "goose",
+                    "promptDelivery": "clipboard",
+                    "apps": ["/Applications/Goose.app"]
+                }
+            },
+            {
+                "harness": "cline",
+                "label": "Cline",
+                "category": "coding",
+                "iconSymbol": "terminal.fill",
+                "detect": {
+                    "apps": [],
+                    "binaries": ["cline"],
+                    "homePaths": [
+                        "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+                        "Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+                    ]
+                },
+                "patch": {
+                    "configRelPath": "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+                    "extraConfigRelPaths": [
+                        "Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+                    ],
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "clipboard_only"
+                }
+            },
+            {
+                "harness": "roo-code",
+                "label": "Roo Code",
+                "category": "coding",
+                "iconSymbol": "sparkles.rectangle.stack",
+                "detect": {
+                    "apps": [],
+                    "binaries": [],
+                    "homePaths": [
+                        "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+                        "Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"
+                    ]
+                },
+                "patch": {
+                    "configRelPath": "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+                    "extraConfigRelPaths": [
+                        "Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"
+                    ],
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "clipboard_only"
+                }
+            },
+            {
+                "harness": "continue",
+                "label": "Continue",
+                "category": "coding",
+                "iconSymbol": "arrow.right.circle",
+                "detect": {
+                    "apps": [],
+                    "binaries": ["cn"],
+                    "homePaths": [".continue/config.json", ".continue"]
+                },
+                "patch": {
+                    "configRelPath": ".continue/config.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "clipboard_only"
+                }
+            },
+            {
+                "harness": "aider",
+                "label": "Aider",
+                "category": "cli",
+                "iconSymbol": "wrench.and.screwdriver",
+                "detect": {
+                    "apps": ["/Applications/AiderDesk.app", "/Applications/Aider Desk.app"],
+                    "binaries": ["aider"],
+                    "homePaths": [".aider-desk", ".aider.conf.yml"]
+                },
+                "patch": {
+                    "configRelPath": ".aider-desk/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "terminal_cli",
+                    "binary": "aider",
+                    "promptDelivery": "clipboard",
+                    "apps": ["/Applications/AiderDesk.app", "/Applications/Aider Desk.app"]
+                }
+            },
+            {
+                "harness": "capy",
+                "label": "Capy",
+                "category": "desktop",
+                "iconSymbol": "pawprint",
+                "detect": {
+                    "apps": ["/Applications/Capy.app"],
+                    "binaries": ["capy"],
+                    "homePaths": [".capy", "Library/Application Support/Capy"]
+                },
+                "patch": {
+                    "configRelPath": ".capy/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "desktop_app",
+                    "apps": ["/Applications/Capy.app"]
+                }
+            },
+            {
+                "harness": "cagent",
+                "label": "cagent",
+                "category": "cli",
+                "iconSymbol": "shippingbox",
+                "detect": {
+                    "apps": [],
+                    "binaries": ["cagent"],
+                    "homePaths": [".cagent", ".config/cagent"]
+                },
+                "patch": {
+                    "configRelPath": ".config/cagent/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "terminal_cli",
+                    "binary": "cagent",
+                    "promptDelivery": "clipboard"
+                }
             }
         ]
     });
@@ -623,15 +893,24 @@ pub fn validate_catalog(payload: &AgentCatalogPayload) -> bool {
 }
 
 pub fn load_catalog(data_dir: &Path) -> AgentCatalogPayload {
+    let builtin = default_catalog();
     let cache_path = data_dir.join("agent-catalog.json");
     if let Ok(raw) = fs::read_to_string(&cache_path) {
-        if let Ok(parsed) = serde_json::from_str::<AgentCatalogPayload>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<AgentCatalogPayload>(&raw) {
             if validate_catalog(&parsed) {
+                if parsed.version < builtin.version {
+                    parsed.version = builtin.version;
+                }
+                for b in builtin.harnesses {
+                    if !parsed.harnesses.iter().any(|h| h.harness == b.harness) {
+                        parsed.harnesses.push(b);
+                    }
+                }
                 return parsed;
             }
         }
     }
-    default_catalog()
+    builtin
 }
 
 pub fn refresh_catalog_from_host(data_dir: &Path, host: &str) -> Result<AgentCatalogPayload, String> {
@@ -832,8 +1111,212 @@ fn inspect_config_connection(path: &Path, patch: &AgentPatchSpec) -> (bool, &'st
     }
 }
 
+fn title_from_slug(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('.');
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_dynamic_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    for ch in raw.trim().trim_start_matches('.').chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+/// Extends the declarative catalog with any uncatalogued third-party MCP JSON config files
+/// discovered under `~/.config/<app>/`, `~/Library/Application Support/<App>/`, or `~/.<app>/`
+/// so newly installed MCP-capable agents appear automatically in `ON THIS MAC`.
+pub fn catalog_with_dynamic_agents(
+    home: &Path,
+    base: &[AgentCatalogEntry],
+) -> Vec<AgentCatalogEntry> {
+    let mut out = base.to_vec();
+    let mut claimed_rels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_harnesses: std::collections::HashSet<String> =
+        out.iter().map(|e| e.harness.clone()).collect();
+    for entry in base {
+        claimed_rels.insert(entry.patch.config_rel_path.clone());
+        for extra in &entry.patch.extra_config_rel_paths {
+            claimed_rels.insert(extra.clone());
+        }
+        for hp in &entry.detect.home_paths {
+            claimed_rels.insert(hp.clone());
+        }
+    }
+
+    let mcp_filenames = [
+        "mcp.json",
+        "mcp_config.json",
+        "mcp-config.json",
+        "mcp_settings.json",
+    ];
+    let roots = [
+        (".config", "cli"),
+        ("Library/Application Support", "desktop"),
+        ("", "cli"),
+    ];
+    let skip_dirs = [
+        ".git",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".npm",
+        ".bun",
+        ".cargo",
+        ".rustup",
+        ".cache",
+        ".Trash",
+        ".local",
+        ".agents",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".gemini",
+        ".grok",
+        ".grokbot",
+        ".codeium",
+        "Engram",
+        "engram",
+    ];
+
+    let mut dynamic_added = 0usize;
+    for (prefix, default_cat) in roots {
+        if dynamic_added >= 12 {
+            break;
+        }
+        let scan_root = if prefix.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(prefix)
+        };
+        let Ok(entries) = fs::read_dir(&scan_root) else {
+            continue;
+        };
+        for item in entries.flatten() {
+            if dynamic_added >= 12 {
+                break;
+            }
+            let dir_name = item.file_name().to_string_lossy().to_string();
+            if prefix.is_empty() && !dir_name.starts_with('.') {
+                continue;
+            }
+            if skip_dirs.iter().any(|s| s.eq_ignore_ascii_case(&dir_name)) {
+                continue;
+            }
+            let sub_path = item.path();
+            if !sub_path.is_dir() {
+                continue;
+            }
+            for fname in mcp_filenames {
+                let cand = sub_path.join(fname);
+                if !cand.is_file() {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    format!("{dir_name}/{fname}")
+                } else {
+                    format!("{prefix}/{dir_name}/{fname}")
+                };
+                if claimed_rels.contains(&rel) || claimed_rels.contains(&dir_name) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&cand) else {
+                    continue;
+                };
+                if meta.len() > 256 * 1024 {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&cand) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(obj) = parsed.as_object() else {
+                    continue;
+                };
+                let servers_key = if obj.get("mcpServers").map(Value::is_object).unwrap_or(false) {
+                    "mcpServers"
+                } else if obj.get("servers").map(Value::is_object).unwrap_or(false) {
+                    "servers"
+                } else if obj.get("context_servers").map(Value::is_object).unwrap_or(false) {
+                    "context_servers"
+                } else {
+                    continue;
+                };
+                let slug = sanitize_dynamic_slug(&dir_name);
+                if slug.is_empty() {
+                    continue;
+                }
+                let harness = if claimed_harnesses.contains(&slug) {
+                    format!("mcp-{slug}")
+                } else {
+                    slug
+                };
+                if !claimed_harnesses.insert(harness.clone()) {
+                    continue;
+                }
+                claimed_rels.insert(rel.clone());
+                let label = title_from_slug(&dir_name);
+                out.push(AgentCatalogEntry {
+                    harness,
+                    label: if label.is_empty() {
+                        dir_name.clone()
+                    } else {
+                        label
+                    },
+                    category: default_cat.into(),
+                    icon_symbol: "puzzlepiece.extension".into(),
+                    detect: AgentDetectSpec {
+                        apps: vec![],
+                        binaries: vec![],
+                        home_paths: vec![rel.clone()],
+                    },
+                    patch: AgentPatchSpec {
+                        config_rel_path: rel,
+                        extra_config_rel_paths: vec![],
+                        format: "mcp-json".into(),
+                        transport: "http".into(),
+                        root_object_key: None,
+                        servers_key: Some(servers_key.into()),
+                        url_field: Some("url".into()),
+                        type_value: None,
+                    },
+                    launch: Some(AgentLaunchSpec {
+                        mode: "clipboard_only".into(),
+                        ..Default::default()
+                    }),
+                });
+                dynamic_added += 1;
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn discover_local_agents(home: &Path, catalog: &[AgentCatalogEntry]) -> Vec<DiscoveredLocalAgent> {
-    catalog
+    let effective = catalog_with_dynamic_agents(home, catalog);
+    effective
         .iter()
         .map(|entry| {
             let mut installed = false;
@@ -889,6 +1372,18 @@ pub fn discover_local_agents(home: &Path, catalog: &[AgentCatalogEntry]) -> Vec<
                         detected_via = Some(p.to_string_lossy().to_string());
                     }
                     break;
+                }
+            }
+            if !connected && entry.harness == "grok-bot" {
+                let grok_approvals = home.join(".grok/agent-host-daemon/mcp/mcp-approvals.json");
+                if let Ok(raw) = fs::read_to_string(&grok_approvals) {
+                    if raw.contains("user-engram-local-") {
+                        connected = true;
+                        mode = "hub";
+                    } else if raw.contains("user-engram-") {
+                        connected = true;
+                        mode = "direct";
+                    }
                 }
             }
 

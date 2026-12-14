@@ -748,6 +748,10 @@ pub fn normalize_runtime_id(raw: &str) -> String {
         "claude" | "claude-code" => "claude-code".to_string(),
         "gemini" | "gemini-cli" => "gemini-cli".to_string(),
         "agy" | "antigravity" => "antigravity".to_string(),
+        "grokbot" | "grok-bot" | "grok_bot" | "grok" => "grok-bot".to_string(),
+        "chatgpt" | "chatgpt-desktop" => "chatgpt".to_string(),
+        "roo" | "roocode" | "roo-code" => "roo-code".to_string(),
+        "aider-desk" => "aider".to_string(),
         "" => "generic".to_string(),
         _ => clean,
     }
@@ -760,9 +764,20 @@ pub fn runtime_display_label(rt: &str) -> String {
         "codex" => "Codex".to_string(),
         "cursor" => "Cursor".to_string(),
         "antigravity" => "Antigravity".to_string(),
+        "grok-bot" => "Grok Bot".to_string(),
+        "chatgpt" => "ChatGPT".to_string(),
         "vscode" => "VS Code".to_string(),
         "windsurf" => "Windsurf".to_string(),
+        "zed" => "Zed".to_string(),
         "gemini-cli" => "Gemini CLI".to_string(),
+        "copilot" => "GitHub Copilot".to_string(),
+        "goose" => "Goose".to_string(),
+        "cline" => "Cline".to_string(),
+        "roo-code" => "Roo Code".to_string(),
+        "continue" => "Continue".to_string(),
+        "aider" => "Aider".to_string(),
+        "capy" => "Capy".to_string(),
+        "cagent" => "cagent".to_string(),
         "opencode" => "OpenCode".to_string(),
         "openclaw" => "OpenClaw".to_string(),
         "hermes" => "Hermes Agent".to_string(),
@@ -806,6 +821,13 @@ pub fn record_active_session_from_hook(
         return None;
     };
     guard.retain(|_, v| now.saturating_sub(v.last_seen_ms) <= SESSION_RETENTION_MS);
+    let monotonic_now = guard
+        .values()
+        .filter(|v| v.repo_key == repo_key)
+        .map(|v| v.last_seen_ms.saturating_add(1))
+        .max()
+        .unwrap_or(now)
+        .max(now);
 
     let session_key = format!("{repo_key}::{norm_rt}");
     let prev_sha = guard
@@ -823,7 +845,7 @@ pub fn record_active_session_from_hook(
             label: label.clone(),
             session_id: session_id.map(str::to_string),
             last_event: event.to_string(),
-            last_seen_ms: now,
+            last_seen_ms: monotonic_now,
             recent_tools: Vec::new(),
             last_head_sha: head_sha.map(str::to_string),
         });
@@ -834,7 +856,7 @@ pub fn record_active_session_from_hook(
         entry.session_id = Some(sid.to_string());
     }
     entry.last_event = event.to_string();
-    entry.last_seen_ms = now;
+    entry.last_seen_ms = monotonic_now;
     if let Some(sha) = head_sha.filter(|s| !s.is_empty()) {
         entry.last_head_sha = Some(sha.to_string());
     }
@@ -873,6 +895,17 @@ pub fn record_active_session_from_mcp(
         }
     });
     let Some(ws_path) = matched_ws else {
+        let virtual_rk = format!("mcp::{norm_rt}");
+        let _ = record_active_session_from_hook(
+            state,
+            &virtual_rk,
+            "/mcp/workspace",
+            &norm_rt,
+            None,
+            "McpToolCall",
+            Some(tool_name),
+            None,
+        );
         return;
     };
     let p = Path::new(&ws_path);
@@ -1157,6 +1190,7 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
     if lower_args.contains("/applications/claude.app/")
         || lower_args.contains("/applications/chatgpt.app/")
         || lower_args.contains("/applications/codex.app/")
+        || lower_args.contains("/applications/docker.app/")
         || lower_args.contains("crashpad")
         || lower_args.contains("--type=renderer")
         || lower_args.contains("--type=utility")
@@ -1237,7 +1271,23 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
         "aider" => Some("aider"),
         "goose" => Some("goose"),
         "opencode" => Some("opencode"),
+        "openclaw" => Some("openclaw"),
+        "hermes" => Some("hermes"),
+        "amp" => Some("amp"),
         "devin" => Some("devin"),
+        "grokbot" | "grok" => Some("grok-bot"),
+        "cursor-agent" => Some("cursor"),
+        "cagent" => {
+            if matches!(
+                first_sub,
+                "api" | "serve" | "daemon" | "mcp" | "version" | "help"
+            ) {
+                None
+            } else {
+                Some("cagent")
+            }
+        }
+        "capy" => Some("capy"),
         _ => None,
     }
 }
@@ -1315,6 +1365,314 @@ fn file_uri_to_local_path(uri: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn is_grok_bot_running(ps_text: &str) -> bool {
+    ps_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("--type=renderer")
+            || lower.contains("--type=utility")
+            || lower.contains("--type=gpu-process")
+            || lower.contains("crashpad")
+            || lower.contains("shipit")
+        {
+            return false;
+        }
+        lower.contains("/grok bot.app/contents/macos/grok bot")
+            || lower.contains("grok-agents")
+            || lower.contains("/grokbot.app/contents/macos/")
+    })
+}
+
+fn is_cursor_ide_running(ps_text: &str) -> bool {
+    ps_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        !lower.contains("--type=")
+            && !lower.contains("crashpad")
+            && !lower.contains("cursoruiviewservice")
+            && lower.contains("/cursor.app/contents/macos/cursor")
+    })
+}
+
+fn is_windsurf_ide_running(ps_text: &str) -> bool {
+    ps_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        !lower.contains("--type=")
+            && !lower.contains("crashpad")
+            && lower.contains("/windsurf.app/contents/macos/")
+    })
+}
+
+fn file_mtime_ms(path: &Path) -> Option<i64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_millis() as i64)
+}
+
+/// Discovers active Grok Bot (`Grok Bot.app` / `grok-agents`) sessions across:
+/// 1) Local Mac command execution (`~/.grokbot/local-exec-daemon.json` `inflightCount > 0`),
+/// 2) Local project workspaces (`~/.grok/agent-host-daemon/data.sqlite` + `projects/*`), and
+/// 3) Real-time cloud agent/canvas sync (`~/.grok/agent-host-daemon/cursor_agent_stores/*/.sync/index.sqlite`).
+fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiveSession> {
+    let mut out = Vec::new();
+    let ro_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    // 1. Check local-exec-daemon inflight status
+    let mut local_inflight = false;
+    let mut local_exec_seen_ms: i64 = 0;
+    let led_path = home.join(".grokbot/local-exec-daemon.json");
+    if let Ok(raw) = fs::read_to_string(&led_path) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            let inflight = parsed
+                .get("inflightCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let serving_at = parsed
+                .get("servingAt")
+                .and_then(Value::as_i64)
+                .or_else(|| file_mtime_ms(&led_path))
+                .unwrap_or(0);
+            if inflight > 0 && now_ms.saturating_sub(serving_at) <= ACTIVE_SESSION_WINDOW_MS {
+                local_inflight = true;
+                local_exec_seen_ms = now_ms;
+            }
+        }
+    }
+
+    // 2. Check active local project dirs mapped in `~/.grok/agent-host-daemon/data.sqlite`
+    let projects_root = home.join(".grok/agent-host-daemon/projects");
+    let data_db = home.join(".grok/agent-host-daemon/data.sqlite");
+    let mut recent_proj_dirs: HashMap<String, i64> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(&projects_root) {
+        for item in entries.flatten() {
+            let p = item.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(ms) = file_mtime_ms(&p) {
+                if now_ms.saturating_sub(ms) <= ACTIVE_SESSION_WINDOW_MS {
+                    recent_proj_dirs.insert(p.to_string_lossy().to_string(), ms);
+                }
+            }
+        }
+    }
+    if !recent_proj_dirs.is_empty() && data_db.is_file() {
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(&data_db, ro_flags) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(60));
+            let mut subagents: HashSet<String> = HashSet::new();
+            if let Ok(mut sub_stmt) = conn.prepare(
+                "SELECT key FROM ItemTable WHERE key LIKE 'agentHostDaemon:subagentChild:%' LIMIT 500",
+            ) {
+                if let Ok(rows) = sub_stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for k in rows.flatten() {
+                        if let Some(id) = k.strip_prefix("agentHostDaemon:subagentChild:") {
+                            subagents.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value FROM ItemTable WHERE key LIKE 'agentHostDaemon:execConfig:%' ORDER BY rowid DESC LIMIT 60",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                }) {
+                    let mut seen_ws: HashSet<String> = HashSet::new();
+                    for (key, blob) in rows.flatten() {
+                        let id = key
+                            .strip_prefix("agentHostDaemon:execConfig:")
+                            .unwrap_or(&key)
+                            .to_string();
+                        if subagents.contains(&id) {
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_slice::<Value>(&blob) else {
+                            continue;
+                        };
+                        let proj_dir = val
+                            .get("projectDir")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let Some(&seen_ms) = recent_proj_dirs.get(proj_dir) else {
+                            continue;
+                        };
+                        let ws_path = val
+                            .get("workspacePaths")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .filter(|s| Path::new(s).is_dir());
+                        if let Some(ws) = ws_path {
+                            let rk = canonical_repo_key(Path::new(ws));
+                            if seen_ws.insert(rk) {
+                                let badge = if now_ms.saturating_sub(seen_ms) <= 120_000 {
+                                    Some("Working")
+                                } else {
+                                    None
+                                };
+                                out.push(AntigravityLiveSession {
+                                    conversation_id: id,
+                                    workspace_path: ws.to_string(),
+                                    seen_ms,
+                                    status_badge: badge,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check real-time Grok Bot cloud agent & canvas sync stores (`cursor_agent_stores/*/.sync/index.sqlite`)
+    let mut newest_sync_ms: i64 = 0;
+    let mut newest_agent_id: Option<String> = None;
+    let mut canvas_recent = false;
+    let stores_root = home.join(".grok/agent-host-daemon/cursor_agent_stores");
+    if let Ok(entries) = fs::read_dir(&stores_root) {
+        for entry in entries.flatten() {
+            let idx_db = entry.path().join(".sync/index.sqlite");
+            if !idx_db.is_file() {
+                continue;
+            }
+            let Ok(conn) = rusqlite::Connection::open_with_flags(&idx_db, ro_flags) else {
+                continue;
+            };
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(60));
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT rel_path, last_synced_ms FROM files
+                 WHERE state = 'live'
+                   AND (rel_path LIKE 'grok-bot/agents/%' OR rel_path LIKE 'canvases/%')
+                 ORDER BY last_synced_ms DESC
+                 LIMIT 20",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) else {
+                continue;
+            };
+            for (rel_path, synced_ms) in rows.flatten() {
+                let clamped = synced_ms.min(now_ms);
+                if now_ms.saturating_sub(clamped) > ACTIVE_SESSION_WINDOW_MS {
+                    continue;
+                }
+                if clamped > newest_sync_ms {
+                    newest_sync_ms = clamped;
+                }
+                if let Some(rest) = rel_path.strip_prefix("grok-bot/agents/") {
+                    if newest_agent_id.is_none() {
+                        if let Some(id) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                            newest_agent_id = Some(id.to_string());
+                        }
+                    }
+                } else if rel_path.starts_with("canvases/") {
+                    canvas_recent = true;
+                    if newest_agent_id.is_none() {
+                        if let Some(id) = rel_path
+                            .strip_prefix("canvases/")
+                            .and_then(|r| r.split('/').next())
+                            .filter(|s| !s.is_empty())
+                        {
+                            newest_agent_id = Some(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && (local_inflight || newest_sync_ms > 0) {
+        let seen_ms = local_exec_seen_ms.max(newest_sync_ms);
+        let (virt_tail, badge) = if local_inflight {
+            ("local-mac", Some("Running"))
+        } else if canvas_recent {
+            (
+                "canvas",
+                if now_ms.saturating_sub(seen_ms) <= 120_000 {
+                    Some("Working")
+                } else {
+                    None
+                },
+            )
+        } else {
+            (
+                "cloud-agent",
+                if now_ms.saturating_sub(seen_ms) <= 120_000 {
+                    Some("Working")
+                } else {
+                    None
+                },
+            )
+        };
+        out.push(AntigravityLiveSession {
+            conversation_id: newest_agent_id.unwrap_or_else(|| "grok-bot-live".into()),
+            workspace_path: home
+                .join(".grokbot")
+                .join(virt_tail)
+                .to_string_lossy()
+                .to_string(),
+            seen_ms,
+            status_badge: badge,
+        });
+    }
+
+    out
+}
+
+/// Discovers active Cursor / Windsurf IDE workspaces modified within the last 3 minutes.
+fn lookup_vscode_family_active_workspaces(
+    home: &Path,
+    app_support_dir: &str,
+    now_ms: i64,
+) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    let ws_storage = home
+        .join("Library/Application Support")
+        .join(app_support_dir)
+        .join("User/workspaceStorage");
+    let Ok(entries) = fs::read_dir(&ws_storage) else {
+        return out;
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let vscdb = dir.join("state.vscdb");
+        let vscdb_wal = dir.join("state.vscdb-wal");
+        let mtime = file_mtime_ms(&vscdb_wal)
+            .into_iter()
+            .chain(file_mtime_ms(&vscdb))
+            .max();
+        let Some(seen_ms) = mtime else {
+            continue;
+        };
+        if now_ms.saturating_sub(seen_ms) > 180_000 {
+            continue;
+        }
+        let ws_json = dir.join("workspace.json");
+        let Ok(raw) = fs::read_to_string(&ws_json) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(folder_uri) = val.get("folder").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(local_dir) = file_uri_to_local_path(folder_uri) else {
+            continue;
+        };
+        let rk = canonical_repo_key(&local_dir);
+        if seen.insert(rk) {
+            out.push((local_dir.to_string_lossy().to_string(), seen_ms.min(now_ms)));
+        }
+    }
+    out
 }
 
 fn is_antigravity_ide_running(ps_text: &str) -> bool {
@@ -1455,6 +1813,9 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
     }
     let ps_text = String::from_utf8_lossy(&ps_out.stdout);
     let antigravity_running = is_antigravity_ide_running(&ps_text);
+    let grok_bot_running = is_grok_bot_running(&ps_text);
+    let cursor_ide_running = is_cursor_ide_running(&ps_text);
+    let windsurf_ide_running = is_windsurf_ide_running(&ps_text);
     let mut pid_to_rt: HashMap<String, &'static str> = HashMap::new();
     for line in ps_text.lines() {
         let trimmed = line.trim_start();
@@ -1473,7 +1834,12 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             pid_to_rt.insert(pid_str.to_string(), rt);
         }
     }
-    if pid_to_rt.is_empty() && !antigravity_running {
+    if pid_to_rt.is_empty()
+        && !antigravity_running
+        && !grok_bot_running
+        && !cursor_ide_running
+        && !windsurf_ide_running
+    {
         return;
     }
 
@@ -1513,7 +1879,10 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                         continue;
                     };
                     let p = Path::new(dir.trim());
-                    if dir.trim() == "/" || !p.is_dir() {
+                    if dir.trim() == "/"
+                        || dir.contains("/Library/Containers/")
+                        || !p.is_dir()
+                    {
                         continue;
                     };
                     let git = inspect_git_fast(p);
@@ -1573,6 +1942,66 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
         }
     }
 
+    if grok_bot_running {
+        for sess in lookup_grok_bot_live_sessions(&home, now) {
+            let p = Path::new(&sess.workspace_path);
+            let is_real_dir = p.is_dir();
+            let git = if is_real_dir { inspect_git_fast(p) } else { None };
+            let ws_root = git
+                .as_ref()
+                .map(|g| g.repo_root.clone())
+                .unwrap_or_else(|| sess.workspace_path.clone());
+            let repo_key = if is_real_dir {
+                canonical_repo_key(Path::new(&ws_root))
+            } else {
+                format!("grok-bot::{}", sess.conversation_id)
+            };
+            let head_sha = git.as_ref().and_then(|g| g.head_sha.clone());
+            if let Some(ref g) = git {
+                let _ = state.store.record_workspace(
+                    &ws_root,
+                    g.repo.as_deref(),
+                    g.branch.as_deref(),
+                );
+            }
+            discovered.push((
+                repo_key,
+                ws_root,
+                "grok-bot",
+                Some(sess.conversation_id),
+                head_sha,
+                sess.seen_ms,
+                sess.status_badge,
+            ));
+        }
+    }
+
+    for (ide_running, app_dir, rt_id) in [
+        (cursor_ide_running, "Cursor", "cursor"),
+        (windsurf_ide_running, "Windsurf", "windsurf"),
+    ] {
+        if ide_running {
+            for (ws_path, seen_ms) in lookup_vscode_family_active_workspaces(&home, app_dir, now) {
+                let p = Path::new(&ws_path);
+                let git = inspect_git_fast(p);
+                let ws_root = git
+                    .as_ref()
+                    .map(|g| g.repo_root.clone())
+                    .unwrap_or(ws_path);
+                let repo_key = canonical_repo_key(Path::new(&ws_root));
+                let head_sha = git.as_ref().and_then(|g| g.head_sha.clone());
+                if let Some(ref g) = git {
+                    let _ = state.store.record_workspace(
+                        &ws_root,
+                        g.repo.as_deref(),
+                        g.branch.as_deref(),
+                    );
+                }
+                discovered.push((repo_key, ws_root, rt_id, None, head_sha, seen_ms, None));
+            }
+        }
+    }
+
     if let Ok(mut guard) = state.active_sessions.lock() {
         for (repo_key, ws_root, rt, sid, head_sha, seen_ms, status_badge) in discovered {
             let session_key = format!("{repo_key}::{rt}");
@@ -1589,7 +2018,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 last_head_sha: head_sha.clone(),
             });
             entry.cwd = ws_root;
-            if sid.is_some() && (entry.session_id.is_none() || rt == "antigravity") {
+            if sid.is_some() && (entry.session_id.is_none() || matches!(rt, "antigravity" | "grok-bot")) {
                 entry.session_id = sid;
             }
             if entry.last_head_sha.is_none() && head_sha.is_some() {
@@ -1598,10 +2027,10 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             if entry.last_event == "SessionEnd" {
                 entry.last_event = "LiveProcess".to_string();
             }
-            if rt == "antigravity" {
+            if matches!(rt, "antigravity" | "grok-bot") {
                 entry
                     .recent_tools
-                    .retain(|t| t != "Running" && t != "Waiting");
+                    .retain(|t| !matches!(t.as_str(), "Running" | "Waiting" | "Working"));
                 if let Some(badge) = status_badge {
                     if entry.recent_tools.is_empty() {
                         entry.recent_tools.push(badge.to_string());
@@ -3147,6 +3576,74 @@ mod tests {
         assert_eq!(found[0].conversation_id, "conv-running");
         assert_eq!(found[0].workspace_path, ws_space.to_string_lossy());
         assert_eq!(found[0].status_badge, Some("Running"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn grok_bot_live_session_and_dynamic_mcp_discovery_work_end_to_end() {
+        assert!(is_grok_bot_running(
+            " 55216 /Applications/Grok Bot.app/Contents/MacOS/Grok Bot"
+        ));
+        assert!(is_grok_bot_running(" 52213 grok-agents grok-agents"));
+        assert!(!is_grok_bot_running(
+            " 1274 /Applications/Grok Bot.app/Contents/Frameworks/Grok Bot Helper (Renderer).app/Contents/MacOS/Grok Bot Helper (Renderer) --type=renderer"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("engram-grok-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Dynamic third-party MCP config discovery
+        let mystery_dir = tmp.join(".config/mystery-agent");
+        fs::create_dir_all(&mystery_dir).unwrap();
+        fs::write(
+            mystery_dir.join("mcp.json"),
+            r#"{"mcpServers":{"demo":{"url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let cat = crate::catalog::default_catalog();
+        assert!(cat.harnesses.iter().any(|h| h.harness == "grok-bot"));
+        let discovered = crate::catalog::discover_local_agents(&tmp, &cat.harnesses);
+        let mystery = discovered
+            .iter()
+            .find(|a| a.harness == "mystery-agent")
+            .expect("dynamic MCP agent auto-discovered");
+        assert!(mystery.installed);
+        assert_eq!(mystery.label, "Mystery Agent");
+
+        // 2. Grok Bot cloud canvas sync store (`cursor_agent_stores/*/.sync/index.sqlite`)
+        let sync_dir = tmp.join(".grok/agent-host-daemon/cursor_agent_stores/u1/.sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let sync_db = sync_dir.join("index.sqlite");
+        let conn = rusqlite::Connection::open(&sync_db).unwrap();
+        conn.execute(
+            "CREATE TABLE files (
+                rel_path TEXT PRIMARY KEY,
+                last_synced_ms INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'live'
+            )",
+            [],
+        )
+        .unwrap();
+        let now_test_ms = 1797247500_000i64;
+        conn.execute(
+            "INSERT INTO files VALUES ('canvases/cd06bc7d-a21b/canvas.json', ?1, 'live')",
+            rusqlite::params![now_test_ms - 8_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files VALUES ('grok-bot/agents/fe4098fc-7df8/assets/out.txt', ?1, 'live')",
+            rusqlite::params![now_test_ms - 15_000],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sessions = lookup_grok_bot_live_sessions(&tmp, now_test_ms);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].workspace_path.ends_with("/.grokbot/canvas"));
+        assert_eq!(sessions[0].status_badge, Some("Working"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

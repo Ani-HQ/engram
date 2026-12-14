@@ -537,6 +537,15 @@ pub fn sync_managed_agent_skill(home: &Path) -> Result<bool, String> {
                 .join("SKILL.md"),
         );
     }
+    for opt_root in [
+        home.join(".grok"),
+        home.join(".aider-desk"),
+        home.join(".config").join("goose"),
+    ] {
+        if opt_root.exists() {
+            targets.push(opt_root.join("skills").join("engram-memory").join("SKILL.md"));
+        }
+    }
     for dest in targets {
         if dest.exists() {
             let existing = fs::read_to_string(&dest).unwrap_or_default();

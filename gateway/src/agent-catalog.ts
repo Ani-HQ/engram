@@ -33,7 +33,7 @@ export interface AgentCatalogEntry {
   launch: AgentCatalogLaunch;
 }
 
-export const AGENT_CATALOG_VERSION = 2;
+export const AGENT_CATALOG_VERSION = 3;
 
 /**
  * Canonical declarative catalog of supported local agent runtimes, their safe
@@ -374,6 +374,245 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = Object.freeze([
     launch: {
       mode: "terminal_cli",
       binary: "devin",
+      promptDelivery: "clipboard",
+    },
+  },
+  {
+    harness: "grok-bot",
+    label: "Grok Bot",
+    category: "desktop",
+    iconSymbol: "bolt.horizontal.circle",
+    detect: {
+      apps: ["/Applications/Grok Bot.app"],
+      binaries: ["grok-agents", "grokbot"],
+      homePaths: [".grokbot", ".grok", "Library/Application Support/Grok Bot"],
+    },
+    patch: {
+      configRelPath: ".grok/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+      typeValue: "http",
+    },
+    launch: {
+      mode: "desktop_app",
+      apps: ["/Applications/Grok Bot.app"],
+    },
+  },
+  {
+    harness: "chatgpt",
+    label: "ChatGPT",
+    category: "desktop",
+    iconSymbol: "bubble.left",
+    detect: {
+      apps: ["/Applications/ChatGPT.app"],
+      binaries: [],
+      homePaths: ["Library/Application Support/com.openai.chat"],
+    },
+    patch: {
+      configRelPath: ".chatgpt/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "desktop_app",
+      apps: ["/Applications/ChatGPT.app"],
+    },
+  },
+  {
+    harness: "zed",
+    label: "Zed",
+    category: "coding",
+    iconSymbol: "bolt.fill",
+    detect: {
+      apps: ["/Applications/Zed.app", "/Applications/Zed Preview.app"],
+      binaries: ["zed"],
+      homePaths: [".config/zed/settings.json", ".config/zed"],
+    },
+    patch: {
+      configRelPath: ".config/zed/settings.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "context_servers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "ide_workspace",
+      binary: "zed",
+      promptDelivery: "clipboard",
+      apps: ["/Applications/Zed.app", "/Applications/Zed Preview.app"],
+    },
+  },
+  {
+    harness: "goose",
+    label: "Goose",
+    category: "cli",
+    iconSymbol: "bird",
+    detect: {
+      apps: ["/Applications/Goose.app"],
+      binaries: ["goose"],
+      homePaths: [".config/goose/config.yaml", ".config/goose"],
+    },
+    patch: {
+      configRelPath: ".config/goose/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "terminal_cli",
+      binary: "goose",
+      promptDelivery: "clipboard",
+      apps: ["/Applications/Goose.app"],
+    },
+  },
+  {
+    harness: "cline",
+    label: "Cline",
+    category: "coding",
+    iconSymbol: "terminal.fill",
+    detect: {
+      apps: [],
+      binaries: ["cline"],
+      homePaths: [
+        "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+        "Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+      ],
+    },
+    patch: {
+      configRelPath:
+        "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+      extraConfigRelPaths: [
+        "Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+      ],
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "clipboard_only",
+    },
+  },
+  {
+    harness: "roo-code",
+    label: "Roo Code",
+    category: "coding",
+    iconSymbol: "sparkles.rectangle.stack",
+    detect: {
+      apps: [],
+      binaries: [],
+      homePaths: [
+        "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+        "Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+      ],
+    },
+    patch: {
+      configRelPath:
+        "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+      extraConfigRelPaths: [
+        "Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+      ],
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "clipboard_only",
+    },
+  },
+  {
+    harness: "continue",
+    label: "Continue",
+    category: "coding",
+    iconSymbol: "arrow.right.circle",
+    detect: {
+      apps: [],
+      binaries: ["cn"],
+      homePaths: [".continue/config.json", ".continue"],
+    },
+    patch: {
+      configRelPath: ".continue/config.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "clipboard_only",
+    },
+  },
+  {
+    harness: "aider",
+    label: "Aider",
+    category: "cli",
+    iconSymbol: "wrench.and.screwdriver",
+    detect: {
+      apps: ["/Applications/AiderDesk.app", "/Applications/Aider Desk.app"],
+      binaries: ["aider"],
+      homePaths: [".aider-desk", ".aider.conf.yml"],
+    },
+    patch: {
+      configRelPath: ".aider-desk/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "terminal_cli",
+      binary: "aider",
+      promptDelivery: "clipboard",
+      apps: ["/Applications/AiderDesk.app", "/Applications/Aider Desk.app"],
+    },
+  },
+  {
+    harness: "capy",
+    label: "Capy",
+    category: "desktop",
+    iconSymbol: "pawprint",
+    detect: {
+      apps: ["/Applications/Capy.app"],
+      binaries: ["capy"],
+      homePaths: [".capy", "Library/Application Support/Capy"],
+    },
+    patch: {
+      configRelPath: ".capy/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "desktop_app",
+      apps: ["/Applications/Capy.app"],
+    },
+  },
+  {
+    harness: "cagent",
+    label: "cagent",
+    category: "cli",
+    iconSymbol: "shippingbox",
+    detect: {
+      apps: [],
+      binaries: ["cagent"],
+      homePaths: [".cagent", ".config/cagent"],
+    },
+    patch: {
+      configRelPath: ".config/cagent/mcp.json",
+      format: "mcp-json",
+      transport: "http",
+      serversKey: "mcpServers",
+      urlField: "url",
+    },
+    launch: {
+      mode: "terminal_cli",
+      binary: "cagent",
       promptDelivery: "clipboard",
     },
   },

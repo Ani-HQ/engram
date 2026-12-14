@@ -1,7 +1,8 @@
 use crate::catalog::{
-    discover_local_agents, load_catalog, refresh_catalog_from_host, AgentLaunchSpec,
-    AgentCatalogPayload, DiscoveredLocalAgent,
+    catalog_with_dynamic_agents, discover_local_agents, load_catalog, refresh_catalog_from_host,
+    AgentCatalogPayload, AgentLaunchSpec, DiscoveredLocalAgent,
 };
+use crate::handoff::{normalize_runtime_id, runtime_display_label};
 use crate::cloud::{console_request, post_public_json, retire_token};
 use crate::config_patch::{
     find_catalog_entry, patch_harness_with_entry, unpatch_harness_with_entry,
@@ -212,6 +213,47 @@ pub fn handle_admin_request(
     }
 }
 
+fn parse_utc_iso_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 || !s.ends_with('Z') {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u64 = s.get(5..7)?.parse().ok()?;
+    let d: u64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let frac_part = s.get(19..s.len() - 1).unwrap_or("");
+    let millis: i64 = if let Some(digits) = frac_part.strip_prefix('.') {
+        let mut ms = 0i64;
+        for i in 0..3 {
+            let b = digits.as_bytes().get(i).copied().unwrap_or(b'0');
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            ms = ms * 10 + (b - b'0') as i64;
+        }
+        ms
+    } else if frac_part.is_empty() {
+        0
+    } else {
+        return None;
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let yr = y - if m <= 2 { 1 } else { 0 };
+    let era = if yr >= 0 { yr } else { yr - 399 } / 400;
+    let yoe = (yr - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let total_secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    Some(total_secs * 1000 + millis)
+}
+
 fn build_local_entry_json(
     agent: &DiscoveredLocalAgent,
     launch: Option<&AgentLaunchSpec>,
@@ -250,14 +292,25 @@ fn build_local_entry_json(
         ))
         || agent.harness == "cursor";
 
+    let is_cloud_desktop = matches!(
+        agent.harness.as_str(),
+        "grok-bot" | "chatgpt" | "claude-desktop" | "capy"
+    );
+    let effective_connected = agent.connected || (agent.installed && is_cloud_desktop && conn_id.is_some());
+    let effective_mode = if !agent.connected && effective_connected {
+        "oauth"
+    } else {
+        agent.connection_mode.as_str()
+    };
+
     json!({
         "harness": agent.harness,
         "label": agent.label,
         "category": agent.category,
         "iconSymbol": agent.icon_symbol,
         "installed": agent.installed,
-        "connected": agent.connected,
-        "connectionMode": agent.connection_mode,
+        "connected": effective_connected,
+        "connectionMode": effective_mode,
         "configPath": agent.config_path,
         "detectedVia": agent.detected_via,
         "connectionId": conn_id,
@@ -472,6 +525,7 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
     }
 
     let mut matched_conn_ids: HashSet<String> = HashSet::new();
+    let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
     let local_agents_json: Vec<Value> = discovered
         .iter()
         .map(|agent| {
@@ -481,6 +535,10 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                 if status != "authorized" || archived {
                     return false;
                 }
+                let cid = conn.get("id").and_then(Value::as_str).unwrap_or("");
+                if matched_conn_ids.contains(cid) {
+                    return false;
+                }
                 let conn_harness = conn
                     .get("harness")
                     .and_then(Value::as_str)
@@ -488,6 +546,7 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                     .to_ascii_lowercase();
                 if conn_harness == agent.harness
                     || (agent.harness == "claude-code" && conn_harness == "claude")
+                    || (agent.harness == "grok-bot" && matches!(conn_harness.as_str(), "grok" | "grokbot"))
                 {
                     return true;
                 }
@@ -497,7 +556,7 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
             if let Some(cid) = matched.and_then(|c| c.get("id").and_then(Value::as_str)) {
                 matched_conn_ids.insert(cid.to_string());
             }
-            let launch_spec = find_catalog_entry(&catalog.harnesses, &agent.harness)
+            let launch_spec = find_catalog_entry(&effective_harnesses, &agent.harness)
                 .map(|e| e.effective_launch());
             build_local_entry_json(agent, launch_spec.as_ref(), matched, &scope_by_id)
         })
@@ -536,7 +595,55 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
         })
         .collect();
 
-    let active_sessions = list_active_sessions_json(state);
+    let mut active_sessions = list_active_sessions_json(state);
+    let now_epoch_ms = now_ms();
+    let existing_live_rts: HashSet<String> = active_sessions
+        .iter()
+        .filter_map(|s| s.get("runtime").and_then(Value::as_str).map(normalize_runtime_id))
+        .collect();
+    for conn in &remote_connections {
+        let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
+        let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
+        if status != "authorized" || archived {
+            continue;
+        }
+        let Some(last_iso) = conn.get("lastContactAt").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(seen_ms) = parse_utc_iso_ms(last_iso) else {
+            continue;
+        };
+        if now_epoch_ms.saturating_sub(seen_ms) > 10 * 60 * 1000 {
+            continue;
+        }
+        let raw_h = conn
+            .get("harness")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| conn.get("displayName").and_then(Value::as_str))
+            .unwrap_or("cloud-agent");
+        let norm_rt = normalize_runtime_id(raw_h);
+        if existing_live_rts.contains(&norm_rt) || norm_rt == "engram-menubar" {
+            continue;
+        }
+        let label = conn
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| runtime_display_label(&norm_rt));
+        let cid = conn.get("id").and_then(Value::as_str).unwrap_or("cloud");
+        active_sessions.push(json!({
+            "repoKey": format!("cloud::{cid}"),
+            "cwd": "/cloud/remote",
+            "runtime": norm_rt,
+            "label": label,
+            "sessionId": cid,
+            "lastEvent": "CloudMcpContact",
+            "lastSeenMs": seen_ms.min(now_epoch_ms),
+            "recentTools": ["MCP active"],
+        }));
+    }
     let pending_drains = list_pending_drains_json(state);
     let mut session_by_repo: HashMap<String, String> = HashMap::new();
     for s in &active_sessions {
@@ -776,6 +883,8 @@ fn poll_device_flow_until_done(
                     let device = computer_name();
                     let sess_opt = cred.companion_session.clone();
                     let ws_opt = cred.workspace_id;
+                    let effective_harnesses =
+                        catalog_with_dynamic_agents(&home, &catalog.harnesses);
                     for agent in discover_local_agents(&home, &catalog.harnesses) {
                         if agent.installed || cred.harness_tokens.contains_key(&agent.harness) {
                             if let Some(ref sess) = sess_opt {
@@ -789,7 +898,9 @@ fn poll_device_flow_until_done(
                                     false,
                                 );
                             }
-                            if let Some(entry) = find_catalog_entry(&catalog.harnesses, &agent.harness) {
+                            if let Some(entry) =
+                                find_catalog_entry(&effective_harnesses, &agent.harness)
+                            {
                                 let url = hub_mcp_url_for(&state, &entry.harness);
                                 let _ = patch_harness_with_entry(
                                     &home,
@@ -833,6 +944,7 @@ fn handle_agents_connect(state: &HubState, body: &Value) -> (u16, Value) {
 
     let catalog = load_catalog(&state.data_dir);
     let home = home_dir();
+    let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
     let targets: Vec<String> = if all_installed {
         discover_local_agents(&home, &catalog.harnesses)
             .into_iter()
@@ -854,7 +966,7 @@ fn handle_agents_connect(state: &HubState, body: &Value) -> (u16, Value) {
 
     let mut results: Vec<Value> = Vec::new();
     for h in targets {
-        let Some(entry) = find_catalog_entry(&catalog.harnesses, &h) else {
+        let Some(entry) = find_catalog_entry(&effective_harnesses, &h) else {
             return (400, json!({ "error": format!("Unsupported harness '{h}'") }));
         };
         if let (Some(c), Some((sess, ws_id))) = (cred.as_mut(), session_info.as_ref()) {
@@ -881,10 +993,11 @@ fn handle_agents_disconnect(state: &HubState, body: &Value) -> (u16, Value) {
         return (400, json!({ "error": "Provide harness." }));
     };
     let catalog = load_catalog(&state.data_dir);
-    let Some(entry) = find_catalog_entry(&catalog.harnesses, harness) else {
+    let home = home_dir();
+    let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
+    let Some(entry) = find_catalog_entry(&effective_harnesses, harness) else {
         return (400, json!({ "error": format!("Unsupported harness '{harness}'") }));
     };
-    let home = home_dir();
     let plan = match unpatch_harness_with_entry(&home, entry, true) {
         Ok(p) => p,
         Err(err) => return (500, json!({ "error": err })),
