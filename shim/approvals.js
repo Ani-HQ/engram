@@ -210,9 +210,13 @@ async function nativeHandoff(runtime, input, config, deps = {}) {
 async function evidenceHook(runtime, input, event, config, deps = {}) {
   // SessionEnd does not consistently include turn_id on Codex.
   if (!['claude', 'codex'].includes(runtime) || config.product !== productFor(runtime) || input.hook_event_name !== event || typeof input.session_id !== 'string') return {};
-  const matching = entries(config).filter(entry => entry.sessionId === input.session_id && entry.runtime === runtime && ['waiting', 'returned'].includes(entry.status));
+  const matching = entries(config).filter(entry => entry.sessionId === input.session_id && entry.runtime === runtime && ['waiting', 'returned', 'response_window_ended'].includes(entry.status));
   if (event === 'SessionEnd') {
-    for (const entry of matching) { try { await ack(config, entry, 'cancelled', deps); entry.status = 'cancelled'; writePrivate(entryFile(config, entry.nativeRequestId), entry); } catch {} }
+    for (const entry of matching) {
+      if (['waiting', 'response_window_ended'].includes(entry.status)) {
+        try { await ack(config, entry, 'cancelled', deps); entry.status = 'cancelled'; writePrivate(entryFile(config, entry.nativeRequestId), entry); } catch {}
+      }
+    }
     return {};
   }
   if (!['PostToolUse', 'PostToolUseFailure'].includes(event)) return {};
@@ -228,10 +232,17 @@ async function evidenceHook(runtime, input, event, config, deps = {}) {
     && (!entry.turnId || entry.turnId === input.turn_id));
   // No tool_use_id exists on PermissionRequest. Concurrent identical operations
   // are ambiguous, so do not assign execution evidence to either request.
-  if (candidates.length !== 1) return {};
-  const entry = candidates[0];
-  try { await ack(config, entry, 'started', deps); entry.status = 'started'; writePrivate(entryFile(config, entry.nativeRequestId), entry); }
-  catch { /* A native result is not replayed as a new decision. */ }
+  if (candidates.length === 1 && event === 'PostToolUse') {
+    const entry = candidates[0];
+    try { await ack(config, entry, 'started', deps); entry.status = 'started'; writePrivate(entryFile(config, entry.nativeRequestId), entry); }
+    catch { /* A native result is not replayed as a new decision. */ }
+    return {};
+  }
+  // If the remote response window ended without a remote decision (`response_window_ended`)
+  // and the session then proceeded in the native terminal, update Engram to answered_elsewhere.
+  for (const entry of matching.filter(item => item.status === 'response_window_ended' && !item.decisionId && (!item.turnId || item.turnId === input.turn_id))) {
+    try { await ack(config, entry, 'answered_elsewhere', deps); entry.status = 'answered_elsewhere'; writePrivate(entryFile(config, entry.nativeRequestId), entry); } catch {}
+  }
   return {};
 }
 

@@ -1,6 +1,6 @@
 import type { TokenRecord } from "./policies";
 
-export type LiveEventKind = "activity" | "workboard" | "memory" | "spheres";
+export type LiveEventKind = "activity" | "workboard" | "memory" | "spheres" | "attention";
 
 interface LiveClient {
   controller: ReadableStreamDefaultController<Uint8Array>;

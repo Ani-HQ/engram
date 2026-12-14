@@ -71,6 +71,9 @@ describe("decision delivery and execution are different states", () => {
     expect(effectiveRequestStatus({ ...row, expires_at: new Date(now - 1) }, now)).toBe("expired");
     expect(transitionNative(row, "response_window_ended")).toBe("response_window_ended");
     expect(effectiveRequestStatus({ ...row, status: "response_window_ended", expires_at: null }, now)).toBe("response_window_ended");
+    expect(transitionNative({ ...row, status: "response_window_ended" }, "answered_elsewhere")).toBe("answered_elsewhere");
+    expect(transitionNative({ ...row, status: "response_window_ended" }, "cancelled")).toBe("cancelled");
+    expect(() => transitionNative({ ...row, status: "response_window_ended", decision_id: "d1", decision: "approve" }, "started")).toThrow("ended");
   });
   test("hook return is not native acceptance and cannot imply work resumed", () => {
     const decided = { ...row, decision_id: "decision-1", decision: "approve", status: "decision_queued" };

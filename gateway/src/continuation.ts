@@ -9,6 +9,7 @@ import { parseReportedSource } from "./agent-source";
 import { judgeFreshness, judgeTaskMatches, type StaleDecision } from "./continuation-jev";
 import { inferSphereForSlug, pageMatchesSpheres } from "./connection-scopes";
 import { publishHandoffEvent, type HandoffEventKind } from "./handoff-triggers";
+import { publishWorkspaceEvent } from "./live-stream";
 import { applyCanvasMutation, detectCanvasConflicts, getCanvas, mergeCanvasCrdt, type CanvasCrdtState, type PlanStepCrdt } from "./workboard";
 import { handoffPickUp } from "../../shim/instructions.js";
 
@@ -617,6 +618,7 @@ export async function checkpointTask(token: TokenRecord, raw: unknown, db: postg
   }) as Promise<CheckpointReceipt>);
 
   if (!committed.duplicate) {
+    publishWorkspaceEvent(actor.orgId, "attention", { taskId: committed.taskId });
     // Best-effort sync to living work_canvases (outside tx so minimal mocks stay clean).
     if (input.sphere || input.facets || input.signals || input.merge === "crdt" || input.trigger === "completed") {
       const work = syncCheckpointCanvas(db, actor.orgId, actor.name, committed.taskId, input, effectiveRecord).catch(() => {});
@@ -913,6 +915,7 @@ export async function setTaskState(token: TokenRecord, id: string, action: "clos
           ? await db`UPDATE continuation_tasks SET deleted_at = coalesce(deleted_at, now()), deleted_by = coalesce(deleted_by, ${actor.name}) WHERE org_id = ${actor.orgId} AND id = ${id} RETURNING *`
           : await db`UPDATE continuation_tasks SET deleted_at = NULL, deleted_by = NULL WHERE org_id = ${actor.orgId} AND id = ${id} RETURNING *`;
     if (!rows[0]) throw new ContinuationError("Task not found.", 404, "task_not_found");
+    publishWorkspaceEvent(actor.orgId, "attention", { taskId: id });
     return { task: mapTask(rows[0]) };
   });
 }

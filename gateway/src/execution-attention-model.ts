@@ -14,7 +14,7 @@ export const MODES = Object.freeze({
   devin: "devin-pre-tool",
 });
 export const LIVE_RUNTIME_MS = 120_000;
-export const TERMINAL_REQUESTS = new Set(["completed", "denied", "expired", "cancelled", "answered_elsewhere", "response_window_ended"]);
+export const TERMINAL_REQUESTS = new Set(["completed", "denied", "expired", "cancelled", "answered_elsewhere"]);
 export const iso = (value: unknown): string | null => value ? new Date(value as string).toISOString() : null;
 export const hashSecret = (value: string) => createHash("sha256").update(value).digest("hex");
 export function canonicalOperation(value: unknown): string {
@@ -129,6 +129,9 @@ export function transitionNative(row: any, update: string) {
   if (!next) throw new ExecutionAttentionError("Unknown native acknowledgement");
   if (next === row.status) return row.status;
   if (terminal) throw new ExecutionAttentionError("The native request has already ended", 409, "request_ended");
+  if (row.status === "response_window_ended" && !["answered_elsewhere", "cancelled"].includes(next)) {
+    throw new ExecutionAttentionError("The Engram response window has already ended", 409, "request_ended");
+  }
   if (["decision_returned", "acknowledged"].includes(next) && !row.decision_id) throw new ExecutionAttentionError("No decision has been made for this request", 409);
   if (["started", "completed"].includes(next) && (!row.decision_id || row.decision !== "approve" || !["decision_returned", "acknowledged", "started"].includes(row.status))) throw new ExecutionAttentionError("Execution evidence must follow the matching approval response", 409);
   if (next === "response_window_ended" && ["acknowledged", "started"].includes(row.status)) throw new ExecutionAttentionError("A local response window cannot replace confirmed native evidence", 409);

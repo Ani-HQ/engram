@@ -1994,6 +1994,10 @@ function connectLiveWorkspaceStream() {
     liveRefreshTimers.set(kind, setTimeout(() => {
       if (source !== liveWorkspaceSource || epoch !== authEpoch || state.session?.org.id !== orgId || sessionMutation || document.hidden) return;
       if (kind === "activity" && activityHistoryActive() && !state.loading && !dialog.open) loadActivity({ quiet: true });
+      else if (kind === "attention") {
+        if (state.view === "inbox" || state.view === "jobs") workPanel?.refreshQuietly?.();
+        if (state.view === "inbox") runtimePanel?.refreshQuietly?.();
+      }
       else if (kind === "workboard" && state.view === "workboard") workboardPanel?.refreshQuietly?.();
       else if (kind === "spheres" && state.view === "spheres") spheresPanel?.refreshQuietly?.();
       else if (kind === "memory" && state.view === "memory" && !dialog.open) {

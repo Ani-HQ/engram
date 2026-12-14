@@ -1,5 +1,6 @@
 use crate::admin::{computer_name, handle_admin_request, DeviceFlowState};
 use crate::cloud::{call_cloud_tool_fast, call_cloud_tool_for_harness, forward_mcp_jsonrpc};
+use crate::config_patch::refresh_existing_managed_hooks_and_skills;
 use crate::handoff::{
     canonical_repo_key, check_hook_handoff_directive, check_mcp_handoff_notice,
     normalize_runtime_id, on_checkpoint_saved, parse_mcp_json_text,
@@ -10,7 +11,8 @@ use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
     consume_pending_steer_for_hook, consume_pending_steer_for_mcp, handle_permission_hook,
     handle_permission_hook_with_probe, heartbeat_and_claim_remote_steers,
-    on_lifecycle_hook_settle_permissions, LocalPermissionTicket, QueuedSteer,
+    on_lifecycle_hook_settle_permissions, on_mcp_call_settle_permissions, LocalPermissionTicket,
+    QueuedSteer,
 };
 use crate::store::{now_ms, EncryptedLocalStore};
 use engram_core::{
@@ -533,6 +535,7 @@ impl HubState {
         if method == "tools/call" {
             if let Some(h) = harness {
                 record_active_session_from_mcp(self, h, tool_name, &args);
+                on_mcp_call_settle_permissions(self, h, &args);
             }
         }
 
@@ -1239,6 +1242,11 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
     // Background pulse: full runtime heartbeat every 45s; fast 4s steer claim only while an agent is active
     let rc_state = Arc::clone(&state);
     thread::spawn(move || {
+        if std::env::var("ENGRAMD_DATA_DIR").is_err() {
+            if let Ok(home) = std::env::var("HOME") {
+                refresh_existing_managed_hooks_and_skills(Path::new(&home));
+            }
+        }
         heartbeat_and_claim_remote_steers(&rc_state, true);
         let mut ticks: u64 = 0;
         while !rc_state.shutdown.load(Ordering::Relaxed) {

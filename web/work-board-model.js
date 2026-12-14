@@ -12,7 +12,7 @@ export function attentionStatus(item = {}) {
     decision_returned: 'Response returned · awaiting native confirmation',
     acknowledged: item.decision === 'deny' ? 'Agent accepted denial' : 'Agent accepted approval · awaiting work update',
     started: 'Action started', completed: 'Action completed', denied: 'Request denied',
-    expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Answered elsewhere',
+    expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent',
     response_window_ended: 'Engram response window ended',
     superseded: 'Superseded by newer job context',
   };

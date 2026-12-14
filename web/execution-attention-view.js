@@ -3,7 +3,7 @@ import { evidenceList, loadingState, observeLoadingMotion, slidingIndicator } fr
 import { attentionKinds, attentionStatus, attentionAvailability, filterAttention, isWaitingAttention, operationFields, stableWorkOrder, workTime, workAgo, workDeadline } from './work-board-model.js';
 import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, productName, codeScope, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, refreshWorkTimes } from './work-board-dom.js';
 
-const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Answered elsewhere', response_window_ended: 'Engram response window ended' };
+const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent', response_window_ended: 'Engram response window ended' };
 
 export function executionAttentionView({ api, isCurrent = () => true, fail = () => {}, requestId = null, initialState = {}, onSelectRequest = () => {}, onCloseRequest = () => {}, onOpenJob = null, pollMs = 5000, now = () => Date.now() }) {
   let disposed = false, loading = false, listVersion = 0, detailVersion = 0, data = null, listError = '', detailError = '', rows = [];
@@ -178,6 +178,15 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       data = result; rows = stableWorkOrder(rows, result.requests); listError = '';
       if (result.serverNow && Number.isFinite(Date.parse(result.serverNow))) offset = Date.parse(result.serverNow) - now();
       if (!quiet) announce.textContent = `${rows.filter(isWaitingAttention).length} pending requests received.`;
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const settledTags = new Set(rows.filter(item => item.status !== 'pending').map(item => `engram-req-${item.id}`));
+        if (settledTags.size) {
+          navigator.serviceWorker.ready
+            .then(reg => typeof reg?.getNotifications === 'function' ? reg.getNotifications() : [])
+            .then(notes => notes.forEach(note => { if (settledTags.has(note?.tag)) note.close?.(); }))
+            .catch(() => null);
+        }
+      }
     } catch (error) { if (current() && version === listVersion) { fail(error); listError = error.message || 'Requests could not be loaded.'; } }
     finally { if (current() && version === listVersion) { loading = false; renderList(); } }
   }
@@ -249,5 +258,5 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   const tick = () => { if (!current() || document.hidden) return; load({ quiet: true }); if (selectedId) loadDetail({ quiet: true }); };
   const timer = pollMs > 0 ? setInterval(tick, Math.max(1000, pollMs)) : null;
   renderList(); load(); if (selectedId) { decisionBusy = decisionStates.get(selectedId)?.state === 'sending'; loadDetail({ force: true }); }
-  return { element, openRequest, closeDetail, refresh: () => { load(); if (selectedId) loadDetail({ reconcile: true }); }, snapshot: () => ({ ...state, selectedId, decisionStates }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
+  return { element, openRequest, closeDetail, refresh: () => { load(); if (selectedId) loadDetail({ reconcile: true }); }, refreshQuietly: () => { load({ quiet: true }); if (selectedId) loadDetail({ quiet: true }); }, snapshot: () => ({ ...state, selectedId, decisionStates }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
 }

@@ -3,6 +3,7 @@ import type postgres from "postgres";
 import { sql } from "./db";
 import { currentOrg } from "./context";
 import { dataSql } from "./db";
+import { publishWorkspaceEvent } from "./live-stream";
 import { getOrg, withOrg } from "./orgs";
 import { normalizeToken } from "./policies";
 import { getReportedAttention, listReportedAttention } from "./execution-reported";
@@ -183,6 +184,7 @@ export async function decideExecutionRequest(token: TokenRecord, value: string, 
       : (steeringNote ? `Denial saved with steering instruction: ${steeringNote}` : "Denial saved; waiting for the native agent.");
     await event(tx as unknown as postgres.Sql, row, "decision_queued", detail, actor.email!);
   });
+  publishWorkspaceEvent(actor.orgId, "attention", { requestId: value, status: "decision_queued" });
   return getExecutionRequest(actor, value, db);
 }
 export async function listAttentionPushState(token: TokenRecord, db: postgres.Sql = sql) {
@@ -228,6 +230,7 @@ export async function revokeExecutionRuntime(token: TokenRecord, value: string, 
       WHERE id = ${value} AND org_id = ${actor.orgId} AND reviewer_email = ${actor.email!} AND reviewer_member_id = ${member.id} RETURNING id`;
     if (!rows[0]) throw new ExecutionAttentionError("Runtime not found or you are not its paired reviewer", 404);
   });
+  publishWorkspaceEvent(actor.orgId, "attention", { runtimeId: value, status: "revoked" });
   return { revoked: true };
 }
 async function exchangePairing(raw: unknown, db: postgres.Sql) {
@@ -240,6 +243,9 @@ async function exchangePairing(raw: unknown, db: postgres.Sql) {
     const secret = `epr_${randomBytes(32).toString("base64url")}`;
     await tx`UPDATE execution_runtimes SET secret_hash = ${hashSecret(secret)}, paired_at = clock_timestamp(), pairing_hash = NULL WHERE id = ${row.id} AND org_id = ${row.org_id}`;
     return { runtimeId: row.id, secret, workspaceId: row.org_id, product: row.product, host: row.host, profile: row.profile, mode: row.mode };
+  }).then(paired => {
+    publishWorkspaceEvent(Number(paired.workspaceId), "attention", { runtimeId: paired.runtimeId, status: "paired" });
+    return paired;
   });
 }
 async function heartbeat(runtime: any, raw: unknown, db: postgres.Sql) {
@@ -275,9 +281,9 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     }
     if (runtime.mode !== "gateway-approval" && input.kind === "permission") {
       const superseded = await tx`UPDATE execution_requests SET status = 'answered_elsewhere', updated_at = clock_timestamp()
-        WHERE org_id = ${runtime.org_id} AND runtime_id = ${runtime.id} AND session_id = ${input.sessionId} AND status = 'pending' RETURNING *`;
+        WHERE org_id = ${runtime.org_id} AND runtime_id = ${runtime.id} AND session_id = ${input.sessionId} AND status IN ('pending', 'response_window_ended') RETURNING *`;
       for (const oldRow of superseded) {
-        await event(tx as unknown as postgres.Sql, oldRow, "answered_elsewhere", "Superseded by a newer native request in the same session.", `${runtime.product} on ${runtime.host}`);
+        await event(tx as unknown as postgres.Sql, oldRow, "answered_elsewhere", "Resolved directly in the terminal or native agent; the session continued to a newer action.", `${runtime.product} on ${runtime.host}`);
       }
     }
     const effectiveExpiresAt = input.expiresAt ?? (runtime.mode !== "gateway-approval" ? new Date(Date.now() + 120_000).toISOString() : null);
@@ -287,6 +293,9 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id}`;
     return { requestId: request.id, status: request.status, duplicate: false };
   });
+  if (!result.duplicate) {
+    publishWorkspaceEvent(Number(runtime.org_id), "attention", { requestId: result.requestId, status: result.status });
+  }
   if (!result.duplicate && input.kind === "permission") {
     const label = PRODUCT_LABELS[runtime.product] || runtime.product;
     const cmdText = typeof input.operation?.command === "string" && input.operation.command.trim()
@@ -419,13 +428,25 @@ async function acknowledgeNative(runtime: any, native: string, raw: unknown, db:
     requestBinding(row, input);
     if (["returned", "accepted", "started", "completed"].includes(input.status) && (!input.decisionId || input.decisionId !== row.decision_id)) throw new ExecutionAttentionError("The acknowledgement does not match this decision", 409, "decision_mismatch");
     const status = transitionNative(row, input.status);
-    if (status !== row.status) {
-      const detail = text(input.detail, "detail", 2000) ?? ({ returned: "Native response returned; acceptance is not confirmed.", accepted: "Native agent acknowledged the decision.", started: "The native adapter observed the approved action start.", completed: "The native adapter observed the approved action finish.", response_window_ended: "Engram response window ended; the native request may still be waiting." } as Record<string, string>)[input.status] ?? `Native request ${status.replaceAll("_", " ")}.`;
+    const changed = status !== row.status;
+    if (changed) {
+      const detail = text(input.detail, "detail", 2000) ?? ({
+        returned: "Native response returned; acceptance is not confirmed.",
+        accepted: "Native agent acknowledged the decision.",
+        started: "The native adapter observed the approved action start.",
+        completed: "The native adapter observed the approved action finish.",
+        answered_elsewhere: "Resolved directly in the terminal or native agent.",
+        cancelled: "Cancelled in the terminal or native agent session.",
+        response_window_ended: "Engram response window ended; the native request may still be waiting.",
+      } as Record<string, string>)[input.status] ?? `Native request ${status.replaceAll("_", " ")}.`;
       await tx`UPDATE execution_requests SET status = ${status}, updated_at = clock_timestamp() WHERE id = ${row.id} AND org_id = ${runtime.org_id}`;
       await event(tx as unknown as postgres.Sql, row, input.status, detail, `${runtime.product} on ${runtime.host}`);
     }
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id} AND revoked_at IS NULL`;
-    return { requestId: row.id, status };
+    return { requestId: row.id, status, changed };
+  }).then(({ changed, ...ack }) => {
+    if (changed) publishWorkspaceEvent(Number(runtime.org_id), "attention", { requestId: ack.requestId, status: ack.status });
+    return ack;
   });
 }
 export async function requestsForTask(token: TokenRecord, taskId: string, db: postgres.Sql = sql) {

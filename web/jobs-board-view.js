@@ -188,5 +188,5 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
   detail.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); closeDetail(); } });
   const timer = pollMs > 0 ? setInterval(() => { if (!current() || document.hidden) return; load({ quiet: true }); if (selectedId) loadDetail(); }, Math.max(1000, pollMs)) : null;
   renderList(); load(); if (selectedId) loadDetail();
-  return { element, openJob, closeDetail, refresh: () => { load(); if (selectedId) loadDetail(); }, snapshot: () => ({ ...state, selectedId, tab, pageCount }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
+  return { element, openJob, closeDetail, refresh: () => { load(); if (selectedId) loadDetail(); }, refreshQuietly: () => { load({ quiet: true }); if (selectedId) loadDetail(); }, snapshot: () => ({ ...state, selectedId, tab, pageCount }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
 }

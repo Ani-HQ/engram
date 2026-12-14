@@ -108,6 +108,14 @@ describe('native execution approval bridge', () => {
     expect(fake.calls.map(call => call.data.status)).toEqual(['started']);
     expect(JSON.stringify(fake.calls)).not.toContain('secret tool output');
   });
+  test('resolving a prompt in the terminal after response_window_ended updates Engram to answered_elsewhere', async () => {
+    const fake = relay('approve', { sessionId: 'another-session' });
+    expect(await bridge.permissionHook('claude', hook(), config(), fake)).toEqual({});
+    expect(fake.calls.at(-1).data.status).toBe('response_window_ended');
+    fake.calls.length = 0;
+    await bridge.evidenceHook('claude', hook({ hook_event_name: 'PostToolUseFailure' }), 'PostToolUseFailure', config(), fake);
+    expect(fake.calls.map(call => call.data.status)).toEqual(['answered_elsewhere']);
+  });
   test('installation preserves other hooks and uninstall removes only this exact runtime command', () => {
     const file = path.join(root, '.claude/settings.json'); mkdirSync(path.dirname(file));
     const original = { model: 'keep', hooks: { PermissionRequest: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'owner-policy' }] }] } };

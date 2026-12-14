@@ -55,6 +55,7 @@ describe('work board evidence and capability boundaries', () => {
     expect(attentionStatus({ status: 'decision_returned' })).toContain('awaiting native confirmation');
     expect(attentionStatus({ status: 'acknowledged' })).toContain('awaiting work update');
     expect(attentionStatus({ status: 'started' })).toBe('Action started');
+    expect(attentionStatus({ status: 'answered_elsewhere' })).toBe('Resolved in terminal or agent');
     expect(attentionStatus({ status: 'response_window_ended' })).toBe('Engram response window ended');
     expect(attentionStatus({ status: 'superseded' })).toBe('Superseded by newer job context');
     expect(workFreshness(job.lastSignalAt, now)).toContain('Updates quiet');

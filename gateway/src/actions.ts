@@ -255,6 +255,9 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
   // durable. It never delays a report or runs because someone views a profile.
   try { publicTaskSummaries.accept(actor, result.action, fingerprint); } catch { /* Keep the fixed public fallback. */ }
   publishWorkspaceEvent(actor.orgId, "activity", { actionId: result.action.id });
+  if (result.action.tool === "agent.task") {
+    publishWorkspaceEvent(actor.orgId, "attention", { actionId: result.action.id });
+  }
   return result;
 }
 

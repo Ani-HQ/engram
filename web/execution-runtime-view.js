@@ -142,5 +142,5 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
     } catch (error) { if (live() && own === request) { fail(error); if (!loaded) inventory.replaceChildren(notice("Remote approval connections could not be loaded. Try refreshing.", true)); else feedback.replaceChildren(notice("Could not refresh connections. The list shows the last confirmed result.", true)); } }
     finally { if (own === request) { loading = false; refresh.removeAttribute("aria-disabled"); } }
   }
-  return { element: details, clearSecrets, dispose() { disposed = true; ++request; clearSecrets(); host.value = ""; profile.value = ""; } };
+  return { element: details, refreshQuietly: () => { if (details.open) load(); }, clearSecrets, dispose() { disposed = true; ++request; clearSecrets(); host.value = ""; profile.value = ""; } };
 }

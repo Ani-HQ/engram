@@ -22,8 +22,9 @@ use std::time::Duration;
 const PERMISSION_WAIT_MS: i64 = 85_000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
+const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
-const TICKET_RETENTION_MS: i64 = 2 * 60 * 1000;
+const TICKET_RETENTION_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -690,6 +691,86 @@ pub fn consume_pending_steer_for_mcp(
     ))
 }
 
+fn command_probe_needle(command_str: Option<&str>) -> Option<String> {
+    let raw = command_str?;
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let needle: String = collapsed.chars().take(120).collect();
+    if needle.chars().filter(|c| !c.is_whitespace()).count() < 10 {
+        return None;
+    }
+    Some(needle)
+}
+
+fn snapshot_matching_pids(needle: &str) -> std::collections::HashSet<u32> {
+    let mut pids = std::collections::HashSet::new();
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+    else {
+        return pids;
+    };
+    if !out.status.success() {
+        return pids;
+    }
+    let my_pid = std::process::id();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, cmd_part)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        if cmd_part.contains("engram-hook") || cmd_part.contains("engramd") {
+            continue;
+        }
+        let norm_cmd: String = cmd_part.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm_cmd.contains(needle) {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+fn spawn_native_ack_batch(
+    cred: RootCredential,
+    acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)>,
+) {
+    thread::spawn(move || {
+        for (prod, native_id, sess_id, digest, dec_id, ack_status, detail) in acks {
+            if let Some(rt_cred) = cred.runtime_approvals.get(&prod) {
+                let enc = encode_uri_component(&native_id);
+                let mut body = json!({
+                    "sessionId": sess_id,
+                    "operationDigest": digest,
+                    "status": ack_status,
+                });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(did) = dec_id {
+                        obj.insert("decisionId".into(), Value::String(did));
+                    }
+                    if !detail.is_empty() {
+                        obj.insert("detail".into(), Value::String(detail.to_string()));
+                    }
+                }
+                let _ = runtime_request(
+                    &cred.host,
+                    &rt_cred.secret,
+                    "POST",
+                    &format!("/api/execution-runtime/requests/{enc}/ack"),
+                    Some(&body),
+                    2_000,
+                );
+            }
+        }
+    });
+}
+
 pub fn on_lifecycle_hook_settle_permissions(
     state: &HubState,
     norm_rt: &str,
@@ -699,31 +780,51 @@ pub fn on_lifecycle_hook_settle_permissions(
     let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
         return;
     };
-    let is_post_tool = matches!(event, "PostToolUse" | "postToolUse" | "AfterTool");
+    let is_post_tool = matches!(
+        event,
+        "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "AfterTool"
+    );
     let is_progressed = is_post_tool
         || matches!(
             event,
             "UserPromptSubmit"
                 | "beforeSubmitPrompt"
+                | "BeforeAgent"
+                | "pre_user_prompt"
                 | "PreToolUse"
                 | "BeforeTool"
                 | "beforeShellExecution"
         );
-    let is_end = matches!(event, "SessionEnd" | "sessionEnd" | "Stop" | "stop");
-    if !is_progressed && !is_end {
+    let is_turn_stop = matches!(
+        event,
+        "Stop" | "stop" | "AfterAgent" | "post_cascade_response"
+    );
+    let is_session_end = matches!(event, "SessionEnd" | "sessionEnd");
+    if !is_progressed && !is_turn_stop && !is_session_end {
         return;
     }
 
     let now = now_ms();
-    let mut acks: Vec<(String, String, String, String, Option<String>, &'static str)> = Vec::new();
+    let mut acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
+        Vec::new();
     if let Ok(mut guard) = state.pending_permissions.lock() {
-        guard.retain(|_, t| now.saturating_sub(t.created_at_ms) <= TICKET_RETENTION_MS || t.status == "pending");
+        guard.retain(|_, t| {
+            now.saturating_sub(t.created_at_ms) <= TICKET_RETENTION_MS || t.status == "pending"
+        });
         for ticket in guard.values_mut() {
             if ticket.runtime != norm_rt || ticket.session_id != sid {
                 continue;
             }
+            let unresolved_local = matches!(ticket.status.as_str(), "pending" | "response_window_ended");
             if is_progressed {
-                if ticket.status == "pending" {
+                if unresolved_local {
+                    let detail = if event == "PostToolUseFailure" {
+                        "Resolved or rejected directly in the terminal or native agent."
+                    } else if is_post_tool {
+                        "Resolved directly in the terminal or native agent; subsequent tool activity was observed."
+                    } else {
+                        "Resolved directly in the terminal or native agent; the session advanced to the next step."
+                    };
                     ticket.status = "answered_elsewhere".into();
                     if let Some(ref prod) = ticket.cloud_runtime_product {
                         acks.push((
@@ -733,9 +834,13 @@ pub fn on_lifecycle_hook_settle_permissions(
                             ticket.operation_digest.clone(),
                             None,
                             "answered_elsewhere",
+                            detail,
                         ));
                     }
-                } else if is_post_tool && ticket.status == "returned" && ticket.decision.as_deref() == Some("approve") {
+                } else if matches!(event, "PostToolUse" | "postToolUse" | "AfterTool")
+                    && ticket.status == "returned"
+                    && ticket.decision.as_deref() == Some("approve")
+                {
                     ticket.status = "completed".into();
                     if let (Some(prod), Some(dec_id)) =
                         (&ticket.cloud_runtime_product, &ticket.cloud_decision_id)
@@ -747,6 +852,7 @@ pub fn on_lifecycle_hook_settle_permissions(
                             ticket.operation_digest.clone(),
                             Some(dec_id.clone()),
                             "started",
+                            "",
                         ));
                         acks.push((
                             prod.clone(),
@@ -755,10 +861,24 @@ pub fn on_lifecycle_hook_settle_permissions(
                             ticket.operation_digest.clone(),
                             Some(dec_id.clone()),
                             "completed",
+                            "",
                         ));
                     }
                 }
-            } else if is_end && ticket.status == "pending" {
+            } else if is_turn_stop && unresolved_local {
+                ticket.status = "answered_elsewhere".into();
+                if let Some(ref prod) = ticket.cloud_runtime_product {
+                    acks.push((
+                        prod.clone(),
+                        ticket.native_request_id.clone(),
+                        ticket.session_id.clone(),
+                        ticket.operation_digest.clone(),
+                        None,
+                        "answered_elsewhere",
+                        "Resolved or dismissed directly in the terminal or native agent.",
+                    ));
+                }
+            } else if is_session_end && unresolved_local {
                 ticket.status = "cancelled".into();
                 if let Some(ref prod) = ticket.cloud_runtime_product {
                     acks.push((
@@ -768,6 +888,7 @@ pub fn on_lifecycle_hook_settle_permissions(
                         ticket.operation_digest.clone(),
                         None,
                         "cancelled",
+                        "Native agent session ended.",
                     ));
                 }
             }
@@ -776,29 +897,71 @@ pub fn on_lifecycle_hook_settle_permissions(
 
     if !acks.is_empty() {
         if let Ok(Some(cred)) = state.credentials.load() {
-            thread::spawn(move || {
-                for (prod, native_id, sess_id, digest, dec_id, ack_status) in acks {
-                    if let Some(rt_cred) = cred.runtime_approvals.get(&prod) {
-                        let enc = encode_uri_component(&native_id);
-                        let mut body = json!({
-                            "sessionId": sess_id,
-                            "operationDigest": digest,
-                            "status": ack_status,
-                        });
-                        if let (Some(obj), Some(did)) = (body.as_object_mut(), dec_id) {
-                            obj.insert("decisionId".into(), Value::String(did));
-                        }
-                        let _ = runtime_request(
-                            &cred.host,
-                            &rt_cred.secret,
-                            "POST",
-                            &format!("/api/execution-runtime/requests/{enc}/ack"),
-                            Some(&body),
-                            2_000,
-                        );
-                    }
-                }
-            });
+            spawn_native_ack_batch(cred, acks);
+        }
+    }
+}
+
+/// Settles pending or post-window permission tickets when the agent resumes calling Engram MCP tools.
+pub fn on_mcp_call_settle_permissions(state: &HubState, harness: &str, args: &Value) {
+    let norm_rt = normalize_runtime_id(harness);
+    if norm_rt.is_empty() || norm_rt == "generic" {
+        return;
+    }
+    let arg_proj = args
+        .get("project")
+        .or_else(|| args.get("repo"))
+        .and_then(Value::as_str)
+        .map(|p| repo_page_slug(Some(p)));
+    let now = now_ms();
+    let active_rt_sessions = state
+        .active_sessions
+        .lock()
+        .ok()
+        .map(|g| {
+            g.values()
+                .filter(|s| s.runtime == norm_rt && now.saturating_sub(s.last_seen_ms) <= 120_000)
+                .count()
+        })
+        .unwrap_or(0);
+
+    let mut acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
+        Vec::new();
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        for ticket in guard.values_mut() {
+            if ticket.runtime != norm_rt
+                || !matches!(ticket.status.as_str(), "pending" | "response_window_ended")
+            {
+                continue;
+            }
+            if ticket.status == "pending" && now.saturating_sub(ticket.created_at_ms) < 1_000 {
+                continue;
+            }
+            let project_matches = match (arg_proj.as_deref(), ticket.project.as_deref()) {
+                (Some(got), Some(want)) => repo_page_slug(Some(want)) == got,
+                (None, _) => active_rt_sessions <= 1,
+                _ => false,
+            };
+            if !project_matches {
+                continue;
+            }
+            ticket.status = "answered_elsewhere".into();
+            if let Some(ref prod) = ticket.cloud_runtime_product {
+                acks.push((
+                    prod.clone(),
+                    ticket.native_request_id.clone(),
+                    ticket.session_id.clone(),
+                    ticket.operation_digest.clone(),
+                    None,
+                    "answered_elsewhere",
+                    "Resolved directly in the native agent; subsequent Engram tool activity was observed.",
+                ));
+            }
+        }
+    }
+    if !acks.is_empty() {
+        if let Ok(Some(cred)) = state.credentials.load() {
+            spawn_native_ack_batch(cred, acks);
         }
     }
 }
@@ -913,6 +1076,7 @@ pub fn reconcile_or_keep_cloud_attention_item(
                                 "sessionId": session_id,
                                 "operationDigest": digest,
                                 "status": "answered_elsewhere",
+                                "detail": "Resolved directly in the terminal or native agent.",
                             })),
                             2_000,
                         );
@@ -1380,7 +1544,10 @@ pub fn handle_permission_hook_with_probe(
     let mut superseded_acks: Vec<(String, String, String, String)> = Vec::new();
     if let Ok(mut guard) = state.pending_permissions.lock() {
         for old in guard.values_mut() {
-            if old.status == "pending" && old.runtime == norm_rt && old.session_id == session_id {
+            if matches!(old.status.as_str(), "pending" | "response_window_ended")
+                && old.runtime == norm_rt
+                && old.session_id == session_id
+            {
                 old.status = "answered_elsewhere".into();
                 if let Some(ref prod) = old.cloud_runtime_product {
                     superseded_acks.push((
@@ -1508,6 +1675,12 @@ pub fn handle_permission_hook_with_probe(
     // 3. First-answer-wins wait loop across Mac Menu Bar, Mobile/Web Console, and native terminal.
     let deadline_ms = now + PERMISSION_WAIT_MS;
     let mut last_cloud_poll_ms = now;
+    let mut last_cmd_probe_ms = now;
+    let cmd_needle = command_probe_needle(command_str.as_deref());
+    let initial_cmd_pids = cmd_needle
+        .as_deref()
+        .map(snapshot_matching_pids)
+        .unwrap_or_default();
 
     while now_ms() < deadline_ms {
         if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1532,6 +1705,7 @@ pub fn handle_permission_hook_with_probe(
                             "sessionId": session_id,
                             "operationDigest": operation_digest,
                             "status": "answered_elsewhere",
+                            "detail": "Resolved directly in the terminal or native agent.",
                         })),
                         1_500,
                     );
@@ -1564,8 +1738,41 @@ pub fn handle_permission_hook_with_probe(
             }
         }
 
-        // Poll cloud decision every 900ms if published to cloud.
+        // If the user approved a long-running command directly in the terminal while the CLI left
+        // the background hook open, detect the newly spawned command PID within <= 1.5s!
         let cur_now = now_ms();
+        if let Some(ref needle) = cmd_needle {
+            if cur_now.saturating_sub(last_cmd_probe_ms) >= COMMAND_PROBE_INTERVAL_MS {
+                last_cmd_probe_ms = cur_now;
+                let live_pids = snapshot_matching_pids(needle);
+                if live_pids.iter().any(|pid| !initial_cmd_pids.contains(pid)) {
+                    if let Ok(mut guard) = state.pending_permissions.lock() {
+                        guard.remove(&local_id);
+                    }
+                    if let Some((host, rtc)) = cloud_rt {
+                        let enc_native = encode_uri_component(&native_request_id);
+                        thread::spawn(move || {
+                            let _ = runtime_request(
+                                &host,
+                                &rtc.secret,
+                                "POST",
+                                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                                Some(&json!({
+                                    "sessionId": session_id,
+                                    "operationDigest": operation_digest,
+                                    "status": "answered_elsewhere",
+                                    "detail": "Resolved directly in the terminal or native agent; command execution was observed.",
+                                })),
+                                1_500,
+                            );
+                        });
+                    }
+                    return (200, json!({ "decision": "passthrough" }));
+                }
+            }
+        }
+
+        // Poll cloud decision every 900ms if published to cloud.
         if let Some((ref host, ref rtc)) = cloud_rt {
             if cur_now.saturating_sub(last_cloud_poll_ms) >= CLOUD_POLL_INTERVAL_MS {
                 last_cloud_poll_ms = cur_now;
@@ -1703,9 +1910,13 @@ pub fn handle_permission_hook_with_probe(
         thread::sleep(Duration::from_millis(LOCAL_POLL_INTERVAL_MS));
     }
 
-    // Response window ended without a remote or menu-bar verdict -> fail open to native prompt.
+    // Response window ended without a remote or menu-bar verdict -> fail open to native prompt,
+    // while retaining the ticket as `response_window_ended` so any subsequent terminal resolution
+    // (`PostToolUse`, `PostToolUseFailure`, `Stop`, `UserPromptSubmit`, or MCP call) updates Engram!
     if let Ok(mut guard) = state.pending_permissions.lock() {
-        guard.remove(&local_id);
+        if let Some(cur) = guard.get_mut(&local_id) {
+            cur.status = "response_window_ended".into();
+        }
     }
     if let Some((host, rtc)) = cloud_rt {
         let enc_native = encode_uri_component(&native_request_id);
@@ -1961,6 +2172,111 @@ mod tests {
             "operationDigest": "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2"
         });
         assert!(reconcile_or_keep_cloud_attention_item(&state, &cred, &local_set, &remote_openclaw));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_window_and_mcp_resolutions_settle_tickets_cleanly() {
+        assert_eq!(command_probe_needle(Some("ls")), None);
+        assert_eq!(
+            command_probe_needle(Some("  curl   --silent  https://example.com/api/health \n echo ok")),
+            Some("curl --silent https://example.com/api/health".to_string())
+        );
+
+        let tmp = std::env::temp_dir().join(format!("engram-rc-postwin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [19u8; 32]).unwrap();
+        let state = HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        };
+
+        let now = now_ms();
+        let base_ticket = LocalPermissionTicket {
+            local_id: "lpr_postwin_1".into(),
+            native_request_id: "hook_postwin_1".into(),
+            runtime: "codex".into(),
+            agent_label: "Codex".into(),
+            event: "PermissionRequest".into(),
+            session_id: "sess_pw_1".into(),
+            cwd: Some("/work/engram".into()),
+            repo_key: Some("/work/engram".into()),
+            project: Some("engram".into()),
+            title: "Run command".into(),
+            summary: "bun test".into(),
+            tool_name: "Bash".into(),
+            command: Some("bun test".into()),
+            operation: json!({"tool": "Bash", "command": "bun test"}),
+            operation_digest: "a".repeat(64),
+            cloud_request_id: Some("ear_pw_1".into()),
+            cloud_decision_id: None,
+            cloud_runtime_product: None,
+            status: "response_window_ended".into(),
+            decision: None,
+            steering_note: None,
+            remember_rule: false,
+            created_at_ms: now - 90_000,
+            expires_at_ms: now - 5_000,
+            decided_at_ms: None,
+        };
+
+        // 1. Post-window ticket transitions to answered_elsewhere when user resolves in terminal (`PostToolUse` / `PostToolUseFailure` / `Stop`).
+        state.pending_permissions.lock().unwrap().insert("lpr_postwin_1".into(), base_ticket.clone());
+        on_lifecycle_hook_settle_permissions(&state, "codex", Some("sess_pw_1"), "PostToolUseFailure");
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lpr_postwin_1").unwrap().status,
+            "answered_elsewhere"
+        );
+
+        // 2. Post-window ticket transitions to answered_elsewhere on Stop (e.g. user pressed Esc in terminal).
+        let mut stop_ticket = base_ticket.clone();
+        stop_ticket.local_id = "lpr_postwin_2".into();
+        state.pending_permissions.lock().unwrap().insert("lpr_postwin_2".into(), stop_ticket);
+        on_lifecycle_hook_settle_permissions(&state, "codex", Some("sess_pw_1"), "Stop");
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lpr_postwin_2").unwrap().status,
+            "answered_elsewhere"
+        );
+
+        // 3. Post-window ticket transitions to cancelled on SessionEnd.
+        let mut end_ticket = base_ticket.clone();
+        end_ticket.local_id = "lpr_postwin_3".into();
+        state.pending_permissions.lock().unwrap().insert("lpr_postwin_3".into(), end_ticket);
+        on_lifecycle_hook_settle_permissions(&state, "codex", Some("sess_pw_1"), "SessionEnd");
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lpr_postwin_3").unwrap().status,
+            "cancelled"
+        );
+
+        // 4. Subsequent MCP call from the agent settles a post-window or older pending ticket for that project.
+        let mut mcp_ticket = base_ticket;
+        mcp_ticket.local_id = "lpr_postwin_4".into();
+        state.pending_permissions.lock().unwrap().insert("lpr_postwin_4".into(), mcp_ticket);
+        on_mcp_call_settle_permissions(&state, "codex", &json!({"project": "other-repo"}));
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lpr_postwin_4").unwrap().status,
+            "response_window_ended"
+        );
+        on_mcp_call_settle_permissions(&state, "codex", &json!({"project": "engram"}));
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lpr_postwin_4").unwrap().status,
+            "answered_elsewhere"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

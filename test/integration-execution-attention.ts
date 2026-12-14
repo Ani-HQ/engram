@@ -185,6 +185,9 @@ export async function checkExecutionAttention(db: postgres.Sql): Promise<number>
     )).json();
     equal((await inA(owner, () => getExecutionRequest(owner, pushPub1.requestId, db))).request.status, "answered_elsewhere", "Publishing a new hook permission request in the same session auto-settles an orphaned pending request");
     ok(Boolean((await inA(owner, () => getExecutionRequest(owner, pushPub2.requestId, db))).request.expiresAt), "Hook-mode permission requests always receive a bounded expiresAt even when omitted");
+    equal((await handleExecutionRuntimeApi(request("requests/cursor-push-2/ack", "POST", { sessionId: "cursor-sess-push", operationDigest: operationDigest(pushOp), status: "response_window_ended" }, cursorPaired.secret), db)).status, 200, "Runtime can mark remote response window ended while falling back to native prompt");
+    equal((await handleExecutionRuntimeApi(request("requests/cursor-push-2/ack", "POST", { sessionId: "cursor-sess-push", operationDigest: operationDigest(pushOp), status: "answered_elsewhere", detail: "Resolved directly in the terminal or native agent." }, cursorPaired.secret), db)).status, 200, "Subsequent terminal resolution updates response_window_ended to answered_elsewhere");
+    equal((await inA(owner, () => getExecutionRequest(owner, pushPub2.requestId, db))).request.status, "answered_elsewhere", "Attention history reflects terminal resolution even after response_window_ended");
     equal((await inA(owner, () => listAttentionPushState(owner, db))).subscriptions.length, 0, "410 Gone push endpoint is automatically pruned");
     const subAgain = await inA(owner, () => subscribeAttentionPush(owner, { endpoint: "https://fcm.googleapis.com/fcm/send/dev-2", keys: { p256dh, auth: authSecret }, deviceLabel: "Android PWA" }, db));
     equal((await inA(owner, () => unsubscribeAttentionPush(owner, { id: subAgain.subscription.id }, db))).removed, true, "Reviewer can unsubscribe a push device cleanly");

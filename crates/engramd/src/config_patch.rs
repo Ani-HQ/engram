@@ -132,7 +132,9 @@ fn hook_status_label(event: &str) -> &'static str {
         "PermissionRequest" | "beforeShellExecution" | "BeforeTool" | "PreToolUse" => {
             "Engram: waiting for remote approval"
         }
-        "PostToolUse" | "postToolUse" | "AfterTool" => "Engram: syncing task activity",
+        "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "AfterTool" => {
+            "Engram: syncing task activity"
+        }
         "Stop" | "AfterAgent" | "stop" => "Engram: checking handoffs & commits",
         "SessionEnd" | "sessionEnd" => "Engram: closing session record",
         _ => "Engram",
@@ -218,7 +220,9 @@ pub fn sync_harness_hooks(
                 "UserPromptSubmit",
                 "PermissionRequest",
                 "PostToolUse",
+                "PostToolUseFailure",
                 "Stop",
+                "SessionEnd",
             ],
             None,
         ),
@@ -351,7 +355,10 @@ pub fn sync_harness_hooks(
                 });
                 if event == "SessionStart" {
                     json!({ "matcher": "startup|resume|compact|clear", "hooks": [handler] })
-                } else if event == "PostToolUse" || event == "PermissionRequest" {
+                } else if matches!(
+                    event,
+                    "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+                ) {
                     json!({ "matcher": "*", "hooks": [handler] })
                 } else {
                     json!({ "hooks": [handler] })
@@ -544,6 +551,33 @@ pub fn sync_managed_agent_skill(home: &Path) -> Result<bool, String> {
         updated_any = true;
     }
     Ok(updated_any)
+}
+
+/// Refreshes hook entries and managed skills ONLY for harnesses on this machine that already
+/// have an `engram-hook` installation, ensuring upgrades add new lifecycle hooks without
+/// patching any harness the user has not explicitly connected.
+pub fn refresh_existing_managed_hooks_and_skills(home: &Path) {
+    let candidates = [
+        ("claude-code", home.join(".claude/settings.json")),
+        ("codex", home.join(".codex/hooks.json")),
+        ("gemini-cli", home.join(".gemini/settings.json")),
+        ("cursor", home.join(".cursor/hooks.json")),
+        ("windsurf", home.join(".codeium/windsurf/hooks.json")),
+        ("devin", home.join(".config/devin/config.json")),
+        ("antigravity", home.join(".gemini/config/hooks.json")),
+    ];
+    let mut any_managed = false;
+    for (harness, file) in candidates {
+        if let Ok(raw) = fs::read_to_string(&file) {
+            if raw.contains("engram-hook") {
+                any_managed = true;
+                let _ = sync_harness_hooks(home, harness, None);
+            }
+        }
+    }
+    if any_managed {
+        let _ = sync_managed_agent_skill(home);
+    }
 }
 
 fn patch_hermes_yaml(existing: &str, hub_mcp_url: &str) -> String {
