@@ -2,11 +2,11 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
-      "sha": "614b0f5",
-      "at": "2026-12-14T04:33:12Z",
+      "sha": "57353ec",
+      "at": "2026-12-14T05:01:53Z",
       "kind": "improved",
-      "title": "3-minute interactive getting started guide with phone Web Push and live steering stages",
-      "summary": "Rebuilds `/guide` into a skimmable four-step interactive walkthrough with recreated Mac menu bar live-session steering, dual-device terminal and iPhone Home Screen Web Push permission approvals, a three-tab Spheres policy and quarantine console, CRDT handoff and conflict previews, and a two-minute quick-start strip."
+      "title": "3-minute interactive getting started guide and Under the Hood Rust systems explorer",
+      "summary": "Rebuilds `/guide` into a skimmable four-step interactive walkthrough with recreated Mac menu bar live-session steering, dual-device terminal and iPhone Home Screen Web Push permission approvals, a three-tab Spheres policy and quarantine console, CRDT handoff previews, and a five-bet Under the Hood comparator covering bi-temporal Personalized PageRank, submodular packing, Split Conformal taint quarantine, MV-Register CRDTs, and Keychain proxying."
     },
     {
       "sha": "268d8d4",
