@@ -22,6 +22,8 @@ describe("device sign-in input", () => {
       "antigravity", "vscode", "windsurf", "gemini-cli",
       "copilot", "opencode", "openclaw", "hermes",
       "amp", "devin",
+      "grok-bot", "chatgpt", "zed", "goose", "cline",
+      "roo-code", "continue", "aider", "capy", "cagent",
     ]);
     expect(parseDeviceStart({ device: "Ada's MacBook", agents: [], companion: true })).toEqual({
       device: "Ada's MacBook",

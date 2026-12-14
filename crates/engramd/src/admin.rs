@@ -747,10 +747,20 @@ fn handle_device_start(state: &Arc<HubState>, body: &Value) -> (u16, Value) {
         "companion": true,
         "agents": target_agents,
     });
-    let resp = match post_public_json(&valid_host, "/api/device/start", &start_payload) {
+    let mut resp = match post_public_json(&valid_host, "/api/device/start", &start_payload) {
         Ok(r) => r,
         Err(e) => return (502, json!({ "error": e })),
     };
+    if resp.status == 400 && !target_agents.is_empty() {
+        let fallback_payload = json!({
+            "device": device,
+            "companion": true,
+            "agents": [],
+        });
+        if let Ok(r2) = post_public_json(&valid_host, "/api/device/start", &fallback_payload) {
+            resp = r2;
+        }
+    }
     if resp.status != 200 {
         let msg = resp
             .body
@@ -845,6 +855,13 @@ fn poll_device_flow_until_done(
                         host: host.clone(),
                         ..Default::default()
                     });
+                if cred.host != host {
+                    cred.token.clear();
+                    cred.harness_tokens.clear();
+                    cred.runtime_approvals.clear();
+                    cred.workspace_id = None;
+                    cred.workspace_name = None;
+                }
                 cred.host = host.clone();
                 if let Some(ws) = poll_resp.body.get("workspace") {
                     cred.workspace_id = ws.get("id").and_then(Value::as_i64);
@@ -892,6 +909,15 @@ fn poll_device_flow_until_done(
                     for agent in discover_local_agents(&home, &catalog.harnesses) {
                         if agent.installed || cred.harness_tokens.contains_key(&agent.harness) {
                             if let Some(ref sess) = sess_opt {
+                                ensure_harness_token(
+                                    &mut cred,
+                                    sess,
+                                    ws_opt,
+                                    &agent.harness,
+                                    &agent.label,
+                                    &device,
+                                    &state,
+                                );
                                 let _ = ensure_runtime_approval_paired(
                                     &mut cred,
                                     sess,

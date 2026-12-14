@@ -18,6 +18,8 @@ export const DEVICE_AGENT_LABELS = Object.freeze({
   antigravity: "Antigravity", vscode: "VS Code", windsurf: "Windsurf", "gemini-cli": "Gemini CLI",
   copilot: "GitHub Copilot", opencode: "OpenCode", openclaw: "OpenClaw", hermes: "Hermes Agent",
   amp: "Amp", devin: "Devin CLI",
+  "grok-bot": "Grok Bot", chatgpt: "ChatGPT", zed: "Zed", goose: "Goose", cline: "Cline",
+  "roo-code": "Roo Code", continue: "Continue", aider: "Aider", capy: "Capy", cagent: "cagent",
 } as const);
 // Each supported agent at most once per request.
 export const DEVICE_AGENT_LIMIT = Object.keys(DEVICE_AGENT_LABELS).length;
