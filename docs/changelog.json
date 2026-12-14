@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "0a38347",
+      "at": "2026-12-14T11:41:39Z",
+      "kind": "improved",
+      "title": "Automatic Grok Bot, IDE, cloud-MCP, and dynamic Mac agent discovery in menu bar",
+      "summary": "Expands the declarative agent catalog to 24 harnesses (`grok-bot`, `chatgpt`, `zed`, `goose`, `cline`, `roo-code`, `continue`, `aider`, `capy`, `cagent`), adds real-time Grok Bot local/canvas/cloud session tracking plus Cursor and Windsurf IDE workspace detection and cloud-MCP live session merging, and auto-discovers uncatalogued third-party `*mcp*.json` setups on macOS."
+    },
+    {
       "sha": "fffcbca",
       "at": "2026-12-14T10:03:00Z",
       "kind": "improved",
