@@ -1,5 +1,7 @@
 import {
   pill,
+  identityMark,
+  markStack,
   slidingIndicator,
   swapContent,
   conflictChoiceCard,
@@ -10,6 +12,7 @@ import { icon } from './icons.js';
 import { agentVisual, visualIcon } from './tooling.js';
 
 const triedSteps = new Set();
+const ALL_STEP_KEYS = ['step1', 'step2', 'step3', 'step4'];
 
 function el(tag, className = '', text = '') {
   const node = document.createElement(tag);
@@ -25,8 +28,9 @@ function lucideSpan(name) {
   return s;
 }
 
-function agentMark(product, size = 24) {
-  return visualIcon(agentVisual(product), size);
+function agentMark(product, { size = 'sm', presence = '', label = '' } = {}) {
+  const px = size === 'md' ? 28 : 22;
+  return identityMark(visualIcon(agentVisual(product), px), { size, presence, label });
 }
 
 function markStepTried(stepKey) {
@@ -40,57 +44,136 @@ function markStepTried(stepKey) {
   }
   const progressText = document.getElementById('guide-progress-text');
   if (progressText) {
-    const count = ['step1', 'step2', 'step3', 'step4', 'step5'].filter(k => triedSteps.has(k)).length;
-    swapContent(progressText, count === 5 ? 'All 5 steps tried — ready to ship' : `${count} of 5 steps tried`);
+    const count = ALL_STEP_KEYS.filter(k => triedSteps.has(k)).length;
+    swapContent(
+      progressText,
+      count === ALL_STEP_KEYS.length
+        ? '4 of 4 screens tried ✓'
+        : `${count} of 4 screens tried`
+    );
   }
 }
 
-// ── 0. Interactive Mental Model Stage ────────────────────────────────────────
+// ── Scroll-spy highlight for sticky jump pills ────────────────────────────────
+{
+  const sectionMap = [
+    ['mental-model', 'overview'],
+    ['step-connect', 'step1'],
+    ['step-remote', 'step2'],
+    ['step-spheres', 'step3'],
+    ['step-handoff', 'step4'],
+    ['quick-start', 'quickstart'],
+  ];
+  if (typeof IntersectionObserver === 'function') {
+    const jumps = new Map(
+      sectionMap.map(([, key]) => [key, document.querySelector(`[data-jump="${key}"]`)])
+    );
+    const io = new IntersectionObserver(
+      entries => {
+        const visible = entries
+          .filter(e => e.isIntersecting)
+          .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+        if (!visible) return;
+        const found = sectionMap.find(([id]) => id === visible.target.id);
+        if (!found) return;
+        for (const [k, node] of jumps) {
+          if (!node) continue;
+          if (k === found[1]) node.dataset.current = 'true';
+          else delete node.dataset.current;
+        }
+      },
+      { rootMargin: '-22% 0px -58% 0px', threshold: [0, 0.25, 0.6] }
+    );
+    for (const [id] of sectionMap) {
+      const sec = document.getElementById(id);
+      if (sec) io.observe(sec);
+    }
+  }
+}
+
+// ── Quick-start copy buttons ──────────────────────────────────────────────────
+for (const btn of document.querySelectorAll('[data-quick-copy]')) {
+  btn.addEventListener('click', async () => {
+    const text = btn.getAttribute('data-quick-copy') || '';
+    const labelSpan = btn.querySelector('span:last-child');
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.dataset.copied = 'true';
+      if (labelSpan) labelSpan.textContent = 'Copied';
+    } catch {
+      if (labelSpan) labelSpan.textContent = 'Press ⌘C';
+    }
+    setTimeout(() => {
+      delete btn.dataset.copied;
+      if (labelSpan) labelSpan.textContent = 'Copy';
+    }, 1500);
+  });
+}
+
+// ── 0. Interactive 15-Second Mental Model Cockpit ─────────────────────────────
 {
   const host = document.getElementById('stage-mental-model');
   if (host) {
     const scenarios = [
       {
         id: 'save',
-        button: '1. Claude Code saves a billing rule',
+        button: '1. Save & lock compartments',
         activeAgent: 'claude-code',
         beamLabel: 'remember · project:"billing"',
         beamState: 'active',
-        workboardText: 'Workboard updated · ready_for:deploy',
-        caption: 'Claude Code files directly into projects/billing/retries and updates the live Workboard canvas.',
-        drawers: {
-          personal: { state: 'idle', note: 'personal/travel — untouched (Tokyo flight notes)' },
-          billing: { state: 'highlight', note: 'projects/billing/retries — Saved: "Background retries must key on a stable request ID."' },
-          acme: { state: 'idle', note: 'clients/acme/sla — isolated client drawer (net-30 SLA)' },
-        },
+        pillLabel: 'Filed & Observed',
+        pillTone: 'accent',
+        caption: 'Claude Code files into projects/billing/retries while your Sphere rule keeps personal notes off-limits to Business ChatGPT.',
+        drawers: [
+          ['projects/billing/retries', 'folder', 'highlight', 'In scope', 'Saved [Observed]: “Background retries key on a stable request_id header.”'],
+          ['personal/taxes-2026', 'lock', 'blocked', 'Locked', 'Plain-English rule: Business ChatGPT & team agents cannot read sphere [personal].'],
+          ['Attention · Remote Control', 'bell', 'idle', 'Paired (5)', 'Standing by across Mac menu bar + iPhone Home Screen Web Push.'],
+        ],
       },
       {
-        id: 'block',
-        button: '2. Business ChatGPT tries personal notes',
-        activeAgent: 'chatgpt',
-        beamLabel: 'Blocked by Sphere policy',
-        beamState: 'blocked',
-        workboardText: 'Zero personal data exposed',
-        caption: 'Your plain-English Sphere rule stops Business ChatGPT at the gate before any personal note is read.',
-        drawers: {
-          personal: { state: 'blocked', note: 'personal/travel — Denied: Business ChatGPT is not cleared for sphere [personal].' },
-          billing: { state: 'idle', note: 'projects/billing/retries — available to cleared work & coding agents' },
-          acme: { state: 'excluded', note: 'clients/acme/sla — isolated client compartment' },
-        },
+        id: 'remote',
+        button: '2. Phone approve & steer',
+        activeAgent: 'codex',
+        beamLabel: 'Web Push · SHA-256 digest',
+        beamState: 'quarantine',
+        pillLabel: 'Approved from iPhone',
+        pillTone: 'warning',
+        caption: 'Codex pauses on a database migration in Warp; an encrypted Web Push alert lets you steer or approve once from your lock screen.',
+        drawers: [
+          ['Attention · Remote Control', 'bell', 'highlight', 'Digest verified', 'Codex paused on psql migration → Approved once + steering rule saved from iPhone Home Screen.'],
+          ['projects/billing/conventions', 'folder', 'highlight', 'Rule saved', 'Saved steering convention: “Always run --dry-run row check before applying migrations.”'],
+          ['clients/acme/sla', 'shield-check', 'excluded', 'Isolated', 'Unrelated client compartment untouched during billing session.'],
+        ],
       },
       {
         id: 'recall',
-        button: '3. Codex recalls billing (no client bleed)',
-        activeAgent: 'codex',
-        beamLabel: 'recall · project:"billing"',
+        button: '3. Zero-bleed recall',
+        activeAgent: 'antigravity',
+        beamLabel: 'Turn-1 brief · 4.8 ms',
         beamState: 'active',
-        workboardText: 'Picked up next step · ready_for:deploy',
-        caption: 'Codex gets the exact billing retry rule on Turn 1 while unrelated client drawers stay excluded automatically.',
-        drawers: {
-          personal: { state: 'excluded', note: 'personal/travel — excluded (outside project scope)' },
-          billing: { state: 'highlight', note: 'projects/billing/retries — Returned [Observed]: "Retries key on a stable request ID."' },
-          acme: { state: 'excluded', note: 'clients/acme/sla — excluded automatically (anti-client-creep)' },
-        },
+        pillLabel: 'Clients excluded',
+        pillTone: 'success',
+        caption: 'Antigravity recalls billing conventions instantly while unrelated client drawers stay excluded automatically (zero client creep).',
+        drawers: [
+          ['projects/billing/retries', 'folder', 'highlight', 'Returned', 'Recalled [project:billing]: “Retries key on request_id; run --dry-run before migrations.”'],
+          ['clients/acme/sla', 'shield-check', 'excluded', 'Excluded', 'Anti-client-creep filter: clients/* omitted automatically on project queries.'],
+          ['personal/taxes-2026', 'lock', 'excluded', 'Excluded', 'Private personal compartment never enters coding or client context.'],
+        ],
+      },
+      {
+        id: 'handoff',
+        button: '4. 1-click live handoff',
+        activeAgent: 'cursor',
+        beamLabel: 'cursor:// zero-paste prefill',
+        beamState: 'active',
+        pillLabel: 'Baton passed → Cursor',
+        pillTone: 'success',
+        caption: 'Clicking Hand off in the Mac menu bar gracefully drains a final checkpoint and opens Cursor in ~/repos/billing prefilled.',
+        drawers: [
+          ['Workboard · task_8f31c2', 'workflow', 'highlight', 'Checkpoint r4', 'Branch feat/retries (7a2c91e) + 2 modified files handed off cleanly to Cursor.'],
+          ['projects/billing/retries', 'folder', 'highlight', 'Preloaded', 'Cursor receives exact task objective, recent decisions, and next step without ⌘V.'],
+          ['personal/taxes-2026', 'lock', 'excluded', 'Isolated', 'Personal compartment remains locked across every handoff.'],
+        ],
       },
     ];
 
@@ -100,8 +183,8 @@ function markStepTried(stepKey) {
       const current = scenarios.find(s => s.id === activeId) || scenarios[0];
       const bar = el('div', 'ds-stage-bar');
       const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('layers'), 'Click a scenario to trace how context moves');
-      bar.append(title, pill(current.workboardText, { tone: current.beamState === 'blocked' ? 'danger' : 'accent' }));
+      title.append(lucideSpan('layers'), 'Click any moment to trace how Engram coordinates your agents');
+      bar.append(title, pill(current.pillLabel, { tone: current.pillTone }));
 
       const body = el('div', 'ds-stage-body');
       const presets = el('div', 'ds-preset-row');
@@ -113,7 +196,6 @@ function markStepTried(stepKey) {
         chip.setAttribute('aria-pressed', String(sc.id === activeId));
         chip.addEventListener('click', () => {
           activeId = sc.id;
-          triedSteps.add('overview');
           const jump = document.querySelector('[data-jump="overview"]');
           if (jump) jump.dataset.done = 'true';
           render();
@@ -124,54 +206,40 @@ function markStepTried(stepKey) {
       const grid = el('div', 'ds-conduit-grid');
       const agentList = el('ul', 'ds-replica-list');
       for (const [prod, label, role] of [
-        ['claude-code', 'Claude Code', 'Cleared: work, projects'],
-        ['chatgpt', 'Business ChatGPT', 'Cleared: work (personal blocked)'],
-        ['codex', 'Codex', 'Cleared: work, projects'],
+        ['claude-code', 'Claude Code', 'Terminal · Keychain + hooks'],
+        ['codex', 'Codex', 'Warp · Remote approvals paired'],
+        ['antigravity', 'Antigravity', 'IDE · Live workspace discovered'],
+        ['cursor', 'Cursor', 'IDE · cursor:// handoff ready'],
       ]) {
+        const isCurrent = prod === current.activeAgent;
         const li = el('li', 'ds-replica-row');
-        li.dataset.connected = String(prod === current.activeAgent);
+        li.dataset.connected = String(isCurrent);
         const main = el('div', 'ds-replica-row-main');
-        main.append(agentMark(prod, 24));
+        main.append(agentMark(prod, { size: 'sm', presence: isCurrent ? 'working' : 'recent' }));
         const copy = el('div', 'ds-replica-row-copy');
         copy.append(el('strong', '', label), el('span', '', role));
         main.append(copy);
-        if (prod === current.activeAgent) {
-          li.append(main, pill(current.beamState === 'blocked' ? 'Blocked' : 'Active', { tone: current.beamState === 'blocked' ? 'danger' : 'accent' }));
-        } else {
-          li.append(main);
-        }
+        if (isCurrent) li.append(main, pill('Active', { tone: 'accent' }));
+        else li.append(main);
         agentList.append(li);
       }
 
       const beam = el('div', 'ds-conduit-beam');
-      beam.dataset.flow = current.beamState;
-      const beamText = el('span', '', current.beamLabel);
-      const track = el('div', 'ds-conduit-track');
-      beam.append(beamText, track);
+      beam.dataset.flow = current.beamState === 'quarantine' ? 'active' : current.beamState;
+      beam.append(el('span', '', current.beamLabel), el('div', 'ds-conduit-track'));
 
       const cabinet = el('div', 'ds-cabinet');
-      for (const [key, pathLabel, iconName] of [
-        ['billing', 'projects/billing/retries', 'folder'],
-        ['personal', 'personal/travel', 'lock'],
-        ['acme', 'clients/acme/sla', 'shield-check'],
-      ]) {
-        const info = current.drawers[key];
+      for (const [pathLabel, iconName, state, tagText, note] of current.drawers) {
         const drawer = el('div', 'ds-drawer');
-        if (info.state === 'highlight') drawer.dataset.highlight = 'true';
-        if (info.state === 'blocked') drawer.dataset.blocked = 'true';
-        if (info.state === 'excluded') drawer.dataset.excluded = 'true';
+        if (state === 'highlight') drawer.dataset.highlight = 'true';
+        else if (state === 'blocked') drawer.dataset.blocked = 'true';
+        else if (state === 'excluded') drawer.dataset.excluded = 'true';
         const head = el('div', 'ds-drawer-head');
         const pathSpan = el('span', 'ds-drawer-path');
         pathSpan.append(lucideSpan(iconName), pathLabel);
-        const stateTag = info.state === 'highlight'
-          ? pill('In scope', { tone: 'success' })
-          : info.state === 'blocked'
-            ? pill('Blocked', { tone: 'danger' })
-            : info.state === 'excluded'
-              ? pill('Excluded', { tone: 'neutral' })
-              : pill('Isolated', { tone: 'neutral' });
-        head.append(pathSpan, stateTag);
-        drawer.append(head, el('p', 'ds-drawer-body', info.note));
+        const tone = state === 'highlight' ? 'success' : state === 'blocked' ? 'danger' : 'neutral';
+        head.append(pathSpan, pill(tagText, { tone }));
+        drawer.append(head, el('p', 'ds-drawer-body', note));
         cabinet.append(drawer);
       }
 
@@ -179,63 +247,86 @@ function markStepTried(stepKey) {
       body.append(presets, grid);
 
       const foot = el('div', 'ds-stage-foot');
-      foot.append(el('span', '', current.caption), el('span', '', 'Simulated component'));
+      foot.append(el('span', '', current.caption), el('span', '', 'Illustrative simulation'));
       host.replaceChildren(bar, body, foot);
     };
     render();
   }
 }
 
-// ── Path Switcher + Step 1 (Connect Agents) ──────────────────────────────────
+// ── Step 1: Connect, Live Agents & Inline Steering ────────────────────────────
 {
   const switcher = document.getElementById('guide-path-switcher');
   const stage1 = document.getElementById('stage-step-1');
   const timeLabel = document.getElementById('step1-time-label');
   const leadCopy = document.getElementById('step1-lead-copy');
-  const checklist = document.getElementById('step1-checklist');
+  const scanChips = document.getElementById('step1-scan-chips');
 
   let currentPath = 'mac';
-  let macPhase = 'unlinked'; // unlinked | device_code | online
-  const connectedAgents = new Set(['claude-code']);
+  let macView = 'live'; // 'live' | 'onboarding'
+  let onboardingPhase = 'unlinked'; // 'unlinked' | 'code'
+  let shouldAnimatePopover = true;
+  const connectedAgents = new Set(['antigravity', 'claude-code', 'codex', 'cursor']);
+  let expandedSteerId = 'codex';
+  const steerDrafts = {
+    antigravity: 'Put shared CSS in design-system.css first',
+    codex: 'Key retries on request_id & run pg tests',
+    'claude-code': 'Check webhook signatures before rotating',
+  };
+  let saveSteerToMemory = true;
+  const sentSteers = {};
+
   let cliRunning = false;
   let cliLines = [];
 
-  if (switcher) {
-    slidingIndicator(switcher, { key: 'guide-setup-path' });
+  if (switcher) slidingIndicator(switcher, { key: 'guide-setup-path' });
+
+  function renderChipItems(items) {
+    if (!scanChips) return;
+    scanChips.replaceChildren(
+      ...items.map(([ic, label]) => {
+        const li = el('li', 'ds-scan-chip');
+        li.append(lucideSpan(ic), label);
+        return li;
+      })
+    );
   }
 
   function updateStep1Copy() {
-    if (!timeLabel || !leadCopy || !checklist) return;
+    if (!timeLabel || !leadCopy) return;
     if (currentPath === 'mac') {
-      swapContent(timeLabel, '~2 minutes · macOS 14+ (.dmg)');
-      swapContent(leadCopy, 'Download and open the signed Mac menu bar app. It scans your Mac for installed coding agents, stores tokens in the macOS Keychain, and auto-wires sub-5ms lifecycle hooks in one click.');
-      checklist.replaceChildren(
-        ...[
-          'Open Engram.app in your top menu bar and click Sign in & Connect Mac',
-          'Approve the 8-character device code in your browser',
-          'Click Connect all — Keychain tokens, SKILL.md, and engram-hook wire up automatically',
-        ].map(line => { const li = el('li'); li.append(el('span', '', line)); return li; })
+      swapContent(timeLabel, '~1 minute · macOS 14+ (.dmg)');
+      swapContent(
+        leadCopy,
+        'Open the signed Mac menu bar app to scan installed agents, connect them in one click with macOS Keychain credentials, and steer running sessions across Antigravity, Codex, and Claude Code right from the bar.'
       );
+      renderChipItems([
+        ['key-round', 'Keychain vault (no plaintext tokens)'],
+        ['activity', 'Live OS & IDE session discovery'],
+        ['zap', 'Sub-5ms hooks + inline Steer'],
+      ]);
     } else if (currentPath === 'cli') {
-      swapContent(timeLabel, '~3 minutes · macOS, Linux & WSL');
-      swapContent(leadCopy, 'Prefer the terminal? Run one guided command. It discovers supported MCP clients on your computer, verifies identity, and syncs portable SKILL.md taxonomy instructions without touching unrelated config.');
-      checklist.replaceChildren(
-        ...[
-          'Run npx -y @ani-hq/engram-mcp@latest in any terminal',
-          'Approve the browser verification prompt (or paste a workspace token)',
-          'Restart your coding agent once so it loads the new MCP server',
-        ].map(line => { const li = el('li'); li.append(el('span', '', line)); return li; })
+      swapContent(timeLabel, '~2 minutes · macOS, Linux & WSL');
+      swapContent(
+        leadCopy,
+        'On Linux, WSL, or headless devboxes, run one command. Guided setup discovers installed MCP clients, verifies your workspace, pairs remote approvals, and syncs managed SKILL.md taxonomy instructions.'
       );
+      renderChipItems([
+        ['terminal', 'npx -y @ani-hq/engram-mcp@latest'],
+        ['shield-check', 'Preserves existing MCP servers'],
+        ['book-open', 'Auto-syncs managed SKILL.md'],
+      ]);
     } else {
-      swapContent(timeLabel, '~10 minutes · Docker Compose (MIT)');
-      swapContent(leadCopy, 'Run the entire Engram stack — MCP gateway, Rust bi-temporal graph engine, PostgreSQL 16 + pgvector, Spheres, and Workboard — on your own machine or VPC under the MIT license.');
-      checklist.replaceChildren(
-        ...[
-          'Boot the stack with docker compose up --build -d',
-          'Create your local workspace and sign in at http://localhost:8080/app',
-          'Point the Mac menu bar app or CLI at --host http://localhost:8080',
-        ].map(line => { const li = el('li'); li.append(el('span', '', line)); return li; })
+      swapContent(timeLabel, '~5 minutes · Docker Compose (MIT)');
+      swapContent(
+        leadCopy,
+        'Self-host the complete stack — MCP gateway, Rust bi-temporal graph engine, PostgreSQL 16 + pgvector, Spheres, Workboard, and Web Push — on your own machine or private VPC under MIT.'
       );
+      renderChipItems([
+        ['database', 'PostgreSQL 16 + pgvector + Rust FFI'],
+        ['lock', 'Your own infra, TLS & backups'],
+        ['plug-zap', 'Works with Mac app & CLI (--host)'],
+      ]);
     }
   }
 
@@ -243,26 +334,27 @@ function markStepTried(stepKey) {
     if (cliRunning) return;
     cliRunning = true;
     markStepTried('step1');
-    const sequence = cmdKind === 'docker'
-      ? [
-          '$ docker compose up --build -d',
-          '✓ Container engram-postgres-1   Healthy (pgvector/pgvector:pg16)',
-          '✓ Container engram-gateway-1    Started on http://localhost:8080 (Rust FFI active)',
-          '$ npx @ani-hq/engram-mcp setup --host http://localhost:8080',
-          '✓ Verified workspace "Local Studio" · Synced SKILL.md + MCP config for 4 agents',
-        ]
-      : [
-          '$ npx -y @ani-hq/engram-mcp@latest',
-          '→ Scanning installed MCP clients… found Claude Code, Codex, Cursor, Antigravity',
-          '→ Browser code ENGR-4829 approved for workspace "Studio"',
-          '✓ Patched MCP + synced managed SKILL.md (existing servers preserved)',
-          '✓ Ready! Try: "Remember in Engram: retries use a stable request ID."',
-        ];
+    const sequence =
+      cmdKind === 'docker'
+        ? [
+            '$ docker compose up --build -d',
+            '✓ engram-postgres-1   Healthy (pgvector/pgvector:pg16)',
+            '✓ engram-gateway-1    Listening on http://localhost:8080 (Rust FFI active)',
+            '$ npx @ani-hq/engram-mcp setup --host http://localhost:8080',
+            '✓ Linked workspace "Local Studio" · Wired 4 agents + paired execution runtimes',
+          ]
+        : [
+            '$ npx -y @ani-hq/engram-mcp@latest',
+            '→ Discovered Claude Code, Codex, Cursor, Antigravity on this machine',
+            '→ Browser code ENGR-4829 verified for workspace "Acme Studio"',
+            '✓ Wired MCP + engram-hook + paired remote approval credentials (epr_*)',
+            '✓ Ready — open any project and your Turn-1 brief loads automatically',
+          ];
     cliLines = [];
     renderStep1();
     const instant = prefersReducedMotion(stage1);
     for (const line of sequence) {
-      if (!instant) await new Promise(r => setTimeout(r, 260));
+      if (!instant) await new Promise(r => setTimeout(r, 220));
       cliLines.push(line);
       renderStep1();
     }
@@ -276,29 +368,45 @@ function markStepTried(stepKey) {
     const title = el('span', 'ds-stage-title');
 
     if (currentPath === 'mac') {
-      title.append(lucideSpan('plug-zap'), 'Recreated macOS Menu Bar & Engram.app');
-      const resetBtn = el('button', 'ds-button text small', 'Reset');
-      resetBtn.type = 'button';
-      resetBtn.addEventListener('click', () => {
-        macPhase = 'unlinked';
-        connectedAgents.clear();
-        connectedAgents.add('claude-code');
+      title.append(lucideSpan('plug-zap'), 'Engram.app · macOS Menu Bar Companion');
+      const barActions = el('div', 'ds-stage-actions');
+      const flowToggle = el(
+        'button',
+        'ds-button small',
+        macView === 'live' ? 'Preview 1-click sign-in' : 'Back to live menu bar'
+      );
+      flowToggle.type = 'button';
+      flowToggle.addEventListener('click', () => {
+        macView = macView === 'live' ? 'onboarding' : 'live';
+        onboardingPhase = 'unlinked';
+        shouldAnimatePopover = true;
+        markStepTried('step1');
         renderStep1();
       });
-      bar.append(title, resetBtn);
+      barActions.append(flowToggle);
+      bar.append(title, barActions);
 
       const body = el('div', 'ds-stage-body');
       const shell = el('div', 'ds-menubar-shell');
 
       const strip = el('div', 'ds-menubar-strip');
-      strip.append(el('span', '', 'macOS Menu Bar'));
+      const menus = el('div', 'ds-menubar-menus');
+      menus.append(el('strong', '', 'Warp'), el('span', '', 'File'), el('span', '', 'Shell'), el('span', '', 'Window'));
       const tray = el('div', 'ds-menubar-tray');
       const triggerPill = el('span', 'ds-menubar-trigger-pill');
-      triggerPill.append(lucideSpan('activity'), macPhase === 'online' ? `Engram · ${connectedAgents.size}` : 'Engram');
-      tray.append(triggerPill, el('span', '', 'Tue 9:41 AM'));
-      strip.append(tray);
+      triggerPill.append(
+        lucideSpan('activity'),
+        macView === 'live' ? 'Engram · 3 live' : 'Engram'
+      );
+      tray.append(triggerPill, el('span', '', 'Tue 9:42 AM'));
+      strip.append(menus, tray);
 
       const pop = el('div', 'ds-menubar-popover');
+      if (shouldAnimatePopover) {
+        pop.dataset.enter = 'true';
+        shouldAnimatePopover = false;
+      }
+
       const head = el('div', 'ds-menubar-head');
       const brand = el('div', 'ds-menubar-brand');
       const logoImg = el('img');
@@ -307,82 +415,159 @@ function markStepTried(stepKey) {
       logoImg.width = 26;
       logoImg.height = 26;
       const brandCopy = el('div');
+      const isOnline = macView === 'live';
       brandCopy.append(
         el('strong', '', 'Engram'),
-        el('span', '', macPhase === 'online' ? 'Studio Workspace · Keychain Vault' : 'Local hub ready · Not signed in')
+        el('span', '', isOnline ? 'Acme Studio · Live' : 'Local daemon ready · Unlinked')
       );
       brand.append(logoImg, brandCopy);
 
       const liveTag = el('span', 'ds-live-tag');
       const dot = el('span', 'ds-live-dot');
-      dot.dataset.active = String(macPhase === 'online');
-      liveTag.append(dot, el('span', '', macPhase === 'online' ? 'Online' : 'Unlinked'));
+      dot.dataset.active = String(isOnline);
+      liveTag.append(dot, el('span', '', isOnline ? 'Online' : 'Sign in'));
       head.append(brand, liveTag);
       pop.append(head);
 
-      if (macPhase === 'unlinked') {
-        const promptCard = el('div', 'ds-drawer');
-        promptCard.append(
-          el('strong', '', 'Link this Mac in one click'),
-          el('p', 'ds-drawer-body', 'Discovers installed coding agents automatically and keeps bearer keys inside the macOS Keychain instead of plaintext config files.')
-        );
-        const signInBtn = el('button', 'ds-button primary', 'Sign in & Connect Mac');
-        signInBtn.type = 'button';
-        signInBtn.addEventListener('click', () => {
-          macPhase = 'device_code';
-          markStepTried('step1');
-          renderStep1();
-        });
-        pop.append(promptCard, signInBtn);
-      } else if (macPhase === 'device_code') {
-        const codeBox = el('div', 'ds-confirm-code');
-        codeBox.append(
-          el('p', 'ds-confirm-code-label', 'Confirm this code in your browser tab'),
-          el('span', 'ds-confirm-code-value', 'ENGR-4829')
-        );
-        const approveBtn = el('button', 'ds-button primary', 'Simulate Browser Approval');
-        approveBtn.type = 'button';
-        approveBtn.addEventListener('click', () => {
-          macPhase = 'online';
-          markStepTried('step1');
-          renderStep1();
-        });
-        pop.append(codeBox, approveBtn);
+      if (macView === 'onboarding') {
+        if (onboardingPhase === 'unlinked') {
+          const card = el('div', 'ds-drawer');
+          card.append(
+            el('strong', '', 'Connect this Mac in 20 seconds'),
+            el(
+              'p',
+              'ds-drawer-body',
+              'Scans installed coding agents, stores root & runtime credentials in macOS Keychain, and pairs remote approvals automatically.'
+            )
+          );
+          const btn = el('button', 'ds-button primary', 'Sign in & Connect Mac');
+          btn.type = 'button';
+          btn.addEventListener('click', () => {
+            onboardingPhase = 'code';
+            markStepTried('step1');
+            renderStep1();
+          });
+          pop.append(card, btn);
+        } else {
+          const codeBox = el('div', 'ds-confirm-code');
+          codeBox.append(
+            el('p', 'ds-confirm-code-label', 'Confirm this one-time device code in your browser'),
+            el('span', 'ds-confirm-code-value', 'ENGR-4829')
+          );
+          const btn = el('button', 'ds-button primary', 'Approve & auto-connect 4 agents');
+          btn.type = 'button';
+          btn.addEventListener('click', () => {
+            macView = 'live';
+            for (const id of ['antigravity', 'claude-code', 'codex', 'cursor']) connectedAgents.add(id);
+            markStepTried('step1');
+            renderStep1();
+          });
+          pop.append(codeBox, btn);
+        }
       } else {
-        const kicker = el('div', 'ds-menubar-kicker');
-        kicker.append(el('span', '', `AGENTS ON THIS MAC (${connectedAgents.size}/4)`));
-        const allConnected = connectedAgents.size === 4;
-        const connectAllBtn = el('button', allConnected ? 'ds-button small' : 'ds-button primary small', allConnected ? 'All 4 connected ✓' : 'Connect all (4)');
-        connectAllBtn.type = 'button';
-        connectAllBtn.disabled = allConnected;
-        connectAllBtn.addEventListener('click', () => {
-          for (const id of ['claude-code', 'codex', 'cursor', 'antigravity']) connectedAgents.add(id);
-          markStepTried('step1');
-          renderStep1();
-        });
-        kicker.append(connectAllBtn);
-        pop.append(kicker);
+        // LIVE AGENTS (3)
+        const liveSessions = [
+          { id: 'antigravity', label: 'Antigravity', meta: '· engram · Running', target: 'MCP proxy next call' },
+          { id: 'codex', label: 'Codex', meta: '· billing · Bash', target: 'codex queue thread 01a2…' },
+          { id: 'claude-code', label: 'Claude Code', meta: '· inference', target: 'engram-hook next turn' },
+        ];
+        const liveKicker = el('div', 'ds-menubar-kicker');
+        liveKicker.append(el('span', '', `LIVE AGENTS (${liveSessions.length})`), pill('Auto-detected', { tone: 'accent' }));
+        pop.append(liveKicker);
+
+        const liveStack = el('div', 'ds-replica-list');
+        for (const sess of liveSessions) {
+          const isOpen = expandedSteerId === sess.id;
+          const card = el('div', 'ds-live-agent-card');
+          card.dataset.expanded = String(isOpen);
+
+          const top = el('div', 'ds-live-agent-top');
+          const left = el('div', 'ds-live-agent-id');
+          const sDot = el('span', 'ds-live-dot');
+          sDot.dataset.active = 'true';
+          left.append(sDot, el('strong', '', sess.label), el('span', 'ds-live-agent-meta', sess.meta));
+
+          const steerBtn = el('button', isOpen ? 'ds-button primary small' : 'ds-button small', isOpen ? 'Hide' : sentSteers[sess.id] ? 'Steered ✓' : 'Steer');
+          steerBtn.type = 'button';
+          steerBtn.addEventListener('click', () => {
+            expandedSteerId = isOpen ? null : sess.id;
+            markStepTried('step1');
+            renderStep1();
+          });
+          top.append(left, steerBtn);
+          card.append(top);
+
+          if (sentSteers[sess.id] && !isOpen) {
+            card.append(el('p', 'ds-drawer-body', sentSteers[sess.id]));
+          }
+
+          if (isOpen) {
+            const drawer = el('form', 'ds-steer-drawer');
+            const inputRow = el('div', 'ds-steer-input-row');
+            const inp = el('input');
+            inp.type = 'text';
+            inp.value = steerDrafts[sess.id] || '';
+            inp.placeholder = `Steer ${sess.label}…`;
+            inp.setAttribute('aria-label', `Steering instruction for ${sess.label}`);
+            inp.addEventListener('input', e => {
+              steerDrafts[sess.id] = e.target.value;
+            });
+            const sendBtn = el('button', 'ds-button primary small', 'Send');
+            sendBtn.type = 'submit';
+            inputRow.append(inp, sendBtn);
+
+            const ruleRow = el('label', 'ds-switch-inline');
+            const sw = el('input', 'ds-switch');
+            sw.type = 'checkbox';
+            sw.checked = saveSteerToMemory;
+            sw.addEventListener('change', () => {
+              saveSteerToMemory = sw.checked;
+            });
+            ruleRow.append(sw, el('span', '', 'Save steering rule to project memory'));
+
+            drawer.addEventListener('submit', e => {
+              e.preventDefault();
+              const clean = (steerDrafts[sess.id] || '').trim() || 'Run tests before pushing';
+              sentSteers[sess.id] = `Queued (${sess.target}): “${clean}”${saveSteerToMemory ? ' · Saved to memory' : ''}`;
+              expandedSteerId = null;
+              markStepTried('step1');
+              renderStep1();
+            });
+            drawer.append(inputRow, ruleRow);
+            card.append(drawer);
+          }
+          liveStack.append(card);
+        }
+        pop.append(liveStack);
+
+        // ON THIS MAC (4/4 active)
+        const macKicker = el('div', 'ds-menubar-kicker');
+        macKicker.append(
+          el('span', '', 'ON THIS MAC'),
+          el('span', '', `${connectedAgents.size}/4 active`)
+        );
+        pop.append(macKicker);
 
         const list = el('ul', 'ds-replica-list');
         for (const [id, name, detail] of [
-          ['claude-code', 'Claude Code', 'Keychain · engram-hook + SKILL.md wired'],
-          ['codex', 'Codex', 'AST-safe config.toml · engram-hook wired'],
-          ['cursor', 'Cursor', 'Local MCP hub · cursor:// deep link ready'],
-          ['antigravity', 'Antigravity', 'Local MCP hub · Turn-1 injectSteps ready'],
+          ['antigravity', 'Antigravity', 'Read & write · All spheres · IDE live sync'],
+          ['claude-code', 'Claude Code', 'Read & write · Work, Projects · Remote paired'],
+          ['codex', 'Codex', 'Read & write · Work, Projects · Remote paired'],
+          ['cursor', 'Cursor', 'Read & write · Work, Acme · cursor:// handoff'],
         ]) {
           const isOn = connectedAgents.has(id);
           const row = el('li', 'ds-replica-row');
           row.dataset.connected = String(isOn);
           const main = el('div', 'ds-replica-row-main');
-          main.append(agentMark(id, 24));
+          main.append(agentMark(id, { size: 'sm', presence: isOn ? 'recent' : 'quiet' }));
           const copy = el('div', 'ds-replica-row-copy');
-          copy.append(el('strong', '', name), el('span', '', isOn ? detail : 'Installed on this Mac · Ready to connect'));
+          copy.append(el('strong', '', name), el('span', '', isOn ? detail : 'Detected on this Mac · Click to connect'));
           main.append(copy);
-
-          const toggleBtn = el('button', isOn ? 'ds-button small' : 'ds-button primary small', isOn ? 'Connected' : 'Connect');
+          const toggleBtn = el('button', isOn ? 'ds-button small' : 'ds-button primary small', isOn ? 'Permissions ✓' : 'Connect');
           toggleBtn.type = 'button';
           toggleBtn.addEventListener('click', () => {
-            if (isOn) connectedAgents.delete(id); else connectedAgents.add(id);
+            if (isOn) connectedAgents.delete(id);
+            else connectedAgents.add(id);
             markStepTried('step1');
             renderStep1();
           });
@@ -396,17 +581,21 @@ function markStepTried(stepKey) {
       body.append(shell);
       const foot = el('div', 'ds-stage-foot');
       foot.append(
-        el('span', '', macPhase === 'online' ? 'Zero plaintext eng_* tokens written to ~/.claude.json or ~/.codex/config.toml.' : 'Click "Sign in & Connect Mac" above to step through the device flow.'),
-        pill('Keychain AES-256-GCM', { tone: 'neutral' })
+        el('span', '', 'Tokens stay encrypted in macOS Keychain — never written in plaintext to ~/.claude.json or ~/.codex/config.toml.'),
+        pill('Keychain + epr_* paired', { tone: 'neutral' })
       );
       stage1.replaceChildren(bar, body, foot);
     } else {
-      const cmd = currentPath === 'docker'
-        ? 'docker compose up --build -d'
-        : 'npx -y @ani-hq/engram-mcp@latest';
-      title.append(lucideSpan('terminal'), currentPath === 'docker' ? 'Self-hosted Docker Compose terminal' : 'Guided one-command CLI terminal');
+      const cmd =
+        currentPath === 'docker'
+          ? 'docker compose up --build -d'
+          : 'npx -y @ani-hq/engram-mcp@latest';
+      title.append(
+        lucideSpan('terminal'),
+        currentPath === 'docker' ? 'Self-hosted Docker Compose' : 'Guided one-command CLI'
+      );
       const actions = el('div', 'ds-stage-actions');
-      const runBtn = el('button', 'ds-button primary small', cliRunning ? 'Running…' : 'Simulate command');
+      const runBtn = el('button', 'ds-button primary small', cliRunning ? 'Running…' : 'Run preview');
       runBtn.type = 'button';
       runBtn.disabled = cliRunning;
       runBtn.addEventListener('click', () => runCliSimulation(currentPath));
@@ -424,7 +613,10 @@ function markStepTried(stepKey) {
         } catch {
           copyLabel.textContent = 'Press ⌘C';
         }
-        setTimeout(() => { delete copyBtn.dataset.copied; copyLabel.textContent = 'Copy'; }, 1500);
+        setTimeout(() => {
+          delete copyBtn.dataset.copied;
+          copyLabel.textContent = 'Copy';
+        }, 1500);
       });
       actions.append(copyBtn, runBtn);
       bar.append(title, actions);
@@ -440,11 +632,18 @@ function markStepTried(stepKey) {
       const linesToRender = cliLines.length
         ? cliLines
         : [
-            `# ${currentPath === 'docker' ? 'Start Postgres 16 + Rust engine + Gateway locally' : 'Discover and wire every installed agent in one go'}`,
+            `# ${currentPath === 'docker' ? 'Boot PostgreSQL 16 + Rust engine + Gateway locally' : 'Discover & connect every installed coding agent in one command'}`,
             `$ ${cmd}`,
           ];
       linesToRender.forEach((ln, idx) => {
-        const span = el('span', ln.startsWith('✓') ? 'ds-term-ok' : ln.startsWith('#') || ln.startsWith('→') ? 'ds-term-muted' : '');
+        const span = el(
+          'span',
+          ln.startsWith('✓')
+            ? 'ds-term-ok'
+            : ln.startsWith('#') || ln.startsWith('→')
+              ? 'ds-term-muted'
+              : ''
+        );
         span.textContent = (idx > 0 ? '\n' : '') + ln;
         pre.append(span);
       });
@@ -452,7 +651,7 @@ function markStepTried(stepKey) {
       body.append(win);
 
       const foot = el('div', 'ds-stage-foot');
-      foot.append(el('span', '', 'Click "Simulate command" to preview the guided setup output, or "Copy" to run it for real.'));
+      foot.append(el('span', '', 'Click "Run preview" to see what gets configured, or "Copy" to run it in your terminal.'));
       stage1.replaceChildren(bar, body, foot);
     }
   }
@@ -462,6 +661,7 @@ function markStepTried(stepKey) {
       btn.addEventListener('click', () => {
         currentPath = btn.dataset.path;
         cliLines = [];
+        shouldAnimatePopover = true;
         for (const b of switcher.querySelectorAll('[data-path]')) {
           b.setAttribute('aria-pressed', String(b === btn));
         }
@@ -475,10 +675,370 @@ function markStepTried(stepKey) {
   renderStep1();
 }
 
-// ── Step 2: Live Spheres Policy Compiler ─────────────────────────────────────
+// ── Step 2: Dual-Device Remote Control, Steering & Phone Web Push ─────────────
 {
   const host = document.getElementById('stage-step-2');
   if (host) {
+    const prompts = [
+      {
+        id: 'migration',
+        chip: '1. DB migration (Codex)',
+        product: 'codex',
+        agentLabel: 'Codex',
+        hostName: 'MacBook-Pro',
+        project: 'billing',
+        windowTitle: 'Warp · ~/repos/billing',
+        history: [
+          '› Apply the request_id idempotency index to staging Postgres.',
+          '  ✓ Built migrations/004_retry_key.sql · 14 unit tests pass',
+        ],
+        command: 'psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -f migrations/004_retry_key.sql',
+        reason: 'Apply idempotency index CONCURRENTLY on staging billing_jobs table.',
+        digest: '8f31c2a9…d41e',
+        sampleSteer: 'Run --dry-run EXPLAIN row check first',
+        redacted: false,
+      },
+      {
+        id: 'deploy',
+        chip: '2. Release push (Claude Code)',
+        product: 'claude-code',
+        agentLabel: 'Claude Code',
+        hostName: 'MacBook-Pro',
+        project: 'inference',
+        windowTitle: 'Ghostty · ~/repos/inference',
+        history: [
+          '› Tag v1.4.2 and push release branch to origin.',
+          '  ✓ Typecheck & e2e smoke suite passed (55/55)',
+        ],
+        command: 'git push origin feat/retry-middleware --tags',
+        reason: 'Push verified branch and release tag to remote repository.',
+        digest: 'c419b07e…92f0',
+        sampleSteer: 'Push branch without --tags so CI runs',
+        redacted: false,
+      },
+      {
+        id: 'secret',
+        chip: '3. Secret-bearing command (Redacted)',
+        product: 'cursor',
+        agentLabel: 'Cursor',
+        hostName: 'MacBook-Pro',
+        project: 'billing',
+        windowTitle: 'Cursor · ~/repos/billing',
+        history: [
+          '› Verify Stripe live webhook signing secret against endpoint.',
+        ],
+        command: 'curl -H "Authorization: Bearer sk_live_[REDACTED]" https://api.stripe.com/v1/webhook_endpoints',
+        reason: 'Command contains a live secret token — redacted before leaving your Mac.',
+        digest: 'redacted-local-only',
+        sampleSteer: '',
+        redacted: true,
+      },
+    ];
+
+    let activePromptId = 'migration';
+    let surface = 'phone'; // 'phone' | 'menubar'
+    let verdict = 'pending'; // 'pending' | 'approved' | 'steered'
+    let steerNote = prompts[0].sampleSteer;
+    let rememberSteer = true;
+
+    const renderStep2 = () => {
+      const p = prompts.find(x => x.id === activePromptId) || prompts[0];
+      const effectiveVerdict = p.redacted ? 'redacted' : verdict;
+
+      const bar = el('div', 'ds-stage-bar');
+      const title = el('span', 'ds-stage-title');
+      title.append(lucideSpan('bell'), 'First-Answer-Wins Relay · Terminal ↔ Phone PWA / Menu Bar');
+
+      const surfaceSeg = el('div', 'ds-segmented');
+      surfaceSeg.setAttribute('role', 'group');
+      surfaceSeg.setAttribute('aria-label', 'Remote control surface');
+      for (const [val, lbl] of [
+        ['phone', 'iPhone Home Screen'],
+        ['menubar', 'Mac Menu Bar'],
+      ]) {
+        const b = el('button', 'small', lbl);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(surface === val));
+        b.addEventListener('click', () => {
+          surface = val;
+          markStepTried('step2');
+          renderStep2();
+        });
+        surfaceSeg.append(b);
+      }
+      slidingIndicator(surfaceSeg, { key: 'step2-surface' });
+      bar.append(title, surfaceSeg);
+
+      const body = el('div', 'ds-stage-body');
+
+      // Scenario chips
+      const presetRow = el('div', 'ds-preset-row');
+      for (const item of prompts) {
+        const chip = el('button', 'ds-preset-chip', item.chip);
+        chip.type = 'button';
+        chip.setAttribute('aria-pressed', String(item.id === activePromptId));
+        chip.addEventListener('click', () => {
+          activePromptId = item.id;
+          verdict = 'pending';
+          steerNote = item.sampleSteer;
+          markStepTried('step2');
+          renderStep2();
+        });
+        presetRow.append(chip);
+      }
+      body.append(presetRow);
+
+      const dual = el('div', 'ds-dual-stage');
+
+      // Left: Live Agent Terminal Window
+      const win = el('div', 'ds-window');
+      const wbar = el('div', 'ds-window-bar');
+      const dots = el('span', 'ds-window-dots');
+      dots.setAttribute('aria-hidden', 'true');
+      dots.append(el('span'), el('span'), el('span'));
+      const statusTone =
+        effectiveVerdict === 'approved'
+          ? 'success'
+          : effectiveVerdict === 'steered'
+            ? 'accent'
+            : effectiveVerdict === 'redacted'
+              ? 'danger'
+              : 'warning';
+      const statusWord =
+        effectiveVerdict === 'approved'
+          ? 'Resumed ✓'
+          : effectiveVerdict === 'steered'
+            ? 'Steered ↺'
+            : effectiveVerdict === 'redacted'
+              ? 'Local only'
+              : 'Paused';
+      wbar.append(dots, el('span', 'ds-window-title', p.windowTitle), pill(statusWord, { tone: statusTone }));
+
+      const wbody = el('div', 'ds-window-body');
+      const linesBox = el('div', 'ds-term-lines');
+      for (const ln of p.history) {
+        linesBox.append(
+          el('p', `ds-term-line ${ln.trim().startsWith('✓') ? 'ds-term-ok' : 'ds-term-muted'}`, ln)
+        );
+      }
+
+      const gate = el('div', 'ds-term-gate');
+      gate.dataset.verdict = effectiveVerdict;
+      const gateHead = el('div', 'ds-term-gate-title');
+      gateHead.append(
+        el(
+          'span',
+          '',
+          effectiveVerdict === 'approved'
+            ? `Approved via ${surface === 'phone' ? 'iPhone Home Screen' : 'Mac Menu Bar'}`
+            : effectiveVerdict === 'steered'
+              ? `Denied & steered via ${surface === 'phone' ? 'iPhone Home Screen' : 'Mac Menu Bar'}`
+              : effectiveVerdict === 'redacted'
+                ? 'Secret detected · Blocked from cloud relay'
+                : `${p.agentLabel} · Would you like to run this command?`
+        ),
+        el('span', 'ds-term-muted', p.redacted ? 'Redacted' : `SHA-256 ${p.digest}`)
+      );
+      const gateCmd = el('code', 'ds-term-cmd', p.command);
+      gate.append(gateHead, gateCmd);
+
+      if (effectiveVerdict === 'approved') {
+        gate.append(
+          el(
+            'p',
+            'ds-term-line ds-term-ok',
+            `✓ Digest ${p.digest} matched · Executed command cleanly (18 ms relay).`
+          )
+        );
+      } else if (effectiveVerdict === 'steered') {
+        gate.append(
+          el(
+            'p',
+            'ds-term-line ds-term-ok',
+            `↺ Agent received steering note: “${steerNote || 'Adjust approach'}”${rememberSteer ? ` · Saved to projects/${p.project}/conventions` : ''}`
+          )
+        );
+      } else if (effectiveVerdict === 'redacted') {
+        gate.append(
+          el(
+            'p',
+            'ds-term-line ds-term-muted',
+            'engram-hook scrubbed sk_live_* before relay. Review directly in this terminal window.'
+          )
+        );
+      } else {
+        gate.append(
+          el(
+            'p',
+            'ds-term-line ds-term-muted',
+            'Waiting for y/n here, Mac menu bar (<10 ms), or phone Web Push…'
+          )
+        );
+      }
+
+      wbody.append(linesBox, gate);
+      win.append(wbar, wbody);
+
+      // Right: Phone Lock-Screen PWA Push OR Mac Menu Bar Card
+      const surfaceLabel = surface === 'phone' ? 'iPhone Home Screen' : 'Mac Menu Bar';
+      const rightPane =
+        surface === 'phone' ? el('div', 'ds-phone-shell') : el('div', 'ds-menubar-popover');
+
+      if (surface === 'phone') {
+        const sb = el('div', 'ds-phone-statusbar');
+        const island = el('span', 'ds-phone-island');
+        island.setAttribute('aria-hidden', 'true');
+        sb.append(el('span', '', '9:42'), island, el('span', 'ds-phone-status-icons', 'Web Push · AES-128-GCM'));
+
+        const pushBanner = el('div', 'ds-phone-push');
+        if (effectiveVerdict !== 'pending') pushBanner.dataset.muted = 'true';
+        const pIcon = el('span', 'ds-phone-push-icon');
+        const pImg = el('img');
+        pImg.src = '/brand/engram-mark.svg';
+        pImg.alt = '';
+        pImg.width = 16;
+        pImg.height = 16;
+        pIcon.append(pImg);
+        const pCopy = el('div', 'ds-phone-push-copy');
+        const pHead = el('div', 'ds-phone-push-head');
+        pHead.append(
+          el('strong', '', `Engram · ${p.agentLabel} (${p.project})`),
+          el('span', '', effectiveVerdict === 'pending' ? 'now' : 'resolved')
+        );
+        pCopy.append(
+          pHead,
+          el(
+            'span',
+            'ds-phone-push-body',
+            p.redacted
+              ? 'Scope redacted locally (contains credentials). Open terminal on MacBook-Pro.'
+              : `Permission needed on ${p.hostName}: ${p.reason}`
+          )
+        );
+        pushBanner.append(pIcon, pCopy);
+        rightPane.append(sb, pushBanner);
+      } else {
+        const mHead = el('div', 'ds-menubar-kicker');
+        mHead.append(el('span', '', 'REMOTE CONTROL · NEEDS APPROVAL'), pill('88s', { tone: 'warning' }));
+        rightPane.append(mHead);
+      }
+
+      const decisionCard = el('div', 'ds-phone-card');
+      const cardHead = el('div', 'ds-phone-card-head');
+      const agentInfo = el('span', 'ds-phone-card-agent');
+      agentInfo.append(
+        agentMark(p.product, { size: 'sm', presence: 'working' }),
+        `${p.agentLabel} · ${p.project}`
+      );
+      cardHead.append(
+        agentInfo,
+        pill(
+          p.redacted
+            ? 'Redacted scope'
+            : effectiveVerdict === 'approved'
+              ? 'Approved once ✓'
+              : effectiveVerdict === 'steered'
+                ? 'Steered ✓'
+                : 'Expires in 88s',
+          { tone: statusTone }
+        )
+      );
+
+      const cmdPreview = el('code', 'ds-term-cmd', p.command);
+      const digestRow = el('div', 'ds-phone-digest');
+      digestRow.append(
+        el('span', '', `Host: ${p.hostName}`),
+        el('span', '', p.redacted ? 'Remote approval disabled' : `Digest: ${p.digest}`)
+      );
+      decisionCard.append(cardHead, cmdPreview, digestRow);
+
+      if (p.redacted) {
+        decisionCard.append(
+          el(
+            'p',
+            'ds-drawer-body',
+            'Secret-bearing commands are never remotely approvable. Answer in your local terminal.'
+          )
+        );
+      } else if (effectiveVerdict === 'pending') {
+        const steerField = el('div', 'ds-steer-input-row');
+        const sInput = el('input');
+        sInput.type = 'text';
+        sInput.value = steerNote;
+        sInput.placeholder = 'Optional steering note…';
+        sInput.setAttribute('aria-label', 'Optional steering note');
+        sInput.addEventListener('input', e => {
+          steerNote = e.target.value;
+        });
+        steerField.append(sInput);
+
+        const memToggle = el('label', 'ds-switch-inline');
+        const sw = el('input', 'ds-switch');
+        sw.type = 'checkbox';
+        sw.checked = rememberSteer;
+        sw.addEventListener('change', () => {
+          rememberSteer = sw.checked;
+        });
+        memToggle.append(sw, el('span', '', 'Save steering note to memory'));
+
+        const btnRow = el('div', 'ds-phone-actions');
+        const denyBtn = el('button', 'ds-button small', 'Deny & steer');
+        denyBtn.type = 'button';
+        denyBtn.addEventListener('click', () => {
+          verdict = 'steered';
+          markStepTried('step2');
+          renderStep2();
+        });
+        const approveBtn = el('button', 'ds-button primary small', 'Approve once');
+        approveBtn.type = 'button';
+        approveBtn.addEventListener('click', () => {
+          verdict = 'approved';
+          markStepTried('step2');
+          renderStep2();
+        });
+        btnRow.append(denyBtn, approveBtn);
+        decisionCard.append(steerField, memToggle, btnRow);
+      } else {
+        const replayRow = el('div', 'ds-stage-actions');
+        const resetBtn = el('button', 'ds-button small', 'Try another decision');
+        resetBtn.type = 'button';
+        resetBtn.addEventListener('click', () => {
+          verdict = 'pending';
+          renderStep2();
+        });
+        replayRow.append(
+          el('span', 'ds-drawer-body', `Decision delivered from ${surfaceLabel} and synced everywhere.`),
+          resetBtn
+        );
+        decisionCard.append(replayRow);
+      }
+
+      rightPane.append(decisionCard);
+      dual.append(win, rightPane);
+      body.append(dual);
+
+      const foot = el('div', 'ds-stage-foot');
+      foot.append(
+        el(
+          'span',
+          '',
+          'Supports Codex, Claude Code, Cursor, Gemini CLI, Devin, and OpenClaw. Answering in any one place dismisses the others.'
+        ),
+        pill('RFC 8291/8292 Web Push', { tone: 'neutral' })
+      );
+      host.replaceChildren(bar, body, foot);
+    };
+    renderStep2();
+  }
+}
+
+// ── Step 3: Spheres Policy Compiler, Smart Filing & Zero-Bleed Recall ────────
+{
+  const host = document.getElementById('stage-step-3');
+  if (host) {
+    let activeTab = 'policy'; // 'policy' | 'quarantine' | 'recall'
+
+    // Tab 1 state: Policy compiler
     const presets = [
       {
         label: 'Never let Business ChatGPT read personal notes',
@@ -517,17 +1077,57 @@ function markStepTried(stepKey) {
         },
       },
     ];
-
     let nlInputText = presets[0].label;
     let toggles = structuredClone(presets[0].toggles);
     let enabledFeedback = '';
 
+    // Tab 2 state: Filing & Quarantine
+    const samples = [
+      {
+        id: 'mixed',
+        chip: 'Mixed personal + client note (Quarantine!)',
+        prompt: '“Coffee with Acme CFO on Q2 renewal — also move my Tuesday dentist appointment.”',
+        quarantined: true,
+        entry: 'Coffee with Acme CFO on Q2 renewal + Tuesday dentist appointment.',
+      },
+      {
+        id: 'project',
+        chip: 'Project billing rule',
+        prompt: '“Save for project billing: retries must key on a stable request_id header.”',
+        quarantined: false,
+        targetPath: 'projects/billing/retries',
+        sphere: 'project:billing',
+      },
+      {
+        id: 'client',
+        chip: 'Client Acme SLA',
+        prompt: '“Remember for client Acme: approved net-30 enterprise SLA.”',
+        quarantined: false,
+        targetPath: 'clients/acme/sla',
+        sphere: 'client:acme',
+      },
+    ];
+    let activeSampleId = 'mixed';
+    let quarantineResolution = null;
+
+    // Tab 3 state: Scoped Recall
+    const recallAgents = {
+      codex: { label: 'Codex', product: 'codex', cleared: ['work', 'projects'] },
+      cursor: { label: 'Cursor', product: 'cursor', cleared: ['work', 'projects', 'client:acme'] },
+      chatgpt: { label: 'Business ChatGPT', product: 'chatgpt', cleared: ['work'] },
+    };
+    let selectedAgent = 'codex';
+    let selectedScope = 'project:billing';
+
     function formatBackTranslation(t) {
-      const verb = t.effect === 'allow' ? 'Allow' : t.effect === 'require_approval' ? 'Require human approval for' : 'Deny';
+      const verb =
+        t.effect === 'allow'
+          ? 'Allow'
+          : t.effect === 'require_approval'
+            ? 'Require human approval for'
+            : 'Deny';
       const ops = [t.read && 'read', t.write && 'write'].filter(Boolean).join(' and ') || 'read';
-      const topics = t.topicPatterns?.length ? ` on topics [${t.topicPatterns.join(', ')}]` : '';
-      const excl = t.excludeTerms?.length ? ` excluding [${t.excludeTerms.join(', ')}]` : '';
-      return `${verb} ${ops} access to compartments [${t.spheres.join(', ')}]${topics} for [${t.subjects.join(', ')}]${excl}.`;
+      return `${verb} ${ops} access to compartments [${t.spheres.join(', ')}] for [${t.subjects.join(', ')}].`;
     }
 
     function compileNaturalLanguage(raw) {
@@ -556,211 +1156,339 @@ function markStepTried(stepKey) {
       if (/\bcodex\b/.test(lower)) subjects.push('provider:codex');
       if (/\bcursor\b/.test(lower)) subjects.push('provider:cursor');
       if (/\bclaude\b/.test(lower)) subjects.push('provider:claude');
+      if (/\bantigravity\b/.test(lower)) subjects.push('provider:antigravity');
       if (!subjects.length) subjects.push('all');
 
       return { effect, read, write, spheres, subjects, topicPatterns: [], excludeTerms: [] };
     }
 
-    const renderStep2 = () => {
-      const bar = el('div', 'ds-stage-bar');
-      const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('shield-check'), 'Plain-English Policy → 1:1 Inspectable Toggles');
-      bar.append(title, pill(enabledFeedback ? 'Policy active ✓' : 'Live compiler', { tone: enabledFeedback ? 'success' : 'accent' }));
-
-      const body = el('div', 'ds-stage-body');
-
-      const presetRow = el('div', 'ds-preset-row');
-      for (const p of presets) {
-        const chip = el('button', 'ds-preset-chip', p.label);
-        chip.type = 'button';
-        chip.setAttribute('aria-pressed', String(nlInputText === p.label));
-        chip.addEventListener('click', () => {
-          nlInputText = p.label;
-          toggles = structuredClone(p.toggles);
-          enabledFeedback = '';
-          markStepTried('step2');
-          renderStep2();
-        });
-        presetRow.append(chip);
-      }
-
-      const inputRow = el('form', 'm-guide-inline-input');
-      const input = el('input');
-      input.type = 'text';
-      input.value = nlInputText;
-      input.setAttribute('aria-label', 'Plain-English scoping rule');
-      input.placeholder = 'e.g. Never let Business ChatGPT read personal notes';
-      const compileBtn = el('button', 'ds-button primary small', 'Preview rule');
-      compileBtn.type = 'submit';
-      inputRow.append(input, compileBtn);
-      inputRow.addEventListener('submit', e => {
-        e.preventDefault();
-        nlInputText = input.value.trim() || presets[0].label;
-        toggles = compileNaturalLanguage(nlInputText);
-        enabledFeedback = '';
-        markStepTried('step2');
-        renderStep2();
-      });
-
-      const previewCard = policyTogglePreview({
-        toggles,
-        spheres: ['personal', 'work', 'projects', 'client:acme'],
-        backTranslation: formatBackTranslation(toggles),
-        glyph: icon('shield-check', { size: 15 }),
-        confirmLabel: enabledFeedback ? 'Rule enabled ✓' : 'Confirm & enable policy',
-        onChange: next => {
-          toggles = next;
-          enabledFeedback = '';
-          markStepTried('step2');
-          renderStep2();
-        },
-        onConfirm: next => {
-          toggles = next;
-          enabledFeedback = `Enabled: ${formatBackTranslation(next)}`;
-          markStepTried('step2');
-          renderStep2();
-        },
-      });
-
-      body.append(presetRow, inputRow, previewCard);
-
-      const foot = el('div', 'ds-stage-foot');
-      foot.append(
-        el('span', '', enabledFeedback || 'Every plain-English rule compiles into deterministic toggles — no LLM guessing at enforcement time.')
-      );
-      host.replaceChildren(bar, body, foot);
-    };
-    renderStep2();
-  }
-}
-
-// ── Step 3: Smart Compartment Filing & Quarantine Router ─────────────────────
-{
-  const host = document.getElementById('stage-step-3');
-  if (host) {
-    const samples = [
-      {
-        id: 'project',
-        chip: 'Save project billing rule',
-        prompt: '“Save for project billing: background retries must use a stable request ID.”',
-        quarantined: false,
-        targetPath: 'projects/billing/retries',
-        sphere: 'project:billing',
-        entry: 'Background-job retries must key on a stable request ID to stay idempotent.',
-      },
-      {
-        id: 'client',
-        chip: 'Save client Acme SLA',
-        prompt: '“Remember for client Acme: approved net-30 enterprise SLA and dedicated webhook secret.”',
-        quarantined: false,
-        targetPath: 'clients/acme/sla',
-        sphere: 'client:acme',
-        entry: 'Acme Corp approved on net-30 enterprise SLA with isolated webhook secret.',
-      },
-      {
-        id: 'mixed',
-        chip: 'Try mixed personal + client note (Quarantine!)',
-        prompt: '“Had coffee with Acme CFO about Q2 renewal, and move my Tuesday dentist appointment.”',
-        quarantined: true,
-        entry: 'Coffee with Acme CFO on Q2 renewal + Tuesday dentist appointment.',
-      },
-    ];
-
-    let activeSampleId = 'project';
-    let quarantineResolution = null; // null | 'personal/appointments' | 'clients/acme/renewal' | 'rejected'
-
     const renderStep3 = () => {
-      const sample = samples.find(s => s.id === activeSampleId) || samples[0];
-      const isPendingQuarantine = sample.quarantined && !quarantineResolution;
-
       const bar = el('div', 'ds-stage-bar');
       const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('brain'), 'Claude Code → Deterministic Compartment Router');
-      bar.append(
-        title,
-        pill(
-          isPendingQuarantine
-            ? 'Paused in Quarantine'
-            : quarantineResolution === 'rejected'
-              ? 'Rejected cleanly'
-              : 'Filed & Observed',
-          { tone: isPendingQuarantine ? 'warning' : quarantineResolution === 'rejected' ? 'neutral' : 'success' }
-        )
-      );
+      title.append(lucideSpan('shield-check'), 'Engram Console · Spheres & Memory Isolation');
 
-      const body = el('div', 'ds-stage-body');
-      const presetRow = el('div', 'ds-preset-row');
-      for (const s of samples) {
-        const chip = el('button', 'ds-preset-chip', s.chip);
-        chip.type = 'button';
-        chip.setAttribute('aria-pressed', String(s.id === activeSampleId));
-        chip.addEventListener('click', () => {
-          activeSampleId = s.id;
-          quarantineResolution = null;
+      const tabSeg = el('div', 'ds-segmented');
+      tabSeg.setAttribute('role', 'group');
+      tabSeg.setAttribute('aria-label', 'Spheres interactive tabs');
+      for (const [key, lbl] of [
+        ['policy', '1. Plain-English rules'],
+        ['quarantine', '2. Filing & Quarantine'],
+        ['recall', '3. Zero-bleed recall'],
+      ]) {
+        const b = el('button', 'small', lbl);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(activeTab === key));
+        b.addEventListener('click', () => {
+          activeTab = key;
           markStepTried('step3');
           renderStep3();
         });
-        presetRow.append(chip);
+        tabSeg.append(b);
       }
+      slidingIndicator(tabSeg, { key: 'step3-mode-tabs' });
+      bar.append(title, tabSeg);
 
-      const promptBox = el('div', 'ds-replica-row');
-      const pm = el('div', 'ds-replica-row-main');
-      pm.append(agentMark('claude-code', 24));
-      const pcopy = el('div', 'ds-replica-row-copy');
-      pcopy.append(el('strong', '', 'Prompt to Claude Code'), el('span', '', sample.prompt));
-      pm.append(pcopy);
-      promptBox.append(pm);
-      body.append(presetRow, promptBox);
+      const body = el('div', 'ds-stage-body');
+      const consoleShell = el('div', 'ds-console-shell');
+      const cTop = el('div', 'ds-console-topbar');
+      const crumbs = el('div', 'ds-console-crumbs');
+      crumbs.append(
+        el('span', '', 'Acme Studio'),
+        el('span', '', '/'),
+        pill('TEAM', { tone: 'neutral' }),
+        el('span', '', '/'),
+        el(
+          'strong',
+          '',
+          activeTab === 'policy'
+            ? 'Spheres & Policies'
+            : activeTab === 'quarantine'
+              ? 'Compartment Quarantine'
+              : 'Scoped Recall Inspector'
+        )
+      );
+      cTop.append(
+        crumbs,
+        pill(
+          activeTab === 'policy'
+            ? enabledFeedback
+              ? 'Policy active ✓'
+              : '1:1 compiler'
+            : activeTab === 'quarantine'
+              ? 'Conformal taint guard'
+              : '4.8 ms warm brief',
+          { tone: 'accent' }
+        )
+      );
 
-      if (isPendingQuarantine) {
-        const qBanner = el('div', 'ds-drain-banner');
-        const qHead = el('div', 'ds-drain-head');
-        qHead.append(el('span', '', 'Attention Quarantine · Mixed Personal + Client sensitivity detected'), pill('Needs 1-click decision', { tone: 'warning' }));
-        const qDesc = el('p', 'ds-drawer-body', `“${sample.entry}” spans both [personal] and [client:acme]. Rather than guessing and leaking personal notes to a client drawer, Engram holds it for you:`);
-        const qActions = el('div', 'ds-stage-actions');
-        for (const [label, dest, primary] of [
-          ['Route to clients/acme/renewal', 'clients/acme/renewal', true],
-          ['Keep in personal/appointments', 'personal/appointments', false],
-          ['Reject save', 'rejected', false],
-        ]) {
-          const b = el('button', primary ? 'ds-button primary small' : 'ds-button small', label);
-          b.type = 'button';
-          b.addEventListener('click', () => {
-            quarantineResolution = dest;
+      const cBody = el('div', 'ds-console-body');
+
+      if (activeTab === 'policy') {
+        const presetRow = el('div', 'ds-preset-row');
+        for (const p of presets) {
+          const chip = el('button', 'ds-preset-chip', p.label);
+          chip.type = 'button';
+          chip.setAttribute('aria-pressed', String(nlInputText === p.label));
+          chip.addEventListener('click', () => {
+            nlInputText = p.label;
+            toggles = structuredClone(p.toggles);
+            enabledFeedback = '';
             markStepTried('step3');
             renderStep3();
           });
-          qActions.append(b);
+          presetRow.append(chip);
         }
-        qBanner.append(qHead, qDesc, qActions);
-        body.append(qBanner);
+
+        const inputRow = el('form', 'm-guide-inline-input');
+        const input = el('input');
+        input.type = 'text';
+        input.value = nlInputText;
+        input.setAttribute('aria-label', 'Plain-English scoping rule');
+        input.placeholder = 'Type any rule, e.g. Never let Business ChatGPT read personal notes';
+        const compileBtn = el('button', 'ds-button primary small', 'Preview rule');
+        compileBtn.type = 'submit';
+        inputRow.append(input, compileBtn);
+        inputRow.addEventListener('submit', e => {
+          e.preventDefault();
+          nlInputText = input.value.trim() || presets[0].label;
+          toggles = compileNaturalLanguage(nlInputText);
+          enabledFeedback = '';
+          markStepTried('step3');
+          renderStep3();
+        });
+
+        const previewCard = policyTogglePreview({
+          toggles,
+          spheres: ['personal', 'work', 'projects', 'client:acme'],
+          backTranslation: formatBackTranslation(toggles),
+          glyph: icon('shield-check', { size: 15 }),
+          confirmLabel: enabledFeedback ? 'Rule enabled ✓' : 'Confirm & enable policy',
+          onChange: next => {
+            toggles = next;
+            enabledFeedback = '';
+            markStepTried('step3');
+            renderStep3();
+          },
+          onConfirm: next => {
+            toggles = next;
+            enabledFeedback = `Active rule: ${formatBackTranslation(next)}`;
+            markStepTried('step3');
+            renderStep3();
+          },
+        });
+        cBody.append(presetRow, inputRow, previewCard);
+      } else if (activeTab === 'quarantine') {
+        const sample = samples.find(s => s.id === activeSampleId) || samples[0];
+        const isPending = sample.quarantined && !quarantineResolution;
+
+        const presetRow = el('div', 'ds-preset-row');
+        for (const s of samples) {
+          const chip = el('button', 'ds-preset-chip', s.chip);
+          chip.type = 'button';
+          chip.setAttribute('aria-pressed', String(s.id === activeSampleId));
+          chip.addEventListener('click', () => {
+            activeSampleId = s.id;
+            quarantineResolution = null;
+            markStepTried('step3');
+            renderStep3();
+          });
+          presetRow.append(chip);
+        }
+
+        const promptRow = el('div', 'ds-replica-row');
+        const pm = el('div', 'ds-replica-row-main');
+        pm.append(agentMark('claude-code', { size: 'sm', presence: 'working' }));
+        const pc = el('div', 'ds-replica-row-copy');
+        pc.append(el('strong', '', 'Incoming remember call from Claude Code'), el('span', '', sample.prompt));
+        pm.append(pc);
+        promptRow.append(pm);
+        cBody.append(presetRow, promptRow);
+
+        if (isPending) {
+          const qBanner = el('div', 'ds-drain-banner');
+          const qHead = el('div', 'ds-drain-head');
+          qHead.append(
+            el('span', '', 'Attention Quarantine · Mixed Personal + Client sensitivity'),
+            pill('Needs 1-click route', { tone: 'warning' })
+          );
+          const qDesc = el(
+            'p',
+            'ds-drawer-body',
+            `“${sample.entry}” touches both [personal] and [client:acme]. Choose where it belongs so personal notes never leak into a client folder:`
+          );
+          const qActions = el('div', 'ds-stage-actions');
+          for (const [label, dest, primary] of [
+            ['Route to clients/acme/renewal', 'clients/acme/renewal', true],
+            ['Keep in personal/appointments', 'personal/appointments', false],
+            ['Discard write', 'rejected', false],
+          ]) {
+            const b = el('button', primary ? 'ds-button primary small' : 'ds-button small', label);
+            b.type = 'button';
+            b.addEventListener('click', () => {
+              quarantineResolution = dest;
+              markStepTried('step3');
+              renderStep3();
+            });
+            qActions.append(b);
+          }
+          qBanner.append(qHead, qDesc, qActions);
+          cBody.append(qBanner);
+        }
+
+        const activePath = sample.quarantined ? quarantineResolution : sample.targetPath;
+        const cabinet = el('div', 'ds-cabinet');
+        for (const [pathStr, sphereTag, textStr] of [
+          ['projects/billing/retries', 'project:billing', 'Background-job retries must key on a stable request_id header.'],
+          ['clients/acme/sla', 'client:acme', 'Acme Corp net-30 enterprise SLA (isolated client compartment).'],
+          [
+            'clients/acme/renewal',
+            'client:acme',
+            quarantineResolution === 'clients/acme/renewal'
+              ? 'Routed from quarantine: Q2 renewal follow-up with Acme CFO (dentist note stripped).'
+              : 'Isolated client renewal drawer.',
+          ],
+          [
+            'personal/appointments',
+            'personal',
+            quarantineResolution === 'personal/appointments'
+              ? 'Routed from quarantine: Tuesday dentist appointment (private to you).'
+              : 'Private personal notes — invisible to team and client agents.',
+          ],
+        ]) {
+          if (pathStr === 'clients/acme/renewal' && quarantineResolution !== 'clients/acme/renewal') continue;
+          const d = el('div', 'ds-drawer');
+          if (activePath === pathStr) d.dataset.highlight = 'true';
+          const dh = el('div', 'ds-drawer-head');
+          const dp = el('span', 'ds-drawer-path');
+          dp.append(lucideSpan(sphereTag === 'personal' ? 'lock' : 'folder'), pathStr);
+          dh.append(
+            dp,
+            pill(activePath === pathStr ? `${sphereTag} · Saved ✓` : sphereTag, {
+              tone: activePath === pathStr ? 'success' : 'neutral',
+            })
+          );
+          d.append(dh, el('p', 'ds-drawer-body', textStr));
+          cabinet.append(d);
+        }
+        cBody.append(cabinet);
+      } else {
+        const ag = recallAgents[selectedAgent];
+        const canReadProject = ag.cleared.includes('projects');
+        const canReadAcme = ag.cleared.includes('client:acme');
+
+        const controlsRow = el('div', 'ds-stage-actions');
+        const agentSeg = el('div', 'ds-segmented');
+        agentSeg.setAttribute('role', 'group');
+        agentSeg.setAttribute('aria-label', 'Asking agent');
+        for (const [id, info] of Object.entries(recallAgents)) {
+          const b = el('button', 'small', info.label);
+          b.type = 'button';
+          b.setAttribute('aria-pressed', String(selectedAgent === id));
+          b.addEventListener('click', () => {
+            selectedAgent = id;
+            markStepTried('step3');
+            renderStep3();
+          });
+          agentSeg.append(b);
+        }
+        slidingIndicator(agentSeg, { key: 'step3-recall-agent' });
+
+        const scopeSeg = el('div', 'ds-segmented');
+        scopeSeg.setAttribute('role', 'group');
+        scopeSeg.setAttribute('aria-label', 'Recall scope');
+        for (const [sc, lbl] of [
+          ['project:billing', 'project: "billing"'],
+          ['client:acme', 'client: "acme"'],
+          ['personal', 'sphere: "personal"'],
+        ]) {
+          const b = el('button', 'small', lbl);
+          b.type = 'button';
+          b.setAttribute('aria-pressed', String(selectedScope === sc));
+          b.addEventListener('click', () => {
+            selectedScope = sc;
+            markStepTried('step3');
+            renderStep3();
+          });
+          scopeSeg.append(b);
+        }
+        slidingIndicator(scopeSeg, { key: 'step3-recall-scope' });
+        controlsRow.append(agentSeg, scopeSeg);
+        cBody.append(controlsRow);
+
+        const cabinet = el('div', 'ds-cabinet');
+        const rows = [
+          {
+            path: 'projects/billing/retries',
+            icon: selectedScope === 'project:billing' && !canReadProject ? 'lock' : 'folder',
+            allowed: selectedScope === 'project:billing' && canReadProject,
+            blocked: selectedScope === 'project:billing' && !canReadProject,
+            tagOk: 'Returned · Observed',
+            tagBlocked: `Blocked (${ag.label} lacks projects)`,
+            tagExcluded: 'Excluded by scope',
+            bodyOk: 'Match #1 [project:billing]: “Retries key on request_id; run --dry-run before migrations.”',
+            bodyBlocked: `${ag.label} is only cleared for [work]; repository drawers stay hidden.`,
+            bodyExcluded: 'Omitted for this query so context stays focused.',
+          },
+          {
+            path: 'clients/acme/sla',
+            icon: selectedScope === 'client:acme' && !canReadAcme ? 'lock' : 'shield-check',
+            allowed: selectedScope === 'client:acme' && canReadAcme,
+            blocked: selectedScope === 'client:acme' && !canReadAcme,
+            tagOk: 'Returned · Isolated client:acme',
+            tagBlocked: `Blocked (${ag.label} lacks client:acme)`,
+            tagExcluded: 'Excluded (anti-client-creep)',
+            bodyOk: 'Match #1 [client:acme]: “Enterprise net-30 SLA.” Other clients and personal notes excluded.',
+            bodyBlocked: `${ag.label} is not cleared for client:acme — zero client bleed.`,
+            bodyExcluded: 'Automatically excluded during project queries to prevent client creep.',
+          },
+          {
+            path: 'personal/taxes-2026',
+            icon: 'lock',
+            allowed: false,
+            blocked: selectedScope === 'personal',
+            tagOk: '',
+            tagBlocked: 'Blocked by Sphere policy',
+            tagExcluded: 'Locked personal drawer',
+            bodyOk: '',
+            bodyBlocked: `Denied: ${ag.label} cannot read sphere [personal].`,
+            bodyExcluded: 'Private personal notes stay invisible to coding and business agents.',
+          },
+        ];
+
+        for (const r of rows) {
+          const d = el('div', 'ds-drawer');
+          if (r.allowed) d.dataset.highlight = 'true';
+          else if (r.blocked) d.dataset.blocked = 'true';
+          else d.dataset.excluded = 'true';
+          const dh = el('div', 'ds-drawer-head');
+          const dp = el('span', 'ds-drawer-path');
+          dp.append(lucideSpan(r.icon), r.path);
+          dh.append(
+            dp,
+            pill(r.allowed ? r.tagOk : r.blocked ? r.tagBlocked : r.tagExcluded, {
+              tone: r.allowed ? 'success' : r.blocked ? 'danger' : 'neutral',
+            })
+          );
+          d.append(
+            dh,
+            el('p', 'ds-drawer-body', r.allowed ? r.bodyOk : r.blocked ? r.bodyBlocked : r.bodyExcluded)
+          );
+          cabinet.append(d);
+        }
+        cBody.append(cabinet);
       }
 
-      const activePath = sample.quarantined ? quarantineResolution : sample.targetPath;
-      const drawers = [
-        ['projects/billing/retries', 'project:billing', 'Background-job retries must key on a stable request ID.'],
-        ['clients/acme/sla', 'client:acme', 'Acme Corp net-30 enterprise SLA (isolated client compartment).'],
-        ['clients/acme/renewal', 'client:acme', quarantineResolution === 'clients/acme/renewal' ? 'Approved from quarantine: Q2 renewal follow-up with Acme CFO.' : 'Awaiting approved client notes.'],
-        ['personal/appointments', 'personal', quarantineResolution === 'personal/appointments' ? 'Approved from quarantine: Tuesday dentist appointment.' : 'Private personal notes (never shared with team or client agents).'],
-      ];
-
-      const cabinet = el('div', 'ds-cabinet');
-      for (const [pathStr, sphereTag, textStr] of drawers) {
-        if (pathStr === 'clients/acme/renewal' && quarantineResolution !== 'clients/acme/renewal') continue;
-        const d = el('div', 'ds-drawer');
-        if (activePath === pathStr) d.dataset.highlight = 'true';
-        const dh = el('div', 'ds-drawer-head');
-        const dp = el('span', 'ds-drawer-path');
-        dp.append(lucideSpan('folder'), pathStr);
-        dh.append(dp, pill(activePath === pathStr ? `${sphereTag} · Just saved` : sphereTag, { tone: activePath === pathStr ? 'accent' : 'neutral' }));
-        d.append(dh, el('p', 'ds-drawer-body', textStr));
-        cabinet.append(d);
-      }
-      body.append(cabinet);
+      consoleShell.append(cTop, cBody);
+      body.append(consoleShell);
 
       const foot = el('div', 'ds-stage-foot');
       foot.append(
-        el('span', '', isPendingQuarantine ? 'Conformal scoping prevented an ambiguous note from leaking across drawers.' : 'Every memory page gets clean frontmatter, bi-temporal validity edges, and compartment provenance.')
+        el(
+          'span',
+          '',
+          enabledFeedback ||
+            'Every rule is enforced deterministically by Rust + PostgreSQL lattice checks — never by hoping a prompt behaves.'
+        )
       );
       host.replaceChildren(bar, body, foot);
     };
@@ -768,207 +1496,36 @@ function markStepTried(stepKey) {
   }
 }
 
-// ── Step 4: Turn-1 Preload & Scoped Zero-Bleed Recall ────────────────────────
+// ── Step 4: Live CRDT Workboard & 1-Click Zero-Paste Handoffs ────────────────
 {
   const host = document.getElementById('stage-step-4');
-  if (host) {
-    const agents = {
-      codex: { label: 'Codex', product: 'codex', cleared: ['work', 'projects'] },
-      cursor: { label: 'Cursor', product: 'cursor', cleared: ['work', 'projects', 'client:acme'] },
-      chatgpt: { label: 'Business ChatGPT', product: 'chatgpt', cleared: ['work'] },
-    };
-    let selectedAgent = 'codex';
-    let selectedScope = 'project:billing'; // project:billing | client:acme | personal
-
-    const renderStep4 = () => {
-      const ag = agents[selectedAgent];
-      const canReadProject = ag.cleared.includes('projects');
-      const canReadAcme = ag.cleared.includes('client:acme');
-      const canReadPersonal = ag.cleared.includes('personal');
-
-      const bar = el('div', 'ds-stage-bar');
-      const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('search'), `${ag.label} · SessionStart Preload + Scoped Recall`);
-      bar.append(title, pill('5.1 ms warm cache', { tone: 'accent' }));
-
-      const body = el('div', 'ds-stage-body');
-
-      const controlsRow = el('div', 'ds-stage-actions');
-      const agentSeg = el('div', 'ds-segmented');
-      agentSeg.setAttribute('role', 'group');
-      agentSeg.setAttribute('aria-label', 'Asking agent');
-      for (const [id, info] of Object.entries(agents)) {
-        const b = el('button', 'small', info.label);
-        b.type = 'button';
-        b.setAttribute('aria-pressed', String(selectedAgent === id));
-        b.addEventListener('click', () => {
-          selectedAgent = id;
-          markStepTried('step4');
-          renderStep4();
-        });
-        agentSeg.append(b);
-      }
-      slidingIndicator(agentSeg, { key: 'step4-agent' });
-
-      const scopeSeg = el('div', 'ds-segmented');
-      scopeSeg.setAttribute('role', 'group');
-      scopeSeg.setAttribute('aria-label', 'Recall scope');
-      for (const [sc, lbl] of [
-        ['project:billing', 'project: "billing"'],
-        ['client:acme', 'client: "acme"'],
-        ['personal', 'sphere: "personal"'],
-      ]) {
-        const b = el('button', 'small', lbl);
-        b.type = 'button';
-        b.setAttribute('aria-pressed', String(selectedScope === sc));
-        b.addEventListener('click', () => {
-          selectedScope = sc;
-          markStepTried('step4');
-          renderStep4();
-        });
-        scopeSeg.append(b);
-      }
-      slidingIndicator(scopeSeg, { key: 'step4-scope' });
-      controlsRow.append(agentSeg, scopeSeg);
-      body.append(controlsRow);
-
-      if (selectedAgent !== 'chatgpt') {
-        const preloadRow = el('div', 'ds-replica-row');
-        preloadRow.dataset.connected = 'true';
-        const pm = el('div', 'ds-replica-row-main');
-        pm.append(agentMark(ag.product, 24));
-        const pc = el('div', 'ds-replica-row-copy');
-        pc.append(
-          el('strong', '', `Turn-1 SessionStart brief auto-injected into ${ag.label}`),
-          el('span', '', 'engram-hook preloaded 1 open task ("Ship billing retry middleware") + recent billing architecture notes before prompt #1.')
-        );
-        pm.append(pc);
-        preloadRow.append(pm, pill('engram-hook · 5.1ms', { tone: 'success' }));
-        body.append(preloadRow);
-      }
-
-      const cabinet = el('div', 'ds-cabinet');
-      // 1. Project drawer
-      {
-        const allowed = selectedScope === 'project:billing' && canReadProject;
-        const blocked = selectedScope === 'project:billing' && !canReadProject;
-        const d = el('div', 'ds-drawer');
-        if (allowed) d.dataset.highlight = 'true';
-        else if (blocked) d.dataset.blocked = 'true';
-        else d.dataset.excluded = 'true';
-        const dh = el('div', 'ds-drawer-head');
-        const dp = el('span', 'ds-drawer-path');
-        dp.append(lucideSpan(blocked ? 'lock' : 'folder'), 'projects/billing/retries');
-        dh.append(
-          dp,
-          allowed
-            ? pill('Returned · Observed', { tone: 'success' })
-            : blocked
-              ? pill(`Blocked (${ag.label} lacks projects)`, { tone: 'danger' })
-              : pill('Excluded by scope filter', { tone: 'neutral' })
-        );
-        d.append(
-          dh,
-          el(
-            'p',
-            'ds-drawer-body',
-            allowed
-              ? 'Match #1 [project:billing]: “Background-job retries must key on a stable request ID.” (Clients excluded automatically.)'
-              : blocked
-                ? `${ag.label} is only cleared for [work]; project repositories stay hidden.`
-                : 'Not loaded during this query so context stays tight.'
-          )
-        );
-        cabinet.append(d);
-      }
-
-      // 2. Client Acme drawer
-      {
-        const allowed = selectedScope === 'client:acme' && canReadAcme;
-        const blocked = selectedScope === 'client:acme' && !canReadAcme;
-        const d = el('div', 'ds-drawer');
-        if (allowed) d.dataset.highlight = 'true';
-        else if (blocked) d.dataset.blocked = 'true';
-        else d.dataset.excluded = 'true';
-        const dh = el('div', 'ds-drawer-head');
-        const dp = el('span', 'ds-drawer-path');
-        dp.append(lucideSpan(blocked ? 'lock' : 'shield-check'), 'clients/acme/sla');
-        dh.append(
-          dp,
-          allowed
-            ? pill('Returned · Isolated client:acme', { tone: 'success' })
-            : blocked
-              ? pill(`Blocked (${ag.label} not cleared for client:acme)`, { tone: 'danger' })
-              : pill('Excluded (anti-client-creep)', { tone: 'neutral' })
-        );
-        d.append(
-          dh,
-          el(
-            'p',
-            'ds-drawer-body',
-            allowed
-              ? 'Match #1 [client:acme]: “Enterprise net-30 SLA.” Unrelated clients (clients/beta/*) and personal notes remain excluded.'
-              : blocked
-                ? `${ag.label} does not have client:acme clearance — zero client bleed.`
-                : 'Automatically excluded when recalling project:"billing" unless include_clients:true AND cleared.'
-          )
-        );
-        cabinet.append(d);
-      }
-
-      // 3. Personal drawer
-      {
-        const blocked = selectedScope === 'personal' && !canReadPersonal;
-        const d = el('div', 'ds-drawer');
-        if (blocked) d.dataset.blocked = 'true';
-        else d.dataset.excluded = 'true';
-        const dh = el('div', 'ds-drawer-head');
-        const dp = el('span', 'ds-drawer-path');
-        dp.append(lucideSpan('lock'), 'personal/travel');
-        dh.append(dp, pill(blocked ? 'Blocked by Sphere rule' : 'Locked personal drawer', { tone: blocked ? 'danger' : 'neutral' }));
-        d.append(dh, el('p', 'ds-drawer-body', 'Personal travel & health notes stay completely invisible to coding and business agents.'));
-        cabinet.append(d);
-      }
-
-      body.append(cabinet);
-      const foot = el('div', 'ds-stage-foot');
-      foot.append(el('span', '', `Active clearances for ${ag.label}: [${ag.cleared.join(', ')}]`));
-      host.replaceChildren(bar, body, foot);
-    };
-    renderStep4();
-  }
-}
-
-// ── Step 5: Live Workboard & 1-Click Graceful Handoff Simulator ──────────────
-{
-  const host = document.getElementById('stage-step-5');
   if (host) {
     const targets = {
       cursor: {
         label: 'Cursor',
         product: 'cursor',
-        caption: 'Open folder & prefill (cursor:// deep link)',
+        caption: 'cursor:// deep link prefill',
         windowTitle: 'Cursor — ~/repos/billing (Prompt Prefilled)',
-        deliveryNote: 'Opened ~/repos/billing and prefilled AI chat via cursor://anysphere.cursor-deeplink/prompt — zero ⌘V needed.',
+        deliveryNote: 'Opened ~/repos/billing and prefilled Cursor composer via cursor:// deep link — zero ⌘V.',
       },
       codex: {
-        label: 'Codex',
+        label: 'Codex in Warp',
         product: 'codex',
-        caption: 'Open Ghostty & start',
-        windowTitle: 'Ghostty — codex in ~/repos/billing',
-        deliveryNote: 'Launched Ghostty directly in ~/repos/billing and passed the pickup prompt automatically.',
+        caption: 'Opens Warp in repo & starts Codex',
+        windowTitle: 'Warp — codex in ~/repos/billing',
+        deliveryNote: 'Opened Warp in ~/repos/billing and launched Codex with the pickup prompt automatically.',
       },
       chatgpt: {
         label: 'ChatGPT Web',
         product: 'chatgpt',
-        caption: 'Open web chat & prefill',
-        windowTitle: 'chatgpt.com — Prompt Prefilled',
-        deliveryNote: 'Opened ChatGPT Web with ?q=<pickup_prompt> prefilled and copied backup to clipboard.',
+        caption: 'Opens web chat prefilled',
+        windowTitle: 'chatgpt.com — Scoped Prompt Prefilled',
+        deliveryNote: 'Opened ChatGPT Web with the task pickup prompt prefilled and copied a backup to clipboard.',
       },
     };
 
     let targetId = 'cursor';
-    let phase = 'ready'; // ready | draining | launched
+    let phase = 'ready'; // 'ready' | 'draining' | 'launched'
     let showConflict = false;
     let resolvedWinner = null;
     let drainTimer = null;
@@ -982,32 +1539,37 @@ function markStepTried(stepKey) {
 
     function startHandoff() {
       clearDrainTimer();
-      markStepTried('step5');
+      markStepTried('step4');
       if (prefersReducedMotion(host)) {
         phase = 'launched';
-        renderStep5();
+        renderStep4();
         return;
       }
       phase = 'draining';
-      renderStep5();
+      renderStep4();
       drainTimer = setTimeout(() => {
         phase = 'launched';
-        renderStep5();
-      }, 1500);
+        renderStep4();
+      }, 1250);
     }
 
-    const renderStep5 = () => {
+    const renderStep4 = () => {
       const target = targets[targetId];
       const bar = el('div', 'ds-stage-bar');
       const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('workflow'), 'Workboard Canvas + Menu Bar Handoff');
+      title.append(lucideSpan('workflow'), 'CRDT Workboard Canvas + 1-Click Menu Bar Handoff');
+
       const stageActions = el('div', 'ds-stage-actions');
-      const conflictToggle = el('button', 'ds-button small', showConflict ? 'Hide CRDT conflict' : 'Preview parallel edit (CRDT)');
+      const conflictToggle = el(
+        'button',
+        'ds-button small',
+        showConflict ? 'Hide CRDT conflict' : 'Preview parallel edit (CRDT)'
+      );
       conflictToggle.type = 'button';
       conflictToggle.addEventListener('click', () => {
         showConflict = !showConflict;
-        markStepTried('step5');
-        renderStep5();
+        markStepTried('step4');
+        renderStep4();
       });
       stageActions.append(conflictToggle);
       bar.append(title, stageActions);
@@ -1027,12 +1589,12 @@ function markStepTried(stepKey) {
           clearDrainTimer();
           targetId = id;
           phase = 'ready';
-          markStepTried('step5');
-          renderStep5();
+          markStepTried('step4');
+          renderStep4();
         });
         targetSeg.append(b);
       }
-      slidingIndicator(targetSeg, { key: 'step5-target' });
+      slidingIndicator(targetSeg, { key: 'step4-handoff-target' });
 
       const handoffBtn = el(
         'button',
@@ -1040,8 +1602,8 @@ function markStepTried(stepKey) {
         phase === 'draining'
           ? 'Draining Claude Code…'
           : phase === 'launched'
-            ? `Replay handoff to ${target.label}`
-            : `Hand off to ${target.label}`
+            ? `Replay handoff → ${target.label}`
+            : `Hand off → ${target.label}`
       );
       handoffBtn.type = 'button';
       handoffBtn.disabled = phase === 'draining';
@@ -1049,77 +1611,99 @@ function markStepTried(stepKey) {
       topControls.append(targetSeg, handoffBtn);
       body.append(topControls);
 
-      // Workboard Canvas Card
+      // Workboard Canvas Card with real contributor markStack!
       const canvasCard = el('div', 'ds-drawer');
       if (phase === 'launched') canvasCard.dataset.highlight = 'true';
       const ch = el('div', 'ds-drawer-head');
       const cp = el('span', 'ds-drawer-path');
-      cp.append(lucideSpan('workflow'), 'Task: "Ship billing retry middleware" (task_8f31c2)');
-      ch.append(
-        cp,
+      cp.append(lucideSpan('workflow'), 'Ship billing retry middleware · task_8f31c2');
+
+      const contributors = el('div', 'ds-stage-actions');
+      const stack = markStack(
+        [
+          agentMark('claude-code', { size: 'sm', label: 'Claude Code' }),
+          agentMark('antigravity', { size: 'sm', label: 'Antigravity' }),
+          agentMark(target.product, { size: 'sm', label: target.label }),
+        ],
+        { max: 3, label: 'Task contributors' }
+      );
+      contributors.append(
+        stack,
         pill(
-          phase === 'launched'
-            ? `Assigned → ${target.label}`
-            : 'Claude Code active in ~/repos/billing',
+          phase === 'launched' ? `Active: ${target.label}` : 'feat/retries · 7a2c91e',
           { tone: phase === 'launched' ? 'success' : 'accent' }
         )
       );
+      ch.append(cp, contributors);
+
       const nextStepText = resolvedWinner
-        ? `Next (${resolvedWinner}): ${resolvedWinner === 'codex' ? 'Run pg16 integration suite & deploy staging' : 'Add webhook idempotency header tests first'}`
+        ? `Resolved next step (${resolvedWinner}): ${
+            resolvedWinner === 'codex'
+              ? 'Run pg16 integration suite & deploy staging right away.'
+              : 'Add webhook idempotency header tests first before staging deploy.'
+          }`
         : phase === 'launched'
-          ? 'Checkpoint r4 saved · Observed git state: branch feat/retries (7a2c91e), 2 modified files (retry.ts, retry.test.ts).'
-          : 'Objective: Key background retries on requestId · Next: Verify integration tests & deploy.';
+          ? 'Checkpoint r4 drained cleanly · Observed git state: branch feat/retries (7a2c91e), 2 dirty files (src/retry.ts, test/retry.test.ts).'
+          : 'Done: Schema + request_id retry lock (Claude Code) · Next: Verify integration tests & ship.';
       canvasCard.append(ch, el('p', 'ds-drawer-body', nextStepText));
       body.append(canvasCard);
 
-      // Beat 1: Graceful Drain Banner
       if (phase === 'draining') {
         const drain = el('div', 'ds-drain-banner');
         const dh = el('div', 'ds-drain-head');
-        dh.append(el('span', '', `Graceful drain · Asking Claude Code to save checkpoint before launching ${target.label}…`), el('span', '', '24s'));
-        const dd = el('p', 'ds-drawer-body', 'engram-hook (or MCP proxy for hookless IDEs) injects a one-shot handoff directive so the active agent finishes its thought cleanly.');
+        dh.append(
+          el('span', '', `Graceful drain · Asking Claude Code for final checkpoint before opening ${target.label}…`),
+          el('span', '', '1.2s')
+        );
+        const dd = el(
+          'p',
+          'ds-drawer-body',
+          'engramd sends a one-shot drain directive and captures git branch + modified files so nothing in flight is lost.'
+        );
         const da = el('div', 'ds-stage-actions');
-        const forceBtn = el('button', 'ds-button primary small', 'Launch now');
+        const forceBtn = el('button', 'ds-button primary small', 'Launch immediately');
         forceBtn.type = 'button';
         forceBtn.addEventListener('click', () => {
           clearDrainTimer();
           phase = 'launched';
-          renderStep5();
+          renderStep4();
         });
-        const cancelBtn = el('button', 'ds-button small', 'Cancel');
-        cancelBtn.type = 'button';
-        cancelBtn.addEventListener('click', () => {
-          clearDrainTimer();
-          phase = 'ready';
-          renderStep5();
-        });
-        da.append(forceBtn, cancelBtn);
+        da.append(forceBtn);
         drain.append(dh, dd, da);
         body.append(drain);
       }
 
-      // Beat 3: Target Agent Launched Window
       if (phase === 'launched') {
         const win = el('div', 'ds-window');
         const wbar = el('div', 'ds-window-bar');
         const dots = el('span', 'ds-window-dots');
         dots.setAttribute('aria-hidden', 'true');
         dots.append(el('span'), el('span'), el('span'));
-        const wtitle = el('span', 'ds-window-title');
-        wtitle.append(wtitle.ownerDocument ? el('span', '', target.windowTitle) : '');
-        wbar.append(dots, wtitle, pill('Zero ⌘V Prefilled', { tone: 'success' }));
+        wbar.append(
+          dots,
+          el('span', 'ds-window-title', target.windowTitle),
+          pill('Zero ⌘V Prefilled', { tone: 'success' })
+        );
 
         const pre = el('pre', 'ds-window-body');
-        const l1 = el('span', 'ds-term-prompt', '› ');
-        const l2 = el('span', '', 'Pick up my engram task "Ship billing retry middleware" (task_8f31c2). Load it with resume_task, recheck the repo and tests, then keep going from its next step.\n');
-        const l3 = el('span', 'ds-term-muted', '  Observed local state at handoff: branch feat/retries (7a2c91e); 2 dirty file(s): src/retry.ts, test/retry.test.ts\n');
-        const l4 = el('span', 'ds-term-ok', `✓ ${target.deliveryNote}`);
-        pre.append(l1, l2, l3, l4);
+        pre.append(
+          el('span', 'ds-term-prompt', '› '),
+          el(
+            'span',
+            '',
+            'Pick up engram task "Ship billing retry middleware" (task_8f31c2). Call resume_task, recheck feat/retries (7a2c91e), and continue from the next step.\n'
+          ),
+          el(
+            'span',
+            'ds-term-muted',
+            '  ⏺ engram · resume_task id:"task_8f31c2" → Loaded checkpoint r4 + 2 dirty files\n'
+          ),
+          el('span', 'ds-term-ok', `✓ ${target.deliveryNote}`)
+        );
         win.append(wbar, pre);
         body.append(win);
       }
 
-      // Optional CRDT Parallel Conflict Chooser (real Design System component!)
       if (showConflict) {
         const conflictCard = conflictChoiceCard({
           field: 'next',
@@ -1127,29 +1711,32 @@ function markStepTried(stepKey) {
           branches: [
             {
               actor: 'claude-code',
-              updated_at_ms: Date.UTC(2026, 11, 13, 9, 10, 0),
+              updated_at_ms: Date.UTC(2026, 11, 14, 4, 10, 0),
               value: 'Add webhook idempotency header tests first before staging deploy.',
             },
             {
               actor: 'codex',
-              updated_at_ms: Date.UTC(2026, 11, 13, 9, 11, 0),
+              updated_at_ms: Date.UTC(2026, 11, 14, 4, 11, 0),
               value: 'Run pg16 integration suite & deploy staging right away.',
             },
           ],
           onResolve: branch => {
             resolvedWinner = branch.actor;
             showConflict = false;
-            markStepTried('step5');
-            renderStep5();
+            markStepTried('step4');
+            renderStep4();
           },
         });
         body.append(conflictCard);
       }
 
       const foot = el('div', 'ds-stage-foot');
-      foot.append(el('span', '', `${target.label} mode: ${target.caption}`));
+      foot.append(
+        el('span', '', `Delivery mode for ${target.label}: ${target.caption}`),
+        pill('CRDT LWW-Element-Set', { tone: 'neutral' })
+      );
       host.replaceChildren(bar, body, foot);
     };
-    renderStep5();
+    renderStep4();
   }
 }

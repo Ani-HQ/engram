@@ -341,6 +341,7 @@
 .m-guide-bar-inner > * { min-width: 0; }
 .m-guide-jumps { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); max-width: 100%; }
 .m-guide-jump { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 var(--ds-space-3); color: var(--ds-muted); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-pill); font-size: var(--ds-text-xs); font-weight: 500; text-decoration: none; transition: color var(--ds-duration-fast) var(--ds-ease-out), border-color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out); }
+.m-guide-jump[data-current='true'] { color: var(--ds-ink); border-color: var(--ds-input-border); background: var(--ds-surface); }
 .m-guide-jump[data-done='true'] { color: var(--ds-ink); border-color: color-mix(in srgb, var(--ds-accent) 48%, var(--ds-hairline-strong)); background: color-mix(in srgb, var(--ds-accent) 9%, var(--ds-surface-raised)); }
 @media (hover: hover) { .m-guide-jump:hover { color: var(--ds-ink); border-color: var(--ds-hover-border); background: var(--ds-hover-bg); } }
 .m-guide-progress-readout { display: inline-flex; align-items: center; gap: var(--ds-space-2); color: var(--ds-muted); font-size: var(--ds-text-xs); font-variant-numeric: tabular-nums; }
@@ -348,26 +349,33 @@
 .m-guide-path-bar .ds-segmented { flex-wrap: wrap; max-width: 100%; }
 .m-guide-path-label { color: var(--ds-muted); font-size: var(--ds-text-sm); font-weight: 500; }
 
-.m-guide-overview { padding-block: var(--ds-space-12) var(--ds-space-8); }
+.m-guide-overview { padding-block: var(--ds-space-10) var(--ds-space-6); scroll-margin-top: 128px; }
 .m-guide-chapters { display: grid; gap: 0; }
-.m-guide-step { display: grid; grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); align-items: start; gap: var(--ds-space-12); padding-block: var(--ds-space-16); border-top: 1px solid var(--ds-hairline); scroll-margin-top: 128px; }
-.m-guide-copy { position: sticky; top: 132px; display: flex; flex-direction: column; align-items: flex-start; gap: var(--ds-space-4); min-width: 0; }
+.m-guide-step { display: grid; grid-template-columns: minmax(0, .72fr) minmax(0, 1.28fr); align-items: start; gap: var(--ds-space-10); padding-block: var(--ds-space-12); border-top: 1px solid var(--ds-hairline); scroll-margin-top: 128px; }
+#quick-start, #honest-trail { scroll-margin-top: 128px; }
+.m-guide-copy { position: sticky; top: 128px; display: flex; flex-direction: column; align-items: flex-start; gap: var(--ds-space-4); min-width: 0; }
 .m-guide-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); }
 .m-guide-step-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 10px; color: var(--ds-accent); background: color-mix(in srgb, var(--ds-accent) 10%, var(--ds-surface-raised)); border: 1px solid color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); border-radius: var(--ds-radius-pill); font-family: var(--ds-font-mono); font-size: 11px; font-weight: 600; }
 .m-guide-time { color: var(--ds-muted); font-size: var(--ds-text-xs); font-variant-numeric: tabular-nums; }
-.marketing-page .m-guide-copy h2 { font-size: clamp(24px, 2.8vw, 34px); font-weight: 500; line-height: 1.16; text-wrap: balance; }
-.m-guide-copy > p { color: var(--ds-muted); font-size: var(--ds-text-base); line-height: 1.7; }
+.marketing-page .m-guide-copy h2 { font-size: clamp(23px, 2.5vw, 31px); font-weight: 500; line-height: 1.18; text-wrap: balance; }
+.m-guide-copy > p { color: var(--ds-muted); font-size: var(--ds-text-base); line-height: 1.65; }
+.m-guide-try-hint { display: inline-flex; align-items: center; gap: 6px; margin-top: var(--ds-space-1); color: var(--ds-accent); font-size: var(--ds-text-xs); font-weight: 500; }
 .m-guide-stage-col { display: grid; gap: var(--ds-space-4); min-width: 0; }
 .m-guide-inline-input { display: flex; align-items: stretch; flex-wrap: wrap; gap: var(--ds-space-2); }
 .m-guide-inline-input > input { flex: 1; min-width: 200px; min-height: 36px; padding: 0 var(--ds-space-3); color: var(--ds-ink); background: var(--ds-paper); border: 1px solid var(--ds-input-border); border-radius: var(--ds-radius-control); font: inherit; font-size: var(--ds-text-sm); }
-.m-guide-trail-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--ds-space-4); }
-.m-guide-trail-card { display: grid; align-content: start; gap: var(--ds-space-3); padding: var(--ds-space-5); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-panel); }
-.m-guide-trail-card p { color: var(--ds-muted); font-size: var(--ds-text-sm); line-height: 1.65; }
+.m-guide-trail-grid, .m-guide-quickstart-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--ds-space-4); }
+.m-guide-trail-card, .m-guide-quick-card { display: grid; align-content: start; gap: var(--ds-space-3); padding: var(--ds-space-5); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-panel); }
+.m-guide-trail-card p, .m-guide-quick-card p { margin: 0; color: var(--ds-muted); font-size: var(--ds-text-sm); line-height: 1.6; }
+.m-guide-quick-head { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); }
+.m-guide-quick-title { display: inline-flex; align-items: center; gap: var(--ds-space-2); color: var(--ds-ink); font-size: var(--ds-text-base); font-weight: 550; }
+.m-guide-quick-cmd { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); padding: 8px 10px; background: var(--ds-paper); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-control); font-family: var(--ds-font-mono); font-size: 12px; color: var(--ds-ink); min-width: 0; }
+.m-guide-quick-cmd > code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.m-guide-quick-cmd > .ds-copy { flex-shrink: 0; white-space: nowrap; }
 
 @media (max-width: 920px) {
-  .m-guide-step { grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-8); padding-block: var(--ds-space-12); }
+  .m-guide-step { grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-6); padding-block: var(--ds-space-10); }
   .m-guide-copy { position: static; }
-  .m-guide-trail-grid { grid-template-columns: minmax(0, 1fr); }
+  .m-guide-trail-grid, .m-guide-quickstart-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 600px) {
   .m-guide-bar { position: static; }

@@ -558,7 +558,8 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
 {
   const host = document.getElementById('tutorial-stage-example');
   if (host) {
-    let connected = false;
+    let connected = true;
+    let verdict = 'pending'; // pending | approved | steered
     const renderStageSample = () => {
       const stage = document.createElement('div');
       stage.className = 'ds-stage';
@@ -566,42 +567,129 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       bar.className = 'ds-stage-bar';
       const title = document.createElement('span');
       title.className = 'ds-stage-title';
-      title.append(icon('sparkles', { size: 14 }), 'Interactive stage sample');
-      bar.append(title, statusBadge(connected ? 'Simulated: connected' : 'Simulated: ready'));
+      title.append(icon('sparkles', { size: 14 }), 'Interactive stage & phone push approval sample');
+      bar.append(title, statusBadge(verdict === 'approved' ? 'Simulated: approved' : verdict === 'steered' ? 'Simulated: steered' : 'Simulated: waiting'));
 
       const body = document.createElement('div');
       body.className = 'ds-stage-body';
+      const dual = document.createElement('div');
+      dual.className = 'ds-dual-stage';
+
+      // Left: Menu bar live agent + connection sample
       const shell = document.createElement('div');
       shell.className = 'ds-menubar-shell';
       const popover = document.createElement('div');
       popover.className = 'ds-menubar-popover';
+
+      const liveCard = document.createElement('div');
+      liveCard.className = 'ds-live-agent-card';
+      const liveTop = document.createElement('div');
+      liveTop.className = 'ds-live-agent-top';
+      const liveId = document.createElement('div');
+      liveId.className = 'ds-live-agent-id';
+      const dot = document.createElement('span');
+      dot.className = 'ds-live-dot';
+      dot.dataset.active = 'true';
+      const liveName = document.createElement('strong');
+      liveName.textContent = 'Antigravity';
+      const liveMeta = document.createElement('span');
+      liveMeta.className = 'ds-live-agent-meta';
+      liveMeta.textContent = '· example-repo · Running';
+      liveId.append(dot, liveName, liveMeta);
+      liveTop.append(liveId, pill('Live', { tone: 'accent' }));
+      liveCard.append(liveTop);
+
       const row = document.createElement('div');
       row.className = 'ds-replica-row';
       row.dataset.connected = String(connected);
       const main = document.createElement('div');
       main.className = 'ds-replica-row-main';
-      main.append(visualIcon(agentVisual('claude-code'), 24));
+      main.append(visualIcon(agentVisual('codex'), 24));
       const copy = document.createElement('div');
       copy.className = 'ds-replica-row-copy';
       const name = document.createElement('strong');
-      name.textContent = 'Claude Code';
+      name.textContent = 'Codex';
       const sub = document.createElement('span');
-      sub.textContent = connected ? 'Keychain token · Hooks wired' : 'Detected on this Mac';
+      sub.textContent = connected ? 'Keychain · Remote approvals paired' : 'Detected on this Mac';
       copy.append(name, sub);
       main.append(copy);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = connected ? 'ds-button small' : 'ds-button primary small';
-      btn.textContent = connected ? 'Disconnect' : 'Connect';
+      btn.textContent = connected ? 'Connected' : 'Connect';
       btn.addEventListener('click', () => { connected = !connected; renderStageSample(); });
       row.append(main, btn);
-      popover.append(row);
+      popover.append(liveCard, row);
       shell.append(popover);
-      body.append(shell);
+
+      // Right: Phone Home Screen PWA push approval sample
+      const phone = document.createElement('div');
+      phone.className = 'ds-phone-shell';
+      const statusbar = document.createElement('div');
+      statusbar.className = 'ds-phone-statusbar';
+      const clock = document.createElement('span');
+      clock.textContent = '9:42';
+      const island = document.createElement('span');
+      island.className = 'ds-phone-island';
+      island.setAttribute('aria-hidden', 'true');
+      const sig = document.createElement('span');
+      sig.className = 'ds-phone-status-icons';
+      sig.textContent = '5G · 100%';
+      statusbar.append(clock, island, sig);
+
+      const push = document.createElement('div');
+      push.className = 'ds-phone-push';
+      if (verdict !== 'pending') push.dataset.muted = 'true';
+      const pIcon = document.createElement('span');
+      pIcon.className = 'ds-phone-push-icon';
+      const mark = document.createElement('img');
+      mark.src = '/brand/engram-mark.svg';
+      mark.alt = '';
+      mark.width = 16;
+      mark.height = 16;
+      pIcon.append(mark);
+      const pCopy = document.createElement('div');
+      pCopy.className = 'ds-phone-push-copy';
+      const pHead = document.createElement('div');
+      pHead.className = 'ds-phone-push-head';
+      const pTitle = document.createElement('strong');
+      pTitle.textContent = 'Engram · Example permission';
+      const pNow = document.createElement('span');
+      pNow.textContent = 'now';
+      pHead.append(pTitle, pNow);
+      const pBody = document.createElement('span');
+      pBody.className = 'ds-phone-push-body';
+      pBody.textContent = 'Codex paused on bun test test/example.test.ts';
+      pCopy.append(pHead, pBody);
+      push.append(pIcon, pCopy);
+
+      const pCard = document.createElement('div');
+      pCard.className = 'ds-phone-card';
+      const cmd = document.createElement('code');
+      cmd.className = 'ds-term-cmd';
+      cmd.textContent = 'bun test test/example.test.ts';
+      const actions = document.createElement('div');
+      actions.className = 'ds-phone-actions';
+      const steerBtn = document.createElement('button');
+      steerBtn.type = 'button';
+      steerBtn.className = 'ds-button small';
+      steerBtn.textContent = verdict === 'steered' ? 'Steered ✓' : 'Deny & steer';
+      steerBtn.addEventListener('click', () => { verdict = verdict === 'steered' ? 'pending' : 'steered'; renderStageSample(); });
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'ds-button primary small';
+      approveBtn.textContent = verdict === 'approved' ? 'Approved ✓' : 'Approve once';
+      approveBtn.addEventListener('click', () => { verdict = verdict === 'approved' ? 'pending' : 'approved'; renderStageSample(); });
+      actions.append(steerBtn, approveBtn);
+      pCard.append(cmd, actions);
+
+      phone.append(statusbar, push, pCard);
+      dual.append(shell, phone);
+      body.append(dual);
 
       const foot = document.createElement('div');
       foot.className = 'ds-stage-foot';
-      foot.textContent = 'Illustrative tutorial stage. No local files or credentials are touched.';
+      foot.textContent = 'Illustrative tutorial stage. No local files, push endpoints or credentials are touched.';
       stage.append(bar, body, foot);
       host.replaceChildren(stage);
     };
