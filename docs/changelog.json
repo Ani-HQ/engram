@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "cc36dcc",
+      "at": "2026-12-14T19:36:13Z",
+      "kind": "new",
+      "title": "Exact-question alerts in the Mac menu bar, web Attention inbox, and iPhone Web Push",
+      "summary": "Captures exact agent questions from Claude Code (`AskUserQuestion`, `ExitPlanMode`, and `Notification` hooks) and closing turn questions on `Stop` hooks (Codex, Claude Code, Gemini CLI, Cursor), delivers them instantly to the Mac menu bar, Attention inbox, and iPhone lock-screen Web Push without blocking the terminal prompt, supports inline steering or dismissal, and auto-clears as soon as you reply in the terminal."
+    },
+    {
       "sha": "0a38347",
       "at": "2026-12-14T11:41:39Z",
       "kind": "improved",
