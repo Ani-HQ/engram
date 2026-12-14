@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "b37a997",
+      "at": "2026-12-14T07:39:20Z",
+      "kind": "new",
+      "title": "Reproducible multi-agent Rust + PostgreSQL 16 benchmark suite and interactive explorer",
+      "summary": "Publishes an open, zero-API-cost benchmark harness (`benchmarks/run.ts`, `benchmarks/RESULTS.md`, and `benchmarks/results/latest.json`) plus an interactive `/guide#benchmarks` explorer measuring temporal superseding accuracy, cross-compartment and inline conformal taint quarantine, submodular wire-budget packing, 8-agent concurrent CRDT survival, and hardware latencies."
+    },
+    {
       "sha": "57353ec",
       "at": "2026-12-14T05:01:53Z",
       "kind": "improved",
