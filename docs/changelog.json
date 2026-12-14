@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "aedf7b5",
+      "at": "2026-12-14T08:51:32Z",
+      "kind": "fixed",
+      "title": "Immediate permission-card settlement when prompts resolve in terminal",
+      "summary": "Attaches bounded expiration windows to hook permission requests, detects `<80 ms` socket disconnects when terminal prompts exit, auto-settles superseded requests on subsequent session hooks, and reconciles orphaned cloud rows on menu bar poll."
+    },
+    {
       "sha": "b37a997",
       "at": "2026-12-14T07:39:20Z",
       "kind": "new",
