@@ -679,3 +679,12 @@ segments, Read/Write `.ds-switch` controls, compartment pills, truthful `Applies
 before persistence. Interactive chips and inline switches preserve the 44px minimum target
 on phones (`<= 600px`) and stop transitions under reduced motion.
 
+## Reproducible Benchmark Meters (`.ds-bench-grid`, `.ds-bench-card`)
+
+Paired benchmark comparisons use `.ds-bench-grid` and `.ds-bench-card` with `.ds-bench-row`
+(`data-tone="accent"` for the measured system, default muted or `data-tone="danger"` for a
+leaking/losing baseline) and `.ds-bench-track > .ds-bench-fill` (`--ds-bench-pct`). Every
+published benchmark card must cite real measured values, explicit sample counts (`N`), and a
+reproducible command or committed result file — never estimated or placeholder percentages.
+
+

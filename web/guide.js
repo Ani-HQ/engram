@@ -64,6 +64,7 @@ function markStepTried(stepKey) {
     ['step-handoff', 'step4'],
     ['quick-start', 'quickstart'],
     ['under-the-hood', 'underhood'],
+    ['benchmarks', 'benchmarks'],
   ];
   if (typeof IntersectionObserver === 'function') {
     const jumps = new Map(
@@ -2219,5 +2220,231 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       host.replaceChildren(bar, body, foot);
     };
     renderUnderHood();
+  }
+}
+
+// ── Verified Reproducible Benchmarks Stage (/guide#benchmarks) ────────────────
+{
+  const host = document.getElementById('stage-benchmarks');
+  if (host) {
+    const REPRO_CMD = 'cargo build --release --workspace && bun benchmarks/run.ts';
+    const tabs = [
+      {
+        id: 'retrieval',
+        label: '1 · Retrieval & token packing',
+        cards: [
+          {
+            title: 'Active Truth Top-1 (after v1 → v2 → v3 superseding)',
+            sample: 'N = 120',
+            rows: [
+              ['accent', 'Engram Bi-Temporal PPR', '100.0%', 100],
+              ['', 'Cosine Top-K baseline', '7.5%', 7.5],
+            ],
+            note: 'Historical decisions often score higher cosine similarity than concise updates; active bi-temporal supersession edges close stale versions.',
+          },
+          {
+            title: 'Stale Decision Poisoning in Top-2 (lower is better)',
+            sample: 'N = 120',
+            rows: [
+              ['accent', 'Engram Bi-Temporal PPR', '0.0%', 0],
+              ['danger', 'Cosine Top-K baseline', '100.0% poisoned', 100],
+            ],
+            note: 'Measures how often a superseded v1/v2 rule enters the agent’s Top-2 recalled context.',
+          },
+          {
+            title: 'Distinct Entity Coverage in 768 B Wire Budget',
+            sample: 'N = 80',
+            rows: [
+              ['accent', 'Engram Submodular Knapsack', '100.0% (0% dupes)', 100],
+              ['', 'Greedy score Top-K', '14.3% (66.7% dupes)', 14.3],
+            ],
+            note: 'Two-pass (1 - 1/e)/2 submodular packing maximizes distinct @actors, flags, and schemas per byte.',
+          },
+          {
+            title: '1-Hop Linked Dependency Recall@2 & Time-Travel Replay',
+            sample: 'N = 120',
+            rows: [
+              ['accent', 'Engram PPR @2 (Time-travel: 100%)', '54.2%', 54.2],
+              ['', 'Cosine Top-K @2 (no graph edges)', '0.0%', 0],
+            ],
+            note: 'Surfaces [[wiki-linked]] safety companions even when they share zero query keywords, while preserving 100% as-of T-20d replay.',
+          },
+        ],
+      },
+      {
+        id: 'isolation',
+        label: '2 · Compartment firewall & 8-agent CRDT',
+        cards: [
+          {
+            title: 'Adversarial Cross-Sphere & Client-Bleed Leakage (lower is better)',
+            sample: 'N = 120',
+            rows: [
+              ['accent', 'Engram Sphere-Clamped PPR', '0.0% leaked', 0],
+              ['danger', 'Unscoped workspace vector store', '100.0% leaked', 100],
+            ],
+            note: 'Tested against 0.95–0.99 lexical/vector trap notes in personal/* and clients/globex/* with cross-sphere wiki-links.',
+          },
+          {
+            title: 'Mixed Personal + Client Write Leakage (lower is better)',
+            sample: 'N = 80',
+            rows: [
+              ['accent', 'Engram Split Conformal Lattice', '0.0% (100% quarantined)', 0],
+              ['danger', 'Single-label argmax classifier', '100.0% leaked', 100],
+            ],
+            note: '40 mixed/tainted writes all route to Attention Quarantine, while 40/40 (100%) clean single-sphere writes auto-file.',
+          },
+          {
+            title: '8-Agent Concurrent Workboard Checkpoint Survival',
+            sample: '800 writes',
+            rows: [
+              ['accent', 'Engram Vector-Clock MvRegister CRDT', '100.0% survived', 100],
+              ['danger', 'SQL row Last-Write-Wins UPDATE', '12.5% (87.5% lost)', 12.5],
+            ],
+            note: '8 agents checkpointing in parallel across 100 rounds; verified 100% order-commutative across forward and reverse arrival orders.',
+          },
+          {
+            title: 'Concurrent Lead Next-Step Proposal Preservation',
+            sample: '200 proposals',
+            rows: [
+              ['accent', 'Engram MvRegister side-by-side branches', '100.0% preserved', 100],
+              ['danger', 'SQL row Last-Write-Wins UPDATE', '0.0% both kept', 0],
+            ],
+            note: 'When Claude Code and Codex propose different next steps simultaneously, both branches survive for a 1-click merge.',
+          },
+        ],
+      },
+      {
+        id: 'latency',
+        label: '3 · Real hardware latency & footprint',
+        cards: [
+          {
+            title: 'Rust FFI Hot-Path Security & Redaction (Apple M4 · bun:ffi)',
+            sample: '2,000 calls',
+            rows: [
+              ['accent', '3-Way Secret Redactor (redact.rs)', 'p50 1.3 µs · p95 1.7 µs', 3],
+              ['accent', 'Lattice + Split Conformal Scope Check', 'p50 8.6 µs · p95 12.7 µs', 9],
+            ],
+            note: 'Zero network calls and zero LLM invocations on the security boundary.',
+          },
+          {
+            title: 'Bi-Temporal PPR + PostgreSQL 16 pgvector Hybrid Recall',
+            sample: '700 runs',
+            rows: [
+              ['accent', 'Rust FFI 48-Node PPR + Submodular Pack', 'p50 0.45 ms · p95 0.75 ms', 16],
+              ['accent', 'Postgres 16 HNSW + GIN FTS + PPR (240 rows)', 'p50 2.59 ms · p95 8.61 ms', 42],
+            ],
+            note: 'Measured against live pgvector/pgvector:pg16 HNSW cosine + ts_rank_cd full-text search + Rust graph diffusion.',
+          },
+          {
+            title: 'Native engram-hook ↔ engramd Unix-Socket OS Process Round-Trip',
+            sample: '100 spawns',
+            rows: [
+              ['accent', 'Full Mach-O spawn + redaction + SQLite WAL', 'p50 4.96 ms · p95 8.15 ms', 52],
+            ],
+            note: 'Includes spawning a fresh OS process, local secret scrubbing, Unix domain socket IPC, and encrypted SQLite WAL enqueue.',
+          },
+          {
+            title: 'Compiled Native Footprint (Single Database, $0 Write Cost)',
+            sample: '1 DB only',
+            rows: [
+              ['accent', 'engram-hook (1.55 MiB) · core-ffi (1.92 MiB) · engramd (5.16 MiB)', 'PostgreSQL 16 only', 18],
+              ['', 'Typical 4-DB Python/JVM memory stack', 'Postgres + Redis + Chroma + Neo4j + PyTorch', 100],
+            ],
+            note: 'Zero JVM, zero PyTorch container, and $0.00 in external LLM extraction fees.',
+          },
+        ],
+      },
+    ];
+
+    let activeTabId = 'retrieval';
+
+    const renderBenchmarks = () => {
+      const current = tabs.find(t => t.id === activeTabId) || tabs[0];
+      const jump = document.querySelector('[data-jump="benchmarks"]');
+
+      const bar = el('div', 'ds-stage-bar');
+      const title = el('span', 'ds-stage-title');
+      title.append(lucideSpan('trophy'), 'Apple M4 (arm64) · PostgreSQL 16.16 · rustc 1.99.1 · Bun 1.3.10');
+
+      const barActions = el('div', 'ds-stage-actions');
+      const copyBtn = el('button', 'ds-copy');
+      copyBtn.type = 'button';
+      const copyTxt = el('span', '', 'Copy reproduce command');
+      copyBtn.append(lucideSpan('copy'), copyTxt);
+      copyBtn.addEventListener('click', async () => {
+        if (jump) jump.dataset.done = 'true';
+        try {
+          await navigator.clipboard.writeText(REPRO_CMD);
+          copyBtn.dataset.copied = 'true';
+          copyTxt.textContent = 'Copied command';
+        } catch {
+          copyTxt.textContent = REPRO_CMD;
+        }
+        setTimeout(() => {
+          delete copyBtn.dataset.copied;
+          copyTxt.textContent = 'Copy reproduce command';
+        }, 1600);
+      });
+      barActions.append(copyBtn);
+      bar.append(title, barActions);
+
+      const body = el('div', 'ds-stage-body');
+      const tabRow = el('div', 'ds-preset-row');
+      tabRow.setAttribute('role', 'group');
+      tabRow.setAttribute('aria-label', 'Benchmark categories');
+      for (const t of tabs) {
+        const chip = el('button', 'ds-preset-chip', t.label);
+        chip.type = 'button';
+        chip.setAttribute('aria-pressed', String(t.id === activeTabId));
+        chip.addEventListener('click', () => {
+          activeTabId = t.id;
+          if (jump) jump.dataset.done = 'true';
+          renderBenchmarks();
+        });
+        tabRow.append(chip);
+      }
+      body.append(tabRow);
+
+      const grid = el('div', 'ds-bench-grid');
+      for (const c of current.cards) {
+        const card = el('article', 'ds-bench-card');
+        const head = el('div', 'ds-bench-head');
+        head.append(el('h3', 'ds-bench-title', c.title), pill(c.sample, { tone: 'neutral' }));
+
+        const rows = el('div', 'ds-bench-rows');
+        for (const [tone, lbl, valStr, pctVal] of c.rows) {
+          const r = el('div', 'ds-bench-row');
+          if (tone) r.dataset.tone = tone;
+          const meta = el('div', 'ds-bench-meta');
+          meta.append(el('span', 'ds-bench-label', lbl), el('span', 'ds-bench-val', valStr));
+          const track = el('div', 'ds-bench-track');
+          const fill = el('span', 'ds-bench-fill');
+          fill.style.setProperty('--ds-bench-pct', `${Math.max(2, pctVal)}%`);
+          track.append(fill);
+          r.append(meta, track);
+          rows.append(r);
+        }
+        card.append(head, rows, el('p', 'ds-bench-note', c.note));
+        grid.append(card);
+      }
+      body.append(grid);
+
+      const foot = el('div', 'ds-stage-foot');
+      const reproLine = el('span', '');
+      reproLine.append(
+        'Reproduce locally in ~20s: ',
+        el('code', '', REPRO_CMD)
+      );
+      const links = el('div', 'ds-stage-actions');
+      const resLink = el('a', 'ds-button small', 'View RESULTS.md');
+      resLink.href = 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/RESULTS.md';
+      const jsonLink = el('a', 'ds-button small', 'Raw latest.json');
+      jsonLink.href = 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/results/latest.json';
+      links.append(resLink, jsonLink);
+      foot.append(reproLine, links);
+
+      host.replaceChildren(bar, body, foot);
+    };
+    renderBenchmarks();
   }
 }

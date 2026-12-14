@@ -197,7 +197,10 @@ export function tsEvaluateConformalScope(input: {
     if (pBest === "work" && pConf > 0.65) strongWork = true;
     splits.push({ text: para, sphere: pBest, confidence: pConf });
   }
-  const mixedSensitivity = strongPersonal && strongWork;
+  const allTokens = input.text.toLowerCase().match(/[a-z0-9_-]+/g) ?? [];
+  const inlinePersonalHits = allTokens.filter(t => PERSONAL_TERMS.has(t)).length;
+  const inlineWorkHits = allTokens.filter(t => WORK_TERMS.has(t)).length;
+  const mixedSensitivity = (strongPersonal && strongWork) || (inlinePersonalHits >= 2 && inlineWorkHits >= 2);
   const decision = predictionSet.length === 1 && !mixedSensitivity && !input.taint_overlap ? "auto" : "quarantine";
   return {
     target_sphere: bestSphere,

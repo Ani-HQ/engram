@@ -685,7 +685,45 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
 
       phone.append(statusbar, push, pCard);
       dual.append(shell, phone);
-      body.append(dual);
+
+      const benchCard = document.createElement('div');
+      benchCard.className = 'ds-bench-card';
+      const bHead = document.createElement('div');
+      bHead.className = 'ds-bench-head';
+      const bTitle = document.createElement('p');
+      bTitle.className = 'ds-bench-title';
+      bTitle.textContent = 'Sample paired benchmark meter';
+      bHead.append(bTitle, pill('N = 120', { tone: 'neutral' }));
+      const bRows = document.createElement('div');
+      bRows.className = 'ds-bench-rows';
+      for (const [tone, label, valText, pct] of [
+        ['accent', 'Engram Bi-Temporal PPR', '100.0%', 100],
+        ['', 'Cosine Top-K baseline', '7.5%', 7.5],
+      ]) {
+        const r = document.createElement('div');
+        r.className = 'ds-bench-row';
+        if (tone) r.dataset.tone = tone;
+        const m = document.createElement('div');
+        m.className = 'ds-bench-meta';
+        const lSpan = document.createElement('span');
+        lSpan.className = 'ds-bench-label';
+        lSpan.textContent = label;
+        const vSpan = document.createElement('span');
+        vSpan.className = 'ds-bench-val';
+        vSpan.textContent = valText;
+        m.append(lSpan, vSpan);
+        const tr = document.createElement('div');
+        tr.className = 'ds-bench-track';
+        const fl = document.createElement('span');
+        fl.className = 'ds-bench-fill';
+        fl.style.setProperty('--ds-bench-pct', `${pct}%`);
+        tr.append(fl);
+        r.append(m, tr);
+        bRows.append(r);
+      }
+      benchCard.append(bHead, bRows);
+
+      body.append(dual, benchCard);
 
       const foot = document.createElement('div');
       foot.className = 'ds-stage-foot';

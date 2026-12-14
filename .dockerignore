@@ -31,5 +31,6 @@ launch-demo
 target
 apps
 packaging
+benchmarks
 *.mcpb
 *.dmg

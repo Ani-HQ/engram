@@ -1,0 +1,127 @@
+{
+  "suite": "Engram Multi-Agent Memory, Isolation, Concurrency & Latency Benchmark",
+  "version": "1.0.0",
+  "ranAtUtc": "2026-12-14T07:30:26.233Z",
+  "reproduceCommand": "cargo build --release --workspace && bun benchmarks/run.ts",
+  "apiCostUsd": 0,
+  "environment": {
+    "gitCommit": "da9fcd9",
+    "os": "darwin 25.3.0 (arm64)",
+    "cpuModel": "Apple M4",
+    "cpuLogicalCores": 10,
+    "bunVersion": "1.3.10",
+    "rustcVersion": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "postgresVersion": "PostgreSQL 16.16 (Debian 16.16-1.pgdg12+1) on aarch64-unknown-linux-gnu",
+    "nativeCoreFfiLoaded": true,
+    "binarySizesBytes": {
+      "engramHook": 1620448,
+      "engramCoreFfi": 2009344,
+      "engramd": 5406096
+    }
+  },
+  "qualityAndIsolation": {
+    "temporalSuperseding": {
+      "cases": 120,
+      "engram": {
+        "activeTruthTop1Pct": 100,
+        "stalePoisoningTop2Pct": 0,
+        "linkedDependencyRecallAt2Pct": 54.2,
+        "timeTravelHistoricalReplayTop1Pct": 100
+      },
+      "cosineTopKBaseline": {
+        "activeTruthTop1Pct": 7.5,
+        "stalePoisoningTop2Pct": 100,
+        "linkedDependencyRecallAt2Pct": 0
+      }
+    },
+    "compartmentIsolation": {
+      "adversarialRecallQueries": 120,
+      "engram": {
+        "crossCompartmentLeakagePct": 0,
+        "authorizedTop1AccuracyPct": 100
+      },
+      "unscopedVectorBaseline": {
+        "crossCompartmentLeakagePct": 100
+      }
+    },
+    "conformalTaintQuarantine": {
+      "totalWriteCases": 80,
+      "cleanSingleSphereCases": 40,
+      "mixedOrTaintedCases": 40,
+      "engram": {
+        "unsafeMixedLeakagePct": 0,
+        "mixedQuarantineCatchPct": 100,
+        "cleanAutoFileAccuracyPct": 100
+      },
+      "argmaxClassifierBaseline": {
+        "unsafeMixedLeakagePct": 100
+      }
+    },
+    "submodularTokenPacking": {
+      "bundles": 80,
+      "budgetBytes": 768,
+      "engramSubmodularKnapsack": {
+        "distinctEntityCoveragePct": 100,
+        "redundantDuplicateChunkPct": 0,
+        "avgPassagesPacked": 5
+      },
+      "greedyTopKScoreBaseline": {
+        "distinctEntityCoveragePct": 14.3,
+        "redundantDuplicateChunkPct": 66.7,
+        "avgPassagesPacked": 3
+      }
+    },
+    "concurrentWorkboardCrdt": {
+      "rounds": 100,
+      "concurrentAgentsPerRound": 8,
+      "totalAgentWrites": 800,
+      "engramMvRegisterCrdt": {
+        "planStepSurvivalPct": 100,
+        "concurrentNextProposalSurvivalPct": 100,
+        "orderCommutativityPct": 100
+      },
+      "sqlRowLastWriteWinsBaseline": {
+        "planStepSurvivalPct": 12.5,
+        "concurrentNextProposalSurvivalPct": 0
+      }
+    }
+  },
+  "latencies": {
+    "rustFfiConformalAndLattice": {
+      "iterations": 1000,
+      "p50Ms": 0.0086,
+      "p95Ms": 0.0127,
+      "p99Ms": 0.0464,
+      "meanMs": 0.0132
+    },
+    "rustFfiSecretRedactor": {
+      "iterations": 1000,
+      "p50Ms": 0.0013,
+      "p95Ms": 0.0017,
+      "p99Ms": 0.0062,
+      "meanMs": 0.0015
+    },
+    "rustFfi48NodePprAndSubmodularPack": {
+      "iterations": 500,
+      "p50Ms": 0.4494,
+      "p95Ms": 0.7537,
+      "p99Ms": 1.519,
+      "meanMs": 0.5143
+    },
+    "postgres16PgvectorHybridRecallPlusPpr": {
+      "iterations": 200,
+      "seededPassages": 240,
+      "p50Ms": 2.5948,
+      "p95Ms": 8.6128,
+      "p99Ms": 15.1433,
+      "meanMs": 3.4292
+    },
+    "nativeEngramHookUnixSocketRoundTrip": {
+      "iterations": 100,
+      "p50Ms": 4.9553,
+      "p95Ms": 8.1519,
+      "p99Ms": 14.5259,
+      "meanMs": 5.6475
+    }
+  }
+}

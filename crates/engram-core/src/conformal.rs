@@ -256,7 +256,10 @@ pub fn evaluate_conformal_scope(input: &ConformalInput) -> ConformalEvaluation {
             confidence: p_conf,
         });
     }
-    let mixed_sensitivity = strong_personal && strong_work;
+    let tokens = tokenize_lower(&input.text);
+    let inline_personal_hits = tokens.iter().filter(|t| PERSONAL_TERMS.contains(&t.as_str())).count();
+    let inline_work_hits = tokens.iter().filter(|t| WORK_TERMS.contains(&t.as_str())).count();
+    let mixed_sensitivity = (strong_personal && strong_work) || (inline_personal_hits >= 2 && inline_work_hits >= 2);
 
     let decision = if prediction_set.len() == 1 && !mixed_sensitivity && !input.taint_overlap {
         "auto".to_string()
@@ -320,6 +323,18 @@ mod tests {
         assert!(mixed.mixed_sensitivity);
         assert_eq!(mixed.decision, "quarantine");
         assert_eq!(mixed.paragraph_splits.len(), 2);
+
+        let inline_mixed = evaluate_conformal_scope(&ConformalInput {
+            text: "Client sprint review invoice deploy; also reschedule doctor therapy mortgage reminder.".into(),
+            topic: None,
+            explicit_sphere: None,
+            tainted: false,
+            taint_overlap: false,
+            alpha: None,
+            calibration_scores: vec![],
+        });
+        assert!(inline_mixed.mixed_sensitivity);
+        assert_eq!(inline_mixed.decision, "quarantine");
     }
 
     #[test]
