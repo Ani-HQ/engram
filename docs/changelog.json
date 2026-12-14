@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "fffcbca",
+      "at": "2026-12-14T10:03:00Z",
+      "kind": "improved",
+      "title": "Live Engram sync when prompts are answered in the terminal or native agent",
+      "summary": "Detects new command execution (`<= 1.5s`), post-window terminal approvals and denials (`PostToolUseFailure`, `Stop`, `SessionEnd`, and subsequent MCP calls), broadcasts `<120 ms` SSE updates to Attention and Jobs, auto-dismisses settled PWA push notifications, and labels native resolutions clearly as 'Resolved in terminal or agent'."
+    },
+    {
       "sha": "aedf7b5",
       "at": "2026-12-14T08:51:32Z",
       "kind": "fixed",
