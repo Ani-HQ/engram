@@ -78,6 +78,33 @@ fn random_hex_id(prefix: &str) -> String {
     format!("{prefix}_{hex}")
 }
 
+/// Formats a Unix timestamp in milliseconds as an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_utc_iso_ms(epoch_ms: i64) -> String {
+    let clamped = epoch_ms.max(0);
+    let total_secs = clamped / 1000;
+    let millis = clamped % 1000;
+    let days = total_secs.div_euclid(86_400);
+    let rem_secs = total_secs.rem_euclid(86_400);
+    let hour = rem_secs / 3600;
+    let minute = (rem_secs % 3600) / 60;
+    let second = rem_secs % 60;
+
+    // Howard Hinnant civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 pub fn approval_mode_for_harness(harness: &str) -> Option<(&'static str, &'static str)> {
     match harness.trim().to_ascii_lowercase().as_str() {
         "claude-code" | "claude" => Some(("claude-code", "permission-hook")),
@@ -673,8 +700,17 @@ pub fn on_lifecycle_hook_settle_permissions(
         return;
     };
     let is_post_tool = matches!(event, "PostToolUse" | "postToolUse" | "AfterTool");
+    let is_progressed = is_post_tool
+        || matches!(
+            event,
+            "UserPromptSubmit"
+                | "beforeSubmitPrompt"
+                | "PreToolUse"
+                | "BeforeTool"
+                | "beforeShellExecution"
+        );
     let is_end = matches!(event, "SessionEnd" | "sessionEnd" | "Stop" | "stop");
-    if !is_post_tool && !is_end {
+    if !is_progressed && !is_end {
         return;
     }
 
@@ -686,7 +722,7 @@ pub fn on_lifecycle_hook_settle_permissions(
             if ticket.runtime != norm_rt || ticket.session_id != sid {
                 continue;
             }
-            if is_post_tool {
+            if is_progressed {
                 if ticket.status == "pending" {
                     ticket.status = "answered_elsewhere".into();
                     if let Some(ref prod) = ticket.cloud_runtime_product {
@@ -699,7 +735,7 @@ pub fn on_lifecycle_hook_settle_permissions(
                             "answered_elsewhere",
                         ));
                     }
-                } else if ticket.status == "returned" && ticket.decision.as_deref() == Some("approve") {
+                } else if is_post_tool && ticket.status == "returned" && ticket.decision.as_deref() == Some("approve") {
                     ticket.status = "completed".into();
                     if let (Some(prod), Some(dec_id)) =
                         (&ticket.cloud_runtime_product, &ticket.cloud_decision_id)
@@ -812,6 +848,82 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
         }));
     }
     (items, cloud_ids)
+}
+
+/// Checks whether a pending cloud Attention item belongs to a dead/orphaned `hook_*` request
+/// originated by THIS Mac's `engramd` that no longer has an active waiting hook in memory.
+/// If orphaned, spawns a background `answered_elsewhere` acknowledgement to clean up the server
+/// record and returns `false` so the Mac menu bar never displays a stale resolved prompt.
+pub fn reconcile_or_keep_cloud_attention_item(
+    state: &HubState,
+    cred: &RootCredential,
+    local_cloud_set: &std::collections::HashSet<String>,
+    req_item: &Value,
+) -> bool {
+    let Some(id) = req_item.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if local_cloud_set.contains(id) {
+        return false;
+    }
+
+    let runtime_id = req_item.get("runtimeId").and_then(Value::as_str).unwrap_or("");
+    let native_req_id = req_item
+        .get("nativeRequestId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !runtime_id.is_empty() && native_req_id.starts_with("hook_") {
+        let own_rt = cred
+            .runtime_approvals
+            .values()
+            .find(|r| r.runtime_id == runtime_id)
+            .cloned();
+        if let Some(rtc) = own_rt {
+            let still_active_locally = state
+                .pending_permissions
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.values()
+                        .any(|t| t.status == "pending" && t.native_request_id == native_req_id)
+                })
+                .unwrap_or(false);
+            if !still_active_locally {
+                let session_id = req_item
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let digest = req_item
+                    .get("operationDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !session_id.is_empty() && !digest.is_empty() {
+                    let host = cred.host.clone();
+                    let secret = rtc.secret;
+                    let enc_native = encode_uri_component(native_req_id);
+                    thread::spawn(move || {
+                        let _ = runtime_request(
+                            &host,
+                            &secret,
+                            "POST",
+                            &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                            Some(&json!({
+                                "sessionId": session_id,
+                                "operationDigest": digest,
+                                "status": "answered_elsewhere",
+                            })),
+                            2_000,
+                        );
+                    });
+                }
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn sync_local_verdict_to_cloud(
@@ -1079,6 +1191,15 @@ pub fn handle_permission_hook(
     body_bytes: &[u8],
     device_name: &str,
 ) -> (u16, Value) {
+    handle_permission_hook_with_probe(state, body_bytes, device_name, None)
+}
+
+pub fn handle_permission_hook_with_probe(
+    state: &Arc<HubState>,
+    body_bytes: &[u8],
+    device_name: &str,
+    mut peer_disconnected: Option<&mut dyn FnMut() -> bool>,
+) -> (u16, Value) {
     if !remote_approvals_enabled(state) {
         return (200, json!({ "decision": "passthrough" }));
     }
@@ -1254,9 +1375,47 @@ pub fn handle_permission_hook(
         decided_at_ms: None,
     };
 
-    // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!).
+    // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!),
+    // while settling any older abandoned pending prompt from the exact same session.
+    let mut superseded_acks: Vec<(String, String, String, String)> = Vec::new();
     if let Ok(mut guard) = state.pending_permissions.lock() {
+        for old in guard.values_mut() {
+            if old.status == "pending" && old.runtime == norm_rt && old.session_id == session_id {
+                old.status = "answered_elsewhere".into();
+                if let Some(ref prod) = old.cloud_runtime_product {
+                    superseded_acks.push((
+                        prod.clone(),
+                        old.native_request_id.clone(),
+                        old.session_id.clone(),
+                        old.operation_digest.clone(),
+                    ));
+                }
+            }
+        }
         guard.insert(local_id.clone(), ticket.clone());
+    }
+    if !superseded_acks.is_empty() {
+        if let Ok(Some(cred_snap)) = state.credentials.load() {
+            thread::spawn(move || {
+                for (prod, nat_id, sid, dig) in superseded_acks {
+                    if let Some(rtc) = cred_snap.runtime_approvals.get(&prod) {
+                        let enc = encode_uri_component(&nat_id);
+                        let _ = runtime_request(
+                            &cred_snap.host,
+                            &rtc.secret,
+                            "POST",
+                            &format!("/api/execution-runtime/requests/{enc}/ack"),
+                            Some(&json!({
+                                "sessionId": sid,
+                                "operationDigest": dig,
+                                "status": "answered_elsewhere",
+                            })),
+                            1_500,
+                        );
+                    }
+                }
+            });
+        }
     }
 
     // 2. Simultaneously publish to cloud `/api/execution-runtime/requests` for remote Web/Mobile review.
@@ -1307,6 +1466,7 @@ pub fn handle_permission_hook(
                 }
             }
 
+            let cloud_expires_at = format_utc_iso_ms(now + PERMISSION_WAIT_MS + 10_000);
             let mut pub_body = json!({
                 "nativeRequestId": native_request_id,
                 "sessionId": session_id,
@@ -1315,6 +1475,7 @@ pub fn handle_permission_hook(
                 "summary": summary,
                 "operation": operation,
                 "operationDigest": operation_digest,
+                "expiresAt": cloud_expires_at,
             });
             if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
                 obj.insert("project".into(), Value::String(p.clone()));
@@ -1351,6 +1512,32 @@ pub fn handle_permission_hook(
     while now_ms() < deadline_ms {
         if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
+        }
+
+        // If the CLI killed/closed `engram-hook` (e.g. user pressed y/n/Esc in terminal),
+        // dismiss the pending ticket within <80ms without waiting for PostToolUse!
+        if peer_disconnected.as_mut().map(|probe| probe()).unwrap_or(false) {
+            if let Ok(mut guard) = state.pending_permissions.lock() {
+                guard.remove(&local_id);
+            }
+            if let Some((host, rtc)) = cloud_rt {
+                let enc_native = encode_uri_component(&native_request_id);
+                thread::spawn(move || {
+                    let _ = runtime_request(
+                        &host,
+                        &rtc.secret,
+                        "POST",
+                        &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                        Some(&json!({
+                            "sessionId": session_id,
+                            "operationDigest": operation_digest,
+                            "status": "answered_elsewhere",
+                        })),
+                        1_500,
+                    );
+                });
+            }
+            return (200, json!({ "decision": "passthrough" }));
         }
 
         // Check local resolution or terminal cancellation every 80ms.
@@ -1672,6 +1859,108 @@ mod tests {
         // Verify rememberRule enqueued a durable `remember` conventions entry in WAL!
         let wal = state.store.due_wal_items(10).unwrap();
         assert!(wal.iter().any(|w| w.tool_name == "remember" && w.arguments_json.contains("Run cargo test before pushing")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_disconnect_and_orphan_reconciler_clear_stale_menu_bar_cards() {
+        assert_eq!(format_utc_iso_ms(1797232483455), "2026-12-14T07:14:43.455Z");
+
+        let tmp = std::env::temp_dir().join(format!("engram-rc-eof-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [17u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+        });
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disc_clone = Arc::clone(&disconnected);
+        let waiter_state = Arc::clone(&state);
+        let dir_str = tmp.to_string_lossy().to_string();
+        let handle = thread::spawn(move || {
+            let mut probe = || disc_clone.load(std::sync::atomic::Ordering::Relaxed);
+            handle_permission_hook_with_probe(
+                &waiter_state,
+                json!({
+                    "runtime": "codex",
+                    "event": "PermissionRequest",
+                    "session_id": "sess_eof_1",
+                    "cwd": dir_str,
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "curl https://example.com/health" }
+                })
+                .to_string()
+                .as_bytes(),
+                "Test Mac",
+                Some(&mut probe),
+            )
+        });
+
+        for _ in 0..40 {
+            let (items, _) = list_local_pending_approvals_json(&state);
+            if !items.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(list_local_pending_approvals_json(&state).0.len(), 1);
+
+        // Simulate terminal answering / killing `engram-hook` socket -> must clear within <150ms!
+        disconnected.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (code, resp) = handle.join().unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(resp.get("decision").and_then(Value::as_str), Some("passthrough"));
+        assert!(list_local_pending_approvals_json(&state).0.is_empty());
+
+        // Verify orphan reconciler filters own `hook_*` cloud requests without an active local waiter,
+        // while keeping genuine remote/OpenClaw requests.
+        let mut cred = RootCredential::default();
+        cred.host = "http://127.0.0.1:1".into();
+        cred.runtime_approvals.insert(
+            "codex".into(),
+            RuntimeApprovalCredential {
+                runtime_id: "ert_own11111111111111111111111111111".into(),
+                secret: "epr_dummy".into(),
+                product: "codex".into(),
+                mode: "codex-permission-hook".into(),
+                host_name: "Test Mac".into(),
+                profile: "Menu Bar".into(),
+            },
+        );
+        let local_set = std::collections::HashSet::new();
+        let orphan_cloud = json!({
+            "id": "ear_6498f893128343038eb51059b6feb4d9",
+            "runtimeId": "ert_own11111111111111111111111111111",
+            "nativeRequestId": "hook_04b122e525a29a2ce483bb30",
+            "sessionId": "01a2691f",
+            "operationDigest": "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2"
+        });
+        assert!(!reconcile_or_keep_cloud_attention_item(&state, &cred, &local_set, &orphan_cloud));
+
+        let remote_openclaw = json!({
+            "id": "ear_remote99999999999999999999999999",
+            "runtimeId": "ert_remote22222222222222222222222222",
+            "nativeRequestId": "openclaw_req_1",
+            "sessionId": "oc_sess_1",
+            "operationDigest": "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2"
+        });
+        assert!(reconcile_or_keep_cloud_attention_item(&state, &cred, &local_set, &remote_openclaw));
 
         let _ = fs::remove_dir_all(&tmp);
     }

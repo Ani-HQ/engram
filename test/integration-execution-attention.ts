@@ -171,18 +171,20 @@ export async function checkExecutionAttention(db: postgres.Sql): Promise<number>
     let pushDeliveries = 0;
     let nextPushStatus = 201;
     const pushOp = { tool: "Bash", command: "git push origin main", arguments: { command: "git push origin main" }, cwd: "/work/engram" };
-    await handleExecutionRuntimeApi(
+    const pushPub1 = await (await handleExecutionRuntimeApi(
       request("requests", "POST", { nativeRequestId: "cursor-push-1", sessionId: "cursor-sess-push", kind: "permission", title: "Run command", summary: "git push origin main", operation: pushOp, operationDigest: operationDigest(pushOp), project: "engram" }, cursorPaired.secret),
       db,
       { fetchImpl: (async () => { pushDeliveries++; return new Response("", { status: nextPushStatus }); }) as typeof fetch },
-    );
+    )).json();
     equal(pushDeliveries, 1, "Publishing a new permission request dispatches encrypted Web Push to paired reviewer");
     nextPushStatus = 410;
-    await handleExecutionRuntimeApi(
+    const pushPub2 = await (await handleExecutionRuntimeApi(
       request("requests", "POST", { nativeRequestId: "cursor-push-2", sessionId: "cursor-sess-push", kind: "permission", title: "Run command", summary: "git push origin main", operation: pushOp, operationDigest: operationDigest(pushOp), project: "engram" }, cursorPaired.secret),
       db,
       { fetchImpl: (async () => { pushDeliveries++; return new Response("", { status: nextPushStatus }); }) as typeof fetch },
-    );
+    )).json();
+    equal((await inA(owner, () => getExecutionRequest(owner, pushPub1.requestId, db))).request.status, "answered_elsewhere", "Publishing a new hook permission request in the same session auto-settles an orphaned pending request");
+    ok(Boolean((await inA(owner, () => getExecutionRequest(owner, pushPub2.requestId, db))).request.expiresAt), "Hook-mode permission requests always receive a bounded expiresAt even when omitted");
     equal((await inA(owner, () => listAttentionPushState(owner, db))).subscriptions.length, 0, "410 Gone push endpoint is automatically pruned");
     const subAgain = await inA(owner, () => subscribeAttentionPush(owner, { endpoint: "https://fcm.googleapis.com/fcm/send/dev-2", keys: { p256dh, auth: authSecret }, deviceLabel: "Android PWA" }, db));
     equal((await inA(owner, () => unsubscribeAttentionPush(owner, { id: subAgain.subscription.id }, db))).removed, true, "Reviewer can unsubscribe a push device cleanly");

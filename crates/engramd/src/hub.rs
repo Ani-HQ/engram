@@ -9,8 +9,8 @@ use crate::handoff::{
 use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
     consume_pending_steer_for_hook, consume_pending_steer_for_mcp, handle_permission_hook,
-    heartbeat_and_claim_remote_steers, on_lifecycle_hook_settle_permissions, LocalPermissionTicket,
-    QueuedSteer,
+    handle_permission_hook_with_probe, heartbeat_and_claim_remote_steers,
+    on_lifecycle_hook_settle_permissions, LocalPermissionTicket, QueuedSteer,
 };
 use crate::store::{now_ms, EncryptedLocalStore};
 use engram_core::{
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
@@ -32,7 +32,7 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 
 const MAX_HTTP_BODY: usize = 512 * 1024;
 const CACHE_TTL_MS: i64 = 15 * 60 * 1000;
@@ -1048,7 +1048,54 @@ fn warm_project_brief_sync(
     format_project_brief(project_tail, branch, tasks_res.as_ref(), recall_res.as_ref())
 }
 
-fn serve_http_stream<S: Read + Write>(mut stream: S, state: &Arc<HubState>, require_bearer: bool) {
+trait PeerDisconnectProbe {
+    fn is_peer_disconnected(&mut self) -> bool;
+}
+
+impl PeerDisconnectProbe for TcpStream {
+    fn is_peer_disconnected(&mut self) -> bool {
+        let _ = self.set_nonblocking(true);
+        let mut buf = [0u8; 1];
+        let disconnected = match self.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                false
+            }
+            Err(_) => true,
+        };
+        let _ = self.set_nonblocking(false);
+        let _ = self.set_read_timeout(Some(Duration::from_secs(5)));
+        disconnected
+    }
+}
+
+#[cfg(unix)]
+impl PeerDisconnectProbe for UnixStream {
+    fn is_peer_disconnected(&mut self) -> bool {
+        let _ = self.set_nonblocking(true);
+        let mut buf = [0u8; 1];
+        let disconnected = match self.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                false
+            }
+            Err(_) => true,
+        };
+        let _ = self.set_nonblocking(false);
+        let _ = self.set_read_timeout(Some(Duration::from_secs(5)));
+        disconnected
+    }
+}
+
+fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state: &Arc<HubState>, require_bearer: bool) {
     let mut reader = BufReader::new(&mut stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -1111,9 +1158,15 @@ fn serve_http_stream<S: Read + Write>(mut stream: S, state: &Arc<HubState>, requ
         let expected = format!("Bearer {}", state.local_secret);
         if auth_header.as_deref() != Some(expected.as_str()) {
             (401, json!({ "error": "unauthorized" }))
+        } else if method == "POST" && path == "/hook/permission" {
+            let mut probe = || stream.is_peer_disconnected();
+            handle_permission_hook_with_probe(state, &body, &computer_name(), Some(&mut probe))
         } else {
             HubState::handle_request_arc(state, &method, &path, &body)
         }
+    } else if method == "POST" && path == "/hook/permission" {
+        let mut probe = || stream.is_peer_disconnected();
+        handle_permission_hook_with_probe(state, &body, &computer_name(), Some(&mut probe))
     } else {
         HubState::handle_request_arc(state, &method, &path, &body)
     };

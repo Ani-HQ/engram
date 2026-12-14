@@ -15,7 +15,8 @@ use crate::hub::HubState;
 use crate::keychain::RootCredential;
 use crate::remote_control::{
     approval_mode_for_harness, enqueue_steer_note, ensure_runtime_approval_paired,
-    list_local_pending_approvals_json, remote_approvals_enabled, resolve_local_or_cloud_permission,
+    list_local_pending_approvals_json, reconcile_or_keep_cloud_attention_item,
+    remote_approvals_enabled, resolve_local_or_cloud_permission,
     revoke_runtime_approval_if_paired,
 };
 use crate::store::now_ms;
@@ -425,7 +426,12 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                         continue;
                                     }
                                     if let Some(id) = req_item.get("id").and_then(Value::as_str) {
-                                        if local_cloud_set.contains(id) {
+                                        if !reconcile_or_keep_cloud_attention_item(
+                                            state,
+                                            c,
+                                            &local_cloud_set,
+                                            req_item,
+                                        ) {
                                             continue;
                                         }
                                         let op = req_item.get("operation");
