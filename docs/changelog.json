@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "fba0144",
+      "at": "2026-12-15T07:36:31Z",
+      "kind": "improved",
+      "title": "Calmer spacing and hierarchy in Attention, Jobs, and Workboard detail panes",
+      "summary": "Paired the back link and status/project label cleanly in the detail header utility row with optical left alignment, increased vertical breathing room around the title and identity row, separated the header from content with a subtle hairline divider, kept provider logos beside their label on narrow mobile viewports, and tuned internal section rhythm so headings bind cleanly to their own content."
+    },
+    {
       "sha": "5bca956",
       "at": "2026-12-15T07:09:40Z",
       "kind": "improved",
