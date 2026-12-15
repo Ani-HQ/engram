@@ -836,9 +836,29 @@ pub fn patch_codex_toml(existing: &str, hub_mcp_url: &str) -> Result<String, Str
         .as_table_mut()
         .ok_or_else(|| "Existing mcp_servers entry in config.toml is not a table.".to_string())?;
 
+    let existing_tools = servers
+        .get("engram")
+        .and_then(|item| item.as_table())
+        .and_then(|tbl| tbl.get("tools"))
+        .cloned();
+
     let mut engram = Table::new();
     engram["url"] = toml_edit::value(hub_mcp_url);
+    if let Some(tools) = existing_tools {
+        engram.insert("tools", tools);
+    }
     servers["engram"] = Item::Table(engram);
+
+    // Prune any orphaned `[mcp_servers.engram-local]` stub (e.g. leftover `[mcp_servers.engram-local.tools.*]`
+    // with no `url` or `command`), which otherwise causes Codex to fail startup with `Error: invalid transport`.
+    let orphan_local = servers
+        .get("engram-local")
+        .and_then(|item| item.as_table())
+        .map(|tbl| !tbl.contains_key("url") && !tbl.contains_key("command"))
+        .unwrap_or(false);
+    if orphan_local {
+        servers.remove("engram-local");
+    }
 
     let mut out = doc.to_string();
     if !out.ends_with('\n') {
@@ -973,6 +993,28 @@ mod tests {
         // Never writes plaintext API keys into config.toml
         assert!(!patched.contains("eng_"));
         assert!(!patched.contains("Authorization"));
+    }
+
+    #[test]
+    fn toml_patch_preserves_tool_approvals_prunes_orphan_engram_local_and_unpatches_cleanly() {
+        let original = concat!(
+            "[mcp_servers.engram]\n",
+            "url = \"http://127.0.0.1:8787/mcp\"\n\n",
+            "[mcp_servers.engram.tools.recall]\n",
+            "approval_mode = \"approve\"\n\n",
+            "[mcp_servers.engram-local.tools.recall]\n",
+            "approval_mode = \"approve\"\n"
+        );
+        let patched = patch_codex_toml(original, "http://127.0.0.1:41937/mcp/codex").unwrap();
+        assert!(patched.contains("http://127.0.0.1:41937/mcp/codex"));
+        assert!(patched.contains("[mcp_servers.engram.tools.recall]"));
+        assert!(patched.contains("approval_mode = \"approve\""));
+        assert!(!patched.contains("engram-local"));
+
+        // Unpatching must remove both `[mcp_servers.engram]` and child `[mcp_servers.engram.tools.*]`
+        // so Codex never sees a transport-less `[mcp_servers.engram]` table.
+        let unpatched = unpatch_codex_toml(&patched).unwrap();
+        assert!(!unpatched.contains("engram"));
     }
 
     #[test]
