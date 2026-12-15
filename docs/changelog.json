@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "fb6f8a0",
+      "at": "2026-12-15T06:41:00Z",
+      "kind": "improved",
+      "title": "Provider logos and live signal animations for active agents",
+      "summary": "Bundles all 53 vendored provider logos into the signed macOS menu bar app (`Engram.app/Contents/Resources/brands`), upgrades live sessions, remote control alerts, handoffs, and installed/cloud agent lists with real provider marks and GPU-accelerated live sonar/waveform indicators, and adds the shared `liveSignal()` design-system primitive across Attention, Remote approval connections, Jobs, `/guide`, and `/design-system` with full reduced-motion support."
+    },
+    {
       "sha": "aeb56ac",
       "at": "2026-12-15T06:00:21Z",
       "kind": "improved",
