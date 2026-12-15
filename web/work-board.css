@@ -16,9 +16,9 @@
 .work-board-switcher { flex-wrap: wrap; }
 .work-board-actions, .work-board-identity, .work-board-state { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); min-width: 0; }
 .work-board-actions { margin-top: var(--ds-space-2); }
-.work-board-identity { flex-wrap: nowrap; align-items: start; }
-.work-board-identity > span:last-child { flex: 1 1 auto; }
-.work-board-identity > .ds-mark, .work-board-state > .icon { flex-shrink: 0; }
+.work-board-identity { flex-wrap: wrap; align-items: center; }
+.work-board-identity-label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.work-board-identity > .ds-mark, .work-board-identity > .ds-live-signal, .work-board-state > .icon { flex-shrink: 0; }
 .work-board-identity > span, .work-board-state > span { min-width: 0; overflow-wrap: anywhere; }
 .work-board-item .ds-focus-meta:empty, .work-board-messages:empty { display: none; }
 .work-board-notice { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--ds-space-3); }

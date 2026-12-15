@@ -111,6 +111,7 @@ describe("local tooling identity", () => {
     expect(agentVisual("cursor")).toMatchObject({ label: "Cursor", brand: "cursor" });
     expect(agentVisual("oauth:subject:https%3A%2F%2Fclaude.ai%2Fclient.json").brand).toBe("claude");
     expect(agentVisual("codex")).toMatchObject({ label: "Codex", brand: "codex", initials: "CX" });
+    expect(agentVisual("antigravity")).toMatchObject({ label: "Antigravity", brand: "antigravity" });
     expect(agentVisual("grokbot")).toMatchObject({ label: "Grok Bot", brand: "grok-bot" });
     expect(agentVisual("openclaw-work")).toMatchObject({ label: "OpenClaw", brand: "openclaw" });
     expect(agentVisual("Hermes Agent")).toMatchObject({ label: "Hermes Agent", brand: "hermesagent" });

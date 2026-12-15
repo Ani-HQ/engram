@@ -1,6 +1,7 @@
 import {
   pill,
   identityMark,
+  liveSignal,
   markStack,
   slidingIndicator,
   swapContent,
@@ -29,8 +30,8 @@ function lucideSpan(name) {
 }
 
 function agentMark(product, { size = 'sm', presence = '', label = '' } = {}) {
-  const px = size === 'md' ? 28 : 22;
-  return identityMark(visualIcon(agentVisual(product), px), { size, presence, label });
+  const px = size === 'md' ? 18 : 15;
+  return identityMark(visualIcon(agentVisual(product, { harness: product }), { size: px }), { size, presence, label });
 }
 
 function markStepTried(stepKey) {
@@ -485,9 +486,12 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
 
           const top = el('div', 'ds-live-agent-top');
           const left = el('div', 'ds-live-agent-id');
-          const sDot = el('span', 'ds-live-dot');
-          sDot.dataset.active = 'true';
-          left.append(sDot, el('strong', '', sess.label), el('span', 'ds-live-agent-meta', sess.meta));
+          left.append(
+            agentMark(sess.id, { size: 'sm', presence: 'working', label: `${sess.label} (live)` }),
+            el('strong', '', sess.label),
+            el('span', 'ds-live-agent-meta', sess.meta),
+            liveSignal('Live', { active: true, compact: true })
+          );
 
           const steerBtn = el('button', isOpen ? 'ds-button primary small' : 'ds-button small', isOpen ? 'Hide' : sentSteers[sess.id] ? 'Steered ✓' : 'Steer');
           steerBtn.type = 'button';

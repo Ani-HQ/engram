@@ -306,7 +306,7 @@ export function observeLoadingMotion(root = document) {
   });
   const scan = () => {
     queued = false; if (disposed) return;
-    const selector = '.ds-spinner, .ds-skeleton, .ds-orbit-loader, .ds-placeholder-surface, .ds-progress[data-indeterminate="true"], .ds-status-text[data-active="true"]';
+    const selector = '.ds-spinner, .ds-skeleton, .ds-orbit-loader, .ds-placeholder-surface, .ds-progress[data-indeterminate="true"], .ds-status-text[data-active="true"], .ds-live-signal[data-active="true"]';
     const found = new Set(root.querySelectorAll(selector));
     if (root.matches?.(selector)) found.add(root);
     for (const target of targets.keys()) if (!found.has(target)) { observer.unobserve(target); targets.delete(target); target.removeAttribute('data-motion-paused'); }
@@ -381,6 +381,28 @@ export function identityMark(content, { size = 'md', presence = '', label = '', 
   else mark.setAttribute('aria-hidden', 'true');
   if (content instanceof Node) mark.append(content);
   return mark;
+}
+
+/** A compact live-activity pill: three vertical equalizer bars beside visible words.
+ * Animates only while active === true and stops under reduced motion or offscreen. */
+export function liveSignal(label = 'Live', { active = true, compact = false, title = '', className = '' } = {}) {
+  const tag = document.createElement('span');
+  tag.setAttribute('class', ['ds-live-tag', 'ds-live-signal', compact ? 'ds-live-signal--compact' : '', typeof className === 'string' ? className : ''].filter(Boolean).join(' '));
+  tag.setAttribute('data-active', String(active === true));
+  if (title) tag.setAttribute('title', String(title));
+  const bars = document.createElement('span');
+  bars.setAttribute('class', 'ds-live-bars');
+  bars.setAttribute('aria-hidden', 'true');
+  for (let index = 0; index < 3; index++) {
+    const bar = document.createElement('span');
+    bar.setAttribute('class', 'ds-live-bar');
+    bars.append(bar);
+  }
+  const words = document.createElement('span');
+  words.setAttribute('class', 'ds-live-words');
+  words.textContent = String(label || 'Live');
+  tag.append(bars, words);
+  return tag;
 }
 
 /** A row of overlapping marks, e.g. the agents that contributed to one activity. */

@@ -1,6 +1,6 @@
 cask "engram" do
   version "0.1.0"
-  sha256 "b46a42334bcf632e9efddf052c34d66a1db69decafa318c4fee5d9ca3c822ac8"
+  sha256 "4a6f242a5a3ce5643a68e2fe89b55b076115e9ffc4987f8f3017a28c9c531d43"
 
   url "https://github.com/Ani-HQ/engram/releases/download/v#{version}/Engram-macOS-arm64.dmg"
   name "Engram"

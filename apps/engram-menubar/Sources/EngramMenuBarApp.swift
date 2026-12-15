@@ -1327,10 +1327,12 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
+            HStack(spacing: 4) {
+                LivePulseDot(
+                    color: statusColor,
+                    size: 6,
+                    active: controller.overview?.ok == true && (controller.overview?.daemon.walFailed ?? 0) == 0
+                )
                 Text(statusLabel)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(statusColor)
@@ -1445,29 +1447,35 @@ struct MenuBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 7) {
                     if item.isPermission || item.isQuestion {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
+                            ProviderLogoMark(
+                                harness: item.harness,
+                                label: item.agentLabel,
+                                size: 22,
+                                isLive: true,
+                                fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
+                            )
                             Text(item.agentLabel ?? item.harness ?? "Agent")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Brand.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Brand.accent.opacity(0.14))
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Brand.ink)
+                                .lineLimit(1)
                             if let proj = item.project, !proj.isEmpty {
-                                Text(proj)
+                                Text("· \(proj)")
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Brand.muted)
+                                    .lineLimit(1)
                             }
-                            if item.isQuestion {
-                                Text("· Question")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.accent)
-                            } else if let tool = item.tool, !tool.isEmpty {
+                            if !item.isQuestion, let tool = item.tool, !tool.isEmpty {
                                 Text("· \(tool)")
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Brand.muted)
+                                    .lineLimit(1)
                             }
-                            Spacer()
+                            Spacer(minLength: 4)
+                            LiveSignalBadge(
+                                text: item.isQuestion ? "Question" : "Live",
+                                color: item.isQuestion ? Brand.accent : Brand.warning
+                            )
                             if let age = item.relativeAge {
                                 Text(age)
                                     .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -1766,7 +1774,14 @@ struct MenuBarPopoverView: View {
                 ForEach(reviews.prefix(6)) { item in
                     let isQuarantine = item.kind == "quarantine"
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
+                            ProviderLogoMark(
+                                harness: item.harness,
+                                label: item.agentLabel,
+                                size: 18,
+                                isLive: false,
+                                fallbackSymbol: isQuarantine ? "shield.lefthalf.filled" : "tray.full"
+                            )
                             Text(item.agentLabel ?? (isQuarantine ? "Compartment Guard" : "Memory Review"))
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(isQuarantine ? Brand.warning : Brand.accent)
@@ -1880,131 +1895,61 @@ struct MenuBarPopoverView: View {
 
     private func activeSessionsSection(_ sessions: [ActiveSessionEntry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("LIVE AGENTS (\(sessions.count))")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Brand.muted)
+            HStack(spacing: 5) {
+                LivePulseDot(color: Brand.accent, size: 5, active: true)
+                Text("LIVE AGENTS (\(sessions.count))")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.muted)
+                Spacer()
+            }
 
             ForEach(sessions.prefix(8)) { session in
                 let steerOpen = controller.expandedSteerSessionIds.contains(session.id)
                 let noteText = controller.sessionSteerNotes[session.id] ?? ""
                 let saveRule = controller.sessionSaveRules.contains(session.id)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Button {
-                            controller.focusAgent(
-                                harness: session.runtime,
-                                cwd: session.cwd,
-                                project: session.repoName,
-                                sessionId: session.sessionId,
-                                requestId: nil,
-                                terminal: session.terminal,
-                                label: session.label
-                            )
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Brand.accent)
-                                    .frame(width: 6, height: 6)
-                                Text(session.label)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Brand.ink)
-                                Text("· \(session.repoName)")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                                    .lineLimit(1)
-                                if let lastTool = session.recentTools.last, !lastTool.isEmpty {
-                                    Text("· \(lastTool)")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Brand.muted)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Jump to \(session.label) (\(session.repoName))")
-                        Spacer()
-                        Button {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                if steerOpen {
-                                    controller.expandedSteerSessionIds.remove(session.id)
-                                } else {
-                                    controller.expandedSteerSessionIds.insert(session.id)
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "paperplane")
-                                    .font(.system(size: 9))
-                                Text(steerOpen ? "Close" : "Steer")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .foregroundStyle(steerOpen ? Brand.accent : Brand.ink)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if steerOpen {
-                        HStack(spacing: 5) {
-                            TextField(
-                                "Steer \(session.label) (e.g. run tests first)…",
-                                text: Binding(
-                                    get: { controller.sessionSteerNotes[session.id] ?? "" },
-                                    set: { controller.sessionSteerNotes[session.id] = $0 }
-                                )
-                            )
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Brand.canvas)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .onSubmit {
-                                controller.steerActiveSession(session)
-                            }
-
-                            Button("Send") {
-                                controller.steerActiveSession(session)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .disabled(noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.busySessionSteerId == session.id)
-                        }
-
-                        Button {
-                            if saveRule {
-                                controller.sessionSaveRules.remove(session.id)
+                ActiveSessionCard(
+                    session: session,
+                    steerOpen: steerOpen,
+                    noteText: Binding(
+                        get: { controller.sessionSteerNotes[session.id] ?? "" },
+                        set: { controller.sessionSteerNotes[session.id] = $0 }
+                    ),
+                    saveRule: saveRule,
+                    isBusy: controller.busySessionSteerId == session.id,
+                    onFocus: {
+                        controller.focusAgent(
+                            harness: session.runtime,
+                            cwd: session.cwd,
+                            project: session.repoName,
+                            sessionId: session.sessionId,
+                            requestId: nil,
+                            terminal: session.terminal,
+                            label: session.label
+                        )
+                    },
+                    onToggleSteer: {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            if steerOpen {
+                                controller.expandedSteerSessionIds.remove(session.id)
                             } else {
-                                controller.sessionSaveRules.insert(session.id)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: saveRule ? "checkmark.square.fill" : "square")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
-                                Text("Also save as \(session.repoName) convention in memory")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Brand.muted)
+                                controller.expandedSteerSessionIds.insert(session.id)
                             }
                         }
-                        .buttonStyle(.plain)
+                    },
+                    onToggleSaveRule: {
+                        if saveRule {
+                            controller.sessionSaveRules.remove(session.id)
+                        } else {
+                            controller.sessionSaveRules.insert(session.id)
+                        }
+                    },
+                    onSendSteer: {
+                        if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            controller.steerActiveSession(session)
+                        }
                     }
-                }
-                .padding(8)
-                .background(Brand.surface)
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                )
             }
         }
     }
@@ -2276,11 +2221,15 @@ struct MenuBarPopoverView: View {
     private func gracefulDrainBanner(_ drain: PendingDrainEntry) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
+                ProviderLogoMark(harness: drain.sourceRuntime, label: drain.sourceLabel, size: 18, isLive: true)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Brand.warning)
+                ProviderLogoMark(harness: drain.targetHarness, label: drain.targetLabel, size: 18, isLive: drain.status == "launching")
                 Text(
                     drain.status == "launching"
                         ? "Launching \(drain.targetLabel)…"
-                        : "Waiting for \(drain.sourceLabel) → \(drain.targetLabel)"
+                        : "\(drain.sourceLabel) → \(drain.targetLabel)"
                 )
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Brand.ink)
@@ -2371,18 +2320,19 @@ struct MenuBarPopoverView: View {
                     .lineLimit(1)
                 Spacer()
                 if let active = task.activeAgent, !active.isEmpty {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(Brand.accent)
-                            .frame(width: 5, height: 5)
+                    HStack(spacing: 4) {
+                        ProviderLogoMark(harness: nil, label: active, size: 15, isLive: false)
+                        LiveWaveformBars(color: Brand.accent, height: 7)
                         Text(active)
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(Brand.accent)
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Brand.accent.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(.vertical, 2)
+                    .background(Brand.accent.opacity(0.11))
+                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
                 Text(task.sphere)
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -2545,12 +2495,18 @@ struct MenuBarPopoverView: View {
                     .background(Brand.surface)
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
             } else {
+                let liveHarnesses = Set(ov.activeSessions.map { $0.runtime.lowercased() })
                 VStack(spacing: 0) {
                     ForEach(Array(detectedAgents.enumerated()), id: \.element.id) { index, agent in
                         if index > 0 {
                             Divider().background(Brand.hairline)
                         }
-                        localAgentRow(agent, spheres: ov.spheres, companionLinked: ov.daemon.companionLinked)
+                        localAgentRow(
+                            agent,
+                            spheres: ov.spheres,
+                            companionLinked: ov.daemon.companionLinked,
+                            isLive: liveHarnesses.contains(agent.harness.lowercased())
+                        )
                     }
                 }
                 .background(Brand.surface)
@@ -2569,10 +2525,14 @@ struct MenuBarPopoverView: View {
                                 Divider().background(Brand.hairline)
                             }
                             HStack(spacing: 8) {
-                                Image(systemName: tool.iconSymbol)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Brand.muted)
-                                    .frame(width: 16)
+                                ProviderLogoMark(
+                                    harness: tool.harness,
+                                    label: tool.label,
+                                    size: 20,
+                                    isLive: false,
+                                    isMuted: true,
+                                    fallbackSymbol: tool.iconSymbol
+                                )
                                 Text(tool.label)
                                     .font(.system(size: 11))
                                     .foregroundStyle(Brand.muted)
@@ -2603,19 +2563,29 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool) -> some View {
+    private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool, isLive: Bool = false) -> some View {
         let isExpanded = expandedId == "local:\(agent.harness)"
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: agent.iconSymbol)
-                    .font(.system(size: 12))
-                    .foregroundStyle(agent.connected ? Brand.accent : Brand.muted)
-                    .frame(width: 16)
+                ProviderLogoMark(
+                    harness: agent.harness,
+                    label: agent.label,
+                    size: 24,
+                    isLive: isLive,
+                    isMuted: !agent.connected,
+                    fallbackSymbol: agent.iconSymbol
+                )
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(agent.label)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Brand.ink)
+                    HStack(spacing: 5) {
+                        Text(agent.label)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                        if isLive {
+                            LiveSignalBadge(text: "Live")
+                        }
+                    }
                     Text(agentSubtitle(agent))
                         .font(.system(size: 10))
                         .foregroundStyle(Brand.muted)
@@ -2749,10 +2719,13 @@ struct MenuBarPopoverView: View {
                     let isExpanded = expandedId == "cloud:\(conn.id)"
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 8) {
-                            Image(systemName: conn.kind == "oauth" ? "globe" : "key.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Brand.accent)
-                                .frame(width: 16)
+                            ProviderLogoMark(
+                                harness: conn.harness,
+                                label: conn.displayName,
+                                size: 24,
+                                isLive: false,
+                                fallbackSymbol: conn.kind == "oauth" ? "globe" : "key.fill"
+                            )
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(conn.displayName)
                                     .font(.system(size: 12, weight: .medium))
@@ -3028,6 +3001,448 @@ struct MenuBarPopoverView: View {
             return "All spheres"
         }
         return spheres.joined(separator: ", ")
+    }
+}
+
+private struct LoadedBrandLogo {
+    let image: NSImage
+    let isMono: Bool
+}
+
+@MainActor
+private final class BrandLogoStore {
+    static let shared = BrandLogoStore()
+
+    private struct ManifestFile: Decodable {
+        struct Entry: Decodable {
+            let file: String
+            let tone: String
+            let label: String
+        }
+        let brands: [String: Entry]
+    }
+
+    private var brandsDir: URL?
+    private var entries: [String: ManifestFile.Entry] = [:]
+    private var cache: [String: LoadedBrandLogo] = [:]
+
+    private static let harnessMap: [String: String] = [
+        "antigravity": "antigravity",
+        "agy": "antigravity",
+        "claude-code": "claude",
+        "claude-desktop": "claude",
+        "claude": "claude",
+        "codex": "codex",
+        "cursor": "cursor",
+        "vscode": "vscode",
+        "vs-code": "vscode",
+        "visual-studio-code": "vscode",
+        "windsurf": "windsurf",
+        "gemini-cli": "gemini",
+        "gemini": "gemini",
+        "copilot": "githubcopilot",
+        "github-copilot": "githubcopilot",
+        "githubcopilot": "githubcopilot",
+        "opencode": "opencode",
+        "openclaw": "openclaw",
+        "open-claw": "openclaw",
+        "openclaw-gateway": "openclaw",
+        "hermes": "hermesagent",
+        "hermes-agent": "hermesagent",
+        "hermesagent": "hermesagent",
+        "amp": "amp",
+        "devin": "devin",
+        "devin-cli": "devin",
+        "grok-bot": "grok-bot",
+        "grokbot": "grok-bot",
+        "grok": "grok",
+        "chatgpt": "openai",
+        "openai": "openai",
+        "zed": "zed",
+        "goose": "goose",
+        "cline": "cline",
+        "roo-code": "roo",
+        "roo": "roo",
+        "aider": "aider",
+        "kilocode": "kilocode",
+        "kilo-code": "kilocode",
+        "augment": "augment",
+        "augment-code": "augment",
+        "qwen": "qwen",
+        "qwen-code": "qwen",
+        "kiro": "kiro",
+        "warp": "warp",
+        "junie": "junie",
+        "trae": "trae",
+        "muse": "muse",
+        "instinct": "instinct",
+    ]
+
+    private init() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("brands"))
+        }
+        candidates.append(home.appendingPathComponent(".local/share/engram/brands"))
+        candidates.append(home.appendingPathComponent(".local/share/engram/dist/Engram.app/Contents/Resources/brands"))
+        candidates.append(URL(fileURLWithPath: "/Applications/Engram.app/Contents/Resources/brands"))
+
+        for dir in candidates {
+            let manifestURL = dir.appendingPathComponent("manifest.json")
+            if let data = try? Data(contentsOf: manifestURL),
+               let parsed = try? JSONDecoder().decode(ManifestFile.self, from: data),
+               !parsed.brands.isEmpty {
+                self.brandsDir = dir
+                self.entries = parsed.brands
+                break
+            }
+        }
+    }
+
+    private func resolveBrandId(harness: String?, label: String?) -> String? {
+        let rawCandidates = [harness, label].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        for raw in rawCandidates {
+            if let mapped = Self.harnessMap[raw] { return mapped }
+            if entries[raw] != nil { return raw }
+            let slug = raw
+                .replacingOccurrences(of: "_", with: "-")
+                .replacingOccurrences(of: " ", with: "-")
+            if let mapped = Self.harnessMap[slug] { return mapped }
+            if entries[slug] != nil { return slug }
+            // Check canonical prefix words (e.g. "claude code (work)" -> "claude", "codex cli" -> "codex")
+            if slug.hasPrefix("grok-bot") || slug.hasPrefix("grokbot") { return "grok-bot" }
+            if slug.hasPrefix("grok") { return "grok" }
+            if slug.hasPrefix("claude") { return "claude" }
+            if slug.hasPrefix("codex") { return "codex" }
+            if slug.hasPrefix("antigravity") { return "antigravity" }
+            if slug.hasPrefix("cursor") { return "cursor" }
+            if slug.hasPrefix("chatgpt") || slug.hasPrefix("openai") { return "openai" }
+            if slug.hasPrefix("gemini") { return "gemini" }
+            if slug.hasPrefix("windsurf") { return "windsurf" }
+            if slug.hasPrefix("vs-code") || slug.hasPrefix("visual-studio") || slug.hasPrefix("vscode") { return "vscode" }
+            if slug.hasPrefix("github-copilot") || slug.hasPrefix("copilot") { return "githubcopilot" }
+            if slug.hasPrefix("openclaw") || slug.hasPrefix("open-claw") { return "openclaw" }
+            if slug.hasPrefix("hermes") { return "hermesagent" }
+            if slug.hasPrefix("opencode") { return "opencode" }
+            if slug.hasPrefix("devin") { return "devin" }
+            if slug.hasPrefix("aider") { return "aider" }
+            if slug.hasPrefix("cline") { return "cline" }
+            if slug.hasPrefix("roo") { return "roo" }
+            if slug.hasPrefix("goose") { return "goose" }
+            if slug.hasPrefix("zed") { return "zed" }
+            if slug.hasPrefix("amp") { return "amp" }
+        }
+        return nil
+    }
+
+    func asset(harness: String?, label: String?) -> LoadedBrandLogo? {
+        guard let dir = brandsDir, let id = resolveBrandId(harness: harness, label: label) else { return nil }
+        if let cached = cache[id] { return cached }
+        guard let entry = entries[id] else { return nil }
+        let fileURL = dir.appendingPathComponent(entry.file)
+        guard let img = NSImage(contentsOf: fileURL) else { return nil }
+        let isMono = entry.tone == "mono"
+        img.isTemplate = isMono
+        let loaded = LoadedBrandLogo(image: img, isMono: isMono)
+        cache[id] = loaded
+        return loaded
+    }
+}
+
+private struct LivePulseDot: View {
+    var color: Color = Brand.accent
+    var size: CGFloat = 6
+    var active: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            if active && !reduceMotion {
+                Circle()
+                    .stroke(color.opacity(0.75), lineWidth: 1)
+                    .frame(width: size, height: size)
+                    .scaleEffect(pulsing ? 2.25 : 0.9)
+                    .opacity(pulsing ? 0.0 : 0.82)
+                    .animation(
+                        .easeOut(duration: 1.85).repeatForever(autoreverses: false),
+                        value: pulsing
+                    )
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size + 4, height: size + 4)
+        .onAppear {
+            if active && !reduceMotion {
+                pulsing = true
+            }
+        }
+        .onDisappear {
+            pulsing = false
+        }
+    }
+}
+
+private struct LiveWaveformBars: View {
+    var color: Color = Brand.accent
+    var height: CGFloat = 8.5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var animating = false
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 1.5) {
+            bar(minScale: 0.32, maxScale: 0.96, restScale: 0.45, duration: 0.68, delay: 0.0)
+            bar(minScale: 0.46, maxScale: 1.00, restScale: 0.82, duration: 0.54, delay: 0.16)
+            bar(minScale: 0.28, maxScale: 0.88, restScale: 0.58, duration: 0.76, delay: 0.31)
+        }
+        .frame(height: height)
+        .onAppear {
+            if !reduceMotion {
+                animating = true
+            }
+        }
+        .onDisappear {
+            animating = false
+        }
+    }
+
+    private func bar(minScale: CGFloat, maxScale: CGFloat, restScale: CGFloat, duration: Double, delay: Double) -> some View {
+        Capsule(style: .continuous)
+            .fill(color)
+            .frame(width: 2, height: height)
+            .scaleEffect(y: reduceMotion ? restScale : (animating ? maxScale : minScale), anchor: .bottom)
+            .animation(
+                reduceMotion
+                    ? nil
+                    : .easeInOut(duration: duration).repeatForever(autoreverses: true).delay(delay),
+                value: animating
+            )
+    }
+}
+
+private struct LiveSignalBadge: View {
+    var text: String = "Live"
+    var color: Color = Brand.accent
+
+    var body: some View {
+        HStack(spacing: 4) {
+            LiveWaveformBars(color: color, height: 8)
+            Text(text)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.11))
+        .overlay(
+            Capsule()
+                .strokeBorder(color.opacity(0.32), lineWidth: 1)
+        )
+        .clipShape(Capsule())
+        .fixedSize()
+    }
+}
+
+private struct ProviderLogoMark: View {
+    let harness: String?
+    let label: String?
+    var size: CGFloat = 24
+    var isLive: Bool = false
+    var isMuted: Bool = false
+    var fallbackSymbol: String = "cpu"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulseActive = false
+
+    var body: some View {
+        let asset = BrandLogoStore.shared.asset(harness: harness, label: label)
+        let cornerRadius = max(4.5, size * 0.28)
+        let iconSize = size * 0.64
+        let dotSize = max(6.5, size * 0.29)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Brand.raised)
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            isLive ? Brand.accent.opacity(0.55) : Brand.hairline,
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: isLive ? Brand.accent.opacity(0.14) : .clear, radius: isLive ? 4 : 0)
+
+            if let asset {
+                Image(nsImage: asset.image)
+                    .resizable()
+                    .renderingMode(asset.isMono ? .template : .original)
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: iconSize, height: iconSize)
+                    .foregroundStyle(isMuted ? Brand.muted : Brand.ink)
+                    .opacity(isMuted && !asset.isMono ? 0.68 : 1.0)
+            } else {
+                Image(systemName: fallbackSymbol)
+                    .font(.system(size: max(9, size * 0.44), weight: .medium))
+                    .foregroundStyle(isLive ? Brand.accent : (isMuted ? Brand.muted : Brand.ink))
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if isLive {
+                ZStack {
+                    if !reduceMotion {
+                        Circle()
+                            .fill(Brand.accent)
+                            .frame(width: dotSize, height: dotSize)
+                            .scaleEffect(pulseActive ? 2.3 : 1.0)
+                            .opacity(pulseActive ? 0.0 : 0.6)
+                            .animation(
+                                .easeOut(duration: 1.85).repeatForever(autoreverses: false),
+                                value: pulseActive
+                            )
+                    }
+                    Circle()
+                        .fill(Brand.accent)
+                        .frame(width: dotSize, height: dotSize)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Brand.surface, lineWidth: 1.5)
+                        )
+                }
+                .offset(x: 2.5, y: 2.5)
+                .onAppear {
+                    if !reduceMotion {
+                        pulseActive = true
+                    }
+                }
+                .onDisappear {
+                    pulseActive = false
+                }
+            }
+        }
+    }
+}
+
+private struct ActiveSessionCard: View {
+    let session: ActiveSessionEntry
+    let steerOpen: Bool
+    @Binding var noteText: String
+    let saveRule: Bool
+    let isBusy: Bool
+    let onFocus: () -> Void
+    let onToggleSteer: () -> Void
+    let onToggleSaveRule: () -> Void
+    let onSendSteer: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button(action: onFocus) {
+                    HStack(spacing: 8) {
+                        ProviderLogoMark(
+                            harness: session.runtime,
+                            label: session.label,
+                            size: 26,
+                            isLive: true,
+                            fallbackSymbol: "terminal"
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(session.label)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(Brand.ink)
+                                    .lineLimit(1)
+                                LiveSignalBadge(text: "Live")
+                            }
+                            HStack(spacing: 4) {
+                                Text(session.repoName)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                                    .lineLimit(1)
+                                if let lastTool = session.recentTools.last, !lastTool.isEmpty {
+                                    Text("· \(lastTool)")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Brand.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Jump to \(session.label) (\(session.repoName))")
+
+                Button(action: onToggleSteer) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "paperplane")
+                            .font(.system(size: 9))
+                        Text(steerOpen ? "Close" : "Steer")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(steerOpen ? Brand.accent : Brand.ink)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if steerOpen {
+                HStack(spacing: 5) {
+                    TextField(
+                        "Steer \(session.label) (e.g. run tests first)…",
+                        text: $noteText
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Brand.canvas)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .onSubmit(onSendSteer)
+
+                    Button("Send", action: onSendSteer)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .disabled(noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                }
+
+                Button(action: onToggleSaveRule) {
+                    HStack(spacing: 4) {
+                        Image(systemName: saveRule ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 10))
+                            .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
+                        Text("Also save as \(session.repoName) convention in memory")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Brand.muted)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .background(hovered ? Brand.raised : Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(hovered || steerOpen ? Brand.accent.opacity(0.36) : Brand.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .onHover { hovered = $0 }
     }
 }
 

@@ -66,13 +66,18 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     }
     refreshWorkTimes(list, now());
   }
+  function isContributorLive(jobItem, person) {
+    if (jobItem?.state === 'completed' || !person?.lastSignalAt) return false;
+    const ts = Date.parse(person.lastSignalAt);
+    return Number.isFinite(ts) && now() - ts <= 300_000;
+  }
   function jobCard(item) {
     return h('article', { class: 'ds-focus-row work-board-item ds-row-hover', role: 'listitem', 'data-job-id': item.id, 'data-selected': String(item.id === selectedId) },
       h('div', { class: 'ds-focus-content' },
         h('h3', { class: 'ds-focus-title' }, item.title),
         (item.currentStep || item.objective) && h('p', { class: 'ds-focus-description' }, item.currentStep || item.objective),
         h('div', { class: 'ds-focus-meta' }, workState(jobState(item), { glyph: item.state === 'completed' ? 'circle-check' : 'circle-dot' }), item.attentionCount > 0 && workState(`${item.attentionCount} ${item.attentionCount === 1 ? 'request needs' : 'requests need'} attention`, { glyph: 'bell' })),
-        h('div', { class: 'ds-focus-meta' }, (item.contributors || []).map(person => workIdentity(person, { compact: true }))),
+        h('div', { class: 'ds-focus-meta' }, (item.contributors || []).map(person => workIdentity(person, { compact: true, presence: isContributorLive(item, person) ? 'working' : '' }))),
         h('p', { class: 'ds-focus-meta', title: workTime(item.lastSignalAt), 'data-work-freshness': item.lastSignalAt || '' }, workFreshness(item.lastSignalAt, now())),
         h('div', { class: 'work-board-actions' }, item.attentionRequestId ? requestLink({ id: item.attentionRequestId, kind: 'permission' }) : null, button('View job', () => openJob(item.id), { class: 'small', 'data-work-focus': `job-${item.id}` }))));
   }
@@ -116,7 +121,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
       workSection('Current step', h('p', {}, job.currentStep || 'No current step reported.')),
       finished ? workSection('Latest reported result', h('p', {}, finished.outcome || finished.detail || finished.summary || 'Result details unavailable.'), h('p', { class: 'field-hint' }, [finished.agent, workTime(finished.recordedAt)].filter(Boolean).join(' · '))) : null,
       workSection('Next step', h('p', {}, job.next || current?.record?.next || 'No next step supplied.')),
-      workSection('Contributors', (job.contributors || []).length ? h('ul', { class: 'work-board-contributors', role: 'list' }, job.contributors.map(person => h('li', {}, workIdentity(person), h('span', { class: 'field-hint' }, workFreshness(person.lastSignalAt, now()))))) : h('p', { class: 'field-hint' }, 'No explicitly linked contributor received.')),
+      workSection('Contributors', (job.contributors || []).length ? h('ul', { class: 'work-board-contributors', role: 'list' }, job.contributors.map(person => { const active = isContributorLive(job, person); return h('li', {}, workIdentity(person, { presence: active ? 'working' : '', liveLabel: active ? 'Live' : '' }), h('span', { class: 'field-hint' }, workFreshness(person.lastSignalAt, now()))); })) : h('p', { class: 'field-hint' }, 'No explicitly linked contributor received.')),
       current ? workSection('Latest checkpoint', evidenceList([{ label: 'Saved by', value: current.savedBy || 'Agent not supplied' }, { label: 'Saved', value: workTime(current.savedAt) }, { label: 'Lineage', value: current.lineage || 'Not supplied', note: `${current.revision || 'Unknown'} revision` }], { label: 'Latest saved context' })) : null);
   }
   function activityContent() {

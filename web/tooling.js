@@ -19,10 +19,12 @@ export const agentSources = Object.freeze([
   ['hermes', 'Hermes Agent'], ['other', 'Custom agent'],
 ].map(source => Object.freeze(source)));
 export const sourceBrands = Object.freeze({
-  'grok-bot': 'grok-bot', grok: 'grok', codex: 'codex', 'claude-code': 'claude', claude: 'claude',
+  'grok-bot': 'grok-bot', grok: 'grok', codex: 'codex', 'claude-code': 'claude', 'claude-desktop': 'claude', claude: 'claude',
   cursor: 'cursor', chatgpt: 'openai', 'gemini-cli': 'gemini', gemini: 'gemini', antigravity: 'antigravity', opencode: 'opencode',
-  cline: 'cline', windsurf: 'windsurf', goose: 'goose', amp: 'amp', 'github-copilot': 'githubcopilot',
+  cline: 'cline', windsurf: 'windsurf', goose: 'goose', amp: 'amp', 'github-copilot': 'githubcopilot', copilot: 'githubcopilot',
   openclaw: 'openclaw', hermes: 'hermesagent', 'hermes-agent': 'hermesagent', devin: 'devin', 'devin-cli': 'devin', vscode: 'vscode',
+  zed: 'zed', aider: 'aider', 'roo-code': 'roo', roo: 'roo', kilocode: 'kilocode', 'kilo-code': 'kilocode', augment: 'augment',
+  qwen: 'qwen', kiro: 'kiro', warp: 'warp', junie: 'junie', trae: 'trae',
 });
 // Agents recognized by name only (not offered as setup sources). Anchored at the start, like the rules above.
 const extraAgents = Object.freeze([
@@ -33,7 +35,11 @@ const extraAgents = Object.freeze([
   [/^kiro(?:$|[-_ .:/])/, 'Kiro', 'kiro'], [/^zed(?:$|[-_ .:/])/, 'Zed', 'zed'], [/^warp(?:$|[-_ .:/])/, 'Warp', 'warp'],
   [/^junie(?:$|[-_ .:/])/, 'Junie', 'junie'], [/^trae(?:$|[-_ .:/])/, 'Trae', 'trae'],
 ].map(rule => Object.freeze(rule)));
-const sourceLabels = Object.freeze({ 'hermes-agent': 'Hermes Agent', devin: 'Devin CLI', 'devin-cli': 'Devin CLI', vscode: 'Visual Studio Code' });
+const sourceLabels = Object.freeze({
+  'claude-desktop': 'Claude Desktop', 'hermes-agent': 'Hermes Agent', devin: 'Devin CLI', 'devin-cli': 'Devin CLI',
+  vscode: 'Visual Studio Code', copilot: 'GitHub Copilot', zed: 'Zed', aider: 'Aider', 'roo-code': 'Roo Code', roo: 'Roo Code',
+  kilocode: 'Kilo Code', 'kilo-code': 'Kilo Code', augment: 'Augment Code', qwen: 'Qwen Code', kiro: 'Kiro', warp: 'Warp', junie: 'Junie', trae: 'TRAE',
+});
 
 /** Safe, local catalog for known tool namespaces. Labels and marks are display hints. */
 export const toolCatalog = Object.freeze([
@@ -170,7 +176,7 @@ export function detectedAgentVisual(name, { harness, sourceLabel, publicSafe = f
   }
   if (/^cursor(?:$|[-_ .:/])/.test(value)) return { label: 'Cursor', initials: 'CU', icon: 'bot', brand: 'cursor' };
   if (/^codex(?:$|[-_ .:/])/.test(value)) return { label: 'Codex', initials: 'CX', icon: 'code', brand: 'codex' };
-  for (const [pattern, source] of [[/^openclaw(?:$|[-_ .:/])/, 'openclaw'], [/^hermes[-_ ]agent(?:$|[-_ .:/])/, 'hermes'], [/^chatgpt(?:$|[-_ .:/])/, 'chatgpt'], [/^gemini(?:[-_ ]cli)?(?:$|[-_ .:/])/, 'gemini-cli'], [/^opencode(?:$|[-_ .:/])/, 'opencode'], [/^cline(?:$|[-_ .:/])/, 'cline'], [/^windsurf(?:$|[-_ .:/])/, 'windsurf'], [/^goose(?:$|[-_ .:/])/, 'goose'], [/^amp(?:$|[-_ .:/])/, 'amp'], [/^(?:github[-_ ]?)?copilot(?:$|[-_ .:/])/, 'github-copilot']]) {
+  for (const [pattern, source] of [[/^antigravity(?:$|[-_ .:/])/, 'antigravity'], [/^openclaw(?:$|[-_ .:/])/, 'openclaw'], [/^hermes[-_ ]agent(?:$|[-_ .:/])/, 'hermes'], [/^chatgpt(?:$|[-_ .:/])/, 'chatgpt'], [/^gemini(?:[-_ ]cli)?(?:$|[-_ .:/])/, 'gemini-cli'], [/^opencode(?:$|[-_ .:/])/, 'opencode'], [/^cline(?:$|[-_ .:/])/, 'cline'], [/^windsurf(?:$|[-_ .:/])/, 'windsurf'], [/^goose(?:$|[-_ .:/])/, 'goose'], [/^amp(?:$|[-_ .:/])/, 'amp'], [/^(?:github[-_ ]?)?copilot(?:$|[-_ .:/])/, 'github-copilot']]) {
     if (pattern.test(value)) return { label: agentSources.find(([id]) => id === source)[1], initials: initials(displayName), icon: 'bot', brand: sourceBrands[source] };
   }
   for (const [pattern, label, brand] of extraAgents) if (pattern.test(value)) return { label, initials: initials(displayName), icon: 'bot', brand };

@@ -356,7 +356,7 @@ window.addEventListener('pagehide', () => gallerySelects.dispose());
 window.addEventListener('pageshow', event => { if (event.persisted) gallerySelects = observeSelects(document.body); });
 
 // Identity, icons and motion: every vendored brand mark, presence, status, icons, empty state and live rows.
-import { identityMark, markStack, emptyState, staggerIn, flashNew } from './design-system.js';
+import { identityMark, liveSignal, markStack, emptyState, staggerIn, flashNew } from './design-system.js';
 import { brandCatalog } from './brand-catalog.js';
 import { brandIcon, detectedAgentVisual } from './tooling.js';
 import { ICON_NAMES } from './icons.js';
@@ -372,6 +372,16 @@ import { ICON_NAMES } from './icons.js';
     const item = document.createElement('div'), copy = document.createElement('span'); copy.textContent = label;
     item.className = 'ds-gallery-presence'; item.append(identityMark(brandIcon(brand, { size: 22 }), { size: 'lg', presence: state }), copy); return item;
   }));
+  const liveSignals = document.getElementById('identity-live-signal');
+  if (liveSignals) {
+    const activeWrap = document.createElement('div'); activeWrap.className = 'ds-gallery-presence';
+    activeWrap.append(identityMark(visualIcon(agentVisual('antigravity', { harness: 'antigravity' }), { size: 18 }), { size: 'md', presence: 'working', label: 'Antigravity (live example)' }), liveSignal('Live', { active: true, compact: true }));
+    const quietWrap = document.createElement('div'); quietWrap.className = 'ds-gallery-presence';
+    quietWrap.append(identityMark(brandIcon('claude', { size: 18 }), { size: 'md', presence: 'quiet', label: 'Claude Code (quiet example)' }), liveSignal('Quiet', { active: false, compact: true }));
+    const reducedWrap = document.createElement('div'); reducedWrap.className = 'ds-gallery-presence'; reducedWrap.setAttribute('data-motion', 'reduced');
+    reducedWrap.append(identityMark(brandIcon('codex', { size: 18 }), { size: 'md', presence: 'working', label: 'Codex (reduced motion example)' }), liveSignal('Live · reduced motion', { active: true, compact: true }));
+    liveSignals.replaceChildren(activeWrap, quietWrap, reducedWrap);
+  }
   // A custom agent's own logo (set_identity) fills the tile and carries a source pill.
   const custom = document.getElementById('identity-custom');
   if (custom) {
@@ -587,16 +597,14 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       liveTop.className = 'ds-live-agent-top';
       const liveId = document.createElement('div');
       liveId.className = 'ds-live-agent-id';
-      const dot = document.createElement('span');
-      dot.className = 'ds-live-dot';
-      dot.dataset.active = 'true';
+      const liveMark = identityMark(visualIcon(agentVisual('antigravity', { harness: 'antigravity' }), { size: 16 }), { size: 'sm', presence: 'working', label: 'Antigravity (live)' });
       const liveName = document.createElement('strong');
       liveName.textContent = 'Antigravity';
       const liveMeta = document.createElement('span');
       liveMeta.className = 'ds-live-agent-meta';
       liveMeta.textContent = '· example-repo · Running';
-      liveId.append(dot, liveName, liveMeta);
-      liveTop.append(liveId, pill('Live', { tone: 'accent' }));
+      liveId.append(liveMark, liveName, liveMeta);
+      liveTop.append(liveId, liveSignal('Live', { active: true, compact: true }));
       liveCard.append(liveTop);
 
       const row = document.createElement('div');
@@ -604,7 +612,7 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       row.dataset.connected = String(connected);
       const main = document.createElement('div');
       main.className = 'ds-replica-row-main';
-      main.append(visualIcon(agentVisual('codex'), 24));
+      main.append(identityMark(visualIcon(agentVisual('codex', { harness: 'codex' }), { size: 16 }), { size: 'sm', presence: connected ? 'recent' : 'quiet', label: 'Codex' }));
       const copy = document.createElement('div');
       copy.className = 'ds-replica-row-copy';
       const name = document.createElement('strong');

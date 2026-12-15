@@ -40,6 +40,7 @@ Defined in `web/design-system.css` ("Identity and motion") and `web/design-syste
 | Primitive | Use |
 | --- | --- |
 | `identityMark(node, { size, presence, label })` | A logo or avatar in a rounded hairline tile. Sizes `xs/sm/md/lg/xl` (18/22/28/40/56px). `presence`: `recent`, `working` (pulses), `quiet`, `reconnect`. |
+| `liveSignal(label, { active, compact, title })` | Three-bar animated mint equalizer (`.ds-live-signal`, `.ds-live-bars`) beside visible words (`Live`, `Working`) for genuinely active agent sessions and live approval channels. GPU-only `scaleY`; pauses offscreen via `observeLoadingMotion`, and renders as static balanced bars when quiet or under reduced motion. |
 | `markStack(marks, { max, label })` | Overlapping contributor marks with a `+n` overflow. |
 | `.ds-status-icon[data-state]` | Status icon plus words: `running` spins, `completed`, `failed`, `stale`, `unknown`. |
 | `emptyState({ glyph, title, description, action })` | Empty state with a glowing icon tile and slow orbit dots. |

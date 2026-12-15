@@ -327,3 +327,26 @@ describe('conflictChoiceCard and policyTogglePreview', () => {
     expect(confirmed).toBe(true);
   });
 });
+
+describe('liveSignal', () => {
+  test('renders three decorative equalizer bars alongside readable label text', async () => {
+    const { liveSignal } = await import('./design-system.js');
+    const active = liveSignal('Live', { active: true, compact: true, title: 'Active agent session' }) as Element;
+    expect(hasClass(active, 'ds-live-tag')).toBe(true);
+    expect(hasClass(active, 'ds-live-signal')).toBe(true);
+    expect(hasClass(active, 'ds-live-signal--compact')).toBe(true);
+    expect(active.attrs['data-active']).toBe('true');
+    expect(active.attrs.title).toBe('Active agent session');
+    const bars = active.children[0];
+    expect(hasClass(bars, 'ds-live-bars')).toBe(true);
+    expect(bars.attrs['aria-hidden']).toBe('true');
+    expect(bars.children).toHaveLength(3);
+    expect(bars.children.every(bar => hasClass(bar, 'ds-live-bar'))).toBe(true);
+    expect(active.textContent).toBe('Live');
+
+    const quiet = liveSignal('Quiet', { active: false }) as Element;
+    expect(quiet.attrs['data-active']).toBe('false');
+    expect(hasClass(quiet, 'ds-live-signal--compact')).toBe(false);
+    expect(quiet.textContent).toBe('Quiet');
+  });
+});

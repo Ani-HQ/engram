@@ -1032,9 +1032,31 @@ a.ds-spotlight:focus-visible { outline: 2px solid var(--ds-accent); outline-offs
 .ds-live-tag { display: inline-flex; align-items: center; gap: var(--ds-space-2); min-height: 24px; padding: 0 var(--ds-space-3) 0 var(--ds-space-2); color: var(--ds-muted); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-pill); font-size: var(--ds-text-xs); font-weight: 500; white-space: nowrap; }
 .ds-live-tag[hidden] { display: none; }
 .ds-live-tag:has(.ds-live-dot[data-active='true']) { color: var(--ds-ink); border-color: color-mix(in srgb, var(--ds-accent) 45%, transparent); }
-@media (prefers-reduced-motion: reduce) { .ds-live-dot[data-active='true']::after { animation: none; opacity: 0; } }
+/* Live signal bars: three vertical mint equalizer bars beside visible words.
+   GPU-only scaleY motion while active; static balanced bars when quiet or reduced. */
+.ds-live-signal[data-active='true'] { color: var(--ds-accent); background: color-mix(in srgb, var(--ds-accent) 10%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); }
+.ds-live-signal--compact { min-height: 20px; gap: 5px; padding: 0 7px 0 6px; font-size: 11px; line-height: 1; }
+.ds-live-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 10px; flex-shrink: 0; }
+.ds-live-signal--compact .ds-live-bars { height: 9px; gap: 1.5px; }
+.ds-live-bar { display: block; width: 2px; height: 100%; border-radius: 999px; background: currentColor; transform-origin: bottom center; transform: scaleY(.42); opacity: .68; }
+.ds-live-bar:nth-child(2) { transform: scaleY(.76); }
+.ds-live-bar:nth-child(3) { transform: scaleY(.56); }
+.ds-live-signal[data-active='true'] .ds-live-bar { opacity: 1; will-change: transform; animation: ds-live-eq 1.15s var(--ds-ease-in-out) infinite alternate; }
+.ds-live-signal[data-active='true'] .ds-live-bar:nth-child(2) { animation-duration: .92s; animation-delay: -260ms; }
+.ds-live-signal[data-active='true'] .ds-live-bar:nth-child(3) { animation-duration: 1.28s; animation-delay: -540ms; }
+@keyframes ds-live-eq { 0% { transform: scaleY(.3); } 55% { transform: scaleY(1); } 100% { transform: scaleY(.45); } }
+.ds-live-signal[data-motion-paused='true'] .ds-live-bar { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  .ds-live-dot[data-active='true']::after { animation: none; opacity: 0; }
+  .ds-live-signal[data-active='true'] .ds-live-bar { animation: none; will-change: auto; }
+}
 [data-motion='reduced'] .ds-live-dot[data-active='true']::after { animation: none; opacity: 0; }
-@media (forced-colors: active) { .ds-live-dot { background: CanvasText; } .ds-stat-hero[data-emphasis='primary'] .ds-stat-hero-value { color: CanvasText; background: none; } }
+[data-motion='reduced'] .ds-live-signal[data-active='true'] .ds-live-bar { animation: none; will-change: auto; }
+@media (forced-colors: active) {
+  .ds-live-dot, .ds-live-bar { background: CanvasText; }
+  .ds-live-signal[data-active='true'] { border-color: CanvasText; color: CanvasText; }
+  .ds-stat-hero[data-emphasis='primary'] .ds-stat-hero-value { color: CanvasText; background: none; }
+}
 
 /* Hairline accordion for questions. */
 .ds-accordion { border-top: 1px solid var(--ds-hairline); }
@@ -1489,7 +1511,7 @@ details.ds-disclosure-inline[open] > :not(summary) { margin-top: var(--ds-space-
 ul.ds-item-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--ds-space-3); min-width: 0; }
 li.ds-item-card { display: grid; gap: var(--ds-space-3); min-width: 0; padding: var(--ds-space-4); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); }
 .ds-item-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); min-width: 0; }
-.ds-item-card-title { display: inline-flex; align-items: center; gap: var(--ds-space-3); min-width: 0; }
+.ds-item-card-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2) var(--ds-space-3); min-width: 0; }
 .ds-item-card-title > strong { min-width: 0; overflow-wrap: anywhere; font-size: var(--ds-text-sm); font-weight: 550; }
 @media (hover: hover) and (pointer: fine) {
   details.ds-disclosure-card > summary:hover { background: var(--ds-hover-bg); }
@@ -1747,9 +1769,9 @@ li[data-fresh='true'] > .ds-check > .icon path { stroke-dasharray: 24; stroke-da
 .ds-live-agent-card { display: grid; gap: var(--ds-space-2); padding: var(--ds-space-2) var(--ds-space-3); background: var(--ds-surface); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); transition: border-color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out); }
 .ds-live-agent-card[data-expanded='true'] { border-color: color-mix(in srgb, var(--ds-accent) 44%, var(--ds-hairline-strong)); background: color-mix(in srgb, var(--ds-accent) 4%, var(--ds-surface)); }
 .ds-live-agent-top { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); min-width: 0; }
-.ds-live-agent-id { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex: 1; overflow: hidden; }
-.ds-live-agent-id > strong { color: var(--ds-ink); font-size: var(--ds-text-xs); font-weight: 600; white-space: nowrap; }
-.ds-live-agent-meta { color: var(--ds-muted); font-family: var(--ds-font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-live-agent-id { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.ds-live-agent-id > strong { color: var(--ds-ink); font-size: var(--ds-text-xs); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
+.ds-live-agent-meta { min-width: 0; color: var(--ds-muted); font-family: var(--ds-font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-steer-drawer { display: grid; gap: var(--ds-space-2); padding-top: var(--ds-space-2); border-top: 1px solid var(--ds-hairline); animation: ds-replica-enter var(--ds-duration-fast) var(--ds-ease-out) both; }
 .ds-steer-input-row { display: flex; align-items: center; gap: var(--ds-space-2); min-width: 0; }
 .ds-steer-input-row > input { flex: 1; min-width: 0; min-height: 32px; padding: 4px 10px; font-size: var(--ds-text-xs); background: var(--ds-paper); }

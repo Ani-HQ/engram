@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { evidenceList, identityMark, loadingState } from "./design-system.js";
+import { evidenceList, identityMark, liveSignal, loadingState } from "./design-system.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 
 const products = {
@@ -95,10 +95,12 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       const rows = result.runtimes || [];
       inventory.replaceChildren(rows.length ? h("ul", { class: "ds-item-list", "aria-label": "Remote approval connections" }, rows.map(runtime => {
         const remove = button("Revoke connection", () => revoke(runtime, remove), { class: "small" });
+        const visual = agentVisual(runtime.product, { harness: runtime.product });
+        const productLabel = products[runtime.product]?.label || visual.label;
         const canSteer = runtime.canReview && runtime.status === "online" && typeof api.steerExecutionRuntime === "function";
-        const presence = runtime.status === "online" ? "recent" : runtime.status === "revoked" ? "reconnect" : "quiet";
+        const presence = runtime.status === "online" ? "working" : runtime.status === "revoked" ? "reconnect" : "quiet";
         const steerStatus = h("div", {});
-        const steerInput = canSteer ? h("input", { maxlength: 1000, autocomplete: "off", placeholder: "Tell this agent what to do next…", "aria-label": `Steering note for ${products[runtime.product]?.label || runtime.product} on ${runtime.host}` }) : null;
+        const steerInput = canSteer ? h("input", { maxlength: 1000, autocomplete: "off", placeholder: "Tell this agent what to do next…", "aria-label": `Steering note for ${productLabel} on ${runtime.host}` }) : null;
         const steerRemember = canSteer ? h("input", { type: "checkbox" }) : null;
         const steerSubmit = canSteer ? h("button", { type: "submit", class: "primary small" }, "Queue steering note") : null;
         const steerForm = canSteer ? h("details", { class: "ds-disclosure-inline" },
@@ -113,7 +115,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
             try {
               await api.steerExecutionRuntime(runtime.id, { note: noteText, ...(rememberRule ? { rememberRule: true } : {}) });
               if (rememberRule && typeof api.capture === "function") {
-                api.capture({ title: `${products[runtime.product]?.label || runtime.product} steering rule`, text: `Operator steering rule: ${noteText}` }).catch(() => null);
+                api.capture({ title: `${productLabel} steering rule`, text: `Operator steering rule: ${noteText}` }).catch(() => null);
               }
               if (live()) {
                 steerInput.value = ""; if (steerRemember) steerRemember.checked = false;
@@ -132,8 +134,9 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
         return h("li", { class: "ds-item-card" },
           h("div", { class: "ds-item-card-head" },
             h("div", { class: "ds-item-card-title" },
-              identityMark(visualIcon(agentVisual(runtime.product)), { size: "sm", presence, label: `${products[runtime.product]?.label || runtime.product} (${runtime.status})` }),
-              h("strong", {}, `${products[runtime.product]?.label || runtime.product} · ${runtime.host}`)),
+              identityMark(visualIcon(visual, { size: 16 }), { size: "sm", presence, label: `${productLabel} (${runtime.status})` }),
+              h("strong", {}, `${productLabel} · ${runtime.host}`),
+              runtime.status === "online" ? liveSignal("Live", { active: true, compact: true, title: "Reporting a live approval channel" }) : null),
             (runtime.canRevoke || runtime.canReview) && runtime.status !== "revoked" && remove),
           evidenceList([{ label: "Runtime profile", value: runtime.profile }, { label: "Approval channel", value: runtime.status === "online" ? "Reporting a live approval channel" : runtime.status === "revoked" ? "Revoked" : runtime.status === "quiet" ? "No recent approval contact" : "Waiting for adapter verification" }, { label: "Reviewer", value: runtime.reviewer || runtime.reviewerEmail || "Paired reviewer" }]),
           steerForm);

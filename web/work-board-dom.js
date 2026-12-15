@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { identityMark, emptyState } from './design-system.js';
+import { identityMark, liveSignal, emptyState } from './design-system.js';
 import { agentVisual, visualIcon } from './tooling.js';
 import { icon } from './icons.js';
 import { workTime, workAgo, workDeadline, workFreshness } from './work-board-model.js';
@@ -9,12 +9,13 @@ export const workNotice = (text, { tone = 'neutral', action = null } = {}) => h(
 export const workEmpty = (title, description, action = null, glyph = 'inbox') => emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, className: 'work-board-empty' });
 export const workSection = (title, ...content) => h('section', { class: 'work-board-section ds-heading-group' }, h('h3', {}, title), ...content);
 export const productName = item => agentVisual(item?.agent || item?.product || 'Agent', { harness: item?.product }).label;
-export function workIdentity(item, { compact = false } = {}) {
+export function workIdentity(item, { compact = false, presence = '', liveLabel = '' } = {}) {
   const visual = agentVisual(item?.agent || item?.product || 'Agent', { harness: item?.product });
   const fullName = [visual.label, item?.agent, item?.host, item?.profile].filter(Boolean).join(' · ');
   return h('span', { class: 'work-board-identity', title: fullName, 'aria-label': fullName },
-    identityMark(visualIcon(visual, { size: compact ? 14 : 18 }), { size: compact ? 'xs' : 'sm' }),
-    h('span', {}, [item?.agent || visual.label, item?.host, item?.profile].filter(Boolean).join(' · ')));
+    identityMark(visualIcon(visual, { size: compact ? 14 : 18 }), { size: compact ? 'xs' : 'sm', presence }),
+    h('span', { class: 'work-board-identity-label' }, [item?.agent || visual.label, item?.host, item?.profile].filter(Boolean).join(' · ')),
+    liveLabel ? liveSignal(liveLabel, { active: true, compact: true }) : null);
 }
 export function workState(text, { glyph = 'circle-dot' } = {}) { return h('span', { class: 'work-board-state' }, icon(glyph, { size: 15 }), h('span', {}, text)); }
 export const timeNode = (value, now) => h('time', { datetime: value, title: workTime(value) }, workAgo(value, now));
