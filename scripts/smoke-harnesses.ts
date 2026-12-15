@@ -37,6 +37,22 @@ function assert(cond: unknown, msg: string): asserts cond {
   }
 }
 
+export function hasCompiledDaemonBinaries(): boolean {
+  const relDaemon = resolve(ROOT, "target/release/engramd");
+  const relHook = resolve(ROOT, "target/release/engram-hook");
+  const dbgDaemon = resolve(ROOT, "target/debug/engramd");
+  const dbgHook = resolve(ROOT, "target/debug/engram-hook");
+  return (existsSync(relDaemon) && existsSync(relHook)) || (existsSync(dbgDaemon) && existsSync(dbgHook));
+}
+
+export function hasCargoToolchain(): boolean {
+  try {
+    return Bun.spawnSync(["cargo", "--version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
 function findCompiledBinaries(): { engramd: string; engramHook: string; mode: "release" | "debug" } {
   const relDaemon = resolve(ROOT, "target/release/engramd");
   const relHook = resolve(ROOT, "target/release/engram-hook");
@@ -55,6 +71,17 @@ function findCompiledBinaries(): { engramd: string; engramHook: string; mode: "r
   }
   if (hasRel) return { engramd: relDaemon, engramHook: relHook, mode: "release" };
   if (hasDbg) return { engramd: dbgDaemon, engramHook: dbgHook, mode: "debug" };
+
+  if (hasCargoToolchain()) {
+    const build = Bun.spawnSync(["cargo", "build", "-p", "engramd", "-p", "engram-hook"], {
+      cwd: ROOT,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (build.exitCode === 0 && existsSync(dbgDaemon) && existsSync(dbgHook)) {
+      return { engramd: dbgDaemon, engramHook: dbgHook, mode: "debug" };
+    }
+  }
 
   throw new Error(
     "Missing compiled engramd/engram-hook binaries. Run `cargo build --workspace` or `cargo build --release --workspace`.",
