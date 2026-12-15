@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "953a607",
+      "at": "2026-12-15T08:24:23Z",
+      "kind": "improved",
+      "title": "Cleaner menu bar footer and self-healing local sync queue",
+      "summary": "Removed the always-on internal Cache/Queue/Auth/Sync strip from the Mac menu bar popover since sync runs automatically in the background (surfacing a compact retry banner only if events actually fail to sync), and fixed `engramd` to discard unreadable WAL payloads instead of letting stale entries wedge the queue counter."
+    },
+    {
       "sha": "fba0144",
       "at": "2026-12-15T07:36:31Z",
       "kind": "improved",
