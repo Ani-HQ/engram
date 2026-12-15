@@ -253,11 +253,12 @@ impl EncryptedLocalStore {
             .map_err(|e| e.to_string())?;
 
         let mut items = Vec::new();
+        let mut unreadable_ids = Vec::new();
         for entry in rows {
             let (id, request_id, tool_name, nonce, ciphertext, attempts, created_at_ms) =
                 entry.map_err(|e| e.to_string())?;
-            if let Ok(plain) = self.decrypt(&nonce, &ciphertext) {
-                if let Ok(arguments_json) = String::from_utf8(plain) {
+            match self.decrypt(&nonce, &ciphertext).ok().and_then(|plain| String::from_utf8(plain).ok()) {
+                Some(arguments_json) => {
                     items.push(WalItem {
                         id,
                         request_id,
@@ -267,7 +268,12 @@ impl EncryptedLocalStore {
                         created_at_ms,
                     });
                 }
+                None => unreadable_ids.push(id),
             }
+        }
+        drop(stmt);
+        for id in unreadable_ids {
+            let _ = conn.execute("DELETE FROM wal_queue WHERE id = ?1", params![id]);
         }
         Ok(items)
     }
@@ -493,6 +499,34 @@ mod tests {
         store.set_preference("preferred_terminal", "ghostty").unwrap();
         store.clear_cache().unwrap();
         assert_eq!(store.get_preference("preferred_terminal").as_deref(), Some("ghostty"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unreadable_wal_items_are_discarded_instead_of_wedging_queue() {
+        let path = std::env::temp_dir().join(format!("engramd-wal-corrupt-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let store_a = EncryptedLocalStore::open(&path, [1u8; 32]).unwrap();
+        store_a.enqueue_wal("req_old_key", "record_action", r#"{"summary":"old"}"#).unwrap();
+        drop(store_a);
+
+        // Open same DB with a rotated key and enqueue a valid item.
+        let store_b = EncryptedLocalStore::open(&path, [2u8; 32]).unwrap();
+        store_b.enqueue_wal("req_new_key", "record_action", r#"{"summary":"new"}"#).unwrap();
+        assert_eq!(store_b.stats().unwrap().wal_pending, 2);
+
+        let due = store_b.due_wal_items(10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].request_id, "req_new_key");
+        // The unreadable row was marked discarded so it no longer inflates wal_pending or wal_failed.
+        let stats = store_b.stats().unwrap();
+        assert_eq!(stats.wal_pending, 1);
+        assert_eq!(stats.wal_failed, 0);
+
+        store_b.mark_wal_sent(due[0].id).unwrap();
+        assert_eq!(store_b.stats().unwrap().wal_pending, 0);
 
         let _ = std::fs::remove_file(&path);
     }

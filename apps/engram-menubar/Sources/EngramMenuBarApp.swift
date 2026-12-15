@@ -1378,7 +1378,9 @@ struct MenuBarPopoverView: View {
                             quickRuleSection
                         }
                         quickJumpSection
-                        statsSection(ov.daemon)
+                        if ov.daemon.walFailed > 0 {
+                            syncIssueBanner(ov.daemon.walFailed)
+                        }
                     } else {
                         offlineSection
                     }
@@ -2779,27 +2781,34 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func statsSection(_ daemon: DaemonInfo) -> some View {
+    private func syncIssueBanner(_ failedCount: Int) -> some View {
         HStack(spacing: 8) {
-            StatChip(label: "Cache", value: "\(daemon.cacheEntries)")
-            StatChip(label: "Queue", value: "\(daemon.walPending)")
-            StatChip(label: "Auth", value: daemon.backend == "macos-keychain" ? "Keychain" : "Vault")
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Brand.warning)
+            Text("\(failedCount) \(failedCount == 1 ? "event" : "events") couldn’t sync")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Brand.ink)
+            Spacer()
             Button {
                 controller.syncNow()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                    Text(controller.isBusy ? "Syncing" : "Sync")
-                }
-                .font(.system(size: 11, weight: .medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Brand.surface)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                Text(controller.isBusy ? "Retrying…" : "Retry")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Brand.surface)
+                    .foregroundStyle(Brand.ink)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .disabled(controller.isBusy)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Brand.warning.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.warning.opacity(0.28), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var offlineSection: some View {
@@ -3787,27 +3796,6 @@ private struct SphereToggleChip: View {
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(.plain)
-    }
-}
-
-private struct StatChip: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .foregroundStyle(Brand.muted)
-            Text(value)
-                .fontWeight(.semibold)
-                .foregroundStyle(Brand.ink)
-        }
-        .font(.system(size: 11))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(Brand.surface)
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
     }
 }
 
