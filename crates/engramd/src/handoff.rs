@@ -334,14 +334,27 @@ pub fn fetch_active_tasks(
     let mut ordered_keys: Vec<String> = Vec::new();
     let mut standalone_canvases: Vec<Value> = Vec::new();
 
-    if let Ok(resp) = console_request(
-        host,
-        session,
-        workspace_id,
-        "GET",
-        "/api/tasks?status=open&limit=8",
-        None,
-    ) {
+    let (tasks_resp, canvases_resp) = std::thread::scope(|s| {
+        let t_handle = s.spawn(|| {
+            console_request(host, session, workspace_id, "GET", "/api/tasks?status=open&limit=8", None)
+        });
+        let c_handle = s.spawn(|| {
+            console_request(
+                host,
+                session,
+                workspace_id,
+                "GET",
+                "/api/workboard/canvases?status=open&limit=8",
+                None,
+            )
+        });
+        (
+            t_handle.join().unwrap_or_else(|_| Err("tasks_thread_panic".into())),
+            c_handle.join().unwrap_or_else(|_| Err("canvases_thread_panic".into())),
+        )
+    });
+
+    if let Ok(resp) = tasks_resp {
         if resp.status == 200 {
             if let Some(tasks) = resp.body.get("tasks").and_then(Value::as_array) {
                 for t in tasks {
@@ -415,14 +428,7 @@ pub fn fetch_active_tasks(
         }
     }
 
-    if let Ok(resp) = console_request(
-        host,
-        session,
-        workspace_id,
-        "GET",
-        "/api/workboard/canvases?status=open&limit=8",
-        None,
-    ) {
+    if let Ok(resp) = canvases_resp {
         if resp.status == 200 {
             if let Some(canvases) = resp.body.get("canvases").and_then(Value::as_array) {
                 for c in canvases {
@@ -3565,6 +3571,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         let (code, body) = handle_handoff_launch(
@@ -3635,6 +3642,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         // 1. Hook registers active Claude Code session in this repo.
@@ -3787,6 +3795,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         // 1. Format Turn-1 Project Brief cleanly (human-readable, bounded, never raw JSON-RPC).
@@ -3941,6 +3950,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         let rk = canonical_repo_key(&tmp);

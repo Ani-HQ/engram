@@ -2851,6 +2851,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         let waiter_state = Arc::clone(&state);
@@ -2941,6 +2942,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -3047,6 +3049,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         };
 
         let now = now_ms();
@@ -3195,6 +3198,7 @@ mod tests {
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
         });
 
         let (code, resp) = handle_permission_hook(

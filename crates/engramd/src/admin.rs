@@ -31,6 +31,76 @@ use std::thread;
 use std::time::Duration;
 
 const CATALOG_REFRESH_INTERVAL_MS: i64 = 5 * 60 * 1000;
+const CLOUD_OVERVIEW_TTL_MS: i64 = 4_000;
+const CLOUD_OVERVIEW_STUCK_MS: i64 = 20_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct CloudOverviewCache {
+    pub updated_at_ms: i64,
+    pub refresh_started_at_ms: i64,
+    pub refreshing: bool,
+    pub host: Option<String>,
+    pub companion_linked: bool,
+    pub workspace: Option<Value>,
+    pub spheres: Vec<Value>,
+    pub remote_connections: Vec<Value>,
+    pub scope_by_id: HashMap<String, (String, Vec<String>)>,
+    pub review_cards: Vec<Value>,
+    pub cloud_attention_items: Vec<Value>,
+    pub active_tasks: Vec<Value>,
+    pub cloud_error: Option<String>,
+}
+
+pub fn invalidate_cloud_overview(state: &HubState, clear: bool) {
+    if let Ok(mut guard) = state.cloud_overview.lock() {
+        if clear {
+            *guard = CloudOverviewCache::default();
+        } else {
+            guard.updated_at_ms = 0;
+        }
+    }
+}
+
+pub fn trigger_cloud_overview_refresh(state: &Arc<HubState>) {
+    let Some(cred) = state.credentials.load().ok().flatten() else {
+        invalidate_cloud_overview(state, true);
+        return;
+    };
+    if cred.companion_session.is_none() {
+        invalidate_cloud_overview(state, true);
+        return;
+    }
+    let now = now_ms();
+    let should_spawn = {
+        let Ok(mut guard) = state.cloud_overview.lock() else {
+            return;
+        };
+        let host_changed = guard.host.as_deref() != Some(cred.host.as_str());
+        if host_changed {
+            *guard = CloudOverviewCache {
+                host: Some(cred.host.clone()),
+                ..Default::default()
+            };
+        }
+        let stuck = guard.refreshing && now.saturating_sub(guard.refresh_started_at_ms) >= CLOUD_OVERVIEW_STUCK_MS;
+        let stale = guard.updated_at_ms == 0 || now.saturating_sub(guard.updated_at_ms) >= CLOUD_OVERVIEW_TTL_MS;
+        if (!guard.refreshing || stuck) && stale {
+            guard.refreshing = true;
+            guard.refresh_started_at_ms = now;
+            guard.host = Some(cred.host.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let bg = Arc::clone(state);
+    thread::spawn(move || {
+        refresh_cloud_overview_worker(&bg, cred);
+    });
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,9 +173,11 @@ pub(crate) fn current_catalog(state: &HubState, cred: Option<&RootCredential>) -
             state
                 .last_catalog_refresh_ms
                 .store(now, std::sync::atomic::Ordering::Relaxed);
-            if let Ok(fresh) = refresh_catalog_from_host(&state.data_dir, &c.host) {
-                return fresh;
-            }
+            let data_dir = state.data_dir.clone();
+            let host = c.host.clone();
+            thread::spawn(move || {
+                let _ = refresh_catalog_from_host(&data_dir, &host);
+            });
         }
     }
     load_catalog(&state.data_dir)
@@ -192,7 +264,7 @@ pub fn handle_admin_request(
         }
     };
 
-    match (method, path) {
+    let result = match (method, path) {
         ("GET", "/admin/overview") => handle_overview(state),
         ("POST", "/admin/device/start") => handle_device_start(state, &parsed_body),
         ("POST", "/admin/agents/connect") => handle_agents_connect(state, &parsed_body),
@@ -211,7 +283,30 @@ pub fn handle_admin_request(
         ("POST", "/admin/preferences/remote-approvals") => handle_set_remote_approvals_preference(state, &parsed_body),
         ("POST", "/admin/auth/unlink") => handle_auth_unlink(state),
         _ => (404, json!({ "error": "not_found" })),
+    };
+
+    if method == "POST" && result.0 < 400 && path != "/admin/focus-agent" {
+        if path == "/admin/auth/unlink" {
+            invalidate_cloud_overview(state, true);
+        } else {
+            if path == "/admin/approvals/resolve" {
+                if let Some(resolved_id) = parsed_body.get("id").and_then(Value::as_str) {
+                    if let Ok(mut guard) = state.cloud_overview.lock() {
+                        guard.cloud_attention_items.retain(|item| {
+                            item.get("id").and_then(Value::as_str) != Some(resolved_id)
+                        });
+                        guard.review_cards.retain(|item| {
+                            item.get("id").and_then(Value::as_str) != Some(resolved_id)
+                        });
+                    }
+                }
+            }
+            invalidate_cloud_overview(state, false);
+            trigger_cloud_overview_refresh(state);
+        }
     }
+
+    result
 }
 
 fn parse_utc_iso_ms(raw: &str) -> Option<i64> {
@@ -325,8 +420,347 @@ fn build_local_entry_json(
     })
 }
 
-fn handle_overview(state: &HubState) -> (u16, Value) {
-    let mut cred = state.credentials.load().ok().flatten();
+fn parse_review_cards(items: &[Value]) -> Vec<Value> {
+    let mut review_cards: Vec<Value> = Vec::new();
+    for item in items {
+        let raw_kind = item.get("kind").and_then(Value::as_str).unwrap_or("proposal");
+        let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if id <= 0 {
+            continue;
+        }
+        let payload = item.get("payload").and_then(Value::as_object);
+        let p_str = |k: &str| -> Option<String> {
+            payload
+                .and_then(|p| p.get(k))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let entry_slug = item
+            .get("entrySlug")
+            .or_else(|| item.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| p_str("slug"))
+            .or_else(|| p_str("topic"))
+            .or_else(|| p_str("clusterSlug"));
+        let other_slug = p_str("otherSlug");
+        let target_sphere = p_str("proposedSphere")
+            .or_else(|| p_str("targetSphere"))
+            .or_else(|| {
+                item.get("targetSphere")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let reason_clean = p_str("reason").map(|s| s.replace('_', " "));
+        let excerpt = p_str("excerpt")
+            .or_else(|| {
+                item.get("entryExcerpt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| p_str("text"))
+            .or_else(|| p_str("otherText"))
+            .map(|s| {
+                let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                collapsed.chars().take(220).collect::<String>()
+            });
+        let raw_author = item
+            .get("entryAuthor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| p_str("author"))
+            .or_else(|| p_str("agent"))
+            .or_else(|| p_str("provenance"));
+        let agent_label = match raw_author {
+            Some(ref a) => {
+                let cleaned = a.split(" on ").next().unwrap_or(a).trim();
+                let norm = normalize_runtime_id(cleaned);
+                if norm != "generic" && cleaned.eq_ignore_ascii_case(&norm) {
+                    runtime_display_label(&norm).to_string()
+                } else {
+                    cleaned.chars().take(40).collect()
+                }
+            }
+            None if item.get("runId").and_then(Value::as_i64).is_some() => "Dream Review".to_string(),
+            None if raw_kind == "sphere_quarantine" => "Compartment Guard".to_string(),
+            None => "Memory Review".to_string(),
+        };
+        let (title, kind_badge, subtitle) = match raw_kind {
+            "sphere_quarantine" => {
+                let sp = target_sphere.as_deref().unwrap_or("personal");
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(ref r) = reason_clean {
+                    parts.push(format!("Reason: {r}"));
+                }
+                if let Some(ref ex) = excerpt {
+                    parts.push(ex.clone());
+                }
+                let sub = if parts.is_empty() {
+                    format!("Confirm compartment '{sp}' before indexing into shared recall.")
+                } else {
+                    parts.join(" — ")
+                };
+                (format!("Confirm compartment → {sp}"), "Quarantine", sub)
+            }
+            "duplicate" | "refine" | "contradict" => {
+                let (t, badge) = match raw_kind {
+                    "duplicate" => ("Link duplicate memory", "Duplicate"),
+                    "refine" => ("Link refined memory", "Refine"),
+                    _ => ("Flag contradicting memory", "Contradiction"),
+                };
+                let mut parts: Vec<String> = Vec::new();
+                match (&entry_slug, &other_slug) {
+                    (Some(a), Some(b)) => parts.push(format!("{a} ↔ {b}")),
+                    (None, Some(b)) => parts.push(format!("Related to {b}")),
+                    (Some(a), None) => parts.push(a.clone()),
+                    _ => {}
+                }
+                if let Some(ref ex) = excerpt {
+                    parts.push(ex.clone());
+                }
+                let sub = if parts.is_empty() {
+                    format!("Proposed '{raw_kind}' relation between workspace memories.")
+                } else {
+                    parts.join(" — ")
+                };
+                (t.to_string(), badge, sub)
+            }
+            "cluster" => {
+                let members: Vec<String> = payload
+                    .and_then(|p| p.get("members"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let sub = if members.is_empty() {
+                    "Group related memories into a topic cluster page.".to_string()
+                } else {
+                    let preview: Vec<&str> = members.iter().take(3).map(String::as_str).collect();
+                    let more = if members.len() > 3 { format!(" +{} more", members.len() - 3) } else { String::new() };
+                    format!("{} pages: {}{}", members.len(), preview.join(", "), more)
+                };
+                ("Create topic cluster".to_string(), "Cluster", sub)
+            }
+            "stale" | "supersede" => {
+                let (t, badge) = if raw_kind == "stale" {
+                    ("Tag memory as stale", "Stale")
+                } else {
+                    ("Mark memory superseded", "Supersede")
+                };
+                let sub = excerpt
+                    .clone()
+                    .or_else(|| entry_slug.as_ref().map(|s| format!("Review page {s} (original text stays intact).")))
+                    .unwrap_or_else(|| "Review memory status update.".to_string());
+                (t.to_string(), badge, sub)
+            }
+            _ => {
+                let nice_kind = raw_kind.replace('_', " ");
+                let sub = excerpt
+                    .clone()
+                    .or_else(|| reason_clean.clone())
+                    .or_else(|| other_slug.as_ref().map(|s| format!("Related to {s}")))
+                    .unwrap_or_else(|| format!("Proposed {nice_kind} update."));
+                (format!("Memory proposal · {nice_kind}"), "Proposal", sub)
+            }
+        };
+        review_cards.push(json!({
+            "kind": if raw_kind == "sphere_quarantine" { "quarantine" } else { "review" },
+            "id": id.to_string(),
+            "title": title,
+            "subtitle": subtitle,
+            "agentLabel": agent_label,
+            "project": entry_slug.or(other_slug),
+            "tool": kind_badge,
+            "targetSphere": target_sphere,
+            "createdAt": item.get("createdAt").and_then(Value::as_str),
+        }));
+    }
+    review_cards
+}
+
+fn refresh_cloud_overview_worker(state: &Arc<HubState>, mut c: RootCredential) {
+    let Some(session) = c.companion_session.clone() else {
+        invalidate_cloud_overview(state, true);
+        return;
+    };
+    let home = home_dir();
+    let recent_workspaces = discover_workspaces(&home, &state.store);
+
+    let mut next_workspace: Option<Value> = c.workspace_id.map(|id| {
+        json!({
+            "id": id,
+            "name": c.workspace_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
+            "role": "member",
+        })
+    });
+    let mut next_spheres: Vec<Value> = Vec::new();
+    let mut next_connections: Vec<Value> = Vec::new();
+    let mut next_scopes: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut next_reviews: Vec<Value> = Vec::new();
+    let mut next_attention: Vec<Value> = Vec::new();
+    let mut next_tasks: Vec<Value> = Vec::new();
+    let mut next_linked = false;
+    let mut next_error: Option<String> = None;
+
+    match console_request(&c.host, &session, c.workspace_id, "GET", "/api/me", None) {
+        Ok(me_resp) if me_resp.status == 200 => {
+            next_linked = true;
+            let org = me_resp.body.get("org");
+            let ws_id = org.and_then(|o| o.get("id")).and_then(Value::as_i64);
+            let ws_name = org
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let role = me_resp
+                .body
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("member");
+            if let Some(id) = ws_id {
+                next_workspace = Some(json!({
+                    "id": id,
+                    "name": ws_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
+                    "role": role,
+                }));
+                if c.workspace_id != Some(id) || c.workspace_name != ws_name {
+                    c.workspace_id = Some(id);
+                    c.workspace_name = ws_name;
+                    let _ = state.credentials.save(&c);
+                }
+            }
+            let ws = c.workspace_id;
+            let host = c.host.as_str();
+            let sess = session.as_str();
+
+            // Fan out all 6 workspace overview calls in parallel over the pooled HTTP agent.
+            let (conn_res, interop_res, spheres_res, review_res, attention_res, tasks_res) =
+                std::thread::scope(|s| {
+                    let h1 = s.spawn(|| console_request(host, sess, ws, "GET", "/api/connections", None));
+                    let h2 = s.spawn(|| console_request(host, sess, ws, "GET", "/api/interop/connections", None));
+                    let h3 = s.spawn(|| console_request(host, sess, ws, "GET", "/api/spheres", None));
+                    let h4 = s.spawn(|| console_request(host, sess, ws, "GET", "/api/review?state=pending&limit=10", None));
+                    let h5 = s.spawn(|| console_request(host, sess, ws, "GET", "/api/attention?status=pending", None));
+                    let h6 = s.spawn(|| fetch_active_tasks(host, sess, ws, &recent_workspaces));
+                    (
+                        h1.join().unwrap_or_else(|_| Err("conn_panic".into())),
+                        h2.join().unwrap_or_else(|_| Err("interop_panic".into())),
+                        h3.join().unwrap_or_else(|_| Err("spheres_panic".into())),
+                        h4.join().unwrap_or_else(|_| Err("review_panic".into())),
+                        h5.join().unwrap_or_else(|_| Err("attention_panic".into())),
+                        h6.join().unwrap_or_default(),
+                    )
+                });
+
+            if let Ok(r) = conn_res {
+                if r.status == 200 {
+                    if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
+                        next_connections = list.clone();
+                    }
+                }
+            }
+            if let Ok(r) = interop_res {
+                if r.status == 200 {
+                    if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
+                        for item in list {
+                            if let Some(cid) = item.get("connectionId").and_then(Value::as_str) {
+                                let am = item
+                                    .get("accessMode")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("read_write")
+                                    .to_string();
+                                let sp = item
+                                    .get("spheres")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                                    .unwrap_or_else(|| vec!["all".to_string()]);
+                                next_scopes.insert(cid.to_string(), (am, sp));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(r) = spheres_res {
+                if r.status == 200 {
+                    if let Some(list) = r.body.get("spheres").and_then(Value::as_array) {
+                        if !list.is_empty() {
+                            next_spheres = list.clone();
+                        }
+                    }
+                }
+            }
+            if let Ok(r) = review_res {
+                if r.status == 200 {
+                    if let Some(items) = r.body.get("items").and_then(Value::as_array) {
+                        next_reviews = parse_review_cards(items);
+                    }
+                }
+            }
+            if let Ok(r) = attention_res {
+                if r.status == 200 {
+                    if let Some(reqs) = r.body.get("requests").and_then(Value::as_array) {
+                        next_attention = reqs.clone();
+                    }
+                }
+            }
+            next_tasks = tasks_res;
+        }
+        Ok(me_resp) if me_resp.status == 401 => {
+            c.companion_session = None;
+            let _ = state.credentials.save(&c);
+            next_error = Some("companion_session_expired".into());
+        }
+        Ok(me_resp) => {
+            next_error = Some(format!("cloud_http_{}", me_resp.status));
+        }
+        Err(e) => {
+            next_error = Some(e);
+        }
+    }
+
+    if let Ok(mut guard) = state.cloud_overview.lock() {
+        let now = now_ms();
+        guard.refreshing = false;
+        guard.host = Some(c.host.clone());
+        if next_linked {
+            guard.updated_at_ms = now;
+            guard.companion_linked = true;
+            guard.workspace = next_workspace;
+            if !next_spheres.is_empty() {
+                guard.spheres = next_spheres;
+            }
+            guard.remote_connections = next_connections;
+            guard.scope_by_id = next_scopes;
+            guard.review_cards = next_reviews;
+            guard.cloud_attention_items = next_attention;
+            guard.active_tasks = next_tasks;
+            guard.cloud_error = None;
+        } else if next_error.as_deref() == Some("companion_session_expired") {
+            guard.updated_at_ms = now;
+            guard.companion_linked = false;
+            guard.cloud_error = next_error;
+            guard.remote_connections.clear();
+            guard.review_cards.clear();
+            guard.cloud_attention_items.clear();
+            guard.active_tasks.clear();
+        } else {
+            // Transient cloud reachability blip: keep last good workspace data if any and retry on next TTL.
+            guard.updated_at_ms = now;
+            guard.cloud_error = next_error;
+        }
+    }
+}
+
+fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
+    let cred = state.credentials.load().ok().flatten();
     let catalog = current_catalog(state, cred.as_ref());
     let home = home_dir();
     let discovered = discover_local_agents(&home, &catalog.harnesses);
@@ -350,382 +784,126 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
     });
     let device_auth = state.device_flow.lock().ok().and_then(|g| g.clone());
 
-    let mut companion_linked = false;
-    let mut workspace: Option<Value> = cred.as_ref().and_then(|c| {
-        c.workspace_id.map(|id| {
-            json!({
-                "id": id,
-                "name": c.workspace_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
-                "role": "member",
+    // Kick off non-blocking single-flight cloud sync when linked; never block the menu bar HTTP response.
+    if cred.as_ref().and_then(|c| c.companion_session.as_ref()).is_some() {
+        trigger_cloud_overview_refresh(state);
+    } else {
+        invalidate_cloud_overview(state, true);
+    }
+
+    let snapshot = state
+        .cloud_overview
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let has_session = cred.as_ref().and_then(|c| c.companion_session.as_ref()).is_some();
+    let cloud_syncing = has_session && snapshot.refreshing && snapshot.updated_at_ms == 0;
+    let companion_linked = snapshot.companion_linked
+        || (has_session && snapshot.cloud_error.as_deref() != Some("companion_session_expired"));
+    let workspace: Option<Value> = snapshot.workspace.clone().or_else(|| {
+        cred.as_ref().and_then(|c| {
+            c.workspace_id.map(|id| {
+                json!({
+                    "id": id,
+                    "name": c.workspace_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
+                    "role": "member",
+                })
             })
         })
     });
-    let mut spheres: Vec<Value> = vec![
-        json!({ "slug": "personal", "label": "Personal", "sensitivity": "restricted" }),
-        json!({ "slug": "work", "label": "Work", "sensitivity": "standard" }),
-        json!({ "slug": "projects", "label": "Projects", "sensitivity": "standard" }),
-    ];
-    let mut remote_connections: Vec<Value> = Vec::new();
-    let mut scope_by_id: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let spheres: Vec<Value> = if !snapshot.spheres.is_empty() {
+        snapshot.spheres.clone()
+    } else {
+        vec![
+            json!({ "slug": "personal", "label": "Personal", "sensitivity": "restricted" }),
+            json!({ "slug": "work", "label": "Work", "sensitivity": "standard" }),
+            json!({ "slug": "projects", "label": "Projects", "sensitivity": "standard" }),
+        ]
+    };
+    let remote_connections = snapshot.remote_connections.clone();
+    let scope_by_id = snapshot.scope_by_id.clone();
     let (mut approvals, local_cloud_req_ids) = list_local_pending_approvals_json(state);
     let local_cloud_set: HashSet<String> = local_cloud_req_ids.into_iter().collect();
-    let mut active_tasks: Vec<Value> = Vec::new();
-    let mut cloud_error: Option<String> = None;
+    let mut active_tasks = snapshot.active_tasks.clone();
+    let cloud_error = snapshot.cloud_error.clone();
 
-    if let Some(ref mut c) = cred {
-        if let Some(session) = c.companion_session.clone() {
-            match console_request(&c.host, &session, c.workspace_id, "GET", "/api/me", None) {
-                Ok(me_resp) if me_resp.status == 200 => {
-                    companion_linked = true;
-                    let org = me_resp.body.get("org");
-                    let ws_id = org.and_then(|o| o.get("id")).and_then(Value::as_i64);
-                    let ws_name = org
-                        .and_then(|o| o.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let role = me_resp
-                        .body
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or("member");
-                    if let Some(id) = ws_id {
-                        workspace = Some(json!({
-                            "id": id,
-                            "name": ws_name.clone().unwrap_or_else(|| "Engram Workspace".into()),
-                            "role": role,
-                        }));
-                        if c.workspace_id != Some(id) || c.workspace_name != ws_name {
-                            c.workspace_id = Some(id);
-                            c.workspace_name = ws_name;
-                            let _ = state.credentials.save(c);
-                        }
-                    }
-                    let ws = c.workspace_id;
-                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/connections", None) {
-                        if r.status == 200 {
-                            if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
-                                remote_connections = list.clone();
-                            }
-                        }
-                    }
-                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/interop/connections", None) {
-                        if r.status == 200 {
-                            if let Some(list) = r.body.get("connections").and_then(Value::as_array) {
-                                for item in list {
-                                    if let Some(cid) = item.get("connectionId").and_then(Value::as_str) {
-                                        let am = item
-                                            .get("accessMode")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("read_write")
-                                            .to_string();
-                                        let sp = item
-                                            .get("spheres")
-                                            .and_then(Value::as_array)
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .filter_map(Value::as_str)
-                                                    .map(str::to_string)
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .unwrap_or_else(|| vec!["all".to_string()]);
-                                        scope_by_id.insert(cid.to_string(), (am, sp));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/spheres", None) {
-                        if r.status == 200 {
-                            if let Some(list) = r.body.get("spheres").and_then(Value::as_array) {
-                                if !list.is_empty() {
-                                    spheres = list.clone();
-                                }
-                            }
-                        }
-                    }
-                    let mut review_cards: Vec<Value> = Vec::new();
-                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/review?state=pending&limit=10", None) {
-                        if r.status == 200 {
-                            if let Some(items) = r.body.get("items").and_then(Value::as_array) {
-                                for item in items {
-                                    let raw_kind = item.get("kind").and_then(Value::as_str).unwrap_or("proposal");
-                                    let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
-                                    if id <= 0 {
-                                        continue;
-                                    }
-                                    let payload = item.get("payload").and_then(Value::as_object);
-                                    let p_str = |k: &str| -> Option<String> {
-                                        payload
-                                            .and_then(|p| p.get(k))
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_string)
-                                    };
-                                    let entry_slug = item
-                                        .get("entrySlug")
-                                        .or_else(|| item.get("slug"))
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                        .or_else(|| p_str("slug"))
-                                        .or_else(|| p_str("topic"))
-                                        .or_else(|| p_str("clusterSlug"));
-                                    let other_slug = p_str("otherSlug");
-                                    let target_sphere = p_str("proposedSphere")
-                                        .or_else(|| p_str("targetSphere"))
-                                        .or_else(|| {
-                                            item.get("targetSphere")
-                                                .and_then(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_string)
-                                        });
-                                    let reason_clean = p_str("reason").map(|s| s.replace('_', " "));
-                                    let excerpt = p_str("excerpt")
-                                        .or_else(|| {
-                                            item.get("entryExcerpt")
-                                                .and_then(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_string)
-                                        })
-                                        .or_else(|| p_str("text"))
-                                        .or_else(|| p_str("otherText"))
-                                        .map(|s| {
-                                            let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                                            collapsed.chars().take(220).collect::<String>()
-                                        });
-                                    let raw_author = item
-                                        .get("entryAuthor")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                        .or_else(|| p_str("author"))
-                                        .or_else(|| p_str("agent"))
-                                        .or_else(|| p_str("provenance"));
-                                    let agent_label = match raw_author {
-                                        Some(ref a) => {
-                                            // Shorten "<Agent> on <Host>" to clean readable label when very long, keep full agent identity.
-                                            let cleaned = a.split(" on ").next().unwrap_or(a).trim();
-                                            let norm = normalize_runtime_id(cleaned);
-                                            if norm != "generic" && cleaned.eq_ignore_ascii_case(&norm) {
-                                                runtime_display_label(&norm).to_string()
-                                            } else {
-                                                cleaned.chars().take(40).collect()
-                                            }
-                                        }
-                                        None if item.get("runId").and_then(Value::as_i64).is_some() => {
-                                            "Dream Review".to_string()
-                                        }
-                                        None if raw_kind == "sphere_quarantine" => {
-                                            "Compartment Guard".to_string()
-                                        }
-                                        None => "Memory Review".to_string(),
-                                    };
-                                    let (title, kind_badge, subtitle) = match raw_kind {
-                                        "sphere_quarantine" => {
-                                            let sp = target_sphere.as_deref().unwrap_or("personal");
-                                            let mut parts: Vec<String> = Vec::new();
-                                            if let Some(ref r) = reason_clean {
-                                                parts.push(format!("Reason: {r}"));
-                                            }
-                                            if let Some(ref ex) = excerpt {
-                                                parts.push(ex.clone());
-                                            }
-                                            let sub = if parts.is_empty() {
-                                                format!("Confirm compartment '{sp}' before indexing into shared recall.")
-                                            } else {
-                                                parts.join(" — ")
-                                            };
-                                            (format!("Confirm compartment → {sp}"), "Quarantine", sub)
-                                        }
-                                        "duplicate" | "refine" | "contradict" => {
-                                            let (t, badge) = match raw_kind {
-                                                "duplicate" => ("Link duplicate memory", "Duplicate"),
-                                                "refine" => ("Link refined memory", "Refine"),
-                                                _ => ("Flag contradicting memory", "Contradiction"),
-                                            };
-                                            let mut parts: Vec<String> = Vec::new();
-                                            match (&entry_slug, &other_slug) {
-                                                (Some(a), Some(b)) => parts.push(format!("{a} ↔ {b}")),
-                                                (None, Some(b)) => parts.push(format!("Related to {b}")),
-                                                (Some(a), None) => parts.push(a.clone()),
-                                                _ => {}
-                                            }
-                                            if let Some(ref ex) = excerpt {
-                                                parts.push(ex.clone());
-                                            }
-                                            let sub = if parts.is_empty() {
-                                                format!("Proposed '{raw_kind}' relation between workspace memories.")
-                                            } else {
-                                                parts.join(" — ")
-                                            };
-                                            (t.to_string(), badge, sub)
-                                        }
-                                        "cluster" => {
-                                            let members: Vec<String> = payload
-                                                .and_then(|p| p.get("members"))
-                                                .and_then(Value::as_array)
-                                                .map(|arr| {
-                                                    arr.iter()
-                                                        .filter_map(Value::as_str)
-                                                        .map(str::to_string)
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default();
-                                            let sub = if members.is_empty() {
-                                                "Group related memories into a topic cluster page.".to_string()
-                                            } else {
-                                                let preview: Vec<&str> = members.iter().take(3).map(String::as_str).collect();
-                                                let more = if members.len() > 3 { format!(" +{} more", members.len() - 3) } else { String::new() };
-                                                format!("{} pages: {}{}", members.len(), preview.join(", "), more)
-                                            };
-                                            ("Create topic cluster".to_string(), "Cluster", sub)
-                                        }
-                                        "stale" | "supersede" => {
-                                            let (t, badge) = if raw_kind == "stale" {
-                                                ("Tag memory as stale", "Stale")
-                                            } else {
-                                                ("Mark memory superseded", "Supersede")
-                                            };
-                                            let sub = excerpt
-                                                .clone()
-                                                .or_else(|| entry_slug.as_ref().map(|s| format!("Review page {s} (original text stays intact).")))
-                                                .unwrap_or_else(|| "Review memory status update.".to_string());
-                                            (t.to_string(), badge, sub)
-                                        }
-                                        _ => {
-                                            let nice_kind = raw_kind.replace('_', " ");
-                                            let sub = excerpt
-                                                .clone()
-                                                .or_else(|| reason_clean.clone())
-                                                .or_else(|| other_slug.as_ref().map(|s| format!("Related to {s}")))
-                                                .unwrap_or_else(|| format!("Proposed {nice_kind} update."));
-                                            (format!("Memory proposal · {nice_kind}"), "Proposal", sub)
-                                        }
-                                    };
-                                    review_cards.push(json!({
-                                        "kind": if raw_kind == "sphere_quarantine" { "quarantine" } else { "review" },
-                                        "id": id.to_string(),
-                                        "title": title,
-                                        "subtitle": subtitle,
-                                        "agentLabel": agent_label,
-                                        "project": entry_slug.or(other_slug),
-                                        "tool": kind_badge,
-                                        "targetSphere": target_sphere,
-                                        "createdAt": item.get("createdAt").and_then(Value::as_str),
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    let now_for_attention = now_ms();
-                    if let Ok(r) = console_request(&c.host, &session, ws, "GET", "/api/attention?status=pending", None) {
-                        if r.status == 200 {
-                            if let Some(reqs) = r.body.get("requests").and_then(Value::as_array) {
-                                for req_item in reqs {
-                                    let req_kind = req_item.get("kind").and_then(Value::as_str).unwrap_or("permission");
-                                    let can_decide = req_item.get("canDecide").and_then(Value::as_bool).unwrap_or(false);
-                                    let Some(id) = req_item.get("id").and_then(Value::as_str) else {
-                                        continue;
-                                    };
-                                    // Never flood the live Mac menu bar with historical `erp_*` task-checkpoint reports.
-                                    if !id.starts_with("ear_") {
-                                        continue;
-                                    }
-                                    if !can_decide && req_kind != "question" {
-                                        continue;
-                                    }
-                                    // Skip ancient zombie `question` rows created without an expiration window (> 30m old).
-                                    if req_kind == "question" {
-                                        let has_future_expiry = req_item
-                                            .get("expiresAt")
-                                            .and_then(Value::as_str)
-                                            .and_then(parse_utc_iso_ms)
-                                            .map(|exp| exp > now_for_attention)
-                                            .unwrap_or(false);
-                                        let recent_created = req_item
-                                            .get("createdAt")
-                                            .and_then(Value::as_str)
-                                            .and_then(parse_utc_iso_ms)
-                                            .map(|cr| now_for_attention.saturating_sub(cr) <= 30 * 60 * 1000)
-                                            .unwrap_or(false);
-                                        if !has_future_expiry && !recent_created {
-                                            continue;
-                                        }
-                                    }
-                                    if !reconcile_or_keep_cloud_attention_item(
-                                        state,
-                                        c,
-                                        &local_cloud_set,
-                                        req_item,
-                                    ) {
-                                        continue;
-                                    }
-                                    let op = req_item.get("operation");
-                                    let prod_raw = req_item.get("product").and_then(Value::as_str);
-                                    let prod_label = prod_raw.map(|p| runtime_display_label(&normalize_runtime_id(p)));
-                                    let req_sid = req_item.get("sessionId").and_then(Value::as_str);
-                                    let req_cwd = op.and_then(|o| o.get("cwd")).and_then(Value::as_str);
-                                    let matched_term = state.active_sessions.lock().ok().and_then(|g| {
-                                        let norm_p = prod_raw.map(normalize_runtime_id);
-                                        let want_rk = req_cwd.map(|d| canonical_repo_key(std::path::Path::new(d)));
-                                        g.values()
-                                            .find(|s| {
-                                                s.terminal.is_some()
-                                                    && (req_sid.map(|sid| s.session_id.as_deref() == Some(sid)).unwrap_or(false)
-                                                        || (norm_p.as_deref() == Some(s.runtime.as_str())
-                                                            && want_rk.as_deref() == Some(s.repo_key.as_str())))
-                                            })
-                                            .and_then(|s| s.terminal.clone())
-                                    });
-                                    let op_args = op.and_then(|o| o.get("arguments"));
-                                    approvals.push(json!({
-                                        "kind": if req_kind == "question" { "question" } else { "attention" },
-                                        "id": id,
-                                        "title": req_item.get("title").and_then(Value::as_str).unwrap_or(if req_kind == "question" { "Agent question" } else { "Runtime request" }),
-                                        "subtitle": req_item.get("summary").and_then(Value::as_str).unwrap_or("Needs attention"),
-                                        "harness": prod_raw,
-                                        "agentLabel": prod_label,
-                                        "project": req_item.get("project").and_then(Value::as_str),
-                                        "branch": op_args.and_then(|a| a.get("branch")).and_then(Value::as_str),
-                                        "recentTools": op_args.and_then(|a| a.get("recentTools")).cloned(),
-                                        "options": op_args.and_then(|a| a.get("options")).cloned(),
-                                        "sessionId": req_sid,
-                                        "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
-                                        "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
-                                        "cwd": req_cwd,
-                                        "operationDigest": req_item.get("operationDigest").and_then(Value::as_str),
-                                        "reason": req_item.get("reason").and_then(Value::as_str),
-                                        "terminal": matched_term,
-                                        "targetSphere": Value::Null,
-                                        "createdAt": req_item.get("createdAt").and_then(Value::as_str),
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    // Keep urgent live permissions & questions ahead of background memory review items.
-                    approvals.extend(review_cards);
-                    active_tasks = fetch_active_tasks(&c.host, &session, ws, &recent_workspaces);
-                }
-                Ok(me_resp) if me_resp.status == 401 => {
-                    c.companion_session = None;
-                    let _ = state.credentials.save(c);
-                    cloud_error = Some("companion_session_expired".into());
-                }
-                Ok(me_resp) => {
-                    cloud_error = Some(format!("cloud_http_{}", me_resp.status));
-                }
-                Err(e) => {
-                    cloud_error = Some(e);
+    if let Some(ref c) = cred {
+        let now_for_attention = now_ms();
+        for req_item in &snapshot.cloud_attention_items {
+            let req_kind = req_item.get("kind").and_then(Value::as_str).unwrap_or("permission");
+            let can_decide = req_item.get("canDecide").and_then(Value::as_bool).unwrap_or(false);
+            let Some(id) = req_item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !id.starts_with("ear_") {
+                continue;
+            }
+            if !can_decide && req_kind != "question" {
+                continue;
+            }
+            if req_kind == "question" {
+                let has_future_expiry = req_item
+                    .get("expiresAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_utc_iso_ms)
+                    .map(|exp| exp > now_for_attention)
+                    .unwrap_or(false);
+                let recent_created = req_item
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_utc_iso_ms)
+                    .map(|cr| now_for_attention.saturating_sub(cr) <= 30 * 60 * 1000)
+                    .unwrap_or(false);
+                if !has_future_expiry && !recent_created {
+                    continue;
                 }
             }
+            if !reconcile_or_keep_cloud_attention_item(state, c, &local_cloud_set, req_item) {
+                continue;
+            }
+            let op = req_item.get("operation");
+            let prod_raw = req_item.get("product").and_then(Value::as_str);
+            let prod_label = prod_raw.map(|p| runtime_display_label(&normalize_runtime_id(p)));
+            let req_sid = req_item.get("sessionId").and_then(Value::as_str);
+            let req_cwd = op.and_then(|o| o.get("cwd")).and_then(Value::as_str);
+            let matched_term = state.active_sessions.lock().ok().and_then(|g| {
+                let norm_p = prod_raw.map(normalize_runtime_id);
+                let want_rk = req_cwd.map(|d| canonical_repo_key(std::path::Path::new(d)));
+                g.values()
+                    .find(|s| {
+                        s.terminal.is_some()
+                            && (req_sid.map(|sid| s.session_id.as_deref() == Some(sid)).unwrap_or(false)
+                                || (norm_p.as_deref() == Some(s.runtime.as_str())
+                                    && want_rk.as_deref() == Some(s.repo_key.as_str())))
+                    })
+                    .and_then(|s| s.terminal.clone())
+            });
+            let op_args = op.and_then(|o| o.get("arguments"));
+            approvals.push(json!({
+                "kind": if req_kind == "question" { "question" } else { "attention" },
+                "id": id,
+                "title": req_item.get("title").and_then(Value::as_str).unwrap_or(if req_kind == "question" { "Agent question" } else { "Runtime request" }),
+                "subtitle": req_item.get("summary").and_then(Value::as_str).unwrap_or("Needs attention"),
+                "harness": prod_raw,
+                "agentLabel": prod_label,
+                "project": req_item.get("project").and_then(Value::as_str),
+                "branch": op_args.and_then(|a| a.get("branch")).and_then(Value::as_str),
+                "recentTools": op_args.and_then(|a| a.get("recentTools")).cloned(),
+                "options": op_args.and_then(|a| a.get("options")).cloned(),
+                "sessionId": req_sid,
+                "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
+                "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
+                "cwd": req_cwd,
+                "operationDigest": req_item.get("operationDigest").and_then(Value::as_str),
+                "reason": req_item.get("reason").and_then(Value::as_str),
+                "terminal": matched_term,
+                "targetSphere": Value::Null,
+                "createdAt": req_item.get("createdAt").and_then(Value::as_str),
+            }));
         }
     }
+    approvals.extend(snapshot.review_cards);
 
     let mut matched_conn_ids: HashSet<String> = HashSet::new();
     let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
@@ -886,6 +1064,7 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                 "catalogVersion": catalog.version,
             },
             "workspace": workspace,
+            "cloudSyncing": cloud_syncing,
             "cloudError": cloud_error,
             "deviceAuth": device_auth,
             "localAgents": local_agents_json,
@@ -1143,6 +1322,8 @@ fn poll_device_flow_until_done(
                     }
                 }
                 let _ = state.store.clear_cache();
+                invalidate_cloud_overview(&state, false);
+                trigger_cloud_overview_refresh(&state);
                 if let Ok(mut guard) = state.device_flow.lock() {
                     if let Some(f) = guard.as_mut() {
                         f.status = "approved".into();

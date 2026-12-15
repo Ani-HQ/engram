@@ -148,6 +148,7 @@ pub struct HubState {
     pub pending_drains: Mutex<HashMap<String, PendingHandoffDrain>>,
     pub pending_permissions: Mutex<HashMap<String, LocalPermissionTicket>>,
     pub pending_steers: Mutex<Vec<QueuedSteer>>,
+    pub cloud_overview: Mutex<crate::admin::CloudOverviewCache>,
 }
 
 impl HubState {
@@ -1493,6 +1494,9 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
             heartbeat_and_claim_remote_steers(&rc_state, ticks % 11 == 0);
         }
     });
+
+    // Warm cloud overview snapshot immediately on boot in the background
+    crate::admin::trigger_cloud_overview_refresh(&state);
 
     // Optional loopback-only TCP HTTP listener (requires local bearer except /health)
     if let Some(port) = state.http_port {

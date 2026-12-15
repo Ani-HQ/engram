@@ -1,19 +1,25 @@
 use crate::keychain::RootCredential;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-const CLOUD_TIMEOUT_SECS: u64 = 10;
+const CLOUD_CONNECT_TIMEOUT_SECS: u64 = 4;
+const CLOUD_TIMEOUT_SECS: u64 = 8;
 
 pub struct HttpJsonResponse {
     pub status: u16,
     pub body: Value,
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(CLOUD_TIMEOUT_SECS))
-        .redirects(0)
-        .build()
+fn agent() -> &'static ureq::Agent {
+    static CLOUD_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    CLOUD_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(CLOUD_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(CLOUD_TIMEOUT_SECS))
+            .redirects(0)
+            .build()
+    })
 }
 
 pub fn forward_mcp_jsonrpc(

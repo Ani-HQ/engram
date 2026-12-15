@@ -62,6 +62,7 @@ fn open_state(http_port: Option<u16>) -> Result<Arc<HubState>, String> {
         pending_drains: Mutex::new(HashMap::new()),
         pending_permissions: Mutex::new(HashMap::new()),
         pending_steers: Mutex::new(Vec::new()),
+        cloud_overview: Mutex::new(Default::default()),
     }))
 }
 

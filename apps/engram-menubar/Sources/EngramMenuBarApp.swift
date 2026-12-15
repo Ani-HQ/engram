@@ -6,6 +6,7 @@ struct AdminOverview: Decodable {
     let ok: Bool
     let daemon: DaemonInfo
     let workspace: WorkspaceInfo?
+    let cloudSyncing: Bool
     let cloudError: String?
     let deviceAuth: DeviceFlowInfo?
     let localAgents: [LocalAgentEntry]
@@ -23,7 +24,7 @@ struct AdminOverview: Decodable {
     let pendingDrains: [PendingDrainEntry]
 
     enum CodingKeys: String, CodingKey {
-        case ok, daemon, workspace, cloudError, deviceAuth
+        case ok, daemon, workspace, cloudSyncing, cloudError, deviceAuth
         case localAgents, cloudConnections, spheres, approvals
         case activeTasks, recentWorkspaces, terminals, preferredTerminal, autoCaptureCommits
         case remoteApprovalsEnabled, pairedRuntimesCount
@@ -35,6 +36,7 @@ struct AdminOverview: Decodable {
         ok = try c.decode(Bool.self, forKey: .ok)
         daemon = try c.decode(DaemonInfo.self, forKey: .daemon)
         workspace = try c.decodeIfPresent(WorkspaceInfo.self, forKey: .workspace)
+        cloudSyncing = try c.decodeIfPresent(Bool.self, forKey: .cloudSyncing) ?? false
         cloudError = try c.decodeIfPresent(String.self, forKey: .cloudError)
         deviceAuth = try c.decodeIfPresent(DeviceFlowInfo.self, forKey: .deviceAuth)
         localAgents = try c.decodeIfPresent([LocalAgentEntry].self, forKey: .localAgents) ?? []
@@ -478,6 +480,69 @@ private enum Brand {
     static let hairline = Color(red: 0.165, green: 0.192, blue: 0.184)    // #2A312F
 }
 
+enum HubBootPhase: Equatable {
+    case idle
+    case checking
+    case launching
+    case waitingForSocket(attempt: Int)
+    case loadingWorkspace
+    case failed(String)
+
+    var isActive: Bool {
+        switch self {
+        case .checking, .launching, .waitingForSocket, .loadingWorkspace:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+
+    var headline: String {
+        switch self {
+        case .idle:
+            return "Local hub is paused"
+        case .checking:
+            return "Checking local hub…"
+        case .launching:
+            return "Starting local hub…"
+        case .waitingForSocket:
+            return "Binding local socket…"
+        case .loadingWorkspace:
+            return "Loading agents & workspace…"
+        case .failed:
+            return "Couldn’t start local hub"
+        }
+    }
+
+    var stepIndex: Int {
+        switch self {
+        case .idle, .failed:
+            return -1
+        case .checking, .launching:
+            return 0
+        case .waitingForSocket:
+            return 1
+        case .loadingWorkspace:
+            return 2
+        }
+    }
+
+    var progress: Double {
+        switch self {
+        case .idle, .failed:
+            return 0.0
+        case .checking:
+            return 0.24
+        case .launching:
+            return 0.44
+        case .waitingForSocket(let attempt):
+            return min(0.82, 0.52 + Double(attempt) * 0.04)
+        case .loadingWorkspace:
+            return 0.94
+        }
+    }
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     @Published var overview: AdminOverview?
@@ -507,16 +572,20 @@ final class DaemonController: ObservableObject {
     @Published var sessionSteerNotes: [String: String] = [:]
     @Published var sessionSaveRules: Set<String> = []
     @Published var busySessionSteerId: String?
+    @Published var hubBootPhase: HubBootPhase = .idle
 
     private var daemonProcess: Process?
     private var spawnedDaemon: Bool = false
     private var pollTimer: Timer?
     private var tickCount: Int = 0
+    private var isRefreshingOverview: Bool = false
+    private var consecutiveOverviewFailures: Int = 0
+    private var bootGeneration: Int = 0
     private var seenLaunchedDrainIds = Set<String>()
     private let port: Int = 41937
 
     init() {
-        probeAndStartIfNeeded()
+        probeAndStartIfNeeded(userInitiated: false)
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.timerTick()
@@ -533,11 +602,16 @@ final class DaemonController: ObservableObject {
 
     private func timerTick() {
         tickCount += 1
+        if hubBootPhase.isActive || isRefreshingOverview {
+            return
+        }
         let pendingFlow = overview?.deviceAuth?.status == "pending"
         let draining = overview?.pendingDrains.contains {
             $0.status == "waiting_for_checkpoint" || $0.status == "launching"
         } ?? false
-        let hasLiveActivity = !(overview?.approvals.filter { $0.isRemoteControl }.isEmpty ?? true) || !(overview?.activeSessions.isEmpty ?? true)
+        let hasLiveActivity = !(overview?.approvals.filter { $0.isRemoteControl }.isEmpty ?? true)
+            || !(overview?.activeSessions.isEmpty ?? true)
+            || (overview?.cloudSyncing ?? false)
         if pendingFlow || draining || hasLiveActivity || tickCount % 2 == 0 {
             refreshOverview()
         }
@@ -568,31 +642,110 @@ final class DaemonController: ObservableObject {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    func probeAndStartIfNeeded() {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 1.0)
+    func cancelHubStartup() {
+        bootGeneration += 1
+        withAnimation(.easeOut(duration: 0.2)) {
+            hubBootPhase = .idle
+        }
+        lastMessage = "Local hub paused"
+    }
+
+    func probeAndStartIfNeeded(userInitiated: Bool = true) {
+        if hubBootPhase.isActive && !userInitiated { return }
+        bootGeneration += 1
+        let gen = bootGeneration
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            hubBootPhase = .checking
+        }
+        lastMessage = "Checking local hub…"
+
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else {
+            hubBootPhase = .failed("Invalid local hub URL.")
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 1.5)
         req.httpMethod = "GET"
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.bootGeneration == gen else { return }
                 let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data != nil
                 if ok {
-                    self.refreshOverview()
-                } else {
-                    self.startDaemonIfNeeded()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                        self.refreshOverview()
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        self.hubBootPhase = .loadingWorkspace
                     }
+                    self.lastMessage = "Loading agents & workspace…"
+                    self.refreshOverview(force: true, bootGen: gen)
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        self.hubBootPhase = .launching
+                    }
+                    self.lastMessage = "Starting local hub…"
+                    if let launchErr = self.startDaemonIfNeeded() {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            self.hubBootPhase = .failed(launchErr)
+                        }
+                        self.lastMessage = launchErr
+                        return
+                    }
+                    self.waitForDaemonReady(attempt: 1, generation: gen)
                 }
             }
         }.resume()
     }
 
-    func startDaemonIfNeeded() {
-        if let proc = daemonProcess, proc.isRunning { return }
-        guard let bin = locateBinary("engramd") else {
-            lastMessage = "engramd binary not found in bundle or ~/.local/bin"
+    private func waitForDaemonReady(attempt: Int, generation: Int) {
+        guard bootGeneration == generation else { return }
+        let maxAttempts = 24
+        if attempt > maxAttempts {
+            let reason = "Local hub didn’t respond on port \(port). Try again or check ~/.local/share/engram/engramd.log."
+            withAnimation(.easeOut(duration: 0.2)) {
+                hubBootPhase = .failed(reason)
+            }
+            lastMessage = "Startup timed out"
             return
+        }
+        if spawnedDaemon, let proc = daemonProcess, !proc.isRunning {
+            let status = proc.terminationStatus
+            let reason = "engramd exited early (code \(status)). Check ~/.local/share/engram/engramd.log."
+            withAnimation(.easeOut(duration: 0.2)) {
+                hubBootPhase = .failed(reason)
+            }
+            lastMessage = "Local hub exited"
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            hubBootPhase = .waitingForSocket(attempt: attempt)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.bootGeneration == generation else { return }
+            guard let url = URL(string: "http://127.0.0.1:\(self.port)/health") else { return }
+            var req = URLRequest(url: url, timeoutInterval: 1.0)
+            req.httpMethod = "GET"
+            URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+                Task { @MainActor in
+                    guard let self, self.bootGeneration == generation else { return }
+                    let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data != nil
+                    if ok && (self.hubToken()?.isEmpty == false) {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            self.hubBootPhase = .loadingWorkspace
+                        }
+                        self.lastMessage = "Loading agents & workspace…"
+                        self.refreshOverview(force: true, bootGen: generation)
+                    } else {
+                        self.waitForDaemonReady(attempt: attempt + 1, generation: generation)
+                    }
+                }
+            }.resume()
+        }
+    }
+
+    @discardableResult
+    func startDaemonIfNeeded() -> String? {
+        if let proc = daemonProcess, proc.isRunning { return nil }
+        guard let bin = locateBinary("engramd") else {
+            let msg = "engramd binary not found in bundle or ~/.local/bin."
+            lastMessage = msg
+            return msg
         }
         let proc = Process()
         proc.executableURL = bin
@@ -603,9 +756,12 @@ final class DaemonController: ObservableObject {
             try proc.run()
             daemonProcess = proc
             spawnedDaemon = true
-            lastMessage = "Starting local hub..."
+            lastMessage = "Starting local hub…"
+            return nil
         } catch {
-            lastMessage = "Could not start engramd: \(error.localizedDescription)"
+            let msg = "Could not start engramd: \(error.localizedDescription)"
+            lastMessage = msg
+            return msg
         }
     }
 
@@ -617,12 +773,15 @@ final class DaemonController: ObservableObject {
     ) {
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return }
         guard let token = hubToken(), !token.isEmpty else {
-            Task { @MainActor in
-                self.lastMessage = "Waiting for ~/.local/share/engram/hub.token"
-            }
+            let err = NSError(
+                domain: "computer.ani.engram.hub",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Waiting for ~/.local/share/engram/hub.token"]
+            )
+            completion(0, nil, err)
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: path.hasPrefix("/admin/handoffs/") ? 18.0 : 8.0)
+        var req = URLRequest(url: url, timeoutInterval: path.hasPrefix("/admin/handoffs/") ? 18.0 : 10.0)
         req.httpMethod = method
         req.setValue(token, forHTTPHeaderField: "X-Engram-Hub-Token")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -636,12 +795,21 @@ final class DaemonController: ObservableObject {
         }.resume()
     }
 
-    func refreshOverview() {
+    func refreshOverview(force: Bool = false, bootGen: Int? = nil) {
+        if isRefreshingOverview && !force { return }
+        isRefreshingOverview = true
         sendAdmin(method: "GET", path: "/admin/overview") { [weak self] code, data, error in
             Task { @MainActor in
                 guard let self else { return }
+                self.isRefreshingOverview = false
                 if code == 200, let data, let decoded = try? JSONDecoder().decode(AdminOverview.self, from: data) {
-                    self.overview = decoded
+                    self.consecutiveOverviewFailures = 0
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        self.overview = decoded
+                        if bootGen == nil || bootGen == self.bootGeneration {
+                            self.hubBootPhase = .idle
+                        }
+                    }
                     let currentIds = Set(decoded.approvals.map(\.id))
                     self.dismissedApprovalIds = self.dismissedApprovalIds.intersection(currentIds)
                     for d in decoded.pendingDrains where d.status == "launched" {
@@ -658,7 +826,10 @@ final class DaemonController: ObservableObject {
                     if let h = decoded.daemon.host, !h.isEmpty {
                         self.selectedHostPreset = h
                     }
-                    if decoded.daemon.companionLinked {
+                    if decoded.cloudSyncing {
+                        let wsName = decoded.workspace?.name ?? "Engram"
+                        self.lastMessage = "\(wsName) · Syncing…"
+                    } else if decoded.daemon.companionLinked {
                         let wsName = decoded.workspace?.name ?? "Engram Workspace"
                         self.lastMessage = "\(wsName) · Live"
                     } else if decoded.deviceAuth?.status == "pending" {
@@ -668,9 +839,20 @@ final class DaemonController: ObservableObject {
                     } else {
                         self.lastMessage = "Sign in to sync your workspace"
                     }
-                } else if let error {
-                    self.overview = nil
-                    self.lastMessage = "Hub offline: \(error.localizedDescription)"
+                } else {
+                    self.consecutiveOverviewFailures += 1
+                    let detail = error?.localizedDescription ?? (code > 0 ? "HTTP \(code)" : "Local hub unreachable")
+                    if let bootGen, bootGen == self.bootGeneration {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            self.hubBootPhase = .failed(detail)
+                        }
+                        self.lastMessage = "Startup failed: \(detail)"
+                    } else if self.overview == nil || self.consecutiveOverviewFailures >= 3 {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            self.overview = nil
+                        }
+                        self.lastMessage = "Hub offline: \(detail)"
+                    }
                 }
             }
         }
@@ -1316,12 +1498,15 @@ struct MenuBarPopoverView: View {
     @State private var showMemoryReview: Bool = false
 
     private var statusColor: Color {
+        if controller.hubBootPhase.isActive { return Brand.accent }
         guard let ov = controller.overview, ov.ok else { return Brand.warning }
         return ov.daemon.walFailed > 0 ? Brand.warning : Brand.accent
     }
 
     private var statusLabel: String {
+        if controller.hubBootPhase.isActive { return "Starting" }
         guard let ov = controller.overview, ov.ok else { return "Offline" }
+        if ov.cloudSyncing { return "Syncing" }
         return ov.daemon.walFailed > 0 ? "Sync warning" : "Online"
     }
 
@@ -1437,7 +1622,8 @@ struct MenuBarPopoverView: View {
                 LivePulseDot(
                     color: statusColor,
                     size: 6,
-                    active: controller.overview?.ok == true && (controller.overview?.daemon.walFailed ?? 0) == 0
+                    active: controller.hubBootPhase.isActive
+                        || (controller.overview?.ok == true && (controller.overview?.daemon.walFailed ?? 0) == 0)
                 )
                 Text(statusLabel)
                     .font(.system(size: 11, weight: .medium))
@@ -2812,18 +2998,11 @@ struct MenuBarPopoverView: View {
     }
 
     private var offlineSection: some View {
-        Button {
-            controller.probeAndStartIfNeeded()
-        } label: {
-            Label("Start Local Hub", systemImage: "play.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(Brand.accent)
-                .foregroundStyle(Brand.accentInk)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
+        HubStartupCard(
+            phase: controller.hubBootPhase,
+            onStart: { controller.probeAndStartIfNeeded(userInitiated: true) },
+            onCancel: { controller.cancelHubStartup() }
+        )
     }
 
     private var footerSection: some View {
@@ -3920,6 +4099,278 @@ private struct NativeMenuButton<Label: View>: View {
                 _ = menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             }
         }
+    }
+}
+
+private struct HubStartupCard: View {
+    let phase: HubBootPhase
+    let onStart: () -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var ringOneExpanded: Bool = false
+    @State private var ringTwoExpanded: Bool = false
+    @State private var coreGlow: Bool = false
+    @State private var spinnerAngle: Double = 0
+    @State private var shimmerShift: CGFloat = -0.5
+    @State private var buttonHovered: Bool = false
+
+    private let bootSteps: [String] = [
+        "Locate local hub daemon",
+        "Bind local socket & Keychain",
+        "Load agents & live sessions",
+    ]
+
+    private func startAnimationsIfNeeded() {
+        guard phase.isActive, !reduceMotion else {
+            stopAnimations()
+            return
+        }
+        ringOneExpanded = false
+        ringTwoExpanded = false
+        coreGlow = false
+        spinnerAngle = 0
+        shimmerShift = -0.5
+
+        withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+            ringOneExpanded = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            guard phase.isActive, !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+                ringTwoExpanded = true
+            }
+        }
+        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+            coreGlow = true
+        }
+        withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+            spinnerAngle = 360
+        }
+        withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+            shimmerShift = 1.4
+        }
+    }
+
+    private func stopAnimations() {
+        withAnimation(.easeOut(duration: 0.15)) {
+            ringOneExpanded = false
+            ringTwoExpanded = false
+            coreGlow = false
+            spinnerAngle = 0
+            shimmerShift = -0.5
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                if phase.isActive && !reduceMotion {
+                    Circle()
+                        .stroke(Brand.accent.opacity(ringOneExpanded ? 0.0 : 0.45), lineWidth: 1.4)
+                        .frame(width: 44, height: 44)
+                        .scaleEffect(ringOneExpanded ? 2.15 : 1.0)
+                    Circle()
+                        .stroke(Brand.accent.opacity(ringTwoExpanded ? 0.0 : 0.34), lineWidth: 1.2)
+                        .frame(width: 44, height: 44)
+                        .scaleEffect(ringTwoExpanded ? 2.15 : 1.0)
+                }
+
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(iconBgColor)
+                    .frame(width: 48, height: 48)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(iconBorderColor, lineWidth: 1)
+                    )
+                    .shadow(color: phase.isActive ? Brand.accent.opacity(coreGlow ? 0.32 : 0.10) : .clear, radius: 12)
+                    .scaleEffect(phase.isActive && coreGlow ? 1.04 : 1.0)
+
+                Image(systemName: iconName)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(iconTint)
+            }
+            .frame(height: 82)
+
+            VStack(spacing: 5) {
+                Text(phase.headline)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Brand.ink)
+                    .multilineTextAlignment(.center)
+
+                if case .failed(let reason) = phase {
+                    Text(reason)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Brand.warning)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if phase.isActive {
+                    HStack(spacing: 6) {
+                        LiveWaveformBars(color: Brand.accent, height: 9)
+                        Text("Keeping hooks & remote approvals ready")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.muted)
+                    }
+                } else {
+                    Text("Starts 2–5ms local hooks, encrypted Keychain sync, and live agent detection on this Mac.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Brand.muted)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            if phase.isActive {
+                GeometryReader { geo in
+                    let fillWidth = max(14, geo.size.width * CGFloat(phase.progress))
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Brand.canvas)
+                            .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Brand.accent.opacity(0.75), Brand.accent],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: fillWidth)
+                            .overlay(
+                                GeometryReader { barGeo in
+                                    if !reduceMotion {
+                                        LinearGradient(
+                                            colors: [.clear, Color.white.opacity(0.35), .clear],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                        .frame(width: max(28, barGeo.size.width * 0.45))
+                                        .offset(x: barGeo.size.width * shimmerShift)
+                                    }
+                                }
+                                .clipped()
+                            )
+                            .clipShape(Capsule())
+                            .animation(.spring(response: 0.42, dampingFraction: 0.85), value: phase.progress)
+                    }
+                }
+                .frame(height: 6)
+                .padding(.horizontal, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(bootSteps.enumerated()), id: \.offset) { idx, label in
+                        let isDone = idx < phase.stepIndex
+                        let isCurrent = idx == phase.stepIndex
+                        HStack(spacing: 9) {
+                            ZStack {
+                                if isDone {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(Brand.accent)
+                                        .transition(.scale.combined(with: .opacity))
+                                } else if isCurrent {
+                                    Circle()
+                                        .stroke(Brand.accent.opacity(0.22), lineWidth: 1.6)
+                                        .frame(width: 12, height: 12)
+                                    Circle()
+                                        .trim(from: 0, to: 0.34)
+                                        .stroke(Brand.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                                        .frame(width: 12, height: 12)
+                                        .rotationEffect(.degrees(spinnerAngle))
+                                } else {
+                                    Circle()
+                                        .stroke(Brand.hairline, lineWidth: 1.4)
+                                        .frame(width: 10, height: 10)
+                                }
+                            }
+                            .frame(width: 14, height: 14)
+
+                            Text(label)
+                                .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                                .foregroundStyle(isDone || isCurrent ? Brand.ink : Brand.muted.opacity(0.72))
+
+                            Spacer()
+
+                            if isDone {
+                                Text("Done")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Brand.accent)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(Brand.canvas.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Button(action: onCancel) {
+                    Text("Cancel")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Brand.muted)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button(action: onStart) {
+                    HStack(spacing: 6) {
+                        Image(systemName: isFailed ? "arrow.clockwise" : "play.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(isFailed ? "Retry Local Hub" : "Start Local Hub")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(buttonHovered ? Brand.accent.opacity(0.92) : Brand.accent)
+                    .foregroundStyle(Brand.accentInk)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .scaleEffect(buttonHovered ? 1.008 : 1.0)
+                    .animation(.easeOut(duration: 0.14), value: buttonHovered)
+                }
+                .buttonStyle(.plain)
+                .onHover { buttonHovered = $0 }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+        .background(Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(phase.isActive ? Brand.accent.opacity(0.28) : Brand.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onAppear { startAnimationsIfNeeded() }
+        .onChange(of: phase.isActive) { _, _ in startAnimationsIfNeeded() }
+        .onDisappear { stopAnimations() }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    private var iconName: String {
+        if isFailed { return "exclamationmark.triangle.fill" }
+        return "waveform.path.ecg"
+    }
+
+    private var iconTint: Color {
+        if isFailed { return Brand.warning }
+        return phase.isActive ? Brand.accent : Brand.muted
+    }
+
+    private var iconBgColor: Color {
+        if isFailed { return Brand.warning.opacity(0.14) }
+        return phase.isActive ? Brand.accent.opacity(0.16) : Brand.canvas
+    }
+
+    private var iconBorderColor: Color {
+        if isFailed { return Brand.warning.opacity(0.36) }
+        return phase.isActive ? Brand.accent.opacity(0.45) : Brand.hairline
     }
 }
 
