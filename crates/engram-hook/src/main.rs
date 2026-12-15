@@ -1,7 +1,9 @@
 use engram_core::{git_verify::inspect_git_fast, redact::redact_secrets};
 use serde_json::{json, Value};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -333,6 +335,312 @@ fn extract_cwd(parsed: &Value) -> Option<PathBuf> {
     std::env::current_dir().ok()
 }
 
+fn clean_env_val(key: &str, max_len: usize) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= max_len
+                && !s.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+        })
+}
+
+fn validate_warp_focus_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("warp://session/") {
+        if !rest.is_empty()
+            && rest.len() <= 96
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn find_ancestor_tty() -> Option<String> {
+    let mut pid = std::process::id();
+    for _ in 0..8 {
+        let out = Command::new("ps")
+            .args(["-o", "ppid=,tty=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            break;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let mut parts = line.split_whitespace();
+        let ppid: u32 = parts.next()?.parse().ok()?;
+        let tty = parts.next().unwrap_or("");
+        if !tty.is_empty() && tty != "??" && tty != "?" {
+            let full = if tty.starts_with("/dev/") {
+                tty.to_string()
+            } else {
+                format!("/dev/{tty}")
+            };
+            return Some(full);
+        }
+        if ppid <= 1 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    None
+}
+
+fn capture_terminal_context() -> Option<Value> {
+    let focus_url = clean_env_val("WARP_FOCUS_URL", 160)
+        .and_then(|v| validate_warp_focus_url(&v))
+        .or_else(|| {
+            clean_env_val("WARP_TERMINAL_SESSION_UUID", 96)
+                .map(|uuid| format!("warp://session/{uuid}"))
+                .and_then(|u| validate_warp_focus_url(&u))
+        });
+    let term_program = clean_env_val("TERM_PROGRAM", 80).or_else(|| {
+        if focus_url.is_some() {
+            Some("WarpTerminal".to_string())
+        } else if clean_env_val("GHOSTTY_RESOURCES_DIR", 200).is_some() {
+            Some("ghostty".to_string())
+        } else if clean_env_val("ITERM_SESSION_ID", 120).is_some() {
+            Some("iTerm.app".to_string())
+        } else if clean_env_val("KITTY_WINDOW_ID", 64).is_some() {
+            Some("kitty".to_string())
+        } else if clean_env_val("WEZTERM_PANE", 64).is_some() {
+            Some("WezTerm".to_string())
+        } else {
+            None
+        }
+    });
+    let term_session_id = clean_env_val("WARP_TERMINAL_SESSION_UUID", 120)
+        .or_else(|| clean_env_val("ITERM_SESSION_ID", 120))
+        .or_else(|| clean_env_val("TERM_SESSION_ID", 120))
+        .or_else(|| clean_env_val("WEZTERM_PANE", 64))
+        .or_else(|| clean_env_val("KITTY_WINDOW_ID", 64));
+    let tmux_pane = clean_env_val("TMUX_PANE", 64);
+    let tty = find_ancestor_tty();
+
+    if focus_url.is_none()
+        && term_program.is_none()
+        && term_session_id.is_none()
+        && tmux_pane.is_none()
+        && tty.is_none()
+    {
+        return None;
+    }
+
+    let mut obj = serde_json::Map::new();
+    if let Some(u) = focus_url {
+        obj.insert("focusUrl".into(), Value::String(u));
+    }
+    if let Some(tp) = term_program {
+        obj.insert("termProgram".into(), Value::String(tp));
+    }
+    if let Some(sid) = term_session_id {
+        obj.insert("termSessionId".into(), Value::String(sid));
+    }
+    if let Some(pane) = tmux_pane {
+        obj.insert("tmuxPane".into(), Value::String(pane));
+    }
+    if let Some(t) = tty {
+        obj.insert("tty".into(), Value::String(t));
+    }
+    Some(Value::Object(obj))
+}
+
+#[derive(Default)]
+struct TranscriptTailExtract {
+    last_message: Option<String>,
+    question_header: Option<String>,
+    question_options: Vec<String>,
+    recent_tools: Vec<String>,
+    context_note: Option<String>,
+}
+
+fn is_allowed_transcript_path(p: &Path) -> bool {
+    let ext_ok = p.extension().and_then(|e| e.to_str()) == Some("jsonl");
+    if !ext_ok || !p.is_file() {
+        return false;
+    }
+    let s = p.to_string_lossy();
+    s.contains("/.claude/") || s.contains("/.codex/") || s.contains("/.gemini/")
+}
+
+fn extract_transcript_tail_context(path_str: &str) -> TranscriptTailExtract {
+    let mut out = TranscriptTailExtract::default();
+    let p = Path::new(path_str);
+    if !is_allowed_transcript_path(p) {
+        return out;
+    }
+    let Ok(mut file) = File::open(p) else {
+        return out;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return out;
+    }
+    const TAIL_BYTES: u64 = 65_536;
+    if len > TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return out;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if len > TAIL_BYTES && !lines.is_empty() {
+        lines.remove(0); // drop potentially split first line
+    }
+
+    let mut recent_tools: Vec<String> = Vec::new();
+    let mut prior_text_snippet: Option<String> = None;
+
+    for raw in lines.into_iter().rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        // 1. Claude Code JSONL (`type == "assistant"`)
+        if obj.get("type").and_then(Value::as_str) == Some("assistant") {
+            if let Some(content) = obj
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                let mut text_parts: Vec<String> = Vec::new();
+                for blk in content {
+                    let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "tool_use" {
+                        if let Some(name) = blk.get("name").and_then(Value::as_str) {
+                            if name == "AskUserQuestion" && out.last_message.is_none() {
+                                if let Some(qs) = blk
+                                    .get("input")
+                                    .and_then(|i| i.get("questions"))
+                                    .and_then(Value::as_array)
+                                {
+                                    if let Some(first) = qs.first() {
+                                        if let Some(h) = first.get("header").and_then(Value::as_str) {
+                                            out.question_header = Some(redact_secrets(h.trim()));
+                                        }
+                                        if let Some(q) = first.get("question").and_then(Value::as_str) {
+                                            out.last_message = Some(redact_secrets(q.trim()));
+                                        }
+                                        if let Some(opts) = first.get("options").and_then(Value::as_array) {
+                                            for o in opts.iter().take(6) {
+                                                if let Some(lbl) = o.get("label").and_then(Value::as_str) {
+                                                    out.question_options.push(redact_secrets(lbl.trim()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if recent_tools.len() < 4 && !recent_tools.iter().any(|t| t == name) {
+                                recent_tools.push(name.to_string());
+                            }
+                        }
+                    } else if btype == "text" {
+                        if let Some(t) = blk.get("text").and_then(Value::as_str) {
+                            let tr = t.trim();
+                            if !tr.is_empty() {
+                                text_parts.push(tr.to_string());
+                            }
+                        }
+                    }
+                }
+                if !text_parts.is_empty() {
+                    let joined = text_parts.join("\n");
+                    if out.last_message.is_none() {
+                        let chars: Vec<char> = joined.chars().collect();
+                        let tail: String = if chars.len() > 1400 {
+                            chars[chars.len() - 1400..].iter().collect()
+                        } else {
+                            joined
+                        };
+                        out.last_message = Some(redact_secrets(&tail));
+                    } else if prior_text_snippet.is_none() {
+                        let first_line = joined
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty() && !l.starts_with("```"))
+                            .unwrap_or("");
+                        if !first_line.is_empty() {
+                            prior_text_snippet = Some(redact_secrets(
+                                &first_line.chars().take(240).collect::<String>(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if out.last_message.is_some() && recent_tools.len() >= 2 {
+                break;
+            }
+            continue;
+        }
+
+        // 2. Codex JSONL (`event_msg` `task_complete` or `response_item` assistant `message`)
+        if obj.get("type").and_then(Value::as_str) == Some("event_msg") {
+            if let Some(pl) = obj.get("payload") {
+                if pl.get("type").and_then(Value::as_str) == Some("task_complete")
+                    && out.last_message.is_none()
+                {
+                    if let Some(msg) = pl
+                        .get("last_agent_message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let chars: Vec<char> = msg.chars().collect();
+                        let tail: String = if chars.len() > 1400 {
+                            chars[chars.len() - 1400..].iter().collect()
+                        } else {
+                            msg.to_string()
+                        };
+                        out.last_message = Some(redact_secrets(&tail));
+                    }
+                }
+            }
+        } else if obj.get("type").and_then(Value::as_str) == Some("response_item") {
+            if let Some(pl) = obj.get("payload") {
+                if pl.get("type").and_then(Value::as_str) == Some("message")
+                    && pl.get("role").and_then(Value::as_str) == Some("assistant")
+                    && out.last_message.is_none()
+                {
+                    if let Some(content) = pl.get("content").and_then(Value::as_array) {
+                        let parts: Vec<&str> = content
+                            .iter()
+                            .filter_map(|c| c.get("text").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !parts.is_empty() {
+                            let joined = parts.join("\n");
+                            let chars: Vec<char> = joined.chars().collect();
+                            let tail: String = if chars.len() > 1400 {
+                                chars[chars.len() - 1400..].iter().collect()
+                            } else {
+                                joined
+                            };
+                            out.last_message = Some(redact_secrets(&tail));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    recent_tools.reverse();
+    out.recent_tools = recent_tools;
+    out.context_note = prior_text_snippet;
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") {
@@ -354,9 +662,10 @@ fn main() {
 
     let cwd = extract_cwd(&parsed);
     let sock = socket_path();
+    let terminal = capture_terminal_context();
 
     if is_permission_event(event) {
-        let perm_payload = json!({
+        let mut perm_payload = json!({
             "runtime": runtime,
             "event": event,
             "session_id": extract_session_id(&parsed),
@@ -366,6 +675,9 @@ fn main() {
             "command": parsed.get("command").and_then(Value::as_str),
             "cwd": cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
         });
+        if let (Some(obj), Some(term)) = (perm_payload.as_object_mut(), terminal) {
+            obj.insert("terminal".into(), term);
+        }
         let resp = if sock.exists() {
             post_to_daemon(&sock, "/hook/permission", &perm_payload, SOCKET_TIMEOUT_PERMISSION_MS)
         } else {
@@ -417,7 +729,7 @@ fn main() {
     } else {
         None
     };
-    let last_assistant_message = if matches!(event, "Stop" | "stop" | "AfterAgent") {
+    let mut last_assistant_message = if matches!(event, "Stop" | "stop" | "AfterAgent" | "Notification") {
         parsed
             .get("last_assistant_message")
             .or_else(|| parsed.get("lastAssistantMessage"))
@@ -438,6 +750,29 @@ fn main() {
         None
     };
 
+    let mut question_header: Option<String> = None;
+    let mut question_options: Vec<String> = Vec::new();
+    let mut recent_tools: Vec<String> = Vec::new();
+    let mut context_note: Option<String> = None;
+
+    if matches!(event, "Notification" | "Stop" | "stop" | "AfterAgent") && last_assistant_message.is_none() {
+        if let Some(tp) = parsed
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tail_ctx = extract_transcript_tail_context(tp);
+            if tail_ctx.last_message.is_some() {
+                last_assistant_message = tail_ctx.last_message;
+            }
+            question_header = tail_ctx.question_header;
+            question_options = tail_ctx.question_options;
+            recent_tools = tail_ctx.recent_tools;
+            context_note = tail_ctx.context_note;
+        }
+    }
+
     let mut daemon_payload = json!({
         "runtime": runtime,
         "event": event,
@@ -449,6 +784,9 @@ fn main() {
         "git": git,
     });
     if let Some(obj) = daemon_payload.as_object_mut() {
+        if let Some(term) = terminal {
+            obj.insert("terminal".into(), term);
+        }
         if let Some(nt) = notification_type {
             obj.insert("notification_type".into(), Value::String(nt));
         }
@@ -460,6 +798,24 @@ fn main() {
         }
         if let Some(lam) = last_assistant_message {
             obj.insert("last_assistant_message".into(), Value::String(lam));
+        }
+        if let Some(qh) = question_header {
+            obj.insert("question_header".into(), Value::String(qh));
+        }
+        if !question_options.is_empty() {
+            obj.insert(
+                "question_options".into(),
+                Value::Array(question_options.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !recent_tools.is_empty() {
+            obj.insert(
+                "recent_tools".into(),
+                Value::Array(recent_tools.into_iter().map(Value::String).collect()),
+            );
+        }
+        if let Some(cn) = context_note {
+            obj.insert("context_note".into(), Value::String(cn));
         }
     }
 

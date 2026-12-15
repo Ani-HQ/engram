@@ -146,6 +146,24 @@ struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
     let activeAgent: String?
 }
 
+struct TerminalFocusInfo: Decodable, Equatable {
+    let focusUrl: String?
+    let termProgram: String?
+    let termSessionId: String?
+    let tmuxPane: String?
+    let tty: String?
+
+    var asDictionary: [String: Any] {
+        var out: [String: Any] = [:]
+        if let v = focusUrl, !v.isEmpty { out["focusUrl"] = v }
+        if let v = termProgram, !v.isEmpty { out["termProgram"] = v }
+        if let v = termSessionId, !v.isEmpty { out["termSessionId"] = v }
+        if let v = tmuxPane, !v.isEmpty { out["tmuxPane"] = v }
+        if let v = tty, !v.isEmpty { out["tty"] = v }
+        return out
+    }
+}
+
 struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     var id: String { "\(repoKey):\(runtime)" }
     let repoKey: String
@@ -156,6 +174,7 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     let lastEvent: String
     let lastSeenMs: Int64
     let recentTools: [String]
+    let terminal: TerminalFocusInfo?
 
     var repoName: String {
         let name = URL(fileURLWithPath: cwd).lastPathComponent
@@ -273,6 +292,8 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     let command: String?
     let cwd: String?
     let operationDigest: String?
+    let reason: String?
+    let terminal: TerminalFocusInfo?
     let createdAt: String?
 
     var isPermission: Bool {
@@ -320,6 +341,8 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case command
         case cwd
         case operationDigest
+        case reason
+        case terminal
         case createdAt
     }
 }
@@ -782,6 +805,38 @@ final class DaemonController: ObservableObject {
                     self.lastMessage = "Could not queue steering note"
                 }
                 self.refreshOverview()
+            }
+        }
+    }
+
+    func focusAgent(
+        harness: String?,
+        cwd: String?,
+        project: String?,
+        sessionId: String?,
+        requestId: String?,
+        terminal: TerminalFocusInfo?,
+        label: String? = nil
+    ) {
+        var payload: [String: Any] = [:]
+        if let h = harness, !h.isEmpty { payload["harness"] = h }
+        if let c = cwd, !c.isEmpty { payload["cwd"] = c }
+        if let p = project, !p.isEmpty { payload["project"] = p }
+        if let sid = sessionId, !sid.isEmpty { payload["sessionId"] = sid }
+        if let rid = requestId, !rid.isEmpty { payload["id"] = rid }
+        if let term = terminal {
+            let dict = term.asDictionary
+            if !dict.isEmpty { payload["terminal"] = dict }
+        }
+        sendAdmin(method: "POST", path: "/admin/focus-agent", body: payload) { [weak self] code, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if code < 300 {
+                    let who = label ?? harness ?? "agent"
+                    self.lastMessage = "Focused \(who)"
+                } else {
+                    self.lastMessage = "Could not focus window"
+                }
             }
         }
     }
@@ -1431,6 +1486,13 @@ struct MenuBarPopoverView: View {
                             .background(Brand.canvas)
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        if item.isQuestion, let reason = item.reason, !reason.isEmpty {
+                            Text(reason)
+                                .font(.system(size: 10))
+                                .foregroundStyle(Brand.muted)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     } else {
                         Text(item.title)
                             .font(.system(size: 12, weight: .semibold))
@@ -1493,17 +1555,46 @@ struct MenuBarPopoverView: View {
                                 .foregroundStyle(Brand.accentInk)
                                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             } else {
-                                Button("Open Attention") {
-                                    controller.openConsole(hash: "inbox")
+                                Button {
+                                    controller.focusAgent(
+                                        harness: item.harness,
+                                        cwd: item.cwd,
+                                        project: item.project,
+                                        sessionId: item.sessionId,
+                                        requestId: item.rawId,
+                                        terminal: item.terminal,
+                                        label: item.agentLabel
+                                    )
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.up.forward.app")
+                                            .font(.system(size: 9, weight: .semibold))
+                                        Text("Go to \(item.agentLabel ?? "Agent")")
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Brand.accent)
+                                    .foregroundStyle(Brand.accentInk)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Brand.accent)
-                                .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .help("Jump straight to this agent’s terminal tab or window")
                             }
+
+                            Button("More info") {
+                                let hash = item.rawId.hasPrefix("ear_") ? "inbox?request=\(item.rawId)" : "inbox"
+                                controller.openConsole(hash: hash)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .help("Open full question details in the Engram web app")
 
                             Button {
                                 withAnimation(.easeOut(duration: 0.14)) {
@@ -1521,7 +1612,7 @@ struct MenuBarPopoverView: View {
                                         .font(.system(size: 10, weight: .medium))
                                 }
                                 .foregroundStyle(steerOpen ? Brand.accent : Brand.muted)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
                                 .background(Brand.raised)
                                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
@@ -1529,17 +1620,19 @@ struct MenuBarPopoverView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Button("Dismiss") {
+                            Button {
                                 controller.resolveApproval(item, decision: "dismiss")
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Brand.muted)
+                                    .frame(width: 22, height: 22)
+                                    .background(Brand.raised)
+                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .help("Dismiss this question alert")
                         } else {
                             Button(hasSteer ? "Approve + Note" : "Approve") {
                                 controller.resolveApproval(item, decision: "approve")
@@ -1587,6 +1680,28 @@ struct MenuBarPopoverView: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
+
+                                Button {
+                                    controller.focusAgent(
+                                        harness: item.harness,
+                                        cwd: item.cwd,
+                                        project: item.project,
+                                        sessionId: item.sessionId,
+                                        requestId: item.rawId,
+                                        terminal: item.terminal,
+                                        label: item.agentLabel
+                                    )
+                                } label: {
+                                    Image(systemName: "arrow.up.forward.app")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(Brand.muted)
+                                        .frame(width: 22, height: 22)
+                                        .background(Brand.raised)
+                                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Jump to \(item.agentLabel ?? "agent") window or terminal tab")
                             }
                         }
 
@@ -1776,22 +1891,39 @@ struct MenuBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(Brand.accent)
-                            .frame(width: 6, height: 6)
-                        Text(session.label)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
-                        Text("· \(session.repoName)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Brand.muted)
-                            .lineLimit(1)
-                        if let lastTool = session.recentTools.last, !lastTool.isEmpty {
-                            Text("· \(lastTool)")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.muted)
-                                .lineLimit(1)
+                        Button {
+                            controller.focusAgent(
+                                harness: session.runtime,
+                                cwd: session.cwd,
+                                project: session.repoName,
+                                sessionId: session.sessionId,
+                                requestId: nil,
+                                terminal: session.terminal,
+                                label: session.label
+                            )
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Brand.accent)
+                                    .frame(width: 6, height: 6)
+                                Text(session.label)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Brand.ink)
+                                Text("· \(session.repoName)")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                                    .lineLimit(1)
+                                if let lastTool = session.recentTools.last, !lastTool.isEmpty {
+                                    Text("· \(lastTool)")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Brand.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .help("Jump to \(session.label) (\(session.repoName))")
                         Spacer()
                         Button {
                             withAnimation(.easeOut(duration: 0.14)) {

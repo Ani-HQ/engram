@@ -1215,11 +1215,11 @@ html[data-design-system] .ds-slide-host[data-slide='underline'] > .ds-tab { bord
 /* Segmented control: a few aria-pressed buttons in one hairline frame. Pair
    with slidingIndicator(group) so the pressed fill glides; without it the
    pressed button keeps its own fill. */
-.ds-segmented { display: inline-flex; flex-wrap: nowrap; gap: 0; padding: 2px; background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-control); }
-html[data-design-system] .ds-segmented > button { min-height: 28px; padding: 0 10px; color: var(--ds-muted); background: transparent; border: 0; border-radius: 4px; box-shadow: none; font-size: var(--ds-text-sm); white-space: nowrap; }
-html[data-design-system] .ds-segmented > button[aria-pressed='true'] { color: var(--ds-ink); background: var(--ds-paper); font-weight: 500; box-shadow: 0 0 0 1px var(--ds-hairline-strong); }
+.ds-segmented { display: inline-flex; flex-wrap: nowrap; gap: 2px; padding: 3px; background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-control); }
+html[data-design-system] .ds-segmented > button { min-height: 28px; padding: 0 11px; color: var(--ds-muted); background: transparent; border: 0; border-radius: 5px; box-shadow: none; font-size: var(--ds-text-sm); white-space: nowrap; }
+html[data-design-system] .ds-segmented > button[aria-pressed='true'] { color: var(--ds-ink); background: color-mix(in srgb, var(--ds-ink) 14%, var(--ds-surface)); font-weight: 500; box-shadow: none; }
 html[data-design-system] .ds-segmented.ds-slide-host > button[aria-pressed='true'] { background: transparent; box-shadow: none; }
-.ds-segmented > .ds-slide-indicator { background: var(--ds-paper); border-radius: 4px; box-shadow: 0 0 0 1px var(--ds-hairline-strong); }
+.ds-segmented > .ds-slide-indicator { background: color-mix(in srgb, var(--ds-ink) 14%, var(--ds-surface)); border-radius: 5px; box-shadow: none; }
 html[data-design-system] .ds-segmented > button:focus-visible { outline: 2px solid var(--ds-accent); outline-offset: 1px; }
 @media (pointer: coarse), (max-width: 600px) {
   html[data-design-system] .ds-segmented > button { min-height: var(--ds-button-height); min-width: var(--ds-button-height); }

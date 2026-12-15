@@ -2,7 +2,7 @@ use crate::admin::encode_uri_component;
 use crate::catalog::find_binary;
 use crate::cloud::{console_request, post_public_json, runtime_request};
 use crate::handoff::{canonical_repo_key, normalize_runtime_id, runtime_display_label};
-use crate::hub::HubState;
+use crate::hub::{parse_terminal_focus, HubState, TerminalFocusContext};
 use crate::keychain::{RootCredential, RuntimeApprovalCredential};
 use crate::store::now_ms;
 use engram_core::{
@@ -61,6 +61,18 @@ pub struct LocalPermissionTicket {
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub decided_at_ms: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub terminal: Option<TerminalFocusContext>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuestionAlertContext {
+    pub reason: Option<String>,
+    pub branch: Option<String>,
+    pub recent_tools: Vec<String>,
+    pub terminal: Option<TerminalFocusContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1017,6 +1029,8 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             "cwd": t.cwd,
             "operationDigest": t.operation_digest,
             "targetSphere": Value::Null,
+            "reason": t.reason,
+            "terminal": t.terminal,
             "createdAt": format_utc_iso_ms(t.created_at_ms),
         }));
     }
@@ -1559,6 +1573,41 @@ pub fn extract_direct_question_from_stop(last_msg: &str) -> Option<String> {
     }
 }
 
+/// Extracts a concise closing summary (last 1–3 non-code lines) when an agent triggers an
+/// idle/input Notification without a literal `?`, so alerts show what the agent actually said
+/// instead of boilerplate like "Claude is waiting for your input".
+pub fn extract_closing_summary_from_assistant(last_msg: &str) -> Option<String> {
+    if last_msg.trim().is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw_line in last_msg.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().all(|c| matches!(c, '-' | '=' | '|' | ':' | ' ')) {
+            continue;
+        }
+        lines.push(trimmed.to_string());
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let take_start = lines.len().saturating_sub(3);
+    let combined = sanitize_question_text(&lines[take_start..].join("\n"), 480);
+    if combined.chars().filter(|c| c.is_alphanumeric()).count() < 8 {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
 pub fn publish_native_question_alert(
     state: Option<&Arc<HubState>>,
     state_ref: &HubState,
@@ -1571,6 +1620,7 @@ pub fn publish_native_question_alert(
     raw_title: &str,
     raw_question: &str,
     options: Vec<String>,
+    extra: QuestionAlertContext,
     device_name: &str,
 ) -> Option<String> {
     let raw_trimmed = raw_question.trim();
@@ -1657,6 +1707,31 @@ pub fn publish_native_question_alert(
             Value::Array(safe_options.into_iter().map(Value::String).collect()),
         );
     }
+    if let Some(ref br) = extra.branch {
+        let clean_br = sanitize_question_text(br, 120);
+        if !clean_br.is_empty() && !scope_contains_secrets(&clean_br) {
+            arg_obj.insert("branch".into(), Value::String(clean_br));
+        }
+    }
+    if !extra.recent_tools.is_empty() {
+        let safe_tools: Vec<Value> = extra
+            .recent_tools
+            .iter()
+            .map(|t| sanitize_question_text(t, 48))
+            .filter(|t| !t.is_empty() && !scope_contains_secrets(t))
+            .take(5)
+            .map(Value::String)
+            .collect();
+        if !safe_tools.is_empty() {
+            arg_obj.insert("recentTools".into(), Value::Array(safe_tools));
+        }
+    }
+    let safe_reason = extra
+        .reason
+        .as_deref()
+        .filter(|r| !scope_contains_secrets(r))
+        .map(|r| sanitize_question_text(r, 900))
+        .filter(|r| !r.is_empty());
     op_map.insert("arguments".into(), Value::Object(arg_obj));
     let operation = Value::Object(op_map);
     if value_has_control_chars(&operation, 0) {
@@ -1744,6 +1819,8 @@ pub fn publish_native_question_alert(
             created_at_ms: now,
             expires_at_ms: now + QUESTION_TTL_MS,
             decided_at_ms: None,
+            reason: safe_reason.clone(),
+            terminal: extra.terminal.clone(),
         };
         guard.insert(local_id.clone(), ticket);
     }
@@ -1761,6 +1838,7 @@ pub fn publish_native_question_alert(
         let nat_owned = native_request_id;
         let sid_owned = sid;
         let dig_owned = operation_digest;
+        let reason_owned = safe_reason;
         thread::spawn(move || {
             if !remote_approvals_enabled(&arc_state) {
                 return;
@@ -1835,6 +1913,9 @@ pub fn publish_native_question_alert(
             });
             if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
                 obj.insert("project".into(), Value::String(p.clone()));
+            }
+            if let (Some(obj), Some(r)) = (pub_body.as_object_mut(), &reason_owned) {
+                obj.insert("reason".into(), Value::String(r.clone()));
             }
             if let Ok(pub_resp) = runtime_request(
                 &cred.host,
@@ -2004,11 +2085,19 @@ pub fn handle_permission_hook_with_probe(
             }
         });
 
+    let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
+
     if tool_name == "AskUserQuestion" {
         let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let sid = payload.get("session_id").and_then(Value::as_str);
         let (q_title, q_summary, q_opts) = extract_ask_user_question_text(&tool_input);
+        let git_branch = cwd
+            .and_then(|d| inspect_git_fast(Path::new(d)))
+            .and_then(|g| g.branch);
+        let reason = git_branch
+            .as_ref()
+            .map(|b| format!("Asked via AskUserQuestion on branch {b}"));
         publish_native_question_alert(
             Some(state),
             state,
@@ -2021,6 +2110,12 @@ pub fn handle_permission_hook_with_probe(
             &q_title,
             &q_summary,
             q_opts,
+            QuestionAlertContext {
+                reason,
+                branch: git_branch,
+                recent_tools: Vec::new(),
+                terminal: terminal_ctx,
+            },
             device_name,
         );
         return (200, json!({ "decision": "passthrough" }));
@@ -2037,6 +2132,9 @@ pub fn handle_permission_hook_with_probe(
             .filter(|s| !s.is_empty())
             .map(|heading| format!("Plan ready for review: {heading}"))
             .unwrap_or_else(|| "Waiting for you to review and approve the proposed plan.".to_string());
+        let git_branch = cwd
+            .and_then(|d| inspect_git_fast(Path::new(d)))
+            .and_then(|g| g.branch);
         publish_native_question_alert(
             Some(state),
             state,
@@ -2049,6 +2147,14 @@ pub fn handle_permission_hook_with_probe(
             "Plan ready for review",
             &plan_summary,
             vec!["Approve plan".into(), "Revise plan".into()],
+            QuestionAlertContext {
+                reason: git_branch
+                    .as_ref()
+                    .map(|b| format!("Plan review requested on branch {b}")),
+                branch: git_branch,
+                recent_tools: Vec::new(),
+                terminal: terminal_ctx,
+            },
             device_name,
         );
         return (200, json!({ "decision": "passthrough" }));
@@ -2194,6 +2300,8 @@ pub fn handle_permission_hook_with_probe(
         created_at_ms: now,
         expires_at_ms: now + PERMISSION_WAIT_MS,
         decided_at_ms: None,
+        reason: None,
+        terminal: terminal_ctx,
     };
 
     // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!),
@@ -2891,6 +2999,8 @@ mod tests {
             created_at_ms: now - 90_000,
             expires_at_ms: now - 5_000,
             decided_at_ms: None,
+            reason: None,
+            terminal: None,
         };
 
         // 1. Post-window ticket transitions to answered_elsewhere when user resolves in terminal (`PostToolUse` / `PostToolUseFailure` / `Stop`).
@@ -3049,6 +3159,7 @@ mod tests {
             "Claude Code",
             "Claude is waiting for your input",
             Vec::new(),
+            QuestionAlertContext::default(),
             "Test Mac",
         );
         assert!(dup.is_none());

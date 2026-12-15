@@ -4,7 +4,9 @@ use crate::catalog::{
 };
 use crate::cloud::{call_cloud_tool, console_request};
 use crate::config_patch::find_catalog_entry;
-use crate::hub::{ActiveSessionInfo, HubState, PendingHandoffDrain};
+use crate::hub::{
+    parse_terminal_focus, ActiveSessionInfo, HubState, PendingHandoffDrain, TerminalFocusContext,
+};
 use crate::store::{compact_home_display, now_ms, EncryptedLocalStore, LocalWorkspaceRecord};
 use engram_core::{git_verify::inspect_git_fast, redact::redact_secrets};
 use serde_json::{json, Value};
@@ -848,6 +850,7 @@ pub fn record_active_session_from_hook(
             last_seen_ms: monotonic_now,
             recent_tools: Vec::new(),
             last_head_sha: head_sha.map(str::to_string),
+            terminal: None,
         });
     entry.cwd = ws_root.to_string();
     entry.runtime = norm_rt;
@@ -871,6 +874,463 @@ pub fn record_active_session_from_hook(
         }
     }
     prev_sha
+}
+
+pub fn attach_terminal_to_session(
+    state: &HubState,
+    repo_key: &str,
+    runtime: &str,
+    terminal: TerminalFocusContext,
+) {
+    let norm_rt = normalize_runtime_id(runtime);
+    let session_key = format!("{repo_key}::{norm_rt}");
+    if let Ok(mut guard) = state.active_sessions.lock() {
+        if let Some(entry) = guard.get_mut(&session_key) {
+            entry.terminal = Some(terminal);
+        }
+    }
+}
+
+fn applescript_escape(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// Inspects live OS processes to recover Warp/iTerm/Terminal focus coordinates for a running
+/// CLI agent (e.g. Claude Code / Codex) even if it started before hooks captured its env.
+fn discover_live_terminal_for_agent(runtime: &str, cwd_hint: Option<&str>) -> Option<TerminalFocusContext> {
+    let norm = normalize_runtime_id(runtime);
+    let want_bin = match norm.as_str() {
+        "claude-code" | "claude" => "claude",
+        "codex" => "codex",
+        "gemini-cli" | "gemini" => "gemini",
+        "aider" => "aider",
+        "goose" => "goose",
+        "opencode" => "opencode",
+        "devin" => "devin",
+        _ => return None,
+    };
+    let ps_out = Command::new("ps")
+        .args(["-Ao", "pid=,tty=,comm="])
+        .output()
+        .ok()?;
+    if !ps_out.status.success() {
+        return None;
+    }
+    let want_cwd_key = cwd_hint
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| canonical_repo_key(Path::new(s)));
+    let want_folder = cwd_hint
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut candidate_pids: Vec<(u32, String)> = Vec::new();
+    for line in String::from_utf8_lossy(&ps_out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_s) = parts.next() else { continue };
+        let Some(tty) = parts.next() else { continue };
+        let Some(comm) = parts.next() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if tty == "??" || tty == "?" {
+            continue;
+        }
+        let base = Path::new(comm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(comm)
+            .to_ascii_lowercase();
+        if base == want_bin {
+            candidate_pids.push((pid, format!("/dev/{tty}")));
+        }
+    }
+    if candidate_pids.is_empty() {
+        return None;
+    }
+
+    let mut best_match: Option<(u32, String)> = None;
+    for (pid, tty) in &candidate_pids {
+        let lsof = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .ok();
+        let pid_cwd = lsof.and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix('n').map(str::to_string))
+        });
+        if let (Some(target_key), Some(got)) = (&want_cwd_key, &pid_cwd) {
+            let got_key = canonical_repo_key(Path::new(got));
+            if got_key == *target_key || got_key.starts_with(&format!("{target_key}/")) || target_key.starts_with(&format!("{got_key}/")) {
+                best_match = Some((*pid, tty.clone()));
+                break;
+            }
+        }
+        if best_match.is_none() {
+            if let (Some(wf), Some(got)) = (&want_folder, &pid_cwd) {
+                let got_leaf = Path::new(got)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if got_leaf.as_deref() == Some(wf.as_str()) {
+                    best_match = Some((*pid, tty.clone()));
+                }
+            }
+        }
+    }
+    if best_match.is_none() && candidate_pids.len() == 1 {
+        best_match = candidate_pids.into_iter().next();
+    }
+    let (pid, tty) = best_match?;
+
+    let mut ctx = TerminalFocusContext {
+        tty: Some(tty),
+        ..Default::default()
+    };
+    if let Ok(env_out) = Command::new("ps")
+        .args(["eww", "-p", &pid.to_string()])
+        .output()
+    {
+        if env_out.status.success() {
+            for tok in String::from_utf8_lossy(&env_out.stdout).split_whitespace() {
+                if let Some(v) = tok.strip_prefix("WARP_FOCUS_URL=") {
+                    if v.starts_with("warp://session/") {
+                        ctx.focus_url = Some(v.to_string());
+                        ctx.term_program = Some("WarpTerminal".to_string());
+                    }
+                } else if let Some(v) = tok.strip_prefix("WARP_TERMINAL_SESSION_UUID=") {
+                    if ctx.focus_url.is_none()
+                        && !v.is_empty()
+                        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    {
+                        ctx.focus_url = Some(format!("warp://session/{v}"));
+                    }
+                    ctx.term_session_id = Some(v.to_string());
+                    ctx.term_program = Some("WarpTerminal".to_string());
+                } else if let Some(v) = tok.strip_prefix("TERM_PROGRAM=") {
+                    if ctx.term_program.is_none() {
+                        ctx.term_program = Some(v.to_string());
+                    }
+                } else if let Some(v) = tok.strip_prefix("ITERM_SESSION_ID=") {
+                    ctx.term_session_id = Some(v.to_string());
+                    ctx.term_program = Some("iTerm.app".to_string());
+                } else if let Some(v) = tok.strip_prefix("TERM_SESSION_ID=") {
+                    if ctx.term_session_id.is_none() {
+                        ctx.term_session_id = Some(v.to_string());
+                    }
+                } else if let Some(v) = tok.strip_prefix("TMUX_PANE=") {
+                    ctx.tmux_pane = Some(v.to_string());
+                } else if let Some(v) = tok.strip_prefix("WEZTERM_PANE=") {
+                    ctx.term_session_id = Some(v.to_string());
+                    ctx.term_program = Some("WezTerm".to_string());
+                } else if let Some(v) = tok.strip_prefix("KITTY_WINDOW_ID=") {
+                    ctx.term_session_id = Some(v.to_string());
+                    ctx.term_program = Some("kitty".to_string());
+                }
+            }
+        }
+    }
+    Some(ctx)
+}
+
+/// Focuses the exact macOS terminal tab, tmux pane, IDE workspace window, or desktop app
+/// where the target agent is currently waiting for user input.
+pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
+    let raw_harness = body
+        .get("harness")
+        .or_else(|| body.get("runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let norm_rt = normalize_runtime_id(raw_harness);
+    let req_id = body.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let session_id = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut cwd = body
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let project = body
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut term = parse_terminal_focus(body.get("terminal"));
+
+    // 1. Check pending ticket in memory for exact captured terminal focus coordinates & cwd.
+    if term.is_none() || cwd.is_none() {
+        if let Ok(guard) = state.pending_permissions.lock() {
+            if let Some(ticket) = guard.values().find(|t| {
+                req_id.map(|id| t.local_id == id || t.cloud_request_id.as_deref() == Some(id)).unwrap_or(false)
+                    || session_id.map(|sid| t.session_id == sid && (norm_rt == "generic" || t.runtime == norm_rt)).unwrap_or(false)
+            }) {
+                if term.is_none() {
+                    term = ticket.terminal.clone();
+                }
+                if cwd.is_none() {
+                    cwd = ticket.cwd.clone();
+                }
+            }
+        }
+    }
+
+    // 2. Check active_sessions for exact captured terminal focus coordinates & cwd.
+    if term.is_none() || cwd.is_none() {
+        let want_key = cwd.as_deref().map(|d| canonical_repo_key(Path::new(d)));
+        if let Ok(guard) = state.active_sessions.lock() {
+            let matched = guard.values().find(|s| {
+                if let Some(sid) = session_id {
+                    if s.session_id.as_deref() == Some(sid) {
+                        return true;
+                    }
+                }
+                if norm_rt != "generic" && s.runtime != norm_rt {
+                    return false;
+                }
+                if let Some(ref wk) = want_key {
+                    return &s.repo_key == wk;
+                }
+                false
+            });
+            if let Some(s) = matched {
+                if term.is_none() {
+                    term = s.terminal.clone();
+                }
+                if cwd.is_none() {
+                    cwd = Some(s.cwd.clone());
+                }
+            }
+        }
+    }
+
+    // 3. Live OS PID fallback for CLI agents (recovers WARP_FOCUS_URL / iTerm / TTY even before hooks).
+    let is_cli_agent = matches!(
+        norm_rt.as_str(),
+        "claude-code" | "codex" | "gemini-cli" | "aider" | "goose" | "opencode" | "devin"
+    );
+    if is_cli_agent && (term.is_none() || term.as_ref().and_then(|t| t.focus_url.as_ref()).is_none()) {
+        if let Some(discovered) = discover_live_terminal_for_agent(&norm_rt, cwd.as_deref()) {
+            term = match term {
+                Some(mut existing) => {
+                    if existing.focus_url.is_none() { existing.focus_url = discovered.focus_url; }
+                    if existing.term_program.is_none() { existing.term_program = discovered.term_program; }
+                    if existing.term_session_id.is_none() { existing.term_session_id = discovered.term_session_id; }
+                    if existing.tmux_pane.is_none() { existing.tmux_pane = discovered.tmux_pane; }
+                    if existing.tty.is_none() { existing.tty = discovered.tty; }
+                    Some(existing)
+                }
+                None => Some(discovered),
+            };
+        }
+    }
+
+    // 4. Switch tmux pane first if the agent lives inside tmux.
+    if let Some(ref pane) = term.as_ref().and_then(|t| t.tmux_pane.as_ref()) {
+        let _ = Command::new("tmux").args(["select-window", "-t", pane]).status();
+        let _ = Command::new("tmux").args(["select-pane", "-t", pane]).status();
+    }
+
+    // 5. Warp native exact-tab + exact-pane deep link (`warp://session/<uuid>`).
+    if let Some(ref url) = term.as_ref().and_then(|t| t.focus_url.as_ref()) {
+        if Command::new("open").arg(url).status().map(|s| s.success()).unwrap_or(false) {
+            return (200, json!({ "ok": true, "method": "warp_session_url", "target": "Warp" }));
+        }
+    }
+
+    let term_prog = term
+        .as_ref()
+        .and_then(|t| t.term_program.as_deref())
+        .unwrap_or("");
+    let repo_hint = cwd
+        .as_deref()
+        .and_then(|d| Path::new(d).file_name().and_then(|n| n.to_str()))
+        .or(project.as_deref())
+        .unwrap_or("");
+
+    // 6. iTerm2 exact tab/session focus via AppleScript.
+    if term_prog.eq_ignore_ascii_case("iTerm.app") {
+        let sid_match = term.as_ref().and_then(|t| t.term_session_id.as_deref()).unwrap_or("");
+        let tty_match = term.as_ref().and_then(|t| t.tty.as_deref()).unwrap_or("");
+        let esc_sid = applescript_escape(sid_match);
+        let esc_tty = applescript_escape(tty_match);
+        let script = format!(
+            r#"tell application "iTerm2"
+  activate
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if ("{esc_tty}" is not "" and (tty of s) is "{esc_tty}") or ("{esc_sid}" is not "" and "{esc_sid}" contains (unique ID of s)) then
+          select t
+          select s
+          set index of w to 1
+          return "matched"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell"#
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        return (200, json!({ "ok": true, "method": "iterm_session", "target": "iTerm2" }));
+    }
+
+    // 7. Apple Terminal exact tab focus via TTY.
+    if term_prog.eq_ignore_ascii_case("Apple_Terminal") {
+        let tty_match = term.as_ref().and_then(|t| t.tty.as_deref()).unwrap_or("");
+        let esc_tty = applescript_escape(tty_match);
+        let script = format!(
+            r#"tell application "Terminal"
+  activate
+  repeat with w in windows
+    repeat with t in tabs of w
+      if "{esc_tty}" is not "" and (tty of t) is "{esc_tty}" then
+        set selected of t to true
+        set index of w to 1
+        return "matched"
+      end if
+    end repeat
+  end repeat
+end tell"#
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        return (200, json!({ "ok": true, "method": "terminal_tty", "target": "Terminal" }));
+    }
+
+    // 8. WezTerm / Kitty / Ghostty.
+    if term_prog.eq_ignore_ascii_case("WezTerm") {
+        if let Some(ref pane) = term.as_ref().and_then(|t| t.term_session_id.as_ref()) {
+            let _ = Command::new("wezterm")
+                .args(["cli", "activate-pane", "--pane-id", pane])
+                .status();
+        }
+        let _ = Command::new("open").args(["-a", "WezTerm"]).status();
+        return (200, json!({ "ok": true, "method": "wezterm_pane", "target": "WezTerm" }));
+    }
+    if term_prog.eq_ignore_ascii_case("kitty") {
+        if let Some(ref win) = term.as_ref().and_then(|t| t.term_session_id.as_ref()) {
+            let _ = Command::new("kitty")
+                .args(["@", "focus-window", "--match", &format!("id:{win}")])
+                .status();
+        }
+        let _ = Command::new("open").args(["-a", "kitty"]).status();
+        return (200, json!({ "ok": true, "method": "kitty_window", "target": "kitty" }));
+    }
+    if term_prog.eq_ignore_ascii_case("ghostty") {
+        let _ = Command::new("open").args(["-a", "Ghostty"]).status();
+        return (200, json!({ "ok": true, "method": "ghostty_app", "target": "Ghostty" }));
+    }
+
+    // 9. IDE & desktop agents (focus exact workspace window where supported).
+    match norm_rt.as_str() {
+        "cursor" => {
+            if let Some(ref dir) = cwd {
+                if Path::new(dir).is_dir() {
+                    let _ = Command::new("open").args(["-a", "Cursor", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Cursor" }));
+                }
+            }
+            let _ = Command::new("open").args(["-a", "Cursor"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Cursor" }));
+        }
+        "vscode" | "copilot" => {
+            if let Some(ref dir) = cwd {
+                if Path::new(dir).is_dir() {
+                    let _ = Command::new("open").args(["-a", "Visual Studio Code", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "VS Code" }));
+                }
+            }
+            let _ = Command::new("open").args(["-a", "Visual Studio Code"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "VS Code" }));
+        }
+        "windsurf" => {
+            if let Some(ref dir) = cwd {
+                if Path::new(dir).is_dir() {
+                    let _ = Command::new("open").args(["-a", "Windsurf", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Windsurf" }));
+                }
+            }
+            let _ = Command::new("open").args(["-a", "Windsurf"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Windsurf" }));
+        }
+        "zed" => {
+            if let Some(ref dir) = cwd {
+                if Path::new(dir).is_dir() {
+                    let _ = Command::new("open").args(["-a", "Zed", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Zed" }));
+                }
+            }
+            let _ = Command::new("open").args(["-a", "Zed"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Zed" }));
+        }
+        "antigravity" => {
+            let _ = Command::new("open").args(["-a", "Antigravity"]).status();
+            if !repo_hint.is_empty() {
+                let esc = applescript_escape(repo_hint);
+                let script = format!(
+                    r#"tell application "System Events"
+  if exists process "Antigravity" then
+    tell process "Antigravity"
+      repeat with w in windows
+        if (name of w) contains "{esc}" then
+          perform action "AXRaise" of w
+          exit repeat
+        end if
+      end repeat
+    end tell
+  end if
+end tell"#
+                );
+                let _ = Command::new("osascript").args(["-e", &script]).status();
+            }
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Antigravity" }));
+        }
+        "grok-bot" => {
+            let _ = Command::new("open").args(["-a", "Grok Bot"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Grok Bot" }));
+        }
+        "claude-desktop" => {
+            let _ = Command::new("open").args(["-a", "Claude"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Claude Desktop" }));
+        }
+        "chatgpt" => {
+            let _ = Command::new("open").args(["-a", "ChatGPT"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "ChatGPT" }));
+        }
+        _ => {}
+    }
+
+    // 10. Generic terminal fallback (activate preferred terminal app).
+    let pref = state
+        .store
+        .get_preference("preferred_terminal")
+        .unwrap_or_else(|| "auto".to_string());
+    let app_name = match pref.as_str() {
+        "warp" => "Warp",
+        "ghostty" => "Ghostty",
+        "iterm" => "iTerm",
+        "terminal" => "Terminal",
+        _ => {
+            if term_prog.eq_ignore_ascii_case("WarpTerminal") || Path::new("/Applications/Warp.app").exists() {
+                "Warp"
+            } else if Path::new("/Applications/Ghostty.app").exists() {
+                "Ghostty"
+            } else if Path::new("/Applications/iTerm.app").exists() {
+                "iTerm"
+            } else {
+                "Terminal"
+            }
+        }
+    };
+    let _ = Command::new("open").args(["-a", app_name]).status();
+    (200, json!({ "ok": true, "method": "terminal_app", "target": app_name }))
 }
 
 pub fn record_active_session_from_mcp(
@@ -2016,6 +2476,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 last_seen_ms: seen_ms,
                 recent_tools: Vec::new(),
                 last_head_sha: head_sha.clone(),
+                terminal: None,
             });
             entry.cwd = ws_root;
             if sid.is_some() && (entry.session_id.is_none() || matches!(rt, "antigravity" | "grok-bot")) {

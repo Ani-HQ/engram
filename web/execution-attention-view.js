@@ -131,20 +131,98 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     if (signature === renderedDetail) return;
     renderedDetail = signature;
     const stateLine = decisionBusy ? 'Sending decision…' : uncertain ? 'Decision delivery not confirmed' : attentionStatus(item);
-    const status = workState(stateLine, { glyph: decisionBusy ? 'loader-circle' : item.status === 'pending' ? 'key-round' : ['completed', 'acknowledged'].includes(item.status) ? 'circle-check' : 'clock' });
+    const status = workState(stateLine, { glyph: decisionBusy ? 'loader-circle' : item.status === 'pending' ? (item.kind === 'question' ? 'message-square' : 'key-round') : ['completed', 'acknowledged'].includes(item.status) ? 'circle-check' : 'clock' });
     const actions = decisionActions(item, availability);
     const operation = item.operation || {};
+    const opArgs = operation.arguments && typeof operation.arguments === 'object' && !Array.isArray(operation.arguments) ? operation.arguments : null;
+    const isQuestionItem = item.kind === 'question';
     let argumentText = '';
-    if (operation.arguments !== undefined && operation.arguments !== null) { try { argumentText = typeof operation.arguments === 'string' ? operation.arguments : JSON.stringify(operation.arguments, null, 2); } catch { argumentText = 'Arguments unavailable'; } }
+    if (!isQuestionItem && operation.arguments !== undefined && operation.arguments !== null) { try { argumentText = typeof operation.arguments === 'string' ? operation.arguments : JSON.stringify(operation.arguments, null, 2); } catch { argumentText = 'Arguments unavailable'; } }
+    const questionText = isQuestionItem
+      ? (typeof opArgs?.question === 'string' && opArgs.question.trim() ? opArgs.question.trim() : (item.summary || item.title || ''))
+      : '';
+    const questionOptions = isQuestionItem && Array.isArray(opArgs?.options)
+      ? opArgs.options.filter(opt => typeof opt === 'string' && opt.trim()).slice(0, 6)
+      : [];
+    const questionMeta = [];
+    if (isQuestionItem) {
+      if (typeof opArgs?.branch === 'string' && opArgs.branch.trim()) questionMeta.push({ label: 'Git branch', value: opArgs.branch.trim() });
+      if (Array.isArray(opArgs?.recentTools) && opArgs.recentTools.length) questionMeta.push({ label: 'Recent agent activity', value: opArgs.recentTools.filter(Boolean).join(', ') });
+      if (operation.cwd) questionMeta.push({ label: 'Working directory', value: operation.cwd });
+      if (operation.tool) questionMeta.push({ label: 'Source hook', value: operation.tool });
+    }
+    const canSteerQuestion = isQuestionItem
+      && item.status === 'pending'
+      && detailData.runtime?.canReview === true
+      && detailData.runtime?.status === 'online'
+      && typeof api.steerExecutionRuntime === 'function';
+    let questionSteerSection = null;
+    let questionSteerInput = null;
+    if (canSteerQuestion) {
+      const qSteerStatus = h('div', {});
+      questionSteerInput = h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: 'Queue an answer or steering note for this session…', 'aria-label': 'Steering note for this agent session' });
+      const qRemember = h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory' });
+      const qSubmit = h('button', { type: 'submit', class: 'primary small' }, 'Queue steering note');
+      const qForm = h('form', {
+        class: 'ds-action-bar work-board-decision',
+        onsubmit: async event => {
+          event.preventDefault();
+          const noteText = String(questionSteerInput.value || '').trim();
+          if (!noteText || qSubmit.getAttribute('aria-disabled') === 'true') return;
+          const rememberRule = Boolean(qRemember.checked);
+          qSubmit.setAttribute('aria-disabled', 'true'); qSubmit.textContent = 'Queueing…'; qSteerStatus.replaceChildren();
+          try {
+            await api.steerExecutionRuntime(detailData.runtime.id, {
+              note: noteText,
+              ...(item.sessionId ? { sessionId: item.sessionId } : {}),
+              ...(item.project ? { project: item.project } : {}),
+              ...(rememberRule ? { rememberRule: true } : {}),
+            });
+            if (rememberRule && typeof api.capture === 'function') {
+              api.capture({ title: item.project ? `${item.project} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${noteText}` }).catch(() => null);
+            }
+            if (current()) {
+              questionSteerInput.value = ''; qRemember.checked = false;
+              qSteerStatus.replaceChildren(workNotice('Steering note queued for this agent’s next hook or tool turn. Interactive terminal prompts still need an answer in the terminal.'));
+            }
+          } catch (err) {
+            if (current()) { fail(err); qSteerStatus.replaceChildren(workNotice(err.message || 'Could not queue the steering note.', { tone: 'danger' })); }
+          } finally {
+            if (current()) { qSubmit.removeAttribute('aria-disabled'); qSubmit.textContent = 'Queue steering note'; }
+          }
+        },
+      },
+      h('div', { class: 'work-board-steer' },
+        h('label', { class: 'ds-field' }, h('span', {}, 'Queue steering note for this session'), questionSteerInput),
+        h('label', { class: 'ds-option' }, qRemember, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Records this guidance in workspace memory for future sessions.')))),
+      h('p', { class: 'field-hint' }, 'Delivers guidance on the agent’s next check-in. Interactive terminal prompts still wait in the terminal.'),
+      h('div', { class: 'ds-action-bar-actions' }, qSubmit),
+      qSteerStatus);
+      questionSteerSection = qForm;
+    }
+    const optionChips = questionOptions.length
+      ? h('div', { class: 'work-board-question-options' }, questionOptions.map(opt =>
+          questionSteerInput
+            ? button(opt, () => { questionSteerInput.value = opt; questionSteerInput.focus(); }, { class: 'small' })
+            : h('span', { class: 'ds-pill' }, opt)))
+      : null;
     const timeline = h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Request history' }, (detailData.events || []).map(event => h('li', {}, h('strong', {}, EVENT_LABELS[event.type] || 'Request update'), event.detail && h('p', {}, event.detail), h('p', { class: 'field-hint' }, h('time', { datetime: event.at }, workTime(event.at)), event.actor ? ` · ${event.actor}` : ''))));
+    const primaryScopeSection = isQuestionItem
+      ? workSection(
+          'What the agent asked',
+          questionText ? h('p', { class: 'work-board-question-body' }, questionText) : h('p', { class: 'field-hint' }, 'No question text was supplied. Open the native session to reply.'),
+          optionChips,
+          questionMeta.length ? evidenceList(questionMeta, { label: 'Question context' }) : null,
+        )
+      : workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null);
     const content = [
-      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), item.summary && h('p', {}, item.summary), workIdentity(item)),
+      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item)),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
       item.scopeRedacted ? workNotice('Review this request in the native agent.', { tone: 'warning' }) : null,
-      workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null),
-      actions,
+      primaryScopeSection,
+      questionSteerSection || actions,
       item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, item.rememberRule ? 'Saved with this decision and recorded for workspace memory.' : 'Saved with this decision for the paired adapter.')) : null,
-      item.reason ? workSection('Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Reason supplied by the native adapter.' : 'Agent-reported context.')) : null,
+      item.reason ? workSection(isQuestionItem ? 'Recent context' : 'Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Context supplied by the native adapter.' : 'Observed from the active agent session.')) : null,
       item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'Open the linked job for its saved context and contributors.'), jobLink(item.taskId)) : null,
       workSection('Native session', item.handoff?.instructions ? h('p', {}, item.handoff.instructions) : null, h('div', { tabindex: '-1', 'data-native-session': '' }, evidenceList([
         { label: 'Agent', value: productName(item), note: item.source === 'native' ? 'Native request' : 'Agent-reported' },

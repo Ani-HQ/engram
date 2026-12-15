@@ -9,8 +9,8 @@ use crate::config_patch::{
 };
 use crate::handoff::{
     canonical_repo_key, discover_terminals, discover_workspaces, fetch_active_tasks,
-    handle_drain_cancel, handle_drain_force, handle_handoff_launch, list_active_sessions_json,
-    list_pending_drains_json,
+    focus_live_agent, handle_drain_cancel, handle_drain_force, handle_handoff_launch,
+    list_active_sessions_json, list_pending_drains_json,
 };
 use crate::hub::HubState;
 use crate::keychain::RootCredential;
@@ -205,6 +205,7 @@ pub fn handle_admin_request(
         ("POST", "/admin/handoffs/drain/force") => handle_drain_force(state, &parsed_body),
         ("POST", "/admin/handoffs/drain/cancel") => handle_drain_cancel(state, &parsed_body),
         ("POST", "/admin/sessions/steer") => handle_session_steer(state, &parsed_body),
+        ("POST", "/admin/focus-agent") => focus_live_agent(state, &parsed_body),
         ("POST", "/admin/preferences/terminal") => handle_set_terminal_preference(state, &parsed_body),
         ("POST", "/admin/preferences/autocapture") => handle_set_autocapture_preference(state, &parsed_body),
         ("POST", "/admin/preferences/remote-approvals") => handle_set_remote_approvals_preference(state, &parsed_body),
@@ -667,6 +668,20 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                     let op = req_item.get("operation");
                                     let prod_raw = req_item.get("product").and_then(Value::as_str);
                                     let prod_label = prod_raw.map(|p| runtime_display_label(&normalize_runtime_id(p)));
+                                    let req_sid = req_item.get("sessionId").and_then(Value::as_str);
+                                    let req_cwd = op.and_then(|o| o.get("cwd")).and_then(Value::as_str);
+                                    let matched_term = state.active_sessions.lock().ok().and_then(|g| {
+                                        let norm_p = prod_raw.map(normalize_runtime_id);
+                                        let want_rk = req_cwd.map(|d| canonical_repo_key(std::path::Path::new(d)));
+                                        g.values()
+                                            .find(|s| {
+                                                s.terminal.is_some()
+                                                    && (req_sid.map(|sid| s.session_id.as_deref() == Some(sid)).unwrap_or(false)
+                                                        || (norm_p.as_deref() == Some(s.runtime.as_str())
+                                                            && want_rk.as_deref() == Some(s.repo_key.as_str())))
+                                            })
+                                            .and_then(|s| s.terminal.clone())
+                                    });
                                     approvals.push(json!({
                                         "kind": if req_kind == "question" { "question" } else { "attention" },
                                         "id": id,
@@ -675,11 +690,13 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                         "harness": prod_raw,
                                         "agentLabel": prod_label,
                                         "project": req_item.get("project").and_then(Value::as_str),
-                                        "sessionId": req_item.get("sessionId").and_then(Value::as_str),
+                                        "sessionId": req_sid,
                                         "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
                                         "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
-                                        "cwd": op.and_then(|o| o.get("cwd")).and_then(Value::as_str),
+                                        "cwd": req_cwd,
                                         "operationDigest": req_item.get("operationDigest").and_then(Value::as_str),
+                                        "reason": req_item.get("reason").and_then(Value::as_str),
+                                        "terminal": matched_term,
                                         "targetSphere": Value::Null,
                                         "createdAt": req_item.get("createdAt").and_then(Value::as_str),
                                     }));

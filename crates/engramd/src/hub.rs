@@ -2,18 +2,18 @@ use crate::admin::{computer_name, handle_admin_request, DeviceFlowState};
 use crate::cloud::{call_cloud_tool_fast, call_cloud_tool_for_harness, forward_mcp_jsonrpc};
 use crate::config_patch::refresh_existing_managed_hooks_and_skills;
 use crate::handoff::{
-    canonical_repo_key, check_hook_handoff_directive, check_mcp_handoff_notice,
-    normalize_runtime_id, on_checkpoint_saved, parse_mcp_json_text,
+    attach_terminal_to_session, canonical_repo_key, check_hook_handoff_directive,
+    check_mcp_handoff_notice, normalize_runtime_id, on_checkpoint_saved, parse_mcp_json_text,
     record_active_session_from_hook, record_active_session_from_mcp, runtime_display_label,
     sweep_expired_drains,
 };
 use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
     consume_pending_steer_for_hook, consume_pending_steer_for_mcp,
-    extract_direct_question_from_stop, handle_permission_hook,
-    handle_permission_hook_with_probe, heartbeat_and_claim_remote_steers,
+    extract_closing_summary_from_assistant, extract_direct_question_from_stop,
+    handle_permission_hook, handle_permission_hook_with_probe, heartbeat_and_claim_remote_steers,
     on_lifecycle_hook_settle_permissions, on_mcp_call_settle_permissions,
-    publish_native_question_alert, LocalPermissionTicket, QueuedSteer,
+    publish_native_question_alert, LocalPermissionTicket, QuestionAlertContext, QueuedSteer,
 };
 use crate::store::{now_ms, EncryptedLocalStore};
 use engram_core::{
@@ -40,6 +40,59 @@ use std::os::unix::net::{UnixListener, UnixStream};
 const MAX_HTTP_BODY: usize = 512 * 1024;
 const CACHE_TTL_MS: i64 = 15 * 60 * 1000;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalFocusContext {
+    pub focus_url: Option<String>,
+    pub term_program: Option<String>,
+    pub term_session_id: Option<String>,
+    pub tmux_pane: Option<String>,
+    pub tty: Option<String>,
+}
+
+pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext> {
+    let obj = val?.as_object()?;
+    let clean = |k: &str, max: usize| -> Option<String> {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= max
+                    && !s.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+            })
+            .map(str::to_string)
+    };
+    let focus_url = clean("focusUrl", 160).filter(|u| {
+        u.strip_prefix("warp://session/")
+            .map(|r| {
+                !r.is_empty()
+                    && r.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            })
+            .unwrap_or(false)
+    });
+    let term_program = clean("termProgram", 80);
+    let term_session_id = clean("termSessionId", 140);
+    let tmux_pane = clean("tmuxPane", 64);
+    let tty = clean("tty", 64).filter(|t| t.starts_with("/dev/"));
+    if focus_url.is_none()
+        && term_program.is_none()
+        && term_session_id.is_none()
+        && tmux_pane.is_none()
+        && tty.is_none()
+    {
+        return None;
+    }
+    Some(TerminalFocusContext {
+        focus_url,
+        term_program,
+        term_session_id,
+        tmux_pane,
+        tty,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
@@ -53,6 +106,8 @@ pub struct ActiveSessionInfo {
     pub recent_tools: Vec<String>,
     #[serde(default)]
     pub last_head_sha: Option<String>,
+    #[serde(default)]
+    pub terminal: Option<TerminalFocusContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +338,8 @@ impl HubState {
         let norm_rt = normalize_runtime_id(raw_rt);
         let sid = payload.get("session_id").and_then(Value::as_str);
 
+        let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
+
         let mut prev_head_sha: Option<String> = None;
         if let Some(dir) = cwd {
             let ws_root = git.as_ref().map(|g| g.repo_root.as_str()).unwrap_or(dir);
@@ -307,10 +364,56 @@ impl HubState {
                     tool_hint,
                     git.as_ref().and_then(|g| g.head_sha.as_deref()),
                 );
+                if let Some(ref term) = terminal_ctx {
+                    attach_terminal_to_session(self, &repo_key, &norm_rt, term.clone());
+                }
             }
         }
 
         on_lifecycle_hook_settle_permissions(self, &norm_rt, sid, event);
+
+        // Build optional rich context for Notification / Stop question alerts.
+        let build_q_context = |payload: &Value, git: Option<&GitSnapshot>| -> QuestionAlertContext {
+            let branch = git.and_then(|g| g.branch.clone());
+            let recent_tools: Vec<String> = payload
+                .get("recent_tools")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().chars().take(48).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                        .take(5)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let context_note = payload
+                .get("context_note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut reason_parts: Vec<String> = Vec::new();
+            if let Some(ref b) = branch {
+                reason_parts.push(format!("Branch {b}"));
+            }
+            if !recent_tools.is_empty() {
+                reason_parts.push(format!("Recent tools: {}", recent_tools.join(", ")));
+            }
+            let mut reason_str = reason_parts.join(" · ");
+            if let Some(note) = context_note {
+                if !reason_str.is_empty() {
+                    reason_str.push_str("\n");
+                }
+                reason_str.push_str(&note);
+            }
+            QuestionAlertContext {
+                reason: if reason_str.is_empty() { None } else { Some(reason_str) },
+                branch,
+                recent_tools,
+                terminal: terminal_ctx.clone(),
+            }
+        };
 
         // Surface exact agent questions (Claude Notification hook or closing Stop question)
         // in the Mac menu bar, Web Attention inbox, and iPhone Web Push immediately.
@@ -324,21 +427,64 @@ impl HubState {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let notif_title = payload
-                .get("title")
+            let last_msg = payload
+                .get("last_assistant_message")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty());
+            let q_header = payload
+                .get("question_header")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let q_opts: Vec<String> = payload
+                .get("question_options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let notif_title = q_header
+                .or_else(|| {
+                    payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("Agent needs input");
             let should_notify = matches!(notif_type, "elicitation_dialog" | "idle_prompt")
                 || (!notif_msg.is_empty()
                     && !matches!(notif_type, "auth_success" | "permission_prompt"));
             if should_notify {
-                let body_text = if notif_msg.is_empty() {
-                    "Waiting for your answer in the native agent."
+                let is_generic_wait = notif_msg.is_empty()
+                    || notif_msg
+                        .to_ascii_lowercase()
+                        .contains("waiting for your input")
+                    || notif_msg.to_ascii_lowercase().contains("waiting for input");
+                let extracted_from_transcript = last_msg.and_then(|lm| {
+                    extract_direct_question_from_stop(lm)
+                        .or_else(|| extract_closing_summary_from_assistant(lm))
+                });
+                let body_text = if let Some(exact) = extracted_from_transcript {
+                    if !q_opts.is_empty() && !exact.contains("Options:") {
+                        format!("{exact}\nOptions: {}", q_opts.join(" · "))
+                    } else {
+                        exact
+                    }
+                } else if !is_generic_wait {
+                    notif_msg.to_string()
+                } else if !notif_msg.is_empty() {
+                    notif_msg.to_string()
                 } else {
-                    notif_msg
+                    "Waiting for your answer in the native agent.".to_string()
                 };
+                let q_ctx = build_q_context(&payload, git.as_ref());
                 publish_native_question_alert(
                     arc_self,
                     self,
@@ -349,8 +495,9 @@ impl HubState {
                     repo_slug.as_deref(),
                     "Notification",
                     notif_title,
-                    body_text,
-                    Vec::new(),
+                    &body_text,
+                    q_opts,
+                    q_ctx,
                     &computer_name(),
                 );
             }
@@ -361,7 +508,28 @@ impl HubState {
                 .filter(|s| !s.trim().is_empty())
             {
                 if let Some(question_text) = extract_direct_question_from_stop(last_msg) {
-                    let q_title = format!("{} asked a question", runtime_display_label(&norm_rt));
+                    let q_opts: Vec<String> = payload
+                        .get("question_options")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .take(6)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let q_title = payload
+                        .get("question_header")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!("{} asked a question", runtime_display_label(&norm_rt))
+                        });
+                    let q_ctx = build_q_context(&payload, git.as_ref());
                     publish_native_question_alert(
                         arc_self,
                         self,
@@ -373,7 +541,8 @@ impl HubState {
                         "Stop",
                         &q_title,
                         &question_text,
-                        Vec::new(),
+                        q_opts,
+                        q_ctx,
                         &computer_name(),
                     );
                 }
