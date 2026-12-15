@@ -273,6 +273,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     let command: String?
     let cwd: String?
     let operationDigest: String?
+    let createdAt: String?
 
     var isPermission: Bool {
         kind == "permission" || kind == "attention"
@@ -280,6 +281,28 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
 
     var isQuestion: Bool {
         kind == "question"
+    }
+
+    var isReview: Bool {
+        kind == "review" || kind == "quarantine"
+    }
+
+    var isRemoteControl: Bool {
+        isPermission || isQuestion
+    }
+
+    var relativeAge: String? {
+        guard let raw = createdAt, !raw.isEmpty else { return nil }
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        guard let date = frac.date(from: raw) ?? plain.date(from: raw) else { return nil }
+        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        if secs < 60 { return "\(secs)s ago" }
+        if secs < 3600 { return "\(secs / 60)m ago" }
+        if secs < 86400 { return "\(secs / 3600)h ago" }
+        return "\(secs / 86400)d ago"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -297,6 +320,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case command
         case cwd
         case operationDigest
+        case createdAt
     }
 }
 
@@ -416,7 +440,7 @@ final class DaemonController: ObservableObject {
         let draining = overview?.pendingDrains.contains {
             $0.status == "waiting_for_checkpoint" || $0.status == "launching"
         } ?? false
-        let hasLiveActivity = !(overview?.approvals.isEmpty ?? true) || !(overview?.activeSessions.isEmpty ?? true)
+        let hasLiveActivity = !(overview?.approvals.filter { $0.isRemoteControl }.isEmpty ?? true) || !(overview?.activeSessions.isEmpty ?? true)
         if pendingFlow || draining || hasLiveActivity || tickCount % 2 == 0 {
             refreshOverview()
         }
@@ -1131,6 +1155,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var controller: DaemonController
     @State private var expandedId: String?
     @State private var showOtherTools: Bool = false
+    @State private var showMemoryReview: Bool = false
 
     private var statusColor: Color {
         guard let ov = controller.overview, ov.ok else { return Brand.warning }
@@ -1169,14 +1194,19 @@ struct MenuBarPopoverView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 12) {
                     if let ov = controller.overview {
+                        let remoteItems = ov.approvals.filter { $0.isRemoteControl }
+                        let reviewItems = ov.approvals.filter { $0.isReview }
                         if !ov.daemon.companionLinked {
                             linkMacCard(ov)
                         }
-                        if !ov.approvals.isEmpty {
-                            approvalsSection(ov.approvals)
+                        if !remoteItems.isEmpty {
+                            approvalsSection(remoteItems)
                         }
                         if !ov.activeSessions.isEmpty {
                             activeSessionsSection(ov.activeSessions)
+                        }
+                        if !reviewItems.isEmpty {
+                            memoryReviewSection(reviewItems)
                         }
                         if ov.daemon.companionLinked || ov.daemon.cloudConfigured {
                             handoffsSection(ov)
@@ -1383,6 +1413,11 @@ struct MenuBarPopoverView: View {
                                     .foregroundStyle(Brand.muted)
                             }
                             Spacer()
+                            if let age = item.relativeAge {
+                                Text(age)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                            }
                         }
 
                         Text(item.isQuestion ? item.subtitle : (item.command ?? item.subtitle))
@@ -1566,6 +1601,164 @@ struct MenuBarPopoverView: View {
                         .strokeBorder((item.isQuestion ? Brand.accent : Brand.warning).opacity(0.35), lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    private func memoryReviewSection(_ reviews: [ApprovalEntry]) -> some View {
+        let quarantineCount = reviews.filter { $0.kind == "quarantine" }.count
+        let proposalCount = reviews.count - quarantineCount
+        let summaryParts: [String] = [
+            quarantineCount > 0 ? "\(quarantineCount) quarantined" : nil,
+            proposalCount > 0 ? "\(proposalCount) \(proposalCount == 1 ? "proposal" : "proposals")" : nil,
+        ].compactMap { $0 }
+        let summaryText = summaryParts.isEmpty ? "\(reviews.count) pending" : summaryParts.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    showMemoryReview.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: quarantineCount > 0 ? "shield.lefthalf.filled" : "tray.full")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(quarantineCount > 0 ? Brand.warning : Brand.muted)
+                    Text("MEMORY REVIEW")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Brand.muted)
+                    Text("· \(summaryText)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(quarantineCount > 0 ? Brand.warning : Brand.ink)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: showMemoryReview ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Brand.muted)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(Brand.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(quarantineCount > 0 ? Brand.warning.opacity(0.32) : Brand.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            if showMemoryReview {
+                ForEach(reviews.prefix(6)) { item in
+                    let isQuarantine = item.kind == "quarantine"
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Text(item.agentLabel ?? (isQuarantine ? "Compartment Guard" : "Memory Review"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(isQuarantine ? Brand.warning : Brand.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((isQuarantine ? Brand.warning : Brand.accent).opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            if let badge = item.tool, !badge.isEmpty {
+                                Text(badge)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                            Spacer()
+                            if let age = item.relativeAge {
+                                Text(age)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Brand.muted)
+                            }
+                        }
+
+                        Text(item.title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+
+                        if let slug = item.project, !slug.isEmpty {
+                            Text(slug)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Brand.accent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Text(item.subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7)
+                            .background(Brand.canvas)
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                        HStack(spacing: 6) {
+                            Button("Approve") {
+                                controller.resolveApproval(item, decision: "approve")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            Button("Reject") {
+                                controller.resolveApproval(item, decision: "reject")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            Button("Inspect") {
+                                controller.openConsole(hash: "memory")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Brand.raised)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            Spacer()
+                        }
+                        .disabled(controller.busyApprovalId == item.id)
+                    }
+                    .padding(9)
+                    .background(Brand.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder((isQuarantine ? Brand.warning : Brand.hairline).opacity(isQuarantine ? 0.35 : 1.0), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                if reviews.count > 6 {
+                    Button {
+                        controller.openConsole(hash: "memory")
+                    } label: {
+                        Text("Open all \(reviews.count) in Engram Console →")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Brand.accent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(Brand.surface)
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -2911,7 +3104,7 @@ struct EngramMenuBarApp: App {
         MenuBarExtra {
             MenuBarPopoverView(controller: controller)
         } label: {
-            let pendingCount = controller.overview?.approvals.count ?? 0
+            let pendingCount = controller.overview?.approvals.filter { $0.isRemoteControl }.count ?? 0
             HStack(spacing: 3) {
                 Image(systemName: controller.overview?.ok == true ? "waveform.path.ecg" : "waveform.path.ecg.rectangle")
                 if pendingCount > 0 {

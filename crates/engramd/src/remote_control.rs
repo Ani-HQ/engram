@@ -1017,6 +1017,7 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             "cwd": t.cwd,
             "operationDigest": t.operation_digest,
             "targetSphere": Value::Null,
+            "createdAt": format_utc_iso_ms(t.created_at_ms),
         }));
     }
     (items, cloud_ids)
