@@ -398,7 +398,7 @@ The `#profile-patterns` gallery includes both layout choices, a disabled-choice 
 
 Wrap a heading, optional description and actions in `.ds-heading-group`. The label-to-title and title-to-body gaps are 12px; actions begin 20px after the preceding content. Hero groups may choose 20px or 24px shared spacing steps. Apply these values consistently instead of adding local ad hoc spacing. Cards and dialogs also apply the shared adjacent label/heading/body rhythm when no wrapper is needed. The gallery uses this pattern on every section heading and the dialog so a badge never touches its title.
 
-When a Back action sits above the heading, wrap that row in `.ds-heading-label`. It is a layout container, not an HTML `label`. It participates in the same label-to-title spacing. Keep the heading reset low-specificity with `:where(...)`; a reset must never outrank the adjacent heading/body spacing rules. Verify computed margins as well as appearance, especially on narrow screens.
+When a Back action sits above the heading, wrap that row in `.ds-heading-label` (optionally pairing a quiet status or project label on its trailing edge). It is a layout container, not an HTML `label`, and always keeps the shared label-to-title gap before whatever follows it. Keep the heading reset low-specificity with `:where(...)`; a reset must never outrank the adjacent heading/body spacing rules. Verify computed margins as well as appearance, especially on narrow screens.
 
 For source credits above a heading, use `.ds-attribution` with a quiet label and
 `.ds-attribution-links` holding named native links. Use `.ds-product-logo` for an

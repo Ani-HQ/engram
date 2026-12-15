@@ -103,7 +103,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     renderedDetail = signature;
     const content = tab === 'overview' ? overviewContent() : tab === 'activity' ? activityContent() : contextContent();
     preserveWorkFocus(detail, () => detail.replaceChildren(...[
-      h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), h('p', { class: 'field-hint' }, job.project || 'General'), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
+      h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, h('span', { class: 'field-hint' }, job.project || 'General')), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
         h('div', { class: 'ds-focus-meta' }, workState(jobState(job), { glyph: job.state === 'completed' ? 'circle-check' : 'circle-dot' }), h('span', { title: workTime(job.lastSignalAt) }, workFreshness(job.lastSignalAt, now())))),
       detailError ? workNotice(`Could not refresh this job. Showing the last received context. ${detailError}`, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : null,
       pending.length ? workNotice(`${pending.length} ${pending.length === 1 ? 'request needs' : 'requests need'} attention. Other contributors may still be working.`, { tone: 'warning', action: requestLink(pending[0]) }) : null,

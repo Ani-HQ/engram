@@ -219,10 +219,11 @@ pre { padding: var(--ds-space-4); background: var(--ds-surface); border: 0; bord
 html[data-design-system] .ds-option input[type='checkbox'] { flex: 0 0 auto; width: 18px; height: 18px; min-height: 18px; margin: var(--ds-space-1) 0 0; padding: 0; accent-color: var(--ds-accent); }
 .ds-option:has(input:disabled) { cursor: default; }
 .ds-heading-group { display: flex; flex-direction: column; align-items: flex-start; }
-.ds-heading-group > h2 { font-size: var(--ds-text-xl); font-weight: 550; line-height: 1.14; letter-spacing: 0; }
-.ds-heading-group > h3 { font-size: var(--ds-text-lg); font-weight: 550; line-height: 1.14; letter-spacing: 0; }
+.ds-heading-group > h2 { font-size: var(--ds-text-xl); font-weight: 550; line-height: 1.24; letter-spacing: 0; }
+.ds-heading-group > h3 { font-size: var(--ds-text-lg); font-weight: 550; line-height: 1.24; letter-spacing: 0; }
 .ds-heading-label { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-4); width: 100%; }
 .ds-heading-group > :where(h1, h2, h3, p, .ds-eyebrow, .ds-badge, .ds-sticker, .ds-heading-label, .ds-attribution) { margin: 0; }
+.ds-heading-group > .ds-heading-label + *,
 .ds-heading-group > :is(.ds-eyebrow, .ds-badge, .ds-sticker, .ds-heading-label, .ds-attribution) + :is(h1, h2, h3),
 .ds-dialog > :is(.ds-eyebrow, .ds-badge, .ds-sticker) + :is(h1, h2, h3),
 .ds-card > :is(.ds-eyebrow, .ds-badge, .ds-sticker) + :is(h1, h2, h3) { margin-top: var(--ds-gap-label-title); }

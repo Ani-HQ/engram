@@ -473,9 +473,8 @@ export function workboardView({
       : null;
 
     preserveWorkFocus(detail, () => detail.replaceChildren(...[
-      h("div", { class: "ds-heading-group" },
-        h("div", { class: "ds-heading-label" }, back),
-        h("p", { class: "field-hint" }, [c.project || "Shared canvas", c.promotedFromOrg ? "Promoted from personal workspace" : null].filter(Boolean).join(" · ")),
+      h("div", { class: "ds-heading-group work-board-detail-head" },
+        h("div", { class: "ds-heading-label" }, back, h("span", { class: "field-hint" }, [c.project || "Shared canvas", c.promotedFromOrg ? "Promoted from personal workspace" : null].filter(Boolean).join(" · "))),
         h("h2", { tabindex: "-1", "data-work-heading": "" }, c.title),
         h("div", { class: "ds-focus-meta" },
           pill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : "accent" }),

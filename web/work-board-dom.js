@@ -13,8 +13,9 @@ export function workIdentity(item, { compact = false, presence = '', liveLabel =
   const visual = agentVisual(item?.agent || item?.product || 'Agent', { harness: item?.product });
   const fullName = [visual.label, item?.agent, item?.host, item?.profile].filter(Boolean).join(' · ');
   return h('span', { class: 'work-board-identity', title: fullName, 'aria-label': fullName },
-    identityMark(visualIcon(visual, { size: compact ? 14 : 18 }), { size: compact ? 'xs' : 'sm', presence }),
-    h('span', { class: 'work-board-identity-label' }, [item?.agent || visual.label, item?.host, item?.profile].filter(Boolean).join(' · ')),
+    h('span', { class: 'work-board-identity-main' },
+      identityMark(visualIcon(visual, { size: compact ? 14 : 18 }), { size: compact ? 'xs' : 'sm', presence }),
+      h('span', { class: 'work-board-identity-label' }, [item?.agent || visual.label, item?.host, item?.profile].filter(Boolean).join(' · '))),
     liveLabel ? liveSignal(liveLabel, { active: true, compact: true }) : null);
 }
 export function workState(text, { glyph = 'circle-dot' } = {}) { return h('span', { class: 'work-board-state' }, icon(glyph, { size: 15 }), h('span', {}, text)); }
