@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build Engram.app (macOS menu-bar companion + engramd + engram-hook) and wrap in a .dmg.
-# Set APPLE_SIGNING_IDENTITY for Developer ID signing.
+# Set APPLE_SIGNING_IDENTITY for Developer ID signing, and APPLE_NOTARY_PROFILE
+# (a `xcrun notarytool store-credentials` Keychain profile) for Apple notarization + stapling.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -31,13 +32,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDisplayName</key><string>Engram</string>
   <key>CFBundleExecutable</key><string>EngramMenuBar</string>
   <key>CFBundleIdentifier</key><string>computer.ani.engram.menubar</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Engram</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
@@ -49,16 +54,38 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   done
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
   codesign --verify --deep --strict "$APP"
+
+  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+    echo "== Notarizing and stapling $APP_NAME with profile $APPLE_NOTARY_PROFILE"
+    APP_ZIP="$STAGE/Engram-app.zip"
+    ditto -c -k --keepParent "$APP" "$APP_ZIP"
+    xcrun notarytool submit "$APP_ZIP" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+    spctl -a -vv -t exec "$APP"
+    rm -f "$APP_ZIP"
+  fi
 fi
 
-mkdir -p "$(dirname "$OUT_DMG")"
+DMG_STAGE="$STAGE/dmg-root"
+mkdir -p "$DMG_STAGE" "$(dirname "$OUT_DMG")"
+cp -R "$APP" "$DMG_STAGE/$APP_NAME"
+ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$OUT_DMG"
-hdiutil create -volname "Engram" -srcfolder "$APP" -ov -format UDZO "$OUT_DMG" >/dev/null
+hdiutil create -volname "Engram" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT_DMG" >/dev/null
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   echo "== Signing $OUT_DMG"
   codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT_DMG"
   codesign --verify --strict "$OUT_DMG"
+
+  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+    echo "== Notarizing and stapling $OUT_DMG with profile $APPLE_NOTARY_PROFILE"
+    xcrun notarytool submit "$OUT_DMG" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$OUT_DMG"
+    xcrun stapler validate "$OUT_DMG"
+    spctl -a -vv -t open --context context:primary-signature "$OUT_DMG"
+  fi
 fi
 
 if [ "${BUILD_RELEASE_ASSETS:-0}" = "1" ]; then
