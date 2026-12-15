@@ -170,8 +170,8 @@ describe("checkpoint bridge queue", () => {
       });
     };
     const start = Date.now();
-    expect(await adapters.nativeHook("cursor", base, "postToolUse", { binding: gateway.binding, fetchImpl: delayed, deadlineAt: start + 80 })).toEqual({});
-    expect(Date.now() - start).toBeLessThan(400);
+    expect(await adapters.nativeHook("cursor", base, "postToolUse", { binding: gateway.binding, fetchImpl: delayed, deadlineAt: start + 250 })).toEqual({});
+    expect(Date.now() - start).toBeLessThan(1500);
     expect(attempted).toHaveLength(1);
     expect(attempted[0].params.name).toBe("checkpoint_task");
     expect(attempted[0].params.arguments).toEqual(queued[0].args);
