@@ -1,0 +1,302 @@
+{
+  "benchmark": "LongMemEval-S",
+  "sourceUrl": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json",
+  "datasetSha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "datasetBytes": 277383467,
+  "recordedAt": "2026-12-15T19:30:47.984Z",
+  "gitCommit": "78af303",
+  "hardware": {
+    "cpu": "Apple M4",
+    "cores": 10,
+    "platform": "darwin 25.3.0 (arm64)",
+    "bunVersion": "1.3.10",
+    "rustcVersion": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "nativeFfiLoaded": true
+  },
+  "apiCostUsd": 0,
+  "wallTimeSeconds": 63.19,
+  "datasetCounts": {
+    "totalDatasetQuestions": 500,
+    "evaluatedQuestions": 470,
+    "abstentionQuestionsExcluded": 30
+  },
+  "overall": {
+    "cosine_64_session": {
+      "count": 470,
+      "recall1": 14.9,
+      "recall5": 38.7,
+      "recall10": 57.7,
+      "allRecall5": 27.2,
+      "allRecall10": 44.1,
+      "ndcg5": 21.2,
+      "ndcg10": 27.6,
+      "mrr": 27.6
+    },
+    "bm25_session": {
+      "count": 470,
+      "recall1": 88.1,
+      "recall5": 97.2,
+      "recall10": 98.5,
+      "allRecall5": 91.5,
+      "allRecall10": 95.2,
+      "ndcg5": 88.8,
+      "ndcg10": 90.4,
+      "mrr": 91.9
+    },
+    "engram_bitemporal_graph": {
+      "count": 470,
+      "recall1": 88.5,
+      "recall5": 97,
+      "recall10": 98.5,
+      "allRecall5": 92.3,
+      "allRecall10": 95.8,
+      "ndcg5": 89.7,
+      "ndcg10": 91.2,
+      "mrr": 92.1
+    }
+  },
+  "categories": {
+    "single-session-user": {
+      "count": 64,
+      "cosine_64_session": {
+        "count": 64,
+        "recall1": 7.8,
+        "recall5": 21.9,
+        "recall10": 42.2,
+        "allRecall5": 21.9,
+        "allRecall10": 42.2,
+        "ndcg5": 14.6,
+        "ndcg10": 21,
+        "mrr": 17.8
+      },
+      "bm25_session": {
+        "count": 64,
+        "recall1": 96.9,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 100,
+        "allRecall10": 100,
+        "ndcg5": 98.3,
+        "ndcg10": 98.3,
+        "mrr": 97.7
+      },
+      "engram_bitemporal_graph": {
+        "count": 64,
+        "recall1": 93.8,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 100,
+        "allRecall10": 100,
+        "ndcg5": 97,
+        "ndcg10": 97,
+        "mrr": 96
+      }
+    },
+    "single-session-assistant": {
+      "count": 56,
+      "cosine_64_session": {
+        "count": 56,
+        "recall1": 33.9,
+        "recall5": 46.4,
+        "recall10": 67.9,
+        "allRecall5": 46.4,
+        "allRecall10": 67.9,
+        "ndcg5": 40,
+        "ndcg10": 46.7,
+        "mrr": 41.9
+      },
+      "bm25_session": {
+        "count": 56,
+        "recall1": 100,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 100,
+        "allRecall10": 100,
+        "ndcg5": 100,
+        "ndcg10": 100,
+        "mrr": 100
+      },
+      "engram_bitemporal_graph": {
+        "count": 56,
+        "recall1": 100,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 100,
+        "allRecall10": 100,
+        "ndcg5": 100,
+        "ndcg10": 100,
+        "mrr": 100
+      }
+    },
+    "single-session-preference": {
+      "count": 30,
+      "cosine_64_session": {
+        "count": 30,
+        "recall1": 16.7,
+        "recall5": 26.7,
+        "recall10": 30,
+        "allRecall5": 26.7,
+        "allRecall10": 30,
+        "ndcg5": 21.1,
+        "ndcg10": 22.2,
+        "mrr": 23.4
+      },
+      "bm25_session": {
+        "count": 30,
+        "recall1": 40,
+        "recall5": 86.7,
+        "recall10": 90,
+        "allRecall5": 86.7,
+        "allRecall10": 90,
+        "ndcg5": 65.8,
+        "ndcg10": 66.8,
+        "mrr": 59.9
+      },
+      "engram_bitemporal_graph": {
+        "count": 30,
+        "recall1": 43.3,
+        "recall5": 80,
+        "recall10": 90,
+        "allRecall5": 80,
+        "allRecall10": 90,
+        "ndcg5": 62.9,
+        "ndcg10": 66.3,
+        "mrr": 59.5
+      }
+    },
+    "multi-session": {
+      "count": 121,
+      "cosine_64_session": {
+        "count": 121,
+        "recall1": 17.4,
+        "recall5": 42.1,
+        "recall10": 63.6,
+        "allRecall5": 22.8,
+        "allRecall10": 41.2,
+        "ndcg5": 19.7,
+        "ndcg10": 27.4,
+        "mrr": 31.2
+      },
+      "bm25_session": {
+        "count": 121,
+        "recall1": 87.6,
+        "recall5": 96.7,
+        "recall10": 98.3,
+        "allRecall5": 84.1,
+        "allRecall10": 91.4,
+        "ndcg5": 83.1,
+        "ndcg10": 86.4,
+        "mrr": 91.5
+      },
+      "engram_bitemporal_graph": {
+        "count": 121,
+        "recall1": 90.9,
+        "recall5": 99.2,
+        "recall10": 100,
+        "allRecall5": 88.3,
+        "allRecall10": 93.6,
+        "ndcg5": 87.4,
+        "ndcg10": 89.9,
+        "mrr": 94.5
+      }
+    },
+    "temporal-reasoning": {
+      "count": 127,
+      "cosine_64_session": {
+        "count": 127,
+        "recall1": 7.1,
+        "recall5": 45.7,
+        "recall10": 61.4,
+        "allRecall5": 28.7,
+        "allRecall10": 44.5,
+        "ndcg5": 19.3,
+        "ndcg10": 25.8,
+        "mrr": 23.9
+      },
+      "bm25_session": {
+        "count": 127,
+        "recall1": 85,
+        "recall5": 96.1,
+        "recall10": 98.4,
+        "allRecall5": 87.6,
+        "allRecall10": 93.2,
+        "ndcg5": 85.1,
+        "ndcg10": 87.4,
+        "mrr": 89.6
+      },
+      "engram_bitemporal_graph": {
+        "count": 127,
+        "recall1": 83.5,
+        "recall5": 94.5,
+        "recall10": 96.9,
+        "allRecall5": 88.3,
+        "allRecall10": 93.4,
+        "ndcg5": 85.4,
+        "ndcg10": 87.5,
+        "mrr": 88.1
+      }
+    },
+    "knowledge-update": {
+      "count": 72,
+      "cosine_64_session": {
+        "count": 72,
+        "recall1": 15.3,
+        "recall5": 34.7,
+        "recall10": 58.3,
+        "allRecall5": 22.2,
+        "allRecall10": 37.5,
+        "ndcg5": 18.5,
+        "ndcg10": 24.5,
+        "mrr": 27.1
+      },
+      "bm25_session": {
+        "count": 72,
+        "recall1": 97.2,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 98.6,
+        "allRecall10": 99.3,
+        "ndcg5": 97.3,
+        "ndcg10": 97.6,
+        "mrr": 98.3
+      },
+      "engram_bitemporal_graph": {
+        "count": 72,
+        "recall1": 98.6,
+        "recall5": 100,
+        "recall10": 100,
+        "allRecall5": 98.6,
+        "allRecall10": 99.3,
+        "ndcg5": 97.9,
+        "ndcg10": 98.2,
+        "mrr": 99.3
+      }
+    }
+  },
+  "latency": {
+    "cosine64Query": {
+      "p50Ms": 25.205,
+      "p95Ms": 53.006,
+      "p99Ms": 82.02,
+      "meanMs": 29.21
+    },
+    "bm25SessionQuery": {
+      "p50Ms": 10.182,
+      "p95Ms": 18.055,
+      "p99Ms": 33.317,
+      "meanMs": 11.547
+    },
+    "engramIngestPerHaystack": {
+      "p50Ms": 77.661,
+      "p95Ms": 139.846,
+      "p99Ms": 245.011,
+      "meanMs": 88.058
+    },
+    "engramQueryWithRustPpr": {
+      "p50Ms": 3.538,
+      "p95Ms": 6.867,
+      "p99Ms": 11.605,
+      "meanMs": 4.014
+    }
+  }
+}

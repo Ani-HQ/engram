@@ -2231,7 +2231,8 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
 {
   const host = document.getElementById('stage-benchmarks');
   if (host) {
-    const REPRO_CMD = 'cargo build --release --workspace && bun benchmarks/run.ts';
+    const SUITE_REPRO_CMD = 'cargo build --release --workspace && bun benchmarks/run.ts';
+    const LONGMEMEVAL_REPRO_CMD = 'cargo build --release -p engram-core-ffi && bun benchmarks/longmemeval.ts';
     const tabs = [
       {
         id: 'retrieval',
@@ -2358,12 +2359,65 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
           },
         ],
       },
+      {
+        id: 'longmemeval',
+        label: '4 · LongMemEval-S (500 Qs)',
+        reproCmd: LONGMEMEVAL_REPRO_CMD,
+        reproLabel: 'Reproduce locally ($0 API cost · 63s cached): ',
+        rawFileLabel: 'Raw longmemeval.json',
+        rawFileUrl: 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/results/longmemeval.json',
+        cards: [
+          {
+            title: 'Overall LongMemEval-S Session Recall@5 (R@1: 88.5% · MRR: 92.1%)',
+            sample: 'N = 470',
+            rows: [
+              ['accent', 'Engram Bi-Temporal Turn-Graph ($0 API)', '97.0% (R@10: 98.5%)', 97],
+              ['', 'Whole-Session Okapi BM25 baseline', '97.2% (NDCG@5: 88.8%)', 97.2],
+              ['', 'Whole-Session Cosine-64 baseline', '38.7% (R@1: 14.9%)', 38.7],
+            ],
+            note: 'Evaluated on HuggingFace xiaowu0162/longmemeval-cleaned (470 answerable Qs; 30 _abs abstention items excluded). Engram leads Recall@1 (88.5%), All-Evidence@5 (92.3%), NDCG@5 (89.7%), and MRR (92.1%).',
+          },
+          {
+            title: 'Multi-Session Synthesis Recall@5 (Cross-Conversation Facts)',
+            sample: 'N = 121',
+            rows: [
+              ['accent', 'Engram Bi-Temporal Turn-Graph', '99.2% (R@10: 100%)', 99.2],
+              ['', 'Whole-Session Okapi BM25 baseline', '96.7% (All-Ev@5: 84.1%)', 96.7],
+              ['', 'Whole-Session Cosine-64 baseline', '42.1%', 42.1],
+            ],
+            note: 'Cross-session rare-entity edges + Personalized PageRank boost multi-session synthesis (+2.5 pts Recall@5, +4.2 pts All-Evidence@5 over flat BM25).',
+          },
+          {
+            title: 'Knowledge-Update & Temporal-Reasoning Recall@5',
+            sample: 'N = 199',
+            rows: [
+              ['accent', 'Knowledge-Update Recall@5 (R@1: 98.6%)', '100.0% (MRR: 99.3%)', 100],
+              ['accent', 'Temporal-Reasoning Recall@5 (NDCG@5: 85.4%)', '94.5% (BM25: 96.1%)', 94.5],
+            ],
+            note: 'ACT-R temporal decay elevates fresher state updates without LLM reranking; single-session user (64 Qs) & assistant (56 Qs) both score 100% Recall@5.',
+          },
+          {
+            title: 'Per-Query Recall Latency & API Cost on LongMemEval-S',
+            sample: '$0.00 API',
+            rows: [
+              ['accent', 'Engram Rust FFI PPR Query (48–56 passages)', 'p50 3.54 ms · p95 6.87 ms', 14],
+              ['', 'Whole-Session BM25 scan baseline', 'p50 10.18 ms · p95 18.06 ms', 40],
+              ['', 'Whole-Session Cosine-64 baseline', 'p50 25.21 ms · p95 53.01 ms', 100],
+            ],
+            note: '2.9x faster query execution than flat Session-BM25 and 7.1x faster than Cosine-64, with $0.00 spent on external LLM or embedding APIs.',
+          },
+        ],
+      },
     ];
 
     let activeTabId = 'retrieval';
 
     const renderBenchmarks = () => {
       const current = tabs.find(t => t.id === activeTabId) || tabs[0];
+      const reproCmd = current.reproCmd || SUITE_REPRO_CMD;
+      const reproLabel = current.reproLabel || 'Reproduce locally in ~20s: ';
+      const rawFileLabel = current.rawFileLabel || 'Raw latest.json';
+      const rawFileUrl = current.rawFileUrl || 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/results/latest.json';
       const jump = document.querySelector('[data-jump="benchmarks"]');
 
       const bar = el('div', 'ds-stage-bar');
@@ -2378,11 +2432,11 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       copyBtn.addEventListener('click', async () => {
         if (jump) jump.dataset.done = 'true';
         try {
-          await navigator.clipboard.writeText(REPRO_CMD);
+          await navigator.clipboard.writeText(reproCmd);
           copyBtn.dataset.copied = 'true';
           copyTxt.textContent = 'Copied command';
         } catch {
-          copyTxt.textContent = REPRO_CMD;
+          copyTxt.textContent = reproCmd;
         }
         setTimeout(() => {
           delete copyBtn.dataset.copied;
@@ -2436,14 +2490,14 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       const foot = el('div', 'ds-stage-foot');
       const reproLine = el('span', '');
       reproLine.append(
-        'Reproduce locally in ~20s: ',
-        el('code', '', REPRO_CMD)
+        reproLabel,
+        el('code', '', reproCmd)
       );
       const links = el('div', 'ds-stage-actions');
       const resLink = el('a', 'ds-button small', 'View RESULTS.md');
       resLink.href = 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/RESULTS.md';
-      const jsonLink = el('a', 'ds-button small', 'Raw latest.json');
-      jsonLink.href = 'https://github.com/Ani-HQ/engram/blob/main/benchmarks/results/latest.json';
+      const jsonLink = el('a', 'ds-button small', rawFileLabel);
+      jsonLink.href = rawFileUrl;
       links.append(resLink, jsonLink);
       foot.append(reproLine, links);
 

@@ -43,3 +43,32 @@ Reproducible quality, compartment-isolation, multi-agent concurrency, and real-h
 - `libengram_core_ffi`: **1.92 MiB**
 - `engramd`: **5.16 MiB**
 - Backing database: **1** (`PostgreSQL 16 + pgvector`) — no Neo4j JVM, no ChromaDB, no Redis required.
+
+---
+
+## 3. Third-Party Public Benchmark: `LongMemEval-S` (ICLR 2025, 500 Questions)
+
+Evaluates Engram's compiled Rust retrieval engine (`engram_rank_memory_graph` via `bun:ffi`) against HuggingFace [`xiaowu0162/longmemeval-cleaned`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) (`longmemeval_s_cleaned.json`, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`) across **470 answerable multi-session chat histories** (`30` `_abs` unanswerable abstention items excluded; `500` total dataset items).
+
+- **External LLM / embedding API cost:** **`$0.00`** (`63.19s` full local run on Apple M4)
+- **Reproduce locally:** `cargo build --release -p engram-core-ffi && bun benchmarks/longmemeval.ts`
+- **Raw machine-readable output:** [`benchmarks/results/longmemeval.json`](results/longmemeval.json)
+
+### Overall Retrieval Quality & Query Latency ($N = 470$)
+
+| Retrieval Method | Recall@1 | Recall@5 | Recall@10 | All-Evidence@5 | NDCG@5 | MRR | Query Latency (`p50` / `p95`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Cosine-64 Baseline** *(whole session)* | 14.9% | 38.7% | 57.7% | 27.2% | 21.2% | 27.6% | 25.21 ms / 53.01 ms |
+| **Okapi BM25 Baseline** *(whole session, unstemmed)* | 88.1% | **97.2%** | **98.5%** | 91.5% | 88.8% | 91.9% | 10.18 ms / 18.06 ms |
+| **Engram Bi-Temporal Turn-Graph** *(Rust FFI PPR + ACT-R, `$0` API)* | **88.5%** | 97.0% | **98.5%** | **92.3%** | **89.7%** | **92.1%** | **3.54 ms / 6.87 ms** |
+
+### Per-Category Session `Recall@5` & Ranking Quality Breakdown
+
+| LongMemEval Category | $N$ | Cosine-64 R@5 | Session-BM25 R@5 | Engram R@5 | Engram R@1 | Engram R@10 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`multi-session`** *(cross-session synthesis)* | 121 | 42.1% | 96.7% | **99.2%** | **90.9%** | **100%** |
+| **`knowledge-update`** *(superseded facts)* | 72 | 34.7% | **100%** | **100%** | **98.6%** | **100%** |
+| **`single-session-user`** | 64 | 21.9% | **100%** | **100%** | 93.8% | **100%** |
+| **`single-session-assistant`** | 56 | 46.4% | **100%** | **100%** | **100%** | **100%** |
+| **`temporal-reasoning`** | 127 | 45.7% | **96.1%** | 94.5% | 83.5% | 96.9% |
+| **`single-session-preference`** | 30 | 26.7% | **86.7%** | 80.0% | **43.3%** | 90.0% |

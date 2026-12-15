@@ -15,6 +15,17 @@ Every run regenerates:
 - [`RESULTS.md`](RESULTS.md) — formatted tables with exact commit SHA, hardware specs, sample counts, and quantiles.
 - [`results/latest.json`](results/latest.json) — machine-readable JSON output for every suite.
 
+## Third-Party Public Benchmark: `LongMemEval-S` (500 Questions, `$0.00` Cost)
+
+Evaluates Engram's compiled Rust retrieval engine (`engram_rank_memory_graph` via `bun:ffi`) across HuggingFace [`xiaowu0162/longmemeval-cleaned`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) (`longmemeval_s_cleaned.json`) at `$0.00` external API cost:
+
+```bash
+cargo build --release -p engram-core-ffi
+bun benchmarks/longmemeval.ts
+```
+
+Downloads and SHA-256-verifies the dataset into `benchmarks/.cache/` (gitignored) on first run and writes [`results/longmemeval.json`](results/longmemeval.json).
+
 ## What Each Suite Tests (and Exact Baselines)
 
 1. **Temporal Superseding & 1-Hop Linked Dependency Recall (`N = 120` queries across 12 subsystems):**

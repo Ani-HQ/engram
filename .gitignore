@@ -14,5 +14,6 @@ release-state*.json
 # Rust build outputs, macOS companion app builds, and packaged bundles.
 /target/
 /apps/engram-menubar/.build/
+/benchmarks/.cache/
 *.mcpb
 *.dmg
