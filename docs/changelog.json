@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "5bca956",
+      "at": "2026-12-15T07:09:40Z",
+      "kind": "improved",
+      "title": "Auto-resolve on Go to Agent, Markdown formatting, and cleaner alert cards",
+      "summary": "Clicking Go to <Agent> on a Mac menu bar question now immediately resolves the notification locally and in the cloud (`answered_elsewhere`) as it jumps to that exact tab; formats bold, inline code, lists, and truncated Markdown cleanly in both the menu bar and web Attention view while stripping raw syntax from Web Push notifications; and streamlines menu bar alert cards with a clean editorial layout, top-right dismiss, structured branch/tool metadata, and quiet secondary actions."
+    },
+    {
       "sha": "fb6f8a0",
       "at": "2026-12-15T06:41:00Z",
       "kind": "improved",
@@ -436,7 +443,7 @@
       "at": "2026-10-24T17:34:24Z",
       "kind": "improved",
       "title": "Invite screen copy",
-      "summary": "The invite screen now reads: “No card required. Verify your email to get started.”",
+      "summary": "The invite screen now reads: \u201cNo card required. Verify your email to get started.\u201d",
       "pr": 28
     },
     {
