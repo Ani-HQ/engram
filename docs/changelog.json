@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "aeb56ac",
+      "at": "2026-12-15T06:00:21Z",
+      "kind": "improved",
+      "title": "Jump straight to the exact agent tab, rich question context, and solid segmented tabs",
+      "summary": "Replaces generic 'waiting for input' notices with the actual closing question, options, git branch, and recent tool context from Claude Code and Codex session transcripts; adds direct terminal tab and window focusing (`POST /admin/focus-agent` with native Warp `warp://session/<uuid>`, tmux, iTerm2, Apple Terminal, WezTerm, Kitty, Ghostty, and IDE support) on menu bar cards and live agent rows; separates live Remote Control alerts from detailed collapsible Memory Review cards; and updates `.ds-segmented` active tabs to a borderless solid fill."
+    },
+    {
       "sha": "cc36dcc",
       "at": "2026-12-14T19:36:13Z",
       "kind": "new",
