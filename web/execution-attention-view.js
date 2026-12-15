@@ -1,9 +1,50 @@
 import { h } from './profile.js';
 import { evidenceList, loadingState, observeLoadingMotion, slidingIndicator } from './design-system.js';
+import { renderMarkdown } from './markdown.js';
 import { attentionKinds, attentionStatus, attentionAvailability, filterAttention, isWaitingAttention, operationFields, stableWorkOrder, workTime, workAgo, workDeadline } from './work-board-model.js';
 import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, productName, codeScope, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, refreshWorkTimes } from './work-board-dom.js';
 
 const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent', response_window_ended: 'Engram response window ended' };
+
+function balanceTruncatedMarkdown(raw) {
+  return String(raw || '').replace(/\r\n/g, '\n').split('\n').map(line => {
+    let out = line;
+    if ((out.match(/`/g) || []).length % 2 === 1) {
+      const idx = out.lastIndexOf('`');
+      out = out.slice(0, idx) + out.slice(idx + 1);
+    }
+    if ((out.match(/\*\*/g) || []).length % 2 === 1) {
+      if (out.endsWith('...')) out = `${out.slice(0, -3)}**...`;
+      else if (out.endsWith('…')) out = `${out.slice(0, -1)}**…`;
+      else {
+        const idx = out.lastIndexOf('**');
+        out = out.slice(0, idx) + out.slice(idx + 2);
+      }
+    }
+    return out;
+  }).join('\n').trim();
+}
+
+function stripLegacyReasonMeta(raw) {
+  const lines = String(raw || '').replace(/\r\n/g, '\n').split('\n').map(l => l.trim());
+  return lines.filter(line => {
+    if (!line) return false;
+    if (line.startsWith('Branch ') && (line.includes('Recent tools:') || !line.includes('.'))) return false;
+    if (line.startsWith('Recent tools:')) return false;
+    if (line.startsWith('Asked via AskUserQuestion on branch ')) return false;
+    if (line.startsWith('Plan review requested on branch ')) return false;
+    return true;
+  }).join('\n').trim();
+}
+
+function markdownBlock(raw, className) {
+  const balanced = balanceTruncatedMarkdown(raw);
+  if (!balanced) return null;
+  if (typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function') {
+    return h('div', { class: className }, renderMarkdown(balanced));
+  }
+  return h('p', { class: className }, balanced.replace(/\*\*/g, '').replace(/`/g, ''));
+}
 
 export function executionAttentionView({ api, isCurrent = () => true, fail = () => {}, requestId = null, initialState = {}, onSelectRequest = () => {}, onCloseRequest = () => {}, onOpenJob = null, pollMs = 5000, now = () => Date.now() }) {
   let disposed = false, loading = false, listVersion = 0, detailVersion = 0, data = null, listError = '', detailError = '', rows = [];
@@ -76,7 +117,9 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       h('div', { class: 'ds-focus-content' },
         h('div', { class: 'ds-focus-meta' }, workState(attentionKinds[item.kind] || 'Needs attention', { glyph: item.kind === 'permission' ? 'key-round' : item.kind === 'question' ? 'message-square' : 'circle-alert' }), item.project && h('span', {}, item.project)),
         h('h3', { class: 'ds-focus-title' }, item.title || 'Request details unavailable'),
-        item.summary && h('p', { class: 'ds-focus-description' }, item.summary),
+        item.summary && (item.kind === 'question'
+          ? markdownBlock(item.summary, 'ds-focus-description work-board-markdown work-board-markdown--compact')
+          : h('p', { class: 'ds-focus-description' }, item.summary)),
         h('div', { class: 'ds-focus-meta' }, workIdentity(item, { presence: item.status === 'pending' ? 'working' : '', liveLabel: item.status === 'pending' && item.source === 'native' ? 'Live' : '' }), h('span', {}, item.source === 'native' ? 'Native request' : 'Agent-reported')),
         h('div', { class: 'ds-focus-meta' }, item.status !== 'pending' && h('span', {}, attentionStatus(item)), h('time', { datetime: item.createdAt, title: workTime(item.createdAt), 'data-work-relative': item.createdAt, 'data-work-prefix': item.status === 'pending' ? 'Waiting' : 'Received' }, item.status === 'pending' ? `Waiting ${workAgo(item.createdAt, clock()).replace(/ ago$/, '')}` : `Received ${workAgo(item.createdAt, clock())}`), item.source === 'native' && item.lastConfirmedAt && h('time', { datetime: item.lastConfirmedAt, title: workTime(item.lastConfirmedAt), 'data-work-relative': item.lastConfirmedAt, 'data-work-prefix': 'Confirmed' }, `Confirmed ${workAgo(item.lastConfirmedAt, clock())}`), item.kind === 'permission' && h('span', { title: item.expiresAt ? workTime(item.expiresAt) : undefined, 'data-work-deadline': item.expiresAt || '' }, workDeadline(item.expiresAt, clock()))),
         h('div', { class: 'work-board-actions' }, button(item.kind === 'permission' ? 'Review request' : 'View details', open, { class: 'small', 'data-work-focus': `request-${item.id}` }), item.taskId && jobLink(item.taskId))));
@@ -210,11 +253,12 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const primaryScopeSection = isQuestionItem
       ? workSection(
           'What the agent asked',
-          questionText ? h('p', { class: 'work-board-question-body' }, questionText) : h('p', { class: 'field-hint' }, 'No question text was supplied. Open the native session to reply.'),
+          questionText ? markdownBlock(questionText, 'work-board-question-body work-board-markdown') : h('p', { class: 'field-hint' }, 'No question text was supplied. Open the native session to reply.'),
           optionChips,
           questionMeta.length ? evidenceList(questionMeta, { label: 'Question context' }) : null,
         )
       : workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null);
+    const cleanedQuestionReason = isQuestionItem && item.reason ? stripLegacyReasonMeta(item.reason) : '';
     const content = [
       h('div', { class: 'ds-heading-group' }, h('div', { class: 'ds-heading-label' }, close), status, h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item, { presence: item.status === 'pending' ? 'working' : '', liveLabel: item.status === 'pending' && item.source === 'native' ? 'Live' : '' })),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
@@ -222,7 +266,11 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       primaryScopeSection,
       questionSteerSection || actions,
       item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, item.rememberRule ? 'Saved with this decision and recorded for workspace memory.' : 'Saved with this decision for the paired adapter.')) : null,
-      item.reason ? workSection(isQuestionItem ? 'Recent context' : 'Why it stopped', h('p', {}, item.reason), h('p', { class: 'field-hint' }, item.source === 'native' ? 'Context supplied by the native adapter.' : 'Observed from the active agent session.')) : null,
+      (isQuestionItem ? cleanedQuestionReason : item.reason) ? workSection(
+        isQuestionItem ? 'Recent context' : 'Why it stopped',
+        isQuestionItem ? markdownBlock(cleanedQuestionReason, 'work-board-markdown work-board-reason-body') : h('p', {}, item.reason),
+        h('p', { class: 'field-hint' }, item.source === 'native' ? 'Context supplied by the native adapter.' : 'Observed from the active agent session.'),
+      ) : null,
       item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'Open the linked job for its saved context and contributors.'), jobLink(item.taskId)) : null,
       workSection('Native session', item.handoff?.instructions ? h('p', {}, item.handoff.instructions) : null, h('div', { tabindex: '-1', 'data-native-session': '' }, evidenceList([
         { label: 'Agent', value: productName(item), note: item.source === 'native' ? 'Native request' : 'Agent-reported' },

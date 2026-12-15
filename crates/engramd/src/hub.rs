@@ -393,22 +393,8 @@ impl HubState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let mut reason_parts: Vec<String> = Vec::new();
-            if let Some(ref b) = branch {
-                reason_parts.push(format!("Branch {b}"));
-            }
-            if !recent_tools.is_empty() {
-                reason_parts.push(format!("Recent tools: {}", recent_tools.join(", ")));
-            }
-            let mut reason_str = reason_parts.join(" · ");
-            if let Some(note) = context_note {
-                if !reason_str.is_empty() {
-                    reason_str.push_str("\n");
-                }
-                reason_str.push_str(&note);
-            }
             QuestionAlertContext {
-                reason: if reason_str.is_empty() { None } else { Some(reason_str) },
+                reason: context_note,
                 branch,
                 recent_tools,
                 terminal: terminal_ctx.clone(),

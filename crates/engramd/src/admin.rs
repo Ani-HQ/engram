@@ -682,6 +682,7 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                             })
                                             .and_then(|s| s.terminal.clone())
                                     });
+                                    let op_args = op.and_then(|o| o.get("arguments"));
                                     approvals.push(json!({
                                         "kind": if req_kind == "question" { "question" } else { "attention" },
                                         "id": id,
@@ -690,6 +691,9 @@ fn handle_overview(state: &HubState) -> (u16, Value) {
                                         "harness": prod_raw,
                                         "agentLabel": prod_label,
                                         "project": req_item.get("project").and_then(Value::as_str),
+                                        "branch": op_args.and_then(|a| a.get("branch")).and_then(Value::as_str),
+                                        "recentTools": op_args.and_then(|a| a.get("recentTools")).cloned(),
+                                        "options": op_args.and_then(|a| a.get("options")).cloned(),
                                         "sessionId": req_sid,
                                         "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
                                         "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
@@ -1354,7 +1358,11 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
             .get("rememberRule")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        return dismiss_local_or_cloud_question(state, id, steering_note, remember_rule);
+        let opened_agent = body
+            .get("openedAgent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return dismiss_local_or_cloud_question(state, id, steering_note, remember_rule, opened_agent);
     }
 
     if matches!(kind, "permission" | "attention") {

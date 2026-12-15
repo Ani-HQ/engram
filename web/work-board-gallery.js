@@ -14,12 +14,18 @@ export function mountWorkBoardGallery() {
   const checkpoint = { id: 'example-checkpoint', revision: 1, lineage: 'main', savedBy: 'Example agent', savedAt: at(-60), trigger: 'milestone', record: { objective: job.objective, next: job.next, plan: [{ id: 's1', step: 'Inspect existing reports', status: 'done' }, { id: 's2', step: 'Review the reporting tests', status: 'doing' }], decisions: [{ text: 'Native acknowledgement and work resumed are separate states.' }], constraints: ['Fixed component example. No real agent or repository.'], refs: [{ kind: 'path', path: 'docs/EXAMPLE.md' }] } };
   let state = 'ready', pendingLoad = null;
   const reported = () => ({ ...request, id: 'example-report', kind: 'blocked', product: 'hermes', title: 'Illustrative: waiting for a project decision', summary: 'This reported blocker needs the native agent session.', operation: {}, status: 'pending', expiresAt: null, operationDigest: null, canDecide: false, source: 'reported' });
-  const payload = (id = request.id) => ({ request: id === 'example-report' ? reported() : { ...request, canDecide: request.status === 'pending' }, runtime: id === 'example-report' ? null : { id: 'example-runtime', status: 'online', lastSeenAt: at(-2) }, events: [{ id: 'example-event', type: id === 'example-report' ? 'reported' : 'requested', detail: id === 'example-report' ? 'Illustrative reported blocker received.' : 'Illustrative native request received.', at: request.createdAt, actor: 'Example adapter' }] });
-  const list = () => ({ requests: state === 'empty' ? [] : [payload().request, reported()], coverage: { paired: 1, online: 1 }, serverNow: at(0) });
+  const questionItem = () => ({ ...request, id: 'example-question', kind: 'question', product: 'claude-code', title: 'Illustrative: confirm app distribution scope', summary: '1. **App distribution.** Check `shopify.app.toml` so the app can install outside your org before sending the link.', reason: '**Ask for collaborator access** rather than sending a public install link.', operation: { tool: 'Notification', cwd: '/example/commerce', arguments: { question: '1. **App distribution.** Check `shopify.app.toml` so the app can install outside your org before sending the link.', branch: 'feat/agent-store-pages', recentTools: ['Bash', 'Read'], options: ['Check distribution first', 'Request collaborator access'] } }, status: 'pending', expiresAt: null, operationDigest: null, canDecide: false, source: 'native' });
+  const payload = (id = request.id) => ({
+    request: id === 'example-report' ? reported() : id === 'example-question' ? questionItem() : { ...request, canDecide: request.status === 'pending' },
+    runtime: id === 'example-report' ? null : { id: 'example-runtime', status: 'online', canReview: true, lastSeenAt: at(-2) },
+    events: [{ id: 'example-event', type: id === 'example-report' ? 'reported' : 'requested', detail: id === 'example-report' ? 'Illustrative reported blocker received.' : 'Illustrative native request received.', at: request.createdAt, actor: 'Example adapter' }],
+  });
+  const list = () => ({ requests: state === 'empty' ? [] : [payload().request, questionItem(), reported()], coverage: { paired: 1, online: 1 }, serverNow: at(0) });
   const api = {
     attention: async () => { if (state === 'error') throw new Error('Illustrative refresh failure.'); if (state === 'loading') return new Promise(resolve => { pendingLoad = resolve; }); return list(); },
     attentionRequest: async id => payload(id),
     decideAttention: async (_id, body) => { request.decision = body.choice; request.steeringNote = body.steeringNote || null; request.rememberRule = Boolean(body.rememberRule && body.steeringNote); request.status = 'decision_queued'; return payload(); },
+    steerExecutionRuntime: async () => ({ ok: true }),
     jobs: async () => ({ jobs: [job], more: false, serverNow: at(0) }),
     job: async () => ({ job, current: checkpoint, history: [checkpoint], requests: [payload().request], actions: [] }),
   };

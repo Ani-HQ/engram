@@ -301,9 +301,20 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
   if (!result.duplicate && (input.kind === "permission" || input.kind === "question")) {
     const label = PRODUCT_LABELS[runtime.product] || runtime.product;
     const isQuestion = input.kind === "question";
+    const stripMd = (raw: string) =>
+      raw
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/(^|\s)\*([^*\n]+)\*/g, "$1$2")
+        .replace(/^#{1,6}\s+/gm, "")
+        .replace(/\*{2,}/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
     const cmdText = !isQuestion && typeof input.operation?.command === "string" && input.operation.command.trim()
       ? `${input.title}: ${input.operation.command.trim()}`
-      : input.summary || input.title;
+      : stripMd(input.summary || input.title);
     await dispatchPushToReviewer(
       Number(runtime.org_id),
       String(runtime.reviewer_email),

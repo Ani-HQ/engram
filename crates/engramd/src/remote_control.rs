@@ -1012,6 +1012,7 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             .cloud_request_id
             .clone()
             .unwrap_or_else(|| t.local_id.clone());
+        let op_args = t.operation.get("arguments");
         items.push(json!({
             "kind": t.kind,
             "id": effective_id,
@@ -1022,6 +1023,9 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             "harness": t.runtime,
             "agentLabel": t.agent_label,
             "project": t.project,
+            "branch": op_args.and_then(|a| a.get("branch")).and_then(Value::as_str),
+            "recentTools": op_args.and_then(|a| a.get("recentTools")).cloned(),
+            "options": op_args.and_then(|a| a.get("options")).cloned(),
             "sessionId": t.session_id,
             "repoKey": t.repo_key,
             "tool": t.tool_name,
@@ -1971,11 +1975,19 @@ pub fn dismiss_local_or_cloud_question(
     id: &str,
     steering_note: Option<&str>,
     remember_rule: bool,
+    opened_agent: bool,
 ) -> (u16, Value) {
     let clean_steer = steering_note
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| redact_secrets(s).chars().take(1000).collect::<String>());
+    let detail_msg: &'static str = if clean_steer.is_some() {
+        "Operator queued a steering reply from Engram."
+    } else if opened_agent {
+        "Operator jumped to agent from Engram."
+    } else {
+        "Dismissed by operator in Engram."
+    };
 
     let mut matched: Option<LocalPermissionTicket> = None;
     if let Ok(mut guard) = state.pending_permissions.lock() {
@@ -2019,13 +2031,79 @@ pub fn dismiss_local_or_cloud_question(
                         ticket.operation_digest.clone(),
                         None,
                         "answered_elsewhere",
-                        if clean_steer.is_some() {
-                            "Operator queued a steering reply from Engram."
-                        } else {
-                            "Dismissed by operator in Engram."
-                        },
+                        detail_msg,
                     )],
                 );
+            }
+        }
+    } else if id.starts_with("ear_") {
+        // Fallback for cloud-originated or post-restart question items not currently in local RAM.
+        if let Ok(Some(cred)) = state.credentials.load() {
+            if let Some(ref session) = cred.companion_session {
+                if let Ok(resp) = crate::cloud::console_request(
+                    &cred.host,
+                    session,
+                    cred.workspace_id,
+                    "GET",
+                    &format!("/api/attention/{id}"),
+                    None,
+                ) {
+                    if resp.status == 200 {
+                        if let Some(req_obj) = resp.body.get("request") {
+                            let prod = req_obj
+                                .get("product")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let native_id = req_obj
+                                .get("nativeRequestId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let sid = req_obj
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let digest = req_obj
+                                .get("operationDigest")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if let Some(ref note) = clean_steer {
+                                let project = req_obj.get("project").and_then(Value::as_str);
+                                let cwd = req_obj
+                                    .get("operation")
+                                    .and_then(|o| o.get("cwd"))
+                                    .and_then(Value::as_str);
+                                let rk = cwd.map(|d| canonical_repo_key(Path::new(d)));
+                                enqueue_steer_note(
+                                    state,
+                                    if prod.is_empty() { None } else { Some(prod) },
+                                    if sid.is_empty() { None } else { Some(sid) },
+                                    rk.as_deref(),
+                                    project,
+                                    note,
+                                    remember_rule,
+                                );
+                            }
+                            if !prod.is_empty()
+                                && !native_id.is_empty()
+                                && !sid.is_empty()
+                                && !digest.is_empty()
+                            {
+                                spawn_native_ack_batch(
+                                    cred.clone(),
+                                    vec![(
+                                        prod.to_string(),
+                                        native_id.to_string(),
+                                        sid.to_string(),
+                                        digest.to_string(),
+                                        None,
+                                        "answered_elsewhere",
+                                        detail_msg,
+                                    )],
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3191,6 +3269,7 @@ mod tests {
             &state,
             &q_id,
             Some("Yes, activate traffic right away."),
+            false,
             false,
         );
         assert_eq!(d_code, 200);

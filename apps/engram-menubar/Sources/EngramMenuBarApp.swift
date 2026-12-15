@@ -286,6 +286,9 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     let harness: String?
     let agentLabel: String?
     let project: String?
+    let branch: String?
+    let recentTools: [String]
+    let options: [String]
     let sessionId: String?
     let repoKey: String?
     let tool: String?
@@ -312,6 +315,49 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         isPermission || isQuestion
     }
 
+    /// Extracts branch from structured field or legacy `Branch X · Recent tools: Y` reason prefix.
+    var effectiveBranch: String? {
+        if let b = branch?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            return b
+        }
+        guard let raw = reason, let firstLine = raw.split(separator: "\n").first else { return nil }
+        let line = String(firstLine).trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("Branch ") else { return nil }
+        let after = String(line.dropFirst("Branch ".count))
+        let piece = after.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        return piece.isEmpty ? nil : piece
+    }
+
+    /// Extracts recent tools from structured field or legacy reason prefix.
+    var effectiveRecentTools: [String] {
+        if !recentTools.isEmpty { return recentTools }
+        guard let raw = reason, let firstLine = raw.split(separator: "\n").first else { return [] }
+        let line = String(firstLine)
+        guard let range = line.range(of: "Recent tools: ") else { return [] }
+        return line[range.upperBound...]
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Returns only the human-readable context prose (stripping legacy `Branch ... · Recent tools: ...` header lines).
+    var cleanedContextNote: String? {
+        guard let raw = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let lines = raw.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let filtered = lines.filter { line in
+            if line.isEmpty { return false }
+            if line.hasPrefix("Branch ") && (line.contains("Recent tools:") || !line.contains(".")) {
+                return false
+            }
+            if line.hasPrefix("Recent tools:") { return false }
+            if line.hasPrefix("Asked via AskUserQuestion on branch ") { return false }
+            if line.hasPrefix("Plan review requested on branch ") { return false }
+            return true
+        }
+        let joined = filtered.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
     var relativeAge: String? {
         guard let raw = createdAt, !raw.isEmpty else { return nil }
         let frac = ISO8601DateFormatter()
@@ -335,6 +381,9 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case harness
         case agentLabel
         case project
+        case branch
+        case recentTools
+        case options
         case sessionId
         case repoKey
         case tool
@@ -344,6 +393,30 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case reason
         case terminal
         case createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        rawId = try c.decode(String.self, forKey: .rawId)
+        title = try c.decode(String.self, forKey: .title)
+        subtitle = try c.decode(String.self, forKey: .subtitle)
+        targetSphere = try c.decodeIfPresent(String.self, forKey: .targetSphere)
+        harness = try c.decodeIfPresent(String.self, forKey: .harness)
+        agentLabel = try c.decodeIfPresent(String.self, forKey: .agentLabel)
+        project = try c.decodeIfPresent(String.self, forKey: .project)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        recentTools = try c.decodeIfPresent([String].self, forKey: .recentTools) ?? []
+        options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        repoKey = try c.decodeIfPresent(String.self, forKey: .repoKey)
+        tool = try c.decodeIfPresent(String.self, forKey: .tool)
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        operationDigest = try c.decodeIfPresent(String.self, forKey: .operationDigest)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        terminal = try c.decodeIfPresent(TerminalFocusInfo.self, forKey: .terminal)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
     }
 }
 
@@ -429,6 +502,7 @@ final class DaemonController: ObservableObject {
     @Published var expandedSteerApprovalIds: Set<String> = []
     @Published var approvalSteerNotes: [String: String] = [:]
     @Published var approvalSaveRules: Set<String> = []
+    @Published var dismissedApprovalIds: Set<String> = []
     @Published var expandedSteerSessionIds: Set<String> = []
     @Published var sessionSteerNotes: [String: String] = [:]
     @Published var sessionSaveRules: Set<String> = []
@@ -568,6 +642,8 @@ final class DaemonController: ObservableObject {
                 guard let self else { return }
                 if code == 200, let data, let decoded = try? JSONDecoder().decode(AdminOverview.self, from: data) {
                     self.overview = decoded
+                    let currentIds = Set(decoded.approvals.map(\.id))
+                    self.dismissedApprovalIds = self.dismissedApprovalIds.intersection(currentIds)
                     for d in decoded.pendingDrains where d.status == "launched" {
                         if !self.seenLaunchedDrainIds.contains(d.id) {
                             self.seenLaunchedDrainIds.insert(d.id)
@@ -741,13 +817,19 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    func resolveApproval(_ item: ApprovalEntry, decision: String) {
+    func resolveApproval(_ item: ApprovalEntry, decision: String, openedAgent: Bool = false) {
+        if item.isQuestion && decision == "dismiss" {
+            dismissedApprovalIds.insert(item.id)
+        }
         busyApprovalId = item.id
         var payload: [String: Any] = [
             "kind": item.kind,
             "id": item.rawId,
             "decision": decision,
         ]
+        if openedAgent {
+            payload["openedAgent"] = true
+        }
         if let target = item.targetSphere, !target.isEmpty {
             payload["targetSphere"] = target
         }
@@ -769,12 +851,33 @@ final class DaemonController: ObservableObject {
                     self.approvalSteerNotes.removeValue(forKey: item.id)
                     self.approvalSaveRules.remove(item.id)
                     self.expandedSteerApprovalIds.remove(item.id)
-                    self.lastMessage = !steer.isEmpty ? "Decision + steering sent" : "Decision saved"
+                    if !openedAgent {
+                        self.lastMessage = !steer.isEmpty ? "Decision + steering sent" : "Decision saved"
+                    }
                 } else {
+                    self.dismissedApprovalIds.remove(item.id)
                     self.lastMessage = "Could not apply decision"
                 }
                 self.refreshOverview()
             }
+        }
+    }
+
+    func openAgentAndResolve(_ item: ApprovalEntry) {
+        if item.isQuestion {
+            resolveApproval(item, decision: "dismiss", openedAgent: true)
+        }
+        focusAgent(
+            harness: item.harness,
+            cwd: item.cwd,
+            project: item.project,
+            sessionId: item.sessionId,
+            requestId: item.rawId,
+            terminal: item.terminal,
+            label: item.agentLabel
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            NSApp.keyWindow?.close()
         }
     }
 
@@ -1249,8 +1352,9 @@ struct MenuBarPopoverView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 12) {
                     if let ov = controller.overview {
-                        let remoteItems = ov.approvals.filter { $0.isRemoteControl }
-                        let reviewItems = ov.approvals.filter { $0.isReview }
+                        let visibleApprovals = ov.approvals.filter { !controller.dismissedApprovalIds.contains($0.id) }
+                        let remoteItems = visibleApprovals.filter { $0.isRemoteControl }
+                        let reviewItems = visibleApprovals.filter { $0.isReview }
                         if !ov.daemon.companionLinked {
                             linkMacCard(ov)
                         }
@@ -1422,308 +1526,81 @@ struct MenuBarPopoverView: View {
     private func approvalsSection(_ approvals: [ApprovalEntry]) -> some View {
         let hasPermission = approvals.contains { $0.isPermission }
         let hasQuestion = approvals.contains { $0.isQuestion }
+        let sectionTone = (hasQuestion && !hasPermission) ? Brand.accent : Brand.warning
         let headerTitle = if hasPermission && hasQuestion {
-            "REMOTE CONTROL · NEEDS ATTENTION (\(approvals.count))"
+            "NEEDS ATTENTION · \(approvals.count)"
         } else if hasPermission {
-            "REMOTE CONTROL · NEEDS APPROVAL (\(approvals.count))"
+            "NEEDS APPROVAL · \(approvals.count)"
         } else if hasQuestion {
-            "REMOTE CONTROL · AGENT QUESTION (\(approvals.count))"
+            "NEEDS YOUR INPUT · \(approvals.count)"
         } else {
-            "NEEDS APPROVAL (\(approvals.count))"
+            "NEEDS APPROVAL · \(approvals.count)"
         }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                LivePulseDot(color: sectionTone, size: 5, active: true)
                 Text(headerTitle)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(hasQuestion && !hasPermission ? Brand.accent : Brand.warning)
+                    .foregroundStyle(sectionTone)
                 Spacer()
             }
 
             ForEach(approvals.prefix(4)) { item in
                 let steerOpen = controller.expandedSteerApprovalIds.contains(item.id)
-                let steerText = controller.approvalSteerNotes[item.id] ?? ""
-                let hasSteer = !steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let saveRule = controller.approvalSaveRules.contains(item.id)
-
-                VStack(alignment: .leading, spacing: 7) {
-                    if item.isPermission || item.isQuestion {
-                        HStack(spacing: 6) {
-                            ProviderLogoMark(
-                                harness: item.harness,
-                                label: item.agentLabel,
-                                size: 22,
-                                isLive: true,
-                                fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
-                            )
-                            Text(item.agentLabel ?? item.harness ?? "Agent")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Brand.ink)
-                                .lineLimit(1)
-                            if let proj = item.project, !proj.isEmpty {
-                                Text("· \(proj)")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                                    .lineLimit(1)
-                            }
-                            if !item.isQuestion, let tool = item.tool, !tool.isEmpty {
-                                Text("· \(tool)")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            LiveSignalBadge(
-                                text: item.isQuestion ? "Question" : "Live",
-                                color: item.isQuestion ? Brand.accent : Brand.warning
-                            )
-                            if let age = item.relativeAge {
-                                Text(age)
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                            }
-                        }
-
-                        Text(item.isQuestion ? item.subtitle : (item.command ?? item.subtitle))
-                            .font(.system(size: 11, weight: .medium, design: item.isQuestion ? .default : .monospaced))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(item.isQuestion ? 4 : 3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(7)
-                            .background(Brand.canvas)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        if item.isQuestion, let reason = item.reason, !reason.isEmpty {
-                            Text(reason)
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.muted)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } else {
-                        Text(item.title)
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(item.subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Brand.muted)
-                            .lineLimit(2)
-                    }
-
-                    if (item.isPermission || item.isQuestion) && steerOpen {
-                        VStack(alignment: .leading, spacing: 5) {
-                            TextField(
-                                item.isQuestion ? "Queue a reply or steering note for next step…" : "Tell agent what to do instead…",
-                                text: Binding(
-                                    get: { controller.approvalSteerNotes[item.id] ?? "" },
-                                    set: { controller.approvalSteerNotes[item.id] = $0 }
-                                )
-                            )
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Brand.canvas)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.accent.opacity(0.4), lineWidth: 1))
-                            .onSubmit {
-                                controller.resolveApproval(item, decision: item.isQuestion ? "steer" : "deny")
-                            }
-
-                            Button {
-                                if saveRule {
-                                    controller.approvalSaveRules.remove(item.id)
-                                } else {
-                                    controller.approvalSaveRules.insert(item.id)
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: saveRule ? "checkmark.square.fill" : "square")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
-                                    Text("Save steering instruction to project memory")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Brand.muted)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        if item.isQuestion {
-                            if hasSteer {
-                                Button("Send steer") {
-                                    controller.resolveApproval(item, decision: "steer")
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Brand.accent)
-                                .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                RemoteAlertCard(
+                    item: item,
+                    steerOpen: steerOpen,
+                    steerNote: Binding(
+                        get: { controller.approvalSteerNotes[item.id] ?? "" },
+                        set: { controller.approvalSteerNotes[item.id] = $0 }
+                    ),
+                    saveRule: saveRule,
+                    isBusy: controller.busyApprovalId == item.id,
+                    onGoToAgent: {
+                        controller.openAgentAndResolve(item)
+                    },
+                    onFocusOnly: {
+                        controller.focusAgent(
+                            harness: item.harness,
+                            cwd: item.cwd,
+                            project: item.project,
+                            sessionId: item.sessionId,
+                            requestId: item.rawId,
+                            terminal: item.terminal,
+                            label: item.agentLabel
+                        )
+                    },
+                    onOpenDetails: {
+                        let hash = item.rawId.hasPrefix("ear_") ? "inbox?request=\(item.rawId)" : "inbox"
+                        controller.openConsole(hash: hash)
+                    },
+                    onToggleSteer: {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            if steerOpen {
+                                controller.expandedSteerApprovalIds.remove(item.id)
                             } else {
-                                Button {
-                                    controller.focusAgent(
-                                        harness: item.harness,
-                                        cwd: item.cwd,
-                                        project: item.project,
-                                        sessionId: item.sessionId,
-                                        requestId: item.rawId,
-                                        terminal: item.terminal,
-                                        label: item.agentLabel
-                                    )
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "arrow.up.forward.app")
-                                            .font(.system(size: 9, weight: .semibold))
-                                        Text("Go to \(item.agentLabel ?? "Agent")")
-                                    }
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Brand.accent)
-                                    .foregroundStyle(Brand.accentInk)
-                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .help("Jump straight to this agent’s terminal tab or window")
-                            }
-
-                            Button("More info") {
-                                let hash = item.rawId.hasPrefix("ear_") ? "inbox?request=\(item.rawId)" : "inbox"
-                                controller.openConsole(hash: hash)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .help("Open full question details in the Engram web app")
-
-                            Button {
-                                withAnimation(.easeOut(duration: 0.14)) {
-                                    if steerOpen {
-                                        controller.expandedSteerApprovalIds.remove(item.id)
-                                    } else {
-                                        controller.expandedSteerApprovalIds.insert(item.id)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.triangle.turn.up.right.diamond")
-                                        .font(.system(size: 9))
-                                    Text(steerOpen ? "Hide" : "Steer")
-                                        .font(.system(size: 10, weight: .medium))
-                                }
-                                .foregroundStyle(steerOpen ? Brand.accent : Brand.muted)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Brand.raised)
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                controller.resolveApproval(item, decision: "dismiss")
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(Brand.muted)
-                                    .frame(width: 22, height: 22)
-                                    .background(Brand.raised)
-                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .help("Dismiss this question alert")
-                        } else {
-                            Button(hasSteer ? "Approve + Note" : "Approve") {
-                                controller.resolveApproval(item, decision: "approve")
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-                            Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
-                                controller.resolveApproval(item, decision: item.isPermission ? "deny" : "reject")
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-                            if item.isPermission {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.14)) {
-                                        if steerOpen {
-                                            controller.expandedSteerApprovalIds.remove(item.id)
-                                        } else {
-                                            controller.expandedSteerApprovalIds.insert(item.id)
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "arrow.triangle.turn.up.right.diamond")
-                                            .font(.system(size: 9))
-                                        Text(steerOpen ? "Hide" : "Steer")
-                                            .font(.system(size: 10, weight: .medium))
-                                    }
-                                    .foregroundStyle(steerOpen ? Brand.accent : Brand.muted)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Brand.raised)
-                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    controller.focusAgent(
-                                        harness: item.harness,
-                                        cwd: item.cwd,
-                                        project: item.project,
-                                        sessionId: item.sessionId,
-                                        requestId: item.rawId,
-                                        terminal: item.terminal,
-                                        label: item.agentLabel
-                                    )
-                                } label: {
-                                    Image(systemName: "arrow.up.forward.app")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(Brand.muted)
-                                        .frame(width: 22, height: 22)
-                                        .background(Brand.raised)
-                                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .help("Jump to \(item.agentLabel ?? "agent") window or terminal tab")
+                                controller.expandedSteerApprovalIds.insert(item.id)
                             }
                         }
-
-                        Spacer()
+                    },
+                    onSelectOption: { opt in
+                        controller.approvalSteerNotes[item.id] = opt
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            _ = controller.expandedSteerApprovalIds.insert(item.id)
+                        }
+                    },
+                    onToggleSaveRule: {
+                        if saveRule {
+                            controller.approvalSaveRules.remove(item.id)
+                        } else {
+                            controller.approvalSaveRules.insert(item.id)
+                        }
+                    },
+                    onResolve: { decision in
+                        controller.resolveApproval(item, decision: decision)
                     }
-                    .disabled(controller.busyApprovalId == item.id)
-                }
-                .padding(9)
-                .background(Brand.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder((item.isQuestion ? Brand.accent : Brand.warning).opacity(0.35), lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
@@ -3446,6 +3323,421 @@ private struct ActiveSessionCard: View {
     }
 }
 
+private enum MarkdownFormatter {
+    static func attributed(_ raw: String, codeColor: Color = Brand.accent) -> AttributedString {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                var s = String(line).trimmingCharacters(in: .whitespaces)
+                if let range = s.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+                    let rest = String(s[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    s = rest.isEmpty ? "" : "**\(rest)**"
+                } else if let range = s.range(of: #"^[-*•]\s+"#, options: .regularExpression) {
+                    s = "• " + String(s[range.upperBound...])
+                }
+                return balanceInlineTokens(s)
+            }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let options = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        if var parsed = try? AttributedString(markdown: normalized, options: options) {
+            for run in parsed.runs {
+                if run.inlinePresentationIntent?.contains(.code) == true {
+                    parsed[run.range].foregroundColor = codeColor
+                    parsed[run.range].backgroundColor = Brand.canvas.opacity(0.85)
+                }
+            }
+            return parsed
+        }
+        return AttributedString(stripSyntax(raw))
+    }
+
+    private static func balanceInlineTokens(_ line: String) -> String {
+        var out = line
+        if out.filter({ $0 == "`" }).count % 2 == 1, let last = out.lastIndex(of: "`") {
+            out.remove(at: last)
+        }
+        if countOccurrences(of: "**", in: out) % 2 == 1 {
+            if out.hasSuffix("...") {
+                out = String(out.dropLast(3)) + "**..."
+            } else if out.hasSuffix("…") {
+                out = String(out.dropLast(1)) + "**…"
+            } else if let range = out.range(of: "**", options: .backwards) {
+                out.removeSubrange(range)
+            }
+        }
+        return out
+    }
+
+    private static func countOccurrences(of needle: String, in haystack: String) -> Int {
+        var count = 0
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let found = haystack.range(of: needle, range: searchRange) {
+            count += 1
+            searchRange = found.upperBound..<haystack.endIndex
+        }
+        return count
+    }
+
+    private static func stripSyntax(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+    }
+}
+
+private struct QuietActionButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var active: Bool = false
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon = systemImage {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5, weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(active ? Brand.accent : (hovered ? Brand.ink : Brand.muted))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(active ? Brand.accent.opacity(0.11) : (hovered ? Brand.raised : Color.clear))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct RemoteAlertCard: View {
+    let item: ApprovalEntry
+    let steerOpen: Bool
+    @Binding var steerNote: String
+    let saveRule: Bool
+    let isBusy: Bool
+    let onGoToAgent: () -> Void
+    let onFocusOnly: () -> Void
+    let onOpenDetails: () -> Void
+    let onToggleSteer: () -> Void
+    let onSelectOption: (String) -> Void
+    let onToggleSaveRule: () -> Void
+    let onResolve: (String) -> Void
+    @State private var dismissHover = false
+
+    private var hasSteer: Bool {
+        !steerNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var accentColor: Color {
+        item.isQuestion ? Brand.accent : Brand.warning
+    }
+
+    private var subtitleMeta: String {
+        var parts: [String] = []
+        if let proj = item.project, !proj.isEmpty {
+            parts.append(proj)
+        }
+        if let br = item.effectiveBranch, !br.isEmpty {
+            parts.append(br)
+        } else if !item.isQuestion, let tool = item.tool, !tool.isEmpty {
+            parts.append(tool)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Header: Provider logo + Agent identity + quiet top-right dismiss/focus
+            HStack(alignment: .center, spacing: 9) {
+                ProviderLogoMark(
+                    harness: item.harness,
+                    label: item.agentLabel,
+                    size: 26,
+                    isLive: true,
+                    fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.agentLabel ?? item.harness ?? "Agent")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                        LiveSignalBadge(
+                            text: item.isQuestion ? "Waiting" : "Approval",
+                            color: accentColor
+                        )
+                    }
+                    if !subtitleMeta.isEmpty {
+                        Text(subtitleMeta)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Brand.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    if let age = item.relativeAge {
+                        Text(age)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Brand.muted.opacity(0.85))
+                    }
+                    if item.isQuestion {
+                        Button {
+                            onResolve("dismiss")
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(dismissHover ? Brand.ink : Brand.muted)
+                                .frame(width: 22, height: 22)
+                                .background(dismissHover ? Brand.raised : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { dismissHover = $0 }
+                        .help("Dismiss alert")
+                    } else if item.isPermission {
+                        Button(action: onFocusOnly) {
+                            Image(systemName: "arrow.up.forward.app")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(dismissHover ? Brand.ink : Brand.muted)
+                                .frame(width: 22, height: 22)
+                                .background(dismissHover ? Brand.raised : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { dismissHover = $0 }
+                        .help("Jump to \(item.agentLabel ?? "agent") terminal tab or window")
+                    }
+                }
+            }
+
+            // Body: Editorial Markdown prose for questions; crisp code well for shell permissions
+            if item.isQuestion {
+                HStack(alignment: .top, spacing: 9) {
+                    Capsule(style: .continuous)
+                        .fill(Brand.accent.opacity(0.62))
+                        .frame(width: 2)
+                        .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(MarkdownFormatter.attributed(item.subtitle))
+                            .font(.system(size: 12))
+                            .foregroundStyle(Brand.ink)
+                            .lineSpacing(2.5)
+                            .lineLimit(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if !item.options.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(item.options.prefix(4), id: \.self) { opt in
+                                        Button {
+                                            onSelectOption(opt)
+                                        } label: {
+                                            Text(opt)
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Brand.ink)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3.5)
+                                                .background(Brand.raised)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                        .strokeBorder(Brand.hairline, lineWidth: 1)
+                                                )
+                                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        if let note = item.cleanedContextNote, !note.isEmpty {
+                            Text(MarkdownFormatter.attributed(note, codeColor: Brand.muted))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Brand.muted)
+                                .lineSpacing(1.8)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !item.effectiveRecentTools.isEmpty {
+                            HStack(spacing: 4) {
+                                Image(systemName: "wrench.and.screwdriver")
+                                    .font(.system(size: 8.5))
+                                Text("Recent: \(item.effectiveRecentTools.prefix(3).joined(separator: ", "))")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundStyle(Brand.muted.opacity(0.8))
+                        }
+                    }
+                }
+            } else {
+                Text(item.command ?? item.subtitle)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Brand.ink)
+                    .lineSpacing(2)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(9)
+                    .background(Brand.canvas)
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
+            if steerOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(
+                        item.isQuestion ? "Queue a reply or steering note for next step…" : "Tell agent what to do instead…",
+                        text: $steerNote
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Brand.canvas)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.accent.opacity(0.45), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .onSubmit {
+                        onResolve(item.isQuestion ? "steer" : "deny")
+                    }
+
+                    Button(action: onToggleSaveRule) {
+                        HStack(spacing: 5) {
+                            Image(systemName: saveRule ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 10))
+                                .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
+                            Text("Save steering instruction to project memory")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Brand.muted)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Footer: One strong primary action + quiet secondary text actions
+            HStack(spacing: 6) {
+                if item.isQuestion {
+                    if hasSteer {
+                        Button {
+                            onResolve("steer")
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 9.5))
+                                Text("Send steer")
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: onGoToAgent) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.up.forward.app")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Go to \(item.agentLabel ?? "Agent")")
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Jump straight to this agent’s tab and resolve this alert")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    QuietActionButton(
+                        title: steerOpen ? "Hide" : "Steer",
+                        systemImage: "arrow.triangle.turn.up.right.diamond",
+                        active: steerOpen,
+                        action: onToggleSteer
+                    )
+                    QuietActionButton(
+                        title: "Details",
+                        action: onOpenDetails
+                    )
+                    .help("Open full question details in Engram web app")
+                } else {
+                    Button(hasSteer ? "Approve + Note" : "Approve") {
+                        onResolve("approve")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Brand.accent)
+                    .foregroundStyle(Brand.accentInk)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
+                        onResolve(item.isPermission ? "deny" : "reject")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Brand.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    Spacer(minLength: 4)
+
+                    if item.isPermission {
+                        QuietActionButton(
+                            title: steerOpen ? "Hide" : "Steer",
+                            systemImage: "arrow.triangle.turn.up.right.diamond",
+                            active: steerOpen,
+                            action: onToggleSteer
+                        )
+                    }
+                }
+            }
+            .disabled(isBusy)
+        }
+        .padding(11)
+        .background(Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
 private struct HostPill: View {
     let title: String
     let selected: Bool
@@ -3651,7 +3943,9 @@ struct EngramMenuBarApp: App {
         MenuBarExtra {
             MenuBarPopoverView(controller: controller)
         } label: {
-            let pendingCount = controller.overview?.approvals.filter { $0.isRemoteControl }.count ?? 0
+            let pendingCount = controller.overview?.approvals.filter {
+                $0.isRemoteControl && !controller.dismissedApprovalIds.contains($0.id)
+            }.count ?? 0
             HStack(spacing: 3) {
                 Image(systemName: controller.overview?.ok == true ? "waveform.path.ecg" : "waveform.path.ecg.rectangle")
                 if pendingCount > 0 {
