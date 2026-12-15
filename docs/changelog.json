@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "f2fef22",
+      "at": "2026-12-15T18:51:26Z",
+      "kind": "fixed",
+      "title": "Actionable WAL Retry, Dismiss, and permanent conflict cleanup",
+      "summary": "Fixed `POST /sync` (Retry) to actually re-queue previously failed transient WAL items instead of leaving `Sync warning` stuck forever, pruned permanently non-retryable validation/conflict responses (`revision_conflict`, `record_too_large`, etc.) so they cannot wedge the sync banner, and added a `Dismiss` action beside `Retry` in the Mac menu bar."
+    },
+    {
       "sha": "8a9bf53",
       "at": "2026-12-15T17:40:07Z",
       "kind": "improved",
