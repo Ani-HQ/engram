@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "c0330d0",
+      "at": "2026-12-15T09:54:50Z",
+      "kind": "improved",
+      "title": "Apple-notarized and stapled macOS app and DMG",
+      "summary": "Added `CFBundlePackageType=APPL`, an Applications drag-to-install link, and automated Apple notarization, ticket stapling, and `spctl` Gatekeeper verification to the macOS build pipeline so `Engram.app` and `Engram-macOS-arm64.dmg` open cleanly on any Apple Silicon Mac without Gatekeeper warnings."
+    },
+    {
       "sha": "953a607",
       "at": "2026-12-15T08:24:23Z",
       "kind": "improved",
