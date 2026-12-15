@@ -2,6 +2,13 @@
   "repository": "https://github.com/Ani-HQ/engram",
   "entries": [
     {
+      "sha": "8a9bf53",
+      "at": "2026-12-15T17:40:07Z",
+      "kind": "improved",
+      "title": "Instant (~78ms) menu bar overview and animated Start Local Hub loader",
+      "summary": "Replaced 8+ sequential blocking cloud HTTP calls inside `GET /admin/overview` with a shared keep-alive `ureq::Agent` pool and a single-flight parallel background cloud refresher, eliminating menu bar poll pileups and false offline timeouts (>15s timeout -> 78ms steady-state); added single-flight overview polling and an animated step-by-step `Start Local Hub` loader with sonar rings, progress rail, and live socket checks."
+    },
+    {
       "sha": "c0330d0",
       "at": "2026-12-15T09:54:50Z",
       "kind": "improved",
