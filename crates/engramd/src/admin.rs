@@ -281,6 +281,7 @@ pub fn handle_admin_request(
         ("POST", "/admin/preferences/terminal") => handle_set_terminal_preference(state, &parsed_body),
         ("POST", "/admin/preferences/autocapture") => handle_set_autocapture_preference(state, &parsed_body),
         ("POST", "/admin/preferences/remote-approvals") => handle_set_remote_approvals_preference(state, &parsed_body),
+        ("POST", "/admin/wal/dismiss-failed") => handle_wal_dismiss_failed(state),
         ("POST", "/admin/auth/unlink") => handle_auth_unlink(state),
         _ => (404, json!({ "error": "not_found" })),
     };
@@ -1684,6 +1685,13 @@ fn handle_set_autocapture_preference(state: &HubState, body: &Value) -> (u16, Va
         return (500, json!({ "error": e }));
     }
     (200, json!({ "ok": true, "autoCaptureCommits": enabled }))
+}
+
+fn handle_wal_dismiss_failed(state: &HubState) -> (u16, Value) {
+    match state.store.dismiss_failed_wal() {
+        Ok(dismissed) => (200, json!({ "ok": true, "dismissed": dismissed })),
+        Err(e) => (500, json!({ "error": e })),
+    }
 }
 
 fn handle_auth_unlink(state: &HubState) -> (u16, Value) {

@@ -199,8 +199,12 @@ impl HubState {
                                     .and_then(Value::as_str)
                             })
                             .unwrap_or("mcp_tool_error");
-                        let _ = self.store.mark_wal_retry(item.id, msg);
-                        failed += 1;
+                        if crate::store::is_permanent_wal_error(msg) {
+                            let _ = self.store.delete_wal_item(item.id);
+                        } else {
+                            let _ = self.store.mark_wal_retry(item.id, msg);
+                            failed += 1;
+                        }
                     }
                 }
                 Err(err) => {
@@ -291,15 +295,18 @@ impl HubState {
                 )
             }
             ("POST", "/sync") => {
+                let requeued = self.store.requeue_failed_wal().unwrap_or(0);
                 let (sent, failed) = self.drain_wal(25);
                 let stats = self.store.stats().ok();
                 (
                     200,
                     json!({
                         "ok": true,
+                        "requeued": requeued,
                         "sent": sent,
                         "failed": failed,
                         "walPending": stats.as_ref().map(|s| s.wal_pending).unwrap_or(0),
+                        "walFailed": stats.as_ref().map(|s| s.wal_failed).unwrap_or(0),
                     }),
                 )
             }

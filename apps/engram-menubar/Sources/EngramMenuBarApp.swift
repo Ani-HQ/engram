@@ -1129,15 +1129,29 @@ final class DaemonController: ObservableObject {
     func syncNow() {
         guard let url = URL(string: "http://127.0.0.1:\(port)/sync") else { return }
         isBusy = true
-        var req = URLRequest(url: url, timeoutInterval: 5.0)
+        var req = URLRequest(url: url, timeoutInterval: 15.0)
         req.httpMethod = "POST"
+        if let token = hubToken(), !token.isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-Engram-Hub-Token")
+        }
         URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
             Task { @MainActor in
                 self?.isBusy = false
                 self?.lastMessage = "Queue synced"
-                self?.refreshOverview()
+                self?.refreshOverview(force: true)
             }
         }.resume()
+    }
+
+    func dismissFailedSync() {
+        isBusy = true
+        sendAdmin(method: "POST", path: "/admin/wal/dismiss-failed", body: [:]) { [weak self] _, _, _ in
+            Task { @MainActor in
+                self?.isBusy = false
+                self?.lastMessage = "Cleared failed sync events"
+                self?.refreshOverview(force: true)
+            }
+        }
     }
 
     func unlinkMac() {
@@ -2976,19 +2990,33 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Brand.ink)
             Spacer()
-            Button {
-                controller.syncNow()
-            } label: {
-                Text(controller.isBusy ? "Retrying…" : "Retry")
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Brand.surface)
-                    .foregroundStyle(Brand.ink)
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+            HStack(spacing: 6) {
+                Button {
+                    controller.syncNow()
+                } label: {
+                    Text(controller.isBusy ? "Retrying…" : "Retry")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Brand.surface)
+                        .foregroundStyle(Brand.ink)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isBusy)
+
+                Button {
+                    controller.dismissFailedSync()
+                } label: {
+                    Text("Dismiss")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(Brand.muted)
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isBusy)
             }
-            .buttonStyle(.plain)
-            .disabled(controller.isBusy)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

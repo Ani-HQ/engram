@@ -285,6 +285,57 @@ impl EncryptedLocalStore {
         Ok(())
     }
 
+    pub fn delete_wal_item(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        conn.execute("DELETE FROM wal_queue WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Re-queue previously failed WAL items so a manual Retry / `POST /sync` actually re-attempts them.
+    /// Permanent non-retryable validation/conflict rejections (e.g. `revision_conflict`, `record_too_large`)
+    /// are pruned so they cannot wedge the Sync warning indicator permanently.
+    pub fn requeue_failed_wal(&self) -> Result<usize, String> {
+        let now = now_ms();
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, last_error FROM wal_queue WHERE status = 'failed'")
+            .map_err(|e| e.to_string())?;
+        let failed_rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut requeued = 0usize;
+        for (id, err) in failed_rows {
+            if is_permanent_wal_error(&err) {
+                let _ = conn.execute("DELETE FROM wal_queue WHERE id = ?1", params![id]);
+            } else if conn
+                .execute(
+                    "UPDATE wal_queue SET status = 'pending', attempts = 0, next_retry = ?1 WHERE id = ?2",
+                    params![now, id],
+                )
+                .unwrap_or(0)
+                > 0
+            {
+                requeued += 1;
+            }
+        }
+        Ok(requeued)
+    }
+
+    pub fn dismiss_failed_wal(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let removed = conn
+            .execute("DELETE FROM wal_queue WHERE status = 'failed'", [])
+            .map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
     pub fn mark_wal_retry(&self, id: i64, error: &str) -> Result<(), String> {
         let now = now_ms();
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
@@ -445,6 +496,38 @@ pub fn compact_home_display(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// Returns true when the cloud rejected an immutable WAL payload with a deterministic
+/// domain/validation error that can never succeed on retry.
+pub fn is_permanent_wal_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("cloud_unreachable")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("temporarily")
+        || lower.contains("unavailable")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+    {
+        return false;
+    }
+    lower.contains("revision_conflict")
+        || lower.contains("record_too_large")
+        || lower.contains("task moved on")
+        || lower.contains("invalid_arguments")
+        || lower.contains("invalid_params")
+        || lower.contains("validation_error")
+        || lower.contains("unknown_tool")
+        || lower.contains("method not found")
+        || lower.contains("sphere_denied")
+        || lower.contains("policy_denied")
+        || lower.contains("read_only")
+        || lower.contains("forbidden")
+        || lower.contains("not_found")
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -527,6 +610,44 @@ mod tests {
 
         store_b.mark_wal_sent(due[0].id).unwrap();
         assert_eq!(store_b.stats().unwrap().wal_pending, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn requeue_and_dismiss_failed_wal_handle_transient_vs_permanent_errors() {
+        let path = std::env::temp_dir().join(format!("engramd-wal-retry-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let store = EncryptedLocalStore::open(&path, [7u8; 32]).unwrap();
+        let transient_id = store.enqueue_wal("req_net_1", "record_action", r#"{"summary":"net"}"#).unwrap();
+        let conflict_id = store.enqueue_wal("req_conf_1", "checkpoint_task", r#"{"title":"stale"}"#).unwrap();
+
+        for _ in 0..MAX_WAL_ATTEMPTS {
+            store.mark_wal_retry(transient_id, "cloud_unreachable: timed out reading response").unwrap();
+            store.mark_wal_retry(conflict_id, r#"{"ok":false,"code":"revision_conflict"}"#).unwrap();
+        }
+        assert_eq!(store.stats().unwrap().wal_failed, 2);
+
+        // Permanent validation/conflict error is recognized; transient network timeout is retryable.
+        assert!(is_permanent_wal_error(r#"{"ok":false,"code":"revision_conflict"}"#));
+        assert!(is_permanent_wal_error(r#"{"ok":false,"code":"record_too_large"}"#));
+        assert!(!is_permanent_wal_error("cloud_unreachable: timed out reading response"));
+
+        // Manual Retry requeues transient failures and drops permanent conflicts.
+        let requeued = store.requeue_failed_wal().unwrap();
+        assert_eq!(requeued, 1);
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.wal_failed, 0);
+        assert_eq!(stats.wal_pending, 1);
+
+        // Dismiss removes remaining failed entries cleanly.
+        for _ in 0..MAX_WAL_ATTEMPTS {
+            store.mark_wal_retry(transient_id, "cloud_unreachable: offline").unwrap();
+        }
+        assert_eq!(store.stats().unwrap().wal_failed, 1);
+        assert_eq!(store.dismiss_failed_wal().unwrap(), 1);
+        assert_eq!(store.stats().unwrap().wal_failed, 0);
 
         let _ = std::fs::remove_file(&path);
     }
