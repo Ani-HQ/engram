@@ -160,22 +160,34 @@ describe("email-bound beta signup", () => {
   });
 
   test("public beta offers no open trial while self-hosting and paid billing cards retain their paths", () => {
-    const catalog = { mode: "hosted", plans: [{ id: "cloud", name: "Cloud", description: "Hosted", monthlyPrice: 19, features: ["Cancel any time"] }, { id: "self-hosted", name: "Self-hosted", description: "Run it", monthlyPrice: 0, features: [] }] };
+    const catalog = {
+      mode: "hosted",
+      plans: [
+        { id: "self-hosted", name: "Self-hosted", description: "Run it", monthlyPrice: 0, features: [] },
+        { id: "cloud", name: "Solo Pro", description: "Hosted", monthlyPrice: 15, annualMonthlyPrice: 12, features: ["Cancel any time"] },
+        { id: "team", name: "Team", description: "Shared", monthlyPrice: 49, includedSeats: 3, extraSeatMonthlyPrice: 15, features: [] },
+      ],
+    };
     const view = planCards(catalog, undefined, undefined, beta) as Element;
     expect(view.textContent).toContain("Closed beta · invited access");
-    const cloud = view.children[0], selfHosted = view.children[1];
+    expect(view.children).toHaveLength(3);
+    const selfHosted = view.children[0], cloud = view.children[1], team = view.children[2];
+    expect(find(selfHosted, item => item.tag === "strong").textContent).toBe("$0");
     expect(find(cloud, item => item.tag === "strong").textContent).toBe("60 days free");
     expect(cloud.textContent).toContain("with an invite");
+    expect(cloud.textContent).toContain("then $15/mo ($12/mo annual)");
     expect(cloud.textContent).toContain("Starts after email verification. No card needed. Jev is separate.");
-    expect(find(selfHosted, item => item.tag === "strong").textContent).toBe("$0");
+    expect(find(team, item => item.tag === "strong").textContent).toBe("$49");
+    expect(team.textContent).toContain("Includes 3 seats · +$15/seat/mo · USD");
     expect(view.textContent).not.toMatch(/14-day|Subscribe when/);
-    expect(all(view).filter(item => item.tag === "a").map(item => item.attrs.href)).toEqual(["/app#invite", "/self-host"]);
+    expect(all(view).filter(item => item.tag === "a").map(item => item.attrs.href)).toEqual(["/self-host", "/app#invite", "https://x.com/anirudh_twt"]);
     expect((planCards(catalog) as Element).textContent).toContain("Start a 14-day trial");
     const regular = planCards(catalog, undefined, undefined, open) as Element;
-    expect(find(regular.children[0], item => item.tag === "strong").textContent).toBe("$19");
-    expect(regular.children[0].textContent).toContain("/ workspace / month");
-    expect(regular.children[0].textContent).not.toContain("60 days free");
-    expect(catalog.plans[0].monthlyPrice).toBe(19);
+    expect(find(regular.children[1], item => item.tag === "strong").textContent).toBe("$15");
+    expect(regular.children[1].textContent).toContain("/ workspace / month");
+    expect(regular.children[1].textContent).toContain("$12/mo billed annually");
+    expect(regular.children[1].textContent).not.toContain("60 days free");
+    expect(catalog.plans[1].monthlyPrice).toBe(15);
     expect(all(planCards({ ...catalog, mode: "self-hosted" }, undefined, undefined, beta) as Element).find(item => item.attrs.href === "/hosted")).toBeDefined();
   });
 });

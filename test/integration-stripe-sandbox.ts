@@ -148,7 +148,7 @@ try {
   await ensureComplimentaryAccessSchema(db);
   const product = await stripe("products", { name: "Engram isolated Cloud test", "metadata[app]": "engram-e2e" });
   productId = product.id;
-  const price = await stripe("prices", { product: product.id, currency: "usd", unit_amount: "1900", "recurring[interval]": "month" });
+  const price = await stripe("prices", { product: product.id, currency: "usd", unit_amount: "1500", "recurring[interval]": "month" });
   priceId = price.id;
   const portal = await stripe("billing_portal/configurations", { "business_profile[headline]": "Engram disposable test", "features[subscription_cancel][enabled]": "true", "features[subscription_cancel][mode]": "at_period_end", "features[payment_method_update][enabled]": "true", "features[invoice_history][enabled]": "true" });
   portalId = portal.id;
@@ -229,7 +229,7 @@ try {
   check(new URL(checkoutUrl).hostname === "checkout.stripe.com", "Checkout URL is Stripe-hosted");
   const row = (await db`SELECT * FROM workspace_billing WHERE org_id=${firstOrgId}`)[0];
   const session = await stripe("checkout/sessions/" + row.checkout_session_id);
-  check(session.livemode === false && session.mode === "subscription" && session.amount_total === 1900 && session.customer === customer.id, "Real Checkout uses the configured test price and authenticated workspace mapping");
+  check(session.livemode === false && session.mode === "subscription" && session.amount_total === 1500 && session.customer === customer.id, "Real Checkout uses the configured test price and authenticated workspace mapping");
   check((await api("/checkout", { plan: "cloud" })).status === 200, "Checkout retries reuse the existing session");
 
   // The public tunnel exposes only this disposable service. No production
@@ -293,7 +293,7 @@ try {
   subscription = await wait(() => stripe("subscriptions/" + paidSession.subscription), value => (value.items.data[0].current_period_end ?? value.current_period_end) > firstEnd, "test renewal period");
   check(subscription.status === "active", "Simulated renewal remains paid in Stripe test mode");
   const renewalInvoice = await wait(() => stripe("invoices/" + (typeof subscription.latest_invoice === "string" ? subscription.latest_invoice : subscription.latest_invoice.id)), value => value.status === "paid", "renewal invoice payment");
-  check(renewalInvoice.status === "paid" && renewalInvoice.amount_paid === 1900, "The real Stripe sandbox produced a paid1900cent renewal invoice");
+  check(renewalInvoice.status === "paid" && renewalInvoice.amount_paid === 1500, "The real Stripe sandbox produced a paid 1500-cent renewal invoice");
   await received("invoice.paid", renewalInvoice.id, "real renewal invoice delivery");
   await wait(() => getBillingSummary(owner, deps), value => !!value.currentPeriodEndsAt && new Date(value.currentPeriodEndsAt).getTime() > firstEnd * 1000 && value.canWrite, "renewal entitlement refresh");
   report.renewalVerified = true;
@@ -319,7 +319,7 @@ try {
   const failedInvoiceId = typeof subscription.latest_invoice === "string" ? subscription.latest_invoice : subscription.latest_invoice.id;
   check(failedInvoiceId !== renewalInvoice.id, "Failure is a new subscription invoice");
   const failedInvoice = await wait(() => stripe("invoices/" + failedInvoiceId), value => value.status === "open" && value.attempt_count > 0, "real failed invoice attempt");
-  check(failedInvoice.amount_remaining === 1900 && failedInvoice.amount_paid === 0, "Failed test invoice remains genuinely unpaid");
+  check(failedInvoice.amount_remaining === 1500 && failedInvoice.amount_paid === 0, "Failed test invoice remains genuinely unpaid");
   await received("invoice.payment_failed", failedInvoiceId, "real failed invoice delivery");
   await wait(() => getBillingSummary(owner, deps), value => !value.canWrite && ["past_due", "unpaid"].includes(value.status), "payment failure blocks Engram writes");
   await assert.rejects(() => requireHostedWriteAccess(owner, deps), (error: any) => error.status === 402); checks++;
@@ -334,7 +334,7 @@ try {
   await stripe("subscriptions/" + paidSession.subscription, { default_payment_method: recoveryMethod.id });
   await stripe("invoices/" + failedInvoiceId + "/pay", { payment_method: recoveryMethod.id });
   const recoveredInvoice = await wait(() => stripe("invoices/" + failedInvoiceId), value => value.status === "paid", "failed invoice recovery payment");
-  check(recoveredInvoice.amount_paid === 1900 && recoveredInvoice.amount_remaining === 0, "Recovery pays the original failed test invoice");
+  check(recoveredInvoice.amount_paid === 1500 && recoveredInvoice.amount_remaining === 0, "Recovery pays the original failed test invoice");
   await received("invoice.paid", failedInvoiceId, "real recovery invoice delivery");
   subscription = await wait(() => stripe("subscriptions/" + paidSession.subscription), value => value.status === "active", "recovered subscription");
   await wait(() => getBillingSummary(owner, deps), value => value.canWrite && value.status === "active", "recovery restores Engram writes");

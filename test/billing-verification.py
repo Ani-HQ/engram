@@ -19,7 +19,7 @@ ORIGIN = "https://engram.example.test"
 def fixtures():
     return {
         "account": {"id": "acct_fixture", "charges_enabled": True},
-        "prices/price_fixture": {"id": "price_fixture", "active": True, "livemode": False, "currency": "usd", "unit_amount": 1900, "type": "recurring", "product": "engram_cloud_workspace", "recurring": {"interval": "month", "interval_count": 1, "usage_type": "licensed"}},
+        "prices/price_fixture": {"id": "price_fixture", "active": True, "livemode": False, "currency": "usd", "unit_amount": 1500, "type": "recurring", "product": "engram_cloud_workspace", "recurring": {"interval": "month", "interval_count": 1, "usage_type": "licensed"}},
         "products/engram_cloud_workspace": {"active": True, "livemode": False, "metadata": {"app": "engram"}},
         "billing_portal/configurations/bpc_fixture": {"id": "bpc_fixture", "active": True, "livemode": False, "metadata": {"app": "engram"}, "default_return_url": ORIGIN + "/app#billing", "features": {"subscription_cancel": {"enabled": True, "mode": "at_period_end"}, "invoice_history": {"enabled": True}, "payment_method_update": {"enabled": True}, "customer_update": {"enabled": True}, "subscription_update": {"enabled": False}}},
         "webhook_endpoints?limit=100": {"data": [{"id": "we_fixture", "url": ORIGIN + "/api/billing/webhook", "status": "enabled", "livemode": False, "metadata": {"app": "engram"}, "api_version": verify.VERSION, "enabled_events": sorted(verify.EVENTS)}], "has_more": False},
@@ -38,7 +38,7 @@ class BillingVerificationTests(unittest.TestCase):
     def test_configuration_uses_only_expected_reads_and_reports_no_secret_values(self):
         report, calls = check(fixtures())
         self.assertEqual(calls, ["account", "prices/price_fixture", "products/engram_cloud_workspace", "billing_portal/configurations/bpc_fixture", "webhook_endpoints?limit=100"])
-        self.assertTrue(report["priceMatchesUsd19Monthly"])
+        self.assertTrue(report["priceMatchesUsd15Monthly"])
         self.assertEqual(report["chargesCreated"], 0)
         self.assertFalse(report["paymentRoundtripVerified"])
         for value in ("acct_fixture", "price_fixture", "bpc_fixture", "we_fixture"):
@@ -47,7 +47,7 @@ class BillingVerificationTests(unittest.TestCase):
     def test_wrong_merchant_price_portal_and_webhook_fail_closed(self):
         bad = fixtures(); bad["account"]["id"] = "acct_other"
         with self.assertRaisesRegex(verify.VerificationError, "merchant"): check(bad)
-        bad = fixtures(); bad["prices/price_fixture"]["unit_amount"] = 19000
+        bad = fixtures(); bad["prices/price_fixture"]["unit_amount"] = 15000
         with self.assertRaisesRegex(verify.VerificationError, "amount"): check(bad)
         bad = fixtures(); bad["billing_portal/configurations/bpc_fixture"]["default_return_url"] = "https://other.example.test"
         with self.assertRaisesRegex(verify.VerificationError, "return URL"): check(bad)

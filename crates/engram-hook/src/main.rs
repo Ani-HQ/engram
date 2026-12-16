@@ -3,7 +3,6 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -361,34 +360,37 @@ fn validate_warp_focus_url(raw: &str) -> Option<String> {
     None
 }
 
-fn find_ancestor_tty() -> Option<String> {
-    let mut pid = std::process::id();
-    for _ in 0..8 {
-        let out = Command::new("ps")
-            .args(["-o", "ppid=,tty=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            break;
-        }
-        let line = String::from_utf8_lossy(&out.stdout);
-        let mut parts = line.split_whitespace();
-        let ppid: u32 = parts.next()?.parse().ok()?;
-        let tty = parts.next().unwrap_or("");
-        if !tty.is_empty() && tty != "??" && tty != "?" {
-            let full = if tty.starts_with("/dev/") {
-                tty.to_string()
-            } else {
-                format!("/dev/{tty}")
-            };
-            return Some(full);
-        }
-        if ppid <= 1 || ppid == pid {
-            break;
-        }
-        pid = ppid;
+fn resolve_term_program(
+    raw_term_program: Option<&str>,
+    host_app_name: Option<&str>,
+    has_warp_focus: bool,
+    has_iterm: bool,
+    has_kitty: bool,
+    has_wezterm: bool,
+) -> Option<String> {
+    let clean_tp = raw_term_program
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_multiplexer = clean_tp
+        .map(|s| s.eq_ignore_ascii_case("tmux") || s.eq_ignore_ascii_case("screen"))
+        .unwrap_or(false);
+    if let Some(tp) = clean_tp.filter(|_| !is_multiplexer) {
+        return Some(tp.to_string());
     }
-    None
+    if let Some(app_name) = host_app_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(app_name.to_string());
+    }
+    if has_warp_focus {
+        Some("WarpTerminal".to_string())
+    } else if has_iterm {
+        Some("iTerm.app".to_string())
+    } else if has_kitty {
+        Some("kitty".to_string())
+    } else if has_wezterm {
+        Some("WezTerm".to_string())
+    } else {
+        clean_tp.map(str::to_string)
+    }
 }
 
 fn capture_terminal_context() -> Option<Value> {
@@ -399,39 +401,46 @@ fn capture_terminal_context() -> Option<Value> {
                 .map(|uuid| format!("warp://session/{uuid}"))
                 .and_then(|u| validate_warp_focus_url(&u))
         });
-    let term_program = clean_env_val("TERM_PROGRAM", 80).or_else(|| {
-        if focus_url.is_some() {
-            Some("WarpTerminal".to_string())
-        } else if clean_env_val("GHOSTTY_RESOURCES_DIR", 200).is_some() {
-            Some("ghostty".to_string())
-        } else if clean_env_val("ITERM_SESSION_ID", 120).is_some() {
-            Some("iTerm.app".to_string())
-        } else if clean_env_val("KITTY_WINDOW_ID", 64).is_some() {
-            Some("kitty".to_string())
-        } else if clean_env_val("WEZTERM_PANE", 64).is_some() {
-            Some("WezTerm".to_string())
-        } else {
-            None
-        }
-    });
+    let raw_term_program = clean_env_val("TERM_PROGRAM", 80);
+    let tmux_pane = clean_env_val("TMUX_PANE", 64);
+    let ancestor = engram_core::host_app::discover_ancestor_host_and_tty(
+        std::process::id(),
+        tmux_pane.as_deref(),
+    );
+    let has_iterm = clean_env_val("ITERM_SESSION_ID", 120).is_some();
+    let has_kitty = clean_env_val("KITTY_WINDOW_ID", 64).is_some();
+    let has_wezterm = clean_env_val("WEZTERM_PANE", 64).is_some();
+    let term_program = resolve_term_program(
+        raw_term_program.as_deref(),
+        ancestor.host_app.as_ref().map(|h| h.app_name.as_str()),
+        focus_url.is_some(),
+        has_iterm,
+        has_kitty,
+        has_wezterm,
+    );
     let term_session_id = clean_env_val("WARP_TERMINAL_SESSION_UUID", 120)
         .or_else(|| clean_env_val("ITERM_SESSION_ID", 120))
         .or_else(|| clean_env_val("TERM_SESSION_ID", 120))
         .or_else(|| clean_env_val("WEZTERM_PANE", 64))
         .or_else(|| clean_env_val("KITTY_WINDOW_ID", 64));
-    let tmux_pane = clean_env_val("TMUX_PANE", 64);
-    let tty = find_ancestor_tty();
+    let tty = ancestor.tty;
 
     if focus_url.is_none()
         && term_program.is_none()
         && term_session_id.is_none()
         && tmux_pane.is_none()
         && tty.is_none()
+        && ancestor.host_app.is_none()
     {
         return None;
     }
 
     let mut obj = serde_json::Map::new();
+    if let Some(host) = ancestor.host_app {
+        obj.insert("hostAppPath".into(), Value::String(host.app_path));
+        obj.insert("hostAppName".into(), Value::String(host.app_name));
+        obj.insert("hostPid".into(), Value::Number(host.host_pid.into()));
+    }
     if let Some(u) = focus_url {
         obj.insert("focusUrl".into(), Value::String(u));
     }
@@ -965,6 +974,26 @@ mod tests {
                 Some(&json!({ "decision": "passthrough" }))
             ),
             json!({})
+        );
+    }
+
+    #[test]
+    fn resolves_host_app_agnostic_term_program_directly_and_through_tmux() {
+        assert_eq!(
+            resolve_term_program(Some("ghostty"), Some("Ghostty"), false, false, false, false).as_deref(),
+            Some("ghostty")
+        );
+        assert_eq!(
+            resolve_term_program(None, Some("Rio"), false, false, false, false).as_deref(),
+            Some("Rio")
+        );
+        assert_eq!(
+            resolve_term_program(Some("tmux"), Some("Alacritty"), false, false, false, false).as_deref(),
+            Some("Alacritty")
+        );
+        assert_eq!(
+            resolve_term_program(Some("tmux"), None, false, false, false, false).as_deref(),
+            Some("tmux")
         );
     }
 }

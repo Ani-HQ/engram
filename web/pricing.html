@@ -29,11 +29,13 @@
       </div></div>
     <div class="m-nav-item"><button type="button" class="m-nav-trigger" data-menu-trigger aria-expanded="false" aria-controls="menu-developers">Developers<span class="ds-icon" data-icon="chevron-down" aria-hidden="true"></span></button>
       <div class="ds-menu" id="menu-developers">
+        <a href="/guide"><span class="ds-icon-tile"><span class="ds-icon" data-icon="sparkles"></span></span><strong>3-minute interactive guide</strong><span>Hands-on walkthrough with live UI components</span></a>
         <a href="/how-it-works#connections"><span class="ds-icon-tile"><span class="ds-icon" data-icon="plug-zap"></span></span><strong>Connect your agents</strong><span>Mac menu bar app, one-command CLI, and OAuth</span></a>
         <a href="/self-host"><span class="ds-icon-tile"><span class="ds-icon" data-icon="database"></span></span><strong>Self-host</strong><span>MIT licensed, Rust + Postgres core in Docker Compose</span></a>
         <a href="https://github.com/Ani-HQ/engram/blob/main/docs/WIRING.md"><span class="ds-icon-tile"><span class="ds-icon" data-icon="file-text"></span></span><strong>Connection guide</strong><span>Exact setup for every client</span></a>
         <a href="/changelog"><span class="ds-icon-tile"><span class="ds-icon" data-icon="git-branch"></span></span><strong>Changelog</strong><span>What shipped, and when</span></a>
       </div></div>
+    <a class="m-nav-link" href="/guide">Guide</a>
     <a class="m-nav-link" href="/pricing" aria-current="page">Pricing</a>
     <a class="m-nav-link" href="/support">Support</a>
     <div class="m-nav-mobile-actions"><a class="ds-button m-button" href="/app#signin">Sign in</a><a class="ds-button m-button" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a></div>
@@ -45,30 +47,192 @@
   </div>
   <button type="button" class="m-nav-toggle" data-nav-toggle aria-controls="site-nav" aria-expanded="false" aria-label="Open menu"><span class="ds-icon" data-icon="menu" aria-hidden="true"></span></button>
 </div></header>
-<main id="main" tabindex="-1"><section class="m-page-hero-band ds-dotgrid"><div class="m-wrap"><div class="m-page-hero" data-reveal><span class="ds-kicker"><span class="ds-icon" data-icon="cloud" aria-hidden="true"></span>Pricing</span><h1>Free to self-host. <span class="m-accent">Hosted when you’re ready.</span></h1><p>Self-host the MIT-licensed source at no cost, or ask for a place in the hosted closed beta. Either way, every core feature — Spheres scoping, Workboard handoffs, shared memory, and the Mac companion — is included.</p></div></div></section>
-<div class="m-wrap"><div class="m-pricing-intro"><h2>Hosted access is invitation only.</h2><p>Ask for an invitation to the closed beta. Already have a code? <a href="/app#invite">Redeem it with your email</a>. Existing members can <a href="/app#signin">sign in</a>.</p><div class="m-actions"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/app#invite">Redeem an invite</a></div></div>
-<div id="pricing-plans" aria-live="polite"><p class="ds-notice public-message" role="status">Loading the current plans…</p></div>
-<noscript><p class="public-message">Enable JavaScript to load this installation’s current plan catalog. Self-hosting is MIT licensed; hosted access is currently invite only. <a href="/support">Contact support for current plan details.</a></p></noscript>
-<p class="m-quiet-note" id="open-source-support">As Engram earns revenue, we’ll use a portion to sponsor open-source projects. Built on <a href="https://github.com/garrytan/gbrain">gbrain</a> and other open-source tools.</p>
-<section class="m-section" aria-labelledby="pricing-questions"><div class="m-section-head"><h2 id="pricing-questions">Know what you’re getting.</h2><p>Prices and availability above follow this installation’s current plan catalog.</p></div><div class="m-faq">
-<details><summary>What does hosted access include?</summary><p id="cloud-price-faq">The hosted core app includes shared memory, Spheres &amp; compartment scoping rules, Workboard handoffs, activity history, and unlimited agent connections. Current access and pricing appear above. Optional external AI depends on operator configuration and workspace consent.</p></details>
-<details><summary>How does the closed beta work?</summary><p id="cloud-access-faq">Open a single-use invite link, enter your email, and verify that inbox to claim it. An invitation can also be restricted to one email address. New friend invitations include 60 days of unlimited knowledge transfers in a personal workspace, starting after verification, without a card. Your workspace shows the exact end date and a link to ask for an extension. Jev has separate permission and usage costs. Existing paid subscriptions keep their own terms.</p></details>
-<details><summary>What do I pay for with self-hosting?</summary><p>The Engram source is free under MIT. You cover your infrastructure, backups, operations, and any optional provider costs. Self-hosted mode does not call Engram’s billing service or require a license key.</p></details>
-<details><summary>How is optional Jev usage billed?</summary><p>Jev uses TypeSafe for optional routing, ranking, and review suggestions. Core memory, keyword search, and activity work with it off. Jev has its own workspace permission, separate from Voyage embeddings and OpenAI briefs.</p><p id="jev-price-faq">Billable Jev requires a paid Cloud subscription, a published customer rate, and the owner’s explicit acceptance. Current rates are loaded from this installation’s plan catalog. Complimentary access alone does not authorize usage charges.</p><p>The owner chooses a monthly soft budget. New calls stop when settled spend reaches it; calls already in flight can complete and take the total over budget. Pending calls are not included in settled spend, and unknown usage is excluded from customer billing. A workspace explicitly funded by the operator receives no Jev usage charge.</p></details>
-<details><summary>Are my memories public on any plan?</summary><p>No. Workspaces are private by default. An owner can choose to publish an aggregate activity profile, which excludes memory contents and detailed private actions. <a href="/privacy">See the data and privacy notice.</a></p></details>
-<details><summary>What happens when paid write access ends?</summary><p>Existing data remains readable and exportable. Credential revocation, privacy controls, and unpublishing remain available. Canceling a subscription does not erase your workspace; <a href="/privacy#requests">request erasure separately</a>.</p></details>
-<details><summary>Can I cancel a subscription?</summary><p>A workspace owner can manage an existing subscription in Plan &amp; billing. Cancellation at the end of the billing period keeps access through that date. Complimentary beta access and an existing paid subscription are separate; a grant does not automatically cancel a subscription.</p></details>
-<details><summary>Who do I contact about billing?</summary><p><a href="mailto:ani@odstdio.com?subject=Engram%20billing%20help">Email ani@odstdio.com</a> with your account email and workspace name. Keep tokens, passwords, payment details, and private memory out of your message.</p></details>
-</div></section></div><section class="m-final ds-dotgrid" aria-labelledby="cta-title"><div class="m-wrap m-final-inner" data-reveal><img class="m-final-mark" src="/brand/engram-mark.svg" alt="" width="44" height="44"><h2 id="cta-title">Your next agent should already know. <span class="m-accent">Ask for an invite.</span></h2><p>New invites get 60 days of unlimited knowledge transfers, no card. Or self-host it today under MIT.</p><div class="m-actions"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/self-host">Self-host for free</a></div></div></section></main>
+<main id="main" tabindex="-1">
+<section class="m-page-hero-band ds-dotgrid"><div class="m-wrap"><div class="m-page-hero" data-reveal>
+  <span class="ds-kicker"><span class="ds-icon" data-icon="cloud" aria-hidden="true"></span>Pricing</span>
+  <h1>Free to self-host. <span class="m-accent">Built for solo builders &amp; teams.</span></h1>
+  <p>Self-host the MIT-licensed Rust + Postgres stack forever, try Solo Pro free for 60 days with a closed-beta invite (then $15/mo or $12/mo annual), or run shared Team workspaces.</p>
+  <div class="m-actions">
+    <a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a>
+    <a class="ds-button m-button m-button-lg m-button-ghost" href="/app#invite">Redeem an invite</a>
+    <a class="ds-button m-button m-button-lg m-button-ghost" href="/app#signin">Sign in</a>
+  </div>
+</div></div></section>
+
+<section class="m-pricing-plans-band" aria-label="Plans"><div class="m-wrap">
+  <div id="pricing-plans" aria-live="polite"><p class="ds-notice public-message" role="status">Loading the current plans…</p></div>
+  <noscript><p class="public-message">Enable JavaScript to load this installation’s current plan catalog. Self-hosting is MIT licensed; hosted access is currently invite only. <a href="/support">Contact support for current plan details.</a></p></noscript>
+  <p class="m-quiet-note" id="open-source-support">As Engram earns revenue, we’ll use a portion to sponsor open-source projects. Built on <a href="https://github.com/garrytan/gbrain">gbrain</a> and other open-source tools.</p>
+</div></section>
+
+<section class="m-section" id="compare" aria-labelledby="compare-title"><div class="m-wrap">
+  <div class="m-section-head" data-reveal>
+    <span class="ds-kicker"><span class="ds-icon" data-icon="sliders-horizontal" aria-hidden="true"></span>Compare plans</span>
+    <h2 id="compare-title">Same Rust + Postgres core. Pay only for managed ops and team sharing.</h2>
+    <p>Nothing core is withheld from self-hosting — pick Solo Pro for zero-ops iPhone approvals and cloud sync, or Team when your crew shares projects and client channels.</p>
+  </div>
+  <div class="m-compare-shell" data-reveal>
+    <div class="ds-table-wrap" tabindex="0">
+      <table class="ds-table m-compare-table">
+        <thead>
+          <tr>
+            <th scope="col">Capability</th>
+            <th scope="col">Self-hosted ($0)</th>
+            <th scope="col" class="m-compare-highlight">Solo Pro ($15/mo)</th>
+            <th scope="col">Team ($49/mo)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Core memory, Rust bi-temporal PPR &amp; Spheres</td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+          </tr>
+          <tr>
+            <td>Apple-notarized Mac menu bar app &amp; native hooks</td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+          </tr>
+          <tr>
+            <td>Connected agents &amp; workspaces</td>
+            <td>Unlimited</td>
+            <td>Unlimited</td>
+            <td>Unlimited</td>
+          </tr>
+          <tr>
+            <td>Hot-path LLM / embedding API tax</td>
+            <td>$0</td>
+            <td>$0</td>
+            <td>$0</td>
+          </tr>
+          <tr>
+            <td>Managed PostgreSQL 16 hosting &amp; backups</td>
+            <td class="m-compare-muted">Self-managed</td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+          </tr>
+          <tr>
+            <td>iPhone PWA &amp; lock-screen remote approvals</td>
+            <td class="m-compare-muted">Self-managed</td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+          </tr>
+          <tr>
+            <td>Workboard task handoffs</td>
+            <td>Personal</td>
+            <td>Personal</td>
+            <td>Cross-teammate</td>
+          </tr>
+          <tr>
+            <td>Seats included</td>
+            <td>Unlimited (own infra)</td>
+            <td>1 seat</td>
+            <td>3 seats (+$15/seat)</td>
+          </tr>
+          <tr>
+            <td>Scoped client channels, member roles &amp; audit trail</td>
+            <td class="m-compare-muted">Self-managed</td>
+            <td class="m-compare-muted">—</td>
+            <td><span class="m-compare-check"><span class="ds-icon" data-icon="check" aria-hidden="true"></span><span>Included</span></span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div></section>
+
+<section class="m-section" id="trust" aria-labelledby="trust-title"><div class="m-wrap">
+  <div class="m-section-head" data-reveal>
+    <span class="ds-kicker"><span class="ds-icon" data-icon="shield-check" aria-hidden="true"></span>Guarantees</span>
+    <h2 id="trust-title">Built for trust, not lock-in.</h2>
+    <p>Every operational and security boundary below is backed directly by the open-source codebase.</p>
+  </div>
+  <div class="m-help-grid" data-reveal>
+    <article class="ds-spotlight ds-glow-border m-trust-card">
+      <span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="database" aria-hidden="true"></span></span>
+      <h3>No hostage data</h3>
+      <p>Hosted and MIT Self-Host share the exact same database model. If you cancel, existing memories and activity stay readable and exportable, or move straight to your own Postgres 16.</p>
+    </article>
+    <article class="ds-spotlight ds-glow-border m-trust-card">
+      <span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="zap" aria-hidden="true"></span></span>
+      <h3>$0 hot-path LLM tax</h3>
+      <p>Core retrieval, Rust PPR graph diffusion, secret scrubbing, and permission gating make zero paid LLM calls—heavy 8-agent runs never spike your bill. Optional Jev AI stays off until you enable it.</p>
+    </article>
+    <article class="ds-spotlight ds-glow-border m-trust-card">
+      <span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="shield-check" aria-hidden="true"></span></span>
+      <h3>Signed, notarized &amp; digest-bound</h3>
+      <p>Developer-ID signed and Apple-notarized Mac app, OS Keychain credentials instead of plaintext keys in dotfiles, SHA-256 <code>operationDigest</code> single-use approvals, and local secret redaction before leaving your terminal.</p>
+    </article>
+    <article class="ds-spotlight ds-glow-border m-trust-card">
+      <span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="eye" aria-hidden="true"></span></span>
+      <h3>Honest privacy &amp; evidence boundaries</h3>
+      <p>Observed MCP and git receipts stay distinct from Reported agent claims, with zero silent raw transcript capture. Hosted workspaces are private and tenant-isolated (though not zero-knowledge E2E—<a class="m-text-link" href="/self-host">self-host under MIT</a> anytime).</p>
+    </article>
+  </div>
+</div></section>
+
+<section class="m-section m-stats-section" id="receipts" aria-labelledby="receipts-title"><div class="m-wrap">
+  <div class="m-section-head" data-reveal>
+    <span class="ds-kicker"><span class="ds-icon" data-icon="trophy" aria-hidden="true"></span>Verifiable receipts</span>
+    <h2 id="receipts-title">Measured numbers, public in Git.</h2>
+  </div>
+  <div class="m-stats" data-reveal>
+    <div class="ds-stat">
+      <span class="ds-stat-value">97.0%</span>
+      <span class="ds-stat-label">LongMemEval-S Recall@5 (99.2% multi-session across 470 answerable questions)</span>
+      <a class="m-text-link" href="/guide#benchmarks">Inspect interactive benchmarks</a>
+    </div>
+    <div class="ds-stat">
+      <span class="ds-stat-value">3.54 ms</span>
+      <span class="ds-stat-label">Median Rust FFI graph recall latency at $0.00 external API cost</span>
+      <a class="m-text-link" href="https://github.com/Ani-HQ/engram/blob/main/benchmarks/RESULTS.md">View RESULTS.md</a>
+    </div>
+    <div class="ds-stat">
+      <span class="ds-stat-value">0%</span>
+      <span class="ds-stat-label">Adversarial cross-sphere bleed and 100% 8-agent CRDT checkpoint survival</span>
+      <a class="m-text-link" href="https://github.com/Ani-HQ/engram/blob/main/benchmarks/RESULTS.md">Reproduce locally in 20s</a>
+    </div>
+    <div class="ds-stat">
+      <span class="ds-stat-value">MIT</span>
+      <span class="ds-stat-label">Open-source core, Apple-notarized .dmg, and every deploy logged publicly</span>
+      <a class="m-text-link" href="/changelog">Read changelog</a>
+    </div>
+  </div>
+</div></section>
+
+<section class="m-section" id="pricing-questions-section" aria-labelledby="pricing-questions"><div class="m-wrap m-faq-layout">
+  <div class="m-faq-head" data-reveal>
+    <span class="ds-kicker"><span class="ds-icon" data-icon="circle-help" aria-hidden="true"></span>Questions &amp; guarantees</span>
+    <h2 id="pricing-questions">Know what you’re getting.</h2>
+    <p>Prices and availability above follow this installation’s live plan catalog. Questions about team setups or billing? <a class="m-text-link" href="mailto:ani@odstdio.com?subject=Engram%20pricing%20question">Email ani@odstdio.com</a>.</p>
+  </div>
+  <div class="ds-accordion" data-reveal>
+    <details><summary>Why pay for Solo Pro if self-hosting is free under MIT?</summary><p>Self-hosting gives you the complete Rust + Postgres memory core for free. Solo Pro is for builders who don’t want to maintain a public HTTPS domain, Postgres 16 backups, OAuth apps, and RFC 8291/8292 Web Push relays just to sync across machines and approve Codex/Claude prompts from an iPhone lock screen.</p></details>
+    <details><summary>What does hosted access include?</summary><p id="cloud-price-faq">Solo Pro hosts your private workspace with managed cloud sync, iPhone PWA lock-screen push approvals, Spheres scoping rules, Workboard handoffs, and unlimited agent connections; Team adds shared workspaces, 3 included seats, cross-teammate handoffs, and scoped client channels. Current pricing and closed-beta terms appear in the plan catalog above.</p></details>
+    <details><summary>How does the closed beta work?</summary><p id="cloud-access-faq">Open a single-use invite link, enter your email, and verify that inbox to claim it. There is no permanent free hosted tier: closed-beta invites give 60 days of unlimited Solo Pro access without a card (MIT self-hosting stays free forever). Your workspace shows the exact end date and a link to ask for an extension. Jev is separate.</p></details>
+    <details><summary>Can I switch between Hosted Cloud and Self-Hosted later?</summary><p>Yes. Both editions use the same workspace pages, compartments, and Workboard schema. You can export your data from Hosted anytime and run the MIT Docker Compose stack yourself with zero vendor lock-in.</p></details>
+    <details><summary>What do I pay for with self-hosting?</summary><p>The Engram source is free forever under MIT. You cover your infrastructure, backups, operations, and any optional provider costs. Self-hosted mode does not call Engram’s billing service or require a license key.</p></details>
+    <details><summary>How is optional Jev usage billed?</summary><p>Jev uses TypeSafe for optional routing, ranking, and review suggestions. Core memory, keyword search, and activity work with it off. Jev has its own workspace permission, separate from Voyage embeddings and OpenAI briefs.</p><p id="jev-price-faq">Billable Jev requires a paid Cloud subscription, a published customer rate, and the owner’s explicit acceptance. Current rates are loaded from this installation’s plan catalog. Complimentary access alone does not authorize usage charges.</p><p>The owner chooses a monthly soft budget. New calls stop when settled spend reaches it; calls already in flight can complete and take the total over budget. Pending calls are not included in settled spend, and unknown usage is excluded from customer billing. A workspace explicitly funded by the operator receives no Jev usage charge.</p></details>
+    <details><summary>Are my memories public on any plan?</summary><p>No. Workspaces are private by default. An owner can choose to publish an aggregate activity profile, which excludes memory contents and detailed private actions. <a href="/privacy">See the data and privacy notice.</a></p></details>
+    <details><summary>What happens when paid write access ends?</summary><p>Existing data remains readable and exportable. Credential revocation, privacy controls, and unpublishing remain available. Canceling a subscription does not erase your workspace; <a href="/privacy#requests">request erasure separately</a>.</p></details>
+    <details><summary>Can I cancel a subscription?</summary><p>A workspace owner can manage an existing subscription in Plan &amp; billing. Cancellation at the end of the billing period keeps access through that date. Complimentary beta access and an existing paid subscription are separate; a grant does not automatically cancel a subscription.</p></details>
+    <details><summary>Who do I contact about billing?</summary><p><a href="mailto:ani@odstdio.com?subject=Engram%20billing%20help">Email ani@odstdio.com</a> with your account email and workspace name. Keep tokens, passwords, payment details, and private memory out of your message.</p></details>
+  </div>
+</div></section>
+
+<section class="m-final ds-dotgrid" aria-labelledby="cta-title"><div class="m-wrap m-final-inner" data-reveal><img class="m-final-mark" src="/brand/engram-mark.svg" alt="" width="44" height="44"><h2 id="cta-title">Your next agent should already know. <span class="m-accent">Ask for an invite.</span></h2><p>Closed-beta invites give 60 days of Solo Pro without a card. Or self-host it forever under MIT.</p><div class="m-actions"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/self-host">Self-host for free</a></div></div></section>
+</main>
 <footer class="m-footer" id="open-source-footer"><div class="m-wrap">
 <div class="m-footer-main">
   <div class="m-footer-brand"><a class="m-wordmark" href="/"><img src="/brand/engram-mark.svg" width="31" height="31" alt="">engram</a><p>Shared memory for your AI agents. Decide once, recall anywhere.</p><p>As Engram earns revenue, we’ll use a portion to sponsor open-source projects.</p>
     <div class="m-socials"><a href="https://github.com/Ani-HQ/engram" aria-label="Engram on GitHub"><img src="/vendor/simple-icons/github.svg" alt="" width="18" height="18"></a><a href="https://x.com/anirudh_twt" aria-label="Engram on X"><span class="m-x-mark" aria-hidden="true">𝕏</span></a><a href="mailto:ani@odstdio.com" aria-label="Email us"><span class="ds-icon" data-icon="mail" aria-hidden="true"></span></a></div></div>
-  <nav aria-label="Product"><span>Product</span><a href="/how-it-works">How it works</a><a href="/how-it-works#spheres">Spheres &amp; scoping</a><a href="/how-it-works#workboard">Workboard</a><a href="/how-it-works#sharing">Scoped sharing</a><a href="/pricing">Pricing</a><a href="/app#signin">Sign in</a><a href="/app#invite">Redeem an invite</a></nav>
+  <nav aria-label="Product"><span>Product</span><a href="/guide">3-minute guide</a><a href="/how-it-works">How it works</a><a href="/how-it-works#spheres">Spheres &amp; scoping</a><a href="/how-it-works#workboard">Workboard</a><a href="/how-it-works#sharing">Scoped sharing</a><a href="/pricing">Pricing</a><a href="/app#signin">Sign in</a><a href="/app#invite">Redeem an invite</a></nav>
   <nav aria-label="Developers"><span>Developers</span><a href="/self-host">Self-host Engram</a><a href="https://github.com/Ani-HQ/engram/blob/main/docs/WIRING.md">Connection guide</a><a href="https://github.com/Ani-HQ/engram">Source code</a><a href="/changelog">Changelog</a><a href="/design-system">Design system</a></nav>
   <nav aria-label="Company"><span>Company</span><a href="/support">Help &amp; support</a><a href="/privacy">Privacy &amp; data</a><a href="mailto:ani@odstdio.com">Email us</a><a href="https://x.com/anirudh_twt">Ask for an invite</a></nav>
 </div>
-<div class="m-footer-bottom"><span>© 2026 Outcome Driven Holdings LLC</span><span>MIT licensed. Built on <a href="https://github.com/garrytan/gbrain">gbrain</a>.</span></div>
+<div class="m-footer-bottom"><span>© 2026 Outcome Driven Holdings LLC · MIT licensed.</span><div class="ds-attribution"><span class="ds-attribution-label">Powered by</span><span class="ds-attribution-links"><a class="ds-attribution-link ds-touch-target" href="https://typesafe.ai/" aria-label="Jev by TypeSafe AI"><img class="ds-product-logo" src="/vendor/brands/typesafe.png" width="24" height="24" alt=""><span>jev</span></a><span>and</span><a class="ds-attribution-link ds-touch-target" href="https://github.com/garrytan/gbrain" aria-label="gbrain by Garry Tan"><img class="ds-attribution-avatar" src="/vendor/brands/garry-tan.jpg" width="24" height="24" alt=""><span>gbrain</span></a></span></div></div>
 </div></footer>
 <script type="module" src="/public.js"></script>
 <script type="module" src="/marketing-site.js"></script>

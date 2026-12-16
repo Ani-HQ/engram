@@ -795,6 +795,13 @@ pub fn runtime_display_label(rt: &str) -> String {
     }
 }
 
+fn active_session_key(repo_key: &str, norm_rt: &str, session_id: Option<&str>) -> String {
+    match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => format!("{repo_key}::{norm_rt}::{sid}"),
+        None => format!("{repo_key}::{norm_rt}"),
+    }
+}
+
 pub fn record_active_session_from_hook(
     state: &HubState,
     repo_key: &str,
@@ -808,6 +815,10 @@ pub fn record_active_session_from_hook(
     let now = now_ms();
     let norm_rt = normalize_runtime_id(runtime);
     let label = runtime_display_label(&norm_rt);
+    let clean_sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let clean_tool = tool_hint
         .map(str::trim)
         .filter(|s| {
@@ -837,11 +848,38 @@ pub fn record_active_session_from_hook(
         .unwrap_or(now)
         .max(now);
 
-    let session_key = format!("{repo_key}::{norm_rt}");
+    let fallback_key = format!("{repo_key}::{norm_rt}");
+    let session_key = if let Some(ref sid) = clean_sid {
+        active_session_key(repo_key, &norm_rt, Some(sid))
+    } else {
+        guard
+            .iter()
+            .filter(|(_, e)| {
+                e.repo_key == repo_key && e.runtime == norm_rt && e.last_event != "SessionEnd"
+            })
+            .max_by_key(|(_, e)| e.last_seen_ms)
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| fallback_key.clone())
+    };
+    let legacy_placeholder = if clean_sid.is_some() && !guard.contains_key(&session_key) {
+        if guard
+            .get(&fallback_key)
+            .map(|e| e.session_id.is_none())
+            .unwrap_or(false)
+        {
+            guard.remove(&fallback_key)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let prev_sha = guard
         .get(&session_key)
+        .or_else(|| legacy_placeholder.as_ref())
         .or_else(|| guard.get(repo_key))
         .and_then(|e| e.last_head_sha.clone());
+    let inherited_terminal = legacy_placeholder.and_then(|e| e.terminal);
     // Clean up any legacy repo-only key if present.
     guard.remove(repo_key);
     let entry = guard
@@ -851,18 +889,18 @@ pub fn record_active_session_from_hook(
             cwd: ws_root.to_string(),
             runtime: norm_rt.clone(),
             label: label.clone(),
-            session_id: session_id.map(str::to_string),
+            session_id: clean_sid.clone(),
             last_event: event.to_string(),
             last_seen_ms: monotonic_now,
             recent_tools: Vec::new(),
             last_head_sha: head_sha.map(str::to_string),
-            terminal: None,
+            terminal: inherited_terminal,
         });
     entry.cwd = ws_root.to_string();
     entry.runtime = norm_rt;
     entry.label = label;
-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-        entry.session_id = Some(sid.to_string());
+    if let Some(sid) = clean_sid {
+        entry.session_id = Some(sid);
     }
     entry.last_event = event.to_string();
     entry.last_seen_ms = monotonic_now;
@@ -886,13 +924,28 @@ pub fn attach_terminal_to_session(
     state: &HubState,
     repo_key: &str,
     runtime: &str,
+    session_id: Option<&str>,
     terminal: TerminalFocusContext,
 ) {
     let norm_rt = normalize_runtime_id(runtime);
-    let session_key = format!("{repo_key}::{norm_rt}");
+    let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let exact_key = active_session_key(repo_key, &norm_rt, clean_sid);
     if let Ok(mut guard) = state.active_sessions.lock() {
-        if let Some(entry) = guard.get_mut(&session_key) {
+        if let Some(entry) = guard.get_mut(&exact_key) {
             entry.terminal = Some(terminal);
+        } else if clean_sid.is_none() {
+            let matches: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| {
+                    e.repo_key == repo_key && e.runtime == norm_rt && e.last_event != "SessionEnd"
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if matches.len() == 1 {
+                if let Some(entry) = guard.get_mut(&matches[0]) {
+                    entry.terminal = Some(terminal);
+                }
+            }
         }
     }
 }
@@ -906,9 +959,180 @@ fn applescript_escape(input: &str) -> String {
         .replace('"', "\\\"")
 }
 
-/// Inspects live OS processes to recover Warp/iTerm/Terminal focus coordinates for a running
-/// CLI agent (e.g. Claude Code / Codex) even if it started before hooks captured its env.
-fn discover_live_terminal_for_agent(runtime: &str, cwd_hint: Option<&str>) -> Option<TerminalFocusContext> {
+fn parse_ps_env_terminal(
+    ps_env_line: &str,
+    tty: String,
+    host_app: Option<engram_core::host_app::HostAppInfo>,
+) -> TerminalFocusContext {
+    let mut ctx = TerminalFocusContext {
+        host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
+        host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
+        host_pid: host_app.as_ref().map(|h| h.host_pid),
+        tty: Some(tty),
+        ..Default::default()
+    };
+    for tok in ps_env_line.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("WARP_FOCUS_URL=") {
+            if v.starts_with("warp://session/") {
+                ctx.focus_url = Some(v.to_string());
+                if ctx.term_program.is_none() {
+                    ctx.term_program = Some("WarpTerminal".to_string());
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("WARP_TERMINAL_SESSION_UUID=") {
+            if ctx.focus_url.is_none()
+                && !v.is_empty()
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                ctx.focus_url = Some(format!("warp://session/{v}"));
+            }
+            ctx.term_session_id = Some(v.to_string());
+            if ctx.term_program.is_none() {
+                ctx.term_program = Some("WarpTerminal".to_string());
+            }
+        } else if let Some(v) = tok.strip_prefix("TERM_PROGRAM=") {
+            if !v.is_empty()
+                && !v.eq_ignore_ascii_case("tmux")
+                && !v.eq_ignore_ascii_case("screen")
+                && ctx.term_program.is_none()
+            {
+                ctx.term_program = Some(v.to_string());
+            }
+        } else if let Some(v) = tok.strip_prefix("ITERM_SESSION_ID=") {
+            ctx.term_session_id = Some(v.to_string());
+            if ctx.term_program.is_none() {
+                ctx.term_program = Some("iTerm.app".to_string());
+            }
+        } else if let Some(v) = tok.strip_prefix("TERM_SESSION_ID=") {
+            if ctx.term_session_id.is_none() {
+                ctx.term_session_id = Some(v.to_string());
+            }
+        } else if let Some(v) = tok.strip_prefix("TMUX_PANE=") {
+            ctx.tmux_pane = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("WEZTERM_PANE=") {
+            ctx.term_session_id = Some(v.to_string());
+            if ctx.term_program.is_none() {
+                ctx.term_program = Some("WezTerm".to_string());
+            }
+        } else if let Some(v) = tok.strip_prefix("KITTY_WINDOW_ID=") {
+            ctx.term_session_id = Some(v.to_string());
+            if ctx.term_program.is_none() {
+                ctx.term_program = Some("kitty".to_string());
+            }
+        }
+    }
+    if ctx.term_program.is_none() {
+        ctx.term_program = ctx.host_app_name.clone();
+    }
+    ctx
+}
+
+fn matches_host_app(term: Option<&TerminalFocusContext>, names: &[&str]) -> bool {
+    let Some(t) = term else {
+        return false;
+    };
+    let stem = t.host_app_path.as_deref().and_then(|p| {
+        Path::new(p).file_stem().and_then(|s| s.to_str())
+    });
+    for candidate in [
+        t.host_app_name.as_deref(),
+        stem,
+        t.term_program.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if names.iter().any(|n| candidate.eq_ignore_ascii_case(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_warp_terminal(t: &TerminalFocusContext) -> bool {
+    matches_host_app(Some(t), &["Warp", "WarpTerminal"])
+}
+
+fn should_run_live_pid_fallback(term: Option<&TerminalFocusContext>) -> bool {
+    let Some(t) = term else {
+        return true;
+    };
+    if t.host_app_path.is_none() && t.term_program.is_none() {
+        return true;
+    }
+    if is_warp_terminal(t) {
+        return t.focus_url.is_none();
+    }
+    if matches_host_app(Some(t), &["iTerm.app", "iTerm", "iTerm2", "Apple_Terminal", "Terminal"]) {
+        return t.tty.is_none();
+    }
+    false
+}
+
+fn merge_discovered_terminal(
+    existing: Option<TerminalFocusContext>,
+    discovered: TerminalFocusContext,
+) -> Option<TerminalFocusContext> {
+    let Some(mut cur) = existing else {
+        return Some(discovered);
+    };
+    if let (Some(ep), Some(dp)) = (cur.host_app_path.as_deref(), discovered.host_app_path.as_deref()) {
+        if !ep.eq_ignore_ascii_case(dp) {
+            return Some(cur);
+        }
+    }
+    if let (Some(et), Some(dt)) = (cur.tty.as_deref(), discovered.tty.as_deref()) {
+        if et != dt {
+            return Some(cur);
+        }
+    }
+    if let (Some(ep), Some(dp)) = (cur.term_program.as_deref(), discovered.term_program.as_deref()) {
+        let same_bundle = matches!(
+            (cur.host_app_path.as_deref(), discovered.host_app_path.as_deref()),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+        );
+        if !same_bundle && !ep.eq_ignore_ascii_case(dp) {
+            return Some(cur);
+        }
+    }
+    let allow_warp_url = is_warp_terminal(&cur)
+        || (cur.host_app_path.is_none() && cur.term_program.is_none());
+    if allow_warp_url && cur.focus_url.is_none() {
+        cur.focus_url = discovered.focus_url;
+    }
+    if cur.host_app_path.is_none() {
+        cur.host_app_path = discovered.host_app_path;
+    }
+    if cur.host_app_name.is_none() {
+        cur.host_app_name = discovered.host_app_name;
+    }
+    if cur.host_pid.is_none() {
+        cur.host_pid = discovered.host_pid;
+    }
+    if cur.term_program.is_none() {
+        cur.term_program = discovered.term_program;
+    }
+    if cur.term_session_id.is_none() {
+        cur.term_session_id = discovered.term_session_id;
+    }
+    if cur.tmux_pane.is_none() {
+        cur.tmux_pane = discovered.tmux_pane;
+    }
+    if cur.tty.is_none() {
+        cur.tty = discovered.tty;
+    }
+    Some(cur)
+}
+
+/// Inspects live OS processes and their macOS `.app` ancestor tree to recover generic host-app
+/// + optional tab/pane coordinates for a running CLI agent.
+fn discover_live_terminal_for_agent(
+    runtime: &str,
+    cwd_hint: Option<&str>,
+    preferred_tty: Option<&str>,
+    preferred_host_app_path: Option<&str>,
+    preferred_term_program: Option<&str>,
+) -> Option<TerminalFocusContext> {
     let norm = normalize_runtime_id(runtime);
     let want_bin = match norm.as_str() {
         "claude-code" | "claude" => "claude",
@@ -921,7 +1145,7 @@ fn discover_live_terminal_for_agent(runtime: &str, cwd_hint: Option<&str>) -> Op
         _ => return None,
     };
     let ps_out = Command::new("ps")
-        .args(["-Ao", "pid=,tty=,comm="])
+        .args(["-Ao", "pid=,ppid=,tty=,comm="])
         .output()
         .ok()?;
     if !ps_out.status.success() {
@@ -934,30 +1158,111 @@ fn discover_live_terminal_for_agent(runtime: &str, cwd_hint: Option<&str>) -> Op
         .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
         .map(|s| s.to_ascii_lowercase());
 
+    let mut proc_table: HashMap<u32, (u32, String)> = HashMap::new();
     let mut candidate_pids: Vec<(u32, String)> = Vec::new();
     for line in String::from_utf8_lossy(&ps_out.stdout).lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid_s) = parts.next() else { continue };
-        let Some(tty) = parts.next() else { continue };
-        let Some(comm) = parts.next() else { continue };
-        let Ok(pid) = pid_s.parse::<u32>() else { continue };
-        if tty == "??" || tty == "?" {
+        let Some((pid, ppid, tty_opt, comm)) =
+            engram_core::host_app::parse_ps_pid_ppid_tty_comm(line)
+        else {
             continue;
-        }
-        let base = Path::new(comm)
+        };
+        let Some(tty) = tty_opt else {
+            proc_table.insert(pid, (ppid, comm));
+            continue;
+        };
+        let base = Path::new(&comm)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(comm)
+            .unwrap_or(&comm)
             .to_ascii_lowercase();
         if base == want_bin {
-            candidate_pids.push((pid, format!("/dev/{tty}")));
+            candidate_pids.push((pid, tty));
         }
+        proc_table.insert(pid, (ppid, comm));
     }
     if candidate_pids.is_empty() {
         return None;
     }
 
-    let mut best_match: Option<(u32, String)> = None;
+    let inspect_pid_env = |pid: u32, tty: &str| -> TerminalFocusContext {
+        let mut host_app = engram_core::host_app::resolve_host_app_in_process_table(&proc_table, pid);
+        let mut ctx = if let Ok(env_out) = Command::new("ps")
+            .args(["eww", "-p", &pid.to_string()])
+            .output()
+        {
+            if env_out.status.success() {
+                parse_ps_env_terminal(
+                    &String::from_utf8_lossy(&env_out.stdout),
+                    tty.to_string(),
+                    host_app.clone(),
+                )
+            } else {
+                TerminalFocusContext {
+                    host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
+                    host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
+                    host_pid: host_app.as_ref().map(|h| h.host_pid),
+                    tty: Some(tty.to_string()),
+                    ..Default::default()
+                }
+            }
+        } else {
+            TerminalFocusContext {
+                host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
+                host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
+                host_pid: host_app.as_ref().map(|h| h.host_pid),
+                tty: Some(tty.to_string()),
+                ..Default::default()
+            }
+        };
+        if ctx.host_app_path.is_none() {
+            if let Some(ref pane) = ctx.tmux_pane {
+                host_app = engram_core::host_app::discover_host_app_for_tmux_pane(pane);
+                if let Some(ref h) = host_app {
+                    ctx.host_app_path = Some(h.app_path.clone());
+                    ctx.host_app_name = Some(h.app_name.clone());
+                    ctx.host_pid = Some(h.host_pid);
+                    if ctx.term_program.is_none() {
+                        ctx.term_program = Some(h.app_name.clone());
+                    }
+                }
+            }
+        }
+        ctx
+    };
+
+    if let Some(pref_tty) = preferred_tty.filter(|s| !s.trim().is_empty()) {
+        if let Some((pid, tty)) = candidate_pids.iter().find(|(_, tty)| tty == pref_tty) {
+            return Some(inspect_pid_env(*pid, tty));
+        }
+    }
+
+    let pref_path = preferred_host_app_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pref_tp = preferred_term_program
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let candidate_rank = |ctx: &TerminalFocusContext| -> Option<u8> {
+        if let Some(pp) = pref_path {
+            return match ctx.host_app_path.as_deref() {
+                Some(gp) if gp.eq_ignore_ascii_case(pp) => Some(3),
+                Some(_) => None,
+                None => Some(1),
+            };
+        }
+        if let Some(ptp) = pref_tp {
+            return match ctx.term_program.as_deref().or(ctx.host_app_name.as_deref()) {
+                Some(gtp) if gtp.eq_ignore_ascii_case(ptp) => Some(2),
+                Some(_) => None,
+                None => Some(1),
+            };
+        }
+        Some(if ctx.host_app_path.is_some() { 2 } else { 1 })
+    };
+
+    let mut best_cwd_match: Option<(u8, TerminalFocusContext)> = None;
+    let mut best_folder_match: Option<(u8, TerminalFocusContext)> = None;
     for (pid, tty) in &candidate_pids {
         let lsof = Command::new("lsof")
             .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
@@ -968,78 +1273,128 @@ fn discover_live_terminal_for_agent(runtime: &str, cwd_hint: Option<&str>) -> Op
                 .lines()
                 .find_map(|l| l.strip_prefix('n').map(str::to_string))
         });
-        if let (Some(target_key), Some(got)) = (&want_cwd_key, &pid_cwd) {
-            let got_key = canonical_repo_key(Path::new(got));
-            if got_key == *target_key || got_key.starts_with(&format!("{target_key}/")) || target_key.starts_with(&format!("{got_key}/")) {
-                best_match = Some((*pid, tty.clone()));
-                break;
+
+        let cwd_matches = match (&want_cwd_key, &pid_cwd) {
+            (Some(target_key), Some(got)) => {
+                let got_key = canonical_repo_key(Path::new(got));
+                got_key == *target_key
+                    || got_key.starts_with(&format!("{target_key}/"))
+                    || target_key.starts_with(&format!("{got_key}/"))
             }
-        }
-        if best_match.is_none() {
-            if let (Some(wf), Some(got)) = (&want_folder, &pid_cwd) {
-                let got_leaf = Path::new(got)
+            _ => false,
+        };
+        let folder_matches = !cwd_matches
+            && match (&want_folder, &pid_cwd) {
+                (Some(wf), Some(got)) => Path::new(got)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                if got_leaf.as_deref() == Some(wf.as_str()) {
-                    best_match = Some((*pid, tty.clone()));
-                }
-            }
-        }
-    }
-    if best_match.is_none() && candidate_pids.len() == 1 {
-        best_match = candidate_pids.into_iter().next();
-    }
-    let (pid, tty) = best_match?;
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                    == Some(wf.as_str()),
+                _ => false,
+            };
 
-    let mut ctx = TerminalFocusContext {
-        tty: Some(tty),
-        ..Default::default()
-    };
-    if let Ok(env_out) = Command::new("ps")
-        .args(["eww", "-p", &pid.to_string()])
-        .output()
-    {
-        if env_out.status.success() {
-            for tok in String::from_utf8_lossy(&env_out.stdout).split_whitespace() {
-                if let Some(v) = tok.strip_prefix("WARP_FOCUS_URL=") {
-                    if v.starts_with("warp://session/") {
-                        ctx.focus_url = Some(v.to_string());
-                        ctx.term_program = Some("WarpTerminal".to_string());
-                    }
-                } else if let Some(v) = tok.strip_prefix("WARP_TERMINAL_SESSION_UUID=") {
-                    if ctx.focus_url.is_none()
-                        && !v.is_empty()
-                        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    {
-                        ctx.focus_url = Some(format!("warp://session/{v}"));
-                    }
-                    ctx.term_session_id = Some(v.to_string());
-                    ctx.term_program = Some("WarpTerminal".to_string());
-                } else if let Some(v) = tok.strip_prefix("TERM_PROGRAM=") {
-                    if ctx.term_program.is_none() {
-                        ctx.term_program = Some(v.to_string());
-                    }
-                } else if let Some(v) = tok.strip_prefix("ITERM_SESSION_ID=") {
-                    ctx.term_session_id = Some(v.to_string());
-                    ctx.term_program = Some("iTerm.app".to_string());
-                } else if let Some(v) = tok.strip_prefix("TERM_SESSION_ID=") {
-                    if ctx.term_session_id.is_none() {
-                        ctx.term_session_id = Some(v.to_string());
-                    }
-                } else if let Some(v) = tok.strip_prefix("TMUX_PANE=") {
-                    ctx.tmux_pane = Some(v.to_string());
-                } else if let Some(v) = tok.strip_prefix("WEZTERM_PANE=") {
-                    ctx.term_session_id = Some(v.to_string());
-                    ctx.term_program = Some("WezTerm".to_string());
-                } else if let Some(v) = tok.strip_prefix("KITTY_WINDOW_ID=") {
-                    ctx.term_session_id = Some(v.to_string());
-                    ctx.term_program = Some("kitty".to_string());
-                }
+        if !cwd_matches && !folder_matches {
+            continue;
+        }
+
+        let ctx = inspect_pid_env(*pid, tty);
+        let Some(rank) = candidate_rank(&ctx) else {
+            continue;
+        };
+        if cwd_matches {
+            if best_cwd_match
+                .as_ref()
+                .map(|(best_r, _)| rank > *best_r)
+                .unwrap_or(true)
+            {
+                best_cwd_match = Some((rank, ctx));
             }
+        } else if best_folder_match
+            .as_ref()
+            .map(|(best_r, _)| rank > *best_r)
+            .unwrap_or(true)
+        {
+            best_folder_match = Some((rank, ctx));
         }
     }
-    Some(ctx)
+
+    if let Some((_, ctx)) = best_cwd_match.or(best_folder_match) {
+        return Some(ctx);
+    }
+    if candidate_pids.len() == 1 {
+        let (pid, tty) = &candidate_pids[0];
+        let ctx = inspect_pid_env(*pid, tty);
+        if candidate_rank(&ctx).is_some() {
+            return Some(ctx);
+        }
+    }
+    None
+}
+
+fn focus_macos_host_app(
+    app_path: &str,
+    app_name: &str,
+    host_pid: Option<u32>,
+    repo_hint: &str,
+) -> bool {
+    if !app_path.starts_with('/') || !app_path.ends_with(".app") || !Path::new(app_path).is_dir() {
+        return false;
+    }
+    let launched = Command::new("open")
+        .args(["-a", app_path])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !repo_hint.is_empty() {
+        let esc_hint = applescript_escape(repo_hint);
+        let esc_name = applescript_escape(app_name);
+        let script = if let Some(pid) = host_pid.filter(|&p| p > 1) {
+            format!(
+                r#"tell application "System Events"
+  set matchedProcs to (every application process whose unix id is {pid})
+  if (count of matchedProcs) is 0 and "{esc_name}" is not "" then
+    if exists process "{esc_name}" then set matchedProcs to {{process "{esc_name}"}}
+  end if
+  repeat with p in matchedProcs
+    repeat with w in windows of p
+      try
+        if (name of w) contains "{esc_hint}" then
+          perform action "AXRaise" of w
+          set frontmost of p to true
+          exit repeat
+        end if
+      end try
+    end repeat
+  end repeat
+end tell"#
+            )
+        } else if !esc_name.is_empty() {
+            format!(
+                r#"tell application "System Events"
+  if exists process "{esc_name}" then
+    tell process "{esc_name}"
+      repeat with w in windows
+        try
+          if (name of w) contains "{esc_hint}" then
+            perform action "AXRaise" of w
+            set frontmost to true
+            exit repeat
+          end if
+        end try
+      end repeat
+    end tell
+  end if
+end tell"#
+            )
+        } else {
+            String::new()
+        };
+        if !script.is_empty() {
+            let _ = Command::new("osascript").args(["-e", &script]).status();
+        }
+    }
+    launched
 }
 
 /// Focuses the exact macOS terminal tab, tmux pane, IDE workspace window, or desktop app
@@ -1092,62 +1447,79 @@ pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
     if term.is_none() || cwd.is_none() {
         let want_key = cwd.as_deref().map(|d| canonical_repo_key(Path::new(d)));
         if let Ok(guard) = state.active_sessions.lock() {
-            let matched = guard.values().find(|s| {
-                if let Some(sid) = session_id {
-                    if s.session_id.as_deref() == Some(sid) {
-                        return true;
-                    }
-                }
-                if norm_rt != "generic" && s.runtime != norm_rt {
-                    return false;
-                }
-                if let Some(ref wk) = want_key {
-                    return &s.repo_key == wk;
-                }
-                false
+            let exact_match = session_id.and_then(|sid| {
+                guard
+                    .values()
+                    .find(|s| s.session_id.as_deref() == Some(sid))
             });
-            if let Some(s) = matched {
+            if let Some(s) = exact_match {
                 if term.is_none() {
                     term = s.terminal.clone();
                 }
                 if cwd.is_none() {
                     cwd = Some(s.cwd.clone());
                 }
+            } else {
+                let repo_matches: Vec<&ActiveSessionInfo> = guard
+                    .values()
+                    .filter(|s| {
+                        (norm_rt == "generic" || s.runtime == norm_rt)
+                            && want_key.as_deref().map(|wk| s.repo_key.as_str() == wk).unwrap_or(false)
+                    })
+                    .collect();
+                if cwd.is_none() {
+                    cwd = repo_matches.first().map(|s| s.cwd.clone());
+                }
+                if term.is_none() {
+                    let terms: Vec<&TerminalFocusContext> =
+                        repo_matches.iter().filter_map(|s| s.terminal.as_ref()).collect();
+                    let distinct_apps: HashSet<String> = terms
+                        .iter()
+                        .filter_map(|t| {
+                            t.host_app_path
+                                .as_deref()
+                                .or(t.term_program.as_deref())
+                        })
+                        .map(|p| p.to_ascii_lowercase())
+                        .collect();
+                    if terms.len() == 1
+                        || (distinct_apps.len() <= 1 && !terms.is_empty() && repo_matches.len() == 1)
+                    {
+                        term = Some(terms[0].clone());
+                    }
+                }
             }
         }
     }
 
-    // 3. Live OS PID fallback for CLI agents (recovers WARP_FOCUS_URL / iTerm / TTY even before hooks).
+    // 3. Live OS PID fallback for CLI agents only when host app is unknown or additive tab info is missing.
     let is_cli_agent = matches!(
         norm_rt.as_str(),
         "claude-code" | "codex" | "gemini-cli" | "aider" | "goose" | "opencode" | "devin"
     );
-    if is_cli_agent && (term.is_none() || term.as_ref().and_then(|t| t.focus_url.as_ref()).is_none()) {
-        if let Some(discovered) = discover_live_terminal_for_agent(&norm_rt, cwd.as_deref()) {
-            term = match term {
-                Some(mut existing) => {
-                    if existing.focus_url.is_none() { existing.focus_url = discovered.focus_url; }
-                    if existing.term_program.is_none() { existing.term_program = discovered.term_program; }
-                    if existing.term_session_id.is_none() { existing.term_session_id = discovered.term_session_id; }
-                    if existing.tmux_pane.is_none() { existing.tmux_pane = discovered.tmux_pane; }
-                    if existing.tty.is_none() { existing.tty = discovered.tty; }
-                    Some(existing)
-                }
-                None => Some(discovered),
-            };
+    if is_cli_agent && should_run_live_pid_fallback(term.as_ref()) {
+        let pref_tty = term.as_ref().and_then(|t| t.tty.as_deref());
+        let pref_app = term.as_ref().and_then(|t| t.host_app_path.as_deref());
+        let pref_tp = term.as_ref().and_then(|t| t.term_program.as_deref());
+        if let Some(discovered) =
+            discover_live_terminal_for_agent(&norm_rt, cwd.as_deref(), pref_tty, pref_app, pref_tp)
+        {
+            term = merge_discovered_terminal(term, discovered);
         }
     }
 
-    // 4. Switch tmux pane first if the agent lives inside tmux.
-    if let Some(ref pane) = term.as_ref().and_then(|t| t.tmux_pane.as_ref()) {
+    // Layer 1 (Universal multiplexer): select tmux pane first and resolve attached tmux client's GUI app.
+    if let Some(ref pane) = term.as_ref().and_then(|t| t.tmux_pane.as_ref()).cloned() {
         let _ = Command::new("tmux").args(["select-window", "-t", pane]).status();
         let _ = Command::new("tmux").args(["select-pane", "-t", pane]).status();
-    }
-
-    // 5. Warp native exact-tab + exact-pane deep link (`warp://session/<uuid>`).
-    if let Some(ref url) = term.as_ref().and_then(|t| t.focus_url.as_ref()) {
-        if Command::new("open").arg(url).status().map(|s| s.success()).unwrap_or(false) {
-            return (200, json!({ "ok": true, "method": "warp_session_url", "target": "Warp" }));
+        if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
+            if let Some(client_host) = engram_core::host_app::discover_host_app_for_tmux_pane(pane) {
+                if let Some(ref mut t) = term {
+                    t.host_app_path = Some(client_host.app_path);
+                    t.host_app_name = Some(client_host.app_name);
+                    t.host_pid = Some(client_host.host_pid);
+                }
+            }
         }
     }
 
@@ -1161,8 +1533,20 @@ pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
         .or(project.as_deref())
         .unwrap_or("");
 
-    // 6. iTerm2 exact tab/session focus via AppleScript.
-    if term_prog.eq_ignore_ascii_case("iTerm.app") {
+    // Layer 2 (Additive exact-tab/pane enhancers, strictly gated to matching host app).
+    if let Some(t) = term.as_ref() {
+        let allow_warp = is_warp_terminal(t)
+            || (t.host_app_path.is_none() && t.term_program.is_none());
+        if allow_warp {
+            if let Some(ref url) = t.focus_url {
+                if Command::new("open").arg(url).status().map(|s| s.success()).unwrap_or(false) {
+                    return (200, json!({ "ok": true, "method": "warp_session_url", "target": "Warp" }));
+                }
+            }
+        }
+    }
+
+    if matches_host_app(term.as_ref(), &["iTerm.app", "iTerm", "iTerm2"]) {
         let sid_match = term.as_ref().and_then(|t| t.term_session_id.as_deref()).unwrap_or("");
         let tty_match = term.as_ref().and_then(|t| t.tty.as_deref()).unwrap_or("");
         let esc_sid = applescript_escape(sid_match);
@@ -1188,8 +1572,7 @@ end tell"#
         return (200, json!({ "ok": true, "method": "iterm_session", "target": "iTerm2" }));
     }
 
-    // 7. Apple Terminal exact tab focus via TTY.
-    if term_prog.eq_ignore_ascii_case("Apple_Terminal") {
+    if matches_host_app(term.as_ref(), &["Apple_Terminal", "Terminal"]) {
         let tty_match = term.as_ref().and_then(|t| t.tty.as_deref()).unwrap_or("");
         let esc_tty = applescript_escape(tty_match);
         let script = format!(
@@ -1210,28 +1593,97 @@ end tell"#
         return (200, json!({ "ok": true, "method": "terminal_tty", "target": "Terminal" }));
     }
 
-    // 8. WezTerm / Kitty / Ghostty.
-    if term_prog.eq_ignore_ascii_case("WezTerm") {
+    if matches_host_app(term.as_ref(), &["WezTerm"]) {
         if let Some(ref pane) = term.as_ref().and_then(|t| t.term_session_id.as_ref()) {
             let _ = Command::new("wezterm")
                 .args(["cli", "activate-pane", "--pane-id", pane])
                 .status();
         }
-        let _ = Command::new("open").args(["-a", "WezTerm"]).status();
-        return (200, json!({ "ok": true, "method": "wezterm_pane", "target": "WezTerm" }));
+        if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
+            let _ = Command::new("open").args(["-a", "WezTerm"]).status();
+            return (200, json!({ "ok": true, "method": "wezterm_pane", "target": "WezTerm" }));
+        }
     }
-    if term_prog.eq_ignore_ascii_case("kitty") {
+
+    if matches_host_app(term.as_ref(), &["kitty"]) {
         if let Some(ref win) = term.as_ref().and_then(|t| t.term_session_id.as_ref()) {
             let _ = Command::new("kitty")
                 .args(["@", "focus-window", "--match", &format!("id:{win}")])
                 .status();
         }
-        let _ = Command::new("open").args(["-a", "kitty"]).status();
-        return (200, json!({ "ok": true, "method": "kitty_window", "target": "kitty" }));
+        if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
+            let _ = Command::new("open").args(["-a", "kitty"]).status();
+            return (200, json!({ "ok": true, "method": "kitty_window", "target": "kitty" }));
+        }
     }
-    if term_prog.eq_ignore_ascii_case("ghostty") {
-        let _ = Command::new("open").args(["-a", "Ghostty"]).status();
-        return (200, json!({ "ok": true, "method": "ghostty_app", "target": "Ghostty" }));
+
+    if matches_host_app(term.as_ref(), &["ghostty", "xterm-ghostty"]) {
+        let esc_cwd = applescript_escape(cwd.as_deref().unwrap_or(""));
+        let esc_hint = applescript_escape(repo_hint);
+        if !esc_cwd.is_empty() || !esc_hint.is_empty() {
+            let script = format!(
+                r#"tell application "Ghostty"
+  if running then
+    if "{esc_cwd}" is not "" then
+      repeat with t in terminals
+        set wd to ""
+        try
+          set wd to (working directory of t) as text
+        end try
+        if wd is "{esc_cwd}" or wd starts with "{esc_cwd}/" then
+          focus t
+          activate
+          return "matched"
+        end if
+      end repeat
+    end if
+    if "{esc_hint}" is not "" then
+      repeat with t in terminals
+        set tn to ""
+        try
+          set tn to (name of t) as text
+        end try
+        if tn contains "{esc_hint}" then
+          focus t
+          activate
+          return "matched"
+        end if
+      end repeat
+    end if
+  end if
+end tell"#
+            );
+            if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "matched" {
+                    return (200, json!({ "ok": true, "method": "ghostty_terminal", "target": "Ghostty" }));
+                }
+            }
+        }
+        if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
+            let _ = Command::new("open").args(["-a", "Ghostty"]).status();
+            return (200, json!({ "ok": true, "method": "ghostty_app", "target": "Ghostty" }));
+        }
+    }
+
+    // Layer 3 (Universal): focus any enclosing macOS .app bundle + raise matching window by hint.
+    if let Some(ref app_path) = term.as_ref().and_then(|t| t.host_app_path.as_ref()) {
+        let app_name = term
+            .as_ref()
+            .and_then(|t| t.host_app_name.as_deref())
+            .or_else(|| Path::new(app_path).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("Terminal");
+        let host_pid = term.as_ref().and_then(|t| t.host_pid);
+        if focus_macos_host_app(app_path, app_name, host_pid, repo_hint) {
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "method": "host_app_bundle",
+                    "target": app_name,
+                    "appPath": app_path,
+                }),
+            );
+        }
     }
 
     // 9. IDE & desktop agents (focus exact workspace window where supported).
@@ -2470,7 +2922,23 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
 
     if let Ok(mut guard) = state.active_sessions.lock() {
         for (repo_key, ws_root, rt, sid, head_sha, seen_ms, status_badge) in discovered {
-            let session_key = format!("{repo_key}::{rt}");
+            let clean_sid = sid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if clean_sid.is_none() {
+                let mut refreshed_existing = false;
+                for entry in guard.values_mut() {
+                    if entry.repo_key == repo_key
+                        && entry.runtime == rt
+                        && entry.last_event != "SessionEnd"
+                    {
+                        entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
+                        refreshed_existing = true;
+                    }
+                }
+                if refreshed_existing {
+                    continue;
+                }
+            }
+            let session_key = active_session_key(&repo_key, rt, clean_sid);
             let label = runtime_display_label(rt);
             let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
                 repo_key,
@@ -3976,7 +4444,10 @@ mod tests {
             None,
         );
 
-        let active = list_active_sessions_json(&state);
+        let active: Vec<Value> = list_active_sessions_json(&state)
+            .into_iter()
+            .filter(|s| s["repoKey"] == rk)
+            .collect();
         assert_eq!(active.len(), 2, "Codex and Claude Code in the same repo must both stay visible");
         assert!(active.iter().any(|s| s["runtime"] == "codex"));
         assert!(active.iter().any(|s| s["runtime"] == "claude-code"));
@@ -4117,5 +4588,159 @@ mod tests {
         assert_eq!(sessions[0].status_badge, Some("Working"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_warp_and_ghostty_sessions_in_same_repo_keep_distinct_terminals() {
+        let tmp = std::env::temp_dir().join(format!("engram-parallel-term-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [17u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+
+        let rk = canonical_repo_key(&tmp);
+        let dir_s = tmp.to_string_lossy().to_string();
+
+        record_active_session_from_hook(
+            &state,
+            &rk,
+            &dir_s,
+            "claude-code",
+            Some("sess_warp"),
+            "PostToolUse",
+            Some("Bash"),
+            None,
+        );
+        attach_terminal_to_session(
+            &state,
+            &rk,
+            "claude-code",
+            Some("sess_warp"),
+            TerminalFocusContext {
+                focus_url: Some("warp://session/1111-2222".into()),
+                term_program: Some("WarpTerminal".into()),
+                tty: Some("/dev/ttys000".into()),
+                ..Default::default()
+            },
+        );
+
+        record_active_session_from_hook(
+            &state,
+            &rk,
+            &dir_s,
+            "claude-code",
+            Some("sess_ghostty"),
+            "Stop",
+            Some("Edit"),
+            None,
+        );
+        attach_terminal_to_session(
+            &state,
+            &rk,
+            "claude-code",
+            Some("sess_ghostty"),
+            TerminalFocusContext {
+                focus_url: None,
+                term_program: Some("ghostty".into()),
+                tty: Some("/dev/ttys010".into()),
+                ..Default::default()
+            },
+        );
+
+        let active: Vec<Value> = list_active_sessions_json(&state)
+            .into_iter()
+            .filter(|s| s["repoKey"] == rk)
+            .collect();
+        assert_eq!(active.len(), 2, "parallel Warp and Ghostty sessions must not clobber each other");
+        let warp_entry = active.iter().find(|s| s["sessionId"] == "sess_warp").unwrap();
+        let ghostty_entry = active.iter().find(|s| s["sessionId"] == "sess_ghostty").unwrap();
+        assert_eq!(warp_entry["terminal"]["termProgram"], "WarpTerminal");
+        assert_eq!(warp_entry["terminal"]["focusUrl"], "warp://session/1111-2222");
+        assert_eq!(ghostty_entry["terminal"]["termProgram"], "ghostty");
+        assert!(ghostty_entry["terminal"]["focusUrl"].is_null());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generic_host_app_isolation_works_for_arbitrary_future_terminals() {
+        let alacritty = TerminalFocusContext {
+            host_app_path: Some("/Applications/Alacritty.app".into()),
+            host_app_name: Some("Alacritty".into()),
+            host_pid: Some(42000),
+            tty: Some("/dev/ttys010".into()),
+            ..Default::default()
+        };
+        assert!(!should_run_live_pid_fallback(Some(&alacritty)));
+
+        let rio = TerminalFocusContext {
+            host_app_path: Some("/Applications/Rio.app".into()),
+            host_app_name: Some("Rio".into()),
+            host_pid: Some(43000),
+            term_program: Some("Rio".into()),
+            tty: Some("/dev/ttys012".into()),
+            ..Default::default()
+        };
+        assert!(!should_run_live_pid_fallback(Some(&rio)));
+
+        let warp_no_url = TerminalFocusContext {
+            host_app_path: Some("/Applications/Warp.app".into()),
+            host_app_name: Some("Warp".into()),
+            term_program: Some("WarpTerminal".into()),
+            ..Default::default()
+        };
+        assert!(should_run_live_pid_fallback(Some(&warp_no_url)));
+
+        let discovered_warp = TerminalFocusContext {
+            host_app_path: Some("/Applications/Warp.app".into()),
+            host_app_name: Some("Warp".into()),
+            host_pid: Some(718),
+            focus_url: Some("warp://session/dead-beef".into()),
+            term_program: Some("WarpTerminal".into()),
+            tty: Some("/dev/ttys000".into()),
+            ..Default::default()
+        };
+        let merged = merge_discovered_terminal(Some(alacritty.clone()), discovered_warp).unwrap();
+        assert_eq!(
+            merged, alacritty,
+            "PID fallback must never overwrite an arbitrary host app with another app's URL"
+        );
+    }
+
+    #[test]
+    fn parse_ps_env_terminal_uses_generic_host_app_inside_tmux() {
+        let tmux_rio = parse_ps_env_terminal(
+            "TERM_PROGRAM=tmux TMUX_PANE=%3",
+            "/dev/ttys010".into(),
+            Some(engram_core::host_app::HostAppInfo {
+                app_path: "/Applications/Rio.app".into(),
+                app_name: "Rio".into(),
+                host_pid: 55123,
+            }),
+        );
+        assert_eq!(
+            tmux_rio.host_app_path.as_deref(),
+            Some("/Applications/Rio.app")
+        );
+        assert_eq!(tmux_rio.host_app_name.as_deref(), Some("Rio"));
+        assert_eq!(tmux_rio.host_pid, Some(55123));
+        assert_eq!(tmux_rio.term_program.as_deref(), Some("Rio"));
+        assert_eq!(tmux_rio.tmux_pane.as_deref(), Some("%3"));
     }
 }

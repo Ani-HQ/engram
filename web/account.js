@@ -59,15 +59,33 @@ export function planCards(catalog, cloudHref = "/app#start", cloudLabel = "Start
   const beta = catalog.mode === "hosted" && signupPolicy?.mode === "invite-only";
   if (beta) { cloudHref = "/app#invite"; cloudLabel = "Have an invite?"; }
   if (catalog.mode === "self-hosted" && cloudHref === "/app#start") { cloudHref = "/hosted"; cloudLabel = "Explore Engram Cloud"; }
-  return h("div", { class: "plan-grid" }, catalog.plans.map(plan => h("section", { class: `plan-card ds-card ${plan.id === "cloud" ? "cloud-plan" : ""}`, "data-tone": plan.id === "cloud" ? "lilac" : null },
-    h("div", { class: "plan-label" }, icon(plan.id === "cloud" ? "cloud" : "terminal", { size: 18 }), plan.name),
-    h("p", { class: "plan-description" }, plan.description),
-    h("div", { class: "plan-price" }, h("strong", {}, beta && plan.id === "cloud" ? "60 days free" : `$${plan.monthlyPrice}`), h("span", {}, plan.id === "cloud" ? beta ? "with an invite" : "/ workspace / month" : "/ Engram license")),
-    h("p", { class: "field-hint" }, plan.id === "cloud" ? beta ? "Closed beta · invited access" : "USD · launch pricing · taxes may apply" : "You cover your infrastructure costs."),
-    h("ul", { class: "plan-features" }, plan.features.map(feature => h("li", {}, icon("check", { size: 14 }), beta && plan.id === "cloud" && feature === "Cancel any time" ? "Single-use invitation and email verification" : feature))),
-    link(plan.id === "cloud" ? cloudLabel : "Self-host Engram", plan.id === "cloud" ? cloudHref : "/self-host", plan.id === "cloud" ? "button primary" : "button"),
-    h("p", { class: "field-hint" }, plan.id === "cloud" ? beta ? "Starts after email verification. No card needed. Jev is separate." : "No card needed to try it. Subscribe when you're ready." : "Open source · MIT license"),
-  )));
+  return h("div", { class: "plan-grid" }, catalog.plans.map(plan => {
+    const cloud = plan.id === "cloud", team = plan.id === "team";
+    const cardIcon = cloud ? "cloud" : team ? "users" : "terminal";
+    const priceValue = beta && cloud ? "60 days free" : `$${plan.monthlyPrice}`;
+    const priceUnit = cloud ? (beta ? "with an invite" : "/ workspace / month")
+      : team ? "/ workspace / month" : "/ Engram license";
+    const priceHint = cloud
+      ? (beta
+        ? (plan.annualMonthlyPrice ? `Closed beta · invited access · then $${plan.monthlyPrice}/mo ($${plan.annualMonthlyPrice}/mo annual)` : "Closed beta · invited access")
+        : (plan.annualMonthlyPrice ? `USD · $${plan.annualMonthlyPrice}/mo billed annually · taxes may apply` : "USD · launch pricing · taxes may apply"))
+      : team
+        ? (plan.includedSeats ? `Includes ${plan.includedSeats} seats${plan.extraSeatMonthlyPrice ? ` · +$${plan.extraSeatMonthlyPrice}/seat/mo` : ""} · USD` : "USD · per team workspace")
+        : "You cover your infrastructure costs.";
+    const ctaLabel = cloud ? cloudLabel : team ? "Request team access" : "Self-host Engram";
+    const ctaHref = cloud ? cloudHref : team ? "https://x.com/anirudh_twt" : "/self-host";
+    const footHint = cloud
+      ? (beta ? "Starts after email verification. No card needed. Jev is separate." : "No card needed to try it. Subscribe when you're ready.")
+      : team ? "Shared workspaces, client channels & guided onboarding." : "Open source · MIT license";
+    return h("section", { class: `plan-card ds-card ${cloud ? "cloud-plan" : ""}`, "data-tone": cloud ? "lilac" : null },
+      h("div", { class: "plan-label" }, icon(cardIcon, { size: 18 }), plan.name),
+      h("p", { class: "plan-description" }, plan.description),
+      h("div", { class: "plan-price" }, h("strong", {}, priceValue), h("span", {}, priceUnit)),
+      h("p", { class: "field-hint" }, priceHint),
+      h("ul", { class: "plan-features" }, plan.features.map(feature => h("li", {}, icon("check", { size: 14 }), beta && cloud && feature === "Cancel any time" ? "Single-use invitation and email verification" : feature))),
+      link(ctaLabel, ctaHref, cloud ? "button primary" : "button"),
+      h("p", { class: "field-hint" }, footHint));
+  }));
 }
 
 
@@ -81,16 +99,25 @@ function billingPlans(catalog, { hosted, trial }) {
   return h("section", { class: "account-plans", "aria-labelledby": "account-plans-title" },
     h("div", { class: "account-subhead" }, h("h2", { id: "account-plans-title" }, "Plans"), link("Compare plans", "/pricing", "button-link text small")),
     h("div", { class: "ds-plan-grid" }, plans.map(plan => {
-      const cloud = plan.id === "cloud", current = cloud ? hosted : !hosted;
+      const cloud = plan.id === "cloud", team = plan.id === "team", current = cloud ? hosted : team ? false : !hosted;
+      const planNote = cloud
+        ? (plan.annualMonthlyPrice ? `USD · $${plan.annualMonthlyPrice}/mo billed annually · taxes may apply` : "USD · launch pricing · taxes may apply")
+        : team
+          ? (plan.includedSeats ? `Includes ${plan.includedSeats} seats${plan.extraSeatMonthlyPrice ? ` · +$${plan.extraSeatMonthlyPrice}/seat/mo` : ""} · USD` : "USD · per team workspace")
+          : "You cover your infrastructure costs.";
+      const planFoot = cloud ? "Billed per workspace. Other workspaces are billed separately."
+        : team ? "Shared workspaces, client channels & guided onboarding." : "Open source · MIT license";
       return h("article", { class: "ds-plan-card", "data-current": current ? "true" : null, "aria-label": `${plan.name}${current ? ", current plan" : ""}` },
-        h("h3", { class: "ds-plan-name" }, icon(cloud ? "cloud" : "terminal", { size: 16 }), plan.name, current && pill(cloud && trial ? "Current · trial" : "Current plan", { tone: "accent" })),
+        h("h3", { class: "ds-plan-name" }, icon(cloud ? "cloud" : team ? "users" : "terminal", { size: 16 }), plan.name, current && pill(cloud && trial ? "Current · trial" : "Current plan", { tone: "accent" })),
         h("p", { class: "ds-plan-description" }, plan.description),
-        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud ? "/ workspace / month" : "/ Engram license")),
-        h("p", { class: "ds-plan-note" }, cloud ? "USD · launch pricing · taxes may apply" : "You cover your infrastructure costs."),
+        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud || team ? "/ workspace / month" : "/ Engram license")),
+        h("p", { class: "ds-plan-note" }, planNote),
         h("ul", { class: "ds-plan-features" }, (plan.features || []).map(feature => h("li", {}, icon("check", { size: 14 }), feature))),
         current ? h("button", { type: "button", class: "small", disabled: true }, "Current plan")
-          : cloud ? link("Explore Engram Cloud", "/hosted", "button small") : link("Self-host Engram", "/self-host", "button small"),
-        h("p", { class: "ds-plan-note" }, cloud ? "Billed per workspace. Other workspaces are billed separately." : "Open source · MIT license"));
+          : cloud ? link("Explore Engram Cloud", "/hosted", "button small")
+          : team ? link("Request team access", "https://x.com/anirudh_twt", "button small")
+          : link("Self-host Engram", "/self-host", "button small"),
+        h("p", { class: "ds-plan-note" }, planFoot));
     })));
 }
 
@@ -108,7 +135,7 @@ export function billingPanel({ billing, catalog, jev, jevError, api, notify, fai
     catch (error) { if (isCurrent()) { fail(error); feedback.setAttribute("role", "alert"); feedback.textContent = error.message || "Billing could not open. Please try again."; button.disabled = false; button.removeAttribute("aria-busy"); button.replaceChildren(...original); if ([button, document.body].includes(document.activeElement)) feedback.focus?.(); } }
   };
   const price = cloudPrice(catalog);
-  const subscribe = action(price === null ? "Subscribe to Cloud" : `Subscribe to Cloud · $${price} / month`, event => redirect(event.currentTarget, () => api.checkout("cloud")), { class: "primary small", disabled: !billing.checkoutAvailable });
+  const subscribe = action(price === null ? "Subscribe to Solo Pro" : `Subscribe to Solo Pro · $${price} / month`, event => redirect(event.currentTarget, () => api.checkout("cloud")), { class: "primary small", disabled: !billing.checkoutAvailable });
   const manage = action("Manage subscription", event => redirect(event.currentTarget, api.billingPortal), { class: "small", disabled: !billing.portalAvailable });
   const returnState = new URLSearchParams(location.search).get("billing");
   const status = h("span", { class: "account-status", "data-tone": needsAttention ? "danger" : "neutral" }, icon(needsAttention ? "triangle-alert" : complimentary || billing.status === "active" ? "circle-check" : hosted ? "clock" : "terminal", { size: 15 }), plan.label);

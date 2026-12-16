@@ -871,14 +871,30 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
             let matched_term = state.active_sessions.lock().ok().and_then(|g| {
                 let norm_p = prod_raw.map(normalize_runtime_id);
                 let want_rk = req_cwd.map(|d| canonical_repo_key(std::path::Path::new(d)));
-                g.values()
-                    .find(|s| {
+                if let Some(sid) = req_sid.filter(|s| !s.trim().is_empty()) {
+                    if let Some(exact) = g
+                        .values()
+                        .find(|s| s.terminal.is_some() && s.session_id.as_deref() == Some(sid))
+                    {
+                        return exact.terminal.clone();
+                    }
+                }
+                let candidates: Vec<&crate::hub::TerminalFocusContext> = g
+                    .values()
+                    .filter(|s| {
                         s.terminal.is_some()
-                            && (req_sid.map(|sid| s.session_id.as_deref() == Some(sid)).unwrap_or(false)
-                                || (norm_p.as_deref() == Some(s.runtime.as_str())
-                                    && want_rk.as_deref() == Some(s.repo_key.as_str())))
+                            && norm_p.as_deref() == Some(s.runtime.as_str())
+                            && want_rk.as_deref() == Some(s.repo_key.as_str())
                     })
-                    .and_then(|s| s.terminal.clone())
+                    .filter_map(|s| s.terminal.as_ref())
+                    .collect();
+                if candidates.len() == 1 {
+                    return Some(candidates[0].clone());
+                }
+                if candidates.len() > 1 && candidates.windows(2).all(|w| w[0] == w[1]) {
+                    return Some(candidates[0].clone());
+                }
+                None
             });
             let op_args = op.and_then(|o| o.get("arguments"));
             approvals.push(json!({

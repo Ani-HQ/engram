@@ -52,7 +52,7 @@ function transport(subscriptions: any[] = []) {
   const calls: { url: URL; init?: RequestInit; body: URLSearchParams }[] = [];
   let fail = false;
   let redirect = "https://checkout.stripe.com/c/pay/cs_test_123";
-  let price = { id: "price_cloud", active: true, currency: "usd", unit_amount: 1900, type: "recurring", recurring: { interval: "month", interval_count: 1, usage_type: "licensed" } };
+  let price = { id: "price_cloud", active: true, currency: "usd", unit_amount: 1500, type: "recurring", recurring: { interval: "month", interval_count: 1, usage_type: "licensed" } };
   const fetcher = (async (url: string | URL, init?: RequestInit) => {
     const parsed = new URL(String(url));
     calls.push({ url: parsed, init, body: new URLSearchParams(String(init?.body ?? "")) });
@@ -148,7 +148,7 @@ describe("workspace plans and entitlements", () => {
     await requireHostedWriteAccess(normalizeToken({ ...owner, role: "agent" }), deps);
     expect(store.calls).toHaveLength(0);
     expect(remote.calls).toHaveLength(0);
-    expect(publicPlans(deps)).toMatchObject({ checkoutAvailable: false, trialDays: 14, plans: [{ id: "self-hosted", monthlyPrice: 0 }, { id: "cloud", monthlyPrice: 19 }] });
+    expect(publicPlans(deps)).toMatchObject({ checkoutAvailable: false, trialDays: 14, plans: [{ id: "self-hosted", monthlyPrice: 0 }, { id: "cloud", monthlyPrice: 15 }, { id: "team", monthlyPrice: 49 }] });
     expect(JSON.stringify(publicPlans(deps))).not.toContain("whsec");
     expect(JSON.stringify(publicPlans(deps))).not.toContain("price_cloud");
   });

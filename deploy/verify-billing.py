@@ -92,7 +92,7 @@ def configuration_checks(get, origin, expected_account, mode, price_id, portal_i
     require(not live or account.get("charges_enabled") is True, "The live merchant account is not enabled to accept charges")
 
     price = get("prices/" + price_id)
-    require(price.get("id") == price_id and price.get("livemode") is live and price.get("active") is True and price.get("currency") == "usd" and price.get("unit_amount") == 1900 and price.get("type") == "recurring" and price.get("product") == "engram_cloud_workspace", "Stripe price identity, mode, amount or product does not match Engram Cloud")
+    require(price.get("id") == price_id and price.get("livemode") is live and price.get("active") is True and price.get("currency") == "usd" and price.get("unit_amount") == 1500 and price.get("type") == "recurring" and price.get("product") == "engram_cloud_workspace", "Stripe price identity, mode, amount or product does not match Engram Cloud")
     recurring = price.get("recurring", {})
     require(recurring.get("interval") == "month" and recurring.get("interval_count") == 1 and recurring.get("usage_type") == "licensed", "Stripe price does not match the monthly workspace plan")
     product = get("products/engram_cloud_workspace")
@@ -119,7 +119,7 @@ def configuration_checks(get, origin, expected_account, mode, price_id, portal_i
     require(len(matching) == 1, "Expected exactly one enabled Engram webhook at the canonical URL")
     hook = matching[0]
     require(hook.get("livemode") is live and hook.get("api_version") == VERSION and set(hook.get("enabled_events", [])) == EVENTS, "Stripe webhook mode, API version or event subscription differs from the server")
-    return {"accountMatches": True, "chargesEnabled": account.get("charges_enabled") is True, "priceMatchesUsd19Monthly": True, "portalMatches": True, "webhookMatches": True, "mode": mode, "apiVersion": VERSION, "chargesCreated": 0, "paymentRoundtripVerified": False}
+    return {"accountMatches": True, "chargesEnabled": account.get("charges_enabled") is True, "priceMatchesUsd15Monthly": True, "portalMatches": True, "webhookMatches": True, "mode": mode, "apiVersion": VERSION, "chargesCreated": 0, "paymentRoundtripVerified": False}
 
 
 def probe_webhook(origin, secret, live):

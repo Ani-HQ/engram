@@ -91,3 +91,30 @@ test("the homepage keeps every agent logo as a plain list item", () => {
   const items = [...html.matchAll(/<li data-agent-product="([^"]+)"><img class="ds-product-logo"[^>]*alt=""[^>]*><span>([^<]+)<\/span><\/li>/g)];
   expect(items.length).toBe(22);
 });
+
+test("public pages share a standardized header nav and footer", () => {
+  const pages = [...new Set([...INDEXABLE_PAGE_PATHS.map(path => PUBLIC_PAGE_FILES[path].replace(/^\//, "")), "not-found.html"])];
+  expect(pages.length).toBe(9);
+  const homeHtml = read("home.html");
+  const extractHeader = (html: string) => {
+    const match = html.match(/<header\b[^>]*class="m-header"[^>]*>[\s\S]*?<\/header>/);
+    expect(match).toBeTruthy();
+    return match![0].replace(/\s*aria-current="page"/g, "").replace(/\r\n/g, "\n");
+  };
+  const extractFooter = (html: string) => {
+    const match = html.match(/<footer\b[^>]*class="m-footer"\s+id="open-source-footer"[^>]*>[\s\S]*?<\/footer>/);
+    expect(match).toBeTruthy();
+    return match![0].replace(/\r\n/g, "\n");
+  };
+  const canonicalHeader = extractHeader(homeHtml);
+  const canonicalFooter = extractFooter(homeHtml);
+  expect(canonicalFooter).toContain('href="/guide"');
+  expect(canonicalFooter).toContain('href="/app#invite"');
+  expect(canonicalFooter).toContain('class="ds-attribution"');
+
+  for (const file of pages) {
+    const html = read(file);
+    expect(extractHeader(html)).toBe(canonicalHeader);
+    expect(extractFooter(html)).toBe(canonicalFooter);
+  }
+});

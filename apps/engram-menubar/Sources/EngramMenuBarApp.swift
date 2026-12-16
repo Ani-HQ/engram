@@ -149,6 +149,9 @@ struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
 }
 
 struct TerminalFocusInfo: Decodable, Equatable {
+    let hostAppPath: String?
+    let hostAppName: String?
+    let hostPid: Int?
     let focusUrl: String?
     let termProgram: String?
     let termSessionId: String?
@@ -157,6 +160,9 @@ struct TerminalFocusInfo: Decodable, Equatable {
 
     var asDictionary: [String: Any] {
         var out: [String: Any] = [:]
+        if let v = hostAppPath, !v.isEmpty { out["hostAppPath"] = v }
+        if let v = hostAppName, !v.isEmpty { out["hostAppName"] = v }
+        if let v = hostPid, v > 1 { out["hostPid"] = v }
         if let v = focusUrl, !v.isEmpty { out["focusUrl"] = v }
         if let v = termProgram, !v.isEmpty { out["termProgram"] = v }
         if let v = termSessionId, !v.isEmpty { out["termSessionId"] = v }
@@ -167,7 +173,12 @@ struct TerminalFocusInfo: Decodable, Equatable {
 }
 
 struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
-    var id: String { "\(repoKey):\(runtime)" }
+    var id: String {
+        if let sid = sessionId, !sid.isEmpty {
+            return "\(repoKey):\(runtime):\(sid)"
+        }
+        return "\(repoKey):\(runtime)"
+    }
     let repoKey: String
     let cwd: String
     let runtime: String

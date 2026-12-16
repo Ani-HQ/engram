@@ -43,6 +43,12 @@ const CACHE_TTL_MS: i64 = 15 * 60 * 1000;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalFocusContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_app_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pid: Option<u32>,
     pub focus_url: Option<String>,
     pub term_program: Option<String>,
     pub term_session_id: Option<String>,
@@ -63,6 +69,28 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
             })
             .map(str::to_string)
     };
+    let host_app_path = clean("hostAppPath", 240).filter(|p| {
+        p.starts_with('/')
+            && p.ends_with(".app")
+            && !Path::new(p)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+    });
+    let host_app_name = clean("hostAppName", 80).or_else(|| {
+        host_app_path.as_deref().and_then(|p| {
+            Path::new(p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .map(str::to_string)
+        })
+    });
+    let host_pid = obj
+        .get("hostPid")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 1 && n <= u32::MAX as u64)
+        .map(|n| n as u32);
     let focus_url = clean("focusUrl", 160).filter(|u| {
         u.strip_prefix("warp://session/")
             .map(|r| {
@@ -76,7 +104,9 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
     let term_session_id = clean("termSessionId", 140);
     let tmux_pane = clean("tmuxPane", 64);
     let tty = clean("tty", 64).filter(|t| t.starts_with("/dev/"));
-    if focus_url.is_none()
+    if host_app_path.is_none()
+        && host_app_name.is_none()
+        && focus_url.is_none()
         && term_program.is_none()
         && term_session_id.is_none()
         && tmux_pane.is_none()
@@ -85,6 +115,9 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
         return None;
     }
     Some(TerminalFocusContext {
+        host_app_path,
+        host_app_name,
+        host_pid,
         focus_url,
         term_program,
         term_session_id,
@@ -373,7 +406,7 @@ impl HubState {
                     git.as_ref().and_then(|g| g.head_sha.as_deref()),
                 );
                 if let Some(ref term) = terminal_ctx {
-                    attach_terminal_to_session(self, &repo_key, &norm_rt, term.clone());
+                    attach_terminal_to_session(self, &repo_key, &norm_rt, sid, term.clone());
                 }
             }
         }

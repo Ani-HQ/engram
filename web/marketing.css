@@ -53,7 +53,6 @@
 .m-hero .m-actions { justify-content: center; margin-top: var(--ds-space-2); }
 .m-hero-note { color: var(--ds-muted); font-size: var(--ds-text-sm); }
 .m-hero-note a { color: var(--ds-ink); }
-.m-hero .ds-attribution { justify-content: center; }
 
 /* Logo marquee */
 .m-logos { padding-block: var(--ds-space-8) var(--ds-space-16); }
@@ -185,6 +184,7 @@
 .m-footer nav > span { margin-bottom: var(--ds-space-1); color: var(--ds-ink); font-weight: 500; }
 .m-footer nav a { text-decoration: none; }
 .m-footer-bottom { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-4); margin-top: var(--ds-space-12); padding-top: var(--ds-space-6); border-top: 1px solid var(--ds-hairline); color: var(--ds-muted); font-size: var(--ds-text-xs); }
+.m-footer-bottom .ds-attribution { font-size: var(--ds-text-xs); }
 @media (hover: hover) { .m-footer a:hover, .m-socials a:hover { color: var(--ds-ink); } .m-socials a:hover { background: var(--ds-surface-raised); } .m-socials a:hover img { filter: invert(1); } }
 
 /* Inner pages */
@@ -231,7 +231,7 @@
 .m-page-cta { margin-top: var(--ds-space-8); }
 
 /* Pricing (plan cards are rendered by account.js planCards) */
-.marketing-page .plan-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ds-space-4); margin-bottom: var(--ds-space-6); }
+.marketing-page .plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: var(--ds-space-4); margin-bottom: var(--ds-space-6); }
 .marketing-page .plan-card { position: relative; display: flex; flex-direction: column; padding: var(--ds-space-8); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-panel); }
 .marketing-page .plan-card.cloud-plan { border-color: rgb(119 217 173 / .5); box-shadow: 0 0 0 4px var(--ds-glow-soft), 0 24px 64px rgb(0 0 0 / .35); background-image: radial-gradient(ellipse at 50% 0%, var(--ds-glow-soft), transparent 60%); }
 .marketing-page .plan-label { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-3); font-size: var(--ds-text-lg); font-weight: 500; }
@@ -253,6 +253,20 @@
 .m-pricing-intro { display: grid; gap: var(--ds-space-3); max-width: 640px; margin-bottom: var(--ds-space-10); }
 .m-pricing-intro p { color: var(--ds-muted); }
 .marketing-page .m-pricing-intro h2 { font-size: var(--ds-text-xl); font-weight: 500; line-height: 1.35; }
+.m-pricing-plans-band { padding-bottom: var(--ds-space-8); }
+.m-compare-shell { background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-panel); overflow: hidden; }
+.m-compare-table th, .m-compare-table td { padding: var(--ds-space-4) var(--ds-space-5); }
+.m-compare-table th:first-child, .m-compare-table td:first-child { min-width: 210px; font-weight: 500; color: var(--ds-ink); overflow-wrap: normal; }
+.m-compare-table th.m-compare-highlight { color: var(--ds-accent); }
+.m-compare-table td.m-compare-muted { color: var(--ds-muted); }
+.m-compare-check { display: inline-flex; align-items: center; gap: var(--ds-space-2); color: var(--ds-ink); }
+.m-compare-check .ds-icon { color: var(--ds-accent); }
+.m-trust-card { display: flex; flex-direction: column; align-items: flex-start; gap: var(--ds-space-3); padding: var(--ds-space-6); }
+.m-trust-card h3 { font-size: var(--ds-text-lg); font-weight: 500; line-height: 1.3; }
+.m-trust-card p { color: var(--ds-muted); line-height: 1.7; }
+.m-trust-card code { padding: 1px 5px; color: var(--ds-ink); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: 4px; }
+.m-stats .ds-stat { min-width: 0; }
+.m-stats .m-text-link { margin-top: var(--ds-space-1); font-size: var(--ds-text-sm); }
 
 :is(.ds-bento, .m-help-grid, .m-connection-list, .m-footer-main, .plan-grid, .m-stats, .m-trio) > * { min-width: 0; }
 @media (hover: hover) { .m-toc a:hover { color: var(--ds-ink); } }
