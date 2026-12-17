@@ -92,9 +92,9 @@ def main():
         product = stripe("products", {"id": "engram_cloud_workspace", "name": "Engram Cloud", "description": "One hosted Engram workspace, billed monthly.", "metadata[app]": "engram", "metadata[plan]": "cloud"}, "engram-cloud-product-v1")
     if product.get("metadata", {}).get("app") != "engram":
         raise RuntimeError("Existing product identity is not owned by Engram")
-    prices = stripe("prices?" + urllib.parse.urlencode({"lookup_keys[]": "engram_cloud_usd_monthly_v1", "limit": 10}))
-    price = prices["data"][0] if prices["data"] else stripe("prices", {"product": product["id"], "currency": "usd", "unit_amount": 1900, "recurring[interval]": "month", "lookup_key": "engram_cloud_usd_monthly_v1", "metadata[app]": "engram", "metadata[plan]": "cloud"}, "engram-cloud-price-usd-month-v1")
-    if not price.get("active") or price.get("currency") != "usd" or price.get("unit_amount") != 1900 or price.get("product") != product["id"] or price.get("recurring", {}).get("interval") != "month" or price.get("recurring", {}).get("interval_count") != 1:
+    prices = stripe("prices?" + urllib.parse.urlencode({"lookup_keys[]": "engram_cloud_usd_monthly_v2", "limit": 10}))
+    price = prices["data"][0] if prices["data"] else stripe("prices", {"product": product["id"], "currency": "usd", "unit_amount": 1500, "recurring[interval]": "month", "lookup_key": "engram_cloud_usd_monthly_v2", "metadata[app]": "engram", "metadata[plan]": "cloud"}, "engram-cloud-price-usd-month-v2")
+    if not price.get("active") or price.get("currency") != "usd" or price.get("unit_amount") != 1500 or price.get("product") != product["id"] or price.get("recurring", {}).get("interval") != "month" or price.get("recurring", {}).get("interval_count") != 1:
         raise RuntimeError("Existing price does not match the published Engram plan")
     persist("engram-stripe-secret-key", key)
     persist("engram-stripe-cloud-monthly-price-id", price["id"])
