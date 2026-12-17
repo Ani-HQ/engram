@@ -1,7 +1,10 @@
 use crate::admin::encode_uri_component;
 use crate::catalog::find_binary;
 use crate::cloud::{console_request, post_public_json, runtime_request};
-use crate::handoff::{canonical_repo_key, normalize_runtime_id, runtime_display_label};
+use crate::handoff::{
+    attach_terminal_to_session, canonical_repo_key, normalize_runtime_id,
+    record_active_session_from_hook, runtime_display_label, update_active_session_state,
+};
 use crate::hub::{parse_terminal_focus, HubState, TerminalFocusContext};
 use crate::keychain::{RootCredential, RuntimeApprovalCredential};
 use crate::store::now_ms;
@@ -20,12 +23,12 @@ use std::thread;
 use std::time::Duration;
 
 const PERMISSION_WAIT_MS: i64 = 85_000;
-const QUESTION_TTL_MS: i64 = 30 * 60 * 1000;
+const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
 const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
-const TICKET_RETENTION_MS: i64 = 60 * 60 * 1000;
+const TICKET_RETENTION_MS: i64 = 8 * 60 * 60 * 1000;
 
 fn default_ticket_kind() -> String {
     "permission".into()
@@ -943,6 +946,14 @@ pub fn on_mcp_call_settle_permissions(state: &HubState, harness: &str, args: &Va
                 .count()
         })
         .unwrap_or(0);
+    // MCP calls lack a session_id; when parallel sessions exist, never guess across them.
+    if active_rt_sessions > 1 {
+        return;
+    }
+    let has_exact_session_hooks = matches!(
+        norm_rt.as_str(),
+        "claude-code" | "codex" | "cursor" | "gemini-cli" | "devin"
+    );
 
     let mut acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
         Vec::new();
@@ -951,6 +962,9 @@ pub fn on_mcp_call_settle_permissions(state: &HubState, harness: &str, args: &Va
             if ticket.runtime != norm_rt
                 || !matches!(ticket.status.as_str(), "pending" | "response_window_ended")
             {
+                continue;
+            }
+            if ticket.kind == "question" && has_exact_session_hooks {
                 continue;
             }
             if ticket.status == "pending" && now.saturating_sub(ticket.created_at_ms) < 1_000 {
@@ -1524,9 +1538,42 @@ fn is_option_like_line(line: &str) -> bool {
     lower.starts_with("(y/n") || lower.starts_with("option ")
 }
 
+fn line_requests_operator_decision(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 16 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("verdict:") || lower.contains("verdict: approved") || lower.contains("verdict: changes requested") {
+        return false;
+    }
+    [
+        "needs your decision",
+        "need your decision",
+        "your decision",
+        "waiting for your",
+        "let me know if you want",
+        "let me know which",
+        "let me know how you",
+        "please confirm",
+        "before i proceed",
+        "before we automate",
+        "if you want, i can",
+        "if you'd like, i can",
+        "if this reads right",
+        "want me to ",
+        "should i ",
+        "which option",
+        "which approach",
+        "which one",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Extracts a genuine closing question (plus optional trailing numbered/bulleted choices)
-/// from an agent's final turn message on `Stop` / `AfterAgent`. Returns `None` for normal
-/// declarative completion summaries, URLs, or code blocks.
+/// or an explicit decision/confirmation request from an agent's final turn message on
+/// `Stop` / `AfterAgent`. Returns `None` for normal declarative completion summaries, URLs, or code blocks.
 pub fn extract_direct_question_from_stop(last_msg: &str) -> Option<String> {
     if last_msg.trim().is_empty() {
         return None;
@@ -1553,28 +1600,41 @@ pub fn extract_direct_question_from_stop(last_msg: &str) -> Option<String> {
     let tail_start = lines.len().saturating_sub(10);
     let tail = &lines[tail_start..];
 
-    let q_idx = tail.iter().rposition(|l| line_has_real_question_mark(l))?;
-    let trailing = &tail[q_idx + 1..];
-    if !trailing.is_empty() {
-        if trailing.len() > 6 || !trailing.iter().all(|l| is_option_like_line(l) && l.len() <= 180) {
-            return None;
+    if let Some(q_idx) = tail.iter().rposition(|l| line_has_real_question_mark(l)) {
+        let trailing = &tail[q_idx + 1..];
+        if !trailing.is_empty() {
+            if trailing.len() > 6 || !trailing.iter().all(|l| is_option_like_line(l) && l.len() <= 180) {
+                return None;
+            }
         }
+
+        let mut out_lines: Vec<String> = Vec::new();
+        if tail[q_idx].len() < 22 && q_idx > 0 && tail[q_idx - 1].len() <= 180 {
+            out_lines.push(tail[q_idx - 1].clone());
+        }
+        out_lines.push(tail[q_idx].clone());
+        for opt in trailing.iter().take(4) {
+            out_lines.push(opt.clone());
+        }
+        let combined = sanitize_question_text(&out_lines.join("\n"), 600);
+        return if combined.is_empty() { None } else { Some(combined) };
     }
 
-    let mut out_lines: Vec<String> = Vec::new();
-    if tail[q_idx].len() < 22 && q_idx > 0 && tail[q_idx - 1].len() <= 180 {
-        out_lines.push(tail[q_idx - 1].clone());
+    let final_three_start = tail.len().saturating_sub(3);
+    let final_three = &tail[final_three_start..];
+    if final_three.last().map(|l| l.trim().to_ascii_lowercase().starts_with("verdict:")).unwrap_or(false) {
+        return None;
     }
-    out_lines.push(tail[q_idx].clone());
-    for opt in trailing.iter().take(4) {
-        out_lines.push(opt.clone());
+    if let Some(d_idx) = final_three.iter().position(|l| line_requests_operator_decision(l)) {
+        let out_lines: Vec<String> = final_three[d_idx..]
+            .iter()
+            .filter(|l| !l.trim().to_ascii_lowercase().starts_with("verdict:"))
+            .cloned()
+            .collect();
+        let combined = sanitize_question_text(&out_lines.join("\n"), 600);
+        return if combined.is_empty() { None } else { Some(combined) };
     }
-    let combined = sanitize_question_text(&out_lines.join("\n"), 600);
-    if combined.is_empty() {
-        None
-    } else {
-        Some(combined)
-    }
+    None
 }
 
 /// Extracts a concise closing summary (last 1–3 non-code lines) when an agent triggers an
@@ -2170,9 +2230,34 @@ pub fn handle_permission_hook_with_probe(
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let sid = payload.get("session_id").and_then(Value::as_str);
         let (q_title, q_summary, q_opts) = extract_ask_user_question_text(&tool_input);
-        let git_branch = cwd
-            .and_then(|d| inspect_git_fast(Path::new(d)))
-            .and_then(|g| g.branch);
+        let git_snap = cwd.and_then(|d| inspect_git_fast(Path::new(d)));
+        let git_branch = git_snap.as_ref().and_then(|g| g.branch.clone());
+        if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
+            let ws_root = git_snap.as_ref().map(|g| g.repo_root.as_str()).unwrap_or(dir);
+            let rk = canonical_repo_key(Path::new(ws_root));
+            record_active_session_from_hook(
+                state,
+                &rk,
+                ws_root,
+                &norm_rt,
+                sid,
+                event,
+                Some(tool_name),
+                git_snap.as_ref().and_then(|g| g.head_sha.as_deref()),
+            );
+            if let Some(ref term) = terminal_ctx {
+                attach_terminal_to_session(state, &rk, &norm_rt, sid, term.clone());
+            }
+            update_active_session_state(
+                state,
+                &rk,
+                &norm_rt,
+                sid,
+                "blocked",
+                Some(q_summary.clone()),
+                false,
+            );
+        }
         let reason = git_branch
             .as_ref()
             .map(|b| format!("Asked via AskUserQuestion on branch {b}"));
@@ -2210,9 +2295,34 @@ pub fn handle_permission_hook_with_probe(
             .filter(|s| !s.is_empty())
             .map(|heading| format!("Plan ready for review: {heading}"))
             .unwrap_or_else(|| "Waiting for you to review and approve the proposed plan.".to_string());
-        let git_branch = cwd
-            .and_then(|d| inspect_git_fast(Path::new(d)))
-            .and_then(|g| g.branch);
+        let git_snap = cwd.and_then(|d| inspect_git_fast(Path::new(d)));
+        let git_branch = git_snap.as_ref().and_then(|g| g.branch.clone());
+        if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
+            let ws_root = git_snap.as_ref().map(|g| g.repo_root.as_str()).unwrap_or(dir);
+            let rk = canonical_repo_key(Path::new(ws_root));
+            record_active_session_from_hook(
+                state,
+                &rk,
+                ws_root,
+                &norm_rt,
+                sid,
+                event,
+                Some(tool_name),
+                git_snap.as_ref().and_then(|g| g.head_sha.as_deref()),
+            );
+            if let Some(ref term) = terminal_ctx {
+                attach_terminal_to_session(state, &rk, &norm_rt, sid, term.clone());
+            }
+            update_active_session_state(
+                state,
+                &rk,
+                &norm_rt,
+                sid,
+                "blocked",
+                Some(plan_summary.clone()),
+                false,
+            );
+        }
         publish_native_question_alert(
             Some(state),
             state,
@@ -3280,6 +3390,76 @@ mod tests {
         assert_eq!(d_resp["dismissed"].as_bool(), Some(true));
         assert!(list_local_pending_approvals_json(&state).0.is_empty());
         assert_eq!(state.pending_steers.lock().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_direct_question_catches_decision_requests_without_question_mark_and_ignores_verdicts() {
+        let decision_msg = "That's real money on every merchant signup, though. So it needs your decision, and it should be recorded in DECISIONS.md.\n\nThe bigger point is cost. If you want, I can re-cost that option against this one before we automate any purchases.";
+        let extracted = extract_direct_question_from_stop(decision_msg).expect("should detect explicit decision request");
+        assert!(extracted.contains("needs your decision"));
+        assert!(extracted.contains("re-cost that option"));
+
+        let confirmation_msg = "Proof heading changed to tie the numbers to the vision.\n\nIf this reads right, the next step is putting it into lander.ts on a local branch.";
+        assert!(extract_direct_question_from_stop(confirmation_msg).is_some());
+
+        let approved_msg = "Before merging, run pnpm test:fast so the stamp digest is confirmed.\n\nVERDICT: APPROVED";
+        assert_eq!(extract_direct_question_from_stop(approved_msg), None);
+
+        let clean_done = "Targeted suite: 458 passed, 0 failed.";
+        assert_eq!(extract_direct_question_from_stop(clean_done), None);
+    }
+
+    #[test]
+    fn mcp_call_from_sibling_session_never_clears_claude_question() {
+        let tmp = std::env::temp_dir().join(format!(
+            "engramd_mcp_question_protect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [9u8; 32]).unwrap();
+        let creds = CredentialStore::new(tmp.clone());
+        let state = Arc::new(HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+
+        let qid = publish_native_question_alert(
+            Some(&state),
+            &state,
+            "claude-code",
+            "Stop",
+            Some("sess_ghostty_commerce"),
+            Some("/tmp/commerce"),
+            Some("commerce"),
+            "Stop",
+            "Claude Code needs your input",
+            "So it needs your decision before we automate any purchases.",
+            Vec::new(),
+            QuestionAlertContext::default(),
+            "Test Mac",
+        )
+        .expect("question published");
+
+        on_mcp_call_settle_permissions(&state, "claude-code", &json!({ "project": "commerce" }));
+
+        let (items, _) = list_local_pending_approvals_json(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"].as_str(), Some(qid.as_str()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

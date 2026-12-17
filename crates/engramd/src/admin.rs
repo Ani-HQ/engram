@@ -854,7 +854,7 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
                     .get("createdAt")
                     .and_then(Value::as_str)
                     .and_then(parse_utc_iso_ms)
-                    .map(|cr| now_for_attention.saturating_sub(cr) <= 30 * 60 * 1000)
+                    .map(|cr| now_for_attention.saturating_sub(cr) <= 8 * 60 * 60 * 1000)
                     .unwrap_or(false);
                 if !has_future_expiry && !recent_created {
                     continue;

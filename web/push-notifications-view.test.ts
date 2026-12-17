@@ -192,4 +192,66 @@ describe("PWA & Web Push environment detection and UI", () => {
     expect(root.textContent).toContain("turned off on this device");
     view.dispose();
   });
+
+  test("supports Android Chrome detection, device labels, and 1-tap PWA install", async () => {
+    const androidUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    const androidEnv = detectPushEnvironment({
+      userAgent: androidUa,
+      standalone: false,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+      permission: "default",
+    });
+    expect(androidEnv.state).toBe("capable");
+    expect(androidEnv.isAndroid).toBe(true);
+    expect(inferPushDeviceLabel({
+      userAgent: androidUa,
+      standalone: false,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+    })).toBe("Android Chrome");
+    expect(inferPushDeviceLabel({
+      userAgent: androidUa,
+      standalone: true,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+    })).toBe("Android Home Screen");
+
+    let canInstall = true;
+    let prompted = 0;
+    const view = pushNotificationsView({
+      api: { attentionPush: async () => ({ supported: true, publicKey: "BKey", subscriptions: [] }) },
+      browser: {
+        env: () => androidEnv,
+        deviceLabel: () => "Android Chrome",
+        currentEndpoint: async () => null,
+      },
+      install: {
+        canInstall: () => canInstall,
+        async promptInstall() {
+          prompted++;
+          canInstall = false;
+          return { outcome: "accepted" };
+        },
+        onChange: () => () => {},
+      },
+      defaultOpen: true,
+    });
+    const root = view.element as unknown as Element;
+    await tick();
+    const installBtn = findButton(root, "Install app");
+    expect(installBtn).toBeDefined();
+    await installBtn!.fire("click");
+    await tick();
+    expect(prompted).toBe(1);
+    expect(root.textContent).toContain("installed on your Home Screen");
+    expect(findButton(root, "Install app")).toBeUndefined();
+    view.dispose();
+  });
 });

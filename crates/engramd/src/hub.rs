@@ -5,7 +5,7 @@ use crate::handoff::{
     attach_terminal_to_session, canonical_repo_key, check_hook_handoff_directive,
     check_mcp_handoff_notice, normalize_runtime_id, on_checkpoint_saved, parse_mcp_json_text,
     record_active_session_from_hook, record_active_session_from_mcp, runtime_display_label,
-    sweep_expired_drains,
+    sweep_expired_drains, update_active_session_state,
 };
 use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
@@ -69,15 +69,15 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
             })
             .map(str::to_string)
     };
-    let host_app_path = clean("hostAppPath", 240).filter(|p| {
+    let raw_host_app_path = clean("hostAppPath", 240).filter(|p| {
         p.starts_with('/')
             && p.ends_with(".app")
             && !Path::new(p)
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
     });
-    let host_app_name = clean("hostAppName", 80).or_else(|| {
-        host_app_path.as_deref().and_then(|p| {
+    let raw_host_app_name = clean("hostAppName", 80).or_else(|| {
+        raw_host_app_path.as_deref().and_then(|p| {
             Path::new(p)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -86,11 +86,20 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
                 .map(str::to_string)
         })
     });
-    let host_pid = obj
-        .get("hostPid")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 1 && n <= u32::MAX as u64)
-        .map(|n| n as u32);
+    let is_self_engram = engram_core::host_app::is_self_engram_app(
+        raw_host_app_path.as_deref().unwrap_or(""),
+        raw_host_app_name.as_deref().unwrap_or(""),
+    );
+    let host_app_path = if is_self_engram { None } else { raw_host_app_path };
+    let host_app_name = if is_self_engram { None } else { raw_host_app_name };
+    let host_pid = if is_self_engram {
+        None
+    } else {
+        obj.get("hostPid")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 1 && n <= u32::MAX as u64)
+            .map(|n| n as u32)
+    };
     let focus_url = clean("focusUrl", 160).filter(|u| {
         u.strip_prefix("warp://session/")
             .map(|r| {
@@ -126,6 +135,10 @@ pub fn parse_terminal_focus(val: Option<&Value>) -> Option<TerminalFocusContext>
     })
 }
 
+fn default_session_state() -> String {
+    "working".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
@@ -141,6 +154,10 @@ pub struct ActiveSessionInfo {
     pub last_head_sha: Option<String>,
     #[serde(default)]
     pub terminal: Option<TerminalFocusContext>,
+    #[serde(default = "default_session_state")]
+    pub session_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +399,7 @@ impl HubState {
         let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
 
         let mut prev_head_sha: Option<String> = None;
+        let mut active_repo_key: Option<String> = None;
         if let Some(dir) = cwd {
             let ws_root = git.as_ref().map(|g| g.repo_root.as_str()).unwrap_or(dir);
             if Path::new(ws_root).is_dir() {
@@ -408,10 +426,50 @@ impl HubState {
                 if let Some(ref term) = terminal_ctx {
                     attach_terminal_to_session(self, &repo_key, &norm_rt, sid, term.clone());
                 }
+                active_repo_key = Some(repo_key);
             }
         }
 
         on_lifecycle_hook_settle_permissions(self, &norm_rt, sid, event);
+
+        if let Some(ref rk) = active_repo_key {
+            if matches!(
+                event,
+                "UserPromptSubmit"
+                    | "PreInvocation"
+                    | "BeforeAgent"
+                    | "beforeSubmitPrompt"
+                    | "pre_user_prompt"
+                    | "PostToolUse"
+                    | "PostToolUseFailure"
+                    | "postToolUse"
+                    | "AfterTool"
+                    | "McpToolCall"
+            ) {
+                update_active_session_state(self, rk, &norm_rt, sid, "working", None, false);
+            } else if event == "PreToolUse" {
+                let tool_name = payload
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(tool_name, "AskUserQuestion" | "ExitPlanMode") {
+                    let prompt = payload
+                        .get("tool_input")
+                        .and_then(|ti| {
+                            ti.get("question")
+                                .or_else(|| ti.get("prompt"))
+                                .or_else(|| ti.get("plan"))
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    update_active_session_state(self, rk, &norm_rt, sid, "blocked", prompt, false);
+                } else {
+                    update_active_session_state(self, rk, &norm_rt, sid, "working", None, false);
+                }
+            } else if matches!(event, "SessionStart" | "sessionStart") {
+                update_active_session_state(self, rk, &norm_rt, sid, "working", None, true);
+            }
+        }
 
         // Build optional rich context for Notification / Stop question alerts.
         let build_q_context = |payload: &Value, git: Option<&GitSnapshot>| -> QuestionAlertContext {
@@ -511,6 +569,17 @@ impl HubState {
                 } else {
                     "Waiting for your answer in the native agent.".to_string()
                 };
+                if let Some(ref rk) = active_repo_key {
+                    update_active_session_state(
+                        self,
+                        rk,
+                        &norm_rt,
+                        sid,
+                        "waiting",
+                        Some(body_text.clone()),
+                        false,
+                    );
+                }
                 let q_ctx = build_q_context(&payload, git.as_ref());
                 publish_native_question_alert(
                     arc_self,
@@ -527,14 +596,47 @@ impl HubState {
                     q_ctx,
                     &computer_name(),
                 );
+            } else if notif_type != "auth_success" {
+                if let Some(ref rk) = active_repo_key {
+                    let wait_summary = last_msg
+                        .and_then(|lm| {
+                            extract_direct_question_from_stop(lm)
+                                .or_else(|| extract_closing_summary_from_assistant(lm))
+                        })
+                        .or_else(|| (!notif_msg.is_empty()).then(|| notif_msg.to_string()));
+                    update_active_session_state(
+                        self,
+                        rk,
+                        &norm_rt,
+                        sid,
+                        "waiting",
+                        wait_summary,
+                        false,
+                    );
+                }
             }
-        } else if matches!(event, "Stop" | "stop" | "AfterAgent") {
-            if let Some(last_msg) = payload
+        } else if matches!(event, "Stop" | "stop" | "AfterAgent" | "post_cascade_response") {
+            let last_msg_opt = payload
                 .get("last_assistant_message")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                if let Some(question_text) = extract_direct_question_from_stop(last_msg) {
+                .filter(|s| !s.trim().is_empty());
+            let stop_question = last_msg_opt.and_then(extract_direct_question_from_stop);
+            let closing_summary = stop_question
+                .clone()
+                .or_else(|| last_msg_opt.and_then(extract_closing_summary_from_assistant));
+            if let Some(ref rk) = active_repo_key {
+                update_active_session_state(
+                    self,
+                    rk,
+                    &norm_rt,
+                    sid,
+                    "waiting",
+                    closing_summary,
+                    false,
+                );
+            }
+            if matches!(event, "Stop" | "stop" | "AfterAgent") {
+                if let Some(question_text) = stop_question {
                     let q_opts: Vec<String> = payload
                         .get("question_options")
                         .and_then(Value::as_array)

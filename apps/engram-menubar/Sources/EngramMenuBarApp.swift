@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UserNotifications
 
 struct AdminOverview: Decodable {
     let ok: Bool
@@ -148,7 +149,51 @@ struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
     let activeAgent: String?
 }
 
-struct TerminalFocusInfo: Decodable, Equatable {
+private func isSelfEngramHost(appPath: String?, appName: String?) -> Bool {
+    if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       name.caseInsensitiveCompare("Engram") == .orderedSame {
+        return true
+    }
+    if let path = appPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !path.isEmpty,
+       URL(fileURLWithPath: path).lastPathComponent.caseInsensitiveCompare("Engram.app") == .orderedSame {
+        return true
+    }
+    return false
+}
+
+private func friendlyHostAppLabel(from terminal: TerminalFocusInfo?) -> String? {
+    guard let terminal else { return nil }
+    if let name = terminal.hostAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !name.isEmpty,
+       !isSelfEngramHost(appPath: terminal.hostAppPath, appName: name) {
+        return name
+    }
+    if let path = terminal.hostAppPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !path.isEmpty,
+       !isSelfEngramHost(appPath: path, appName: nil) {
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        if !stem.isEmpty { return stem }
+    }
+    if let tp = terminal.termProgram?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !tp.isEmpty {
+        switch tp.lowercased() {
+        case "warpterminal", "warp": return "Warp"
+        case "ghostty", "xterm-ghostty": return "Ghostty"
+        case "iterm.app", "iterm", "iterm2": return "iTerm2"
+        case "apple_terminal", "terminal": return "Terminal"
+        case "vscode", "visual studio code": return "VS Code"
+        case "wezterm": return "WezTerm"
+        case "kitty": return "kitty"
+        case "alacritty": return "Alacritty"
+        case "rio": return "Rio"
+        default: return tp
+        }
+    }
+    return nil
+}
+
+struct TerminalFocusInfo: Decodable, Equatable, Sendable {
     let hostAppPath: String?
     let hostAppName: String?
     let hostPid: Int?
@@ -160,9 +205,12 @@ struct TerminalFocusInfo: Decodable, Equatable {
 
     var asDictionary: [String: Any] {
         var out: [String: Any] = [:]
-        if let v = hostAppPath, !v.isEmpty { out["hostAppPath"] = v }
-        if let v = hostAppName, !v.isEmpty { out["hostAppName"] = v }
-        if let v = hostPid, v > 1 { out["hostPid"] = v }
+        let selfEngram = isSelfEngramHost(appPath: hostAppPath, appName: hostAppName)
+        if !selfEngram {
+            if let v = hostAppPath, !v.isEmpty { out["hostAppPath"] = v }
+            if let v = hostAppName, !v.isEmpty { out["hostAppName"] = v }
+            if let v = hostPid, v > 1 { out["hostPid"] = v }
+        }
         if let v = focusUrl, !v.isEmpty { out["focusUrl"] = v }
         if let v = termProgram, !v.isEmpty { out["termProgram"] = v }
         if let v = termSessionId, !v.isEmpty { out["termSessionId"] = v }
@@ -188,6 +236,20 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     let lastSeenMs: Int64
     let recentTools: [String]
     let terminal: TerminalFocusInfo?
+    let sessionState: String?
+    let lastSummary: String?
+
+    var effectiveState: String {
+        switch sessionState?.lowercased() {
+        case "blocked": return "blocked"
+        case "waiting": return "waiting"
+        default: return "working"
+        }
+    }
+
+    var hostAppLabel: String? {
+        friendlyHostAppLabel(from: terminal)
+    }
 
     var repoName: String {
         let name = URL(fileURLWithPath: cwd).lastPathComponent
@@ -291,8 +353,10 @@ struct SphereEntry: Decodable, Identifiable, Equatable {
 
 struct ApprovalEntry: Decodable, Identifiable, Equatable {
     var id: String { "\(kind):\(rawId)" }
+    var stableAlertKey: String { "\(kind):\(localId ?? rawId)" }
     let kind: String
     let rawId: String
+    let localId: String?
     let title: String
     let subtitle: String
     let targetSphere: String?
@@ -326,6 +390,10 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
 
     var isRemoteControl: Bool {
         isPermission || isQuestion
+    }
+
+    var hostAppLabel: String? {
+        friendlyHostAppLabel(from: terminal)
     }
 
     /// Extracts branch from structured field or legacy `Branch X · Recent tools: Y` reason prefix.
@@ -371,13 +439,17 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         return joined.isEmpty ? nil : joined
     }
 
-    var relativeAge: String? {
+    var createdDate: Date? {
         guard let raw = createdAt, !raw.isEmpty else { return nil }
         let frac = ISO8601DateFormatter()
         frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        guard let date = frac.date(from: raw) ?? plain.date(from: raw) else { return nil }
+        return frac.date(from: raw) ?? plain.date(from: raw)
+    }
+
+    var relativeAge: String? {
+        guard let date = createdDate else { return nil }
         let secs = max(0, Int(Date().timeIntervalSince(date)))
         if secs < 60 { return "\(secs)s ago" }
         if secs < 3600 { return "\(secs / 60)m ago" }
@@ -388,6 +460,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case kind
         case rawId = "id"
+        case localId
         case title
         case subtitle
         case targetSphere
@@ -412,6 +485,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.decode(String.self, forKey: .kind)
         rawId = try c.decode(String.self, forKey: .rawId)
+        localId = try c.decodeIfPresent(String.self, forKey: .localId)
         title = try c.decode(String.self, forKey: .title)
         subtitle = try c.decode(String.self, forKey: .subtitle)
         targetSphere = try c.decodeIfPresent(String.self, forKey: .targetSphere)
@@ -554,6 +628,103 @@ enum HubBootPhase: Equatable {
     }
 }
 
+private struct NotificationFocusPayload: Sendable {
+    let alertKey: String
+    let kind: String
+    let rawId: String
+    let harness: String?
+    let cwd: String?
+    let project: String?
+    let sessionId: String?
+    let agentLabel: String?
+    let isQuestion: Bool
+    let hostAppPath: String?
+    let hostAppName: String?
+    let hostPid: Int?
+    let focusUrl: String?
+    let termProgram: String?
+    let termSessionId: String?
+    let tmuxPane: String?
+    let tty: String?
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let alertKey = userInfo["alertKey"] as? String, !alertKey.isEmpty else {
+            return nil
+        }
+        let nonEmptyString: (String) -> String? = { key in
+            guard let v = userInfo[key] as? String else { return nil }
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        self.alertKey = alertKey
+        self.kind = nonEmptyString("kind") ?? (alertKey.split(separator: ":").first.map(String.init) ?? "question")
+        self.rawId = nonEmptyString("rawId") ?? ""
+        self.harness = nonEmptyString("harness")
+        self.cwd = nonEmptyString("cwd")
+        self.project = nonEmptyString("project")
+        self.sessionId = nonEmptyString("sessionId")
+        self.agentLabel = nonEmptyString("agentLabel")
+        self.isQuestion = (userInfo["isQuestion"] as? Bool) ?? (self.kind == "question")
+        let rawPath = nonEmptyString("hostAppPath")
+        let rawName = nonEmptyString("hostAppName")
+        let selfEngram = isSelfEngramHost(appPath: rawPath, appName: rawName)
+        self.hostAppPath = selfEngram ? nil : rawPath
+        self.hostAppName = selfEngram ? nil : rawName
+        let rawPid = (userInfo["hostPid"] as? Int).flatMap { $0 > 1 ? $0 : nil }
+        self.hostPid = selfEngram ? nil : rawPid
+        self.focusUrl = nonEmptyString("focusUrl")
+        self.termProgram = nonEmptyString("termProgram")
+        self.termSessionId = nonEmptyString("termSessionId")
+        self.tmuxPane = nonEmptyString("tmuxPane")
+        self.tty = nonEmptyString("tty")
+    }
+
+    var terminalFocusInfo: TerminalFocusInfo? {
+        if hostAppPath == nil && hostAppName == nil && focusUrl == nil && termProgram == nil
+            && termSessionId == nil && tmuxPane == nil && tty == nil {
+            return nil
+        }
+        return TerminalFocusInfo(
+            hostAppPath: hostAppPath,
+            hostAppName: hostAppName,
+            hostPid: hostPid,
+            focusUrl: focusUrl,
+            termProgram: termProgram,
+            termSessionId: termSessionId,
+            tmuxPane: tmuxPane,
+            tty: tty
+        )
+    }
+}
+
+private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterDelegate {
+    private let onActivateAlert: @Sendable (NotificationFocusPayload) -> Void
+
+    init(onActivateAlert: @escaping @Sendable (NotificationFocusPayload) -> Void) {
+        self.onActivateAlert = onActivateAlert
+        super.init()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if let payload = NotificationFocusPayload(userInfo: response.notification.request.content.userInfo) {
+            onActivateAlert(payload)
+        }
+        completionHandler()
+    }
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     @Published var overview: AdminOverview?
@@ -593,9 +764,29 @@ final class DaemonController: ObservableObject {
     private var consecutiveOverviewFailures: Int = 0
     private var bootGeneration: Int = 0
     private var seenLaunchedDrainIds = Set<String>()
+    private var notificationBridge: AlertNotificationBridge?
+    private var seenRemoteAlertKeys = Set<String>()
+    private var activeNotifiedKeys = Set<String>()
+    private var recentRemoteAlertsByKey: [String: ApprovalEntry] = [:]
+    private var hasSeededInitialAlerts = false
     private let port: Int = 41937
 
+    private static var isRunningInsideAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
     init() {
+        if Self.isRunningInsideAppBundle {
+            let bridge = AlertNotificationBridge { [weak self] payload in
+                Task { @MainActor in
+                    self?.handleNotificationClick(payload: payload)
+                }
+            }
+            self.notificationBridge = bridge
+            let center = UNUserNotificationCenter.current()
+            center.delegate = bridge
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
         probeAndStartIfNeeded(userInitiated: false)
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -823,6 +1014,7 @@ final class DaemonController: ObservableObject {
                     }
                     let currentIds = Set(decoded.approvals.map(\.id))
                     self.dismissedApprovalIds = self.dismissedApprovalIds.intersection(currentIds)
+                    self.syncAlertNotifications(for: decoded.approvals)
                     for d in decoded.pendingDrains where d.status == "launched" {
                         if !self.seenLaunchedDrainIds.contains(d.id) {
                             self.seenLaunchedDrainIds.insert(d.id)
@@ -1069,8 +1261,10 @@ final class DaemonController: ObservableObject {
             terminal: item.terminal,
             label: item.agentLabel
         )
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            NSApp.keyWindow?.close()
+        if NSApp.keyWindow != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                NSApp.keyWindow?.close()
+            }
         }
     }
 
@@ -1135,6 +1329,140 @@ final class DaemonController: ObservableObject {
                 }
             }
         }
+    }
+
+    private func handleNotificationClick(payload: NotificationFocusPayload) {
+        if let item = overview?.approvals.first(where: { $0.stableAlertKey == payload.alertKey })
+            ?? recentRemoteAlertsByKey[payload.alertKey] {
+            if item.isQuestion {
+                openAgentAndResolve(item)
+            } else {
+                focusAgent(
+                    harness: item.harness,
+                    cwd: item.cwd,
+                    project: item.project,
+                    sessionId: item.sessionId,
+                    requestId: item.rawId,
+                    terminal: item.terminal,
+                    label: item.agentLabel
+                )
+                if NSApp.keyWindow != nil {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        NSApp.keyWindow?.close()
+                    }
+                }
+            }
+            return
+        }
+
+        if payload.isQuestion && !payload.rawId.isEmpty {
+            let resolvePayload: [String: Any] = [
+                "kind": payload.kind,
+                "id": payload.rawId,
+                "decision": "dismiss",
+                "openedAgent": true,
+            ]
+            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: resolvePayload) { [weak self] _, _, _ in
+                Task { @MainActor in
+                    self?.refreshOverview()
+                }
+            }
+        }
+        focusAgent(
+            harness: payload.harness,
+            cwd: payload.cwd,
+            project: payload.project,
+            sessionId: payload.sessionId,
+            requestId: payload.rawId.isEmpty ? nil : payload.rawId,
+            terminal: payload.terminalFocusInfo,
+            label: payload.hostAppName ?? payload.agentLabel
+        )
+    }
+
+    private func syncAlertNotifications(for approvals: [ApprovalEntry]) {
+        let remoteAlerts = approvals.filter { $0.isRemoteControl && !dismissedApprovalIds.contains($0.id) }
+        var liveKeys = Set<String>()
+        let now = Date()
+
+        for item in remoteAlerts {
+            let key = item.stableAlertKey
+            liveKeys.insert(key)
+            recentRemoteAlertsByKey[key] = item
+        }
+
+        if Self.isRunningInsideAppBundle {
+            let center = UNUserNotificationCenter.current()
+            let resolvedKeys = activeNotifiedKeys.subtracting(liveKeys)
+            if !resolvedKeys.isEmpty {
+                let ids = Array(resolvedKeys)
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+                activeNotifiedKeys.subtract(resolvedKeys)
+            }
+
+            let isInitialSeed = !hasSeededInitialAlerts
+            hasSeededInitialAlerts = true
+
+            for item in remoteAlerts {
+                let key = item.stableAlertKey
+                if seenRemoteAlertKeys.contains(key) {
+                    continue
+                }
+                seenRemoteAlertKeys.insert(key)
+                if isInitialSeed {
+                    if let created = item.createdDate, now.timeIntervalSince(created) > 120 {
+                        continue
+                    } else if item.createdDate == nil {
+                        continue
+                    }
+                }
+                let content = UNMutableNotificationContent()
+                let trimmedLabel = item.agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let trimmedHarness = item.harness?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let who = !trimmedLabel.isEmpty ? trimmedLabel : (!trimmedHarness.isEmpty ? trimmedHarness : "Agent")
+                let whoWithHost = item.hostAppLabel.map { "\(who) (\($0))" } ?? who
+                let baseTitle = item.isQuestion ? "\(whoWithHost) needs your input" : "\(whoWithHost) needs approval"
+                if let proj = item.project?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
+                    content.title = "\(baseTitle) · \(proj)"
+                } else {
+                    content.title = baseTitle
+                }
+                let plainBody = MarkdownFormatter.stripSyntax(item.subtitle)
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                content.body = plainBody.isEmpty ? "Open Engram or switch to your agent window." : String(plainBody.prefix(220))
+                content.sound = .default
+                var info: [String: Any] = [
+                    "alertKey": key,
+                    "kind": item.kind,
+                    "rawId": item.rawId,
+                    "isQuestion": item.isQuestion,
+                ]
+                if let h = item.harness, !h.isEmpty { info["harness"] = h }
+                if let c = item.cwd, !c.isEmpty { info["cwd"] = c }
+                if let p = item.project, !p.isEmpty { info["project"] = p }
+                if let s = item.sessionId, !s.isEmpty { info["sessionId"] = s }
+                if let l = item.agentLabel, !l.isEmpty { info["agentLabel"] = l }
+                if let term = item.terminal {
+                    for (tk, tv) in term.asDictionary {
+                        info[tk] = tv
+                    }
+                }
+                content.userInfo = info
+
+                let req = UNNotificationRequest(identifier: key, content: content, trigger: nil)
+                center.add(req, withCompletionHandler: nil)
+                activeNotifiedKeys.insert(key)
+            }
+        } else {
+            hasSeededInitialAlerts = true
+            seenRemoteAlertKeys.formUnion(liveKeys)
+        }
+
+        if seenRemoteAlertKeys.count > 200 {
+            seenRemoteAlertKeys = seenRemoteAlertKeys.intersection(liveKeys)
+        }
+        recentRemoteAlertsByKey = recentRemoteAlertsByKey.filter { liveKeys.contains($0.key) || activeNotifiedKeys.contains($0.key) }
     }
 
     func syncNow() {
@@ -1984,9 +2312,12 @@ struct MenuBarPopoverView: View {
     }
 
     private func activeSessionsSection(_ sessions: [ActiveSessionEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let hasWorking = sessions.contains { $0.effectiveState == "working" }
+        let hasNeedsAttention = sessions.contains { $0.effectiveState == "blocked" || $0.effectiveState == "waiting" }
+        let dotColor = hasWorking ? Brand.accent : (hasNeedsAttention ? Brand.warning : Brand.muted)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
-                LivePulseDot(color: Brand.accent, size: 5, active: true)
+                LivePulseDot(color: dotColor, size: 5, active: hasWorking)
                 Text("LIVE AGENTS (\(sessions.count))")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Brand.muted)
@@ -3444,7 +3775,65 @@ private struct ActiveSessionCard: View {
     let onSendSteer: () -> Void
     @State private var hovered = false
 
+    private var stateBadge: some View {
+        switch session.effectiveState {
+        case "blocked":
+            return AnyView(LiveSignalBadge(text: "Needs input", color: Brand.warning))
+        case "waiting":
+            return AnyView(
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Brand.warning)
+                        .frame(width: 5, height: 5)
+                    Text("Waiting for you")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Brand.warning)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Brand.warning.opacity(0.11))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Brand.warning.opacity(0.32), lineWidth: 1)
+                )
+                .clipShape(Capsule())
+                .fixedSize()
+            )
+        default:
+            return AnyView(LiveSignalBadge(text: "Working", color: Brand.accent))
+        }
+    }
+
+    private var metaLine: String {
+        var parts: [String] = [session.repoName]
+        if let host = session.hostAppLabel, !host.isEmpty {
+            parts.append(host)
+        }
+        if session.effectiveState == "working",
+           let lastTool = session.recentTools.last,
+           !lastTool.isEmpty {
+            parts.append(lastTool)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var borderStrokeColor: Color {
+        if hovered || steerOpen {
+            return (session.effectiveState == "working" ? Brand.accent : Brand.warning).opacity(0.5)
+        }
+        switch session.effectiveState {
+        case "blocked": return Brand.warning.opacity(0.45)
+        case "waiting": return Brand.warning.opacity(0.32)
+        default: return Brand.hairline
+        }
+    }
+
     var body: some View {
+        let isWorking = session.effectiveState == "working"
+        let isAttentionState = session.effectiveState == "waiting" || session.effectiveState == "blocked"
+        let focusTarget = session.hostAppLabel ?? session.label
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button(action: onFocus) {
@@ -3453,7 +3842,7 @@ private struct ActiveSessionCard: View {
                             harness: session.runtime,
                             label: session.label,
                             size: 26,
-                            isLive: true,
+                            isLive: isWorking,
                             fallbackSymbol: "terminal"
                         )
                         VStack(alignment: .leading, spacing: 2) {
@@ -3462,27 +3851,20 @@ private struct ActiveSessionCard: View {
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(Brand.ink)
                                     .lineLimit(1)
-                                LiveSignalBadge(text: "Live")
+                                stateBadge
                             }
-                            HStack(spacing: 4) {
-                                Text(session.repoName)
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                                    .lineLimit(1)
-                                if let lastTool = session.recentTools.last, !lastTool.isEmpty {
-                                    Text("· \(lastTool)")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Brand.muted)
-                                        .lineLimit(1)
-                                }
-                            }
+                            Text(metaLine)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Brand.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Jump to \(session.label) (\(session.repoName))")
+                .help("Open in \(focusTarget) (\(session.repoName))")
 
                 Button(action: onToggleSteer) {
                     HStack(spacing: 3) {
@@ -3499,6 +3881,32 @@ private struct ActiveSessionCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
                 .buttonStyle(.plain)
+            }
+
+            if isAttentionState, let summary = session.lastSummary, !summary.isEmpty {
+                Button(action: onFocus) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(MarkdownFormatter.stripSyntax(summary))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Brand.ink.opacity(0.9))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let host = session.hostAppLabel, !host.isEmpty {
+                            Text("Open in \(host) →")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Brand.warning)
+                                .fixedSize()
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(Brand.canvas.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.warning.opacity(0.22), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Open in \(focusTarget)")
             }
 
             if steerOpen {
@@ -3543,7 +3951,7 @@ private struct ActiveSessionCard: View {
         .background(hovered ? Brand.raised : Brand.surface)
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(hovered || steerOpen ? Brand.accent.opacity(0.36) : Brand.hairline, lineWidth: 1)
+                .strokeBorder(borderStrokeColor, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .onHover { hovered = $0 }
@@ -3612,7 +4020,7 @@ private enum MarkdownFormatter {
         return count
     }
 
-    private static func stripSyntax(_ raw: String) -> String {
+    static func stripSyntax(_ raw: String) -> String {
         raw
             .replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "__", with: "")
@@ -3676,6 +4084,9 @@ private struct RemoteAlertCard: View {
         var parts: [String] = []
         if let proj = item.project, !proj.isEmpty {
             parts.append(proj)
+        }
+        if let host = item.hostAppLabel, !host.isEmpty {
+            parts.append(host)
         }
         if let br = item.effectiveBranch, !br.isEmpty {
             parts.append(br)
@@ -3891,7 +4302,7 @@ private struct RemoteAlertCard: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.up.forward.app")
                                     .font(.system(size: 10, weight: .semibold))
-                                Text("Go to \(item.agentLabel ?? "Agent")")
+                                Text("Go to \(item.hostAppLabel ?? item.agentLabel ?? "Agent")")
                             }
                             .font(.system(size: 11.5, weight: .semibold))
                             .padding(.horizontal, 12)

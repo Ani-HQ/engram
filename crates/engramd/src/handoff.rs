@@ -861,8 +861,8 @@ pub fn record_active_session_from_hook(
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| fallback_key.clone())
     };
-    let legacy_placeholder = if clean_sid.is_some() && !guard.contains_key(&session_key) {
-        if guard
+    let legacy_placeholder = if clean_sid.is_some() {
+        let removed = if guard
             .get(&fallback_key)
             .map(|e| e.session_id.is_none())
             .unwrap_or(false)
@@ -870,7 +870,8 @@ pub fn record_active_session_from_hook(
             guard.remove(&fallback_key)
         } else {
             None
-        }
+        };
+        removed
     } else {
         None
     };
@@ -894,8 +895,13 @@ pub fn record_active_session_from_hook(
             last_seen_ms: monotonic_now,
             recent_tools: Vec::new(),
             last_head_sha: head_sha.map(str::to_string),
-            terminal: inherited_terminal,
+            terminal: inherited_terminal.clone(),
+            session_state: "working".to_string(),
+            last_summary: None,
         });
+    if entry.terminal.is_none() && inherited_terminal.is_some() {
+        entry.terminal = inherited_terminal;
+    }
     entry.cwd = ws_root.to_string();
     entry.runtime = norm_rt;
     entry.label = label;
@@ -920,6 +926,69 @@ pub fn record_active_session_from_hook(
     prev_sha
 }
 
+pub fn update_active_session_state(
+    state: &HubState,
+    repo_key: &str,
+    runtime: &str,
+    session_id: Option<&str>,
+    next_state: &str,
+    summary: Option<String>,
+    preserve_existing_non_working: bool,
+) {
+    let norm_rt = normalize_runtime_id(runtime);
+    let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let norm_state = match next_state {
+        "blocked" | "waiting" | "working" => next_state,
+        _ => "working",
+    };
+    let clean_summary = summary.and_then(|raw| {
+        let collapsed = redact_secrets(&raw)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(clip_chars(trimmed, 180))
+        }
+    });
+
+    let Ok(mut guard) = state.active_sessions.lock() else {
+        return;
+    };
+    let exact_key = active_session_key(repo_key, &norm_rt, clean_sid);
+    let target_key = if guard.contains_key(&exact_key) {
+        Some(exact_key)
+    } else if clean_sid.is_none() {
+        guard
+            .iter()
+            .filter(|(_, e)| {
+                e.repo_key == repo_key && e.runtime == norm_rt && e.last_event != "SessionEnd"
+            })
+            .max_by_key(|(_, e)| e.last_seen_ms)
+            .map(|(k, _)| k.clone())
+    } else {
+        None
+    };
+    let Some(key) = target_key else {
+        return;
+    };
+    if let Some(entry) = guard.get_mut(&key) {
+        if preserve_existing_non_working
+            && matches!(entry.session_state.as_str(), "waiting" | "blocked")
+        {
+            return;
+        }
+        entry.session_state = norm_state.to_string();
+        entry.last_summary = if norm_state == "working" {
+            None
+        } else {
+            clean_summary.or_else(|| entry.last_summary.clone())
+        };
+    }
+}
+
 pub fn attach_terminal_to_session(
     state: &HubState,
     repo_key: &str,
@@ -930,9 +999,41 @@ pub fn attach_terminal_to_session(
     let norm_rt = normalize_runtime_id(runtime);
     let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
     let exact_key = active_session_key(repo_key, &norm_rt, clean_sid);
+    let merge_into = |slot: &mut Option<TerminalFocusContext>, incoming: TerminalFocusContext| {
+        let Some(prev) = slot.take() else {
+            *slot = Some(incoming);
+            return;
+        };
+        let mut next = incoming;
+        if next.host_app_path.is_none() {
+            next.host_app_path = prev.host_app_path;
+        }
+        if next.host_app_name.is_none() {
+            next.host_app_name = prev.host_app_name;
+        }
+        if next.host_pid.is_none() {
+            next.host_pid = prev.host_pid;
+        }
+        if next.focus_url.is_none() {
+            next.focus_url = prev.focus_url;
+        }
+        if next.term_program.is_none() {
+            next.term_program = prev.term_program;
+        }
+        if next.term_session_id.is_none() {
+            next.term_session_id = prev.term_session_id;
+        }
+        if next.tmux_pane.is_none() {
+            next.tmux_pane = prev.tmux_pane;
+        }
+        if next.tty.is_none() {
+            next.tty = prev.tty;
+        }
+        *slot = Some(next);
+    };
     if let Ok(mut guard) = state.active_sessions.lock() {
         if let Some(entry) = guard.get_mut(&exact_key) {
-            entry.terminal = Some(terminal);
+            merge_into(&mut entry.terminal, terminal);
         } else if clean_sid.is_none() {
             let matches: Vec<String> = guard
                 .iter()
@@ -943,7 +1044,7 @@ pub fn attach_terminal_to_session(
                 .collect();
             if matches.len() == 1 {
                 if let Some(entry) = guard.get_mut(&matches[0]) {
-                    entry.terminal = Some(terminal);
+                    merge_into(&mut entry.terminal, terminal);
                 }
             }
         }
@@ -1338,6 +1439,9 @@ fn focus_macos_host_app(
     host_pid: Option<u32>,
     repo_hint: &str,
 ) -> bool {
+    if engram_core::host_app::is_self_engram_app(app_path, app_name) {
+        return false;
+    }
     if !app_path.starts_with('/') || !app_path.ends_with(".app") || !Path::new(app_path).is_dir() {
         return false;
     }
@@ -2761,16 +2865,19 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
         return;
     }
 
+    struct DiscoveredOsSession {
+        repo_key: String,
+        ws_root: String,
+        rt: &'static str,
+        sid: Option<String>,
+        head_sha: Option<String>,
+        seen_ms: i64,
+        status_badge: Option<&'static str>,
+        os_pid: Option<u32>,
+    }
+
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
-    let mut discovered: Vec<(
-        String,
-        String,
-        &'static str,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<&'static str>,
-    )> = Vec::new();
+    let mut discovered: Vec<DiscoveredOsSession> = Vec::new();
 
     if !pid_to_rt.is_empty() {
         let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
@@ -2824,7 +2931,16 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                             g.branch.as_deref(),
                         );
                     }
-                    discovered.push((repo_key, ws_root, rt, sid, head_sha, now, None));
+                    discovered.push(DiscoveredOsSession {
+                        repo_key,
+                        ws_root,
+                        rt,
+                        sid,
+                        head_sha,
+                        seen_ms: now,
+                        status_badge: None,
+                        os_pid: pid.parse::<u32>().ok(),
+                    });
                 }
             }
         }
@@ -2848,15 +2964,16 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                     g.branch.as_deref(),
                 );
             }
-            discovered.push((
+            discovered.push(DiscoveredOsSession {
                 repo_key,
                 ws_root,
-                "antigravity",
-                Some(sess.conversation_id),
+                rt: "antigravity",
+                sid: Some(sess.conversation_id),
                 head_sha,
-                sess.seen_ms,
-                sess.status_badge,
-            ));
+                seen_ms: sess.seen_ms,
+                status_badge: sess.status_badge,
+                os_pid: None,
+            });
         }
     }
 
@@ -2882,15 +2999,16 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                     g.branch.as_deref(),
                 );
             }
-            discovered.push((
+            discovered.push(DiscoveredOsSession {
                 repo_key,
                 ws_root,
-                "grok-bot",
-                Some(sess.conversation_id),
+                rt: "grok-bot",
+                sid: Some(sess.conversation_id),
                 head_sha,
-                sess.seen_ms,
-                sess.status_badge,
-            ));
+                seen_ms: sess.seen_ms,
+                status_badge: sess.status_badge,
+                os_pid: None,
+            });
         }
     }
 
@@ -2915,31 +3033,172 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                         g.branch.as_deref(),
                     );
                 }
-                discovered.push((repo_key, ws_root, rt_id, None, head_sha, seen_ms, None));
+                discovered.push(DiscoveredOsSession {
+                    repo_key,
+                    ws_root,
+                    rt: rt_id,
+                    sid: None,
+                    head_sha,
+                    seen_ms,
+                    status_badge: None,
+                    os_pid: None,
+                });
             }
         }
     }
 
+    // Lazily build ppid/tty/comm table only if any CLI candidate actually needs terminal recovery.
+    let mut cached_proc_table: Option<(HashMap<u32, (u32, String)>, HashMap<u32, String>)> = None;
+    let resolve_cli_terminal = |pid: u32,
+                                cache: &mut Option<(
+                                    HashMap<u32, (u32, String)>,
+                                    HashMap<u32, String>,
+                                )>|
+     -> Option<TerminalFocusContext> {
+        if cache.is_none() {
+            let mut proc_table: HashMap<u32, (u32, String)> = HashMap::new();
+            let mut pid_tty: HashMap<u32, String> = HashMap::new();
+            if let Ok(out) = Command::new("/bin/ps")
+                .args(["-Ao", "pid=,ppid=,tty=,comm="])
+                .output()
+            {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Some((p, ppid, tty_opt, comm)) =
+                            engram_core::host_app::parse_ps_pid_ppid_tty_comm(line)
+                        {
+                            proc_table.insert(p, (ppid, comm));
+                            if let Some(tty) = tty_opt {
+                                pid_tty.insert(p, tty);
+                            }
+                        }
+                    }
+                }
+            }
+            *cache = Some((proc_table, pid_tty));
+        }
+        let (proc_table, pid_tty) = cache.as_ref()?;
+        let tty = pid_tty.get(&pid).cloned().unwrap_or_default();
+        let mut host_app =
+            engram_core::host_app::resolve_host_app_in_process_table(proc_table, pid);
+        let mut ctx = if let Ok(env_out) = Command::new("/bin/ps")
+            .args(["eww", "-p", &pid.to_string()])
+            .output()
+        {
+            if env_out.status.success() {
+                parse_ps_env_terminal(
+                    &String::from_utf8_lossy(&env_out.stdout),
+                    tty.clone(),
+                    host_app.clone(),
+                )
+            } else {
+                TerminalFocusContext {
+                    host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
+                    host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
+                    host_pid: host_app.as_ref().map(|h| h.host_pid),
+                    tty: (!tty.is_empty()).then_some(tty),
+                    ..Default::default()
+                }
+            }
+        } else {
+            TerminalFocusContext {
+                host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
+                host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
+                host_pid: host_app.as_ref().map(|h| h.host_pid),
+                tty: (!tty.is_empty()).then_some(tty),
+                ..Default::default()
+            }
+        };
+        if ctx.tty.as_deref().map(str::is_empty).unwrap_or(false) {
+            ctx.tty = None;
+        }
+        if ctx.host_app_path.is_none() {
+            if let Some(ref pane) = ctx.tmux_pane {
+                host_app = engram_core::host_app::discover_host_app_for_tmux_pane(pane);
+                if let Some(ref h) = host_app {
+                    ctx.host_app_path = Some(h.app_path.clone());
+                    ctx.host_app_name = Some(h.app_name.clone());
+                    ctx.host_pid = Some(h.host_pid);
+                    if ctx.term_program.is_none() {
+                        ctx.term_program = Some(h.app_name.clone());
+                    }
+                }
+            }
+        }
+        if ctx.host_app_path.is_some()
+            || ctx.term_program.is_some()
+            || ctx.focus_url.is_some()
+            || ctx.tty.is_some()
+        {
+            Some(ctx)
+        } else {
+            None
+        }
+    };
+
     if let Ok(mut guard) = state.active_sessions.lock() {
-        for (repo_key, ws_root, rt, sid, head_sha, seen_ms, status_badge) in discovered {
+        for item in discovered {
+            let repo_key = item.repo_key;
+            let ws_root = item.ws_root;
+            let rt = item.rt;
+            let sid = item.sid;
+            let head_sha = item.head_sha;
+            let seen_ms = item.seen_ms;
+            let status_badge = item.status_badge;
+            let os_pid = item.os_pid;
+
             let clean_sid = sid.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if clean_sid.is_none() {
                 let mut refreshed_existing = false;
-                for entry in guard.values_mut() {
+                let mut needs_term_idx: Option<String> = None;
+                for (k, entry) in guard.iter_mut() {
                     if entry.repo_key == repo_key
                         && entry.runtime == rt
                         && entry.last_event != "SessionEnd"
                     {
                         entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
                         refreshed_existing = true;
+                        if entry.terminal.is_none() && os_pid.is_some() && needs_term_idx.is_none() {
+                            needs_term_idx = Some(k.clone());
+                        }
                     }
                 }
                 if refreshed_existing {
+                    if let (Some(k), Some(pid)) = (needs_term_idx, os_pid) {
+                        if let Some(resolved_term) = resolve_cli_terminal(pid, &mut cached_proc_table) {
+                            if let Some(entry) = guard.get_mut(&k) {
+                                entry.terminal = Some(resolved_term);
+                            }
+                        }
+                    }
                     continue;
+                }
+            } else {
+                let fallback_key = format!("{repo_key}::{rt}");
+                let fallback_term = if guard
+                    .get(&fallback_key)
+                    .map(|e| e.session_id.is_none())
+                    .unwrap_or(false)
+                {
+                    guard.remove(&fallback_key).and_then(|e| e.terminal)
+                } else {
+                    None
+                };
+                if let Some(ft) = fallback_term {
+                    let sk = active_session_key(&repo_key, rt, clean_sid);
+                    if let Some(existing) = guard.get_mut(&sk) {
+                        if existing.terminal.is_none() {
+                            existing.terminal = Some(ft);
+                        }
+                    }
                 }
             }
             let session_key = active_session_key(&repo_key, rt, clean_sid);
             let label = runtime_display_label(rt);
+            let initial_state = match status_badge {
+                Some("Waiting") => "waiting".to_string(),
+                _ => "working".to_string(),
+            };
             let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
                 repo_key,
                 cwd: ws_root.clone(),
@@ -2951,6 +3210,8 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 recent_tools: Vec::new(),
                 last_head_sha: head_sha.clone(),
                 terminal: None,
+                session_state: initial_state,
+                last_summary: None,
             });
             entry.cwd = ws_root;
             if sid.is_some() && (entry.session_id.is_none() || matches!(rt, "antigravity" | "grok-bot")) {
@@ -2961,6 +3222,8 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             }
             if entry.last_event == "SessionEnd" {
                 entry.last_event = "LiveProcess".to_string();
+                entry.session_state = "working".to_string();
+                entry.last_summary = None;
             }
             if matches!(rt, "antigravity" | "grok-bot") {
                 entry
@@ -2970,6 +3233,19 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                     if entry.recent_tools.is_empty() {
                         entry.recent_tools.push(badge.to_string());
                     }
+                    if rt == "antigravity" && entry.session_state != "blocked" {
+                        if badge == "Waiting" {
+                            entry.session_state = "waiting".to_string();
+                        } else if badge == "Running" {
+                            entry.session_state = "working".to_string();
+                            entry.last_summary = None;
+                        }
+                    }
+                }
+            }
+            if entry.terminal.is_none() {
+                if let Some(pid) = os_pid {
+                    entry.terminal = resolve_cli_terminal(pid, &mut cached_proc_table);
                 }
             }
             entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
@@ -2977,19 +3253,101 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
     }
 }
 
+fn session_state_priority(state: &str) -> u8 {
+    match state {
+        "blocked" => 0,
+        "waiting" => 1,
+        _ => 2,
+    }
+}
+
 pub fn list_active_sessions_json(state: &HubState) -> Vec<Value> {
     sync_live_os_sessions_if_due(state);
     let now = now_ms();
-    let Ok(guard) = state.active_sessions.lock() else {
-        return Vec::new();
+
+    // Lock pending_permissions first (never nesting active_sessions inside it) to reflect blocked sessions accurately.
+    let pending_tickets: Vec<(String, String, Option<String>, String)> = state
+        .pending_permissions
+        .lock()
+        .map(|guard| {
+            guard
+                .values()
+                .filter(|t| t.status == "pending")
+                .map(|t| {
+                    (
+                        t.runtime.clone(),
+                        t.session_id.clone(),
+                        t.repo_key.clone(),
+                        t.summary.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut list: Vec<ActiveSessionInfo> = {
+        let Ok(guard) = state.active_sessions.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|s| {
+                now.saturating_sub(s.last_seen_ms) <= ACTIVE_SESSION_WINDOW_MS
+                    && s.last_event != "SessionEnd"
+            })
+            .cloned()
+            .collect()
     };
-    let mut list: Vec<&ActiveSessionInfo> = guard
-        .values()
-        .filter(|s| now.saturating_sub(s.last_seen_ms) <= ACTIVE_SESSION_WINDOW_MS && s.last_event != "SessionEnd")
-        .collect();
+
+    if !pending_tickets.is_empty() {
+        let mut counts_by_repo_rt: HashMap<(String, String), usize> = HashMap::new();
+        for s in &list {
+            *counts_by_repo_rt
+                .entry((s.repo_key.clone(), s.runtime.clone()))
+                .or_insert(0) += 1;
+        }
+        for s in &mut list {
+            let sibling_count = counts_by_repo_rt
+                .get(&(s.repo_key.clone(), s.runtime.clone()))
+                .copied()
+                .unwrap_or(1);
+            if let Some((_, _, _, summary)) = pending_tickets.iter().find(|(rt, sid, rk, _)| {
+                if rt != &s.runtime {
+                    return false;
+                }
+                if let Some(ref s_sid) = s.session_id {
+                    if sid == s_sid {
+                        return true;
+                    }
+                    return (sid == "local-session" || sid.is_empty())
+                        && rk.as_deref() == Some(s.repo_key.as_str())
+                        && sibling_count == 1;
+                }
+                rk.as_deref() == Some(s.repo_key.as_str())
+            }) {
+                s.session_state = "blocked".to_string();
+                if s.last_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::is_empty)
+                    .unwrap_or(true)
+                {
+                    let clean = redact_secrets(summary)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !clean.is_empty() {
+                        s.last_summary = Some(clip_chars(&clean, 180));
+                    }
+                }
+            }
+        }
+    }
+
     list.sort_by(|a, b| {
-        b.last_seen_ms
-            .cmp(&a.last_seen_ms)
+        session_state_priority(&a.session_state)
+            .cmp(&session_state_priority(&b.session_state))
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
             .then_with(|| a.runtime.cmp(&b.runtime))
             .then_with(|| a.repo_key.cmp(&b.repo_key))
     });
@@ -4742,5 +5100,184 @@ mod tests {
         assert_eq!(tmux_rio.host_pid, Some(55123));
         assert_eq!(tmux_rio.term_program.as_deref(), Some("Rio"));
         assert_eq!(tmux_rio.tmux_pane.as_deref(), Some("%3"));
+    }
+
+    #[test]
+    fn parse_terminal_focus_rejects_engram_app_self() {
+        let parsed = parse_terminal_focus(Some(&json!({
+            "hostAppPath": "/Applications/Engram.app",
+            "hostAppName": "Engram",
+            "hostPid": 82219,
+            "termProgram": "ghostty",
+            "tty": "/dev/ttys010"
+        })))
+        .expect("should keep non-self terminal fields");
+        assert!(parsed.host_app_path.is_none());
+        assert!(parsed.host_app_name.is_none());
+        assert!(parsed.host_pid.is_none());
+        assert_eq!(parsed.term_program.as_deref(), Some("ghostty"));
+        assert_eq!(parsed.tty.as_deref(), Some("/dev/ttys010"));
+
+        assert!(!focus_macos_host_app(
+            "/Applications/Engram.app",
+            "Engram",
+            Some(82219),
+            "engram"
+        ));
+    }
+
+    #[test]
+    fn active_sessions_track_working_waiting_blocked_and_dedup_live_process() {
+        let tmp = std::env::temp_dir().join(format!("engram-session-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [17u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+        let dir_s = tmp.to_string_lossy().to_string();
+        let rk = canonical_repo_key(&tmp);
+
+        // Seed an un-sessioned LiveProcess row first.
+        record_active_session_from_hook(
+            &state,
+            &rk,
+            &dir_s,
+            "antigravity",
+            None,
+            "LiveProcess",
+            None,
+            None,
+        );
+        attach_terminal_to_session(
+            &state,
+            &rk,
+            "antigravity",
+            None,
+            TerminalFocusContext {
+                host_app_path: Some("/Applications/Antigravity.app".into()),
+                host_app_name: Some("Antigravity".into()),
+                ..Default::default()
+            },
+        );
+
+        // Hook arrives with a real session_id -> should deduplicate legacy LiveProcess and inherit terminal.
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "antigravity",
+                "event": "PreInvocation",
+                "session_id": "agy_sess_1",
+                "cwd": dir_s,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let list = list_active_sessions_json(&state);
+        assert_eq!(list.len(), 1, "un-sessioned LiveProcess phantom row must be deduplicated");
+        assert_eq!(list[0]["sessionId"], "agy_sess_1");
+        assert_eq!(list[0]["sessionState"], "working");
+        assert_eq!(list[0]["terminal"]["hostAppName"], "Antigravity");
+
+        // Stop transitions to waiting with closing summary.
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "SessionStart",
+                "session_id": "cc_sess_1",
+                "cwd": dir_s,
+                "terminal": {
+                    "hostAppPath": "/Applications/Ghostty.app",
+                    "hostAppName": "Ghostty",
+                    "hostPid": 12609,
+                    "termProgram": "ghostty",
+                    "tty": "/dev/ttys010"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "Stop",
+                "session_id": "cc_sess_1",
+                "cwd": dir_s,
+                "last_assistant_message": "Finished running all unit tests and updated config."
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let list2 = list_active_sessions_json(&state);
+        assert_eq!(list2[0]["sessionId"], "cc_sess_1");
+        assert_eq!(list2[0]["sessionState"], "waiting");
+        assert!(list2[0]["lastSummary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Finished running all unit tests and updated config."));
+
+        // AskUserQuestion transitions to blocked and sorts ahead of waiting/working.
+        let _ = crate::remote_control::handle_permission_hook(
+            &state,
+            json!({
+                "runtime": "claude-code",
+                "event": "PreToolUse",
+                "tool_name": "AskUserQuestion",
+                "session_id": "cc_sess_1",
+                "cwd": dir_s,
+                "tool_input": {
+                    "questions": [{
+                        "header": "Deploy target",
+                        "question": "Pick staging or production?",
+                        "options": [{ "label": "Staging" }, { "label": "Production" }]
+                    }]
+                },
+                "terminal": {
+                    "hostAppPath": "/Applications/Engram.app",
+                    "hostAppName": "Engram",
+                    "hostPid": 99999,
+                    "termProgram": "ghostty"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+            "test-mac",
+        );
+        let list3 = list_active_sessions_json(&state);
+        assert_eq!(list3[0]["sessionId"], "cc_sess_1");
+        assert_eq!(list3[0]["sessionState"], "blocked");
+        // Existing Ghostty terminal must NOT be overwritten by rejected Engram.app.
+        assert_eq!(list3[0]["terminal"]["hostAppName"], "Ghostty");
+
+        // UserPromptSubmit resets blocked back to working and clears lastSummary.
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "claude-code",
+                "event": "UserPromptSubmit",
+                "session_id": "cc_sess_1",
+                "cwd": dir_s,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let list4 = list_active_sessions_json(&state);
+        let cc = list4.iter().find(|s| s["sessionId"] == "cc_sess_1").unwrap();
+        assert_eq!(cc["sessionState"], "working");
+        assert!(cc.get("lastSummary").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

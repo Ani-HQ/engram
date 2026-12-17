@@ -36,7 +36,7 @@ self.addEventListener("push", event => {
     self.registration.showNotification(title, {
       body,
       icon: "/brand/engram-192.png",
-      badge: "/brand/engram-192.png",
+      badge: "/brand/engram-badge-96.png",
       tag,
       renotify: true,
       requireInteraction: payload.kind === "attention_permission" || payload.kind === "attention_question",

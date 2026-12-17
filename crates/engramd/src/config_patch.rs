@@ -219,6 +219,7 @@ pub fn sync_harness_hooks(
             &[
                 "SessionStart",
                 "UserPromptSubmit",
+                "PreToolUse",
                 "PermissionRequest",
                 "Notification",
                 "PostToolUse",
@@ -345,20 +346,27 @@ pub fn sync_harness_hooks(
 
         let cmd = format!("{quoted_exe} {runtime_arg} {event}");
         let is_perm = is_permission_gate_event(event);
-        let timeout_secs = if is_perm { 95 } else { 6 };
-        let timeout_ms = if is_perm { 95_000 } else { 6_000 };
+        let claude_fast_question_pretool = style == "claude" && event == "PreToolUse";
+        let timeout_secs = if is_perm && !claude_fast_question_pretool { 95 } else { 6 };
+        let timeout_ms = if is_perm && !claude_fast_question_pretool { 95_000 } else { 6_000 };
         let new_entry = match style {
             "claude" => {
                 let handler = json!({
                     "type": "command",
                     "command": cmd,
                     "timeout": timeout_secs,
-                    "statusMessage": hook_status_label(event),
+                    "statusMessage": if claude_fast_question_pretool {
+                        "Engram: syncing agent question"
+                    } else {
+                        hook_status_label(event)
+                    },
                 });
                 if event == "SessionStart" {
                     json!({ "matcher": "startup|resume|compact|clear", "hooks": [handler] })
+                } else if event == "PreToolUse" {
+                    json!({ "matcher": "AskUserQuestion|ExitPlanMode", "hooks": [handler] })
                 } else if event == "Notification" {
-                    json!({ "matcher": "elicitation_dialog|idle_prompt", "hooks": [handler] })
+                    json!({ "matcher": "*", "hooks": [handler] })
                 } else if matches!(
                     event,
                     "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
@@ -1109,6 +1117,9 @@ mod tests {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "'node' '/path/shim' memory hook claude" }] }
     ],
+    "PreToolUse": [
+      { "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": "/tmp/custom-guard", "timeout": 10 }] }
+    ],
     "Stop": [
       { "hooks": [{ "type": "command", "command": "echo custom-stop" }] }
     ]
@@ -1128,6 +1139,17 @@ mod tests {
         assert_eq!(claude_cfg["theme"].as_str(), Some("dark"));
         // SessionStart already had shim hook -> not duplicated!
         assert_eq!(claude_cfg["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        // PreToolUse kept user's guard AND added AskUserQuestion|ExitPlanMode with timeout=6!
+        let pre_arr = claude_cfg["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_arr.len(), 2);
+        assert_eq!(pre_arr[0]["matcher"].as_str(), Some("Bash|PowerShell"));
+        assert_eq!(pre_arr[1]["matcher"].as_str(), Some("AskUserQuestion|ExitPlanMode"));
+        assert_eq!(pre_arr[1]["hooks"][0]["timeout"].as_i64(), Some(6));
+        // Notification uses "*" matcher
+        assert_eq!(
+            claude_cfg["hooks"]["Notification"][0]["matcher"].as_str(),
+            Some("*")
+        );
         // Stop kept user's custom-stop AND appended engram-hook!
         let stop_arr = claude_cfg["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop_arr.len(), 2);
@@ -1150,6 +1172,9 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join(".claude/settings.json")).unwrap())
                 .unwrap();
         assert_eq!(claude_after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        let pre_after = claude_after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_after.len(), 1);
+        assert!(pre_after[0].to_string().contains("custom-guard"));
         let stop_after = claude_after["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop_after.len(), 1);
         assert!(stop_after[0].to_string().contains("custom-stop"));

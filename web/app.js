@@ -94,6 +94,39 @@ let profilePhotoEditor;
 let currentActivity, activityRequest = 0, activityRefreshTimer;
 let inputMode = "pointer";
 let navigationOpen = false;
+let deferredInstallPrompt = null;
+const installListeners = new Set();
+const notifyInstallChange = () => { for (const fn of installListeners) { try { fn(); } catch {} } };
+const pwaInstallAdapter = {
+  canInstall: () => Boolean(deferredInstallPrompt),
+  async promptInstall() {
+    if (!deferredInstallPrompt) return { outcome: "unavailable" };
+    const promptEvent = deferredInstallPrompt;
+    deferredInstallPrompt = null;
+    notifyInstallChange();
+    try {
+      await promptEvent.prompt();
+      return (await promptEvent.userChoice) || { outcome: "accepted" };
+    } catch {
+      return { outcome: "dismissed" };
+    }
+  },
+  onChange(fn) {
+    installListeners.add(fn);
+    return () => installListeners.delete(fn);
+  },
+};
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeinstallprompt", event => {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+    notifyInstallChange();
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    notifyInstallChange();
+  });
+}
 let accountFocusTarget = null;
 let sessionMutation = false, authEpoch = 0;
 let insightTimer, pendingInsightRun = false;
@@ -414,6 +447,29 @@ function render() {
   if (isOperator()) navigation.push(["analytics", "Site analytics", "filter"]);
   const titles = { inbox: "Attention", jobs: "Jobs", workboard: "Workboard", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", memory: "Memory", connect: "Connections", spheres: "Spheres", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
   const navigationLink = ([key, label, name]) => el("a", { href: `#${key}`, "aria-current": state.view === key ? "page" : null, onclick: () => { if (navigationOpen) { setNavigationOpen(false); document.querySelector('#main')?.focus({ preventScroll: true }); } } }, icon(name, { size: 18 }), el("span", {}, label));
+  const mobileQuickTabs = [
+    ["inbox", "Attention", "bell"],
+    ["workboard", "Workboard", "workflow"],
+    ["activity", "Activity", "activity"],
+    ["memory", "Memory", "brain"],
+  ];
+  const primaryMobileViews = new Set(mobileQuickTabs.map(([key]) => key));
+  const tabbarLink = ([key, label, name]) => el("a", {
+    class: "ds-tabbar-item",
+    href: `#${key}`,
+    "aria-current": state.view === key ? "page" : null,
+    onclick: () => { if (navigationOpen) setNavigationOpen(false); },
+  }, el("span", { class: "ds-tabbar-icon", "aria-hidden": "true" }, icon(name, { size: 18 })), el("span", {}, label));
+  const tabbarMore = button(
+    [el("span", { class: "ds-tabbar-icon", "aria-hidden": "true" }, icon(navigationOpen ? "x" : "ellipsis", { size: 18 })), el("span", {}, "More")],
+    () => setNavigationOpen(!navigationOpen),
+    {
+      class: "ds-tabbar-item app-tabbar-more",
+      "aria-controls": "workspace-navigation",
+      "aria-expanded": String(navigationOpen || !primaryMobileViews.has(state.view)),
+      "aria-label": navigationOpen ? "Close navigation drawer" : "More navigation",
+    },
+  );
   const workspaceNavigation = navigation.filter(([key]) => !["showcase", "workspace", "billing", "analytics"].includes(key));
   const manageNavigation = navigation.filter(([key]) => ["showcase", "workspace", "billing", "analytics"].includes(key));
   const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "workboard" ? workboardPageView() : state.view === "spheres" ? spheresPageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
@@ -458,7 +514,8 @@ function render() {
           el("a", { href: "/privacy", title: "Privacy & data" }, icon("shield-check", { size: 18 }), el("span", {}, "Privacy & data")),
           button([icon("log-out", { size: 18 }), el("span", {}, "Sign out")], signOut, { title: "Sign out" }))),
       el("div", { class: "main-column" },
-        el("main", { class: "workspace", id: "main", tabindex: -1 }, mainContent))));
+        el("main", { class: "workspace", id: "main", tabindex: -1 }, mainContent)),
+      el("nav", { class: "ds-tabbar app-tabbar", "aria-label": "Quick navigation" }, mobileQuickTabs.map(tabbarLink), tabbarMore)));
   palette.setGroups(paletteGroups());
   renderFriendAccess();
   if (state.view === "showcase" && state.showcase?.preview) watchPreview();
@@ -473,10 +530,14 @@ function render() {
 }
 function setNavigationOpen(open, restoreFocus = false) {
   navigationOpen = Boolean(open);
-  const sidebar = document.querySelector('.app-rail'), backdrop = document.querySelector('.app-rail-backdrop'), toggle = document.querySelector('.mobile-navigation-toggle');
+  const sidebar = document.querySelector('.app-rail'), backdrop = document.querySelector('.app-rail-backdrop'), toggle = document.querySelector('.mobile-navigation-toggle'), more = document.querySelector('.app-tabbar-more');
   if (sidebar) sidebar.dataset.navigationOpen = String(navigationOpen);
   if (backdrop) backdrop.dataset.navigationOpen = String(navigationOpen);
   if (toggle) { toggle.setAttribute('aria-expanded', String(navigationOpen)); toggle.replaceChildren(icon(navigationOpen ? 'x' : 'menu', { size: 18 })); if (restoreFocus) toggle.focus(); }
+  if (more) {
+    more.setAttribute('aria-expanded', String(navigationOpen));
+    more.querySelector('.ds-tabbar-icon')?.replaceChildren(icon(navigationOpen ? 'x' : 'ellipsis', { size: 18 }));
+  }
 }
 function revealCurrentNavigation() {
   const nav = document.querySelector(".app-rail"), active = nav?.querySelector('[aria-current="page"]');
@@ -1868,7 +1929,7 @@ function workPageView() {
   if (saved) requestAnimationFrame(() => { if (isCurrent()) window.scrollTo(0, saved.scroll || 0); });
   if (view === "inbox") {
     const canPair = ["owner", "member"].includes(state.session.role);
-    pushPanel = pushNotificationsView({ api: scopedApi, isCurrent, fail, canSubscribe: canPair });
+    pushPanel = pushNotificationsView({ api: scopedApi, isCurrent, fail, canSubscribe: canPair, install: pwaInstallAdapter });
     runtimePanel = executionRuntimeView({ api: scopedApi, isCurrent, fail, canPair });
   }
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"

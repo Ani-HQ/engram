@@ -230,7 +230,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(180deg); }
 .activity-panel-head > span:nth-child(2) { width: 150px; text-align: right; }
 .activity-panel-head > span:nth-child(3) { width: 72px; text-align: right; }
 .activity-panel .activity-feed { display: grid; }
-.activity-panel .activity-section-title { position: sticky; top: var(--ds-topbar-height); z-index: 2; margin: 0; padding: 6px var(--ds-space-4); background: var(--ds-paper); border-bottom: 1px solid var(--ds-hairline); }
+.activity-panel .activity-section-title { position: sticky; top: var(--ds-topbar-offset); z-index: 2; margin: 0; padding: 6px var(--ds-space-4); background: var(--ds-paper); border-bottom: 1px solid var(--ds-hairline); }
 .activity-panel .activity-section-title:not(:first-child) { border-top: 1px solid var(--ds-hairline-strong); }
 .activity-panel .activity-section-title h2 { color: var(--ds-muted); font-family: var(--ds-font-mono); font-size: var(--ds-mono-label); font-weight: 500; letter-spacing: .04em; text-transform: uppercase; }
 .activity-panel .activity-row.ds-row-hover { margin: 0; padding: var(--ds-space-4); border-radius: 0; }

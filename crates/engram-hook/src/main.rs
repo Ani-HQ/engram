@@ -687,8 +687,15 @@ fn main() {
         if let (Some(obj), Some(term)) = (perm_payload.as_object_mut(), terminal) {
             obj.insert("terminal".into(), term);
         }
+        let tool_name = parsed.get("tool_name").and_then(Value::as_str).unwrap_or("");
+        let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ExitPlanMode");
+        let timeout_ms = if is_fast_question_tool {
+            SOCKET_TIMEOUT_STARTUP_MS
+        } else {
+            SOCKET_TIMEOUT_PERMISSION_MS
+        };
         let resp = if sock.exists() {
-            post_to_daemon(&sock, "/hook/permission", &perm_payload, SOCKET_TIMEOUT_PERMISSION_MS)
+            post_to_daemon(&sock, "/hook/permission", &perm_payload, timeout_ms)
         } else {
             None
         };

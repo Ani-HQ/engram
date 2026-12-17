@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Resvg } from "@resvg/resvg-js";
+import { monochromeBadgeSvg, opaquePwaIconSvg } from "../scripts/build-brand-assets.ts";
 
 const web = new URL("../web/", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, web));
@@ -19,13 +20,21 @@ describe("client-facing brand assets", () => {
 
   test("MCP and browser PNGs are valid exports of the actual SVG", () => {
     const source = read("brand/engram-mark.svg").toString();
-    for (const [path, size] of [["brand/engram-mark.png", 512], ["brand/engram-192.png", 192], ["apple-touch-icon.png", 180]] as const) {
+    const expectedAssets: [string, number, string][] = [
+      ["brand/engram-mark.png", 512, source],
+      ["brand/engram-192.png", 192, source],
+      ["apple-touch-icon.png", 180, opaquePwaIconSvg(source, 0.9)],
+      ["brand/engram-192-maskable.png", 192, opaquePwaIconSvg(source, 0.7)],
+      ["brand/engram-512-maskable.png", 512, opaquePwaIconSvg(source, 0.7)],
+      ["brand/engram-badge-96.png", 96, monochromeBadgeSvg(source)],
+    ];
+    for (const [path, size, svg] of expectedAssets) {
       const bytes = read(path);
       expect([...bytes.subarray(0, 8)]).toEqual(pngSignature);
       expect(bytes.toString("ascii", 12, 16)).toBe("IHDR");
       expect(bytes.readUInt32BE(16)).toBe(size);
       expect(bytes.readUInt32BE(20)).toBe(size);
-      const rendered = Buffer.from(new Resvg(source, { font: { loadSystemFonts: false }, fitTo: { mode: "width", value: size } }).render().asPng());
+      const rendered = Buffer.from(new Resvg(svg, { font: { loadSystemFonts: false }, fitTo: { mode: "width", value: size } }).render().asPng());
       expect(bytes.equals(rendered)).toBe(true);
     }
   });
@@ -61,7 +70,9 @@ describe("client-facing brand assets", () => {
     }
     const manifest = JSON.parse(read("site.webmanifest").toString());
     expect(manifest.name).toBe("Engram");
-    expect(manifest.icons).toHaveLength(2);
+    expect(manifest.start_url).toBe("/app#inbox");
+    expect(manifest.icons).toHaveLength(4);
+    expect(manifest.icons.some((icon: any) => icon.purpose === "maskable")).toBe(true);
     for (const icon of manifest.icons) {
       expect(icon.src.startsWith("/brand/")).toBe(true);
       expect(icon.type).toBe("image/png");

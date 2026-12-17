@@ -19,6 +19,21 @@ fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
 }
 
+/// Returns `true` if the given `.app` bundle represents Engram itself, so ancestor
+/// host-app discovery never mistakes `Engram.app/Contents/MacOS/engram-hook` for the user's terminal/IDE.
+pub fn is_self_engram_app(app_path: &str, app_name: &str) -> bool {
+    let trimmed_name = app_name.trim();
+    if trimmed_name.eq_ignore_ascii_case("Engram") {
+        return true;
+    }
+    let trimmed_path = app_path.trim().trim_end_matches('/');
+    Path::new(trimmed_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("Engram.app"))
+        .unwrap_or(false)
+}
+
 /// Validates and extracts `(app_path, app_name)` from a macOS `.app/Contents/...` executable path.
 /// Uses the *first* `.app/Contents/` segment so nested helpers (e.g. `Foo.app/Contents/Frameworks/Foo Helper.app/Contents/...`)
 /// resolve to the outermost parent `.app` bundle.
@@ -108,18 +123,20 @@ pub fn resolve_host_app_in_process_table(
             break;
         };
         if let Some((app_path, app_name)) = extract_macos_app_bundle_path(comm) {
-            match &mut matched {
-                None => {
-                    matched = Some(HostAppInfo {
-                        app_path,
-                        app_name,
-                        host_pid: pid,
-                    });
+            if !is_self_engram_app(&app_path, &app_name) {
+                match &mut matched {
+                    None => {
+                        matched = Some(HostAppInfo {
+                            app_path,
+                            app_name,
+                            host_pid: pid,
+                        });
+                    }
+                    Some(cur) if cur.app_path.eq_ignore_ascii_case(&app_path) => {
+                        cur.host_pid = pid;
+                    }
+                    Some(_) => break,
                 }
-                Some(cur) if cur.app_path.eq_ignore_ascii_case(&app_path) => {
-                    cur.host_pid = pid;
-                }
-                Some(_) => break,
             }
         } else if matched.is_some() {
             break;
@@ -161,18 +178,20 @@ fn walk_ancestor_host_and_tty_live(start_pid: u32) -> AncestorTerminalInfo {
             info.tty = tty;
         }
         if let Some((app_path, app_name)) = extract_macos_app_bundle_path(&comm) {
-            match &mut info.host_app {
-                None => {
-                    info.host_app = Some(HostAppInfo {
-                        app_path,
-                        app_name,
-                        host_pid: pid,
-                    });
+            if !is_self_engram_app(&app_path, &app_name) {
+                match &mut info.host_app {
+                    None => {
+                        info.host_app = Some(HostAppInfo {
+                            app_path,
+                            app_name,
+                            host_pid: pid,
+                        });
+                    }
+                    Some(cur) if cur.app_path.eq_ignore_ascii_case(&app_path) => {
+                        cur.host_pid = pid;
+                    }
+                    Some(_) => break,
                 }
-                Some(cur) if cur.app_path.eq_ignore_ascii_case(&app_path) => {
-                    cur.host_pid = pid;
-                }
-                Some(_) => break,
             }
         } else if info.host_app.is_some() {
             break;
@@ -326,5 +345,48 @@ mod tests {
                 host_pid: 12609,
             })
         );
+    }
+
+    #[test]
+    fn resolve_host_app_skips_engram_app_hook_wrapper() {
+        let mut table = HashMap::new();
+        table.insert(
+            82219,
+            (12742, "/Applications/Engram.app/Contents/MacOS/engram-hook".into()),
+        );
+        table.insert(12742, (12732, "claude".into()));
+        table.insert(12732, (12609, "/bin/zsh".into()));
+        table.insert(12609, (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty".into()));
+
+        assert_eq!(
+            resolve_host_app_in_process_table(&table, 82219),
+            Some(HostAppInfo {
+                app_path: "/Applications/Ghostty.app".into(),
+                app_name: "Ghostty".into(),
+                host_pid: 12609,
+            })
+        );
+
+        table.insert(
+            99111,
+            (96138, "/Applications/Engram.app/Contents/MacOS/engram-hook".into()),
+        );
+        table.insert(96138, (95929, "claude".into()));
+        table.insert(95929, (925, "-zsh".into()));
+        table.insert(925, (718, "/Applications/Warp.app/Contents/MacOS/stable".into()));
+        table.insert(718, (1, "/Applications/Warp.app/Contents/MacOS/stable".into()));
+
+        assert_eq!(
+            resolve_host_app_in_process_table(&table, 99111),
+            Some(HostAppInfo {
+                app_path: "/Applications/Warp.app".into(),
+                app_name: "Warp".into(),
+                host_pid: 718,
+            })
+        );
+
+        assert!(is_self_engram_app("/Applications/Engram.app", "Engram"));
+        assert!(is_self_engram_app("/Users/ani/Applications/Engram.app", "Other"));
+        assert!(!is_self_engram_app("/Applications/Ghostty.app", "Ghostty"));
     }
 }

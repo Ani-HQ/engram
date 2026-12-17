@@ -29,6 +29,7 @@ export function detectPushEnvironment(rawEnv) {
   const ua = String(rawEnv?.userAgent ?? nav.userAgent ?? "");
   const maxTouch = Number(rawEnv?.maxTouchPoints ?? nav.maxTouchPoints ?? 0);
   const isIos = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && maxTouch > 1);
+  const isAndroid = /Android/i.test(ua);
   const standalone =
     typeof rawEnv?.standalone === "boolean"
       ? rawEnv.standalone
@@ -57,6 +58,7 @@ export function detectPushEnvironment(rawEnv) {
     return {
       state: "insecure",
       isIos,
+      isAndroid,
       standalone,
       reason: "Web Push notifications require HTTPS (or localhost during development).",
     };
@@ -65,6 +67,7 @@ export function detectPushEnvironment(rawEnv) {
     return {
       state: "ios_install_required",
       isIos,
+      isAndroid,
       standalone,
       reason:
         "On iPhone or iPad, tap Share in Safari and choose Add to Home Screen first. iOS enables lock-screen Web Push alerts inside Home Screen apps.",
@@ -74,6 +77,7 @@ export function detectPushEnvironment(rawEnv) {
     return {
       state: "unsupported",
       isIos,
+      isAndroid,
       standalone,
       reason:
         "This browser does not expose Web Push notifications. Open Engram in Safari 16.4+, Chrome, Edge, or Firefox, or add it to your phone’s Home Screen.",
@@ -83,12 +87,13 @@ export function detectPushEnvironment(rawEnv) {
     return {
       state: "permission_denied",
       isIos,
+      isAndroid,
       standalone,
       reason:
         "Notifications are blocked for this site in your browser settings. Allow notifications in site settings, then refresh.",
     };
   }
-  return { state: "capable", isIos, standalone, permission, reason: "" };
+  return { state: "capable", isIos, isAndroid, standalone, permission, reason: "" };
 }
 
 export function inferPushDeviceLabel(rawEnv) {
@@ -97,7 +102,12 @@ export function inferPushDeviceLabel(rawEnv) {
   const env = detectPushEnvironment(rawEnv);
   if (/iPhone/i.test(ua)) return env.standalone ? "iPhone Home Screen" : "iPhone Safari";
   if (/iPad/i.test(ua) || env.isIos) return env.standalone ? "iPad Home Screen" : "iPad Safari";
-  if (/Android/i.test(ua)) return env.standalone ? "Android Home Screen" : "Android browser";
+  if (/Android/i.test(ua)) {
+    if (env.standalone) return "Android Home Screen";
+    if (/Firefox/i.test(ua)) return "Android Firefox";
+    if (/Chrome|Edg/i.test(ua)) return "Android Chrome";
+    return "Android browser";
+  }
   if (/Macintosh|Mac OS X/i.test(ua)) {
     if (/Chrome|Chromium|Edg/i.test(ua)) return "Mac browser";
     if (/Firefox/i.test(ua)) return "Mac Firefox";
@@ -164,6 +174,7 @@ export function pushNotificationsView({
   fail = () => {},
   canSubscribe = true,
   browser = defaultBrowserPushAdapter(),
+  install = null,
   defaultOpen = false,
 }) {
   let disposed = false,
@@ -180,6 +191,7 @@ export function pushNotificationsView({
   const summaryText = h("span", {}, "Mobile & browser push alerts");
   const feedback = h("div", {});
   const controls = h("div", { class: "ds-row" });
+  const installHint = h("div", {});
   const inventory = h("div", { class: "ds-stack" });
 
   const details = h(
@@ -202,9 +214,14 @@ export function pushNotificationsView({
       ),
       feedback,
       controls,
+      installHint,
       inventory,
     ),
   );
+
+  const stopInstallListener = install?.onChange?.(() => {
+    if (live()) renderControls();
+  });
 
   function syncSummary() {
     const count = subscriptions.length;
@@ -218,6 +235,7 @@ export function pushNotificationsView({
   function renderControls() {
     const env = browser.env();
     controls.replaceChildren();
+    installHint.replaceChildren();
     syncSummary();
 
     if (!canSubscribe) {
@@ -253,12 +271,49 @@ export function pushNotificationsView({
       controls.append(enableBtn);
     }
 
+    if (!env.standalone && install?.canInstall?.()) {
+      controls.append(
+        button("Install app", () => promptInstallApp(), {
+          class: "small",
+          "aria-disabled": String(busy),
+        }),
+      );
+    } else if (env.isAndroid && !env.standalone && env.state === "capable") {
+      installHint.append(
+        h(
+          "p",
+          { class: "field-hint" },
+          "Tip: In Chrome on Android, tap ⋮ → Install app for a Home Screen icon.",
+        ),
+      );
+    }
+
     const refreshBtn = button(
       loading ? "Refreshing…" : "Refresh devices",
       () => load(),
       { class: "small", "aria-disabled": String(loading || busy) },
     );
     controls.append(refreshBtn);
+  }
+
+  async function promptInstallApp() {
+    if (!live() || busy || !install?.promptInstall) return;
+    busy = true;
+    renderControls();
+    try {
+      const choice = await install.promptInstall();
+      if (!live()) return;
+      if (choice?.outcome === "accepted") {
+        feedback.replaceChildren(
+          notice("Engram app installed on your Home Screen."),
+        );
+      }
+    } finally {
+      if (live()) {
+        busy = false;
+        renderControls();
+      }
+    }
   }
 
   function renderInventory() {
@@ -479,6 +534,7 @@ export function pushNotificationsView({
     dispose() {
       disposed = true;
       ++request;
+      stopInstallListener?.();
     },
   };
 }
