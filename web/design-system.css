@@ -1424,6 +1424,10 @@ button.ds-crumb:hover, a.ds-crumb:hover { background: var(--ds-surface-raised); 
 .ds-banner-copy > strong { font-size: var(--ds-text-sm); font-weight: 500; }
 .ds-banner-copy > span { color: var(--ds-muted); font-size: var(--ds-text-sm); }
 .ds-banner-close { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; color: var(--ds-muted); background: none; border: 0; font-size: 18px; }
+@media (max-width: 600px) {
+  .ds-banner { flex-wrap: wrap; align-items: flex-start; gap: var(--ds-space-3); }
+  .ds-banner > button:not(.ds-banner-close), .ds-banner > a.button { order: 1; flex: 1 1 100%; width: 100%; justify-content: center; }
+}
 
 /* Switch: <input type="checkbox" class="ds-switch">. */
 input.ds-switch { appearance: none; -webkit-appearance: none; position: relative; flex-shrink: 0; width: 34px; height: 20px; min-height: 0; margin: 0; padding: 0; background: var(--ds-hairline-strong); border: 0; border-radius: 999px; cursor: pointer; transition: background-color var(--ds-duration-base) var(--ds-ease-out); }

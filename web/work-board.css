@@ -62,6 +62,8 @@
 .work-board-timeline, .work-board-contributors { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--ds-space-5); }
 .work-board-timeline > li, .work-board-contributors > li { display: grid; gap: var(--ds-space-2); min-width: 0; }
 .work-board-coverage { margin-block: var(--ds-space-4); }
+.work-board-push-prompt { margin-bottom: var(--ds-space-4); }
+.work-board-push-prompt[hidden], .work-board-push-prompt:empty { display: none; }
 .work-board-list-side > .field-hint { margin: 0; }
 @media (max-width: 1000px) {
   .work-board-layout[data-detail-open='true'] { grid-template-columns: minmax(0, 1fr); }

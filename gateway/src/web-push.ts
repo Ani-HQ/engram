@@ -344,7 +344,7 @@ export async function sendEncryptedWebPush(
   payload: PushNotificationPayload,
   vapid: VapidKeyBundle,
   options: PushSendOptions = {},
-): Promise<{ status: number; gone: boolean; ok: boolean }> {
+): Promise<{ status: number; gone: boolean; ok: boolean; host: string }> {
   const endpoint = validatePushEndpoint(subscription.endpoint, {
     allowLoopbackForTest: options.allowLoopbackForTest,
   });
@@ -373,7 +373,7 @@ export async function sendEncryptedWebPush(
   const response = await fetcher(endpoint, {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(4000),
+    signal: AbortSignal.timeout(8000),
     headers: {
       Authorization: authorization,
       "Content-Encoding": "aes128gcm",
@@ -388,7 +388,7 @@ export async function sendEncryptedWebPush(
 
   const status = response.status;
   const gone = status === 404 || status === 410;
-  return { status, gone, ok: status >= 200 && status < 300 };
+  return { status, gone, ok: status >= 200 && status < 300, host: new URL(endpoint).host };
 }
 
 const pushId = () => `eps_${randomUUID().replaceAll("-", "")}`;
@@ -533,9 +533,12 @@ export async function dispatchPushToReviewer(
           goneIds.push(row.id);
         } else {
           failed++;
+          console.warn(`[web-push] delivery failed org=${orgId} host=${res.host} status=${res.status}`);
         }
-      } catch {
+      } catch (error) {
         failed++;
+        const code = error instanceof Error ? error.name || "error" : "error";
+        console.warn(`[web-push] delivery error org=${orgId} error=${code}`);
       }
     }),
   );

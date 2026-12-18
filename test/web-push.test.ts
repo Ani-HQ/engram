@@ -186,6 +186,7 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
     );
     expect(res.ok).toBe(true);
     expect(res.gone).toBe(false);
+    expect(res.host).toBe("web.push.apple.com");
     const headers = new Headers(capturedInit?.headers);
     expect(headers.get("Content-Encoding")).toBe("aes128gcm");
     expect(headers.get("Urgency")).toBe("high");

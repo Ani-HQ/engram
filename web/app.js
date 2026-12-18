@@ -1934,7 +1934,7 @@ function workPageView() {
   }
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"
     ? "Decisions, questions and blockers from your agents."
-    : "The goals your agents are working on, with their context and history."), workPanel.element, pushPanel?.element, runtimePanel?.element];
+    : "The goals your agents are working on, with their context and history."), pushPanel?.promptElement, workPanel.element, pushPanel?.element, runtimePanel?.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
 function approvalsPageView() {

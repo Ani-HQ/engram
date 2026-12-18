@@ -5,6 +5,7 @@ import {
   detectPushEnvironment,
   inferPushDeviceLabel,
   pushNotificationsView,
+  subscriptionMatchesVapidKey,
 } from "./push-notifications-view.js";
 
 class Element {
@@ -16,6 +17,7 @@ class Element {
   parent: Element | null = null;
   text = "";
   open = false;
+  hidden = false;
   constructor(tag: string, text = "") {
     this.tag = tag;
     this.text = text;
@@ -23,12 +25,19 @@ class Element {
   setAttribute(key: string, value: string) {
     this.attrs[key] = String(value);
     if (key === "open") this.open = true;
+    if (key === "hidden") this.hidden = true;
   }
   getAttribute(key: string) {
     return this.attrs[key] ?? null;
   }
   removeAttribute(key: string) {
     delete this.attrs[key];
+    if (key === "hidden") this.hidden = false;
+  }
+  remove() {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter(child => child !== this);
+    this.parent = null;
   }
   addEventListener(key: string, callback: Function) {
     this.events[key] = callback;
@@ -253,5 +262,60 @@ describe("PWA & Web Push environment detection and UI", () => {
     expect(root.textContent).toContain("installed on your Home Screen");
     expect(findButton(root, "Install app")).toBeUndefined();
     view.dispose();
+  });
+
+  test("checks VAPID key equality and renders top push prompt banner cleanly", async () => {
+    const keyBytes = new Uint8Array([4, 1, 2, 3, 4]);
+    const keyB64 = arrayBufferToBase64Url(keyBytes.buffer);
+    expect(subscriptionMatchesVapidKey({ options: { applicationServerKey: keyBytes.buffer } }, keyB64)).toBe(true);
+    expect(subscriptionMatchesVapidKey({ options: { applicationServerKey: new Uint8Array([4, 9, 9, 9, 9]) } }, keyB64)).toBe(false);
+
+    let subscribed = false;
+    const view = pushNotificationsView({
+      api: {
+        attentionPush: async () => ({
+          supported: true,
+          publicKey: keyB64,
+          subscriptions: subscribed
+            ? [{ id: "eps_1", deviceLabel: "iPhone Home Screen", createdAt: "2026-12-18T00:00:00Z", lastUsedAt: null }]
+            : [],
+        }),
+        subscribeAttentionPush: async () => {
+          subscribed = true;
+          return { publicKey: keyB64, subscription: { id: "eps_1" } };
+        },
+      },
+      browser: {
+        env: () => ({ state: "capable", isIos: true, standalone: true, permission: "default", reason: "" }),
+        deviceLabel: () => "iPhone Home Screen",
+        currentEndpoint: async () => (subscribed ? "https://web.push.apple.com/sub-1" : null),
+        subscribe: async () => ({
+          endpoint: "https://web.push.apple.com/sub-1",
+          keys: { p256dh: "pub123", auth: "auth123" },
+        }),
+      },
+    });
+    const prompt = view.promptElement as unknown as Element;
+    await tick();
+    expect(prompt.hidden).toBe(false);
+    expect(prompt.textContent).toContain("Turn on lock-screen alerts on this device");
+    await findButton(prompt, "Enable push alerts")!.fire("click");
+    await tick();
+    expect(prompt.hidden).toBe(true);
+    view.dispose();
+
+    const safariView = pushNotificationsView({
+      api: { attentionPush: async () => ({ supported: true, publicKey: keyB64, subscriptions: [] }) },
+      browser: {
+        env: () => ({ state: "ios_install_required", isIos: true, standalone: false, reason: "Add to Home Screen" }),
+        currentEndpoint: async () => null,
+      },
+    });
+    const safariPrompt = safariView.promptElement as unknown as Element;
+    expect(safariPrompt.hidden).toBe(false);
+    expect(safariPrompt.textContent).toContain("Add Engram to your Home Screen");
+    await findButton(safariPrompt, "×")!.fire("click");
+    expect(safariPrompt.hidden).toBe(true);
+    safariView.dispose();
   });
 });

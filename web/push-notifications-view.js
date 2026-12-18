@@ -1,5 +1,6 @@
 import { h } from "./profile.js";
-import { evidenceList, loadingState } from "./design-system.js";
+import { banner, evidenceList, loadingState } from "./design-system.js";
+import { icon } from "./icons.js";
 import { workTime } from "./work-board-model.js";
 
 const button = (label, onclick, attrs = {}) => h("button", { type: "button", onclick, ...attrs }, label);
@@ -21,6 +22,22 @@ export function arrayBufferToBase64Url(buffer) {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function subscriptionMatchesVapidKey(subscription, publicKey) {
+  if (!subscription || !publicKey) return true;
+  const rawKey = subscription.options?.applicationServerKey;
+  if (!rawKey) return true;
+  let buffer = null;
+  if (rawKey instanceof ArrayBuffer) {
+    buffer = rawKey;
+  } else if (ArrayBuffer.isView(rawKey)) {
+    buffer = rawKey.buffer.slice(rawKey.byteOffset, rawKey.byteOffset + rawKey.byteLength);
+  } else if (rawKey.buffer instanceof ArrayBuffer) {
+    buffer = rawKey.buffer;
+  }
+  if (!buffer || buffer.byteLength === 0) return true;
+  return arrayBufferToBase64Url(buffer) === String(publicKey).trim();
 }
 
 export function detectPushEnvironment(rawEnv) {
@@ -122,11 +139,13 @@ function defaultBrowserPushAdapter() {
   return {
     env: () => detectPushEnvironment(),
     deviceLabel: () => inferPushDeviceLabel(),
-    async currentEndpoint() {
+    async currentEndpoint(publicKey) {
       if (typeof navigator === "undefined" || !navigator.serviceWorker) return null;
       const reg = await navigator.serviceWorker.getRegistration("/");
       const sub = await reg?.pushManager?.getSubscription();
-      return sub?.endpoint || null;
+      if (!sub?.endpoint) return null;
+      if (publicKey && !subscriptionMatchesVapidKey(sub, publicKey)) return null;
+      return sub.endpoint;
     },
     async subscribe(publicKey) {
       if (typeof Notification !== "undefined" && Notification.permission === "default") {
@@ -143,7 +162,11 @@ function defaultBrowserPushAdapter() {
         (await navigator.serviceWorker.getRegistration("/")) ||
         (await navigator.serviceWorker.register("/sw.js", { scope: "/" }));
       await navigator.serviceWorker.ready;
-      const existing = await reg.pushManager.getSubscription();
+      let existing = await reg.pushManager.getSubscription();
+      if (existing && !subscriptionMatchesVapidKey(existing, publicKey)) {
+        await existing.unsubscribe().catch(() => false);
+        existing = null;
+      }
       const sub =
         existing ||
         (await reg.pushManager.subscribe({
@@ -184,10 +207,13 @@ export function pushNotificationsView({
     loaded = false,
     publicKey = "",
     subscriptions = [],
-    localEndpoint = null;
+    localEndpoint = null,
+    promptDismissed = false,
+    promptError = "";
 
   const live = () => !disposed && isCurrent();
   const initialEnv = browser.env();
+  const promptHost = h("div", { class: "work-board-push-prompt", hidden: true });
   const summaryText = h("span", {}, "Mobile & browser push alerts");
   const feedback = h("div", {});
   const controls = h("div", { class: "ds-row" });
@@ -232,11 +258,66 @@ export function pushNotificationsView({
         : "Mobile & browser push alerts";
   }
 
+  function renderPrompt() {
+    promptHost.replaceChildren();
+    const env = browser.env();
+    if (!canSubscribe || promptDismissed || localEndpoint) {
+      promptHost.hidden = true;
+      promptHost.setAttribute("hidden", "");
+      return;
+    }
+    if (env.state === "ios_install_required") {
+      promptHost.hidden = false;
+      promptHost.removeAttribute("hidden");
+      promptHost.append(
+        banner({
+          glyph: icon("bell", { size: 18 }),
+          title: "Add Engram to your Home Screen for push alerts",
+          description:
+            "Tap Share in Safari → Add to Home Screen, then open Engram from the icon to enable lock-screen alerts.",
+          onDismiss: () => {
+            promptDismissed = true;
+            renderPrompt();
+          },
+        }),
+      );
+      return;
+    }
+    if (loaded && publicKey && env.state === "capable") {
+      promptHost.hidden = false;
+      promptHost.removeAttribute("hidden");
+      const enableBtn = button(
+        busy ? "Enabling push alerts…" : "Enable push alerts",
+        () => enableThisDevice(),
+        { class: "primary small", "aria-disabled": String(busy || loading) },
+      );
+      promptHost.append(
+        banner({
+          glyph: icon("bell", { size: 18 }),
+          title: promptError ? "Could not enable push alerts" : "Turn on lock-screen alerts on this device",
+          description:
+            promptError ||
+            "Get notified the moment an agent asks a question or pauses for permission.",
+          action: enableBtn,
+          tone: promptError ? "danger" : "neutral",
+          onDismiss: () => {
+            promptDismissed = true;
+            renderPrompt();
+          },
+        }),
+      );
+      return;
+    }
+    promptHost.hidden = true;
+    promptHost.setAttribute("hidden", "");
+  }
+
   function renderControls() {
     const env = browser.env();
     controls.replaceChildren();
     installHint.replaceChildren();
     syncSummary();
+    renderPrompt();
 
     if (!canSubscribe) {
       controls.append(notice("Sign in as a workspace member to manage push alerts."));
@@ -371,13 +452,12 @@ export function pushNotificationsView({
     renderControls();
     renderInventory();
     try {
-      const [result, endpoint] = await Promise.all([
-        api.attentionPush(),
-        Promise.resolve(browser.currentEndpoint?.()).catch(() => null),
-      ]);
+      const result = await api.attentionPush();
       if (!live() || own !== request) return;
       publicKey = typeof result?.publicKey === "string" ? result.publicKey : "";
       subscriptions = Array.isArray(result?.subscriptions) ? result.subscriptions : [];
+      const endpoint = await Promise.resolve(browser.currentEndpoint?.(publicKey)).catch(() => null);
+      if (!live() || own !== request) return;
       localEndpoint = subscriptions.length ? endpoint : null;
       loaded = true;
     } catch (error) {
@@ -405,6 +485,7 @@ export function pushNotificationsView({
   async function enableThisDevice() {
     if (!live() || busy || loading || !canSubscribe || !publicKey) return;
     busy = true;
+    promptError = "";
     feedback.replaceChildren();
     renderControls();
     try {
@@ -416,6 +497,7 @@ export function pushNotificationsView({
       });
       if (!live()) return;
       localEndpoint = sub.endpoint;
+      promptError = "";
       feedback.replaceChildren(
         notice("Push alerts enabled on this device for your paired agent requests."),
       );
@@ -423,8 +505,10 @@ export function pushNotificationsView({
     } catch (error) {
       if (live()) {
         fail(error);
+        const msg = error.message || "Could not enable push alerts on this device.";
+        promptError = msg;
         feedback.replaceChildren(
-          notice(error.message || "Could not enable push alerts on this device.", "danger"),
+          notice(msg, "danger"),
         );
       }
     } finally {
@@ -526,10 +610,11 @@ export function pushNotificationsView({
   }
 
   renderControls();
-  if (details.open) load();
+  if (details.open || (canSubscribe && initialEnv.state === "capable")) load();
 
   return {
     element: details,
+    promptElement: promptHost,
     refresh: load,
     dispose() {
       disposed = true;

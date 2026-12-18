@@ -74,7 +74,7 @@ Modeled on developer dashboards (Supabase's, via Mobbin), with Engram's palette.
 | `showToast(message, { tone, glyph, action })` | Top-right toast with a countdown hairline; pauses on hover; max three. Older toasts stack behind the newest (12px peek, smaller, dimmer) and fan out on hover. Returns `dismiss()`, whose `dismiss.update({ message, tone, glyph })` changes the toast in place with a blur swap. Tone `pending` has no timer. App `toast()` wraps it and marks failures red. |
 | `toastPromise(promise, { pending, success, failure, glyphs })` | One toast that follows a real operation: pending while it runs, then success or failure in place. Never claims success before the promise resolves. |
 | `routeProgress.start()/done()` | 2px mint bar while a view's data loads (not on background polling). |
-| `banner({ glyph, title, description, action, onDismiss })` | Dismissible notice with an icon tile. |
+| `banner({ glyph, title, description, action, onDismiss })` | Dismissible notice with an icon tile; `.ds-banner` wraps its action button full-width on narrow screens (`<=600px`). |
 | `.ds-panel-list`, `.ds-panel-head`, `.ds-panel-foot` | Bordered list with a mono uppercase header row, hairline rows and a footer bar (counts, load more, key hints). |
 | `.ds-skeleton-row` | Shimmering placeholder row; app `skeletonRows()` renders a loading panel of them. |
 | `.ds-empty[data-variant='dashed']` | Dashed empty box (`emptyState()`), used by every app list. |

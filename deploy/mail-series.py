@@ -40,7 +40,7 @@ def job_body(args, enabled=False):
     values = {
         "ENGRAM_JOB": "mail", "ENGRAM_DEPLOYMENT_MODE": "hosted",
         "ENGRAM_DATABASE_AUTHORITY": "runtime", "ENGRAM_WORKER_ISOLATION": "process",
-        "ENGRAM_SIGNUP_MODE": "invite-only", "ENGRAM_PUBLIC_URL": args.public_url,
+        "ENGRAM_SIGNUP_MODE": "open", "ENGRAM_PUBLIC_URL": args.public_url,
         "ENGRAM_ONBOARDING_EMAILS": "1" if enabled else "0",
         "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg",
     }

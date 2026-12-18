@@ -130,6 +130,8 @@ const demoRequests: any[] = [
 const demoGrants: any[] = [
   { id: "9c1d2e3f-0000-4000-8000-000000000001", topic: "release process", team: { id: 1, name: "Fixture Org" }, requester: "thejus@example.com", shares: 2, createdAt: new Date(Date.now() - 4 * 86_400_000).toISOString(), expiresAt: new Date(Date.now() + 86 * 86_400_000).toISOString(), revokedAt: null },
 ];
+const demoPushSubs: any[] = [];
+const demoPushPublicKey = "BExampleDemoVapidPublicKeyForLocalPreview000000000000000000000000000000000000000000000";
 
 const demoRules: any[] = [
   { id: 41, targetOrg: 1, targetName: "Fixture Org", summary: "topics: release process", level: "digest", createdAt: new Date(Date.now() - 85 * 86_400_000).toISOString(), pausedAt: null, expiresAt: new Date(Date.now() + 5 * 86_400_000).toISOString(), revokedAt: null },
@@ -294,6 +296,34 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   const expectedWorkspace = req.headers.get("x-engram-workspace");
   if (expectedWorkspace && expectedWorkspace !== String(session.org.id)) return json({ error: "The selected workspace changed. Please start the export again." }, 409, signupLinkHeaders);
   const workspaceId = session.org.id;
+  if (url.pathname === "/api/attention/push" || url.pathname === "/api/attention/push/unsubscribe" || url.pathname === "/api/attention/push/test") {
+    if (req.headers.get("x-engram-console") !== "1" || !expectedWorkspace) return json({ error: "Select a workspace first." }, 400);
+    if (req.method === "GET" && url.pathname === "/api/attention/push") {
+      return json({ supported: true, publicKey: demoPushPublicKey, subscriptions: demoPushSubs });
+    }
+    if (req.method === "POST" && url.pathname === "/api/attention/push") {
+      const body = await bodyObject(req);
+      const sub = { id: `eps_demo_${demoPushSubs.length + 1}`, deviceLabel: String(body?.deviceLabel || "Browser device"), createdAt: new Date().toISOString(), lastUsedAt: null };
+      demoPushSubs.push(sub);
+      return json({ supported: true, publicKey: demoPushPublicKey, subscription: sub });
+    }
+    if (req.method === "POST" && url.pathname === "/api/attention/push/unsubscribe") {
+      const body = await bodyObject(req);
+      const before = demoPushSubs.length;
+      if (body?.id) {
+        const idx = demoPushSubs.findIndex(item => item.id === body.id);
+        if (idx >= 0) demoPushSubs.splice(idx, 1);
+      } else {
+        demoPushSubs.length = 0;
+      }
+      const removed = before - demoPushSubs.length;
+      return json({ removed: removed > 0, count: removed });
+    }
+    if (req.method === "POST" && url.pathname === "/api/attention/push/test") {
+      return json({ sent: demoPushSubs.length, removed: 0, failed: 0 });
+    }
+    return json({ error: "Method not allowed." }, 405);
+  }
   const workBoard = await devWorkBoard(req, session);
   if (workBoard) return workBoard;
   if (["GET /api/device", "POST /api/device/approve", "POST /api/device/deny"].includes(route)) {

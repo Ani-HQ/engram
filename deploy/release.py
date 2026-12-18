@@ -94,7 +94,7 @@ def service_body(service, args, revision):
 
 
 def runtime_environment(args):
-    values = {"ENGRAM_DEPLOYMENT_MODE": "hosted", "ENGRAM_SIGNUP_MODE": "invite-only", "ENGRAM_ONBOARDING_EMAILS": "1", "ENGRAM_DATABASE_AUTHORITY": "runtime", "ENGRAM_WORKER_ISOLATION": "cloudrun", "GBRAIN_HOMES_DIR": "/tmp/gbrain-homes", "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg", "ENGRAM_WORKER_CONNECTOR_SERVICE_ACCOUNT": f"engram-db-connector@{args.project}.iam.gserviceaccount.com", "ENGRAM_PROVISION_JOB": f"projects/{args.project}/locations/{args.region}/jobs/engram-provision", "ENGRAM_PUBLIC_URL": args.public_url, "ENGRAM_OAUTH_AUDIENCE": args.public_url + "/mcp", "ENGRAM_DEV_LOGIN_LINKS": "0", "ENGRAM_INSECURE_COOKIE": "0", "REFLEX_MODEL": "jev-latest", "ENGRAM_JEV_BILLING_ENABLED": "1" if getattr(args, "jev_enable_customer_billing", False) else "0"}
+    values = {"ENGRAM_DEPLOYMENT_MODE": "hosted", "ENGRAM_SIGNUP_MODE": "open", "ENGRAM_ONBOARDING_EMAILS": "1", "ENGRAM_DATABASE_AUTHORITY": "runtime", "ENGRAM_WORKER_ISOLATION": "cloudrun", "GBRAIN_HOMES_DIR": "/tmp/gbrain-homes", "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg", "ENGRAM_WORKER_CONNECTOR_SERVICE_ACCOUNT": f"engram-db-connector@{args.project}.iam.gserviceaccount.com", "ENGRAM_PROVISION_JOB": f"projects/{args.project}/locations/{args.region}/jobs/engram-provision", "ENGRAM_PUBLIC_URL": args.public_url, "ENGRAM_OAUTH_AUDIENCE": args.public_url + "/mcp", "ENGRAM_DEV_LOGIN_LINKS": "0", "ENGRAM_INSECURE_COOKIE": "0", "REFLEX_MODEL": "jev-latest", "ENGRAM_JEV_BILLING_ENABLED": "1" if getattr(args, "jev_enable_customer_billing", False) else "0"}
     if getattr(args, "jev_markup_bps", None) is not None:
         values["ENGRAM_JEV_MARKUP_BPS"] = args.jev_markup_bps
     return values
@@ -186,7 +186,7 @@ def verify_provision_trigger(args):
 
 
 def provision(args):
-    env = {"ENGRAM_DEPLOYMENT_MODE": "hosted", "ENGRAM_SIGNUP_MODE": "invite-only", "ENGRAM_DATABASE_AUTHORITY": "provisioner", "ENGRAM_JOB": "provision", "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg", "GBRAIN_HOMES_DIR": "/tmp/gbrain-homes"}
+    env = {"ENGRAM_DEPLOYMENT_MODE": "hosted", "ENGRAM_SIGNUP_MODE": "open", "ENGRAM_DATABASE_AUTHORITY": "provisioner", "ENGRAM_JOB": "provision", "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg", "GBRAIN_HOMES_DIR": "/tmp/gbrain-homes"}
     if getattr(args, "jev_owner_email", ""):
         env["ENGRAM_JEV_OPERATOR_EMAIL"] = args.jev_owner_email
         env["ENGRAM_JEV_OPERATOR_MONTHLY_BUDGET_USD"] = getattr(args, "jev_operator_budget_usd", "1")

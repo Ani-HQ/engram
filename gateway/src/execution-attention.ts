@@ -333,7 +333,13 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       },
       db,
       pushOptions,
-    ).catch(() => null);
+    ).catch(error => {
+      console.warn(
+        "[web-push] dispatch error:",
+        error instanceof Error ? error.name || "error" : "error",
+      );
+      return null;
+    });
   }
   return result;
 }
