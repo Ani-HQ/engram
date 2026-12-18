@@ -19,7 +19,7 @@ export function runtimePairPayload(product, host, profile) {
 }
 export function runtimePairCommand(origin) {
   const url = new URL(origin);
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Engram address.");
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Edith address.");
   return `npx -y @ani-hq/engram-mcp@latest approvals pair --host ${url.origin}`;
 }
 export function executionRuntimeView({ api, isCurrent = () => true, fail = () => {}, canPair = false, origin = location.origin }) {
@@ -35,7 +35,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
   const form = h("form", { class: "ds-stack", onsubmit: event => { event.preventDefault(); pair(); } },
     h("p", {}, "Pair a runtime you control. Only the person who creates its pairing can answer its requests in v1."),
     h("label", { class: "ds-field" }, "Agent", product), h("label", { class: "ds-field" }, "Machine", host), h("label", { class: "ds-field" }, "Runtime profile", profile),
-    h("p", { class: "field-hint" }, "On macOS, connecting agents in the Engram menu bar app pairs supported runtimes automatically. Use manual pairing here for Linux, remote VMs, or OpenClaw."),
+    h("p", { class: "field-hint" }, "On macOS, connecting agents in the Edith menu bar app pairs supported runtimes automatically. Use manual pairing here for Linux, remote VMs, or OpenClaw."),
     h("div", { class: "ds-toolbar" }, submit));
   const details = h("details", { class: "ds-disclosure-card", ontoggle: () => { if (details.open && !loaded && !loading) load(); if (!details.open) clearSecrets(); } },
     h("summary", {}, "Remote approval connections"),
@@ -69,7 +69,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       secret.replaceChildren(h("h3", {}, "Finish pairing on the machine"),
         notice("Code created. The runtime is not connected yet. Paste this code into the updated connector when prompted."),
         h("label", { class: "field" }, "One-time pairing code", codeInput), h("div", { class: "ds-toolbar" }, reveal, copyCode, button("Hide and clear", clearSecrets)),
-        h("p", {}, "Run this on the named machine using an Engram connector version that includes remote approvals:"),
+        h("p", {}, "Run this on the named machine using an Edith connector version that includes remote approvals:"),
         h("div", { class: "ds-command" }, h("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Pairing command. Scroll horizontally to read." }, command), copyCommand),
         h("p", {}, `Then follow the connector’s explicit adapter setup for ${products[payload.product].label}. Creating or copying a code does not enable remote approvals.`),
         h("p", { class: "field-hint" }, "Code expires ", h("time", { datetime: result.expiresAt }, new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(expires)), ". It is cleared when you leave this view."));

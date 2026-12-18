@@ -8,7 +8,7 @@ export const PLANS = [
       "All core features: memory, Spheres, Workboard & hooks",
       "Unlimited connected agents",
       "Your database, keys, and access controls",
-      "No Engram subscription or billing calls",
+      "No Edith subscription or billing calls",
     ],
   },
   {

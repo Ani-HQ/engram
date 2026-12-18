@@ -9,18 +9,18 @@ const action = (label, onclick, attrs = {}) => h("button", { type: "button", onc
 const field = (label, input) => h("label", { class: "field" }, label, input);
 const RESEND_SECONDS = 30;
 
-// The panel beside the form states what Engram is, in product terms only:
+// The panel beside the form states what Edith is, in product terms only:
 // no customer quotes, metrics or logos of customers.
 function productPanel() {
   const marks = ["claude", "codex", "cursor", "gemini", "openai"].map(brand => identityMark(brandIcon(brand, { size: 16 }), { size: "md" }));
-  return h("aside", { class: "ds-auth-aside ds-dotgrid", "aria-label": "About Engram" },
+  return h("aside", { class: "ds-auth-aside ds-dotgrid", "aria-label": "About Edith" },
     h("div", { class: "ds-auth-statement" },
       markStack(marks, { max: 5 }),
       h("p", {}, "A shared drive for your agents’ context. ", h("span", {}, "Save a decision in one agent, recall it in another.")),
       h("ul", { class: "ds-auth-facts" },
         h("li", {}, icon("plug", { size: 15 }), "Agents connect over MCP: Claude Code, Codex, Cursor and other clients."),
         h("li", {}, icon("brain", { size: 15 }), "Memory pages, decisions and a readable history of work in one console."),
-        h("li", {}, icon("eye", { size: 15 }), "Engram shows its own calls as observed. Outside work appears only when an agent reports it."))));
+        h("li", {}, icon("eye", { size: 15 }), "Edith shows its own calls as observed. Outside work appears only when an agent reports it."))));
 }
 
 export function signupView({ mode = "email", policy, message = "", api, changeMode, signedIn, retryPolicy, inviteEntry = null, inviteSubmitted = () => {} }) {
@@ -110,13 +110,13 @@ export function signupView({ mode = "email", policy, message = "", api, changeMo
     create && inviteOnly && h("p", { class: "signup-promise" }, icon("sparkles", { size: 14 }), h("span", {}, "60 days of unlimited knowledge transfers start after email verification. No card required. Jev is separate.")),
     create && !policy && h("p", { class: "ds-notice", "data-tone": "warning" }, "Signup availability could not be checked. You can still sign in. ", action("Try again", retryPolicy, { class: "text small" })),
     sent, form, sentActions,
-    create && inviteOnly && h("p", { class: "auth-invite-request" }, "Curious about Engram? ", h("a", { href: "https://x.com/anirudh_twt", class: "ds-touch-target" }, "Ask for an invite")),
+    create && inviteOnly && h("p", { class: "auth-invite-request" }, "Curious about Edith? ", h("a", { href: "https://x.com/anirudh_twt", class: "ds-touch-target" }, "Ask for an invite")),
     h("div", { class: "auth-switch" }, tokenAllowed && action(mode === "token" ? "Sign in with email" : "Use an access token", () => { if (active) changeMode(mode === "token" ? "email" : "token"); }, { class: "text small" }), tokenAllowed && " · ",
       action(create ? "Already joined? Sign in" : inviteOnly || !policy ? "Have an invite?" : "Create a workspace", () => { if (active) changeMode(create ? "email" : "create"); }, { class: "text small" })));
   const wordmark = h("a", { class: "ds-auth-brand wordmark ds-touch-target", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 24, height: 24, alt: "" }), "engram");
   const legal = h("footer", { class: "ds-auth-legal" },
-    h("p", {}, "By continuing, you acknowledge Engram’s ", h("a", { href: "/privacy" }, "Privacy Policy"), "."),
-    h("nav", { class: "auth-links", "aria-label": "Engram links" }, h("a", { href: "/how-it-works#sharing", class: "ds-touch-target" }, "How sharing works"), h("a", { href: "/pricing", class: "ds-touch-target" }, "Pricing"), h("a", { href: "/self-host", class: "ds-touch-target" }, "Self-host"), h("a", { href: "mailto:ani@odstdio.com?subject=Engram%20support", class: "ds-touch-target" }, "Support")));
+    h("p", {}, "By continuing, you acknowledge Edith’s ", h("a", { href: "/privacy" }, "Privacy Policy"), "."),
+    h("nav", { class: "auth-links", "aria-label": "Edith links" }, h("a", { href: "/how-it-works#sharing", class: "ds-touch-target" }, "How sharing works"), h("a", { href: "/pricing", class: "ds-touch-target" }, "Pricing"), h("a", { href: "/self-host", class: "ds-touch-target" }, "Self-host"), h("a", { href: "mailto:ani@odstdio.com?subject=Edith%20support", class: "ds-touch-target" }, "Support")));
   const element = h("main", { class: "ds-auth signup-auth" }, h("div", { class: "ds-auth-main" }, wordmark, body, legal), productPanel());
   const clear = () => { code.value = ""; if (token) token.value = ""; };
   return { element, clearSecrets: clear, dispose() { active = false; clearTimeout(resendTimer); clear(); email.value = ""; if (name) name.value = ""; } };

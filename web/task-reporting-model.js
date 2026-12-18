@@ -38,11 +38,11 @@ export function taskReportingStatus(connection) {
   };
   if (withReports) return {
     ...evidence, state: "reports-received", label: "Reports received",
-    detail: "Engram has received task reports from this connection. This does not verify automatic capture or current work.",
+    detail: "Edith has received task reports from this connection. This does not verify automatic capture or current work.",
   };
   return {
     ...evidence, state: "no-reports", label: "No task reports",
-    detail: "Engram has not received task reports from this connection. Memory calls are counted separately.",
+    detail: "Edith has not received task reports from this connection. Memory calls are counted separately.",
   };
 }
 

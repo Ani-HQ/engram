@@ -150,7 +150,7 @@ describe("public activity profile", () => {
     expect(section.querySelector("[data-engram-count]")!.textContent).toBe("4,142");
     expect(section.textContent).toContain("not added together");
     const code = section.querySelector(".profile-category-list")!.querySelectorAll(".ds-evidence-row")[2];
-    expect(code.textContent).toBe("Code3<1% of Engram actions");
+    expect(code.textContent).toBe("Code3<1% of Edith actions");
     expect(section.textContent).toContain("Tasks");
     expect(card.querySelector(".profile-history")!.textContent).toContain("<1%");
     updateProfileCard(card, { ...sample, tools: [] });
@@ -167,7 +167,7 @@ describe("public activity profile", () => {
     expect(section.textContent).toContain("Recorded dates: Oct 23–Oct 25 UTC.");
     expect(section.querySelectorAll("dd").map(node => node.textContent)).toEqual(["100", "300", "600", "200"]);
     expect(card.querySelector(".contributions")!.dataset.series).toBe("coding,actions");
-    expect(card.querySelector(".contribution-caption")!.textContent).toContain("Coding: 1,200 coding calls · Engram: 6 actions");
+    expect(card.querySelector(".contribution-caption")!.textContent).toContain("Coding: 1,200 coding calls · Edith: 6 actions");
     expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
     expect(stat(card, "totalActions")).toBe("6");
     updateProfileCard(card, { ...sample, coding: { ...coding, partial: true } });
@@ -300,8 +300,8 @@ describe("public activity profile", () => {
   test("timestamps age quietly and stale reports have an explicit state", () => {
     const card = profileCard({ ...sample, activity: { enabled: true, events: [{ ...event, status: "stale", evidence: "observed" }] } }) as unknown as Element;
     updateProfileTimes(card, Date.parse(event.updatedAt) + 120_000);
-    expect(card.textContent).toContain("Update overdue"); expect(card.textContent).toContain("Observed by Engram");
-    expect(card.querySelector("[data-public-event]")!.getAttribute("aria-description")).toBe("Observed by Engram");
+    expect(card.textContent).toContain("Update overdue"); expect(card.textContent).toContain("Observed by Edith");
+    expect(card.querySelector("[data-public-event]")!.getAttribute("aria-description")).toBe("Observed by Edith");
     expect(card.querySelector("[data-public-time]")!.textContent).toBe("2 minutes ago");
   });
 
@@ -420,8 +420,8 @@ describe("public activity profile", () => {
       }
       updateProfileCard(card, { ...data, live: { ...data.live, checkedAt: "2026-10-25T10:16:00Z" }, activity: { enabled: true, events: [{ ...event, updatedAt: "2026-10-25T10:16:00Z", evidence: "observed" }] } });
       for (const selector of ["[data-stage-event]", "[data-public-event]"]) {
-        expect(card.querySelector(selector)!.getAttribute("aria-description")).toBe("Observed by Engram");
-        expect(card.querySelector(selector)!.getAttribute("title")).toBe("Observed by Engram");
+        expect(card.querySelector(selector)!.getAttribute("aria-description")).toBe("Observed by Edith");
+        expect(card.querySelector(selector)!.getAttribute("title")).toBe("Observed by Edith");
       }
     } finally { clock.mockRestore(); }
   });
@@ -825,12 +825,12 @@ describe("token flex", () => {
     const chart = card.querySelector(".contributions")!, grid = chart.querySelector(".contribution-grid")!;
     expect(card.querySelector(".profile-rhythm-metric")).toBeNull();
     expect(chart.dataset.series).toBe("coding,actions,tokens");
-    expect(chart.querySelector(".ds-activity-legend")!.textContent).toBe("CodingEngramTokens");
+    expect(chart.querySelector(".ds-activity-legend")!.textContent).toBe("CodingEdithTokens");
     expect(grid.children).toHaveLength(3);
     const last = grid.children[2];
-    expect(last.getAttribute("aria-label")).toContain("Coding: 30 coding calls · Engram: 3 actions · Tokens: 3,000,000 tokens");
+    expect(last.getAttribute("aria-label")).toContain("Coding: 30 coding calls · Edith: 3 actions · Tokens: 3,000,000 tokens");
     expect(last.querySelectorAll(".ds-activity-band").map(band => band.getAttribute("data-level"))).toEqual(["4", "4", "4"]);
-    expect(grid.children[1].getAttribute("aria-label")).toContain("Coding: 0 coding calls · Engram: 2 actions · Tokens: 2,000,000 tokens");
+    expect(grid.children[1].getAttribute("aria-label")).toContain("Coding: 0 coding calls · Edith: 2 actions · Tokens: 2,000,000 tokens");
     expect(chart.querySelector("[data-rhythm=\"best\"]")!.textContent).toContain("Busiest coding day");
     last.focus(); const bands = last.querySelectorAll(".ds-activity-band");
     updateProfileCard(card, { ...withTokens, coding: { ...coding, total: 41, daily: [{ date: daily[2].date, count: 40 }, { date: daily[0].date, count: 1 }] } });

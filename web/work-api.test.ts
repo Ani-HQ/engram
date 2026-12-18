@@ -52,7 +52,7 @@ describe("runtime pairing form", () => {
   });
   test("the copyable command contains the host but no pairing credential or URL credentials", () => {
     expect(runtimePairCommand("https://engram.example/app#inbox")).toBe("npx -y @ani-hq/engram-mcp@latest approvals pair --host https://engram.example");
-    expect(() => runtimePairCommand("https://user:password@engram.example")).toThrow("Invalid Engram address");
-    expect(() => runtimePairCommand("javascript:alert(1)")).toThrow("Invalid Engram address");
+    expect(() => runtimePairCommand("https://user:password@engram.example")).toThrow("Invalid Edith address");
+    expect(() => runtimePairCommand("javascript:alert(1)")).toThrow("Invalid Edith address");
   });
 });

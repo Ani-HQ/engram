@@ -32,7 +32,7 @@ export function agentIdentitySection(connection, { owner, save, onSaved = () => 
 
   const reported = current && (current.reportedName || current.reportedLogo)
     ? h("p", { class: "detail-note" }, "The agent reported ", current.reportedName ? `the name “${current.reportedName}”` : "", current.reportedName && current.reportedLogo ? " and " : "", current.reportedLogo ? "a logo" : "", current.reportedAt ? ` on ${new Date(current.reportedAt).toLocaleDateString()}.` : ".")
-    : h("p", { class: "detail-note" }, "Custom agents can set their own name and logo with Engram’s set_identity tool. They show here as self-described.");
+    : h("p", { class: "detail-note" }, "Custom agents can set their own name and logo with Edith’s set_identity tool. They show here as self-described.");
 
   if (!owner) {
     renderPreview();
@@ -80,7 +80,7 @@ export function agentIdentitySection(connection, { owner, save, onSaved = () => 
     preview, reported,
     h("label", { class: "ds-field", for: `${id}-name` }, "Display name", nameInput),
     h("div", { class: "ds-toolbar" }, upload, file, removeLogo),
-    h("p", { class: "detail-note" }, "Square logos work best. JPG, PNG or WebP, up to 5 MB; Engram stores a small PNG."),
+    h("p", { class: "detail-note" }, "Square logos work best. JPG, PNG or WebP, up to 5 MB; Edith stores a small PNG."),
     h("label", { class: "agent-identity-lock", for: `${id}-lock` }, lock, h("span", {}, h("strong", {}, "Lock name and logo"), h("span", { id: `${id}-lock-note`, class: "detail-note" }, "The agent can no longer change them."))),
     feedback,
     h("div", { class: "ds-toolbar" }, saveButton, resetButton));

@@ -97,7 +97,7 @@ export function detectPushEnvironment(rawEnv) {
       isAndroid,
       standalone,
       reason:
-        "This browser does not expose Web Push notifications. Open Engram in Safari 16.4+, Chrome, Edge, or Firefox, or add it to your phone’s Home Screen.",
+        "This browser does not expose Web Push notifications. Open Edith in Safari 16.4+, Chrome, Edge, or Firefox, or add it to your phone’s Home Screen.",
     };
   }
   if (permission === "denied") {
@@ -272,9 +272,9 @@ export function pushNotificationsView({
       promptHost.append(
         banner({
           glyph: icon("bell", { size: 18 }),
-          title: "Add Engram to your Home Screen for push alerts",
+          title: "Add Edith to your Home Screen for push alerts",
           description:
-            "Tap Share in Safari → Add to Home Screen, then open Engram from the icon to enable lock-screen alerts.",
+            "Tap Share in Safari → Add to Home Screen, then open Edith from the icon to enable lock-screen alerts.",
           onDismiss: () => {
             promptDismissed = true;
             renderPrompt();
@@ -386,7 +386,7 @@ export function pushNotificationsView({
       if (!live()) return;
       if (choice?.outcome === "accepted") {
         feedback.replaceChildren(
-          notice("Engram app installed on your Home Screen."),
+          notice("Edith app installed on your Home Screen."),
         );
       }
     } finally {

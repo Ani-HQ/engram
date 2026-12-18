@@ -20,7 +20,7 @@ describe("OAuth sign-in presentation", () => {
     expect(html).toContain('<label for="oauth-email">Email address</label>');
     expect(html).toMatch(/<input id="oauth-email" type="email" name="email" autocomplete="email"[^>]* required/);
     expect(html).toContain('aria-labelledby="oauth-title"');
-    expect(html).toContain("Connect to Engram");
+    expect(html).toContain("Connect to Edith");
     expect(html).toContain("Your existing workspace permissions still apply.");
   });
 

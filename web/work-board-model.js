@@ -13,7 +13,7 @@ export function attentionStatus(item = {}) {
     acknowledged: item.decision === 'deny' ? 'Agent accepted denial' : 'Agent accepted approval · awaiting work update',
     started: 'Action started', completed: 'Action completed', denied: 'Request denied',
     expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent',
-    response_window_ended: 'Engram response window ended',
+    response_window_ended: 'Edith response window ended',
     superseded: 'Superseded by newer job context',
   };
   return labels[item.status] || 'Status unconfirmed';
@@ -30,7 +30,7 @@ export function attentionAvailability(item, { now = Date.now(), stale = false } 
   const expiry = Date.parse(item.expiresAt);
   if (Number.isFinite(expiry) && expiry <= now) return { available: false, reason: 'The native deadline has passed. Check status in the native agent.' };
   const responseWindow = Date.parse(item.responseWindowEndsAt);
-  if (Number.isFinite(responseWindow) && responseWindow <= now) return { available: false, reason: 'The Engram response window has ended. Check status in the native agent.' };
+  if (Number.isFinite(responseWindow) && responseWindow <= now) return { available: false, reason: 'The Edith response window has ended. Check status in the native agent.' };
   return { available: true, reason: 'Applies to this exact operation once.' };
 }
 

@@ -607,7 +607,7 @@ describe("public activity projection", () => {
     expect(html).toContain('id="public-showcase" data-slug="my-agents"');
     expect(html).toContain('data-profile-loading=""');
     expect(html).toContain('class="public-page" id="main"');
-    expect(html).toContain('aria-label="Engram home"');
+    expect(html).toContain('aria-label="Edith home"');
     expect(html).toContain('<noscript><section class="public-showcase-fallback">');
     expect(html).toContain("&lt;img src=x onerror=&quot;evil()&quot;&gt;</h1>");
     expect(html.slice(html.indexOf('<main'), html.indexOf('<noscript>'))).not.toContain("evil()");

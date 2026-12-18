@@ -186,7 +186,7 @@ export function agentUsageView({ api, isCurrent = () => true, fail = () => {} })
           glyph: icon("zap", { size: 20 }),
           title: "No connected agents yet",
           description:
-            "Open the Engram Mac menu bar app or connect an agent to see remaining Codex and Claude Code quota alongside daily token burn.",
+            "Open the Edith Mac menu bar app or connect an agent to see remaining Codex and Claude Code quota alongside daily token burn.",
         }),
       );
       return;

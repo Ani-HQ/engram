@@ -3,7 +3,7 @@
 const element = (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat(Infinity) });
 const skeleton = (shape = 'line') => element('span', { class: 'ds-skeleton', 'data-shape': shape });
 
-/** Kokonut UI's layered-ring Loader, adapted to local Engram tokens and assets. */
+/** Kokonut UI's layered-ring Loader, adapted to local Edith tokens and assets. */
 export function loadingIndicatorTree({ label = 'Loading activity', description = 'The latest public view is on its way.' } = {}) {
   return element('div', { class: 'ds-orbit-loader', role: 'status', 'aria-live': 'polite', 'aria-busy': 'true' },
     element('span', { class: 'ds-orbit-loader-mark', 'aria-hidden': 'true' },

@@ -5,7 +5,7 @@ const trial = { mode: "hosted", planId: "trial", status: "trial_expired", canWri
 const comp = { ...trial, planId: "complimentary", status: "complimentary", entitlementSource: "complimentary", canWrite: true, complimentary: { active: true, expiresAt: null } };
 
 test("non-expiring complimentary access does not present the old trial end or a checkout", () => {
-  expect(billingPresentation(comp)).toMatchObject({ title: "Engram Cloud", label: "Complimentary", complimentary: true, noExpiry: true, dateLabel: "Access ends", dateValue: null, showSubscribe: false });
+  expect(billingPresentation(comp)).toMatchObject({ title: "Edith Cloud", label: "Complimentary", complimentary: true, noExpiry: true, dateLabel: "Access ends", dateValue: null, showSubscribe: false });
   expect(billingPresentation(comp).description).toContain("No subscription is required");
   const expiresAt = "2026-12-01T00:00:00Z";
   expect(billingPresentation({ ...comp, complimentary: { active: true, expiresAt } })).toMatchObject({ noExpiry: false, dateValue: expiresAt, showSubscribe: false });
@@ -29,6 +29,6 @@ test("inactive or inconsistent grant metadata does not grant a complimentary dis
 
 test("expired trial, paid cancellation and self-hosted behavior stay distinct", () => {
   expect(billingPresentation(trial)).toMatchObject({ label: "Trial ended", noExpiry: false, dateValue: trial.trialEndsAt, showSubscribe: true });
-  expect(billingPresentation({ ...trial, planId: "cloud", status: "active", canWrite: true, cancelAtPeriodEnd: true, currentPeriodEndsAt: "2026-11-01T00:00:00Z" })).toMatchObject({ title: "Engram Cloud", label: "Active", dateLabel: "Access until", dateValue: "2026-11-01T00:00:00Z", showSubscribe: false });
+  expect(billingPresentation({ ...trial, planId: "cloud", status: "active", canWrite: true, cancelAtPeriodEnd: true, currentPeriodEndsAt: "2026-11-01T00:00:00Z" })).toMatchObject({ title: "Edith Cloud", label: "Active", dateLabel: "Access until", dateValue: "2026-11-01T00:00:00Z", showSubscribe: false });
   expect(billingPresentation({ mode: "self-hosted", planId: "self-hosted", status: "self-hosted", canWrite: true })).toMatchObject({ hosted: false, label: "Self-hosted", complimentary: false, showSubscribe: false });
 });

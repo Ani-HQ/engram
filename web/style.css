@@ -1,5 +1,5 @@
 @font-face { font-family: Inter; src: url('/vendor/InterVariable.woff2') format('woff2'); font-weight: 100 900; font-style: normal; font-display: swap; }
-:root { color-scheme: dark; font-family: var(--ds-font-sans); color: var(--ds-ink); background: var(--ds-surface); font-synthesis: none; -webkit-font-smoothing: antialiased; --muted: var(--ds-muted); --line: var(--ds-line); --soft: var(--ds-surface-soft); --radius-control: var(--ds-radius-control); --radius-card: var(--ds-radius-card); --radius-panel: var(--ds-radius-panel); --ease-out: var(--ds-ease-out); }
+:root { font-family: var(--ds-font-sans); color: var(--ds-ink); background: var(--ds-surface); font-synthesis: none; -webkit-font-smoothing: antialiased; --muted: var(--ds-muted); --line: var(--ds-line); --soft: var(--ds-surface-soft); --radius-control: var(--ds-radius-control); --radius-card: var(--ds-radius-card); --radius-panel: var(--ds-radius-panel); --ease-out: var(--ds-ease-out); }
 * { box-sizing: border-box; }
 body { margin: 0; font-size: 13px; line-height: 1.5; }
 button, input, select, textarea { font: inherit; color: inherit; }

@@ -1,8 +1,8 @@
 {
   "id": "/app",
-  "name": "Engram",
-  "short_name": "Engram",
-  "description": "Shared memory, remote approvals, and live handoffs across your agents.",
+  "name": "Edith",
+  "short_name": "Edith",
+  "description": "Command personal, coding, and chat agents with scoped memory, remote approvals, and live handoffs.",
   "start_url": "/app#inbox",
   "scope": "/",
   "display": "standalone",

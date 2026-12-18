@@ -70,7 +70,7 @@ export async function handleMailUnsubscribe(req: Request, db: postgres.Sql = sql
       return true;
     });
     if (req.headers.get("accept")?.includes("text/html")) return page(changed ? "unsubscribed" : "unavailable", changed ? 200 : 400);
-    return new Response(changed ? "You have unsubscribed from Engram onboarding emails. Sign-in and essential account emails are unchanged." : "This unsubscribe link is unavailable.", { status: changed ? 200 : 400, headers: SAFE_HEADERS });
+    return new Response(changed ? "You have unsubscribed from Edith onboarding emails. Sign-in and essential account emails are unchanged." : "This unsubscribe link is unavailable.", { status: changed ? 200 : 400, headers: SAFE_HEADERS });
   }
   const [row] = await db`SELECT id FROM mail_series_enrollments WHERE id = ${proof.id} AND unsubscribe_hash = ${proof.hash}`;
   if (!row) return page("unavailable", 400);

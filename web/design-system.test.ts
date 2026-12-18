@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { contributionBands, loadingState, logoList, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText } from './design-system.js';
+import { contributionBands, loadingState, logoList, observeLoadingMotion, profileAvatar, progressBar, setProgress, statusText, themeToggle } from './design-system.js';
 
 class Element {
   attrs: Record<string, string> = {};
   children: Element[] = [];
   text = '';
   hidden = false;
+  dataset: Record<string, string> = {};
   listeners: Record<string, Function[]> = {};
   style: Record<string, unknown> = { removeProperty(name: string) { delete this[name]; } };
   constructor(public tag: string) {}
@@ -20,7 +21,7 @@ class Element {
 const all = (node: Element): Element[] => [node, ...node.children.flatMap(all)];
 const hasClass = (node: Element, value: string) => node.attrs.class?.split(' ').includes(value);
 const original = globalThis.document;
-beforeEach(() => Object.assign(globalThis, { document: { createElement: (tag: string) => new Element(tag), createElementNS: (_: string, tag: string) => new Element(tag) } }));
+beforeEach(() => Object.assign(globalThis, { document: { documentElement: { dataset: {} }, createElement: (tag: string) => new Element(tag), createElementNS: (_: string, tag: string) => new Element(tag) } }));
 afterEach(() => Object.assign(globalThis, { document: original }));
 
 describe('borderless product lists', () => {
@@ -348,5 +349,28 @@ describe('liveSignal', () => {
     expect(quiet.attrs['data-active']).toBe('false');
     expect(hasClass(quiet, 'ds-live-signal--compact')).toBe(false);
     expect(quiet.textContent).toBe('Quiet');
+  });
+
+  test('themeToggle flips dark/light state, aria-pressed, and icon glyph', () => {
+    const doc = globalThis.document as unknown as { documentElement: { dataset: Record<string, string> } };
+    doc.documentElement.dataset.theme = 'dark';
+    const toggle = themeToggle({ label: 'Theme' }) as unknown as Element;
+    const icon = toggle.children[0];
+    expect(toggle.dataset.themeState).toBe('dark');
+    expect(toggle.attrs['aria-pressed']).toBe('false');
+    expect(toggle.attrs['aria-label']).toBe('Switch to light mode');
+    expect(icon.attrs['data-icon']).toBe('sun');
+
+    toggle.dispatch('click');
+    expect(doc.documentElement.dataset.theme).toBe('light');
+    expect(toggle.dataset.themeState).toBe('light');
+    expect(toggle.attrs['aria-pressed']).toBe('true');
+    expect(toggle.attrs['aria-label']).toBe('Switch to dark mode');
+    expect(icon.attrs['data-icon']).toBe('moon');
+    expect(toggle.children[1].textContent).toBe('Dark mode');
+
+    toggle.dispatch('click');
+    expect(doc.documentElement.dataset.theme).toBe('dark');
+    expect(icon.attrs['data-icon']).toBe('sun');
   });
 });

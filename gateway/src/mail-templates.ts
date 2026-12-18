@@ -49,50 +49,50 @@ function content(input: EmailTemplateInput): Content {
   const org = name(input.orgName, "your workspace");
   switch (input.template) {
     case "login": return {
-      subject: "Your Engram sign-in link", preheader: input.expiresAt ? "A one-time link to your workspace. Use it before the expiry shown below." : "A one-time link to your workspace. It expires in 24 hours.", eyebrow: "SIGN IN", title: "Pick up the thread.",
-      paragraphs: ["Use this one-time link to sign in to Engram with the email address you just entered."],
-      cta: "Sign in to Engram", url: link(input.url), note: expiry(input.expiresAt, "This sign-in link expires in 24 hours and can be used once."),
+      subject: "Your Edith sign-in link", preheader: input.expiresAt ? "A one-time link to your workspace. Use it before the expiry shown below." : "A one-time link to your workspace. It expires in 24 hours.", eyebrow: "SIGN IN", title: "Pick up the thread.",
+      paragraphs: ["Use this one-time link to sign in to Edith with the email address you just entered."],
+      cta: "Sign in to Edith", url: link(input.url), note: expiry(input.expiresAt, "This sign-in link expires in 24 hours and can be used once."),
     };
     case "verify-signup": return {
-      subject: "Verify your email for Engram", preheader: "Confirm this address to continue setting up your shared drive for agent context.", eyebrow: "VERIFY YOUR EMAIL", title: "A quick email check.",
-      paragraphs: ["Confirm this email address to continue to Engram. Your agents will have a shared place for useful context, decisions, and memory pages.", "You can choose a workspace name and connect your first agent after signing in."],
+      subject: "Verify your email for Edith", preheader: "Confirm this address to continue setting up your shared drive for agent context.", eyebrow: "VERIFY YOUR EMAIL", title: "A quick email check.",
+      paragraphs: ["Confirm this email address to continue to Edith. Your agents will have a shared place for useful context, decisions, and memory pages.", "You can choose a workspace name and connect your first agent after signing in."],
       cta: "Verify my email", url: link(input.url), note: input.expiresAt ? `${expiry(input.expiresAt, "")} An invitation can expire or be revoked sooner.` : "Use this link within 24 hours, or before your invitation expires if sooner. It can be used once.",
     };
     case "team-invite": return {
-      subject: `You're invited to ${org} on Engram`, preheader: "Join the workspace to share useful context with the people and agents working there.", eyebrow: "WORKSPACE INVITATION", title: "A shared place to work.",
-      paragraphs: [`${name(input.invitedBy, "A workspace owner")} invited you to join ${org} on Engram.`, "People authorized in this workspace can access its shared memory and activity. Accept only if you recognize the invitation."],
+      subject: `You're invited to ${org} on Edith`, preheader: "Join the workspace to share useful context with the people and agents working there.", eyebrow: "WORKSPACE INVITATION", title: "A shared place to work.",
+      paragraphs: [`${name(input.invitedBy, "A workspace owner")} invited you to join ${org} on Edith.`, "People authorized in this workspace can access its shared memory and activity. Accept only if you recognize the invitation."],
       cta: "Join the workspace", url: link(input.url), note: expiry(input.expiresAt, "This invitation expires in 7 days and can be used once."),
     };
     case "agent-authorize": {
       const minutes = input.expiresInMinutes ?? 15;
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error("Agent sign-in expiry must be a positive number of minutes.");
       return {
-        subject: "Continue your agent sign-in to Engram", preheader: "Finish the connection you started. Only continue if you recognize this request.", eyebrow: "AGENT CONNECTION", title: "Give your agent a way in.",
-        paragraphs: [`Use this link to finish the Engram sign-in you started for ${name(input.clientName, "your agent")}.`, "Only continue if you started this connection. This link can complete the agent authorization request; keep it private."],
+        subject: "Continue your agent sign-in to Edith", preheader: "Finish the connection you started. Only continue if you recognize this request.", eyebrow: "AGENT CONNECTION", title: "Give your agent a way in.",
+        paragraphs: [`Use this link to finish the Edith sign-in you started for ${name(input.clientName, "your agent")}.`, "Only continue if you started this connection. This link can complete the agent authorization request; keep it private."],
         cta: "Continue agent sign-in", url: link(input.url), note: expiry(input.expiresAt, `This connection request expires in ${minutes} minutes. If it has expired, restart the connection in your agent.`),
       };
     }
     case "welcome": return {
-      subject: "Welcome to Engram. Keep the useful bits.", preheader: "Your shared drive for agent context starts with one workspace and one connected agent.", eyebrow: "WELCOME TO ENGRAM", title: "Good context deserves a home.",
+      subject: "Welcome to Edith. Keep the useful bits.", preheader: "Your shared drive for agent context starts with one workspace and one connected agent.", eyebrow: "WELCOME TO ENGRAM", title: "Good context deserves a home.",
       paragraphs: [`Welcome to ${org}. You've got a shared drive for agent context: a home for useful decisions, preferences, and memory pages.`, "Start with one thing you want your next task to know. A project constraint, a naming choice, or a preference you keep repeating is plenty.", "No big migration or perfect filing system to invent. Just one useful thing, saved on purpose, ready to ask for again."],
       steps: ["Connect your usual agent.", "Save one decision worth keeping.", "Recall it when you pick up the next task."],
       cta: "Open your workspace", url: link(input.appUrl), unsubscribeUrl: link(input.unsubscribeUrl), note: "Open Get started in your workspace whenever you want a hand. You can name the workspace there, too.",
     };
     case "connect-agent": return {
       subject: "One agent is a good place to start", preheader: "Choose the tool you already use. Check the connection from the agent before saving memory.", eyebrow: "GETTING STARTED / CONNECT", title: "Start with your usual agent.",
-      paragraphs: ["You don't need to connect every tool at once. Pick the agent you already work with and give it a path to your Engram workspace.", "Open Get started and choose your agent. The guide gives you the endpoint, setup command, or connector instructions that fit the tool you picked.", "Once the connection works, that agent can help you keep useful context close to the work. You can add the others later, without doing all the setup in one sitting."],
+      paragraphs: ["You don't need to connect every tool at once. Pick the agent you already work with and give it a path to your Edith workspace.", "Open Get started and choose your agent. The guide gives you the endpoint, setup command, or connector instructions that fit the tool you picked.", "Once the connection works, that agent can help you keep useful context close to the work. You can add the others later, without doing all the setup in one sitting."],
       steps: ["Choose your agent in Get started.", "Follow its setup instructions and choose the access it needs.", "Ask the agent to check the connection."],
       cta: "Set up your agent", url: link(input.appUrl), unsubscribeUrl: link(input.unsubscribeUrl), note: "Your setup guide helps you check the connection as you go. If anything gets stuck, reply and tell us which agent you're using.",
     };
     case "first-memory": return {
       subject: "Save one decision. Ask for it again.", preheader: "A small, useful memory is a better first test than a whole conversation.", eyebrow: "GETTING STARTED / REMEMBER", title: "Give the next task a head start.",
-      paragraphs: ["Choose one real decision or preference from the work you're doing. Ask your agent to save it to Engram, then ask for it again.", "A project constraint, an agreed naming convention, or a preference you want to keep across sessions makes a good first memory. A short, specific note is easier to recognize than a whole conversation.", "When you start the next task, try asking for that context before explaining it all over again. Check the source your agent returns so you can see what it found."],
+      paragraphs: ["Choose one real decision or preference from the work you're doing. Ask your agent to save it to Edith, then ask for it again.", "A project constraint, an agreed naming convention, or a preference you want to keep across sessions makes a good first memory. A short, specific note is easier to recognize than a whole conversation.", "When you start the next task, try asking for that context before explaining it all over again. Check the source your agent returns so you can see what it found."],
       steps: ["Choose the context you want to remember.", "Ask your connected agent to save it.", "Recall it and check the returned source."],
       cta: "Open your workspace", url: link(input.appUrl), unsubscribeUrl: link(input.unsubscribeUrl), note: "Need a hand? Open Get started in the app for the save-and-recall walkthrough.",
     };
     case "second-agent": return {
       subject: "Let another agent pick up the thread", preheader: "Connect a second agent to the same workspace and test it with context you chose to share.", eyebrow: "GETTING STARTED / SHARE CONTEXT", title: "New agent. Less catching up.",
-      paragraphs: ["Once you've saved one useful decision in Engram, try asking another connected agent for it. It's a small way to put the shared-drive idea to work.", "Connect the other agent to the same workspace and ask for something specific: the constraint you agreed on, a project preference, or the decision behind your next step.", "Check what it returns and the source it used. You get to choose which context is worth carrying forward; there's no need to move everything at once."],
+      paragraphs: ["Once you've saved one useful decision in Edith, try asking another connected agent for it. It's a small way to put the shared-drive idea to work.", "Connect the other agent to the same workspace and ask for something specific: the constraint you agreed on, a project preference, or the decision behind your next step.", "Check what it returns and the source it used. You get to choose which context is worth carrying forward; there's no need to move everything at once."],
       steps: ["Save one useful decision if you haven't yet.", "Connect another agent to the same workspace.", "Ask it to recall that decision and show the source."],
       cta: "Connect another agent", url: link(input.appUrl), unsubscribeUrl: link(input.unsubscribeUrl), note: "Personal and team workspaces are separate. In a team workspace, authorized people can read its shared memory, so choose where you save.",
     };
@@ -104,10 +104,10 @@ export function renderEmail(input: EmailTemplateInput): RenderedEmail {
   if (!message) throw new Error("Unknown email template.");
   const onboarding = Boolean(message.unsubscribeUrl);
   const footer = onboarding
-    ? "You're receiving a few getting-started tips because you created an Engram workspace. You can stop these tips below; essential account emails are separate."
+    ? "You're receiving a few getting-started tips because you created an Edith workspace. You can stop these tips below; essential account emails are separate."
     : "If you didn't request this, you can ignore this email. This private link is intended for this inbox only; do not forward it.";
-  const text = [message.title, "", ...message.paragraphs.flatMap(paragraph => [paragraph, ""]), ...(message.steps ? message.steps.map((step, index) => `${index + 1}. ${step}`) : []), ...(message.steps ? [""] : []), `${message.cta}:`, message.url, "", message.note || "", "", "— Engram", "Questions? Reply to this email or contact ani@odstdio.com.", "", footer,
-    ...(message.unsubscribeUrl ? ["", `Stop getting-started emails: ${message.unsubscribeUrl}`] : []), "", "Engram · Outcome Driven Holdings LLC"].join("\n");
+  const text = [message.title, "", ...message.paragraphs.flatMap(paragraph => [paragraph, ""]), ...(message.steps ? message.steps.map((step, index) => `${index + 1}. ${step}`) : []), ...(message.steps ? [""] : []), `${message.cta}:`, message.url, "", message.note || "", "", "— Edith", "Questions? Reply to this email or contact ani@odstdio.com.", "", footer,
+    ...(message.unsubscribeUrl ? ["", `Stop getting-started emails: ${message.unsubscribeUrl}`] : []), "", "Edith · Outcome Driven Holdings LLC"].join("\n");
   const paragraph = (value: string) => `<p style="margin:0 0 18px;color:${ds.ink};font-family:${escape(ds.font)};font-size:${ds.bodySize}px;line-height:1.75;">${escape(value)}</p>`;
   const steps = message.steps ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0 24px;border-collapse:collapse;">${message.steps.map((step, index) => `<tr><td width="30" valign="top" style="padding:0 10px 12px 0;color:${ds.ink};font-family:${ds.mono};font-size:13px;line-height:1.8;">${index + 1}.</td><td valign="top" style="padding:0 0 12px;color:${ds.ink};font-family:${ds.font};font-size:15px;line-height:1.7;">${escape(step)}</td></tr>`).join("")}</table>` : "";
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${escape(message.subject)}</title></head><body style="margin:0;padding:0;background-color:${ds.paper};color:${ds.ink};font-family:${ds.font};-webkit-text-size-adjust:100%;">
@@ -120,11 +120,11 @@ export function renderEmail(input: EmailTemplateInput): RenderedEmail {
 ${message.paragraphs.map(paragraph).join("")}${steps}
 <table role="presentation" cellpadding="0" cellspacing="0" style="margin:${ds.actionGap}px 0;border-collapse:separate;"><tr><td align="center" bgcolor="${ds.accent}" style="border-radius:${ds.controlRadius}px;background-color:${ds.accent};mso-padding-alt:12px 18px;"><a href="${escape(message.url)}" style="display:inline-block;padding:12px 18px;border:1px solid ${ds.accent};border-radius:${ds.controlRadius}px;color:${ds.accentInk};background-color:${ds.accent};font-family:${ds.font};font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;">${escape(message.cta)}</a></td></tr></table>
 ${message.note ? `<p style="margin:0;padding:16px;background-color:${ds.paper};border:1px solid ${ds.line};border-radius:${ds.controlRadius}px;font-family:${ds.font};font-size:13px;line-height:1.75;color:${ds.muted};">${escape(message.note)}</p>` : ""}
-<p style="margin:24px 0 0;font-family:${ds.font};font-size:14px;line-height:1.8;color:${ds.ink};">A little less catching up.<br>— Engram</p>
+<p style="margin:24px 0 0;font-family:${ds.font};font-size:14px;line-height:1.8;color:${ds.ink};">A little less catching up.<br>— Edith</p>
 </td></tr><tr><td style="padding:24px 2px 0;color:${ds.muted};font-family:${ds.font};font-size:12px;line-height:1.8;">
 <p style="margin:0 0 12px;">Questions? Reply to this email or contact ani@odstdio.com.</p><p style="margin:0 0 12px;">${escape(footer)}</p>
 ${message.unsubscribeUrl ? `<p style="margin:0 0 12px;"><a href="${escape(message.unsubscribeUrl)}" style="color:${ds.ink};text-decoration:underline;">Stop getting-started emails</a></p>` : ""}
-<p style="margin:0;">Engram · Outcome Driven Holdings LLC</p>
+<p style="margin:0;">Edith · Outcome Driven Holdings LLC</p>
 </td></tr></table></td></tr></table></body></html>`;
   return { subject: message.subject, preheader: message.preheader, text, html };
 }

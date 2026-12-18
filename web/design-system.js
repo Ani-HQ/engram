@@ -882,6 +882,7 @@ export function commandPalette(groups = [], { placeholder = 'Type a command or s
     if (event.key === 'ArrowDown') { event.preventDefault(); select(active + 1); }
     else if (event.key === 'ArrowUp') { event.preventDefault(); select(active - 1); }
     else if (event.key === 'Enter') { event.preventDefault(); run(options[active]); }
+    else if (event.key === 'Escape') { event.preventDefault(); close(); }
   });
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
   function open() { if (!dialog.isConnected) document.body.append(dialog); input.value = ''; renderList(); if (!dialog.open) dialog.showModal(); input.focus(); }
@@ -1133,4 +1134,54 @@ export function policyTogglePreview({
   }
 
   return panel;
+}
+
+/** Accessible Light / Dark theme switcher button backed by window.__edithTheme. */
+export function themeToggle({ className = '', label = '' } = {}) {
+  const api = typeof window !== 'undefined' ? window.__edithTheme : null;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('class', ['ds-theme-toggle', className].filter(Boolean).join(' '));
+  button.dataset.themeToggle = 'true';
+  button.dataset.themeManaged = 'true';
+
+  const glyph = document.createElement('span');
+  glyph.setAttribute('class', 'ds-icon');
+  glyph.setAttribute('aria-hidden', 'true');
+  button.append(glyph);
+
+  let textNode = null;
+  if (label) {
+    textNode = document.createElement('span');
+    textNode.textContent = label;
+    button.append(textNode);
+  }
+
+  const sync = () => {
+    const resolved = api ? api.getResolved() : (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+    const pref = api ? api.getPreference() : resolved;
+    const next = resolved === 'dark' ? 'light' : 'dark';
+    const copy = next === 'light' ? 'Switch to light mode' : 'Switch to dark mode';
+    button.setAttribute('aria-label', copy);
+    button.setAttribute('title', copy + (pref === 'system' ? ' (currently following system)' : ''));
+    button.setAttribute('aria-pressed', String(resolved === 'light'));
+    button.dataset.themeState = resolved;
+    glyph.setAttribute('data-icon', resolved === 'dark' ? 'sun' : 'moon');
+    if (textNode) textNode.textContent = resolved === 'dark' ? 'Light mode' : 'Dark mode';
+  };
+
+  sync();
+  button.addEventListener('click', () => {
+    if (api) {
+      api.toggle();
+    } else {
+      const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+      document.documentElement.dataset.theme = next;
+    }
+    sync();
+  });
+  if (api && typeof api.subscribe === 'function') {
+    api.subscribe(sync);
+  }
+  return button;
 }

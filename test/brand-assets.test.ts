@@ -69,7 +69,7 @@ describe("client-facing brand assets", () => {
       expect(html).toContain('href="/site.webmanifest"');
     }
     const manifest = JSON.parse(read("site.webmanifest").toString());
-    expect(manifest.name).toBe("Engram");
+    expect(manifest.name).toBe("Edith");
     expect(manifest.start_url).toBe("/app#inbox");
     expect(manifest.icons).toHaveLength(4);
     expect(manifest.icons.some((icon: any) => icon.purpose === "maskable")).toBe(true);

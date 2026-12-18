@@ -37,7 +37,7 @@ const unitCount = (value, metric = "actions", format = "exact") => `${metric ===
 function rhythmFacts(daily, metric = "actions", bestDaily = daily) {
   const { current, longest } = activityRhythm(daily);
   const { best } = activityRhythm(bestDaily);
-  const bestLabel = { coding: "Busiest coding day", actions: "Busiest Engram day", tokens: "Busiest token day" }[metric];
+  const bestLabel = { coding: "Busiest coding day", actions: "Busiest Edith day", tokens: "Busiest token day" }[metric];
   return [
     ["current", "flame", "Activity streak", dayCount(current), current > 0],
     ["longest", "zap", "Longest streak", dayCount(longest), false],
@@ -54,12 +54,12 @@ function updateRhythm(section, daily, metric = "actions", bestDaily = daily) {
   }
 }
 const categories = { code: ["Code"], files: ["Files"], email: ["Email"], calendar: ["Calendar"], cloud: ["Cloud"], browser: ["Browser"], data: ["Data"], memory: ["Memory"], tasks: ["Tasks"], other: ["Other tools"] };
-const categoryScope = "Coding comes from local session logs. Engram includes received tool calls and agent reports. These sources can overlap and are not added together.";
+const categoryScope = "Coding comes from local session logs. Edith includes received tool calls and agent reports. These sources can overlap and are not added together.";
 const categoryShare = value => value > 0 && value < 1 ? "<1%" : `${Math.round(value)}%`;
 
 // Square-root scaling keeps ordinary days visible next to one very busy day.
 const cellLevel = (count, maximum) => count > 0 ? Math.min(4, Math.max(1, Math.ceil(Math.sqrt(count / maximum) * 4))) : 0;
-const seriesName = { coding: "Coding", actions: "Engram", tokens: "Tokens" };
+const seriesName = { coding: "Coding", actions: "Edith", tokens: "Tokens" };
 const bandSeries = { coding: "coding", actions: "engram", tokens: "tokens" };
 const valueOf = (day, key) => day.values ? day.values[key] : key === "actions" ? count(day.count) : null;
 const seriesCount = (value, key, format = "exact") => value === null ? `${seriesName[key]} not reported` : `${seriesName[key]}: ${unitCount(value, key, format)}`;
@@ -150,7 +150,7 @@ function updateProfilePhoto(card, profile) {
   } else slot.children[0].setAttribute("aria-label", label);
 }
 const eventTiming = data => ({ now: Date.parse(data.live?.checkedAt) || Date.now(), freshness: Math.max(0, Number(data.live?.freshnessSeconds) || 900) * 1000 });
-const eventEvidence = event => event.evidence === "observed" ? "Observed by Engram" : "Agent-reported activity; external work is not independently verified.";
+const eventEvidence = event => event.evidence === "observed" ? "Observed by Edith" : "Agent-reported activity; external work is not independently verified.";
 // Older snapshots may still contain the former omission notices during a
 // rollout. Missing public context stays absent rather than becoming a notice.
 const eventContext = event => typeof event.description === "string" && !/\b(?:private|redacted|withheld)\b|\bnot shared\b|\bleft out\b/i.test(event.description) ? event.description : "";
@@ -189,7 +189,7 @@ function publicEvent(event) {
     h("div", { class: "public-event-content" },
       h("div", { class: "public-event-heading" }, h("h3", {}, statusText(event.action || "Agent activity")), statusLabel(label, { tone })),
       eventContext(event) && h("p", { class: "ds-hint" }, eventContext(event)),
-      h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Engram" : "Agent-reported"), event.summarySource === "jev" && h("span", {}, "Jev summary"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
+      h("div", { class: "public-event-meta" }, h("span", {}, event.agent?.label || "Other agent"), h("span", {}, event.evidence === "observed" ? "Observed by Edith" : "Agent-reported"), event.summarySource === "jev" && h("span", {}, "Jev summary"), h("span", { class: "public-event-service", title: `Service: ${service.label}` }, service.label),
         h("time", { datetime: event.updatedAt, title: exactTime(event.updatedAt), "data-public-time": event.updatedAt }, relativeTime(event.updatedAt)))));
 }
 function streamEvents(activity) {
@@ -213,7 +213,7 @@ function updateActivityStream(section, activity, timing = { now: Date.now(), fre
   section.dataset.enabled = String(enabled);
   const state = section.querySelector(".public-stream-state");
   state.hidden = enabled && events.length > 0;
-  const stateText = !enabled ? "Activity streaming is off for this profile. Aggregate counts remain visible." : "A quiet moment. New activity will appear when an agent reports work or uses Engram.";
+  const stateText = !enabled ? "Activity streaming is off for this profile. Aggregate counts remain visible." : "A quiet moment. New activity will appear when an agent reports work or uses Edith.";
   if (state.textContent !== stateText) state.textContent = stateText;
   const rows = new Map([...section.querySelectorAll("[data-public-event]")].map(row => [row.dataset.publicEvent, row]));
   for (const group of ["running", "recent"]) {
@@ -410,7 +410,7 @@ export function tokenSummary(data, headingTag = "h3") {
         h("p", { class: "profile-token-coverage ds-hint", hidden: true }),
         h("p", { class: "profile-empty-note profile-token-agents-empty", hidden: true }, "No per-agent counts yet."))),
     h("p", { class: "profile-token-freshness ds-hint" }),
-    h("p", { class: "profile-token-note" }, "Token counts come from agents’ local session logs or account usage exports, sent by the Engram connector."));
+    h("p", { class: "profile-token-note" }, "Token counts come from agents’ local session logs or account usage exports, sent by the Edith connector."));
   updateTokens(section, data, { animate: false });
   return section;
 }
@@ -450,7 +450,7 @@ function updateTokens(section, data, { animate = true } = {}) {
   } else {
     const received = tokens.updatedAt ? `Last token increase: ${exactTime(tokens.updatedAt)}.` : "No token counts received yet.";
     setText(section.querySelector(".profile-token-freshness"), `${received} Counts reflect reports received, not live usage. ${Number.isFinite(tokens.lastTwoHours) ? "" : "The two-hour count appears once a full window is available."}`.trim());
-    setText(section.querySelector(".profile-token-note"), "Token counts come from agents’ local session logs or account usage exports, sent by the Engram connector.");
+    setText(section.querySelector(".profile-token-note"), "Token counts come from agents’ local session logs or account usage exports, sent by the Edith connector.");
   }
   const parts = tokenParts.map(([key, label]) => [key, label, count(tokens[key])]);
   const total = parts.reduce((sum, [, , value]) => sum + value, 0);
@@ -549,10 +549,10 @@ function categorySummary(tools, headingTag, coding) {
   const section = h("section", { class: "profile-category-summary", "aria-label": "Tool activity" },
     h("div", { class: "profile-section-heading" }, h(headingTag, { tabindex: "-1" }, "Tool activity"), h("span", {}, "All time")),
     h("div", { class: "profile-tool-groups" }, codingActivity(coding, subgroupTag),
-    h("section", { class: "profile-engram ds-activity-group", "aria-label": "Engram tool activity" },
+    h("section", { class: "profile-engram ds-activity-group", "aria-label": "Edith tool activity" },
       h("div", { class: "ds-activity-group-head" },
-        h("div", {}, h(subgroupTag, { class: "ds-activity-key", "data-series": "engram" }, "Engram"), h("span", { class: "ds-activity-group-source" }, "Tool calls and agent reports")),
-        h("strong", { class: "ds-activity-group-count" }, h("span", { "data-engram-count": true }), h("span", { class: "ds-sr-only" }, " Engram actions"))),
+        h("div", {}, h(subgroupTag, { class: "ds-activity-key", "data-series": "engram" }, "Edith"), h("span", { class: "ds-activity-group-source" }, "Tool calls and agent reports")),
+        h("strong", { class: "ds-activity-group-count" }, h("span", { "data-engram-count": true }), h("span", { class: "ds-sr-only" }, " Edith actions"))),
       h("div", { class: "profile-category-list" }))),
     h("p", { class: "profile-category-note ds-hint" }, categoryScope));
   updateCategories(section, tools);
@@ -563,9 +563,9 @@ function updateCategories(section, tools) {
   const total = ordered.reduce((sum, tool) => sum + tool.count, 0);
   setText(section.querySelector("[data-engram-count]"), number(total));
   const top = ordered.slice(0, 3), remaining = ordered.slice(3).reduce((sum, tool) => sum + tool.count, 0);
-  const rows = top.map(tool => ({ label: (categories[tool.category] || categories.other)[0], value: number(tool.count), note: `${categoryShare(tool.count / total * 100)} of Engram actions` }));
-  if (remaining) rows.push({ label: "Other categories", value: number(remaining), note: `${categoryShare(remaining / total * 100)} of Engram actions` });
-  section.querySelector(".profile-category-list").replaceChildren(...(rows.length ? [evidenceList(rows, { label: "Recorded Engram tool actions" })] : [h("p", { class: "profile-empty-note" }, "No recorded tool actions yet.")]));
+  const rows = top.map(tool => ({ label: (categories[tool.category] || categories.other)[0], value: number(tool.count), note: `${categoryShare(tool.count / total * 100)} of Edith actions` }));
+  if (remaining) rows.push({ label: "Other categories", value: number(remaining), note: `${categoryShare(remaining / total * 100)} of Edith actions` });
+  section.querySelector(".profile-category-list").replaceChildren(...(rows.length ? [evidenceList(rows, { label: "Recorded Edith tool actions" })] : [h("p", { class: "profile-empty-note" }, "No recorded tool actions yet.")]));
 }
 // Products only: agent names are private, so each product shows how many agents use it.
 function agentRoster(agents, headingTag) {
@@ -760,7 +760,7 @@ function profileTools(tools = [], headingTag = "h2") {
 export function liveActivity(live = {}, { headingTag = "h3" } = {}) {
   const stale = Number(live.staleActions || 0);
   return h("section", { class: "profile-live", "aria-label": "Live agent activity" },
-    h("div", { class: "live-metrics" }, [["workingAgents", "Working now", "Agents with a fresh running action"], ["recentlyActiveAgents", "Recently active", "Agents that reported or used Engram in the last 15 minutes"]].map(([key, label, title]) => h("div", { title }, h("strong", { "data-public-live": key }, number(live[key])), h("span", {}, label)))),
+    h("div", { class: "live-metrics" }, [["workingAgents", "Working now", "Agents with a fresh running action"], ["recentlyActiveAgents", "Recently active", "Agents that reported or used Edith in the last 15 minutes"]].map(([key, label, title]) => h("div", { title }, h("strong", { "data-public-live": key }, number(live[key])), h("span", {}, label)))),
     h("p", { class: "live-explanation" }, "Signals received in the last 15 minutes."),
     h("p", { class: "live-stale", hidden: !stale }, staleText(stale)));
 }

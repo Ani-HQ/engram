@@ -22,7 +22,7 @@ export function onboardingGuide({ data, agentId = "", mcp, checking, error, poli
     connect: "Give your agents a shared place to save decisions and pick them up in another session.",
     remember: "Ask a connected agent to save one useful decision or preference from your current work.",
     recall: "Ask your agent to bring back the decision or preference you saved. You can also try another connected agent.",
-    done: "Engram has received successful connection, save and recall calls in this workspace.",
+    done: "Edith has received successful connection, save and recall calls in this workspace.",
   };
   const disclosure = (key, label, content, open = false) => h("details", {
     class: "setup-secondary", open: disclosures[key] ?? open,
@@ -42,12 +42,12 @@ export function onboardingGuide({ data, agentId = "", mcp, checking, error, poli
     }
     if (!connection.command) content.append(h("div", { class: "setup-connection ds-stack" },
       h("p", { class: "ds-hint" }, connection.oauth
-        ? `In ${connection.label}, add a custom MCP connector with this endpoint, then sign in to your Engram workspace.`
+        ? `In ${connection.label}, add a custom MCP connector with this endpoint, then sign in to your Edith workspace.`
         : `In ${connection.label}, add this endpoint in its MCP connection settings. Create an access key if it asks for a bearer token.`),
       h("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "MCP endpoint. Scroll horizontally to read." }, connection.endpoint),
       h("div", { class: "ds-row setup-actions" }, copyControl("Copy endpoint", connection.endpoint, { "data-setup-focus": "endpoint" }),
         !connection.oauth && button("Create an access key", () => onCreateKey(agentId), { "data-setup-focus": "create-key" })),
-      connection.oauth && h("p", { class: "ds-hint" }, "Connector sign-in requires OAuth to be enabled on this Engram installation.")));
+      connection.oauth && h("p", { class: "ds-hint" }, "Connector sign-in requires OAuth to be enabled on this Edith installation.")));
     const workflow = memorySetupGuide({ harness: connection.harness || connection.id, kind: connection.oauth ? "oauth" : "token" }, {
       endpoint: connection.endpoint, open: Boolean(connection.command),
       copyControl: (value, label) => copyControl(label, value, { "data-setup-focus": "command" }),
@@ -66,7 +66,7 @@ export function onboardingGuide({ data, agentId = "", mcp, checking, error, poli
     if (connection.command) content.append(workflow);
     content.append(h("div", { class: "setup-prompt ds-stack" },
       h("h3", {}, "Check the connection from your agent"),
-      h("p", { class: "ds-hint" }, "After connecting, send this prompt to your agent. Engram checks for a successful tool call; a saved key or sign-in alone does not confirm contact."),
+      h("p", { class: "ds-hint" }, "After connecting, send this prompt to your agent. Edith checks for a successful tool call; a saved key or sign-in alone does not confirm contact."),
       copyControl("Copy connection check", connectionCheckPrompt, { class: progress.step === "connect" ? "primary" : "", "data-setup-focus": "connection-prompt" })));
     if (!connection.command) content.append(workflow);
     return content;

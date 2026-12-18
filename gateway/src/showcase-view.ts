@@ -85,7 +85,7 @@ export interface PublicCoding {
 }
 
 // Token counts come from session logs or account usage exports via the connector.
-// Engram does not observe them. When the owner hides them, every number is 0.
+// Edith does not observe them. When the owner hides them, every number is 0.
 export interface PublicTokens {
   enabled: boolean;
   total: number;
@@ -367,8 +367,8 @@ export function renderShowcasePage(activity: PublicActivity, origin: string): st
   const actions = activity.stats.totalActions.toLocaleString("en-US");
   // Token totals are agent-reported, so the description names their source.
   const description = profile.bio || (tokens
-    ? `${compactNumber(tokens)} reported agent tokens and ${actions} agent actions, connected through Engram.`
-    : `${actions} agent actions, connected through Engram.`);
+    ? `${compactNumber(tokens)} reported agent tokens and ${actions} agent actions, connected through Edith.`
+    : `${actions} agent actions, connected through Edith.`);
   const summary = [...(tokens ? [`${compactNumber(tokens)} tokens`] : []), `${actions} actions`, `${activity.stats.activeAgents.toLocaleString("en-US")} agents`].join(" · ");
   const escape = escapeShowcaseHtml;
   return `<!doctype html>
@@ -380,12 +380,12 @@ export function renderShowcasePage(activity: PublicActivity, origin: string): st
 <meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${escape(title)}">
 <meta name="twitter:description" content="${escape(description)}"><meta name="twitter:image" content="${escape(urls.card!)}">
-<link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"><script type="module" src="/showcase.js"></script>
-</head><body><div id="public-showcase" data-slug="${escape(profile.slug)}"><a class="ds-button ds-skip-link" href="#main">Skip to content</a><header class="public-header"><a class="wordmark" href="/" aria-label="Engram home"><img class="brand-mark" src="/brand/engram-mark.svg" width="32" height="32" alt="">engram</a><a class="ds-button public-header-cta" href="/">Make your own</a></header><main class="public-page" id="main" tabindex="-1">${loadingTreeHtml(profileLoadingTree())}<noscript><section class="public-showcase-fallback"><p>engram</p><h1>${escape(profile.displayName || profile.slug)}</h1><p>${escape(description)}</p><p>${escape(summary)}</p></section></noscript></main></div></body></html>`;
+<script src="/theme.js"></script><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"><script type="module" src="/showcase.js"></script>
+</head><body><div id="public-showcase" data-slug="${escape(profile.slug)}"><a class="ds-button ds-skip-link" href="#main">Skip to content</a><header class="public-header"><a class="wordmark" href="/" aria-label="Edith home"><img class="brand-mark" src="/brand/engram-mark.svg" width="32" height="32" alt="">edith</a><a class="ds-button public-header-cta" href="/">Make your own</a></header><main class="public-page" id="main" tabindex="-1">${loadingTreeHtml(profileLoadingTree())}<noscript><section class="public-showcase-fallback"><p>edith</p><h1>${escape(profile.displayName || profile.slug)}</h1><p>${escape(description)}</p><p>${escape(summary)}</p></section></noscript></main></div></body></html>`;
 }
 
 export function renderUnavailableShowcasePage(): string {
-  return `<!doctype html><html lang="en" data-design-system="signal"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Profile unavailable · engram</title><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"></head><body><main class="public-unavailable"><a class="wordmark" href="/">engram</a><h1>Nothing public here yet.</h1><p>This profile is unavailable or has moved.</p><a class="button-link" href="/">Back to engram</a></main></body></html>`;
+  return `<!doctype html><html lang="en" data-design-system="signal"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Profile unavailable · Edith</title><script src="/theme.js"></script><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/showcase.css"><link rel="stylesheet" href="/app-theme.css"></head><body><main class="public-unavailable"><a class="wordmark" href="/">edith</a><h1>Nothing public here yet.</h1><p>This profile is unavailable or has moved.</p><a class="button-link" href="/">Back to Edith</a></main></body></html>`;
 }
 
 // Mirrors activityRhythm() in web/profile.js: UTC days, and a streak that ended
@@ -531,7 +531,7 @@ export function renderShowcaseCard(activity: PublicActivity, options: { origin?:
 <rect width="1200" height="630" fill="${paper}"/><rect width="1200" height="630" fill="url(#dots)" mask="url(#dotmask)"/><rect width="1200" height="630" fill="url(#glow)"/>
 <g font-family="${CARD_FONT}" fill="${ink}">
 <g transform="translate(64 50)"><rect width="40" height="40" rx="10" fill="#171717" stroke="${line}"/><path d="M7.5 20.6h5.6l3.8-10.6 6.2 20 3.8-9.4h5.6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
-<text x="116" y="79" font-size="25" font-weight="600" letter-spacing="-0.3">engram</text>
+<text x="116" y="79" font-size="25" font-weight="600">edith</text>
 ${host ? `<text x="1136" y="77" font-size="18" fill="${muted}" text-anchor="end">${escape(address)}</text>` : ""}
 ${photo ? `<image href="${photo}" x="64" y="160" width="76" height="76" clip-path="url(#avatar)" preserveAspectRatio="xMidYMid slice"/><circle cx="102" cy="198" r="38" fill="none" stroke="${line}"/>` : ""}
 ${nameLines.map((text, index) => `<text x="${nameX}" y="${(photo ? 206 : 196) - (nameLines.length - 1 - index) * nameSize * 1.1}" font-size="${nameSize.toFixed(1)}" font-weight="600" letter-spacing="${(-nameSize / 50).toFixed(2)}">${escape(text)}</text>`).join("")}

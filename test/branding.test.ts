@@ -7,7 +7,7 @@ describe("public connector branding", () => {
   test("provides one valid shared MCP identity with a PNG before the optional SVG", () => {
     const brand = connectorBranding("https://engram.example/");
     expect(ImplementationSchema.parse(brand)).toEqual(brand);
-    expect(brand).toMatchObject({ name: "engram", title: "Engram", websiteUrl: "https://engram.example/" });
+    expect(brand).toMatchObject({ name: "engram", title: "Edith", websiteUrl: "https://engram.example/" });
     expect(brand.icons[0]).toEqual({ src: "https://engram.example/brand/engram-mark.png", mimeType: "image/png", sizes: ["512x512"] });
     expect(brand.icons[1]).toEqual({ src: "https://engram.example/brand/engram-mark.svg", mimeType: "image/svg+xml", sizes: ["any"] });
   });
@@ -28,7 +28,7 @@ describe("public connector branding", () => {
 
   test("rejects unsupported origins with a bounded error that cannot echo input", () => {
     for (const input of ["javascript:brand-secret", "data:text/plain,brand-secret", "file:///brand-secret", "not-an-origin-brand-secret"]) {
-      expect(() => connectorBranding(input)).toThrow("Engram branding requires an HTTP(S) origin");
+      expect(() => connectorBranding(input)).toThrow("Edith branding requires an HTTP(S) origin");
     }
   });
 });

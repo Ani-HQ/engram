@@ -66,7 +66,7 @@ export function renderOAuthAuthorizePage(parsed: OAuthAuthorizeViewParams, messa
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, noarchive">
-  <title>Connect to Engram</title>
+  <title>Connect to Edith</title>
   <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -76,11 +76,11 @@ export function renderOAuthAuthorizePage(parsed: OAuthAuthorizeViewParams, messa
 <body class="oauth-surface">
   <main class="ds-auth oauth-page">
     <div class="ds-auth-main">
-      <a class="ds-auth-brand oauth-brand" href="/" aria-label="Engram home"><img src="/brand/engram-mark.svg" alt="" width="24" height="24"><span>engram</span></a>
+      <a class="ds-auth-brand oauth-brand" href="/" aria-label="Edith home"><img src="/brand/engram-mark.svg" alt="" width="24" height="24"><span>edith</span></a>
       <section class="ds-auth-body oauth-card" aria-labelledby="oauth-title">
         <header class="ds-auth-heading oauth-heading">
           <p class="oauth-context"><span class="ds-icon" data-icon="plug" aria-hidden="true"></span>Agent connection</p>
-          <h1 id="oauth-title" class="ds-auth-title">Connect to Engram</h1>
+          <h1 id="oauth-title" class="ds-auth-title">Connect to Edith</h1>
           <p id="oauth-description" class="ds-auth-subtitle oauth-description">Sign in with your workspace email. We’ll email you a link to continue.</p>
         </header>
         ${feedback}
@@ -95,9 +95,9 @@ export function renderOAuthAuthorizePage(parsed: OAuthAuthorizeViewParams, messa
         ${access}
         <p class="oauth-reassurance"><span class="ds-icon" data-icon="shield-check" aria-hidden="true"></span>Your existing workspace permissions still apply.</p>
       </section>
-      <footer class="ds-auth-legal oauth-footer"><p>By continuing, you acknowledge Engram’s <a href="/privacy">Privacy Policy</a>.</p></footer>
+      <footer class="ds-auth-legal oauth-footer"><p>By continuing, you acknowledge Edith’s <a href="/privacy">Privacy Policy</a>.</p></footer>
     </div>
-    <aside class="ds-auth-aside ds-dotgrid" aria-label="About Engram">
+    <aside class="ds-auth-aside ds-dotgrid" aria-label="About Edith">
       <div class="ds-auth-statement">
         <p>A shared drive for your agents’ context. <span>Save a decision in one agent, recall it in another.</span></p>
         <ul class="ds-auth-facts">
@@ -161,7 +161,7 @@ export function renderOAuthConsentPage(params: OAuthConsentViewParams): Response
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, noarchive">
-  <title>Approve connection — Engram</title>
+  <title>Approve connection — Edith</title>
   <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -171,7 +171,7 @@ export function renderOAuthConsentPage(params: OAuthConsentViewParams): Response
 <body class="oauth-surface">
   <main class="ds-auth oauth-page">
     <div class="ds-auth-main">
-      <a class="ds-auth-brand oauth-brand" href="/" aria-label="Engram home"><img src="/brand/engram-mark.svg" alt="" width="24" height="24"><span>engram</span></a>
+      <a class="ds-auth-brand oauth-brand" href="/" aria-label="Edith home"><img src="/brand/engram-mark.svg" alt="" width="24" height="24"><span>edith</span></a>
       <section class="ds-auth-body oauth-card" aria-labelledby="oauth-title">
         <header class="ds-auth-heading oauth-heading">
           <p class="oauth-context"><span class="ds-icon" data-icon="shield-check" aria-hidden="true"></span>Scope picker ${profileBadge}</p>
@@ -207,9 +207,9 @@ export function renderOAuthConsentPage(params: OAuthConsentViewParams): Response
         </form>
         <p class="oauth-reassurance"><span class="ds-icon" data-icon="key-round" aria-hidden="true"></span>Changes to read-only mode or compartments take effect immediately without reconnecting.</p>
       </section>
-      <footer class="ds-auth-legal oauth-footer"><p>By continuing, you acknowledge Engram’s <a href="/privacy">Privacy Policy</a>.</p></footer>
+      <footer class="ds-auth-legal oauth-footer"><p>By continuing, you acknowledge Edith’s <a href="/privacy">Privacy Policy</a>.</p></footer>
     </div>
-    <aside class="ds-auth-aside ds-dotgrid" aria-label="About Engram">
+    <aside class="ds-auth-aside ds-dotgrid" aria-label="About Edith">
       <div class="ds-auth-statement">
         <p>Scoped context across every agent. <span>Name each connector and narrow its compartments anytime.</span></p>
         <ul class="ds-auth-facts">

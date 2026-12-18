@@ -157,7 +157,7 @@ export function sharingView({ api, workspaceKind = "personal", personalWorkspace
     h("h2", {}, title), h("p", {}, description), ...body)) - 1];
   const form = h("form", { class: "sharing-form", hidden: true, onsubmit: event => { event.preventDefault(); requestPreview(); } },
     h("ol", { class: "ds-steps sharing-steps" },
-      step("Describe the share", "Say what to include and what to leave out. Engram proposes matching excerpts.",
+      step("Describe the share", "Say what to include and what to leave out. Edith proposes matching excerpts.",
         h("div", { class: "ds-settings-card sharing-settings" },
           row(prefix + "-instruction", "What to share", "Topics to include and anything to leave out. 5–1,000 characters.", instruction),
           row(prefix + "-kind", "Recipient", "A team workspace, or one agent through a separate read-only connection.",

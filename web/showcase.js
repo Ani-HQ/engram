@@ -17,7 +17,7 @@ document.body.append(toast);
 // Keep the actual nodes attached so settling a request cannot discard focus.
 const skipLink = root?.querySelector(".ds-skip-link") || h("a", { class: "ds-button ds-skip-link", href: "#main" }, "Skip to content");
 const publicHeader = root?.querySelector(".public-header") || h("header", { class: "public-header" },
-  h("a", { class: "wordmark", href: "/", "aria-label": "Engram home" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "engram"),
+  h("a", { class: "wordmark", href: "/", "aria-label": "Edith home" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "engram"),
   h("a", { class: "ds-button public-header-cta", href: "/" }, "Make your own"));
 
 function showView(nodes) {
@@ -51,7 +51,7 @@ function unavailable(reason) {
   showView([skipLink, publicHeader, h("main", { class: "public-unavailable ds-heading-group", id: "main" },
     h("h1", {}, unpublished ? "This live view has ended." : "Couldn’t connect to activity."),
     h("p", {}, unpublished ? "The profile may have changed or been unpublished. Try again to check its current public view." : "Please try again in a moment."),
-    h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again"), h("a", { href: "/" }, "Back to engram")))]);
+    h("div", { class: "ds-row" }, h("button", { type: "button", onclick: load }, "Try again"), h("a", { href: "/" }, "Back to Edith")))]);
 }
 
 function render(data) {
@@ -78,7 +78,7 @@ function render(data) {
       h("section", { class: "public-cta ds-dotgrid", "aria-label": "Make a profile like this" },
         h("img", { class: "public-cta-mark", src: "/brand/engram-mark.svg", width: 40, height: 40, alt: "" }),
         h("h2", {}, "Your agents do the work.", h("span", {}, "Show it off.")),
-        h("p", {}, "Engram is a shared drive for agent context. Every connected agent adds to one history, and a profile like this is built from it."),
+        h("p", {}, "Edith is a shared drive for agent context. Every connected agent adds to one history, and a profile like this is built from it."),
         h("div", { class: "public-cta-actions" }, h("a", { class: "ds-button", "data-variant": "primary", href: "/" }, "Make your own profile"), h("a", { class: "ds-button", href: "https://x.com/anirudh_twt" }, "Ask for an invite"))),
       h("div", { class: "public-links" }, h("span", {}, "For builders and bots"), streamCopy, h("a", { href: jsonUrl }, "JSON"), h("a", { href: `${jsonUrl}/card.svg`, target: "_blank", rel: "noopener" }, "Share card"))),
     h("footer", { class: "public-bottom" }, "Highlights are chosen by the profile owner. Activity uses broad labels with observed or agent-reported sources. Fresh running reports are from the last 15 minutes; times use UTC.")].filter(Boolean);

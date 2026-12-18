@@ -1,10 +1,10 @@
-# Engram design system
+# Edith design system
 
 This is the authority for frontend visual and interaction decisions. Read this document and inspect the local `/design-system` gallery before changing an app view, public page, graphic, interaction, or loading state. The repository [frontend contract](../AGENTS.md) requires every future frontend change to consume or extend this system. The canonical pulse logo is unchanged.
 
-The app direction is clear, alive and honest: one sans typeface (local Inter) at normal letter-spacing, generous whitespace and a small palette, with real product logos, one scalable icon pack and functional motion. Agents appear as their actual marks (`identityMark()`), status reads as an icon plus words, and motion marks arrival, live state or pending work. Nothing visual may look like evidence that an agent connected, saved memory, or completed work.
+The app direction is clear, alive and honest: one sans typeface (local Inter) at normal letter-spacing, generous whitespace and adaptive light and dark palettes, with real product logos, one scalable icon pack and functional motion. Agents appear as their actual marks (`identityMark()`), status reads as an icon plus words, and motion marks arrival, live state or pending work. Nothing visual may look like evidence that an agent connected, saved memory, or completed work.
 
-Public pages use the **Marketing kit** below: a developer-platform language modeled on Supabase's site, with Engram's own mint accent, pulse mark and copy. Both surfaces share the **Identity, icons and motion** primitives.
+Public pages use the **Marketing kit** below: a developer-platform language with Edith's own mint/emerald accent, pulse mark and copy. Both surfaces share the **Identity, icons and motion** primitives and both Light and Dark themes.
 
 ## Rules (app and public)
 
@@ -182,17 +182,19 @@ Legacy aliases `--muted`, `--line`, `--soft`, `--radius-control`, `--radius-card
 
 ## Tokens
 
-The interface is dark only (`color-scheme: dark`); there is no separate light theme, so a light color-scheme preference renders the same palette.
+The interface supports **Dark Mode** (`color-scheme: dark`, default fallback) and **Light Mode** (`color-scheme: light`), toggled via `web/theme.js` (`window.__edithTheme`, persisted in `localStorage["edith-theme"]` with `system`, `light`, and `dark` options) and `.ds-theme-toggle` / `themeToggle()`.
 
-| Role | Token | Value / use |
+| Role | Token | Dark / Light value |
 | --- | --- | --- |
-| Canvas | `--ds-paper` | `#111313`; the page background |
-| Surface | `--ds-surface` | `#181b1a`; the one flat fill, used only when grouping is essential |
-| Text | `--ds-ink` | `#ededed`; headings and body text |
-| Muted text | `--ds-muted` | `#a1aaa6`; supporting copy, captions, metadata |
-| Accent | `--ds-accent`, `--ds-accent-ink` | `#77d9ad`, `#10261b`; the primary action fill and its text, text links, focus ring |
-| Control boundary | `--ds-input-border` | `#65716b`; inputs, selects, secondary buttons and choice controls |
-| Functional states | `--ds-success`, `--ds-warning`, `--ds-danger` | Text color for a state, always beside words that name it |
+| Canvas | `--ds-paper` | `#111313` / `#fafbfa` |
+| Surface | `--ds-surface` | `#181b1a` / `#ffffff` |
+| Raised surface | `--ds-surface-raised` | `#151918` / `#f3f5f4` |
+| Sunken surface | `--ds-surface-sunken` | `#0c0e0d` / `#eef1ef` |
+| Text | `--ds-ink` | `#ededed` / `#111615` |
+| Muted text | `--ds-muted` | `#a1aaa6` / `#525e5a` |
+| Accent | `--ds-accent`, `--ds-accent-ink` | `#77d9ad` on `#10261b` / `#0f7a53` with `#ffffff` |
+| Control boundary | `--ds-input-border` | `#65716b` / `#899690` |
+| Functional states | `--ds-success`, `--ds-warning`, `--ds-danger` | High-contrast text color for each mode, always paired with words |
 | Deprecated compatibility | `--ds-surface-soft`, `--ds-accent-hover`, `--ds-info`, `--ds-*-bg` | Aliases of the core palette. Do not use in new work |
 | Deprecated legacy values | `--ds-line`, `--ds-line-strong`, `--ds-accent-muted`, `--ds-lime`, `--ds-lilac`, `--ds-apricot`, `--ds-inverse`, `--ds-inverse-ink` | Kept for the email renderer and remaining app callers. No shared primitive or public page uses them. Do not use in new work |
 | Data and identity | `--ds-chart-0/1/2/3/4`, `--ds-avatar-1/2/3/4/5`, `--ds-avatar-face` | App-only: the contribution-chart ramp and local fallback avatar colors |

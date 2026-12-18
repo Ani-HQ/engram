@@ -121,6 +121,8 @@
 .spheres-connection-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); }
 .agent-usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--ds-space-4); }
 .agent-usage-card { align-content: start; }
+.agent-usage-card > .ds-item-card-head { flex-wrap: wrap; }
+.agent-usage-card .agent-usage-today { flex-basis: 100%; font-variant-numeric: tabular-nums; }
 .agent-usage-windows { display: grid; gap: var(--ds-space-4); min-width: 0; }
 .agent-usage-today, .agent-usage-source { margin: 0; }
 @media (max-width: 720px) {

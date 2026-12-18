@@ -232,7 +232,7 @@ struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
 
 private func isSelfEngramHost(appPath: String?, appName: String?) -> Bool {
     if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines),
-       name.caseInsensitiveCompare("Engram") == .orderedSame {
+       (name.caseInsensitiveCompare("Engram") == .orderedSame || name.caseInsensitiveCompare("Edith") == .orderedSame) {
         return true
     }
     if let path = appPath?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -633,17 +633,92 @@ struct CompileRuleResponse: Decodable {
     let backTranslation: String
 }
 
+private enum AppAppearance: String, CaseIterable {
+    case system
+    case light
+    case dark
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var next: AppAppearance {
+        switch self {
+        case .system: return .light
+        case .light: return .dark
+        case .dark: return .system
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .system: return "Appearance: System (click for Light)"
+        case .light: return "Appearance: Light (click for Dark)"
+        case .dark: return "Appearance: Dark (click for System)"
+        }
+    }
+}
+
 private enum Brand {
-    static let canvas = Color(red: 0.067, green: 0.075, blue: 0.075)      // #111313
-    static let surface = Color(red: 0.094, green: 0.106, blue: 0.102)     // #181B1A
-    static let raised = Color(red: 0.082, green: 0.098, blue: 0.094)      // #151918
-    static let ink = Color(red: 0.929, green: 0.929, blue: 0.929)         // #EDEDED
-    static let muted = Color(red: 0.631, green: 0.667, blue: 0.651)       // #A1AAA6
-    static let accent = Color(red: 0.467, green: 0.851, blue: 0.678)      // #77D9AD
-    static let accentInk = Color(red: 0.063, green: 0.149, blue: 0.106)   // #10261B
-    static let warning = Color(red: 0.929, green: 0.776, blue: 0.525)     // #EDC686
-    static let danger = Color(red: 0.929, green: 0.463, blue: 0.463)      // #ED7676
-    static let hairline = Color(red: 0.165, green: 0.192, blue: 0.184)    // #2A312F
+    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .aqua ? light : dark
+        })
+    }
+
+    static let canvas = adaptive(
+        light: NSColor(srgbRed: 0.980, green: 0.984, blue: 0.980, alpha: 1.0), // #FAFBFA
+        dark: NSColor(srgbRed: 0.067, green: 0.075, blue: 0.075, alpha: 1.0)   // #111313
+    )
+    static let surface = adaptive(
+        light: NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0), // #FFFFFF
+        dark: NSColor(srgbRed: 0.094, green: 0.106, blue: 0.102, alpha: 1.0)   // #181B1A
+    )
+    static let raised = adaptive(
+        light: NSColor(srgbRed: 0.953, green: 0.961, blue: 0.957, alpha: 1.0), // #F3F5F4
+        dark: NSColor(srgbRed: 0.082, green: 0.098, blue: 0.094, alpha: 1.0)   // #151918
+    )
+    static let ink = adaptive(
+        light: NSColor(srgbRed: 0.067, green: 0.086, blue: 0.082, alpha: 1.0), // #111615
+        dark: NSColor(srgbRed: 0.929, green: 0.929, blue: 0.929, alpha: 1.0)   // #EDEDED
+    )
+    static let muted = adaptive(
+        light: NSColor(srgbRed: 0.322, green: 0.369, blue: 0.353, alpha: 1.0), // #525E5A
+        dark: NSColor(srgbRed: 0.631, green: 0.667, blue: 0.651, alpha: 1.0)   // #A1AAA6
+    )
+    static let accent = adaptive(
+        light: NSColor(srgbRed: 0.059, green: 0.478, blue: 0.325, alpha: 1.0), // #0F7A53
+        dark: NSColor(srgbRed: 0.467, green: 0.851, blue: 0.678, alpha: 1.0)   // #77D9AD
+    )
+    static let accentInk = adaptive(
+        light: NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0), // #FFFFFF
+        dark: NSColor(srgbRed: 0.063, green: 0.149, blue: 0.106, alpha: 1.0)   // #10261B
+    )
+    static let warning = adaptive(
+        light: NSColor(srgbRed: 0.604, green: 0.357, blue: 0.024, alpha: 1.0), // #9A5B06
+        dark: NSColor(srgbRed: 0.929, green: 0.776, blue: 0.525, alpha: 1.0)   // #EDC686
+    )
+    static let danger = adaptive(
+        light: NSColor(srgbRed: 0.725, green: 0.169, blue: 0.153, alpha: 1.0), // #B92B27
+        dark: NSColor(srgbRed: 0.929, green: 0.463, blue: 0.463, alpha: 1.0)   // #ED7676
+    )
+    static let hairline = adaptive(
+        light: NSColor(srgbRed: 0.890, green: 0.910, blue: 0.898, alpha: 1.0), // #E3E8E5
+        dark: NSColor(srgbRed: 0.165, green: 0.192, blue: 0.184, alpha: 1.0)   // #2A312F
+    )
 }
 
 enum HubBootPhase: Equatable {
@@ -1635,7 +1710,7 @@ final class DaemonController: ObservableObject {
                 if item.isQuestion {
                     content.subtitle = "Needs your input\(hostSuffix)"
                     let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: item.options, maxChars: 210)
-                    content.body = cleaned.isEmpty ? "Open Engram or switch to your agent window." : cleaned
+                    content.body = cleaned.isEmpty ? "Open Edith or switch to your agent window." : cleaned
                 } else {
                     let toolVerb = item.tool?
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2079,10 +2154,15 @@ final class DaemonController: ObservableObject {
 
 struct MenuBarPopoverView: View {
     @ObservedObject var controller: DaemonController
+    @AppStorage("edith.appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
     @State private var expandedId: String?
     @State private var showOtherTools: Bool = false
     @State private var showMemoryReview: Bool = false
     @State private var showAllAgentUsage: Bool = false
+
+    private var appearance: AppAppearance {
+        AppAppearance(rawValue: appearanceRaw) ?? .system
+    }
 
     private var statusColor: Color {
         if controller.hubBootPhase.isActive { return Brand.accent }
@@ -2112,9 +2192,9 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
                 .fixedSize(horizontal: false, vertical: true)
 
             Rectangle()
@@ -2122,7 +2202,7 @@ struct MenuBarPopoverView: View {
                 .frame(height: 1)
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     if let ov = controller.overview {
                         let visibleApprovals = ov.approvals.filter { !controller.dismissedApprovalIds.contains($0.id) }
                         let remoteItems = visibleApprovals.filter { $0.isRemoteControl }
@@ -2170,14 +2250,14 @@ struct MenuBarPopoverView: View {
                 .frame(height: 1)
 
             footerSection
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 384)
+        .frame(width: 392)
         .background(Brand.canvas)
         .foregroundStyle(Brand.ink)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearance.colorScheme)
     }
 
     private var headerSection: some View {
@@ -2196,7 +2276,7 @@ struct MenuBarPopoverView: View {
             .frame(width: 32, height: 32)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Engram")
+                Text("Edith")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Brand.ink)
                 Text(controller.lastMessage)
@@ -2207,6 +2287,21 @@ struct MenuBarPopoverView: View {
             }
 
             Spacer()
+
+            Button {
+                appearanceRaw = appearance.next.rawValue
+            } label: {
+                Image(systemName: appearance.symbolName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Brand.muted)
+                    .frame(width: 26, height: 26)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(appearance.helpText)
+            .accessibilityLabel(appearance.helpText)
 
             HStack(spacing: 4) {
                 LivePulseDot(
@@ -2261,7 +2356,7 @@ struct MenuBarPopoverView: View {
 
                 HStack(spacing: 6) {
                     HostPill(
-                        title: "Engram Cloud",
+                        title: "Edith Cloud",
                         selected: controller.selectedHostPreset == "https://engram.ani.computer"
                     ) {
                         controller.selectedHostPreset = "https://engram.ani.computer"
@@ -3725,7 +3820,7 @@ struct MenuBarPopoverView: View {
             Button {
                 controller.openConsole()
             } label: {
-                Text("Open Engram Console")
+                Text("Open Edith Console")
                     .font(.system(size: 12, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)

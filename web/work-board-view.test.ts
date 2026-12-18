@@ -56,7 +56,7 @@ describe('work board evidence and capability boundaries', () => {
     expect(attentionStatus({ status: 'acknowledged' })).toContain('awaiting work update');
     expect(attentionStatus({ status: 'started' })).toBe('Action started');
     expect(attentionStatus({ status: 'answered_elsewhere' })).toBe('Resolved in terminal or agent');
-    expect(attentionStatus({ status: 'response_window_ended' })).toBe('Engram response window ended');
+    expect(attentionStatus({ status: 'response_window_ended' })).toBe('Edith response window ended');
     expect(attentionStatus({ status: 'superseded' })).toBe('Superseded by newer job context');
     expect(workFreshness(job.lastSignalAt, now)).toContain('Updates quiet');
     expect(jobState(job)).toBe('Open');
@@ -240,7 +240,7 @@ describe('stable native decision controls', () => {
     const root = view.element as unknown as Element; await tick();
     clock += 2000; await find(root, 'Approve once').fire('click');
     expect(submits).toBe(0); expect(find(root, 'Approve once').attrs['aria-disabled']).toBe('true');
-    expect(root.textContent).toContain('The Engram response window has ended');
+    expect(root.textContent).toContain('The Edith response window has ended');
   });
 });
 

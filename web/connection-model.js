@@ -36,11 +36,11 @@ export function connectionState(connection = {}, now = Date.now(), recentWindowS
     explanation: connection.status === "membership_removed" ? "This connection's workspace membership is no longer current."
       : connection.status === "expired" ? "This sign-in has expired. Reconnect from the agent." : "This access was revoked. The agent needs a new sign-in or access key.",
   };
-  if (connection.status !== "authorized") return { state: "unknown", label: "Status unavailable", lastContactAt, explanation: "Engram could not establish this connection's authorization status." };
+  if (connection.status !== "authorized") return { state: "unknown", label: "Status unavailable", lastContactAt, explanation: "Edith could not establish this connection's authorization status." };
   if (!lastContactAt) return { state: "ready", label: connection.kind === "oauth" ? "Signed in" : "Key issued", lastContactAt, explanation: "Access is authorized. No agent contact has been recorded yet." };
   const age = now - Date.parse(lastContactAt), window = Number.isFinite(recentWindowSeconds) && recentWindowSeconds > 0 ? recentWindowSeconds : 900;
-  if (age <= window * 1000) return { state: "recent", label: "Seen recently", lastContactAt, explanation: "Engram received contact in the last 15 minutes. This does not mean the agent is currently working." };
-  return { state: "quiet", label: "No recent Engram contact", lastContactAt, explanation: "Access is authorized. Engram has not received contact in the last 15 minutes. The server or agent may still be running; its uptime is not monitored." };
+  if (age <= window * 1000) return { state: "recent", label: "Seen recently", lastContactAt, explanation: "Edith received contact in the last 15 minutes. This does not mean the agent is currently working." };
+  return { state: "quiet", label: "No recent Edith contact", lastContactAt, explanation: "Access is authorized. Edith has not received contact in the last 15 minutes. The server or agent may still be running; its uptime is not monitored." };
 }
 
 export function connectionSummary(connections = [], now = Date.now(), recentWindowSeconds = 900) {

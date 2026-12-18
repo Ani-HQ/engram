@@ -23,7 +23,7 @@ const step = (title, ...body) => h("li", {}, h("h3", {}, title), ...body);
 export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgentId = "", keyExpanded = false, busy = false, error = "", onHelpChoose, onKeyToggle, onDraft, onSubmit, onDone, copyControl } = {}) {
   const view = h("div", { class: "connection-setup ds-stack", "aria-busy": String(busy) },
     h("div", { class: "ds-heading-group" }, h("h2", { id: "detail-title" }, "Connect an agent"),
-      h("p", { class: "ds-hint" }, "Copy this setup prompt into your agent to connect it to Engram, or pick your client for its own steps.")));
+      h("p", { class: "ds-hint" }, "Copy this setup prompt into your agent to connect it to Edith, or pick your client for its own steps.")));
   // Reuse endpoint validation without selecting a product or generating an
   // installer command. Invalid endpoints cannot be copied or receive a key.
   const connection = agentConnectionGuide("other", endpoint);
@@ -66,21 +66,21 @@ export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgent
           h("details", { class: "connection-setup-disclosure" },
             h("summary", { "data-connection-focus": "prompt-toggle" }, "Review setup prompt"),
             h("pre", { tabindex: "0", role: "region", "aria-label": "Connection setup prompt" }, prompt)))),
-      step("Paste it into your agent", h("p", {}, "Sign-in is available when your client and this Engram installation support OAuth.")),
+      step("Paste it into your agent", h("p", {}, "Sign-in is available when your client and this Edith installation support OAuth.")),
       step("Need a bearer token?", h("p", {}, "If your client asks for a bearer token, create an access key below.")));
   } else if (agent.oauth) {
     steps.append(
       step("Copy the endpoint", endpointBlock(true)),
-      step(`Add a connector in ${agent.label}`, h("p", {}, `In ${agent.label}, add Engram as a custom MCP connector with the endpoint above, then sign in to your Engram workspace when prompted.`)),
-      step("Sign in", h("p", {}, "Sign-in is available when your client and this Engram installation support OAuth. If it doesn’t, use an access key below.")));
+      step(`Add a connector in ${agent.label}`, h("p", {}, `In ${agent.label}, add Edith as a custom MCP connector with the endpoint above, then sign in to your Edith workspace when prompted.`)),
+      step("Sign in", h("p", {}, "Sign-in is available when your client and this Edith installation support OAuth. If it doesn’t, use an access key below.")));
   } else {
     steps.append(
-      step("Create an access key", h("p", {}, `In ${agent.label}, use the endpoint below and an Engram access key as the bearer token. Create the key below; it is shown once.`)),
+      step("Create an access key", h("p", {}, `In ${agent.label}, use the endpoint below and an Edith access key as the bearer token. Create the key below; it is shown once.`)),
       step("Add the configuration",
         h("p", {}, "Configuration example. Replace <access-token> with your key. Configuration file formats vary by client."),
         h("pre", { tabindex: "0", role: "region", "aria-label": `${agent.label} MCP configuration example` }, accessKeyConfiguration(agent.id, connection.endpoint)),
         endpointBlock()),
-      step("Reload the agent", h("p", {}, "Restart or reload its MCP connections so Engram’s tools appear.")));
+      step("Reload the agent", h("p", {}, "Restart or reload its MCP connections so Edith’s tools appear.")));
   }
   // Keep the chosen client's tab in view once the dialog has laid out.
   if (selected && typeof requestAnimationFrame === "function") requestAnimationFrame(() => {

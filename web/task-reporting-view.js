@@ -5,9 +5,9 @@ import { icon } from "./icons.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 
 /** Guidance for a connected agent, not an adapter or a promise of capture. */
-export const taskReportingInstructions = `Report real work to this Engram workspace with record_action.
+export const taskReportingInstructions = `Report real work to this Edith workspace with record_action.
 
-Before reporting, confirm that record_action and list_actions are available. If either is missing, reconnect Engram or refresh its tools. Reporting requires write access; workspace policy and plan restrictions still apply. If reporting remains unavailable or denied, explain the reporting gap and continue the authorized work without claiming that a report was saved. Do not loop through authentication attempts.
+Before reporting, confirm that record_action and list_actions are available. If either is missing, reconnect Edith or refresh its tools. Reporting requires write access; workspace policy and plan restrictions still apply. If reporting remains unavailable or denied, explain the reporting gap and continue the authorized work without claiming that a report was saved. Do not loop through authentication attempts.
 
 Use one stable runId for the user's task. Use a separate stable actionKey for each actual operation or attempt, and keep that actionKey through its running updates and final result. Generate a new eventId for each report; reuse an eventId only when retrying the identical report.
 
@@ -17,7 +17,7 @@ Use one stable runId for the user's task. Use a separate stable actionKey for ea
 
 Report only actions and outcomes you observed. Do not backfill invented tasks, tool calls, timing, success, or progress. Do not include secrets, private prompts, raw transcripts, or hidden chain-of-thought. An optional approach is a brief high-level method, not private reasoning.
 
-Use list_actions with the runId to check the received reports. Treat reporting as best effort: do not claim a report was saved unless Engram confirms it, and do not repeat an uncertain write with a different eventId. These instructions do not install hooks or automatically capture work outside Engram.`;
+Use list_actions with the runId to check the received reports. Treat reporting as best effort: do not claim a report was saved unless Edith confirms it, and do not repeat an uncertain write with a different eventId. These instructions do not install hooks or automatically capture work outside Edith.`;
 
 const button = (label, fn, attrs = {}) => h("button", { type: "button", onclick: fn, ...attrs }, label);
 const count = value => new Intl.NumberFormat().format(value);
@@ -29,12 +29,12 @@ export function taskReportingSetup(data, { onInspect, onManage, onSetup, copyCon
   const summary = taskReportingSummary(data);
   const connections = Array.isArray(data?.connections) ? data.connections.filter(connection => !connection?.archivedAt && !connection?.deletedAt) : [];
   const reconnectDetail = !summary.available
-    ? "Connection status is unavailable. Open Connections to check access, then refresh your agent's Engram tools."
+    ? "Connection status is unavailable. Open Connections to check access, then refresh your agent's Edith tools."
     : !summary.total
       ? "Connect an agent first. After connecting, check that record_action and list_actions appear in its tool list."
       : summary.reconnect
         ? `${plural(summary.reconnect, "connection needs", "connections need")} a fresh sign-in or access key. Refresh your agent's tools so record_action and list_actions appear.`
-        : "No connections in this list need a fresh sign-in or key. If record_action or list_actions is missing, reconnect Engram or refresh its tool list.";
+        : "No connections in this list need a fresh sign-in or key. If record_action or list_actions is missing, reconnect Edith or refresh its tool list.";
   const writeDetail = !summary.available
     ? "Task reports need an authorized connection with write access. Workspace policy and plan restrictions may still limit reporting."
     : `${plural(summary.eligible, "connection has", "connections have")} write access${summary.readOnly ? `; ${count(summary.readOnly)} ${summary.readOnly === 1 ? "is" : "are"} read-only` : ""}. Workspace policy and plan restrictions may still limit reporting.`;
@@ -64,7 +64,7 @@ export function taskReportingSetup(data, { onInspect, onManage, onSetup, copyCon
 
   return h("section", { class: "task-reporting-setup", "aria-labelledby": "detail-title" },
     h("h2", { id: "detail-title" }, "See what your agents do"),
-    h("p", { class: "task-reporting-intro" }, "Tasks appear when an agent sends a work report to Engram. Guided setup connects the agent and installs its supported memory and reporting workflow."),
+    h("p", { class: "task-reporting-intro" }, "Tasks appear when an agent sends a work report to Edith. Guided setup connects the agent and installs its supported memory and reporting workflow."),
     onSetup && button([icon("plug-zap", { size: 14 }), "Set up or repair an agent"], onSetup, { class: "primary small task-reporting-setup-action" }),
     h("ol", { class: "ds-steps task-reporting-steps" },
       step(1, "Reconnect and refresh tools", reconnectDetail, onManage && button(summary.reconnect ? "Review connections" : "Open Connections", () => onManage(), { class: "text task-reporting-link" })),

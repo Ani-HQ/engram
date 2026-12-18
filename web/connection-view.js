@@ -79,5 +79,5 @@ export function connectionInventory(data, { actions, onInspect, list = "current"
       attention.length > 0 && panel("Needs attention", attention, "danger")],
     !all.length && h("p", { class: "connection-empty" }, list === "archived" ? "No archived connections. Archived connections stay here until you restore or delete them." : "No current connections. Choose Connect an agent to add one, or restore an archived connection."),
     data.more && h("p", { class: "detail-note" }, `Showing the first ${count(data.limit || all.length)} connections. Older connections are omitted from this view.`),
-    h("p", { class: "connection-explainer" }, "Authorization confirms access. Last contact records a request received by Engram; it does not mean an agent is currently working. Work outside Engram appears when the agent reports it."));
+    h("p", { class: "connection-explainer" }, "Authorization confirms access. Last contact records a request received by Edith; it does not mean an agent is currently working. Work outside Edith appears when the agent reports it."));
 }

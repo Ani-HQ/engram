@@ -159,7 +159,7 @@ describe("recorded activity presentation", () => {
     expect(nodes(view).filter(node => node.tag === "details")).toHaveLength(1);
     expect(nodes(view).find(node => node.tag === "summary")?.textContent).toBe("Technical receipt");
     expect(nodes(view).find(node => node.tag === "details")?.attrs.open).toBeUndefined();
-    expect(view.textContent).toContain("Observed by Engram");
+    expect(view.textContent).toContain("Observed by Edith");
     expect(view.textContent).toContain("The memory read request completed.");
   });
 

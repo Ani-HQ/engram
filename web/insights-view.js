@@ -22,7 +22,7 @@ function sources(result, ids, onSource) {
   const rows = citedSources(result, ids);
   return h("details", { class: "insight-sources" }, h("summary", {}, `${ids.length} source action${ids.length === 1 ? "" : "s"}`),
     rows.map(source => button([
-      h("span", {}, h("strong", {}, source.summary), h("small", {}, `${source.agent} · ${source.tool} · ${source.evidence === "observed" ? "Observed Engram action" : "Agent reported"}`)),
+      h("span", {}, h("strong", {}, source.summary), h("small", {}, `${source.agent} · ${source.tool} · ${source.evidence === "observed" ? "Observed Edith action" : "Agent reported"}`)),
     ], () => onSource(source.activityId, source.id), { class: "insight-source", "aria-label": `Inspect source: ${source.summary}` })),
     rows.length < ids.length && h("p", { class: "detail-note" }, "Some source previews are unavailable. Open the linked activity to inspect its work log."));
 }
@@ -37,7 +37,7 @@ export function attentionResults(data, { onSource, onActivity, onCopy }) {
   const findings = result.insights || [];
   return h("div", { class: "attention-content" },
     h("div", { class: "insight-result-meta" }, h("span", {}, `${findings.length} finding${findings.length === 1 ? "" : "s"}`), h("span", {}, "Latest check · ", relativeTime(result.generatedAt))),
-    result.coverage && h("p", { class: "insight-coverage" }, `${result.coverage.actionsChecked} recorded actions checked`, result.coverage.truncated ? ` · Limited to the latest ${result.coverage.maxActions}; older activity was not included.` : " · Activity outside Engram’s coverage is not included."),
+    result.coverage && h("p", { class: "insight-coverage" }, `${result.coverage.actionsChecked} recorded actions checked`, result.coverage.truncated ? ` · Limited to the latest ${result.coverage.maxActions}; older activity was not included.` : " · Activity outside Edith’s coverage is not included."),
     result.search && h("section", { class: "insight-search-results" },
       h("div", { class: "insight-section-heading" }, h("h2", {}, "Related work"), method(result.search.method)),
       h("p", { class: "detail-note" }, result.search.method === "model" ? "Model-ranked matches for your intent. Inspect the cited actions before relying on the match." : "Text matches across recorded summaries, approaches, tools, and resources. External semantic search was not used."),
@@ -51,7 +51,7 @@ export function attentionResults(data, { onSource, onActivity, onCopy }) {
       finding.method === "model" && h("p", { class: "insight-caveat" }, "Confidence is the model’s judgment strength, not a verified probability."),
       sources(result, finding.sources || [], onSource),
       h("div", { class: "insight-card-actions" }, (finding.activityIds || []).map((id, index) => button(["Open activity", finding.activityIds.length > 1 ? ` ${index + 1}` : ""], () => onActivity(id), { class: "text small" }))),
-    )) : h("div", { class: "insight-clear" }, h("div", {}, h("h2", {}, "No findings in the checked activity"), h("p", {}, "This means the available checks found no matching patterns. Activity outside Engram’s coverage is not included.")))),
+    )) : h("div", { class: "insight-clear" }, h("div", {}, h("h2", {}, "No findings in the checked activity"), h("p", {}, "This means the available checks found no matching patterns. Activity outside Edith’s coverage is not included.")))),
     result.brief && h("section", { class: "insight-brief" }, h("div", { class: "insight-section-heading" }, h("h2", {}, "Handoff brief"), method(result.brief.method)),
       h("p", { class: "detail-note" }, result.brief.method === "model" ? `Generated from cited actions${result.brief.model ? ` with ${result.brief.model}` : ""}. Verify it before sharing.` : "An extract from recorded work and results, without generated conclusions."),
       h("p", { class: "insight-brief-text" }, result.brief.text), sources(result, result.brief.sources || [], onSource),

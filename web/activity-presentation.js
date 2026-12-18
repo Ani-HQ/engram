@@ -169,5 +169,5 @@ export function activityPresentation(activity) {
   return { kind, title, outcome, currentStep, lead, resources, actions, memoryContext: context, latestReport,
     primaryResource: explicitResource ? resources.find(resource => resource.raw === explicitResource) : resources.length === 1 ? resources[0] : repository,
     approaches: (activity.approaches || []).filter(approach => text(approach.text)).map(approach => ({ ...approach, text: text(approach.text) })),
-    evidence: activity.evidence === "observed" ? "Observed by Engram" : activity.evidence === "mixed" ? "Observed and reported" : "Agent-reported" };
+    evidence: activity.evidence === "observed" ? "Observed by Edith" : activity.evidence === "mixed" ? "Observed and reported" : "Agent-reported" };
 }

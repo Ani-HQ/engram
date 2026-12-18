@@ -58,13 +58,13 @@ export function provisioningPanel({ session, checking, error, retry, signOut, sw
 export function planCards(catalog, cloudHref = "/app#start", cloudLabel = "Start a 14-day trial", signupPolicy = null) {
   const beta = catalog.mode === "hosted" && signupPolicy?.mode === "invite-only";
   if (beta) { cloudHref = "/app#invite"; cloudLabel = "Have an invite?"; }
-  if (catalog.mode === "self-hosted" && cloudHref === "/app#start") { cloudHref = "/hosted"; cloudLabel = "Explore Engram Cloud"; }
+  if (catalog.mode === "self-hosted" && cloudHref === "/app#start") { cloudHref = "/hosted"; cloudLabel = "Explore Edith Cloud"; }
   return h("div", { class: "plan-grid" }, catalog.plans.map(plan => {
     const cloud = plan.id === "cloud", team = plan.id === "team";
     const cardIcon = cloud ? "cloud" : team ? "users" : "terminal";
     const priceValue = beta && cloud ? "60 days free" : `$${plan.monthlyPrice}`;
     const priceUnit = cloud ? (beta ? "with an invite" : "/ workspace / month")
-      : team ? "/ workspace / month" : "/ Engram license";
+      : team ? "/ workspace / month" : "/ Edith license";
     const priceHint = cloud
       ? (beta
         ? (plan.annualMonthlyPrice ? `Closed beta · invited access · then $${plan.monthlyPrice}/mo ($${plan.annualMonthlyPrice}/mo annual)` : "Closed beta · invited access")
@@ -72,7 +72,7 @@ export function planCards(catalog, cloudHref = "/app#start", cloudLabel = "Start
       : team
         ? (plan.includedSeats ? `Includes ${plan.includedSeats} seats${plan.extraSeatMonthlyPrice ? ` · +$${plan.extraSeatMonthlyPrice}/seat/mo` : ""} · USD` : "USD · per team workspace")
         : "You cover your infrastructure costs.";
-    const ctaLabel = cloud ? cloudLabel : team ? "Request team access" : "Self-host Engram";
+    const ctaLabel = cloud ? cloudLabel : team ? "Request team access" : "Self-host Edith";
     const ctaHref = cloud ? cloudHref : team ? "https://x.com/anirudh_twt" : "/self-host";
     const footHint = cloud
       ? (beta ? "Starts after email verification. No card needed. Jev is separate." : "No card needed to try it. Subscribe when you're ready.")
@@ -110,13 +110,13 @@ function billingPlans(catalog, { hosted, trial }) {
       return h("article", { class: "ds-plan-card", "data-current": current ? "true" : null, "aria-label": `${plan.name}${current ? ", current plan" : ""}` },
         h("h3", { class: "ds-plan-name" }, icon(cloud ? "cloud" : team ? "users" : "terminal", { size: 16 }), plan.name, current && pill(cloud && trial ? "Current · trial" : "Current plan", { tone: "accent" })),
         h("p", { class: "ds-plan-description" }, plan.description),
-        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud || team ? "/ workspace / month" : "/ Engram license")),
+        Number.isFinite(plan.monthlyPrice) && h("p", { class: "ds-plan-price" }, h("strong", {}, `$${plan.monthlyPrice}`), h("span", {}, cloud || team ? "/ workspace / month" : "/ Edith license")),
         h("p", { class: "ds-plan-note" }, planNote),
         h("ul", { class: "ds-plan-features" }, (plan.features || []).map(feature => h("li", {}, icon("check", { size: 14 }), feature))),
         current ? h("button", { type: "button", class: "small", disabled: true }, "Current plan")
-          : cloud ? link("Explore Engram Cloud", "/hosted", "button small")
+          : cloud ? link("Explore Edith Cloud", "/hosted", "button small")
           : team ? link("Request team access", "https://x.com/anirudh_twt", "button small")
-          : link("Self-host Engram", "/self-host", "button small"),
+          : link("Self-host Edith", "/self-host", "button small"),
         h("p", { class: "ds-plan-note" }, planFoot));
     })));
 }
@@ -153,9 +153,9 @@ export function billingPanel({ billing, catalog, jev, jevError, api, notify, fai
     subscription,
     complimentary ? h("p", { class: "account-footnote" }, link("Compare hosting options", "/pricing", "text small")) : billingPlans(catalog, { hosted, trial }),
     jevUsageSummary(jev, { error: jevError, refresh }),
-    settingsCard({ title: "About Engram billing", description: "How revenue and boundaries work across hosted and self-hosted workspaces." },
-      settingsRow("Built with open source", "As Engram earns revenue, we’ll use a portion to sponsor open-source projects.",
-        h("p", { class: "ds-settings-value" }, "Engram’s memory engine is ", link("gbrain", "https://github.com/garrytan/gbrain"), " by Garry Tan. Engram uses a pinned fork and other open-source tools.")),
+    settingsCard({ title: "About Edith billing", description: "How revenue and boundaries work across hosted and self-hosted workspaces." },
+      settingsRow("Built with open source", "As Edith earns revenue, we’ll use a portion to sponsor open-source projects.",
+        h("p", { class: "ds-settings-value" }, "Edith’s memory engine is ", link("gbrain", "https://github.com/garrytan/gbrain"), " by Garry Tan. Edith uses a pinned fork and other open-source tools.")),
       settingsRow("Your space, your boundaries", "The same access and publishing controls apply on hosted and self-hosted workspaces.", h("ul", { class: "account-trust-list" },
         h("li", {}, icon("lock", { size: 14 }), "Workspace-scoped access and agent credentials."),
         h("li", {}, icon("shield-check", { size: 14 }), "Jev and embeddings/generated briefs have separate workspace permissions."),

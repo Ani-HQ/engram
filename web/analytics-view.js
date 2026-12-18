@@ -71,7 +71,7 @@ export function analyticsView({ api, fail = () => {}, isCurrent = () => true, in
         metric("Sign-up forms sent", summary.signupForms, "Before email verification"),
         metric("Page views", summary.pageviews, "Public pages and app"),
         metric("Visitor-days", summary.visitorDays, "One visitor counted once per day")),
-      section("Did anyone sign up?", summary.anyoneSignedUp ? `${number(summary.newPeople)} ${summary.newPeople === 1 ? "person" : "people"} joined Engram for the first time.` : "", signedUp),
+      section("Did anyone sign up?", summary.anyoneSignedUp ? `${number(summary.newPeople)} ${summary.newPeople === 1 ? "person" : "people"} joined Edith for the first time.` : "", signedUp),
       section("Visitors per day", "UTC days. Hover a column for the exact counts.",
         hasTraffic ? columnChart(daily.map(row => ({ label: row.day, value: row.visitors, title: `${dayLabel(row.day)}: ${number(row.visitors)} visitors, ${number(row.pageviews)} views${row.signup_forms ? `, ${number(row.signup_forms)} sign-up forms` : ""}` })),
           { label: `Visitors per day, last ${days} days`, startLabel: daily.length ? dayLabel(daily[0].day) : "", endLabel: daily.length ? dayLabel(daily[daily.length - 1].day) : "" })

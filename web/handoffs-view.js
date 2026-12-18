@@ -19,7 +19,7 @@ const TRIGGERS = { start: "Started", decision: "Decision", plan: "Plan change", 
 
 /** One sentence a person pastes into any connected agent. */
 export function continuePrompt(task) {
-  return `Continue the Engram task “${task.title}” (${task.id}). Use resume_task, recheck the repository, then pick up from its next step.`;
+  return `Continue the Edith task “${task.title}” (${task.id}). Use resume_task, recheck the repository, then pick up from its next step.`;
 }
 
 function validList(result) {
@@ -61,7 +61,7 @@ export function handoffsView({ api, role, canWrite = true, copyControl, fail = (
     if (q) return empty(`No tasks match “${q}”`, "Try other words from the title, objective or next step.",
       button("Clear search", () => { search.value = ""; q = ""; load(); search.focus(); }, { class: "small" }));
     if (status === "closed") return empty("No closed tasks", "Tasks an agent completes, or that you close, appear here.");
-    return empty("No saved tasks yet", "When a connected agent starts real work, makes a decision or hands off, it saves a task record here. You can also ask it: “Save a handoff to Engram.”",
+    return empty("No saved tasks yet", "When a connected agent starts real work, makes a decision or hands off, it saves a task record here. You can also ask it: “Save a handoff to Edith.”",
       h("a", { class: "ds-button", href: "#connect" }, "Connect an agent"));
   }
 

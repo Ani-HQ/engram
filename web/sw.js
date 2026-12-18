@@ -1,4 +1,4 @@
-// Engram Service Worker — Web Push alerts & deep-link routing only.
+// Edith Service Worker — Web Push alerts & deep-link routing only.
 // Deliberately does not intercept or cache fetch responses so workspace auth,
 // CSP boundaries, and live console data remain strictly authoritative.
 
@@ -16,11 +16,11 @@ self.addEventListener("push", event => {
     payload = event.data ? event.data.json() : {};
   } catch {
     const raw = event.data ? event.data.text() : "";
-    payload = { title: "Engram Attention", body: raw || "An agent needs your review." };
+    payload = { title: "Edith Attention", body: raw || "An agent needs your review." };
   }
   const title = typeof payload.title === "string" && payload.title.trim()
     ? payload.title.trim().slice(0, 140)
-    : "Engram Attention";
+    : "Edith Attention";
   const body = typeof payload.body === "string" && payload.body.trim()
     ? payload.body.trim().slice(0, 320)
     : "Open Attention to review the current agent request.";

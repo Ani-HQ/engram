@@ -121,7 +121,7 @@ describe("Phase 1A CIMD, Gemini/Grok/ChatGPT/Claude redirects, and /mcp/p/<profi
 
     const prm = protectedResourceMetadata("https://engram.ani.computer", "work");
     expect(prm.resource).toBe("https://engram.ani.computer/mcp/p/work");
-    expect(prm.resource_name).toBe("Engram (work)");
+    expect(prm.resource_name).toBe("Edith (work)");
     expect(canonicalResource("https://engram.ani.computer", "work")).toBe("https://engram.ani.computer/mcp/p/work");
     expect(wwwAuthenticate("https://engram.ani.computer", undefined, "work"))
       .toContain('resource_metadata="https://engram.ani.computer/.well-known/oauth-protected-resource/mcp/p/work"');

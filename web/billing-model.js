@@ -12,12 +12,12 @@ export function billingPresentation(billing) {
     billing.canWrite === true && billing.complimentary?.active === true;
   return {
     hosted, paid, complimentary,
-    title: hosted ? paid || complimentary ? "Engram Cloud" : "Cloud trial" : "Your infrastructure. Your Engram.",
+    title: hosted ? paid || complimentary ? "Edith Cloud" : "Cloud trial" : "Your infrastructure. Your Edith.",
     label: complimentary ? "Complimentary" : hosted && paid && !billing.canWrite
       ? "Subscription needs attention" : STATUS_LABELS[billing.status] || "Subscription needs attention",
     description: complimentary ? "Complimentary access for this workspace. No subscription is required."
       : hosted ? "One subscription for this workspace. Other workspaces are billed separately."
-      : "All core features are available without an Engram subscription.",
+      : "All core features are available without an Edith subscription.",
     dateLabel: complimentary ? "Access ends" : paid ? billing.cancelAtPeriodEnd ? "Access until" : "Current period ends" : "Trial ends",
     dateValue: complimentary ? billing.complimentary.expiresAt : paid ? billing.currentPeriodEndsAt : billing.trialEndsAt,
     noExpiry: complimentary && billing.complimentary.expiresAt === null,

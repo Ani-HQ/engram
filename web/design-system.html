@@ -4,9 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <meta name="description" content="Engram’s design system: precise tools, shared patterns, and a focused dark interface.">
+  <meta name="description" content="Edith’s design system: precise tools, shared patterns, and adaptive light and dark interfaces.">
+  <meta name="theme-color" content="#111313">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'self'">
-  <title>Design system · Engram</title>
+  <title>Design system · Edith</title>
+  <script src="/theme.js"></script>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/vendor/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/design-system.css">
@@ -17,14 +19,15 @@
   <a class="ds-button ds-skip-link" href="#main">Skip to content</a>
   <div class="ds-gallery-shell">
     <header class="ds-gallery-header">
-      <a class="ds-gallery-brand" href="/" aria-label="Engram home"><img src="/brand/engram-mark.svg" width="35" height="35" alt="">engram</a>
+      <a class="ds-gallery-brand" href="/" aria-label="Edith home"><img src="/brand/engram-mark.svg" width="35" height="35" alt="">edith</a>
       <nav aria-label="Design-system sections"><a href="#foundations">Foundations</a><a href="#components">Components</a><a href="#motion">Motion</a><a href="#feedback-states">Feedback</a></nav>
+      <button type="button" class="ds-theme-toggle" data-theme-toggle aria-label="Switch color theme"><span class="ds-icon" data-icon="sun" aria-hidden="true"></span></button>
     </header>
     <main id="main" tabindex="-1">
       <section class="ds-gallery-hero" aria-labelledby="gallery-title">
         <div class="ds-heading-group">
           <h1 id="gallery-title">Clear, alive, honest.</h1>
-          <p>One sans typeface, a small palette, real product logos, one scalable icon pack and functional motion. These are the shared tokens and primitives behind every Engram surface.</p>
+          <p>One sans typeface, adaptive light and dark palettes, real product logos, one scalable icon pack and functional motion. These are the shared tokens and primitives behind every Edith surface.</p>
           <div class="ds-row"><a class="ds-button primary" href="#components">Explore components</a><a class="ds-button" href="#shell">App shell</a><a class="ds-button" href="#identity">Logos, icons and motion</a><a class="ds-button" href="#marketing-kit">Marketing kit</a></div>
         </div>
         <h2 class="ds-gallery-card-title ds-gallery-rules-title" id="do-not-use">Rules</h2>
@@ -41,17 +44,15 @@
       <section id="foundations" class="ds-gallery-section" aria-labelledby="foundations-title">
         <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="foundations-title">Structure first. Focus where it matters.</h2></div><p>Neutral layers establish hierarchy. Mint marks a primary action or selection. State colors always come with a visible label, never an implied result.</p></div>
         <div class="ds-gallery-swatches">
-        <div class="ds-gallery-swatches">
-          <div class="ds-gallery-swatch" data-color="paper"><strong>Canvas</strong><code>--ds-paper #111313</code></div>
-          <div class="ds-gallery-swatch" data-color="surface"><strong>Surface</strong><code>--ds-surface #181b1a</code></div>
-          <div class="ds-gallery-swatch" data-color="ink"><strong>Text</strong><code>--ds-ink #ededed</code></div>
-          <div class="ds-gallery-swatch" data-color="muted"><strong>Muted text</strong><code>--ds-muted #a1aaa6</code></div>
-          <div class="ds-gallery-swatch" data-color="accent"><strong>Accent</strong><code>--ds-accent #77d9ad</code></div>
-          <div class="ds-gallery-swatch" data-color="input"><strong>Control boundary</strong><code>--ds-input-border #65716b</code></div>
+          <div class="ds-gallery-swatch" data-color="paper"><strong>Canvas</strong><code>--ds-paper</code></div>
+          <div class="ds-gallery-swatch" data-color="surface"><strong>Surface</strong><code>--ds-surface</code></div>
+          <div class="ds-gallery-swatch" data-color="ink"><strong>Text</strong><code>--ds-ink</code></div>
+          <div class="ds-gallery-swatch" data-color="muted"><strong>Muted text</strong><code>--ds-muted</code></div>
+          <div class="ds-gallery-swatch" data-color="accent"><strong>Accent</strong><code>--ds-accent</code></div>
+          <div class="ds-gallery-swatch" data-color="input"><strong>Control boundary</strong><code>--ds-input-border</code></div>
           <div class="ds-gallery-swatch" data-color="success"><strong>Success</strong><code>--ds-success</code></div>
           <div class="ds-gallery-swatch" data-color="warning"><strong>Warning</strong><code>--ds-warning</code></div>
           <div class="ds-gallery-swatch" data-color="danger"><strong>Danger</strong><code>--ds-danger</code></div>
-        </div>
         </div>
         <div class="ds-gallery-grid ds-gallery-type-grid">
           <article class="ds-card"><h3 class="ds-gallery-card-title">Inter, the only typeface</h3><div class="ds-gallery-card-example"><p class="ds-gallery-type-sample">Clear context. Plain type.</p></div><p class="ds-gallery-card-copy">Headings, body, labels and numbers, all at normal letter-spacing. Served from the local Inter font file. No serif, no italics.</p></article>
@@ -65,7 +66,7 @@
       </section>
 
       <section id="logo-list" class="ds-gallery-section" aria-labelledby="logo-list-title">
-        <div class="ds-gallery-section-heading"><h2 id="logo-list-title">Every name intact.</h2><p>The complete local catalog as a static, wrapping list: each mark beside its visible name. One-color marks use <code>data-tone="mono"</code> so they read on the dark canvas; colored marks are shown unchanged. No frames, tiles or motion.</p></div>
+        <div class="ds-gallery-section-heading"><h2 id="logo-list-title">Every name intact.</h2><p>The complete local catalog as a static, wrapping list: each mark beside its visible name. One-color marks use <code>data-tone="mono"</code> so they invert for dark mode and stay dark charcoal in light mode; colored marks are shown unchanged. No frames, tiles or motion.</p></div>
         <ul class="ds-logo-list" id="gallery-logo-list" role="list" aria-label="Agent product examples"></ul>
         <div class="ds-gallery-products">
           <div class="ds-heading-group"><h3>Marks in a compact space.</h3><p class="ds-hint">Every product keeps an accessible name and a hover label. This borderless list wraps without truncating or adding activity motion. Fixed examples only.</p></div>
@@ -189,11 +190,11 @@
       </section>
 
       <section id="activity-calendar" class="ds-gallery-section" aria-labelledby="activity-calendar-title">
-        <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="activity-calendar-title">One day. Every kind of activity.</h2></div><p>Fixed sample days show coding, Engram and token activity together. Hue names the source; intensity scales within that source. Counts keep their own units and are never added together.</p></div>
+        <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="activity-calendar-title">One day. Every kind of activity.</h2></div><p>Fixed sample days show coding, Edith and token activity together. Hue names the source; intensity scales within that source. Counts keep their own units and are never added together.</p></div>
         <div class="ds-gallery-grid">
-          <article class="ds-card"><h3 class="ds-gallery-card-title">All sources, one control per day</h3><div class="ds-gallery-card-example"><div class="ds-gallery-activity-days" id="activity-days-ready" role="group" aria-label="Five sample days. Use arrow keys to explore."></div><ul class="ds-activity-legend" role="list" aria-label="Activity sources"><li><span class="ds-activity-key" data-series="coding">Coding</span></li><li><span class="ds-activity-key" data-series="engram">Engram</span></li><li><span class="ds-activity-key" data-series="tokens">Tokens</span></li></ul></div><p class="ds-hint" id="activity-days-feedback" role="status">Illustrative counts only. Tab into the days to inspect keyboard focus.</p></article>
+          <article class="ds-card"><h3 class="ds-gallery-card-title">All sources, one control per day</h3><div class="ds-gallery-card-example"><div class="ds-gallery-activity-days" id="activity-days-ready" role="group" aria-label="Five sample days. Use arrow keys to explore."></div><ul class="ds-activity-legend" role="list" aria-label="Activity sources"><li><span class="ds-activity-key" data-series="coding">Coding</span></li><li><span class="ds-activity-key" data-series="engram">Edith</span></li><li><span class="ds-activity-key" data-series="tokens">Tokens</span></li></ul></div><p class="ds-hint" id="activity-days-feedback" role="status">Illustrative counts only. Tab into the days to inspect keyboard focus.</p></article>
           <article class="ds-card"><h3 class="ds-gallery-card-title">Missing, empty and disabled</h3><div class="ds-gallery-card-example"><div class="ds-gallery-activity-days" id="activity-days-unavailable"></div><p class="ds-hint">A dashed band means unavailable. A quiet band with an exact zero means no recorded activity. Disabled examples are not actions.</p></div></article>
-          <article class="ds-card" data-motion="reduced"><h3 class="ds-gallery-card-title">Narrow / tokens hidden</h3><div class="ds-gallery-card-example ds-gallery-constrained"><div class="ds-gallery-activity-days" id="activity-days-private"></div><ul class="ds-activity-legend" role="list" aria-label="Activity sources"><li><span class="ds-activity-key" data-series="coding">Coding</span></li><li><span class="ds-activity-key" data-series="engram">Engram</span></li></ul><p class="ds-hint">The token band, legend and count are absent. All activity bands stay still.</p></div></article>
+          <article class="ds-card" data-motion="reduced"><h3 class="ds-gallery-card-title">Narrow / tokens hidden</h3><div class="ds-gallery-card-example ds-gallery-constrained"><div class="ds-gallery-activity-days" id="activity-days-private"></div><ul class="ds-activity-legend" role="list" aria-label="Activity sources"><li><span class="ds-activity-key" data-series="coding">Coding</span></li><li><span class="ds-activity-key" data-series="engram">Edith</span></li></ul><p class="ds-hint">The token band, legend and count are absent. All activity bands stay still.</p></div></article>
           <article class="ds-card"><h3 class="ds-gallery-card-title">One grouped tool panel</h3><div class="ds-gallery-card-example" id="activity-tool-groups"></div><p class="ds-hint">The two sources share one panel. Each keeps its own count, breakdown and provenance.</p></article>
         </div>
       </section>
@@ -316,7 +317,7 @@
         <div class="ds-gallery-grid"><article class="ds-card"><h3 class="ds-gallery-card-title">Waiting, without the fiction.</h3><p class="ds-gallery-card-copy">Stable content shapes. A labeled busy state. No invented percentages or completed steps.</p><div class="ds-gallery-card-example"><div class="ds-gallery-loading" id="loading-example" aria-busy="false"><span class="ds-skeleton" data-size="heading" aria-hidden="true"></span><span class="ds-skeleton" aria-hidden="true"></span><span class="ds-skeleton" data-size="short" aria-hidden="true"></span></div><button class="ds-button" type="button" id="loading-replay">Preview loading</button></div><p class="ds-hint" id="loading-feedback" role="status" aria-live="polite">Static until you try the loading example.</p></article></div>
       </section>
       <section id="profile-loading" class="ds-gallery-section" aria-labelledby="profile-loading-title">
-        <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="profile-loading-title">One calm first paint.</h2></div><p>The profile keeps one scaffold from the server's first paint until its public snapshot arrives. The layered-ring loader is adapted from <a href="https://kokonutui.com/docs/inputs/loader">Kokonut UI</a>, using Engram's local mark and shared tokens.</p></div>
+        <div class="ds-gallery-section-heading"><div class="ds-heading-group"><h2 id="profile-loading-title">One calm first paint.</h2></div><p>The profile keeps one scaffold from the server's first paint until its public snapshot arrives. The layered-ring loader is adapted from <a href="https://kokonutui.com/docs/inputs/loader">Kokonut UI</a>, using Edith's local mark and shared tokens.</p></div>
         <div class="ds-toolbar"><label class="ds-field">Profile preview state<select id="profile-loading-state"><option value="loading">Loading</option><option value="ready">Loaded</option><option value="empty">Empty</option><option value="error">Unavailable</option></select></label><label class="ds-option"><input type="checkbox" id="profile-loading-reduced"><span><strong>Preview reduced motion</strong><small>Keep the same layout with movement stopped.</small></span></label></div>
         <p class="ds-hint">Local component preview. Shapes are placeholders, not activity. No request, invented progress or minimum wait.</p>
         <div id="profile-loading-preview" class="ds-profile-loading-preview"></div>

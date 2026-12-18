@@ -47,12 +47,12 @@ describe("oauth discovery paths", () => {
     const resource = protectedResourceMetadata("https://engram.example");
     expect(resource.resource).toBe("https://engram.example/mcp");
     expect(resource.authorization_servers).toEqual(["https://engram.example"]);
-    expect(resource.resource_name).toBe("Engram");
+    expect(resource.resource_name).toBe("Edith");
     expect(resource.logo_uri).toBe("https://engram.example/brand/engram-mark.png");
     const as = authorizationServerMetadata("https://engram.example");
     expect(as.authorization_endpoint).toBe("https://engram.example/oauth/authorize");
     expect(as.code_challenge_methods_supported).toEqual(["S256"]);
-    expect(as.display_name).toBe("Engram");
+    expect(as.display_name).toBe("Edith");
     expect(as.logo_uri).toBe(resource.logo_uri);
     expect(as.service_documentation).toBe(resource.resource_documentation);
     expect(jwksUrlFor("https://engram.example")).toBe("https://engram.example/.well-known/jwks.json");

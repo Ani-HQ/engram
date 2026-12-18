@@ -186,7 +186,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       const current = scenarios.find(s => s.id === activeId) || scenarios[0];
       const bar = el('div', 'ds-stage-bar');
       const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('layers'), 'Click any moment to trace how Engram coordinates your agents');
+      title.append(lucideSpan('layers'), 'Click any moment to trace how Edith coordinates your agents');
       bar.append(title, pill(current.pillLabel, { tone: current.pillTone }));
 
       const body = el('div', 'ds-stage-body');
@@ -399,7 +399,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       const triggerPill = el('span', 'ds-menubar-trigger-pill');
       triggerPill.append(
         lucideSpan('activity'),
-        macView === 'live' ? 'Engram · 3 live' : 'Engram'
+        macView === 'live' ? 'Edith · 3 live' : 'Edith'
       );
       tray.append(triggerPill, el('span', '', 'Tue 9:42 AM'));
       strip.append(menus, tray);
@@ -420,7 +420,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
       const brandCopy = el('div');
       const isOnline = macView === 'live';
       brandCopy.append(
-        el('strong', '', 'Engram'),
+        el('strong', '', 'Edith'),
         el('span', '', isOnline ? 'Acme Studio · Live' : 'Local daemon ready · Unlinked')
       );
       brand.append(logoImg, brandCopy);
@@ -908,7 +908,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
         const pCopy = el('div', 'ds-phone-push-copy');
         const pHead = el('div', 'ds-phone-push-head');
         pHead.append(
-          el('strong', '', `Engram · ${p.agentLabel} (${p.project})`),
+          el('strong', '', `Edith · ${p.agentLabel} (${p.project})`),
           el('span', '', effectiveVerdict === 'pending' ? 'now' : 'resolved')
         );
         pCopy.append(
@@ -1171,7 +1171,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
     const renderStep3 = () => {
       const bar = el('div', 'ds-stage-bar');
       const title = el('span', 'ds-stage-title');
-      title.append(lucideSpan('shield-check'), 'Engram Console · Spheres & Memory Isolation');
+      title.append(lucideSpan('shield-check'), 'Edith Console · Spheres & Memory Isolation');
 
       const tabSeg = el('div', 'ds-segmented');
       tabSeg.setAttribute('role', 'group');
@@ -1843,7 +1843,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
 
         const right = el('div', 'ds-console-shell');
         const rTop = el('div', 'ds-console-topbar');
-        rTop.append(el('strong', '', 'Engram Rust Bi-Temporal PPR + Knapsack'), pill(tightBudget ? '420 / 450 B packed' : '810 / 900 B packed', { tone: 'success' }));
+        rTop.append(el('strong', '', 'Edith Rust Bi-Temporal PPR + Knapsack'), pill(tightBudget ? '420 / 450 B packed' : '810 / 900 B packed', { tone: 'success' }));
         const rBody = el('div', 'ds-console-body');
 
         const controls = el('div', 'ds-stage-actions');
@@ -2242,7 +2242,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Active Truth Top-1 (after v1 → v2 → v3 superseding)',
             sample: 'N = 120',
             rows: [
-              ['accent', 'Engram Bi-Temporal PPR', '100.0%', 100],
+              ['accent', 'Edith Bi-Temporal PPR', '100.0%', 100],
               ['', 'Cosine Top-K baseline', '7.5%', 7.5],
             ],
             note: 'Historical decisions often score higher cosine similarity than concise updates; active bi-temporal supersession edges close stale versions.',
@@ -2251,7 +2251,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Stale Decision Poisoning in Top-2 (lower is better)',
             sample: 'N = 120',
             rows: [
-              ['accent', 'Engram Bi-Temporal PPR', '0.0%', 0],
+              ['accent', 'Edith Bi-Temporal PPR', '0.0%', 0],
               ['danger', 'Cosine Top-K baseline', '100.0% poisoned', 100],
             ],
             note: 'Measures how often a superseded v1/v2 rule enters the agent’s Top-2 recalled context.',
@@ -2260,7 +2260,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Distinct Entity Coverage in 768 B Wire Budget',
             sample: 'N = 80',
             rows: [
-              ['accent', 'Engram Submodular Knapsack', '100.0% (0% dupes)', 100],
+              ['accent', 'Edith Submodular Knapsack', '100.0% (0% dupes)', 100],
               ['', 'Greedy score Top-K', '14.3% (66.7% dupes)', 14.3],
             ],
             note: 'Two-pass (1 - 1/e)/2 submodular packing maximizes distinct @actors, flags, and schemas per byte.',
@@ -2269,7 +2269,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: '1-Hop Linked Dependency Recall@2 & Time-Travel Replay',
             sample: 'N = 120',
             rows: [
-              ['accent', 'Engram PPR @2 (Time-travel: 100%)', '54.2%', 54.2],
+              ['accent', 'Edith PPR @2 (Time-travel: 100%)', '54.2%', 54.2],
               ['', 'Cosine Top-K @2 (no graph edges)', '0.0%', 0],
             ],
             note: 'Surfaces [[wiki-linked]] safety companions even when they share zero query keywords, while preserving 100% as-of T-20d replay.',
@@ -2284,7 +2284,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Adversarial Cross-Sphere & Client-Bleed Leakage (lower is better)',
             sample: 'N = 120',
             rows: [
-              ['accent', 'Engram Sphere-Clamped PPR', '0.0% leaked', 0],
+              ['accent', 'Edith Sphere-Clamped PPR', '0.0% leaked', 0],
               ['danger', 'Unscoped workspace vector store', '100.0% leaked', 100],
             ],
             note: 'Tested against 0.95–0.99 lexical/vector trap notes in personal/* and clients/globex/* with cross-sphere wiki-links.',
@@ -2293,7 +2293,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Mixed Personal + Client Write Leakage (lower is better)',
             sample: 'N = 80',
             rows: [
-              ['accent', 'Engram Split Conformal Lattice', '0.0% (100% quarantined)', 0],
+              ['accent', 'Edith Split Conformal Lattice', '0.0% (100% quarantined)', 0],
               ['danger', 'Single-label argmax classifier', '100.0% leaked', 100],
             ],
             note: '40 mixed/tainted writes all route to Attention Quarantine, while 40/40 (100%) clean single-sphere writes auto-file.',
@@ -2302,7 +2302,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: '8-Agent Concurrent Workboard Checkpoint Survival',
             sample: '800 writes',
             rows: [
-              ['accent', 'Engram Vector-Clock MvRegister CRDT', '100.0% survived', 100],
+              ['accent', 'Edith Vector-Clock MvRegister CRDT', '100.0% survived', 100],
               ['danger', 'SQL row Last-Write-Wins UPDATE', '12.5% (87.5% lost)', 12.5],
             ],
             note: '8 agents checkpointing in parallel across 100 rounds; verified 100% order-commutative across forward and reverse arrival orders.',
@@ -2311,7 +2311,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Concurrent Lead Next-Step Proposal Preservation',
             sample: '200 proposals',
             rows: [
-              ['accent', 'Engram MvRegister side-by-side branches', '100.0% preserved', 100],
+              ['accent', 'Edith MvRegister side-by-side branches', '100.0% preserved', 100],
               ['danger', 'SQL row Last-Write-Wins UPDATE', '0.0% both kept', 0],
             ],
             note: 'When Claude Code and Codex propose different next steps simultaneously, both branches survive for a 1-click merge.',
@@ -2371,17 +2371,17 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Overall LongMemEval-S Session Recall@5 (R@1: 88.5% · MRR: 92.1%)',
             sample: 'N = 470',
             rows: [
-              ['accent', 'Engram Bi-Temporal Turn-Graph ($0 API)', '97.0% (R@10: 98.5%)', 97],
+              ['accent', 'Edith Bi-Temporal Turn-Graph ($0 API)', '97.0% (R@10: 98.5%)', 97],
               ['', 'Whole-Session Okapi BM25 baseline', '97.2% (NDCG@5: 88.8%)', 97.2],
               ['', 'Whole-Session Cosine-64 baseline', '38.7% (R@1: 14.9%)', 38.7],
             ],
-            note: 'Evaluated on HuggingFace xiaowu0162/longmemeval-cleaned (470 answerable Qs; 30 _abs abstention items excluded). Engram leads Recall@1 (88.5%), All-Evidence@5 (92.3%), NDCG@5 (89.7%), and MRR (92.1%).',
+            note: 'Evaluated on HuggingFace xiaowu0162/longmemeval-cleaned (470 answerable Qs; 30 _abs abstention items excluded). Edith leads Recall@1 (88.5%), All-Evidence@5 (92.3%), NDCG@5 (89.7%), and MRR (92.1%).',
           },
           {
             title: 'Multi-Session Synthesis Recall@5 (Cross-Conversation Facts)',
             sample: 'N = 121',
             rows: [
-              ['accent', 'Engram Bi-Temporal Turn-Graph', '99.2% (R@10: 100%)', 99.2],
+              ['accent', 'Edith Bi-Temporal Turn-Graph', '99.2% (R@10: 100%)', 99.2],
               ['', 'Whole-Session Okapi BM25 baseline', '96.7% (All-Ev@5: 84.1%)', 96.7],
               ['', 'Whole-Session Cosine-64 baseline', '42.1%', 42.1],
             ],
@@ -2400,7 +2400,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
             title: 'Per-Query Recall Latency & API Cost on LongMemEval-S',
             sample: '$0.00 API',
             rows: [
-              ['accent', 'Engram Rust FFI PPR Query (48–56 passages)', 'p50 3.54 ms · p95 6.87 ms', 14],
+              ['accent', 'Edith Rust FFI PPR Query (48–56 passages)', 'p50 3.54 ms · p95 6.87 ms', 14],
               ['', 'Whole-Session BM25 scan baseline', 'p50 10.18 ms · p95 18.06 ms', 40],
               ['', 'Whole-Session Cosine-64 baseline', 'p50 25.21 ms · p95 53.01 ms', 100],
             ],

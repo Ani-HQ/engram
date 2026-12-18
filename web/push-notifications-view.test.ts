@@ -313,7 +313,7 @@ describe("PWA & Web Push environment detection and UI", () => {
     });
     const safariPrompt = safariView.promptElement as unknown as Element;
     expect(safariPrompt.hidden).toBe(false);
-    expect(safariPrompt.textContent).toContain("Add Engram to your Home Screen");
+    expect(safariPrompt.textContent).toContain("Add Edith to your Home Screen");
     await findButton(safariPrompt, "×")!.fire("click");
     expect(safariPrompt.hidden).toBe(true);
     safariView.dispose();

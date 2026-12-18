@@ -122,7 +122,7 @@ export function activityFeed(activities, options = {}) {
   return feed;
 }
 function receipt(action, key) {
-  const rows = [["Agent", action.agent], ["Tool", action.tool], ["Evidence", action.evidence === "observed" ? "Observed by Engram" : "Agent-reported"],
+  const rows = [["Agent", action.agent], ["Tool", action.tool], ["Evidence", action.evidence === "observed" ? "Observed by Edith" : "Agent-reported"],
     ["Status", action.status], ["Resource", action.resource], ["Run", action.runId], ["Action key", action.actionKey], ["Report ID", action.id],
     ["Started", exactTime(action.startedAt || action.occurredAt)], ["Received", exactTime(action.recordedAt)]];
   return h("details", { class: "work-log-details", "data-disclosure-key": `receipt:${key}` },
@@ -180,7 +180,7 @@ export function activityDetail(activity, { onResource, expandSteps = false } = {
         h("summary", { "data-focus-key": `steps:${activity.id}` }, icon("workflow", { size: 14 }), h("span", {}, plural(presentation.actions.length, "step")), h("span", { class: "activity-steps-caption" }, "Oldest first"), icon("chevron-down", { size: 14, class: "disclosure-chevron" })),
         activityLog(activity, { onResource })),
     h("div", { class: "activity-source-note" }, icon(activity.evidence === "observed" ? "shield-check" : "info", { size: 14 }), h("p", {},
-      presentation.evidence, ". ", activity.evidence === "observed" ? "Engram recorded this operation on its own service." : "External actions, outcomes and methods come from agent reports.")));
+      presentation.evidence, ". ", activity.evidence === "observed" ? "Edith recorded this operation on its own service." : "External actions, outcomes and methods come from agent reports.")));
 }
 // Compatibility for callers while the drawer moves to a single content view.
 export const activityOverview = activityDetail;

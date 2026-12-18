@@ -84,9 +84,9 @@ describe("generic connection composer", () => {
   test("OAuth setup help remains optional while access-key creation stays available", () => {
     for (const helpAgentId of ["claude", "chatgpt", "grok"]) {
       const view = render({ helpAgentId, helpExpanded: true });
-      expect(view.textContent).toContain("add Engram as a custom MCP connector with the endpoint above");
-      expect(view.textContent).toContain("sign in to your Engram workspace");
-      expect(view.textContent).toContain("this Engram installation support OAuth");
+      expect(view.textContent).toContain("add Edith as a custom MCP connector with the endpoint above");
+      expect(view.textContent).toContain("sign in to your Edith workspace");
+      expect(view.textContent).toContain("this Edith installation support OAuth");
       expect(nodes(view).filter(node => node.tag === "form")).toHaveLength(1);
       expect(nodes(view).some(node => node.tag === "pre" && node.attrs["aria-label"]?.includes("MCP configuration example"))).toBe(false);
       expect(disclosure(view, "key").open).toBe(false);

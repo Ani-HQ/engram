@@ -60,7 +60,7 @@ const activityExamples = [
   { date: '2026-12-04', coding: 8, engram: 0, tokens: 9000 },
   { date: '2026-12-05', coding: 0, engram: 0, tokens: 0 },
 ];
-const activityNames = { coding: 'coding calls', engram: 'Engram actions', tokens: 'tokens' };
+const activityNames = { coding: 'coding calls', engram: 'Edith actions', tokens: 'tokens' };
 const activityMaximums = Object.fromEntries(Object.keys(activityNames).map(key => [key, Math.max(1, ...activityExamples.map(day => day[key]))]));
 function activityDayExample(day, series = ['coding', 'engram', 'tokens'], disabled = false) {
   const button = document.createElement('button');
@@ -92,7 +92,7 @@ document.getElementById('activity-days-unavailable')?.append(
 document.getElementById('activity-days-private')?.append(...activityExamples.map(day => activityDayExample(day, ['coding', 'engram'])));
 for (const group of [
   { series: 'coding', label: 'Coding', source: 'Local session logs', total: '1,284', rows: [{ label: 'Edits', value: '240' }, { label: 'Commands', value: '420' }, { label: 'Reads', value: '500' }, { label: 'Searches', value: '124' }] },
-  { series: 'engram', label: 'Engram', source: 'Engram calls and agent reports', total: '246', rows: [{ label: 'Memory', value: '182' }, { label: 'Tasks', value: '64' }] },
+  { series: 'engram', label: 'Edith', source: 'Edith calls and agent reports', total: '246', rows: [{ label: 'Memory', value: '182' }, { label: 'Tasks', value: '64' }] },
 ]) {
   const section = document.createElement('section'); section.className = 'ds-activity-group';
   const head = document.createElement('div'); head.className = 'ds-activity-group-head';
@@ -678,7 +678,7 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       const pHead = document.createElement('div');
       pHead.className = 'ds-phone-push-head';
       const pTitle = document.createElement('strong');
-      pTitle.textContent = 'Engram · Example permission';
+      pTitle.textContent = 'Edith · Example permission';
       const pNow = document.createElement('span');
       pNow.textContent = 'now';
       pHead.append(pTitle, pNow);
@@ -722,7 +722,7 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
       const bRows = document.createElement('div');
       bRows.className = 'ds-bench-rows';
       for (const [tone, label, valText, pct] of [
-        ['accent', 'Engram Bi-Temporal PPR', '100.0%', 100],
+        ['accent', 'Edith Bi-Temporal PPR', '100.0%', 100],
         ['', 'Cosine Top-K baseline', '7.5%', 7.5],
       ]) {
         const r = document.createElement('div');

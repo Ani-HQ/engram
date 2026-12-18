@@ -4,14 +4,14 @@
 // into metadata that a host may fetch or display before authentication.
 function connectorBranding(host) {
   let url;
-  try { url = new URL(host); } catch { throw new TypeError('Engram branding requires an HTTP(S) origin'); }
+  try { url = new URL(host); } catch { throw new TypeError('Edith branding requires an HTTP(S) origin'); }
   if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
-    throw new TypeError('Engram branding requires an HTTP(S) origin');
+    throw new TypeError('Edith branding requires an HTTP(S) origin');
   }
   const origin = url.origin;
   return {
     name: 'engram',
-    title: 'Engram',
+    title: 'Edith',
     version: '0.1.0',
     description: 'Shared memory and activity across your agents.',
     websiteUrl: `${origin}/`,

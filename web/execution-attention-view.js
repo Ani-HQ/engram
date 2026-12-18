@@ -4,7 +4,7 @@ import { renderMarkdown } from './markdown.js';
 import { attentionKinds, attentionStatus, attentionAvailability, filterAttention, isWaitingAttention, operationFields, stableWorkOrder, workTime, workAgo, workDeadline } from './work-board-model.js';
 import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, productName, codeScope, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, refreshWorkTimes } from './work-board-dom.js';
 
-const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent', response_window_ended: 'Engram response window ended' };
+const EVENT_LABELS = { requested: 'Request received', request_received: 'Request received', reported: 'Agent report received', decision: 'Decision saved', decision_queued: 'Decision saved', decision_returned: 'Response returned', acknowledged: 'Native agent acknowledged', started: 'Action started', completed: 'Action completed', denied: 'Request denied', expired: 'Request expired', cancelled: 'Request cancelled', answered_elsewhere: 'Resolved in terminal or agent', response_window_ended: 'Edith response window ended' };
 
 function balanceTruncatedMarkdown(raw) {
   return String(raw || '').replace(/\r\n/g, '\n').split('\n').map(line => {
@@ -277,8 +277,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         { label: 'Machine', value: item.host || 'Not supplied' }, { label: 'Runtime profile', value: item.profile || 'Not supplied' },
         { label: 'Session', value: item.sessionId || 'Not supplied' }, { label: 'Connection', value: detailData.runtime?.status || 'Not confirmed', note: detailData.runtime?.lastSeenAt ? `Last contact ${workTime(detailData.runtime.lastSeenAt)}` : undefined },
         { label: 'Native deadline', value: item.expiresAt ? workTime(item.expiresAt) : 'Deadline not supplied' },
-        ...(item.responseWindowEndsAt ? [{ label: 'Engram response window', value: workTime(item.responseWindowEndsAt) }] : []),
-      ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Engram cannot provide.')),
+        ...(item.responseWindowEndsAt ? [{ label: 'Edith response window', value: workTime(item.responseWindowEndsAt) }] : []),
+      ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Edith cannot provide.')),
       workSection('History', timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
       h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
       h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean);

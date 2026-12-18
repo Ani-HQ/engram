@@ -73,7 +73,7 @@ test('guided setup handles native files and keeps provider-managed workflows exp
   expect(grok.textContent).toContain('Private skills');
   expect(grok.textContent).toContain('Connect apps');
   expect(grok.textContent).toContain('Your plugins');
-  expect(grok.textContent).toContain('Use Engram shared memory for this task');
+  expect(grok.textContent).toContain('Use Edith shared memory for this task');
   expect(grok.textContent).toContain('If the client offers a skill picker');
   expect(grok.textContent).not.toContain('/ or @ skill picker');
   expect(grok.textContent).toContain('does not guarantee use in every session');

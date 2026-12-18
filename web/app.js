@@ -37,7 +37,7 @@ import { pushNotificationsView } from "./push-notifications-view.js";
 import { workboardView } from "./workboard-view.js";
 import { spheresView } from "./spheres-view.js";
 import { agentUsageView } from "./agent-usage-view.js";
-import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator } from "./design-system.js";
+import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
 import { deviceView } from "./device-view.js";
@@ -63,6 +63,14 @@ function paletteGroups() {
   actions.push({ label: "Search activity", glyph: icon("search", { size: 16 }), keywords: "find", run: () => { location.hash = "activity"; setTimeout(() => document.querySelector(".search")?.focus(), 50); } },
     { label: "Copy setup command", glyph: icon("terminal", { size: 16 }), keywords: "npx install cli", run: async () => { if (await copy(installCommand(location.origin))) showToast("Setup command copied", { glyph: icon("check", { size: 15 }) }); } });
   if (setupState()) actions.push({ label: "Open getting started", glyph: icon("circle-play", { size: 16 }), run: () => openSetup() });
+  const themeApi = typeof window !== "undefined" ? window.__edithTheme : null;
+  if (themeApi) {
+    actions.push(
+      { label: "Switch to light mode", glyph: icon("sun", { size: 16 }), keywords: "theme appearance bright", run: () => { themeApi.setPreference("light"); showToast("Light mode enabled", { glyph: icon("sun", { size: 15 }) }); } },
+      { label: "Switch to dark mode", glyph: icon("moon", { size: 16 }), keywords: "theme appearance night", run: () => { themeApi.setPreference("dark"); showToast("Dark mode enabled", { glyph: icon("moon", { size: 15 }) }); } },
+      { label: "Match system appearance", glyph: icon("sliders-horizontal", { size: 16 }), keywords: "theme appearance auto os", run: () => { themeApi.setPreference("system"); showToast("Following system appearance", { glyph: icon("check", { size: 15 }) }); } },
+    );
+  }
   const orgs = (state.session.orgs || []).filter(org => org.id !== state.session.org.id);
   const groups = [{ label: "Pages", items: pages }, { label: "Actions", items: actions }];
   if (orgs.length) groups.push({ label: "Switch workspace", items: orgs.map(org => ({ label: org.name, glyph: icon(org.kind === "personal" ? "user" : "users", { size: 16 }), keywords: "workspace org", run: () => switchOrg(String(org.id)) })) });
@@ -482,7 +490,7 @@ function render() {
     ...(state.demo ? [el("div", { class: "demo" }, "Local preview", el("span", {}, "Sample data. No connected accounts are being monitored."))] : []),
     el("header", { class: "ds-topbar app-bar" },
       iconButton(navigationOpen ? "x" : "menu", "Navigation", () => setNavigationOpen(!navigationOpen), { class: "ds-icon-button mobile-navigation-toggle", "aria-controls": "workspace-navigation", "aria-expanded": String(navigationOpen) }),
-      el("a", { class: "topbar-logo", href: "#activity", "aria-label": "engram home" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 22, height: 22, alt: "" })),
+      el("a", { class: "topbar-logo", href: "#activity", "aria-label": "Edith home" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 22, height: 22, alt: "" })),
       el("nav", { class: "ds-crumbs", "aria-label": "Breadcrumb" },
         el("span", { class: "ds-crumb-sep", "aria-hidden": "true" }, "/"),
         el("div", { class: "ds-crumb workspace-picker", title: "Switch workspace" },
@@ -494,8 +502,9 @@ function render() {
       el("div", { class: "topbar-actions" },
         !["connect", "device"].includes(state.view) && setupState() && !onboardingProgress(setupState()?.data).done && button([icon("circle-play", { size: 14 }), "Getting started"], openSetup, { class: "text small setup-resume", "aria-label": "Open getting started guide", "aria-controls": "setup-slot" }),
         state.session.role === "owner" && state.view !== "showcase" && button([icon("share-2", { size: 14 }), "Share activity"], () => { location.hash = "showcase"; }, { class: "ds-topbar-action topbar-share" }),
-        el("a", { class: "ds-topbar-action topbar-feedback", href: "mailto:ani@odstdio.com?subject=Engram%20feedback" }, "Feedback"),
+        el("a", { class: "ds-topbar-action topbar-feedback", href: "mailto:ani@odstdio.com?subject=Edith%20feedback" }, "Feedback"),
         el("button", { type: "button", class: "ds-search-trigger", onclick: () => palette.open(), "aria-label": "Open command menu", "aria-keyshortcuts": "Meta+K Control+K" }, icon("search", { size: 14 }), el("span", {}, "Search…"), el("kbd", {}, isMac ? "⌘K" : "Ctrl K")),
+        themeToggle({ className: "topbar-theme-toggle" }),
         el("a", { class: "ds-topbar-button", href: "/support", target: "_blank", rel: "noopener", "aria-label": "Help and support", title: "Help & support" }, icon("life-buoy", { size: 15 })),
         el("details", { class: "account-menu" },
           el("summary", { class: "ds-topbar-button", "aria-label": "Account" }, el("span", { class: "account-initial", "aria-hidden": "true" }, (state.session.email || state.session.name || "E").slice(0, 1).toUpperCase())),
@@ -505,6 +514,10 @@ function render() {
             el("a", { href: "/privacy", role: "menuitem" }, icon("shield-check", { size: 14 }), "Privacy & data"),
             el("a", { href: "/support", role: "menuitem" }, icon("life-buoy", { size: 14 }), "Help & support"),
             button([icon("keyboard", { size: 14 }), "Command menu", el("kbd", {}, isMac ? "⌘K" : "Ctrl K")], () => palette.open(), { role: "menuitem" }),
+            ...(window.__edithTheme ? [
+              button([icon(window.__edithTheme.getResolved() === "dark" ? "sun" : "moon", { size: 14 }), window.__edithTheme.getResolved() === "dark" ? "Light mode" : "Dark mode"], () => { window.__edithTheme.toggle(); }, { role: "menuitem" }),
+              button([icon("sliders-horizontal", { size: 14 }), "Match system theme"], () => { window.__edithTheme.setPreference("system"); }, { role: "menuitem" }),
+            ] : []),
             button([icon("log-out", { size: 14 }), "Sign out"], signOut, { role: "menuitem", class: "account-sign-out" }))))),
     el("div", { class: "app-shell", "data-shell": "rail" },
       el("div", { class: "app-rail-backdrop", "aria-hidden": "true", "data-navigation-open": String(navigationOpen), onclick: () => setNavigationOpen(false, true) }),
@@ -614,7 +627,7 @@ function activityView() {
   if (activityHandoffsActive()) return [heading("Activity", "Saved task records any connected agent can continue."), activitySections({ tab: "handoffs", ...activitySectionHrefs() }), handoffsSection()];
   const checking = activityChecksActive(), memory = state.activityKind === "memory";
   const description = checking ? "Review recorded work for loose ends, find related activity, and prepare a handoff."
-    : memory ? "Memory calls recorded by Engram in this workspace." : state.activityKind === "tasks" ? "Steps, progress, and outcomes reported by your agents." : "Memory calls and agent-reported work across this workspace.";
+    : memory ? "Memory calls recorded by Edith in this workspace." : state.activityKind === "tasks" ? "Steps, progress, and outcomes reported by your agents." : "Memory calls and agent-reported work across this workspace.";
   return [heading("Activity", description, !checking && el("div", { class: "activity-refresh-controls" },
     el("span", { class: "activity-refresh-label" }, state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : liveStreamConnected ? "Live updates" : "Auto-updates every 5s"),
     iconButton("refresh-cw", "Refresh activity", () => loadActivity(), { id: "activity-refresh" }))),
@@ -723,7 +736,7 @@ function activityResults() {
         state.more && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadActivity({ append: true }), { class: "small", disabled: state.loading }))) : state.loading ? activitySkeleton() : state.error ? null : empty(filtered ? "No results found" : state.activityKind === "tasks" ? "No task reports yet" : "No activity yet", filtered ? "Nothing matches these filters. Try a different search, or clear the filters." : state.activityKind === "tasks" ? "Agents report progress and outcomes here once task reporting is set up. Their memory calls are already in All activity." : "Ask a connected agent to save or recall a memory and its calls show up here. Work in other tools appears when the agent reports it.",
       !filtered && state.activityKind === "tasks" ? el("div", { class: "task-empty-actions" }, button("Set up reporting", taskReportingHelp, { class: "primary" }), button("See all activity", () => changeActivityKind("all"))) : button(filtered ? "Clear filters" : "View connections", () => { if (filtered) clearActivityFilters(); else location.hash = "connect"; })),
     state.activities.length > 100 && el("div", { class: "activity-history-paused", role: "status" }, icon("pause", { size: 13 }), "Live refresh is paused while you explore older work.", button("Back to latest", () => loadActivity(), { class: "text small" })),
-    el("p", { class: "activity-footnote" }, icon("shield-check", { size: 13 }), memory ? "Private to this workspace. These operations were observed by Engram." : "Private to this workspace. Memory calls are recorded by Engram; external work comes from agent reports."),
+    el("p", { class: "activity-footnote" }, icon("shield-check", { size: 13 }), memory ? "Private to this workspace. These operations were observed by Edith." : "Private to this workspace. Memory calls are recorded by Edith; external work comes from agent reports."),
   ];
 }
 function refreshActivityResults() {
@@ -1354,7 +1367,7 @@ function connectionHelp(connection) {
     el("div", { class: "detail-tool-icon" }, visualIcon(agentVisual(connection.agent, { ...connection, harness: connection.harness || connectionClient(connection).harness || "other" }), { size: 26 })),
     el("h2", { id: "detail-title" }, agentIdentity(connection.agent)?.name || connection.displayName || connection.name || "Agent connection"),
     el("p", { class: "detail-note", title: connectionClient(connection).detail }, `Client: ${connectionClient(connection).label}`),
-    el("p", { class: "detail-note" }, archived ? "This connection is archived and disconnected. Its memory and activity stay available. Restore it to the current list, then reconnect separately when you need it." : reconnect ? "This authorization no longer grants access. Reconnect in the agent, or replace its access key." : connection.status === "authorized" ? "This authorization can access Engram. Activity appears when the agent makes memory calls or reports its work." : "This connection's access could not be verified. Refresh Connections to check its current status."),
+    el("p", { class: "detail-note" }, archived ? "This connection is archived and disconnected. Its memory and activity stay available. Restore it to the current list, then reconnect separately when you need it." : reconnect ? "This authorization no longer grants access. Reconnect in the agent, or replace its access key." : connection.status === "authorized" ? "This authorization can access Edith. Activity appears when the agent makes memory calls or reports its work." : "This connection's access could not be verified. Refresh Connections to check its current status."),
     !archived && agentIdentitySection(connection, { owner, save: body => workspaceApi(workspaceId).saveAgentIdentity(body), onSaved: identity => {
       if (workspaceId !== state.session?.org.id || epoch !== authEpoch || !state.connections) return;
       const others = (state.connections.identities || []).filter(row => !(row.agent === identity.agent && row.kind === identity.kind));
@@ -1379,9 +1392,9 @@ function connectionHelp(connection) {
     el("p", { class: "detail-note" }, reporting.detail),
     memoryUsagePanel(connection),
     !archived && el("details", { class: "connection-guide" }, el("summary", {}, "Reconnect from your agent"), el("ol", {},
-      el("li", {}, "Open the agent’s MCP or connector settings and choose Engram."),
+      el("li", {}, "Open the agent’s MCP or connector settings and choose Edith."),
       el("li", {}, "Use this endpoint, then sign in or update the bearer token as required by the agent."),
-      el("li", {}, "Ask the agent to call Engram’s whoami tool, then refresh Connections to check for contact.")),
+      el("li", {}, "Ask the agent to call Edith’s whoami tool, then refresh Connections to check for contact.")),
       el("div", { class: "endpoint" }, el("code", {}, endpoint), copyButton("Copy", endpoint)),
       el("p", { class: "detail-note" }, "For access keys, replace the bearer token in the agent’s MCP settings with a fresh key. Give each agent or computer its own connection."),
     owner && connection.kind === "token" && button("Create a fresh key", () => {
@@ -1518,7 +1531,7 @@ function tokenDetail(data, helpAgentId = "") {
   const refresh = () => { promptPreview.textContent = showMasked(fullPrompt() || ""); configPreview.textContent = showMasked(accessKeyConfiguration(format.value, data.mcp, secret.value)); };
   const panels = {
     prompt: el("div", { class: "ds-stack connection-ready-panel", id: "ready-panel-prompt", role: "tabpanel", "aria-labelledby": "ready-tab-prompt" },
-      el("p", { class: "ds-hint" }, "Paste this into the agent. It adds Engram with your key and checks the connection. The key will be in that agent’s chat history; use the configuration file instead to keep it out."),
+      el("p", { class: "ds-hint" }, "Paste this into the agent. It adds Edith with your key and checks the connection. The key will be in that agent’s chat history; use the configuration file instead to keep it out."),
       el("div", { class: "ds-row" }, copyButton("Copy setup prompt with key", () => fullPrompt() || "", { class: "primary small", "data-connection-focus": "ready-prompt" })),
       el("details", { class: "connection-setup-disclosure" }, el("summary", {}, "Review prompt"), promptPreview)),
     config: el("div", { class: "ds-stack connection-ready-panel", id: "ready-panel-config", role: "tabpanel", "aria-labelledby": "ready-tab-config", hidden: true },
@@ -1554,7 +1567,7 @@ function disconnect(name) {
     try { await api.revokeToken(name, workspaceId); if (workspaceId !== state.session?.org.id || requestId !== detailGeneration) return; closeDetail(); toast("Agent disconnected"); loadConnections(); }
     catch (error) { if (workspaceId !== state.session?.org.id || requestId !== detailGeneration) return; if (error instanceof AuthError) return expired("Your session expired. Please sign in again."); toast(errorMessage(error)); busy(confirmButton, "Disconnect agent", false); }
   }, { class: "primary" });
-  showDetail("Connection", [el("h2", { id: "detail-title" }, `Disconnect ${name}?`), el("p", { class: "detail-note" }, "This revokes its access to Engram. Its existing activity and memory stay available."), confirmButton]);
+  showDetail("Connection", [el("h2", { id: "detail-title" }, `Disconnect ${name}?`), el("p", { class: "detail-note" }, "This revokes its access to Edith. Its existing activity and memory stay available."), confirmButton]);
 }
 function showcaseView() {
   if (state.session.role !== "owner") return [heading("Public profile", "A shareable view of your agents’ work."), empty("Managed by your workspace owner", "Only workspace owners can publish a profile and choose its sharing scope.")];
@@ -1666,7 +1679,7 @@ function showcaseView() {
     sectionCard("showcase-activity-title", "Activity sharing", "What the profile shows about your agents’ work.",
       settingRow("Share activity", el("p", { class: "ds-settings-help", id: "activity-sharing-note" }, "Show agent products, services, broad action labels, status, and receipt times."), showActivity, "showcase-show-activity"),
       el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-settings-help" }, "Off hides the activity stream. Counts, broad categories, and any highlights you write can still appear on a published profile. Review the preview before saving; saved changes to a published profile become public.")),
-      tokensSupported && settingRow("Show token usage", el("p", { class: "ds-settings-help", id: "token-sharing-note" }, "Show the all-time token total, today’s count, the input, output and cache mix, and totals per agent product. Counts come from each agent’s local session log, sent by the Engram connector. Only counts are shared."), showTokens, "showcase-show-tokens"),
+      tokensSupported && settingRow("Show token usage", el("p", { class: "ds-settings-help", id: "token-sharing-note" }, "Show the all-time token total, today’s count, the input, output and cache mix, and totals per agent product. Counts come from each agent’s local session log, sent by the Edith connector. Only counts are shared."), showTokens, "showcase-show-tokens"),
       el("div", { class: "ds-settings-foot" }, feedback, el("span", { class: "ds-settings-note showcase-save-hint" }, saved.published ? "Changes update your public page." : "Saving keeps your profile private."), cancel, save)));
   const urls = state.showcase.urls;
   return [
@@ -1688,7 +1701,7 @@ function showcaseView() {
           saved.published && el("div", { class: "profile-link-actions" }, el("a", { href: urls.page, target: "_blank", rel: "noopener", class: "button-link" }, "Open profile"), el("a", { href: urls.card, target: "_blank", rel: "noopener", class: "button-link" }, icon("share-2", { size: 14 }), "Social card")),
           !saved.published && el("p", { class: "field-hint" }, "Publish to activate the profile, JSON endpoint, and live stream. Unpublishing disables all three."),
           saved.published && el("details", {}, el("summary", {}, "Live website embed"), el("p", { class: "detail-note" }, "Paste this into your website for live counts, or use EventSource in your own design. JSON and the stream follow the sharing scope saved above."), el("pre", {}, liveEmbed(urls.stream || `${urls.json}/stream`)), copyButton("Copy live embed", liveEmbed(urls.stream || `${urls.json}/stream`))),
-          saved.published && el("details", {}, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages that do not run JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Engram" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Engram" /></a>`))))),
+          saved.published && el("details", {}, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages that do not run JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Edith" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Edith" /></a>`))))),
       el("aside", { class: "showcase-preview ds-preview-panel", "aria-label": "Public preview" },
         el("div", { class: "ds-panel-head" }, el("span", { class: "preview-label" }, icon("eye", { size: 13 }), "Preview"), el("span", { class: "showcase-preview-status" }, sourceIds(draft) !== sourceIds(saved) ? "Save sources to recalculate the preview" : "What others will see")),
         el("div", { class: "ds-preview-body" }, preview))),
