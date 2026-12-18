@@ -1,10 +1,10 @@
 cask "engram" do
   version "0.1.0"
-  sha256 "d6d66bc331d3805aa74c9de56f3d57c83783f44064f169bcf7771e297088804a"
+  sha256 "de80cbc45e21cff12325d5c80e5f7ad7395e4064ec625dbae405088faf57eabc"
 
   url "https://github.com/Ani-HQ/engram/releases/download/v#{version}/Engram-macOS-arm64.dmg"
-  name "Engram"
-  desc "Menu-bar local hub, Keychain credential store, and 2-5ms hooks for Engram"
+  name "Edith"
+  desc "Menu-bar local hub, Keychain credential store, and 2-5ms hooks for Edith"
   homepage "https://engram.ani.computer"
 
   depends_on macos: ">= :sonoma"
