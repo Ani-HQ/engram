@@ -2,11 +2,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::catalog::DiscoveredLocalAgent;
+use crate::catalog::{find_binary, DiscoveredLocalAgent};
 use crate::handoff::{normalize_runtime_id, runtime_display_label};
 use crate::keychain::write_private_bytes;
 use crate::remote_control::format_utc_iso_ms;
@@ -18,6 +20,19 @@ const TOKEN_TAIL_BYTES: u64 = 524_288;
 const MAX_CLAUDE_STATUSLINE_BYTES: u64 = 65_536;
 const CLAUDE_QUOTA_MAX_AGE_MS: i64 = 7 * 86_400_000;
 const SCAN_BUDGET_MS: u128 = 160;
+const CODEX_LIVE_CACHE_TTL_MS: i64 = 60_000;
+const CODEX_LIVE_FAIL_CACHE_TTL_MS: i64 = 10_000;
+const CODEX_LIVE_PROBE_TIMEOUT_MS: u64 = 4_000;
+
+#[derive(Default)]
+struct CodexLiveCache {
+    home: Option<PathBuf>,
+    auth_mtime_ms: Option<i64>,
+    probed_at_ms: i64,
+    reading: Option<CodexQuotaReading>,
+}
+
+static CODEX_LIVE_CACHE: OnceLock<Mutex<CodexLiveCache>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +193,74 @@ fn codex_window_meta(slot: &str, window_minutes: Option<i64>) -> (String, String
     }
 }
 
+fn parse_iso_utc_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let core = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix("+00:00"))?;
+    let (date_str, time_str) = core.split_once('T')?;
+    let mut dparts = date_str.split('-');
+    let year: i64 = dparts.next()?.parse().ok()?;
+    let month: i64 = dparts.next()?.parse().ok()?;
+    let day: i64 = dparts.next()?.parse().ok()?;
+    if dparts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hms, frac) = match time_str.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (time_str, ""),
+    };
+    let mut tparts = hms.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let minute: i64 = tparts.next()?.parse().ok()?;
+    let second: i64 = tparts.next()?.parse().ok()?;
+    if tparts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let millis: i64 = if frac.is_empty() {
+        0
+    } else {
+        let mut ms = 0i64;
+        for (idx, b) in frac.as_bytes().iter().take(3).enumerate() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            let mult = match idx {
+                0 => 100,
+                1 => 10,
+                _ => 1,
+            };
+            ms += i64::from(b - b'0') * mult;
+        }
+        ms
+    };
+
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(secs.saturating_mul(1_000).saturating_add(millis))
+}
+
+fn file_mtime_ms(path: &Path) -> Option<i64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
 fn parse_codex_window(
     obj: &Value,
     slot: &str,
@@ -185,12 +268,19 @@ fn parse_codex_window(
     now_epoch_ms: i64,
 ) -> Option<QuotaWindow> {
     let w = obj.as_object()?;
-    let used = w.get("used_percent").and_then(Value::as_f64)?;
+    let used = w
+        .get("used_percent")
+        .or_else(|| w.get("usedPercent"))
+        .and_then(Value::as_f64)?;
     let mins = w
         .get("window_minutes")
+        .or_else(|| w.get("windowDurationMins"))
         .and_then(Value::as_i64)
         .filter(|m| *m > 0 && *m <= 525_600);
-    let resets = w.get("resets_at").and_then(Value::as_i64);
+    let resets = w
+        .get("resets_at")
+        .or_else(|| w.get("resetsAt"))
+        .and_then(Value::as_i64);
     let (mut id, label) = codex_window_meta(slot, mins);
     if !seen_ids.insert(id.clone()) {
         id = format!("{id}_{slot}");
@@ -199,14 +289,162 @@ fn parse_codex_window(
     clean_window(id, label, used, mins, resets, now_epoch_ms)
 }
 
-pub fn read_codex_quota(home: &Path, now_epoch_ms: i64) -> Option<CodexQuotaReading> {
+fn extract_codex_windows(rl_obj: &serde_json::Map<String, Value>, now_epoch_ms: i64) -> (Option<String>, Vec<QuotaWindow>) {
+    let plan = rl_obj
+        .get("plan_type")
+        .or_else(|| rl_obj.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 40)
+        .map(str::to_string);
+    let mut seen_ids = HashSet::new();
+    let mut windows = Vec::new();
+    if let Some(p) = rl_obj.get("primary") {
+        if let Some(win) = parse_codex_window(p, "primary", &mut seen_ids, now_epoch_ms) {
+            windows.push(win);
+        }
+    }
+    if let Some(s) = rl_obj.get("secondary") {
+        if let Some(win) = parse_codex_window(s, "secondary", &mut seen_ids, now_epoch_ms) {
+            windows.push(win);
+        }
+    }
+    (plan, windows)
+}
+
+pub fn parse_codex_app_server_rate_limits(val: &Value, now_epoch_ms: i64) -> Option<CodexQuotaReading> {
+    let res = val.get("result")?;
+    let rl_val = res
+        .get("rateLimits")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            res.get("rateLimitsByLimitId")
+                .and_then(|m| m.get("codex"))
+                .filter(|v| !v.is_null())
+        })?;
+    let rl_obj = rl_val.as_object()?;
+    let (plan_type, windows) = extract_codex_windows(rl_obj, now_epoch_ms);
+    if windows.is_empty() && plan_type.is_none() {
+        return None;
+    }
+    Some(CodexQuotaReading {
+        plan_type,
+        windows,
+        observed_at: Some(format_utc_iso_ms(now_epoch_ms)),
+    })
+}
+
+fn build_codex_probe_path(codex_bin: &Path, home: &Path) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = codex_bin.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(home.join(".local/share/fnm/aliases/default/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn probe_codex_live_quota(home: &Path, now_epoch_ms: i64) -> Option<(i64, CodexQuotaReading)> {
+    let auth_path = home.join(".codex").join("auth.json");
+    if !auth_path.is_file() {
+        return None;
+    }
+    let auth_mtime_ms = file_mtime_ms(&auth_path);
+    let cache_lock = CODEX_LIVE_CACHE.get_or_init(|| Mutex::new(CodexLiveCache::default()));
+
+    if let Ok(guard) = cache_lock.lock() {
+        let same_home = guard.home.as_deref() == Some(home);
+        let same_auth = guard.auth_mtime_ms == auth_mtime_ms;
+        let age = now_epoch_ms - guard.probed_at_ms;
+        let ttl = if guard.reading.is_some() {
+            CODEX_LIVE_CACHE_TTL_MS
+        } else {
+            CODEX_LIVE_FAIL_CACHE_TTL_MS
+        };
+        if same_home && same_auth && (0..ttl).contains(&age) {
+            return guard.reading.clone().map(|r| (guard.probed_at_ms, r));
+        }
+    }
+
+    let mut probed: Option<CodexQuotaReading> = None;
+    if let Some(codex_bin) = find_binary("codex", home) {
+        let path_env = build_codex_probe_path(&codex_bin, home);
+        if let Ok(mut child) = Command::new(&codex_bin)
+            .args(["app-server", "--stdio"])
+            .env("PATH", path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            // Keep stdin open until the RPC reply arrives; codex app-server exits on stdin EOF.
+            let mut stdin_guard = child.stdin.take();
+            let write_ok = if let Some(ref mut stdin) = stdin_guard {
+                let payload = concat!(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"engram","version":"0.1.0"}}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":null}"#,
+                    "\n"
+                );
+                stdin.write_all(payload.as_bytes()).is_ok() && stdin.flush().is_ok()
+            } else {
+                false
+            };
+
+            if write_ok {
+                if let Some(stdout) = child.stdout.take() {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(stdout);
+                        for line_res in reader.lines() {
+                            let Ok(line) = line_res else {
+                                break;
+                            };
+                            let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                                continue;
+                            };
+                            if val.get("id").and_then(Value::as_i64) == Some(2) {
+                                let _ = tx.send(val);
+                                break;
+                            }
+                        }
+                    });
+                    if let Ok(resp) = rx.recv_timeout(Duration::from_millis(CODEX_LIVE_PROBE_TIMEOUT_MS)) {
+                        probed = parse_codex_app_server_rate_limits(&resp, now_epoch_ms);
+                    }
+                }
+            }
+            drop(stdin_guard);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    if let Ok(mut guard) = cache_lock.lock() {
+        guard.home = Some(home.to_path_buf());
+        guard.auth_mtime_ms = auth_mtime_ms;
+        guard.probed_at_ms = now_epoch_ms;
+        guard.reading = probed.clone();
+    }
+    probed.map(|r| (now_epoch_ms, r))
+}
+
+fn read_codex_quota_from_sessions(home: &Path, now_epoch_ms: i64) -> Option<(i64, CodexQuotaReading)> {
     let sessions_dir = home.join(".codex").join("sessions");
     let mut files = Vec::new();
     collect_recent_files(&sessions_dir, ".jsonl", 5, &mut files);
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut fallback_plan: Option<String> = None;
 
-    for (_mtime, path) in files.into_iter().take(MAX_SCAN_FILES) {
+    let mut fallback_plan: Option<String> = None;
+    let mut best: Option<(i64, CodexQuotaReading)> = None;
+
+    for (mtime_ms, path) in files.into_iter().take(MAX_SCAN_FILES) {
         let Some(tail) = read_tail_text(&path, TAIL_BYTES) else {
             continue;
         };
@@ -224,46 +462,65 @@ pub fn read_codex_quota(home: &Path, now_epoch_ms: i64) -> Option<CodexQuotaRead
             let Some(rl_obj) = rl.and_then(Value::as_object) else {
                 continue;
             };
-            let plan = rl_obj
-                .get("plan_type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 40)
-                .map(str::to_string);
+            let (plan, windows) = extract_codex_windows(rl_obj, now_epoch_ms);
             if fallback_plan.is_none() {
                 fallback_plan = plan.clone();
             }
-            let mut seen_ids = HashSet::new();
-            let mut windows = Vec::new();
-            if let Some(p) = rl_obj.get("primary") {
-                if let Some(win) = parse_codex_window(p, "primary", &mut seen_ids, now_epoch_ms) {
-                    windows.push(win);
-                }
+            if windows.is_empty() {
+                continue;
             }
-            if let Some(s) = rl_obj.get("secondary") {
-                if let Some(win) = parse_codex_window(s, "secondary", &mut seen_ids, now_epoch_ms) {
-                    windows.push(win);
-                }
+            let ts_str = obj
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let event_ms = ts_str
+                .as_deref()
+                .and_then(parse_iso_utc_ms)
+                .unwrap_or(mtime_ms);
+            let reading = CodexQuotaReading {
+                plan_type: plan.or_else(|| fallback_plan.clone()),
+                windows,
+                observed_at: ts_str.or_else(|| Some(format_utc_iso_ms(event_ms))),
+            };
+            if best.as_ref().map(|(best_ms, _)| event_ms > *best_ms).unwrap_or(true) {
+                best = Some((event_ms, reading));
             }
-            if !windows.is_empty() {
-                let observed_at = obj
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| Some(format_utc_iso_ms(now_epoch_ms)));
-                return Some(CodexQuotaReading {
-                    plan_type: plan.or(fallback_plan),
-                    windows,
-                    observed_at,
-                });
-            }
+            break;
         }
     }
-    fallback_plan.map(|plan| CodexQuotaReading {
-        plan_type: Some(plan),
-        windows: Vec::new(),
-        observed_at: None,
+
+    best.or_else(|| {
+        fallback_plan.map(|plan| {
+            (
+                0,
+                CodexQuotaReading {
+                    plan_type: Some(plan),
+                    windows: Vec::new(),
+                    observed_at: None,
+                },
+            )
+        })
     })
+}
+
+pub fn read_codex_quota(home: &Path, now_epoch_ms: i64) -> Option<CodexQuotaReading> {
+    let live = probe_codex_live_quota(home, now_epoch_ms);
+    let session = read_codex_quota_from_sessions(home, now_epoch_ms);
+
+    match (live, session) {
+        (Some((live_ms, live_r)), Some((sess_ms, sess_r))) => {
+            if !live_r.windows.is_empty() && (live_ms >= sess_ms || live_r.plan_type != sess_r.plan_type) {
+                Some(live_r)
+            } else if !sess_r.windows.is_empty() {
+                Some(sess_r)
+            } else {
+                Some(live_r)
+            }
+        }
+        (Some((_, live_r)), None) => Some(live_r),
+        (None, Some((_, sess_r))) => Some(sess_r),
+        (None, None) => None,
+    }
 }
 
 pub fn handle_claude_statusline_input(data_dir: &Path, raw: &str, observed_at_ms: i64) -> Result<(), String> {
@@ -818,5 +1075,68 @@ mod tests {
         assert_eq!(items[0].harness, "codex");
         assert_eq!(items[1].harness, "claude-code");
         assert_eq!(items[2].harness, "cursor");
+    }
+
+    #[test]
+    fn codex_session_scan_prefers_newest_event_timestamp_over_file_mtime() {
+        let home = temp_dir("codex-ts-order");
+        let old_dir = home.join(".codex/sessions/2026/12/12");
+        let new_dir = home.join(".codex/sessions/2026/12/17");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let newer_event_file = new_dir.join("rollout-newer.jsonl");
+        fs::write(
+            &newer_event_file,
+            r#"{"timestamp":"2026-12-16T22:04:05.761Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"pro","primary":{"used_percent":100.0,"window_minutes":10080,"resets_at":1798000000}}}}"#,
+        )
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(25));
+        let touched_older_file = old_dir.join("rollout-older-touched.jsonl");
+        fs::write(
+            &touched_older_file,
+            concat!(
+                r#"{"timestamp":"2026-12-16T07:48:39.079Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"pro","primary":{"used_percent":77.0,"window_minutes":10080,"resets_at":1798000000}}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-18T09:08:19.123Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let reading = read_codex_quota(&home, 1_797_560_000_000i64).unwrap();
+        assert_eq!(reading.windows.len(), 1);
+        assert_eq!(reading.windows[0].remaining_percent, 0.0);
+        assert_eq!(reading.observed_at.as_deref(), Some("2026-12-16T22:04:05.761Z"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parses_codex_app_server_rate_limits_response() {
+        let json: Value = serde_json::from_str(
+            r#"{
+              "id": 2,
+              "result": {
+                "rateLimits": {
+                  "limitId": "codex",
+                  "primary": { "usedPercent": 0, "windowDurationMins": 10080, "resetsAt": 1798188959 },
+                  "secondary": null,
+                  "planType": "promax"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let reading = parse_codex_app_server_rate_limits(&json, 1_797_590_000_000i64).unwrap();
+        assert_eq!(reading.plan_type.as_deref(), Some("promax"));
+        assert_eq!(reading.windows.len(), 1);
+        assert_eq!(reading.windows[0].id, "weekly");
+        assert_eq!(reading.windows[0].used_percent, 0.0);
+        assert_eq!(reading.windows[0].remaining_percent, 100.0);
+        assert_eq!(reading.windows[0].window_minutes, Some(10080));
+        assert_eq!(reading.windows[0].resets_at.as_deref(), Some("2026-12-25T08:55:59.000Z"));
     }
 }
