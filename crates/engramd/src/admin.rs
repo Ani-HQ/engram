@@ -49,6 +49,36 @@ pub struct CloudOverviewCache {
     pub cloud_attention_items: Vec<Value>,
     pub active_tasks: Vec<Value>,
     pub cloud_error: Option<String>,
+    pub agent_usage: Vec<Value>,
+    pub agent_usage_updated_ms: i64,
+    pub last_usage_sync_ms: i64,
+}
+
+fn cached_agent_usage_json(
+    state: &HubState,
+    home: &std::path::Path,
+    discovered: &[crate::catalog::DiscoveredLocalAgent],
+    remote_connections: &[Value],
+) -> Vec<Value> {
+    let now = now_ms();
+    if let Ok(guard) = state.cloud_overview.lock() {
+        if !guard.agent_usage.is_empty() && now.saturating_sub(guard.agent_usage_updated_ms) < 20_000 {
+            return guard.agent_usage.clone();
+        }
+    }
+    let items = crate::usage::collect_agent_usage_json(
+        home,
+        &state.data_dir,
+        &computer_name(),
+        discovered,
+        remote_connections,
+        now,
+    );
+    if let Ok(mut guard) = state.cloud_overview.lock() {
+        guard.agent_usage = items.clone();
+        guard.agent_usage_updated_ms = now;
+    }
+    items
 }
 
 pub fn invalidate_cloud_overview(state: &HubState, clear: bool) {
@@ -727,10 +757,48 @@ fn refresh_cloud_overview_worker(state: &Arc<HubState>, mut c: RootCredential) {
         }
     }
 
+    let mut synced_usage: Option<(Vec<Value>, i64)> = None;
+    let should_sync_usage = state
+        .cloud_overview
+        .lock()
+        .map(|g| now_ms().saturating_sub(g.last_usage_sync_ms) >= 30_000)
+        .unwrap_or(true);
+    if next_linked && should_sync_usage {
+        let sync_now = now_ms();
+        let catalog = current_catalog(state, Some(&c));
+        let discovered = discover_local_agents(&home, &catalog.harnesses);
+        let usage_items = crate::usage::collect_agent_usage_json(
+            &home,
+            &state.data_dir,
+            &computer_name(),
+            &discovered,
+            &next_connections,
+            sync_now,
+        );
+        if console_request(
+            &c.host,
+            &session,
+            c.workspace_id,
+            "POST",
+            "/api/agent-usage",
+            Some(&json!({ "host": computer_name(), "agents": usage_items })),
+        )
+        .map(|r| r.status >= 200 && r.status < 300)
+        .unwrap_or(false)
+        {
+            synced_usage = Some((usage_items, sync_now));
+        }
+    }
+
     if let Ok(mut guard) = state.cloud_overview.lock() {
         let now = now_ms();
         guard.refreshing = false;
         guard.host = Some(c.host.clone());
+        if let Some((items, sync_ts)) = synced_usage {
+            guard.agent_usage = items;
+            guard.agent_usage_updated_ms = sync_ts;
+            guard.last_usage_sync_ms = sync_ts;
+        }
         if next_linked {
             guard.updated_at_ms = now;
             guard.companion_linked = true;
@@ -1043,6 +1111,7 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
         }));
     }
     let pending_drains = list_pending_drains_json(state);
+    let agent_usage_json = cached_agent_usage_json(state, &home, &discovered, &remote_connections);
     let mut session_by_repo: HashMap<String, String> = HashMap::new();
     for s in &active_sessions {
         if let (Some(rk), Some(lbl)) = (
@@ -1097,6 +1166,7 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
             "pairedRuntimesCount": cred_after.as_ref().map(|c| c.runtime_approvals.len()).unwrap_or(0),
             "activeSessions": active_sessions,
             "pendingDrains": pending_drains,
+            "agentUsage": agent_usage_json,
         }),
     )
 }

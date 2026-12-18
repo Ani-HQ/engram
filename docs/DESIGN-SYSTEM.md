@@ -83,7 +83,7 @@ Modeled on developer dashboards (Supabase's, via Mobbin), with Engram's palette.
 | `.ds-settings`, `.ds-settings-card` (`-head`, `-row`, `-row-full`, `-label`, `-help`, `-control`, `-value`, `-switch`, `-foot`, `-note`) | Settings card: header, two-column rows (label and help left, control right), footer with Cancel / Save changes disabled until dirty. `data-tone="danger"` for a danger zone. |
 | `details.ds-disclosure-card`, `.ds-disclosure-body`, `details.ds-disclosure-inline`, `ul.ds-item-list`, `li.ds-item-card` | Native bordered disclosure card and inline disclosure button with a rotating chevron mask, plus hairline sub-item cards for paired runtimes and subscribed push alert devices. Gallery: `/design-system#work-boards`. |
 | `.ds-plan-grid`, `.ds-plan-card[data-current]` | Catalog-driven plan cards; the current plan gets a mint ring and a "Current plan" pill. Prices come from the API catalog only. |
-| `.ds-usage`, `.ds-usage-line` | Usage meter, shown only when a real limit exists. |
+| `.ds-usage`, `.ds-usage-line`, `.ds-usage-value[data-tone]`, `.ds-usage-meta` | Usage meter, shown only when a real limit exists; pairs with `.ds-progress[data-tone]` (`accent`, `warning` `<=25%`, `danger` `<=10%`) and optional reset countdown. |
 | `.ds-preview-panel`, `.ds-preview-body` | Bordered live preview with a mono header, sticky beside an editor. |
 | `.ds-steps > li[data-state]` | Ordered stepper on a hairline rail: `current`, `complete`, `upcoming`. A real sequence only, never decoration. |
 | `.ds-action-bar`, `.ds-action-bar-actions` | Sticky footer bar for a pending decision ("Approve 3 excerpts"). |

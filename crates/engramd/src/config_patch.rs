@@ -77,6 +77,32 @@ pub fn resolve_engram_hook_bin(home: &Path, bin_hint: Option<&str>) -> String {
     "engram-hook".to_string()
 }
 
+pub fn resolve_engramd_bin(home: &Path, bin_hint: Option<&str>) -> String {
+    if let Some(hint) = bin_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(hint);
+        if p.file_name().and_then(|n| n.to_str()) == Some("engramd") && p.exists() {
+            return p.to_string_lossy().to_string();
+        }
+        if let Some(parent) = p.parent() {
+            let sibling = parent.join("engramd");
+            if sibling.exists() {
+                return sibling.to_string_lossy().to_string();
+            }
+        }
+    }
+    let candidates = [
+        home.join(".local/bin/engramd"),
+        home.join(".local/share/engram/dist/Engram.app/Contents/MacOS/engramd"),
+        PathBuf::from("/Applications/Engram.app/Contents/MacOS/engramd"),
+    ];
+    for cand in candidates {
+        if cand.exists() {
+            return cand.to_string_lossy().to_string();
+        }
+    }
+    "engramd".to_string()
+}
+
 fn command_mentions_marker(cmd: &str, marker: &str) -> bool {
     cmd.contains(marker)
 }
@@ -436,6 +462,26 @@ pub fn sync_harness_hooks(
         hooks_obj.insert(event.to_string(), Value::Array(retained));
     }
 
+    if style == "claude" {
+        let engramd_exe = resolve_engramd_bin(home, bin_hint);
+        let quoted_engramd = shell_quote_hook_path(&engramd_exe);
+        let status_cmd = format!("{quoted_engramd} claude-statusline");
+        let can_set_statusline = match root_obj.get("statusLine") {
+            None => true,
+            Some(existing) => existing
+                .get("command")
+                .and_then(Value::as_str)
+                .map(|c| c.contains("claude-statusline"))
+                .unwrap_or(false),
+        };
+        if can_set_statusline {
+            root_obj.insert(
+                "statusLine".to_string(),
+                json!({ "type": "command", "command": status_cmd }),
+            );
+        }
+    }
+
     let mut rendered = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     rendered.push('\n');
     if rendered == existing_raw {
@@ -513,6 +559,17 @@ pub fn remove_harness_hooks(home: &Path, harness: &str) -> Result<bool, String> 
     }
     if !modified {
         return Ok(false);
+    }
+    if let Some(root_obj) = root.as_object_mut() {
+        let managed_sl = root_obj
+            .get("statusLine")
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+            .map(|c| c.contains("claude-statusline"))
+            .unwrap_or(false);
+        if managed_sl {
+            root_obj.remove("statusLine");
+        }
     }
     let mut rendered = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     rendered.push('\n');
@@ -1179,6 +1236,22 @@ mod tests {
         assert_eq!(stop_after.len(), 1);
         assert!(stop_after[0].to_string().contains("custom-stop"));
         assert!(!claude_after.to_string().contains("engram-hook"));
+        assert!(claude_after.get("statusLine").is_none());
+
+        // Custom user statusLine is strictly preserved
+        fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"statusLine":{"type":"command","command":"~/bin/my-statusline"}}"#,
+        )
+        .unwrap();
+        assert!(sync_harness_hooks(&dir, "claude-code", None).unwrap());
+        let claude_custom: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude_custom["statusLine"]["command"].as_str(),
+            Some("~/bin/my-statusline")
+        );
 
         // disableAllHooks: true is strictly respected
         fs::write(

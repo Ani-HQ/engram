@@ -457,6 +457,23 @@ import { columnChart, barList, dataTable } from './design-system.js';
   document.getElementById('data-columns-example')?.append(columnChart(sample.map((value, index) => ({ label: `Day ${index + 1}`, value, title: `Sample day ${index + 1}: ${value} views` })), { label: 'Sample page views per day', startLabel: 'Day 1', endLabel: 'Day 30' }));
   document.getElementById('data-bars-example')?.append(barList([{ label: '/', value: 640 }, { label: '/pricing', value: 210 }, { label: '/how-it-works', value: 188 }, { label: '/a-very-long-path/that-keeps-going/and-truncates', value: 12, note: 'Long labels truncate with a full title.' }], { label: 'Sample page views by path' }));
   document.getElementById('data-table-example')?.append(dataTable({ caption: 'Sample sources', columns: [{ key: 'source', label: 'Source' }, { key: 'visitors', label: 'Visitor-days', numeric: true }], rows: [{ source: '(direct)', visitors: 220 }, { source: 'x.com', visitors: 96 }, { source: 'news.ycombinator.com', visitors: 41 }] }));
+  const usageHost = document.getElementById('data-usage-example');
+  for (const row of [
+    { label: '5-hour window (sample)', remaining: 76, tone: 'accent', meta: 'Resets in 3h 12m' },
+    { label: 'Weekly limit (sample)', remaining: 22, tone: 'warning', meta: 'Resets in 2d 4h' },
+    { label: 'Weekly limit (low sample)', remaining: 8, tone: 'danger', meta: 'Resets in 6h 15m' },
+  ]) {
+    const meter = document.createElement('div'); meter.className = 'ds-usage';
+    const line = document.createElement('div'); line.className = 'ds-usage-line';
+    const title = document.createElement('span'); title.textContent = row.label;
+    const val = document.createElement('span'); val.className = 'ds-usage-value'; val.dataset.tone = row.tone; val.textContent = `${row.remaining}% left`;
+    line.append(title, val);
+    const bar = progressBar({ label: row.label, value: row.remaining, max: 100, valueText: `${row.remaining}% left` });
+    bar.dataset.tone = row.tone;
+    const meta = document.createElement('div'); meta.className = 'ds-usage-meta'; meta.textContent = row.meta;
+    meter.append(line, bar, meta);
+    usageHost?.append(meter);
+  }
 }
 
 // Flex counters: fixed sample totals. Updates ease between real sample values only.

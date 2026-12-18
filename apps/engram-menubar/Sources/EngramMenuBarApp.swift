@@ -23,13 +23,14 @@ struct AdminOverview: Decodable {
     let pairedRuntimesCount: Int
     let activeSessions: [ActiveSessionEntry]
     let pendingDrains: [PendingDrainEntry]
+    let agentUsage: [AgentUsageEntry]
 
     enum CodingKeys: String, CodingKey {
         case ok, daemon, workspace, cloudSyncing, cloudError, deviceAuth
         case localAgents, cloudConnections, spheres, approvals
         case activeTasks, recentWorkspaces, terminals, preferredTerminal, autoCaptureCommits
         case remoteApprovalsEnabled, pairedRuntimesCount
-        case activeSessions, pendingDrains
+        case activeSessions, pendingDrains, agentUsage
     }
 
     init(from decoder: Decoder) throws {
@@ -53,6 +54,85 @@ struct AdminOverview: Decodable {
         pairedRuntimesCount = try c.decodeIfPresent(Int.self, forKey: .pairedRuntimesCount) ?? 0
         activeSessions = try c.decodeIfPresent([ActiveSessionEntry].self, forKey: .activeSessions) ?? []
         pendingDrains = try c.decodeIfPresent([PendingDrainEntry].self, forKey: .pendingDrains) ?? []
+        agentUsage = try c.decodeIfPresent([AgentUsageEntry].self, forKey: .agentUsage) ?? []
+    }
+}
+
+struct AgentQuotaWindow: Decodable, Identifiable {
+    let id: String
+    let label: String
+    let usedPercent: Double
+    let remainingPercent: Double
+    let windowMinutes: Int?
+    let resetsAt: String?
+    let expired: Bool
+
+    var shortLabel: String {
+        if id == "five_hour" { return "5h" }
+        if id == "weekly" { return "Weekly" }
+        return label
+    }
+
+    var formattedRemaining: String {
+        let rounded = (remainingPercent * 10).rounded() / 10
+        if rounded.truncatingRemainder(dividingBy: 1) == 0 {
+            return "\(Int(rounded))% left"
+        }
+        return String(format: "%.1f%% left", rounded)
+    }
+
+    var toneColor: Color {
+        if expired { return Brand.muted }
+        if remainingPercent <= 10 { return Brand.danger }
+        if remainingPercent <= 25 { return Brand.warning }
+        return Brand.accent
+    }
+
+    var resetSummary: String? {
+        if expired { return "Reset · waiting for next turn" }
+        guard let raw = resetsAt, !raw.isEmpty else { return nil }
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        guard let date = frac.date(from: raw) ?? plain.date(from: raw) else { return nil }
+        let secs = max(0, Int(date.timeIntervalSinceNow))
+        if secs < 60 { return "Resets in <1m" }
+        let mins = secs / 60
+        if mins < 60 { return "Resets in \(mins)m" }
+        let hours = mins / 60
+        let remMins = mins % 60
+        if hours < 24 {
+            return remMins > 0 ? "Resets in \(hours)h \(remMins)m" : "Resets in \(hours)h"
+        }
+        let days = hours / 24
+        let remHours = hours % 24
+        return remHours > 0 ? "Resets in \(days)d \(remHours)h" : "Resets in \(days)d"
+    }
+}
+
+struct AgentUsageEntry: Decodable, Identifiable {
+    var id: String { "\(harness)::\(host ?? "cloud")" }
+    let harness: String
+    let label: String
+    let host: String?
+    let quotaSupported: Bool
+    let source: String
+    let planType: String?
+    let windows: [AgentQuotaWindow]
+    let todayTokens: UInt64?
+    let sessionCostUsd: Double?
+    let observedAt: String?
+
+    var formattedTodayTokens: String? {
+        guard let tokens = todayTokens, tokens > 0 else { return nil }
+        if tokens >= 1_000_000 {
+            return String(format: "%.1fM tok", Double(tokens) / 1_000_000.0)
+        }
+        if tokens >= 1_000 {
+            return String(format: "%.1fK tok", Double(tokens) / 1_000.0)
+        }
+        return "\(tokens) tok"
     }
 }
 
@@ -1849,6 +1929,7 @@ struct MenuBarPopoverView: View {
     @State private var expandedId: String?
     @State private var showOtherTools: Bool = false
     @State private var showMemoryReview: Bool = false
+    @State private var showAllAgentUsage: Bool = false
 
     private var statusColor: Color {
         if controller.hubBootPhase.isActive { return Brand.accent }
@@ -1901,6 +1982,9 @@ struct MenuBarPopoverView: View {
                         }
                         if !ov.activeSessions.isEmpty {
                             activeSessionsSection(ov.activeSessions)
+                        }
+                        if !ov.agentUsage.isEmpty {
+                            agentUsageSection(ov.agentUsage)
                         }
                         if !reviewItems.isEmpty {
                             memoryReviewSection(reviewItems)
@@ -2371,6 +2455,114 @@ struct MenuBarPopoverView: View {
                         }
                     }
                 )
+            }
+        }
+    }
+
+    private func agentUsageSection(_ items: [AgentUsageEntry]) -> some View {
+        let visible = showAllAgentUsage ? items : Array(items.prefix(3))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("AGENT USAGE")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.muted)
+                Spacer()
+                Button {
+                    controller.openConsole(hash: "usage")
+                } label: {
+                    Text("Console")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Brand.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(visible) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        ProviderLogoMark(harness: item.harness, label: item.label, size: 18, isLive: false)
+                        Text(item.label)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+                        if let plan = item.planType, !plan.isEmpty {
+                            Text(plan.capitalized)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Brand.muted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Brand.raised)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        Spacer()
+                        if let tok = item.formattedTodayTokens {
+                            Text("Today \(tok)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Brand.muted)
+                        }
+                    }
+
+                    if !item.windows.isEmpty {
+                        ForEach(item.windows) { window in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(window.shortLabel)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Brand.muted)
+                                    Spacer()
+                                    Text(window.formattedRemaining)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(window.toneColor)
+                                }
+                                GeometryReader { geo in
+                                    let ratio = max(0.0, min(1.0, window.remainingPercent / 100.0))
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Brand.raised)
+                                        Capsule()
+                                            .fill(window.toneColor)
+                                            .frame(width: max(ratio > 0 ? 4 : 0, geo.size.width * ratio))
+                                    }
+                                }
+                                .frame(height: 4)
+                                if let reset = window.resetSummary {
+                                    Text(reset)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(Brand.muted)
+                                }
+                            }
+                        }
+                    } else if item.quotaSupported {
+                        Text("Waiting for next turn in \(item.label)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Brand.muted)
+                    } else {
+                        Text("Quota not exposed")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Brand.muted)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Brand.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Brand.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if items.count > 3 {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        showAllAgentUsage.toggle()
+                    }
+                } label: {
+                    Text(showAllAgentUsage ? "Show fewer" : "Show all (\(items.count))")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Brand.muted)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
             }
         }
     }

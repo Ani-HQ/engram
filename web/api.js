@@ -62,6 +62,7 @@ export const api = {
   plans: () => request("/api/plans"),
   signupPolicy: () => request("/api/signup-policy", { cache: "no-store", signal: AbortSignal.timeout(10000) }),
   analytics: (days, workspaceId) => request(`/api/admin/analytics?days=${encodeURIComponent(days)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(20000) }),
+  agentUsage: workspaceId => request("/api/agent-usage", { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   signupInvites: workspaceId => request("/api/admin/signup-invites", scoped(workspaceId)),
   issueSignupInvite: (payload, workspaceId) => post("/api/admin/signup-invites", payload, workspaceId),
   signupInviteLink: (id, workspaceId) => request(`/api/admin/signup-invites/${encodeURIComponent(id)}/link`, { ...scoped(workspaceId), method: "POST", body: "{}", cache: "no-store" }),
@@ -152,5 +153,5 @@ export function workspaceApi(workspaceId) {
     "interopConnections", "updateConnectionScopes", "interopProfiles", "createInteropProfile", "deleteInteropProfile",
     "workboardCanvases", "workboardCanvas", "saveWorkboardCanvas", "resolveWorkboardConflict", "promoteWorkboardCanvas",
   ];
-  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "attentionPush", "subscribeAttentionPush", "unsubscribeAttentionPush", "testAttentionPush", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "steerExecutionRuntime", "jobs", "job"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
+  return Object.fromEntries([...methods, "manageConnection", "saveAgentIdentity", "receivedSharing", "attention", "attentionRequest", "decideAttention", "attentionPush", "subscribeAttentionPush", "unsubscribeAttentionPush", "testAttentionPush", "executionRuntimes", "pairExecutionRuntime", "revokeExecutionRuntime", "steerExecutionRuntime", "jobs", "job", "agentUsage"].map(name => [name, (...args) => api[name](...args, workspaceId)]));
 }

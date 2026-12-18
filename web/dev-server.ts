@@ -296,6 +296,72 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   const expectedWorkspace = req.headers.get("x-engram-workspace");
   if (expectedWorkspace && expectedWorkspace !== String(session.org.id)) return json({ error: "The selected workspace changed. Please start the export again." }, 409, signupLinkHeaders);
   const workspaceId = session.org.id;
+  if (url.pathname === "/api/agent-usage") {
+    if (req.headers.get("x-engram-console") !== "1" || !expectedWorkspace) return json({ error: "Select a workspace first." }, 400);
+    if (req.method === "GET") {
+      const now = Date.now();
+      return json({
+        serverNow: new Date(now).toISOString(),
+        agents: [
+          {
+            harness: "codex",
+            label: "Codex",
+            host: "MacBook-Pro.local",
+            quotaSupported: true,
+            source: "codex-session-log",
+            planType: "pro",
+            windows: [
+              { id: "weekly", label: "Weekly limit", usedPercent: 92, remainingPercent: 8, windowMinutes: 10080, resetsAt: new Date(now + 2 * 86_400_000 + 4 * 3_600_000).toISOString(), expired: false },
+            ],
+            todayTokens: 320_000,
+            sessionCostUsd: null,
+            observedAt: new Date(now - 90_000).toISOString(),
+          },
+          {
+            harness: "claude-code",
+            label: "Claude Code",
+            host: "MacBook-Pro.local",
+            quotaSupported: true,
+            source: "claude-statusline",
+            planType: "max",
+            windows: [
+              { id: "five_hour", label: "5-hour window", usedPercent: 24, remainingPercent: 76, windowMinutes: 300, resetsAt: new Date(now + 3 * 3_600_000 + 18 * 60_000).toISOString(), expired: false },
+              { id: "weekly", label: "Weekly limit", usedPercent: 42, remainingPercent: 58, windowMinutes: 10080, resetsAt: new Date(now + 4 * 86_400_000).toISOString(), expired: false },
+            ],
+            todayTokens: 540_000,
+            sessionCostUsd: 1.42,
+            observedAt: new Date(now - 120_000).toISOString(),
+          },
+          {
+            harness: "antigravity",
+            label: "Antigravity",
+            host: "MacBook-Pro.local",
+            quotaSupported: false,
+            source: "none",
+            planType: null,
+            windows: [],
+            todayTokens: 1_450_000,
+            sessionCostUsd: null,
+            observedAt: new Date(now - 60_000).toISOString(),
+          },
+          {
+            harness: "cursor",
+            label: "Cursor",
+            host: "MacBook-Pro.local",
+            quotaSupported: false,
+            source: "none",
+            planType: null,
+            windows: [],
+            todayTokens: 185_000,
+            sessionCostUsd: null,
+            observedAt: new Date(now - 600_000).toISOString(),
+          },
+        ],
+      });
+    }
+    if (req.method === "POST") return json({ updated: 4, host: "MacBook-Pro.local" });
+    return json({ error: "Method not allowed." }, 405);
+  }
   if (url.pathname === "/api/attention/push" || url.pathname === "/api/attention/push/unsubscribe" || url.pathname === "/api/attention/push/test") {
     if (req.headers.get("x-engram-console") !== "1" || !expectedWorkspace) return json({ error: "Select a workspace first." }, 400);
     if (req.method === "GET" && url.pathname === "/api/attention/push") {

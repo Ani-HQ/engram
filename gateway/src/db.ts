@@ -23,6 +23,7 @@ import { ensureShowcaseScopeSchema } from "./showcase-schema";
 import { assertRuntimeSchema, ensureProvisioningSchema, isSchemaCurrent, markSchemaReady } from "./provisioning-schema";
 import { migrateContinuationTables } from "./continuation-schema";
 import { ensureExecutionAttentionSchema } from "./execution-attention-schema";
+import { ensureAgentUsageSchema } from "./agent-usage-schema";
 import { ensureCloudInteropSchema } from "./cloud-interop-schema";
 import { ensurePhase2Schema } from "./phase2-schema";
 import { migrateWorkboardTables } from "./workboard-schema";
@@ -623,6 +624,7 @@ export async function migrate(options: { force?: boolean } = {}) {
   await ensureExecutionAttentionSchema(sql);
   await ensureCloudInteropSchema(sql);
   await ensurePhase2Schema(sql);
+  await ensureAgentUsageSchema(sql);
   await protectGatewayMetadata(sql);
   if (databaseSecurity.authority === "provisioner") {
     const readyWorkspaces = await sql`

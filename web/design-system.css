@@ -410,6 +410,8 @@ html[data-design-system] .ds-resource-chip:is(:hover, :active) { transform: none
 [aria-busy='true'] .ds-skeleton::after { opacity: 1; animation: ds-shimmer var(--ds-shimmer-duration) var(--ds-ease-in-out) infinite; }
 .ds-progress { display: block; position: relative; width: 100%; height: var(--ds-progress-height); overflow: hidden; border-radius: var(--ds-radius-pill); background: var(--ds-surface); }
 .ds-progress-fill { display: block; width: 100%; height: 100%; background: var(--ds-accent); transform: scaleX(0); transform-origin: left center; transition: transform var(--ds-duration-base) var(--ds-ease-out); }
+.ds-progress[data-tone='warning'] .ds-progress-fill { background: var(--ds-warning); }
+.ds-progress[data-tone='danger'] .ds-progress-fill { background: var(--ds-danger); }
 .ds-progress[data-indeterminate='true'] .ds-progress-fill { width: 40%; transform: translateX(-110%); animation: ds-progress-travel var(--ds-progress-duration) var(--ds-ease-in-out) infinite; }
 .ds-loading { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--ds-space-3); min-width: 0; padding: var(--ds-space-5); border: 0; border-radius: var(--ds-radius-card); background: var(--ds-surface); }
 .ds-loading > .ds-spinner { margin-top: 2px; color: var(--ds-accent); }
@@ -1573,6 +1575,11 @@ li.ds-item-card { display: grid; gap: var(--ds-space-3); min-width: 0; padding: 
 .ds-usage { display: grid; gap: var(--ds-space-2); width: 100%; min-width: 0; }
 .ds-usage-line { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-1) var(--ds-space-3); font-size: var(--ds-text-sm); }
 .ds-usage-line > span:last-child { color: var(--ds-muted); font-variant-numeric: tabular-nums; }
+.ds-usage-value { font-weight: 550; font-variant-numeric: tabular-nums; }
+.ds-usage-value[data-tone='accent'] { color: var(--ds-accent); }
+.ds-usage-value[data-tone='warning'] { color: var(--ds-warning); }
+.ds-usage-value[data-tone='danger'] { color: var(--ds-danger); }
+.ds-usage-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-1) var(--ds-space-3); color: var(--ds-muted); font-size: var(--ds-text-xs); }
 .ds-usage .ds-progress { background: var(--ds-surface-raised); }
 
 /* Preview panel: a bordered panel with a mono header holding a live preview. */

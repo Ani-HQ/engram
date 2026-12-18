@@ -7,6 +7,7 @@ mod hub;
 mod keychain;
 mod remote_control;
 mod store;
+mod usage;
 
 use crate::config_patch::{patch_harness, supported_harnesses};
 use crate::hub::{run_hub, HubState};
@@ -106,6 +107,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
+        return;
+    }
+    if args[0] == "claude-statusline" {
+        if let Err(err) = usage::handle_claude_statusline(&default_data_dir()) {
+            eprintln!("engramd error: {err}");
+        }
         return;
     }
     if matches!(args[0].as_str(), "--version" | "-V" | "version") {
