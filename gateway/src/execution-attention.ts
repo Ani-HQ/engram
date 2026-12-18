@@ -255,6 +255,68 @@ async function heartbeat(runtime: any, raw: unknown, db: postgres.Sql) {
   await db`UPDATE execution_runtimes SET last_seen_at = clock_timestamp(), capable = ${input.capable}, version = ${version} WHERE id = ${runtime.id} AND org_id = ${runtime.org_id} AND revoked_at IS NULL`;
   return { accepted: true, serverNow: new Date().toISOString() };
 }
+export function formatNotificationBody(raw: string, maxChars = 220): string {
+  const lines = String(raw || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n");
+  const blocks: Array<{ isHeading: boolean; text: string }> = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^```/.test(trimmed)) continue;
+    if (/^[-*_]{3,}$/.test(trimmed)) continue;
+
+    let isHeading = false;
+    let line = trimmed;
+    const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+    if (headingMatch) {
+      isHeading = true;
+      line = headingMatch[1].trim();
+    } else if (/^>\s*/.test(line)) {
+      line = line.replace(/^>\s*/, "").trim();
+    }
+
+    if (!isHeading && /^[-*+]\s+/.test(line)) {
+      line = `• ${line.replace(/^[-*+]\s+/, "")}`;
+    }
+
+    const cleaned = line
+      .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/~~([^~]+)~~/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*\*|\_\_|`/g, "")
+      .replace(/(^|[\s(])\*([^*\n]+)\*([\s.,;:!?)]|$)/g, "$1$2$3")
+      .replace(/(^|[\s(])_([^_\n]+)_([\s.,;:!?)]|$)/g, "$1$2$3")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!cleaned) continue;
+
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.isHeading && !isHeading) {
+      const endsPunct = /[:?!.—…]$/.test(prev.text);
+      blocks[blocks.length - 1] = {
+        isHeading: false,
+        text: endsPunct ? `${prev.text} ${cleaned}` : `${prev.text}: ${cleaned}`,
+      };
+    } else {
+      blocks.push({ isHeading, text: cleaned });
+    }
+  }
+
+  const joined = blocks.slice(0, 3).map(b => b.text).join(" ").replace(/\s+/g, " ").trim();
+  if (joined.length <= maxChars || maxChars <= 1) return joined;
+  const slice = joined.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace >= 0 && slice.length - lastSpace <= 32) {
+    const cleanSlice = slice.slice(0, lastSpace).trim();
+    if (cleanSlice) return `${cleanSlice}…`;
+  }
+  return `${slice.trim()}…`;
+}
+
 async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql, pushOptions: PushSendOptions = {}) {
   const input = parseNativeRequest(raw);
   if (input.taskId) {
@@ -301,20 +363,19 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
   if (!result.duplicate && (input.kind === "permission" || input.kind === "question")) {
     const label = PRODUCT_LABELS[runtime.product] || runtime.product;
     const isQuestion = input.kind === "question";
-    const stripMd = (raw: string) =>
-      raw
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-        .replace(/`([^`]+)`/g, "$1")
-        .replace(/\*\*([^*]+)\*\*/g, "$1")
-        .replace(/__([^_]+)__/g, "$1")
-        .replace(/(^|\s)\*([^*\n]+)\*/g, "$1$2")
-        .replace(/^#{1,6}\s+/gm, "")
-        .replace(/\*{2,}/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-    const cmdText = !isQuestion && typeof input.operation?.command === "string" && input.operation.command.trim()
-      ? `${input.title}: ${input.operation.command.trim()}`
-      : stripMd(input.summary || input.title);
+    const formattedPrompt = formatNotificationBody(input.summary || input.title, 200);
+    const cleanCmd = !isQuestion && typeof input.operation?.command === "string" && input.operation.command.trim()
+      ? input.operation.command.trim().replace(/\s+/g, " ")
+      : "";
+    const pushBody = input.scopeRedacted
+      ? (isQuestion
+        ? "Needs your input — review in your native agent window."
+        : "Needs approval — review in your native agent window.")
+      : cleanCmd
+        ? formatNotificationBody(`Approve ${input.title || "command"}: ${cleanCmd}`, 220)
+        : isQuestion
+          ? (formattedPrompt ? `Needs input — ${formattedPrompt}` : "Needs your input.")
+          : (formattedPrompt ? `Needs approval — ${formattedPrompt}` : "Needs approval.");
     await dispatchPushToReviewer(
       Number(runtime.org_id),
       String(runtime.reviewer_email),
@@ -322,12 +383,8 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       {
         kind: isQuestion ? "attention_question" : "attention_permission",
         requestId: result.requestId,
-        title: isQuestion
-          ? `${label} has a question${input.project ? ` · ${input.project}` : ""}`
-          : `${label} needs permission${input.project ? ` · ${input.project}` : ""}`,
-        body: input.scopeRedacted
-          ? (isQuestion ? "Sensitive question — review in your native agent window." : "Sensitive prompt — review in your native agent window.")
-          : cmdText,
+        title: `${label}${input.project ? ` · ${input.project}` : ""}`,
+        body: pushBody,
         tag: `engram-req-${result.requestId}`,
         url: `/app#inbox?request=${encodeURIComponent(result.requestId)}`,
       },

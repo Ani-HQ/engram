@@ -27,6 +27,9 @@ chmod 0755 "$APP/Contents/MacOS/"*
 echo "== Bundling vendored provider brand logos"
 bun scripts/build-macos-brands.ts "$APP/Contents/Resources/brands"
 
+echo "== Generating macOS AppIcon.icns"
+bun scripts/build-macos-icon.ts "$APP/Contents/Resources/AppIcon.icns"
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +37,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleDisplayName</key><string>Engram</string>
   <key>CFBundleExecutable</key><string>EngramMenuBar</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>computer.ani.engram.menubar</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Engram</string>

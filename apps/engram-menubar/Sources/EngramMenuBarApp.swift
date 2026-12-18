@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 struct AdminOverview: Decodable {
@@ -717,6 +718,8 @@ private struct NotificationFocusPayload: Sendable {
     let project: String?
     let sessionId: String?
     let agentLabel: String?
+    let operationDigest: String?
+    let targetSphere: String?
     let isQuestion: Bool
     let hostAppPath: String?
     let hostAppName: String?
@@ -744,6 +747,8 @@ private struct NotificationFocusPayload: Sendable {
         self.project = nonEmptyString("project")
         self.sessionId = nonEmptyString("sessionId")
         self.agentLabel = nonEmptyString("agentLabel")
+        self.operationDigest = nonEmptyString("operationDigest")
+        self.targetSphere = nonEmptyString("targetSphere")
         self.isQuestion = (userInfo["isQuestion"] as? Bool) ?? (self.kind == "question")
         let rawPath = nonEmptyString("hostAppPath")
         let rawName = nonEmptyString("hostAppName")
@@ -777,11 +782,21 @@ private struct NotificationFocusPayload: Sendable {
     }
 }
 
-private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterDelegate {
-    private let onActivateAlert: @Sendable (NotificationFocusPayload) -> Void
+private enum NotificationActionId {
+    static let questionCategory = "engram.question"
+    static let permissionCategory = "engram.permission"
+    static let open = "engram.open"
+    static let reply = "engram.reply"
+    static let dismiss = "engram.dismiss"
+    static let approve = "engram.approve"
+    static let deny = "engram.deny"
+}
 
-    init(onActivateAlert: @escaping @Sendable (NotificationFocusPayload) -> Void) {
-        self.onActivateAlert = onActivateAlert
+private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterDelegate {
+    private let onResponse: @Sendable (String, String?, NotificationFocusPayload) -> Void
+
+    init(onResponse: @escaping @Sendable (String, String?, NotificationFocusPayload) -> Void) {
+        self.onResponse = onResponse
         super.init()
     }
 
@@ -799,7 +814,8 @@ private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterD
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         if let payload = NotificationFocusPayload(userInfo: response.notification.request.content.userInfo) {
-            onActivateAlert(payload)
+            let userText = (response as? UNTextInputNotificationResponse)?.userText
+            onResponse(response.actionIdentifier, userText, payload)
         }
         completionHandler()
     }
@@ -857,14 +873,54 @@ final class DaemonController: ObservableObject {
 
     init() {
         if Self.isRunningInsideAppBundle {
-            let bridge = AlertNotificationBridge { [weak self] payload in
+            let bridge = AlertNotificationBridge { [weak self] actionId, userText, payload in
                 Task { @MainActor in
-                    self?.handleNotificationClick(payload: payload)
+                    self?.handleNotificationResponse(actionIdentifier: actionId, userText: userText, payload: payload)
                 }
             }
             self.notificationBridge = bridge
             let center = UNUserNotificationCenter.current()
             center.delegate = bridge
+            let openAction = UNNotificationAction(
+                identifier: NotificationActionId.open,
+                title: "Jump to Agent",
+                options: [.foreground]
+            )
+            let replyAction = UNTextInputNotificationAction(
+                identifier: NotificationActionId.reply,
+                title: "Reply & Steer",
+                options: [],
+                textInputButtonTitle: "Send",
+                textInputPlaceholder: "Queue a reply or steering note..."
+            )
+            let dismissAction = UNNotificationAction(
+                identifier: NotificationActionId.dismiss,
+                title: "Dismiss",
+                options: []
+            )
+            let approveAction = UNNotificationAction(
+                identifier: NotificationActionId.approve,
+                title: "Approve",
+                options: []
+            )
+            let denyAction = UNNotificationAction(
+                identifier: NotificationActionId.deny,
+                title: "Deny",
+                options: [.destructive]
+            )
+            let questionCategory = UNNotificationCategory(
+                identifier: NotificationActionId.questionCategory,
+                actions: [openAction, replyAction, dismissAction],
+                intentIdentifiers: [],
+                options: []
+            )
+            let permissionCategory = UNNotificationCategory(
+                identifier: NotificationActionId.permissionCategory,
+                actions: [approveAction, denyAction, openAction, replyAction],
+                intentIdentifiers: [],
+                options: []
+            )
+            center.setNotificationCategories([questionCategory, permissionCategory])
             center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         }
         probeAndStartIfNeeded(userInitiated: false)
@@ -1411,6 +1467,74 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    private func handleNotificationResponse(
+        actionIdentifier: String,
+        userText: String?,
+        payload: NotificationFocusPayload
+    ) {
+        let cachedItem = overview?.approvals.first(where: { $0.stableAlertKey == payload.alertKey })
+            ?? recentRemoteAlertsByKey[payload.alertKey]
+
+        switch actionIdentifier {
+        case NotificationActionId.approve:
+            resolveFromNotification(item: cachedItem, payload: payload, decision: "approve", steeringNote: nil)
+        case NotificationActionId.deny:
+            resolveFromNotification(item: cachedItem, payload: payload, decision: "deny", steeringNote: nil)
+        case NotificationActionId.dismiss:
+            resolveFromNotification(item: cachedItem, payload: payload, decision: "dismiss", steeringNote: nil)
+        case NotificationActionId.reply:
+            let trimmed = userText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty else { return }
+            resolveFromNotification(item: cachedItem, payload: payload, decision: "steer", steeringNote: trimmed)
+        default:
+            handleNotificationClick(payload: payload)
+        }
+    }
+
+    private func resolveFromNotification(
+        item: ApprovalEntry?,
+        payload: NotificationFocusPayload,
+        decision: String,
+        steeringNote: String?
+    ) {
+        if let item {
+            if let note = steeringNote, !note.isEmpty {
+                approvalSteerNotes[item.id] = note
+            }
+            resolveApproval(item, decision: decision)
+        } else if !payload.rawId.isEmpty {
+            var body: [String: Any] = [
+                "kind": payload.kind,
+                "id": payload.rawId,
+                "decision": decision,
+            ]
+            if let target = payload.targetSphere, !target.isEmpty {
+                body["targetSphere"] = target
+            }
+            if let digest = payload.operationDigest, !digest.isEmpty {
+                body["operationDigest"] = digest
+            }
+            if let note = steeringNote, !note.isEmpty {
+                body["steeringNote"] = note
+            }
+            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if code < 300 {
+                        self.lastMessage = steeringNote != nil ? "Steering sent" : "Decision saved"
+                    }
+                    self.refreshOverview()
+                }
+            }
+        }
+        if Self.isRunningInsideAppBundle {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: [payload.alertKey])
+            center.removePendingNotificationRequests(withIdentifiers: [payload.alertKey])
+            activeNotifiedKeys.remove(payload.alertKey)
+        }
+    }
+
     private func handleNotificationClick(payload: NotificationFocusPayload) {
         if let item = overview?.approvals.first(where: { $0.stableAlertKey == payload.alertKey })
             ?? recentRemoteAlertsByKey[payload.alertKey] {
@@ -1500,18 +1624,45 @@ final class DaemonController: ObservableObject {
                 let trimmedLabel = item.agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let trimmedHarness = item.harness?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let who = !trimmedLabel.isEmpty ? trimmedLabel : (!trimmedHarness.isEmpty ? trimmedHarness : "Agent")
-                let whoWithHost = item.hostAppLabel.map { "\(who) (\($0))" } ?? who
-                let baseTitle = item.isQuestion ? "\(whoWithHost) needs your input" : "\(whoWithHost) needs approval"
-                if let proj = item.project?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
-                    content.title = "\(baseTitle) · \(proj)"
+                let trimmedProject = item.project?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let proj = trimmedProject, !proj.isEmpty {
+                    content.title = "\(who) · \(proj)"
                 } else {
-                    content.title = baseTitle
+                    content.title = who
                 }
-                let plainBody = MarkdownFormatter.stripSyntax(item.subtitle)
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                content.body = plainBody.isEmpty ? "Open Engram or switch to your agent window." : String(plainBody.prefix(220))
+
+                let hostSuffix = item.hostAppLabel.map { " · \($0)" } ?? ""
+                if item.isQuestion {
+                    content.subtitle = "Needs your input\(hostSuffix)"
+                    let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: item.options, maxChars: 210)
+                    content.body = cleaned.isEmpty ? "Open Engram or switch to your agent window." : cleaned
+                } else {
+                    let toolVerb = item.tool?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let verb = (toolVerb.flatMap { $0.isEmpty ? nil : "Approve \($0)" }) ?? "Needs approval"
+                    content.subtitle = "\(verb)\(hostSuffix)"
+                    let cleaned = MarkdownFormatter.notificationCommandBody(
+                        command: item.command,
+                        summary: item.subtitle,
+                        reason: item.reason,
+                        maxChars: 210
+                    )
+                    content.body = cleaned.isEmpty ? "Review this permission request in Engram." : cleaned
+                }
+
+                content.threadIdentifier = item.sessionId ?? item.repoKey ?? trimmedProject ?? who
+                content.categoryIdentifier = item.isQuestion
+                    ? NotificationActionId.questionCategory
+                    : NotificationActionId.permissionCategory
                 content.sound = .default
+                if let attachment = BrandLogoStore.shared.notificationAttachment(
+                    harness: item.harness,
+                    label: item.agentLabel,
+                    uniqueId: key
+                ) {
+                    content.attachments = [attachment]
+                }
+
                 var info: [String: Any] = [
                     "alertKey": key,
                     "kind": item.kind,
@@ -1523,6 +1674,8 @@ final class DaemonController: ObservableObject {
                 if let p = item.project, !p.isEmpty { info["project"] = p }
                 if let s = item.sessionId, !s.isEmpty { info["sessionId"] = s }
                 if let l = item.agentLabel, !l.isEmpty { info["agentLabel"] = l }
+                if let d = item.operationDigest, !d.isEmpty { info["operationDigest"] = d }
+                if let ts = item.targetSphere, !ts.isEmpty { info["targetSphere"] = ts }
                 if let term = item.terminal {
                     for (tk, tv) in term.asDictionary {
                         info[tk] = tv
@@ -3776,6 +3929,84 @@ private final class BrandLogoStore {
         cache[id] = loaded
         return loaded
     }
+
+    /// Renders a crisp 120x120 provider badge PNG for UNNotificationAttachment.
+    func notificationAttachment(harness: String?, label: String?, uniqueId: String) -> UNNotificationAttachment? {
+        guard let loaded = asset(harness: harness, label: label) else { return nil }
+        let pxSize = 120
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxSize,
+            pixelsHigh: pxSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: pxSize, height: pxSize)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let canvas = NSRect(x: 0, y: 0, width: pxSize, height: pxSize)
+        NSColor.clear.setFill()
+        canvas.fill()
+
+        let badgeRect = canvas.insetBy(dx: 4, dy: 4)
+        let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 28, yRadius: 28)
+        NSColor(calibratedRed: 0.078, green: 0.094, blue: 0.090, alpha: 1.0).setFill()
+        badgePath.fill()
+        NSColor(calibratedRed: 0.165, green: 0.200, blue: 0.188, alpha: 1.0).setStroke()
+        badgePath.lineWidth = 2.0
+        badgePath.stroke()
+
+        let srcSize = loaded.image.size
+        let maxGlyph: CGFloat = 68
+        let ratio = (srcSize.width > 0 && srcSize.height > 0)
+            ? min(maxGlyph / srcSize.width, maxGlyph / srcSize.height)
+            : 1.0
+        let drawW = max(1, srcSize.width * ratio)
+        let drawH = max(1, srcSize.height * ratio)
+        let glyphRect = NSRect(
+            x: (CGFloat(pxSize) - drawW) / 2.0,
+            y: (CGFloat(pxSize) - drawH) / 2.0,
+            width: drawW,
+            height: drawH
+        )
+
+        if loaded.isMono, let tinted = loaded.image.copy() as? NSImage {
+            tinted.isTemplate = false
+            tinted.lockFocus()
+            NSColor.white.set()
+            NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
+            tinted.unlockFocus()
+            tinted.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        } else {
+            loaded.image.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        guard let pngData = rep.representation(using: .png, properties: [:]) else { return nil }
+        let safeId = uniqueId.replacingOccurrences(of: #"[^A-Za-z0-9_-]+"#, with: "-", options: .regularExpression)
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("engram-notif-\(safeId)-\(UUID().uuidString).png")
+        do {
+            try pngData.write(to: tmpURL, options: .atomic)
+            return try UNNotificationAttachment(
+                identifier: "provider-\(safeId)",
+                url: tmpURL,
+                options: [UNNotificationAttachmentOptionsTypeHintKey: UTType.png.identifier]
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return nil
+        }
+    }
 }
 
 private struct LivePulseDot: View {
@@ -4213,10 +4444,116 @@ private enum MarkdownFormatter {
     }
 
     static func stripSyntax(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "__", with: "")
-            .replacingOccurrences(of: "`", with: "")
+        stripInlineMarkdown(
+            raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: #"(?m)^```.*$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?m)^#{1,6}\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?m)^>\s?"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?m)^[-*_]{3,}\s*$"#, with: "", options: .regularExpression)
+        )
+    }
+
+    static func notificationBody(_ raw: String, options: [String] = [], maxChars: Int = 200) -> String {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        var blocks: [(isHeading: Bool, text: String)] = []
+        for rawLine in lines {
+            let trimmed = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("```") { continue }
+            if trimmed.range(of: #"^[-*_]{3,}$"#, options: .regularExpression) != nil { continue }
+
+            var isHeading = false
+            var line = trimmed
+            if let range = line.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+                isHeading = true
+                line = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            } else if let range = line.range(of: #"^>\s*"#, options: .regularExpression) {
+                line = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+
+            if !isHeading, let range = line.range(of: #"^[-*+]\s+"#, options: .regularExpression) {
+                line = "• " + String(line[range.upperBound...])
+            }
+
+            let cleaned = collapseInlineWhitespace(stripInlineMarkdown(line))
+            if cleaned.isEmpty { continue }
+
+            if let last = blocks.last, last.isHeading, !isHeading {
+                blocks.removeLast()
+                let endsWithPunctuation = last.text.last.map { ":?!.—…".contains($0) } ?? false
+                let joined = endsWithPunctuation ? "\(last.text) \(cleaned)" : "\(last.text): \(cleaned)"
+                blocks.append((false, joined))
+            } else {
+                blocks.append((isHeading, cleaned))
+            }
+        }
+
+        var body = blocks.prefix(3).map(\.text).joined(separator: "\n")
+        let cleanOptions = options
+            .map { collapseInlineWhitespace(stripSyntax($0)) }
+            .filter { !$0.isEmpty }
+        if !cleanOptions.isEmpty {
+            let optionLine = "Options: " + cleanOptions.prefix(3).joined(separator: " · ")
+            if body.isEmpty {
+                body = optionLine
+            } else if body.count + optionLine.count + 1 <= maxChars {
+                body = "\(body)\n\(optionLine)"
+            }
+        }
+        return truncateAtWordBoundary(body, maxChars: maxChars)
+    }
+
+    static func notificationCommandBody(command: String?, summary: String, reason: String?, maxChars: Int = 200) -> String {
+        let cleanCmd = command.map { collapseInlineWhitespace($0) } ?? ""
+        if !cleanCmd.isEmpty {
+            var out = "$ \(cleanCmd)"
+            let cleanReason = reason.map { notificationBody($0, maxChars: 110) } ?? ""
+            if !cleanReason.isEmpty,
+               cleanReason.caseInsensitiveCompare(cleanCmd) != .orderedSame,
+               out.count + cleanReason.count + 1 <= maxChars {
+                out = "\(out)\n\(cleanReason)"
+            }
+            return truncateAtWordBoundary(out, maxChars: maxChars)
+        }
+        return notificationBody(summary, maxChars: maxChars)
+    }
+
+    private static func stripInlineMarkdown(_ line: String) -> String {
+        var out = line
+        out = out.replacingOccurrences(of: #"!\[([^\]]*)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: "~~([^~]+)~~", with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: "`([^`]+)`", with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: "**", with: "")
+        out = out.replacingOccurrences(of: "__", with: "")
+        out = out.replacingOccurrences(of: "`", with: "")
+        out = out.replacingOccurrences(of: #"(^|[\s(])\*([^*\n]+)\*([\s.,;:!?)]|$)"#, with: "$1$2$3", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(^|[\s(])_([^_\n]+)_([\s.,;:!?)]|$)"#, with: "$1$2$3", options: .regularExpression)
+        return out
+    }
+
+    private static func collapseInlineWhitespace(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"[ \t\n]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func truncateAtWordBoundary(_ text: String, maxChars: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars, maxChars > 1 else { return trimmed }
+        let limitIdx = trimmed.index(trimmed.startIndex, offsetBy: maxChars - 1)
+        let prefix = String(trimmed[..<limitIdx])
+        if let lastSpace = prefix.lastIndex(where: { $0 == " " || $0 == "\n" }),
+           prefix.distance(from: lastSpace, to: prefix.endIndex) <= 32 {
+            let sliced = String(prefix[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sliced.isEmpty {
+                return "\(sliced)…"
+            }
+        }
+        return "\(prefix.trimmingCharacters(in: .whitespacesAndNewlines))…"
     }
 }
 

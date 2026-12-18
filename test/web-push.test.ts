@@ -1,5 +1,6 @@
 import { createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import { formatNotificationBody } from "../gateway/src/execution-attention";
 import {
   b64uDecode,
   b64uEncode,
@@ -248,5 +249,20 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
     expect(await decryptAsBrowserUa(rawPacket, ua.privateKey, uaPubBytes, authBytes)).toBe(
       '{"hello":"world"}',
     );
+  });
+
+  test("formatNotificationBody strips markdown cleanly and truncates on word boundaries", () => {
+    expect(
+      formatNotificationBody("## For the body\nKeep the first line concrete and put the breadth after it."),
+    ).toBe("For the body: Keep the first line concrete and put the breadth after it.");
+
+    expect(
+      formatNotificationBody("```ts\nconst x = 1;\n```\n- Check [**docs**](https://example.com) with `bun test`\n- Verify *italic* output"),
+    ).toBe("const x = 1; • Check docs with bun test • Verify italic output");
+
+    const truncated = formatNotificationBody("Alpha beta gamma delta epsilon zeta eta theta iota kappa", 30);
+    expect(truncated.endsWith("…")).toBe(true);
+    expect(truncated.length).toBeLessThanOrEqual(30);
+    expect(truncated).toBe("Alpha beta gamma delta…");
   });
 });
