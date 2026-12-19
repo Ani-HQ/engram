@@ -1,7 +1,7 @@
-# Engram mark
+# Edith mark
 
-The monochrome pulse is the app's shared-memory trace. Use this same mark for
-the web app, connector identity, authorization page and browser icons. The
+The sculptural spiral `e` monogram is Edith's canonical mark. Use this same mark for
+the web app, connector identity, authorization page, macOS app, and browser icons. The
 lowercase wordmark remains live text in the app, using the bundled Inter font.
 
 `engram-mark.svg` is the source. Run `bun scripts/build-brand-assets.ts` to export

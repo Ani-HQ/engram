@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-<title>Engram — Your agents. Same drive.</title>
+<title>Edith — Your agents. Same drive.</title>
 <rect width="1200" height="630" fill="#111313"/>
 <svg xmlns="http://www.w3.org/2000/svg" x="80" y="72" width="40" height="40" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="15" fill="#171717"/>
-  <path d="M12 33h9l6-17 10 32 6-15h9" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect width="64" height="64" rx="15" fill="#13261E"/>
+  <path d="M38.02 28.09C37.16 31.72 33.78 34.32 30.29 34.98C35.22 37.60 41.29 34.40 43.47 29.63C44.92 26.45 44.99 22.61 43.45 19.45C42.42 17.34 40.64 15.57 38.48 14.68C23.55 8.53 11.83 27.95 18.49 40.75C24.99 53.25 43.00 51.15 50.52 40.97L51.65 41.88C50.55 43.50 49.19 44.93 47.74 46.26C37.11 55.99 17.15 53.75 13.05 38.69C12.40 36.29 12.15 33.77 12.27 31.28C13.04 15.86 32.76 5.25 44.86 15.41C47.35 17.50 48.71 20.72 48.72 23.97C48.73 29.22 45.21 33.73 40.75 36.13C35.48 38.96 27.59 39.46 23.60 34.26C23.55 27.20 33.05 22.33 38.02 28.09ZM25.84 31.38C28.29 34.27 32.99 33.48 34.85 30.35C32.56 27.41 27.47 28.06 25.84 31.38Z" fill="#F6F8F7" fill-rule="evenodd"/>
 </svg>
 
 <g font-family="Inter,Arial,sans-serif">
-<text x="134" y="102" fill="#ededed" font-size="32" font-weight="600">engram</text>
+<text x="134" y="102" fill="#ededed" font-size="32" font-weight="600">edith</text>
 <text x="80" y="300" fill="#ededed" font-size="80" font-weight="600">Your agents.</text>
 <text x="80" y="396" fill="#ededed" font-size="80" font-weight="600">Same drive.</text>
 <text x="80" y="470" fill="#a1aaa6" font-size="28">Carry context between agents. Share selected memories with your team.</text>

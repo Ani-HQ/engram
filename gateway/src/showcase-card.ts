@@ -71,6 +71,16 @@ export function showcaseCardVersion(activity: PublicActivity): string {
   return createHash("sha256").update(payload).digest("hex").slice(0, 10);
 }
 
+const EDITH_MARK_FALLBACK = "M38.02 28.09C37.16 31.72 33.78 34.32 30.29 34.98C35.22 37.60 41.29 34.40 43.47 29.63C44.92 26.45 44.99 22.61 43.45 19.45C42.42 17.34 40.64 15.57 38.48 14.68C23.55 8.53 11.83 27.95 18.49 40.75C24.99 53.25 43.00 51.15 50.52 40.97L51.65 41.88C50.55 43.50 49.19 44.93 47.74 46.26C37.11 55.99 17.15 53.75 13.05 38.69C12.40 36.29 12.15 33.77 12.27 31.28C13.04 15.86 32.76 5.25 44.86 15.41C47.35 17.50 48.71 20.72 48.72 23.97C48.73 29.22 45.21 33.73 40.75 36.13C35.48 38.96 27.59 39.46 23.60 34.26C23.55 27.20 33.05 22.33 38.02 28.09ZM25.84 31.38C28.29 34.27 32.99 33.48 34.85 30.35C32.56 27.41 27.47 28.06 25.84 31.38Z";
+const EDITH_MARK_PATH = (() => {
+  try {
+    const svg = readFileSync(resolve(import.meta.dir, "../../web/brand/engram-mark.svg"), "utf8");
+    return svg.match(/<path\b[^>]*\bd="([^"]+)"/i)?.[1] || EDITH_MARK_FALLBACK;
+  } catch {
+    return EDITH_MARK_FALLBACK;
+  }
+})();
+
 // Share card fonts are static Inter cuts: resvg ignores the weight axis of InterVariable.
 const CARD_FONTS = resolve(import.meta.dir, "../assets/card-fonts");
 const CARD_FONT = "Inter Variable Display, Inter, Arial, sans-serif";
@@ -194,8 +204,8 @@ function paletteFor(theme: ShowcaseCardTheme): CardPalette {
       dotOpacity: 0.08,
       glowOpacity: 0.10,
       invertMono: false,
-      markBg: "#111615",
-      markInk: "#ffffff",
+      markBg: "#13261E",
+      markInk: "#F6F8F7",
     };
   }
   return {
@@ -213,8 +223,8 @@ function paletteFor(theme: ShowcaseCardTheme): CardPalette {
     dotOpacity: 0.085,
     glowOpacity: 0.16,
     invertMono: true,
-    markBg: "#181d1b",
-    markInk: "#ffffff",
+    markBg: "#13261E",
+    markInk: "#F6F8F7",
   };
 }
 
@@ -331,10 +341,11 @@ function renderBrandHeader(p: CardPalette, activity: PublicActivity, opts: { x: 
   const hostW = host && !compact ? Math.ceil(textUnits(address) * 15.2 + 24) : 0;
   const badgeX = x + w - badgeW - hostW;
 
+  const markScale = (markSize / 64).toFixed(4);
   return `<g>
 <g transform="translate(${x} ${y})">
-  <rect width="${markSize}" height="${markSize}" rx="10" fill="${p.markBg}" stroke="${p.line}"/>
-  <path d="${compact ? "M6.5 17.5h4.8l3.2-9 5.3 17 3.2-8h4.5" : "M7.5 19.6h5.4l3.5-9.8 5.9 18.6 3.5-8.8h5.2"}" fill="none" stroke="${p.markInk}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect width="${markSize}" height="${markSize}" rx="${compact ? 9 : 10}" fill="${p.markBg}" stroke="${p.line}"/>
+  <g transform="scale(${markScale})"><path d="${EDITH_MARK_PATH}" fill="${p.markInk}" fill-rule="evenodd"/></g>
 </g>
 <text x="${x + markSize + 12}" y="${y + (compact ? 25 : 28)}" font-size="${wordSize}" font-weight="600">edith</text>
 <text x="${x + markSize + 82}" y="${y + (compact ? 23 : 25)}" font-size="11.5" font-weight="600" letter-spacing="1.4" fill="${p.subtle}">// AGENT LEDGER</text>

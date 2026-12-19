@@ -8,13 +8,13 @@ export function opaquePwaIconSvg(source: string, scale: number): string {
   const pathMatch = source.match(/<path\b[^>]*>/i)?.[0];
   if (!pathMatch) throw new Error("engram-mark.svg missing path element");
   const offset = ((64 * (1 - scale)) / 2).toFixed(2);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">\n  <rect width="64" height="64" fill="#111313"/>\n  <g transform="translate(${offset} ${offset}) scale(${scale})">${pathMatch}</g>\n</svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">\n  <rect width="64" height="64" fill="#13261E"/>\n  <g transform="translate(${offset} ${offset}) scale(${scale})">${pathMatch}</g>\n</svg>\n`;
 }
 
 export function monochromeBadgeSvg(source: string): string {
   const dMatch = source.match(/\bd="([^"]+)"/i)?.[1];
   if (!dMatch) throw new Error("engram-mark.svg missing path d");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">\n  <path d="${dMatch}" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>\n</svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">\n  <g transform="translate(-7.04 -7.04) scale(1.22)"><path d="${dMatch}" fill="#fff" fill-rule="evenodd"/></g>\n</svg>\n`;
 }
 
 function pngFromSvg(svg: string, size: number): Buffer {
@@ -56,5 +56,5 @@ if (import.meta.main) {
     offset += images[index].length;
   });
   await writeFile(new URL("favicon.ico", web), Buffer.concat([header, ...images]));
-  console.log(`Generated Engram connector icons in ${fileURLToPath(web)}`);
+  console.log(`Generated Edith connector icons in ${fileURLToPath(web)}`);
 }

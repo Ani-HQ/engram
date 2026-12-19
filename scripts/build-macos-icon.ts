@@ -2,7 +2,7 @@
 /**
  * Generate a macOS squircle AppIcon.icns (and optional Tahoe Assets.car)
  * from web/brand/engram-mark.svg for Engram.app (Dock, Finder, Notification Center).
- * Usage: bun scripts/build-macos-icon.ts [outIcns] [--assets-dir <ResourcesDir>]
+ * Usage: bun scripts/build-macos-icon.ts [outIcns] [--assets-dir <ResourcesDir>] [--preview-png <PreviewPath>]
  */
 import { Resvg } from "@resvg/resvg-js";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -13,38 +13,49 @@ const repoRoot = resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
 let outIcnsArg = "";
 let assetsDirArg = "";
+let previewPngArg = "";
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--assets-dir" && args[i + 1]) {
     assetsDirArg = args[++i];
+  } else if (args[i] === "--preview-png" && args[i + 1]) {
+    previewPngArg = args[++i];
   } else if (!outIcnsArg) {
     outIcnsArg = args[i];
   }
 }
 const outIcns = resolve(outIcnsArg || join(repoRoot, "apps/engram-menubar/.build/AppIcon.icns"));
 const assetsDir = assetsDirArg ? resolve(assetsDirArg) : "";
+const previewPng = previewPngArg ? resolve(previewPngArg) : "";
 const sourceSvg = readFileSync(join(repoRoot, "web/brand/engram-mark.svg"), "utf8");
 const pathMatch = sourceSvg.match(/\bd="([^"]+)"/i);
 if (!pathMatch) {
   throw new Error("web/brand/engram-mark.svg missing path d attribute");
 }
-const pulseD = pathMatch[1];
+const markD = pathMatch[1];
 
-// Standard macOS 1024x1024 app icon grid: ~824x824 rounded squircle with transparent margin.
+// Standard macOS 1024x1024 app icon grid: 824x824 rounded squircle with transparent margin.
+// Palette sampled from the approved sculptural spiral monogram reference.
 const iconSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
     <linearGradient id="bg" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#19211E"/>
-      <stop offset="1" stop-color="#101413"/>
+      <stop offset="0" stop-color="#1A402E"/>
+      <stop offset="0.48" stop-color="#132B23"/>
+      <stop offset="1" stop-color="#0E1313"/>
     </linearGradient>
-    <linearGradient id="pulse" x1="12" y1="16" x2="52" y2="48" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#8BF0C1"/>
-      <stop offset="1" stop-color="#58D29D"/>
+    <linearGradient id="rim" x1="100" y1="100" x2="924" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#35664F"/>
+      <stop offset="1" stop-color="#1B2421"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="32" y1="11" x2="32" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EBEFED"/>
     </linearGradient>
   </defs>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
-  <rect x="103" y="103" width="818" height="818" rx="182" stroke="#283E35" stroke-width="6"/>
-  <g transform="translate(152 152) scale(11.25)">
-    <path d="${pulseD}" stroke="url(#pulse)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="103.5" y="103.5" width="817" height="817" rx="181.5" stroke="url(#rim)" stroke-width="7"/>
+  <g transform="translate(100 100) scale(12.875)">
+    <path d="${markD}" transform="translate(0 0.7)" fill="#050B08" fill-opacity="0.34" fill-rule="evenodd"/>
+    <path d="${markD}" fill="url(#mark)" fill-rule="evenodd"/>
   </g>
 </svg>
 `;
@@ -73,6 +84,11 @@ try {
       fitTo: { mode: "width", value: px },
     }).render().asPng();
     writeFileSync(join(actualIconset, filename), png);
+  }
+  if (previewPng) {
+    mkdirSync(dirname(previewPng), { recursive: true });
+    writeFileSync(previewPng, readFileSync(join(actualIconset, "icon_512x512@2x.png")));
+    console.log(`Wrote preview ${previewPng}`);
   }
 
   const proc = Bun.spawnSync(["/usr/bin/iconutil", "-c", "icns", actualIconset, "-o", outIcns], {

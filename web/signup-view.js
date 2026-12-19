@@ -113,7 +113,7 @@ export function signupView({ mode = "email", policy, message = "", api, changeMo
     create && inviteOnly && h("p", { class: "auth-invite-request" }, "Curious about Edith? ", h("a", { href: "https://x.com/anirudh_twt", class: "ds-touch-target" }, "Ask for an invite")),
     h("div", { class: "auth-switch" }, tokenAllowed && action(mode === "token" ? "Sign in with email" : "Use an access token", () => { if (active) changeMode(mode === "token" ? "email" : "token"); }, { class: "text small" }), tokenAllowed && " · ",
       action(create ? "Already joined? Sign in" : inviteOnly || !policy ? "Have an invite?" : "Create a workspace", () => { if (active) changeMode(create ? "email" : "create"); }, { class: "text small" })));
-  const wordmark = h("a", { class: "ds-auth-brand wordmark ds-touch-target", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 24, height: 24, alt: "" }), "engram");
+  const wordmark = h("a", { class: "ds-auth-brand wordmark ds-touch-target", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 24, height: 24, alt: "" }), "edith");
   const legal = h("footer", { class: "ds-auth-legal" },
     h("p", {}, "By continuing, you acknowledge Edith’s ", h("a", { href: "/privacy" }, "Privacy Policy"), "."),
     h("nav", { class: "auth-links", "aria-label": "Edith links" }, h("a", { href: "/how-it-works#sharing", class: "ds-touch-target" }, "How sharing works"), h("a", { href: "/pricing", class: "ds-touch-target" }, "Pricing"), h("a", { href: "/self-host", class: "ds-touch-target" }, "Self-host"), h("a", { href: "mailto:ani@odstdio.com?subject=Edith%20support", class: "ds-touch-target" }, "Support")));

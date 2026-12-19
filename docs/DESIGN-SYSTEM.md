@@ -1,10 +1,10 @@
 # Edith design system
 
-This is the authority for frontend visual and interaction decisions. Read this document and inspect the local `/design-system` gallery before changing an app view, public page, graphic, interaction, or loading state. The repository [frontend contract](../AGENTS.md) requires every future frontend change to consume or extend this system. The canonical pulse logo is unchanged.
+This is the authority for frontend visual and interaction decisions. Read this document and inspect the local `/design-system` gallery before changing an app view, public page, graphic, interaction, or loading state. The repository [frontend contract](../AGENTS.md) requires every future frontend change to consume or extend this system. The canonical brand mark is the sculptural spiral `e` monogram (`/brand/engram-mark.svg`).
 
 The app direction is clear, alive and honest: one sans typeface (local Inter) at normal letter-spacing, generous whitespace and adaptive light and dark palettes, with real product logos, one scalable icon pack and functional motion. Agents appear as their actual marks (`identityMark()`), status reads as an icon plus words, and motion marks arrival, live state or pending work. Nothing visual may look like evidence that an agent connected, saved memory, or completed work.
 
-Public pages use the **Marketing kit** below: a developer-platform language with Edith's own mint/emerald accent, pulse mark and copy. Both surfaces share the **Identity, icons and motion** primitives and both Light and Dark themes.
+Public pages use the **Marketing kit** below: a developer-platform language with Edith's own mint/emerald accent, sculptural spiral `e` monogram mark and copy. Both surfaces share the **Identity, icons and motion** primitives and both Light and Dark themes.
 
 ## Rules (app and public)
 
@@ -320,7 +320,7 @@ surface keeps adjacent labels and Copy actions outside that scroll region and
 lets the value column shrink with `min-width: 0`. The content-fit gallery includes
 a long sample URL; ordinary prose and form labels still wrap.
 
-Use the exact pulse asset `/brand/engram-mark.svg` and its existing variants. Do not redraw, recolor, or replace the canonical mark. The technical diagram is supporting illustration, not a second logo.
+Use the exact sculptural spiral `e` monogram asset `/brand/engram-mark.svg` and its existing variants. Do not redraw, recolor, or replace the canonical mark. The technical diagram is supporting illustration, not a second logo.
 
 ### Product identification
 

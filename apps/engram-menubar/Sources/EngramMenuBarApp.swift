@@ -671,6 +671,76 @@ private enum AppAppearance: String, CaseIterable {
     }
 }
 
+/// Canonical Edith sculptural spiral monogram `e` mark, matching `web/brand/engram-mark.svg`.
+private struct EdithMarkShape: Shape {
+    private static func point(_ x: CGFloat, _ y: CGFloat, in rect: CGRect) -> CGPoint {
+        // Normalize glyph bounds (x: 12.22..51.65, y: 11.57..52.31) into a centered 40.74×40.74 square.
+        let side: CGFloat = 40.74
+        let originX: CGFloat = 12.22 - 0.655
+        let originY: CGFloat = 11.57
+        let scale = min(rect.width, rect.height) / side
+        let padX = rect.minX + (rect.width - side * scale) / 2
+        let padY = rect.minY + (rect.height - side * scale) / 2
+        return CGPoint(x: padX + (x - originX) * scale, y: padY + (y - originY) * scale)
+    }
+
+    static func cgPath(in rect: CGRect) -> CGPath {
+        let p = CGMutablePath()
+        let pt: (CGFloat, CGFloat) -> CGPoint = { point($0, $1, in: rect) }
+        // Outer sculptural spiral contour (clockwise in y-down coordinates)
+        p.move(to: pt(38.02, 28.09))
+        p.addCurve(to: pt(30.29, 34.98), control1: pt(37.16, 31.72), control2: pt(33.78, 34.32))
+        p.addCurve(to: pt(43.47, 29.63), control1: pt(35.22, 37.60), control2: pt(41.29, 34.40))
+        p.addCurve(to: pt(43.45, 19.45), control1: pt(44.92, 26.45), control2: pt(44.99, 22.61))
+        p.addCurve(to: pt(38.48, 14.68), control1: pt(42.42, 17.34), control2: pt(40.64, 15.57))
+        p.addCurve(to: pt(18.49, 40.75), control1: pt(23.55, 8.53), control2: pt(11.83, 27.95))
+        p.addCurve(to: pt(50.52, 40.97), control1: pt(24.99, 53.25), control2: pt(43.00, 51.15))
+        p.addLine(to: pt(51.65, 41.88))
+        p.addCurve(to: pt(47.74, 46.26), control1: pt(50.55, 43.50), control2: pt(49.19, 44.93))
+        p.addCurve(to: pt(13.05, 38.69), control1: pt(37.11, 55.99), control2: pt(17.15, 53.75))
+        p.addCurve(to: pt(12.27, 31.28), control1: pt(12.40, 36.29), control2: pt(12.15, 33.77))
+        p.addCurve(to: pt(44.86, 15.41), control1: pt(13.04, 15.86), control2: pt(32.76, 5.25))
+        p.addCurve(to: pt(48.72, 23.97), control1: pt(47.35, 17.50), control2: pt(48.71, 20.72))
+        p.addCurve(to: pt(40.75, 36.13), control1: pt(48.73, 29.22), control2: pt(45.21, 33.73))
+        p.addCurve(to: pt(23.60, 34.26), control1: pt(35.48, 38.96), control2: pt(27.59, 39.46))
+        p.addCurve(to: pt(38.02, 28.09), control1: pt(23.55, 27.20), control2: pt(33.05, 22.33))
+        p.closeSubpath()
+        // Inner almond eye counter (counter-clockwise)
+        p.move(to: pt(25.84, 31.38))
+        p.addCurve(to: pt(34.85, 30.35), control1: pt(28.29, 34.27), control2: pt(32.99, 33.48))
+        p.addCurve(to: pt(25.84, 31.38), control1: pt(32.56, 27.41), control2: pt(27.47, 28.06))
+        p.closeSubpath()
+        return p
+    }
+
+    func path(in rect: CGRect) -> Path {
+        Path(Self.cgPath(in: rect))
+    }
+}
+
+private enum EdithBrandIcon {
+    private static let onlineImage: NSImage = renderMenuBarTemplate(alpha: 1.0)
+    private static let offlineImage: NSImage = renderMenuBarTemplate(alpha: 0.45)
+
+    static func menuBarTemplate(online: Bool) -> NSImage {
+        online ? onlineImage : offlineImage
+    }
+
+    private static func renderMenuBarTemplate(alpha: CGFloat) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let drawRect = CGRect(x: 1.25, y: 1.25, width: 15.5, height: 15.5)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(alpha).cgColor)
+            ctx.addPath(EdithMarkShape.cgPath(in: drawRect))
+            ctx.fillPath(using: .evenOdd)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
 private enum Brand {
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -2329,14 +2399,23 @@ struct MenuBarPopoverView: View {
         HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Brand.accent.opacity(0.14))
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.102, green: 0.251, blue: 0.180),
+                                Color(red: 0.055, green: 0.075, blue: 0.075)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Brand.accent.opacity(0.32), lineWidth: 1)
+                            .strokeBorder(Color(red: 0.21, green: 0.40, blue: 0.31).opacity(0.65), lineWidth: 1)
                     )
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Brand.accent)
+                EdithMarkShape()
+                    .fill(Color(red: 0.965, green: 0.973, blue: 0.969), style: FillStyle(eoFill: true))
+                    .frame(width: 19, height: 19)
             }
             .frame(width: 32, height: 32)
 
@@ -5348,9 +5427,15 @@ private struct HubStartupCard: View {
                     .shadow(color: phase.isActive ? Brand.accent.opacity(coreGlow ? 0.32 : 0.10) : .clear, radius: 12)
                     .scaleEffect(phase.isActive && coreGlow ? 1.04 : 1.0)
 
-                Image(systemName: iconName)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(iconTint)
+                if isFailed {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(iconTint)
+                } else {
+                    EdithMarkShape()
+                        .fill(iconTint, style: FillStyle(eoFill: true))
+                        .frame(width: 24, height: 24)
+                }
             }
             .frame(height: 82)
 
@@ -5513,11 +5598,6 @@ private struct HubStartupCard: View {
     private var isFailed: Bool {
         if case .failed = phase { return true }
         return false
-    }
-
-    private var iconName: String {
-        if isFailed { return "exclamationmark.triangle.fill" }
-        return "waveform.path.ecg"
     }
 
     private var iconTint: Color {
@@ -6088,7 +6168,8 @@ struct EngramMenuBarApp: App {
                 $0.isRemoteControl && !controller.dismissedApprovalIds.contains($0.id)
             }.count ?? 0
             HStack(spacing: 3) {
-                Image(systemName: controller.overview?.ok == true ? "waveform.path.ecg" : "waveform.path.ecg.rectangle")
+                Image(nsImage: EdithBrandIcon.menuBarTemplate(online: controller.overview?.ok == true))
+                    .accessibilityLabel("Edith")
                 if pendingCount > 0 {
                     Text("\(pendingCount)")
                 }

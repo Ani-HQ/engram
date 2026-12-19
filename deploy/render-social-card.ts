@@ -11,11 +11,11 @@ const mark = readFileSync(resolve(root, "web/brand/engram-mark.svg"), "utf8")
 // Plain and quiet, like the site: one sans typeface, normal letter-spacing,
 // one text color for the headline, no diagram, rules or monospace labels.
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-<title>Engram — Your agents. Same drive.</title>
+<title>Edith — Your agents. Same drive.</title>
 <rect width="1200" height="630" fill="${paper}"/>
 ${mark}
 <g font-family="Inter,Arial,sans-serif">
-<text x="134" y="102" fill="${ink}" font-size="32" font-weight="600">engram</text>
+<text x="134" y="102" fill="${ink}" font-size="32" font-weight="600">edith</text>
 <text x="80" y="300" fill="${ink}" font-size="80" font-weight="600">Your agents.</text>
 <text x="80" y="396" fill="${ink}" font-size="80" font-weight="600">Same drive.</text>
 <text x="80" y="470" fill="${muted}" font-size="28">Carry context between agents. Share selected memories with your team.</text>

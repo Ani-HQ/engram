@@ -8,12 +8,13 @@ const read = (path: string) => readFileSync(new URL(path, web));
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 
 describe("client-facing brand assets", () => {
-  test("the scalable source is a self-contained monochrome mark", () => {
+  test("the scalable source is a self-contained sculptural spiral monogram", () => {
     const svg = read("brand/engram-mark.svg").toString();
     expect(svg).toContain('viewBox="0 0 64 64"');
     expect(svg).toContain('rx="15"');
-    expect(svg).toContain('fill="#171717"');
-    expect(svg).toContain('stroke="#fff"');
+    expect(svg).toContain('fill="#13261E"');
+    expect(svg).toContain('fill="#F6F8F7"');
+    expect(svg).toContain('fill-rule="evenodd"');
     expect(svg).not.toMatch(/<(?:script|foreignObject|image|text|style)\b|\son\w+=|(?:href|src)=|url\(/i);
     expect(read("favicon.svg").toString()).toBe(svg);
   });

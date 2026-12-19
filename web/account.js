@@ -44,7 +44,7 @@ export function provisioningPanel({ session, checking, error, retry, signOut, sw
   const failed = session.org.provisioningStatus === "failed";
   const choices = (session.orgs || []).filter(org => org.id !== session.org.id);
   return h("main", { class: "auth provisioning", "aria-labelledby": "provisioning-title" },
-    h("a", { class: "wordmark", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "engram"),
+    h("a", { class: "wordmark", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "edith"),
     h("div", { role: "status", "aria-live": "polite" }, !failed && h("span", { class: "ds-spinner", "aria-hidden": "true" }),
       h("h1", { id: "provisioning-title" }, failed ? "Setup needs another try." : "Making room for your ideas."),
       h("p", {}, failed ? "We couldn’t finish setting up this workspace. Check again in a moment." : `Your account is ready. We’re setting up ${session.org.name} so your agents have a place to work.`)),
