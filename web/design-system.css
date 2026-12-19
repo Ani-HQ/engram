@@ -2040,8 +2040,11 @@ li[data-fresh='true'] > .ds-check > .icon path { stroke-dasharray: 24; stroke-da
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  box-sizing: border-box;
   width: 34px;
   height: 34px;
+  min-width: 34px;
+  min-height: 34px;
   padding: 0;
   color: var(--ds-muted);
   background: transparent;
@@ -2057,8 +2060,23 @@ li[data-fresh='true'] > .ds-check > .icon path { stroke-dasharray: 24; stroke-da
 @media (hover: hover) {
   .ds-theme-toggle:hover { color: var(--ds-ink); background: var(--ds-hover-bg); border-color: var(--ds-hairline-strong); }
 }
+.ds-topbar .ds-theme-toggle {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border-color: var(--ds-hairline-strong);
+  background: transparent;
+  box-shadow: none;
+}
+.ds-topbar .ds-theme-toggle .ds-icon { font-size: 15px; }
+@media (max-width: 900px), (pointer: coarse) {
+  .ds-topbar .ds-theme-toggle { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+}
 @media (max-width: 600px), (pointer: coarse) {
-  .ds-theme-toggle { width: 44px; height: 44px; }
+  .ds-theme-toggle { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
 }
 
 /* On light surfaces, one-color black marks stay natural dark charcoal instead of inverting white. */

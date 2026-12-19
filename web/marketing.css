@@ -281,6 +281,7 @@
 @media (max-width: 900px) {
   .m-nav-toggle { display: inline-grid; place-items: center; margin-left: 0; }
   .m-header-actions > :not(.ds-theme-toggle) { display: none; }
+  .m-header-actions .ds-theme-toggle { width: var(--ds-button-height); height: var(--ds-button-height); min-width: var(--ds-button-height); min-height: var(--ds-button-height); }
   .m-header-actions { gap: var(--ds-space-2); }
   html.ds-js .m-nav { position: fixed; inset: 64px 0 0; z-index: 49; display: none; flex-direction: column; align-items: stretch; gap: var(--ds-space-1); padding: var(--ds-space-4) var(--ds-space-6) var(--ds-space-10); overflow-y: auto; background: var(--ds-paper); border-top: 1px solid var(--ds-hairline); }
   html.ds-js body[data-nav-open='true'] .m-nav { display: flex; }
