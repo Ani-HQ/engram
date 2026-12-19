@@ -1863,6 +1863,7 @@ final class DaemonController: ObservableObject {
                     ? NotificationActionId.questionCategory
                     : NotificationActionId.permissionCategory
                 content.sound = useHUD ? nil : .default
+                content.interruptionLevel = useHUD ? .passive : .active
                 if let attachment = BrandLogoStore.shared.notificationAttachment(
                     harness: item.harness,
                     label: item.agentLabel,
@@ -2445,7 +2446,7 @@ struct MenuBarPopoverView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .buttonStyle(.plain)
-            .help(notificationStyle == "hud" ? "Notifications: Floating Edith HUD (click for macOS banners)" : "Notifications: macOS banners (click for Floating Edith HUD)")
+            .help(notificationStyle == "hud" ? "Notifications: Floating Edith HUD + Notification Center sidebar (click for macOS banners)" : "Notifications: macOS banners (click for Floating Edith HUD)")
             .accessibilityLabel(notificationStyle == "hud" ? "Switch to macOS banners" : "Switch to Floating Edith HUD")
 
             Button {
@@ -5814,6 +5815,13 @@ private final class AlertHUDController: ObservableObject {
             panel.allowsKeyFocus = false
             panel.orderOut(nil)
             return
+        }
+        let appearanceRaw = UserDefaults.standard.string(forKey: "edith.appearance") ?? AppAppearance.system.rawValue
+        let appearance = AppAppearance(rawValue: appearanceRaw) ?? .system
+        switch appearance {
+        case .system: panel.appearance = nil
+        case .light: panel.appearance = NSAppearance(named: .aqua)
+        case .dark: panel.appearance = NSAppearance(named: .darkAqua)
         }
         host.rootView = AlertHUDStackView(hud: self)
         host.layoutSubtreeIfNeeded()

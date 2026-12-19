@@ -149,7 +149,19 @@ let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPan
 let workboardPanel = null, spheresPanel = null, usagePanel = null, workboardCanvasId = null;
 let liveWorkspaceSource = null, liveStreamWorkspaceId = null, liveStreamConnected = false;
 const liveRefreshTimers = new Map();
-let workPanel = null, runtimePanel = null, pushPanel = null, workRequestId = null, workJobId = null, workVoiceIntent = false, attentionPendingCount = 0;
+let workPanel = null, runtimePanel = null, pushPanel = null, globalPushPanel = null, workRequestId = null, workJobId = null, workVoiceIntent = false, attentionPendingCount = 0;
+function isMobileSurface() {
+  if (typeof window === "undefined") return false;
+  const standalone = Boolean(navigator.standalone || window.matchMedia?.("(display-mode: standalone)")?.matches);
+  const narrow = Boolean(window.matchMedia?.("(max-width: 900px)")?.matches);
+  return standalone || narrow;
+}
+function isPushPromptDismissed(workspaceId) {
+  try { return sessionStorage.getItem(`edith-push-prompt-dismissed:${workspaceId}`) === "1"; } catch { return false; }
+}
+function dismissPushPrompt(workspaceId) {
+  try { sessionStorage.setItem(`edith-push-prompt-dismissed:${workspaceId}`, "1"); } catch {}
+}
 function updateAttentionBadge(count) {
   attentionPendingCount = Math.max(0, Math.min(999, Number(count) || 0));
   const label = attentionPendingCount > 99 ? "99+" : attentionPendingCount > 0 ? String(attentionPendingCount) : "";
@@ -346,7 +358,8 @@ function readRoute() {
     return;
   }
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
-  state.view = ["inbox", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
+  const fallbackView = !rawView && isMobileSurface() ? "inbox" : "activity";
+  state.view = ["inbox", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : fallbackView;
   workRequestId = state.view === "inbox" ? params.get("request") || null : null;
   workVoiceIntent = state.view === "inbox" && params.get("voice") === "1";
   workJobId = state.view === "jobs" ? params.get("job") || null : null;
@@ -504,14 +517,27 @@ function render() {
   const workspaceNavigation = navigation.filter(([key]) => !["showcase", "workspace", "billing", "analytics"].includes(key));
   const manageNavigation = navigation.filter(([key]) => ["showcase", "workspace", "billing", "analytics"].includes(key));
   const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "workboard" ? workboardPageView() : state.view === "spheres" ? spheresPageView() : state.view === "usage" ? usagePageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
+  if (isMobileSurface() && state.view !== "inbox" && state.view !== "device" && ["owner", "member"].includes(state.session.role) && !isPushPromptDismissed(state.session.org.id)) {
+    const workspaceId = state.session.org.id, epoch = authEpoch;
+    globalPushPanel = pushNotificationsView({
+      api: workspaceApi(workspaceId),
+      isCurrent: () => !sessionMutation && authEpoch === epoch && state.session?.org.id === workspaceId,
+      fail: error => { if (error instanceof AuthError) expired(); },
+      canSubscribe: true,
+      install: pwaInstallAdapter,
+      initialPromptDismissed: false,
+      onPromptDismiss: () => dismissPushPrompt(workspaceId),
+    });
+  }
   const accessSlot = el("div", { id: "friend-access-slot" }), setupSlot = el("div", { id: "setup-slot" }, setupPanel());
-  const mainContent = state.view === "sharing" ? [setupSlot, content, accessSlot] : [accessSlot, setupSlot, content];
+  const pushSlot = globalPushPanel?.promptElement || null;
+  const mainContent = state.view === "sharing" ? [pushSlot, setupSlot, content, accessSlot].filter(Boolean) : [accessSlot, pushSlot, setupSlot, content].filter(Boolean);
   root.replaceChildren(
     el("a", { class: "ds-button ds-skip-link", href: "#main", onclick: event => { event.preventDefault(); const main = document.querySelector("#main"); main?.focus(); main?.scrollIntoView(); } }, "Skip to content"),
     ...(state.demo ? [el("div", { class: "demo" }, "Local preview", el("span", {}, "Sample data. No connected accounts are being monitored."))] : []),
     el("header", { class: "ds-topbar app-bar" },
       iconButton(navigationOpen ? "x" : "menu", "Navigation", () => setNavigationOpen(!navigationOpen), { class: "ds-icon-button mobile-navigation-toggle", "aria-controls": "workspace-navigation", "aria-expanded": String(navigationOpen) }),
-      el("a", { class: "topbar-logo", href: "#activity", "aria-label": "Edith home" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 22, height: 22, alt: "" })),
+      el("a", { class: "topbar-logo", href: isMobileSurface() ? "#inbox" : "#activity", "aria-label": "Edith home" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 22, height: 22, alt: "" })),
       el("nav", { class: "ds-crumbs", "aria-label": "Breadcrumb" },
         el("span", { class: "ds-crumb-sep", "aria-hidden": "true" }, "/"),
         el("div", { class: "ds-crumb workspace-picker", title: "Switch workspace" },
@@ -1958,6 +1984,7 @@ function disposeWorkViews() {
   workPanel?.dispose(); workPanel = null;
   runtimePanel?.dispose(); runtimePanel = null;
   pushPanel?.dispose(); pushPanel = null;
+  globalPushPanel?.dispose(); globalPushPanel = null;
   mountedWorkKey = null;
 }
 function setWorkDetail(view, id) {
@@ -1986,7 +2013,15 @@ function workPageView() {
   if (saved) requestAnimationFrame(() => { if (isCurrent()) window.scrollTo(0, saved.scroll || 0); });
   if (view === "inbox") {
     const canPair = ["owner", "member"].includes(state.session.role);
-    pushPanel = pushNotificationsView({ api: scopedApi, isCurrent, fail, canSubscribe: canPair, install: pwaInstallAdapter });
+    pushPanel = pushNotificationsView({
+      api: scopedApi,
+      isCurrent,
+      fail,
+      canSubscribe: canPair,
+      install: pwaInstallAdapter,
+      initialPromptDismissed: isPushPromptDismissed(workspaceId),
+      onPromptDismiss: () => dismissPushPrompt(workspaceId),
+    });
     runtimePanel = executionRuntimeView({ api: scopedApi, isCurrent, fail, canPair });
   }
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"

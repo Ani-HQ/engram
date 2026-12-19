@@ -11,6 +11,7 @@ import {
   sendEncryptedWebPush,
   validatePushEndpoint,
 } from "../gateway/src/web-push";
+import { detectPushEnvironment, pushNotificationsView } from "../web/push-notifications-view.js";
 
 function hmac(key: Uint8Array, data: Uint8Array): Buffer {
   return createHmac("sha256", key).update(data).digest();
@@ -298,5 +299,120 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
     const bad = JSON.parse(await decryptAsBrowserUa(Buffer.from(packets[1]), ua.privateKey, uaPubBytes, authBytes));
     expect(bad.operationDigest).toBeUndefined();
     expect(bad.canQuickDecide).toBe(false);
+  });
+
+  test("detectPushEnvironment gives iPhone-specific recovery guidance when notifications are blocked", () => {
+    const iosDenied = detectPushEnvironment({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      standalone: true,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+      permission: "denied",
+    });
+    expect(iosDenied.state).toBe("permission_denied");
+    expect(iosDenied.reason).toContain("iPhone Settings → Notifications → Edith");
+
+    const desktopDenied = detectPushEnvironment({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0 Safari/537.36",
+      standalone: false,
+      isSecureContext: true,
+      hasServiceWorker: true,
+      hasPushManager: true,
+      hasNotification: true,
+      permission: "denied",
+    });
+    expect(desktopDenied.state).toBe("permission_denied");
+    expect(desktopDenied.reason).toContain("browser settings");
+  });
+
+  test("pushNotificationsView respects initialPromptDismissed and invokes onPromptDismiss for blocked iOS prompts", () => {
+    const prevDoc = (globalThis as any).document;
+    const prevText = (globalThis as any).Text;
+    const prevNode = (globalThis as any).Node;
+    class MockNode {}
+    const makeEl = (tag: string): any => {
+      const attrs = new Map<string, string>();
+      const listeners = new Map<string, Function[]>();
+      const el: any = Object.assign(new MockNode(), {
+        tagName: tag.toUpperCase(),
+        children: [] as any[],
+        hidden: false,
+        textContent: "",
+        setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
+        getAttribute(k: string) { return attrs.get(k) ?? null; },
+        removeAttribute(k: string) { attrs.delete(k); },
+        addEventListener(type: string, fn: Function) {
+          listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+        },
+        click() {
+          for (const fn of listeners.get("click") ?? []) fn({ currentTarget: el, target: el });
+        },
+        append(...nodes: any[]) {
+          for (const n of nodes) el.children.push(n);
+        },
+        replaceChildren(...nodes: any[]) {
+          el.children = [...nodes];
+        },
+        remove() {},
+      });
+      return el;
+    };
+    (globalThis as any).Node = MockNode;
+    (globalThis as any).document = {
+      createElement: makeEl,
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (value: string) => Object.assign(new MockNode(), { nodeType: 3, textContent: String(value) }),
+    };
+    (globalThis as any).Text = class extends MockNode {};
+    const findButtons = (node: any): any[] => {
+      if (!node || typeof node !== "object") return [];
+      const self = node.tagName === "BUTTON" ? [node] : [];
+      return [...self, ...(Array.isArray(node.children) ? node.children.flatMap(findButtons) : [])];
+    };
+    try {
+      const iosBlockedBrowser = {
+        env: () => ({
+          state: "permission_denied",
+          isIos: true,
+          isAndroid: false,
+          standalone: true,
+          reason: "Notifications are blocked for Edith. Open iPhone Settings → Notifications → Edith, turn on Allow Notifications, then reopen Edith.",
+        }),
+        deviceLabel: () => "iPhone Home Screen",
+        currentEndpoint: async () => null,
+        subscribe: async () => { throw new Error("unused"); },
+        unsubscribeLocal: async () => null,
+      };
+      let dismissedCalls = 0;
+      const view = pushNotificationsView({
+        api: {},
+        canSubscribe: true,
+        browser: iosBlockedBrowser,
+        onPromptDismiss: () => { dismissedCalls += 1; },
+      });
+      expect(view.promptElement.hidden).toBe(false);
+      expect(view.promptElement.children.length).toBe(1);
+      const dismissBtn = findButtons(view.promptElement).find(b => b.getAttribute("aria-label") === "Dismiss");
+      expect(dismissBtn).toBeDefined();
+      dismissBtn.click();
+      expect(dismissedCalls).toBe(1);
+      expect(view.promptElement.hidden).toBe(true);
+      view.dispose();
+
+      const alreadyDismissed = pushNotificationsView({
+        api: {},
+        canSubscribe: true,
+        browser: iosBlockedBrowser,
+        initialPromptDismissed: true,
+      });
+      expect(alreadyDismissed.promptElement.hidden).toBe(true);
+      alreadyDismissed.dispose();
+    } finally {
+      (globalThis as any).document = prevDoc;
+      (globalThis as any).Text = prevText;
+      (globalThis as any).Node = prevNode;
+    }
   });
 });

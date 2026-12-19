@@ -106,8 +106,9 @@ export function detectPushEnvironment(rawEnv) {
       isIos,
       isAndroid,
       standalone,
-      reason:
-        "Notifications are blocked for this site in your browser settings. Allow notifications in site settings, then refresh.",
+      reason: isIos
+        ? "Notifications are blocked for Edith. Open iPhone Settings → Notifications → Edith, turn on Allow Notifications, then reopen Edith."
+        : "Notifications are blocked for this site in your browser settings. Allow notifications in site settings, then refresh.",
     };
   }
   return { state: "capable", isIos, isAndroid, standalone, permission, reason: "" };
@@ -199,6 +200,8 @@ export function pushNotificationsView({
   browser = defaultBrowserPushAdapter(),
   install = null,
   defaultOpen = false,
+  initialPromptDismissed = false,
+  onPromptDismiss = null,
 }) {
   let disposed = false,
     request = 0,
@@ -208,7 +211,7 @@ export function pushNotificationsView({
     publicKey = "",
     subscriptions = [],
     localEndpoint = null,
-    promptDismissed = false,
+    promptDismissed = Boolean(initialPromptDismissed),
     promptError = "";
 
   const live = () => !disposed && isCurrent();
@@ -258,6 +261,12 @@ export function pushNotificationsView({
         : "Mobile & browser push alerts";
   }
 
+  function dismissPrompt() {
+    promptDismissed = true;
+    onPromptDismiss?.();
+    renderPrompt();
+  }
+
   function renderPrompt() {
     promptHost.replaceChildren();
     const env = browser.env();
@@ -275,10 +284,21 @@ export function pushNotificationsView({
           title: "Add Edith to your Home Screen for push alerts",
           description:
             "Tap Share in Safari → Add to Home Screen, then open Edith from the icon to enable lock-screen alerts.",
-          onDismiss: () => {
-            promptDismissed = true;
-            renderPrompt();
-          },
+          onDismiss: dismissPrompt,
+        }),
+      );
+      return;
+    }
+    if (env.state === "permission_denied") {
+      promptHost.hidden = false;
+      promptHost.removeAttribute("hidden");
+      promptHost.append(
+        banner({
+          glyph: icon("bell", { size: 18 }),
+          title: "Notifications are blocked on this device",
+          description: env.reason,
+          tone: "warning",
+          onDismiss: dismissPrompt,
         }),
       );
       return;
@@ -300,10 +320,7 @@ export function pushNotificationsView({
             "Get notified the moment an agent asks a question or pauses for permission.",
           action: enableBtn,
           tone: promptError ? "danger" : "neutral",
-          onDismiss: () => {
-            promptDismissed = true;
-            renderPrompt();
-          },
+          onDismiss: dismissPrompt,
         }),
       );
       return;
