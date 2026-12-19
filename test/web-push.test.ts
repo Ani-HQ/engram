@@ -265,4 +265,38 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
     expect(truncated.length).toBeLessThanOrEqual(30);
     expect(truncated).toBe("Alpha beta gamma delta…");
   });
+
+  test("preserves valid actionable metadata and strips malformed or unbacked quick-decide fields", async () => {
+    const vapid = await generateVapidKeyPair();
+    const ua = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const uaPubBytes = Buffer.from(await crypto.subtle.exportKey("raw", ua.publicKey));
+    const authBytes = randomBytes(16);
+    const packets: Uint8Array[] = [];
+    const fetchImpl = (async (_url: any, init: any) => {
+      packets.push(new Uint8Array(init.body));
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+    const validDigest = "a".repeat(64);
+    await sendEncryptedWebPush(
+      { endpoint: "https://fcm.googleapis.com/fcm/send/actionable", p256dh: b64uEncode(uaPubBytes), auth: b64uEncode(authBytes) },
+      { kind: "attention_permission", requestId: "ear_1", workspaceId: 7, operationDigest: validDigest, canQuickDecide: true, pendingCount: 3, title: "Claude Code", body: "Run tests", tag: "t1", url: "/app#inbox?request=ear_1" },
+      { publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      { fetchImpl },
+    );
+    await sendEncryptedWebPush(
+      { endpoint: "https://fcm.googleapis.com/fcm/send/redacted", p256dh: b64uEncode(uaPubBytes), auth: b64uEncode(authBytes) },
+      { kind: "attention_permission", requestId: "ear_2", workspaceId: 7, operationDigest: "not-a-digest", canQuickDecide: true, pendingCount: 1, title: "Claude Code", body: "Redacted", tag: "t2", url: "/app#inbox?request=ear_2" },
+      { publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      { fetchImpl },
+    );
+    const ok = JSON.parse(await decryptAsBrowserUa(Buffer.from(packets[0]), ua.privateKey, uaPubBytes, authBytes));
+    expect(ok.workspaceId).toBe(7);
+    expect(ok.operationDigest).toBe(validDigest);
+    expect(ok.canQuickDecide).toBe(true);
+    expect(ok.pendingCount).toBe(3);
+
+    const bad = JSON.parse(await decryptAsBrowserUa(Buffer.from(packets[1]), ua.privateKey, uaPubBytes, authBytes));
+    expect(bad.operationDigest).toBeUndefined();
+    expect(bad.canQuickDecide).toBe(false);
+  });
 });

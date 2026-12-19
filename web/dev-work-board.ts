@@ -8,8 +8,11 @@ const taskOne = `task_${"1".repeat(32)}`, taskTwo = `task_${"2".repeat(32)}`, ta
 function seed(email: string) {
   const now = Date.now(), at = (ago: number) => new Date(now - ago).toISOString();
   const runtime = { id: `ert_${"1".repeat(32)}`, product: "claude-code", host: "Example Lenovo", profile: "Default", mode: "permission-hook", status: "online", paired: true, capable: true, canReview: true, reviewer: email, lastSeenAt: at(2000), createdAt: at(86400000), version: "Local preview adapter" };
+  const codexRuntime = { id: `ert_${"2".repeat(32)}`, product: "codex", host: "MacBook Pro", profile: "Default", mode: "codex-permission-hook", status: "online", paired: true, capable: true, canReview: true, reviewer: email, lastSeenAt: at(5000), createdAt: at(43200000), version: "Local preview adapter" };
   const operation = { tool: "Bash", command: "bun test test/actions.test.ts", cwd: "/work/example-engram", resources: ["test/actions.test.ts"] };
   const native = { id: `ear_${"1".repeat(32)}`, runtimeId: runtime.id, product: runtime.product, host: runtime.host, profile: runtime.profile, taskId: taskOne, runId: "sample-run-1", sessionId: "sample-session-1", nativeRequestId: "sample-request-1", kind: "permission", title: "Run the activity reporting tests", summary: "Illustrative request: run repository test code with this session’s existing access.", reason: "The example agent is checking the activity changes.", project: "Example Engram", operation, operationDigest: operationDigest(operation), scopeRedacted: false, status: "pending", createdAt: at(45000), updatedAt: at(2000), expiresAt: new Date(now + 600000).toISOString(), canDecide: true, decisionUnavailableReason: null, source: "native", lastConfirmedAt: at(2000), decision: null as string | null, decidedAt: null as string | null, decidedBy: null as string | null };
+  const questionOp = { tool: "AskUserQuestion", cwd: "/work/example-billing", arguments: { question: "Should **billing retry webhooks** fire immediately after a 429 or wait with exponential backoff?", options: ["Exponential backoff (Recommended)", "Immediate retry once", "Pause and inspect logs"], branch: "feat/webhook-retries", recentTools: ["Read", "Grep", "Bash"] } };
+  const question = { id: `ear_${"3".repeat(32)}`, runtimeId: codexRuntime.id, product: codexRuntime.product, host: codexRuntime.host, profile: codexRuntime.profile, taskId: taskOne, runId: "sample-run-2", sessionId: "sample-session-2", nativeRequestId: "sample-request-2", kind: "question", title: "Webhook retry policy question", summary: "Should **billing retry webhooks** fire immediately after a 429 or wait with exponential backoff?", reason: "Preparing the retry worker update in `feat/webhook-retries`.", project: "Example Billing", operation: questionOp, operationDigest: operationDigest(questionOp), scopeRedacted: false, status: "pending", createdAt: at(95000), updatedAt: at(4000), expiresAt: new Date(now + 1800000).toISOString(), canDecide: false, decisionUnavailableReason: "Reply or queue a steering note for this session.", source: "native", lastConfirmedAt: at(4000), decision: null as string | null, decidedAt: null as string | null, decidedBy: null as string | null };
   const blocked = { ...native, id: `ear_${"2".repeat(32)}`, runtimeId: null, nativeRequestId: null, taskId: taskTwo, product: "hermes", host: "Example Fleet VM", profile: "Research", kind: "blocked", title: "Waiting for source material", summary: "Illustrative report: the research agent needs the document owner to provide the missing source.", reason: "The requested source was not available to the agent.", operation: {}, operationDigest: "2".repeat(64), source: "reported", canDecide: false, decisionUnavailableReason: "Handle this blocker in the agent’s native session.", expiresAt: null };
   blocked.project = "Example Research";
   const checkpoint = (id: string, record: any, completed = false) => ({ id: `cp_${id.slice(-32)}`, lineage: "main", revision: 1, trigger: completed ? "completed" : "plan", savedAt: at(60000), savedBy: "Example Codex", harness: "codex", runId: "sample-run-1", record });
@@ -24,7 +27,7 @@ function seed(email: string) {
     return [job.id, { job, task: { id: job.id, title: job.title, project: job.project, status: job.state === "completed" ? "closed" : "open", updatedAt: job.updatedAt }, current: cp, history: [cp], lineages: [{ lineage: "main", checkpointId: cp.id, revision: 1, savedAt: cp.savedAt }], moreHistory: false,
       actions: job.id === taskOne ? [{ id: "sample-action-1", agent: "Example Codex", harness: "codex", tool: "agent.task", taskTitle: job.title, currentStep: "Reviewing the example changes", summary: "Reviewing the example changes", status: "running", evidence: "reported", recordedAt: at(22000), occurredAt: at(22000), runId: "sample-run-1" }] : [], requests: [] as any[] }];
   }));
-  return { runtimes: [runtime] as any[], requests: [native, blocked] as any[], details, events: new Map<string, any[]>([[native.id, [{ id: "1", type: "request_received", detail: "Illustrative native permission request received.", actor: "Example Claude Code", at: native.createdAt }]], [blocked.id, [{ id: "2", type: "reported", detail: blocked.summary, actor: "Example Hermes", at: blocked.createdAt }]]]) };
+  return { runtimes: [runtime, codexRuntime] as any[], requests: [native, question, blocked] as any[], details, events: new Map<string, any[]>([[native.id, [{ id: "1", type: "request_received", detail: "Illustrative native permission request received.", actor: "Example Claude Code", at: native.createdAt }]], [question.id, [{ id: "q1", type: "request_received", detail: "Illustrative agent question received.", actor: "Example Codex", at: question.createdAt }]], [blocked.id, [{ id: "2", type: "reported", detail: blocked.summary, actor: "Example Hermes", at: blocked.createdAt }]]]) };
 }
 export async function devWorkBoard(req: Request, session: any): Promise<Response | null> {
   const url = new URL(req.url), path = url.pathname;
@@ -48,6 +51,14 @@ export async function devWorkBoard(req: Request, session: any): Promise<Response
       data.runtimes.push(runtime);
       return json({ runtime, pairingCode: `epc_${randomBytes(32).toString("base64url")}`, expiresAt: new Date(Date.now() + 600000).toISOString() }, 201);
     }
+  }
+  const steer = path.match(/^\/api\/attention\/runtimes\/([^/]+)\/steer$/);
+  if (steer && req.method === "POST") {
+    const row = data.runtimes.find(runtime => runtime.id === steer[1]);
+    if (!row) return json({ error: "Runtime not found." }, 404);
+    const input = await req.json().catch(() => null);
+    if (!input || typeof input.note !== "string" || !input.note.trim()) return json({ error: "Enter a steering note." }, 400);
+    return json({ steer: { id: `est_${randomBytes(16).toString("hex")}`, runtimeId: row.id, note: input.note.trim(), rememberRule: Boolean(input.rememberRule), status: "queued", createdAt: stamp() } }, 201);
   }
   const revoke = path.match(/^\/api\/attention\/runtimes\/([^/]+)\/revoke$/);
   if (revoke && req.method === "POST") {

@@ -322,6 +322,13 @@ a long sample URL; ordinary prose and form labels still wrap.
 
 Use the exact sculptural spiral `e` monogram asset `/brand/engram-mark.svg` and its existing variants. Do not redraw, recolor, or replace the canonical mark. The technical diagram is supporting illustration, not a second logo.
 
+### Voice steer, bottom sheet & mobile shell
+
+- **`voiceSteerControl({ input, onTranscript, label, disabled })`** wraps a standard text `<input>` in `.ds-voice-wrap` / `.ds-voice-composer` with a tactile circular microphone button (`.ds-voice-btn`, 36px desktop / 44px mobile) and an inline live waveform strip (`.ds-voice-bar` + 7 GPU-scaled `.ds-voice-wave > span` bars, `tabular-nums` timer, Cancel/Done). Uses the browser's native Web Speech API directly with no server audio recording or storage. Falls back cleanly with an inline hint when unsupported.
+- **`mobileSheet({ title, subtitle, body, footer, onClose })`** renders a full-width drag-to-dismiss bottom sheet on narrow screens (`≤700px`, upward rubber-band resistance + downward velocity dismissal) and a centered dialog sheet on desktop (`>700px`), with Escape dismissal, focus restoration, and opacity-only reduced motion.
+- **Mobile chrome:** `.ds-topbar` uses floating translucent glass (`backdrop-filter: blur(20px) saturate(180%)`) on `≤900px` with a solid fallback under `prefers-reduced-transparency: reduce`. `.ds-tabbar-badge` displays the live pending Attention count inside the bottom tab bar icon and stays hidden when zero.
+- **Actionable Web Push (`web/sw.js`):** Android and desktop notifications expose inline **Approve once** / **Deny** buttons bound to `operationDigest` and `workspaceId` (redacted scopes never expose inline actions); question alerts offer **Voice steer / reply**; iOS Home Screen alerts open directly into the elevated one-thumb action card and voice composer.
+
 ### Product identification
 
 `resourceChip(label, { visual, trailing, onClick, title, actionLabel, disabled })` renders the shared `.ds-resource-chip`. `visual` and optional `trailing` are already-created local DOM nodes (for example `visualIcon(providerVisual('github'))`); label text is never parsed as markup. A callback creates a native button; without one it is a static span. It has a pill boundary, a nonshrinking 16px mark, and an ellipsized label with a full title. Action chips use a 32px desktop target and 44px at widths ≤600px or for coarse pointers. Image marks receive a small neutral inverse backplate; inline monochrome marks inherit the readable foreground. Keep the resource's existing open/copy semantics and supply a descriptive action label. The gallery includes real local marks, redacted labels, a long name, and a disabled action.

@@ -2,12 +2,12 @@
 <html lang="en" data-design-system="signal">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Edith — Scoped shared memory for your AI agents</title><meta name="description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English.">
+  <title>Edith — Scoped shared memory &amp; remote control for your AI agents</title><meta name="description" content="One scoped memory drive, live Workboard, and instant remote approvals with voice steering across Claude, ChatGPT, Codex, Cursor, Antigravity, and your other MCP agents.">
   <meta name="robots" content="index, follow"><link rel="canonical" href="https://engram.ani.computer/">
   <meta property="og:type" content="website"><meta property="og:site_name" content="Edith">
-  <meta property="og:title" content="Edith — Scoped shared memory for your AI agents"><meta property="og:description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English."><meta property="og:url" content="https://engram.ani.computer/">
-  <meta property="og:image" content="https://engram.ani.computer/brand/engram-social.png"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Edith: your agents, same drive. Shared memory and context across connected agents.">
-  <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Edith — Scoped shared memory for your AI agents"><meta name="twitter:description" content="One shared drive and live workboard for Claude, ChatGPT, Codex, Cursor, Antigravity and your other MCP agents. Scope personal, work, project and client context in plain English."><meta name="twitter:image" content="https://engram.ani.computer/brand/engram-social.png"><meta name="twitter:image:alt" content="Edith connects your AI agents to shared memory and task activity.">
+  <meta property="og:title" content="Edith — Your agents forget. Edith remembers."><meta property="og:description" content="Scoped shared memory, live Workboard, and instant remote approvals with voice steering across your Mac and phone."><meta property="og:url" content="https://engram.ani.computer/">
+  <meta property="og:image" content="https://engram.ani.computer/brand/engram-social.png?v=2"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Edith: Your agents forget. Edith remembers. Preview of remote approvals with voice steering and scoped Spheres memory across 22 AI agents.">
+  <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Edith — Your agents forget. Edith remembers."><meta name="twitter:description" content="Scoped shared memory, live Workboard, and instant remote approvals with voice steering across your Mac and phone."><meta name="twitter:image" content="https://engram.ani.computer/brand/engram-social.png?v=2"><meta name="twitter:image:alt" content="Edith: Your agents forget. Edith remembers. Remote approvals with voice steering and scoped memory across 22 AI agents.">
   <meta name="application-name" content="Edith"><meta name="theme-color" content="#111313">
   <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180"><link rel="manifest" href="/site.webmanifest">
   <link rel="preload" href="/vendor/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
@@ -51,11 +51,56 @@
 </div></header>
 <main id="main" tabindex="-1">
 <section class="m-hero ds-dotgrid" data-variant="grid" data-spotlight aria-labelledby="home-title"><div class="m-wrap m-hero-inner">
-  <a class="ds-announce" href="/changelog" data-reveal><span class="ds-announce-label">New</span><span class="ds-announce-text">Universal agent remote control, mobile push alerts, and live Workboard handoffs</span><span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
+  <a class="ds-announce" href="/changelog" data-reveal><span class="ds-announce-label">New</span><span class="ds-announce-text">Actionable mobile notifications, voice steering, and macOS HUD</span><span class="ds-icon" data-icon="arrow-right" aria-hidden="true"></span></a>
   <h1 id="home-title" data-words>Your agents forget. <span class="m-hero-accent">Edith remembers.</span></h1>
-  <p class="m-lead" data-reveal data-reveal-delay="120">One shared memory, live workboard, and remote permission control across Claude, ChatGPT, Codex, Cursor, Antigravity and the rest of your agents. Keep personal, work, project and client context separate in plain English, approve or steer prompts from your Mac or phone, and hand off tasks seamlessly.</p>
+  <p class="m-lead" data-reveal data-reveal-delay="120">One scoped memory drive, live Workboard, and instant remote approvals across Claude, ChatGPT, Codex, Cursor, and Antigravity. Approve prompts or steer agents by voice right from your Mac or phone.</p>
   <div class="m-actions" data-reveal data-reveal-delay="180"><a class="ds-button m-button m-button-lg" data-variant="primary" href="https://x.com/anirudh_twt">Ask for an invite</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/guide"><span class="ds-icon" data-icon="sparkles" aria-hidden="true"></span>Interactive 3-min guide</a><a class="ds-button m-button m-button-lg m-button-ghost" href="/self-host"><span class="ds-icon" data-icon="terminal" aria-hidden="true"></span>Self-host for free</a></div>
   <p class="m-hero-note" data-reveal data-reveal-delay="240">Closed beta. New invites get 60 days of unlimited knowledge transfers, no card. <a href="/app#invite">Have an invite?</a></p>
+  <div class="m-stage" data-hero-stage data-reveal data-reveal-delay="300">
+    <div class="m-stage-grid">
+      <div class="m-stage-card m-stage-hud" data-stage-state="pending">
+        <div class="m-stage-bar">
+          <span class="m-stage-label"><span class="ds-icon" data-icon="bell-ring" aria-hidden="true"></span>Mac HUD · Live</span>
+          <span class="m-stage-live" data-stage-pill>Waiting</span>
+        </div>
+        <div class="m-stage-agent">
+          <img class="ds-product-logo" data-size="24" src="/vendor/brands/claude.svg" width="24" height="24" alt="">
+          <div><strong>Claude Code · billing</strong><span>Permission request · SHA-256 bound</span></div>
+        </div>
+        <div class="m-stage-cmd"><span class="ds-term-prompt">$ </span>bun test test/billing.test.ts</div>
+        <p class="m-stage-feedback" data-stage-status role="status" aria-live="polite">Approve once, deny, or send a quick voice steering note.</p>
+        <div class="m-stage-actions">
+          <button type="button" class="ds-button m-button" data-variant="primary" data-stage-action="approve">Approve once</button>
+          <button type="button" class="ds-button m-button m-button-ghost" data-stage-action="deny">Deny</button>
+          <button type="button" class="ds-button m-button m-button-ghost m-stage-voice-btn" data-stage-action="voice"><span class="ds-icon" data-icon="mic" aria-hidden="true"></span>Try voice steer</button>
+          <button type="button" class="ds-button m-button text" data-stage-action="reset" hidden>Reset</button>
+        </div>
+      </div>
+      <div class="m-stage-card m-stage-phone">
+        <div class="m-stage-bar">
+          <span class="m-stage-label"><span class="ds-icon" data-icon="smartphone" aria-hidden="true"></span>Mobile Push &amp; Voice</span>
+          <span class="m-stage-time">now</span>
+        </div>
+        <div class="m-stage-notif">
+          <div class="m-stage-notif-head">
+            <img src="/brand/engram-mark.svg" alt="" width="20" height="20">
+            <strong>Claude Code · billing</strong>
+          </div>
+          <p>Approve Bash: bun test test/billing.test.ts</p>
+          <div class="m-stage-notif-pills" aria-hidden="true">
+            <span data-accent>Approve once</span>
+            <span>Deny</span>
+          </div>
+        </div>
+        <div class="m-stage-voice-preview" data-stage-voice>
+          <span class="m-stage-wave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span></span>
+          <span class="m-stage-transcript" data-stage-transcript>“Run tests first, skip the prod seed”</span>
+          <span class="m-stage-queued" data-stage-queued>Queued to Codex</span>
+        </div>
+      </div>
+    </div>
+    <p class="m-stage-caption">Interactive preview · sample agent session. Real approvals run only on paired sessions you control.</p>
+  </div>
 </div></section>
 
 <section class="m-logos" id="agents" aria-labelledby="agent-ecosystem-title"><div class="m-wrap">
@@ -161,8 +206,9 @@
       <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="activity"></span></span><h3>A trail you can trust</h3><p>Edith’s own calls are observed. Work in other tools appears when an agent reports it, and stays labeled unverified.</p><span class="m-card-more">What gets recorded<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
       <div class="m-card-art m-trail-art" aria-hidden="true"><div><span class="m-dot" data-tone="ok"></span><span>Codex recalled <b>job retries</b></span><span class="m-trail-tag" data-tone="ok">Observed</span></div><div><span class="m-dot"></span><span>Claude Code opened a pull request</span><span class="m-trail-tag">Reported</span></div></div>
     </a>
-    <a class="ds-spotlight ds-glow-border m-card" href="/how-it-works#boundaries" data-reveal>
-      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="key-round"></span></span><h3>Remote approvals &amp; steering</h3><p>Approve once, deny, or steer permission prompts from Codex, Claude Code, Cursor, Gemini CLI, Devin, and OpenClaw in your Mac menu bar or phone Home Screen app.</p><span class="m-card-more">Know the boundaries<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+    <a class="ds-spotlight ds-glow-border m-card" data-span="wide" href="/how-it-works#boundaries" data-reveal>
+      <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="bell-ring"></span></span><h3>Remote approvals, push alerts &amp; voice steering</h3><p>Answer permission prompts from your Mac menu bar or phone Home Screen app — with inline notification actions on Android and desktop, plus one-tap browser voice dictation to steer live agents hands-free.</p><span class="m-card-more">Know the boundaries<span class="ds-icon" data-icon="chevron-right" aria-hidden="true"></span></span></div>
+      <div class="m-card-art m-voice-art" aria-hidden="true"><div class="m-art-head"><span class="ds-icon" data-icon="smartphone"></span>Claude Code · billing · lock-screen alert</div><div class="m-art-chips"><span class="m-art-chip" data-on>Approve once</span><span class="m-art-chip">Deny</span><span class="m-art-chip" data-on><span class="ds-icon" data-icon="mic"></span>Voice steer</span></div><div class="m-art-row" data-accent><span>“Run tests first, then report back”</span><span class="m-art-meta">Queued</span></div><span class="m-art-caption">Example notification &amp; voice note</span></div>
     </a>
     <a class="ds-spotlight ds-glow-border m-card" href="/privacy" data-reveal data-reveal-delay="80">
       <div class="m-card-copy"><span class="ds-icon-tile" data-tone="accent"><span class="ds-icon" data-icon="lock"></span></span><h3>Optional AI stays off</h3><p>Native Rust and PostgreSQL graph search, taxonomy scoping, and Workboard run with external AI providers switched off until enabled.</p><span class="m-switch" aria-hidden="true"><span></span>External AI · Off</span></div>
@@ -233,7 +279,7 @@
 <details><summary>How do Spheres keep personal, project, and client notes apart?</summary><p>Memories are organized into explicit compartments (<code>personal/*</code>, <code>work/*</code>, <code>projects/&lt;repo&gt;/*</code>, <code>clients/&lt;client&gt;/*</code>) and enforced by your connection clearances and plain-English policy rules. Passing <code>client</code> on <code>recall</code> excludes other clients and personal memories, and passing <code>project</code> keeps client notes out unless you ask for them. Uncertain or tainted writes pause in Attention quarantine for your approval.</p></details>
 <details><summary>How do agents get organized without me micromanaging prompts?</summary><p>Every MCP connection receives bounded server taxonomy rules automatically, plus access to <code>engram://taxonomy</code>, the <code>engram-memory-skill</code> prompt, and managed local <code>SKILL.md</code> skills synced when you connect coding agents.</p></details>
 <details><summary>What is the Mac menu bar app for?</summary><p>The Developer-ID signed macOS companion runs <code>engramd</code> locally, discovers coding agents on your Mac automatically, connects and pairs them in one click with Keychain-stored tokens and auto-wired <code>engram-hook</code> lifecycle hooks, lets you answer permission prompts or steer live agents right from the menu bar, and launches graceful cross-agent handoffs with zero-paste prompt prefill.</p></details>
-<details><summary>Can I approve or steer my local coding agents from my phone?</summary><p>Yes. Add Edith to your phone’s Home Screen and enable Web Push alerts in Attention. When a paired agent (<code>codex</code>, <code>claude-code</code>, <code>cursor</code>, <code>gemini-cli</code>, <code>devin</code>, or <code>openclaw</code>) pauses for permission, you get a lock-screen alert bound to the exact SHA-256 operation digest so you can approve once, deny, or attach a steering instruction. Secret-bearing scopes are redacted and stay in your local terminal.</p></details>
+<details><summary>Can I approve or steer my local coding agents from my phone?</summary><p>Yes. Add Edith to your phone’s Home Screen and enable Web Push alerts in Attention. When a paired agent (<code>codex</code>, <code>claude-code</code>, <code>cursor</code>, <code>gemini-cli</code>, <code>devin</code>, or <code>openclaw</code>) pauses, Android and desktop notifications offer inline <strong>Approve once</strong> / <strong>Deny</strong> actions bound to the SHA-256 operation digest, while iPhone and iPad alerts open straight into the one-thumb action card and voice composer. You can also dictate steering notes using your browser’s built-in speech recognition with no audio stored by Edith. Secret-bearing scopes stay redacted in your local terminal.</p></details>
 <details><summary>How does Workboard handle multiple agents on the same task?</summary><p>Agents checkpoint objectives, plans, blockers, and next steps onto shared Workboard canvases. Non-overlapping edits merge automatically, conflicting edits surface side by side for review instead of silently overwriting, and clicking <strong>Hand off</strong> in the Mac menu bar asks an active agent to save a final checkpoint before opening the next agent in your project folder.</p></details>
 <details><summary>Does Edith automatically record everything?</summary><p>No raw conversation surveillance. Edith observes requests to its own tools, while local <code>engram-hook</code> integration preloads a compact Turn-1 project brief and records real local git commit milestones into <code>projects/&lt;repo&gt;/commits</code> (pausable in one click) without reading full chat transcripts. Remote third-party claims stay labeled unverified.</p></details>
 <details><summary>Can I share a slice with a team like Slack Connect?</summary><p>Yes. Open Sharing to review and approve exact excerpts into a team workspace or an isolated read-only <code>/mcp/shared</code> credential, or configure scoped standing channel rules filtered by client, project, or sphere.</p></details>

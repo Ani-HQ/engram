@@ -116,6 +116,7 @@
   });
 
   function wireStaticToggles() {
+    updateMeta(currentResolved);
     syncButtons(currentResolved, currentPref);
     document.addEventListener("click", function (event) {
       var target = event.target && event.target.closest

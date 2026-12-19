@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { evidenceList, identityMark, liveSignal, loadingState } from "./design-system.js";
+import { evidenceList, identityMark, liveSignal, loadingState, voiceSteerControl } from "./design-system.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 
 const products = {
@@ -24,6 +24,8 @@ export function runtimePairCommand(origin) {
 }
 export function executionRuntimeView({ api, isCurrent = () => true, fail = () => {}, canPair = false, origin = location.origin }) {
   let disposed = false, request = 0, pairGeneration = 0, loading = false, pairing = false, expiryTimer, codeInput = null, loaded = false;
+  const voiceControls = [];
+  const disposeVoices = () => { while (voiceControls.length) voiceControls.pop()?.dispose?.(); };
   const live = () => !disposed && isCurrent();
   const secret = h("div", { class: "ds-stack" });
   const feedback = h("div", {}), inventory = h("div", { class: "ds-stack" });
@@ -93,6 +95,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
       const result = await api.executionRuntimes();
       if (!live() || own !== request) return;
       const rows = result.runtimes || [];
+      disposeVoices();
       inventory.replaceChildren(rows.length ? h("ul", { class: "ds-item-list", "aria-label": "Remote approval connections" }, rows.map(runtime => {
         const remove = button("Revoke connection", () => revoke(runtime, remove), { class: "small" });
         const visual = agentVisual(runtime.product, { harness: runtime.product });
@@ -101,6 +104,8 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
         const presence = runtime.status === "online" ? "working" : runtime.status === "revoked" ? "reconnect" : "quiet";
         const steerStatus = h("div", {});
         const steerInput = canSteer ? h("input", { maxlength: 1000, autocomplete: "off", placeholder: "Tell this agent what to do next…", "aria-label": `Steering note for ${productLabel} on ${runtime.host}` }) : null;
+        const steerVoice = canSteer ? voiceSteerControl({ input: steerInput, label: `Speak steering note for ${productLabel}` }) : null;
+        if (steerVoice) voiceControls.push(steerVoice);
         const steerRemember = canSteer ? h("input", { type: "checkbox" }) : null;
         const steerSubmit = canSteer ? h("button", { type: "submit", class: "primary small" }, "Queue steering note") : null;
         const steerForm = canSteer ? h("details", { class: "ds-disclosure-inline" },
@@ -108,6 +113,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
           h("form", { class: "ds-stack", onsubmit: async event => {
             event.preventDefault();
             if (!live() || !steerInput || steerSubmit.getAttribute("aria-disabled") === "true") return;
+            if (steerVoice?.isListening?.()) steerVoice.stop();
             const noteText = String(steerInput.value || "").trim();
             if (!noteText) { steerStatus.replaceChildren(notice("Enter a steering instruction before sending.", true)); return; }
             const rememberRule = Boolean(steerRemember?.checked);
@@ -127,7 +133,7 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
               if (live()) { steerSubmit.removeAttribute("aria-disabled"); steerSubmit.textContent = "Queue steering note"; }
             }
           } },
-            h("label", { class: "ds-field" }, "Steering instruction", steerInput),
+            h("label", { class: "ds-field" }, "Steering instruction", steerVoice.element),
             h("label", { class: "ds-option" }, steerRemember, h("span", {}, h("strong", {}, "Save as workspace convention"), h("small", {}, "Also records this guidance in workspace memory for future sessions."))),
             h("div", { class: "ds-toolbar" }, steerSubmit),
             steerStatus)) : null;
@@ -145,5 +151,5 @@ export function executionRuntimeView({ api, isCurrent = () => true, fail = () =>
     } catch (error) { if (live() && own === request) { fail(error); if (!loaded) inventory.replaceChildren(notice("Remote approval connections could not be loaded. Try refreshing.", true)); else feedback.replaceChildren(notice("Could not refresh connections. The list shows the last confirmed result.", true)); } }
     finally { if (own === request) { loading = false; refresh.removeAttribute("aria-disabled"); } }
   }
-  return { element: details, refreshQuietly: () => { if (details.open) load(); }, clearSecrets, dispose() { disposed = true; ++request; clearSecrets(); host.value = ""; profile.value = ""; } };
+  return { element: details, refreshQuietly: () => { if (details.open) load(); }, clearSecrets, dispose() { disposed = true; ++request; disposeVoices(); clearSecrets(); host.value = ""; profile.value = ""; } };
 }

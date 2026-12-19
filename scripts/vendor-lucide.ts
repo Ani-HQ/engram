@@ -24,6 +24,8 @@ export const ICONS = [
   "chevrons-up-down", "book-open", "command", "life-buoy", "circle-user", "panel-left", "bell", "keyboard", "corner-down-left", "arrow-up", "arrow-down", "house", "circle-play", "megaphone", "badge-check",
   // Public profiles
   "flame", "trophy",
+  // Mobile voice steer & notifications
+  "mic", "mic-off", "square", "send", "smartphone", "bell-ring",
 ];
 
 const tagPattern = /<(path|circle|rect|line|polyline|polygon|ellipse)\b([^>]*?)\/?>/g;

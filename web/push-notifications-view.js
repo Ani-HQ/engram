@@ -236,7 +236,7 @@ export function pushNotificationsView({
       h(
         "p",
         {},
-        "Get a lock-screen notification when one of your paired agents pauses for permission. Alerts carry no credentials and open Attention directly to the exact digest-bound request.",
+        "Get a lock-screen alert when a paired agent pauses. Android and desktop notifications include inline Approve once / Deny actions; iPhone and iPad Home Screen alerts open straight into the one-thumb quick action & voice steer bar.",
       ),
       feedback,
       controls,

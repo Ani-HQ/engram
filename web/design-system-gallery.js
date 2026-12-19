@@ -1,4 +1,4 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview } from './design-system.js';
+import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -758,4 +758,47 @@ import { statHero, updateStatHero, formatCount } from './design-system.js';
     };
     renderStageSample();
   }
+}
+
+const voiceGallery = document.getElementById('voice-steer-gallery');
+const voiceStatus = document.getElementById('voice-steer-status');
+if (voiceGallery) {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = 'Tell an agent what to do next…';
+  input.setAttribute('aria-label', 'Sample voice steering note');
+  const voice = voiceSteerControl({
+    input,
+    onTranscript: value => { if (voiceStatus) voiceStatus.textContent = value ? `Transcript: ${value}` : 'Cleared.'; },
+  });
+  voiceGallery.append(voice.element);
+}
+
+const openSheetPreview = document.getElementById('open-sheet-preview');
+if (openSheetPreview) {
+  const sheetBody = document.createElement('div');
+  sheetBody.className = 'ds-stack';
+  const note = document.createElement('input');
+  note.type = 'text';
+  note.placeholder = 'Run tests first, then report back…';
+  note.setAttribute('aria-label', 'Sheet steering note');
+  const voice = voiceSteerControl({ input: note });
+  const hint = document.createElement('p');
+  hint.className = 'ds-hint';
+  hint.textContent = 'Sample sheet only. Drag the top handle down on mobile or press Escape to close.';
+  sheetBody.append(voice.element, hint);
+  const sheet = mobileSheet({
+    title: 'Steer Claude Code',
+    subtitle: 'Sample online session · billing',
+    body: sheetBody,
+    footer: (() => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ds-button primary';
+      btn.textContent = 'Close preview';
+      btn.addEventListener('click', () => sheet.close());
+      return btn;
+    })(),
+  });
+  openSheetPreview.addEventListener('click', () => sheet.open());
 }

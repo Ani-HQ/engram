@@ -209,8 +209,8 @@ export async function sendTestAttentionPush(token: TokenRecord, db: postgres.Sql
     member.id,
     {
       kind: "attention_test",
-      title: "Engram push alerts active",
-      body: "Permission prompts from your paired agents will notify this device.",
+      title: "Edith push alerts active",
+      body: "Approve, deny, or voice-steer waiting agents straight from your alerts.",
       tag: `engram-push-test-${actor.orgId}`,
       url: "/app#inbox",
     },
@@ -376,6 +376,9 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
         : isQuestion
           ? (formattedPrompt ? `Needs input — ${formattedPrompt}` : "Needs your input.")
           : (formattedPrompt ? `Needs approval — ${formattedPrompt}` : "Needs approval.");
+    const pendingRows = await db`SELECT count(*)::int AS n FROM execution_requests
+      WHERE org_id = ${runtime.org_id} AND status = 'pending' AND (expires_at IS NULL OR expires_at > now())`.catch(() => [{ n: 1 }]);
+    const pendingCount = Math.max(1, Number(pendingRows[0]?.n ?? 1));
     await dispatchPushToReviewer(
       Number(runtime.org_id),
       String(runtime.reviewer_email),
@@ -383,6 +386,10 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
       {
         kind: isQuestion ? "attention_question" : "attention_permission",
         requestId: result.requestId,
+        workspaceId: Number(runtime.org_id),
+        ...(isQuestion || input.scopeRedacted ? {} : { operationDigest: input.operationDigest }),
+        canQuickDecide: !isQuestion && !input.scopeRedacted,
+        pendingCount,
         title: `${label}${input.project ? ` · ${input.project}` : ""}`,
         body: pushBody,
         tag: `engram-req-${result.requestId}`,

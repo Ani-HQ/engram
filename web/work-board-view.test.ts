@@ -259,3 +259,23 @@ describe('jobs detail and retained view state', () => {
     expect(view.snapshot().selectedId).toBe(job.id);
   });
 });
+
+describe('live fleet quick-steer strip and pending badge callback', () => {
+  test('renders online reviewable runtimes and reports live pending count', async () => {
+    const counts: number[] = [];
+    const runtime = { id: 'ert_1', product: 'codex', host: 'MacBook Pro', profile: 'Default', status: 'online', canReview: true };
+    const api = {
+      attention: async () => ({ ...listResult(), runtimes: [runtime] }),
+      attentionRequest: async () => payload(),
+      steerExecutionRuntime: async () => ({ ok: true }),
+    };
+    const view = executionAttentionView({ api, onPendingCountChange: count => counts.push(count), now: () => now, pollMs: 0 });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(counts.at(-1)).toBe(1);
+    expect(root.textContent).toContain('Live agents');
+    expect(root.textContent).toContain('Codex');
+    expect(root.textContent).toContain('MacBook Pro');
+  });
+});

@@ -11,6 +11,10 @@ export interface VapidKeyBundle {
 export interface PushNotificationPayload {
   kind: "attention_permission" | "attention_question" | "attention_test";
   requestId?: string;
+  workspaceId?: number;
+  operationDigest?: string;
+  canQuickDecide?: boolean;
+  pendingCount?: number;
   title: string;
   body: string;
   tag: string;
@@ -348,9 +352,18 @@ export async function sendEncryptedWebPush(
   const endpoint = validatePushEndpoint(subscription.endpoint, {
     allowLoopbackForTest: options.allowLoopbackForTest,
   });
+  const hasDigest = typeof payload.operationDigest === "string" && /^[a-f0-9]{64}$/.test(payload.operationDigest);
+  const hasWorkspace = typeof payload.workspaceId === "number" && Number.isInteger(payload.workspaceId) && payload.workspaceId > 0;
+  const pendingCount = typeof payload.pendingCount === "number" && Number.isInteger(payload.pendingCount) && payload.pendingCount >= 0
+    ? Math.min(payload.pendingCount, 999)
+    : undefined;
   const safePayload: PushNotificationPayload = {
     kind: payload.kind,
     ...(payload.requestId ? { requestId: payload.requestId } : {}),
+    ...(hasWorkspace ? { workspaceId: payload.workspaceId } : {}),
+    ...(hasDigest ? { operationDigest: payload.operationDigest } : {}),
+    ...(typeof payload.canQuickDecide === "boolean" ? { canQuickDecide: payload.canQuickDecide && hasDigest && hasWorkspace } : {}),
+    ...(pendingCount !== undefined ? { pendingCount } : {}),
     title: redactSecrets(payload.title).slice(0, 140),
     body: redactSecrets(payload.body).slice(0, 320),
     tag: payload.tag.slice(0, 120),

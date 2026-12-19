@@ -1185,3 +1185,442 @@ export function themeToggle({ className = '', label = '' } = {}) {
   }
   return button;
 }
+
+/**
+ * Progressive-enhancement voice-to-steer composer wrapping an existing text <input>.
+ * Uses Web Speech API directly in the browser (no audio uploaded or stored by Edith).
+ * Safe on lightweight mock DOMs without window.SpeechRecognition or classList.
+ */
+export function voiceSteerControl({
+  input,
+  onTranscript = () => {},
+  label = 'Speak steering note',
+  disabled = false,
+} = {}) {
+  const SpeechCtor = typeof window !== 'undefined'
+    ? (window.SpeechRecognition || window.webkitSpeechRecognition || null)
+    : null;
+  const supported = Boolean(SpeechCtor);
+  let recognition = null;
+  let listening = false;
+  let cancelled = false;
+  let isDisabled = Boolean(disabled);
+  let baseText = '';
+  let finalText = '';
+  let startedAt = 0;
+  let timerId = null;
+  let waveId = null;
+  let statusResetId = null;
+  let phase = 0;
+
+  const makeEl = (tag, attrs = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === false || v == null) continue;
+      if (v === true) node.setAttribute(k, '');
+      else node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child == null || child === false) continue;
+      node.append(child);
+    }
+    return node;
+  };
+
+  const micIcon = (name) => {
+    const span = makeEl('span', { class: 'ds-icon', 'data-icon': name, 'aria-hidden': 'true' });
+    return span;
+  };
+
+  const micBtn = makeEl('button', {
+    type: 'button',
+    class: 'ds-voice-btn',
+    'aria-label': label,
+    'aria-pressed': 'false',
+    title: supported ? label : 'Voice dictation requires a browser with Speech Recognition',
+    'data-listening': 'false',
+    'aria-disabled': isDisabled ? 'true' : null,
+  }, micIcon('mic'));
+
+  const waveBars = Array.from({ length: 7 }, () => makeEl('span', { 'aria-hidden': 'true' }));
+  const wave = makeEl('span', { class: 'ds-voice-wave', 'aria-hidden': 'true' }, ...waveBars);
+  const timer = makeEl('span', { class: 'ds-voice-timer' }, '0:00');
+  const statusText = makeEl('span', { class: 'ds-voice-status', role: 'status', 'aria-live': 'polite' }, '');
+  const cancelBtn = makeEl('button', { type: 'button', class: 'ds-button small text' }, 'Cancel');
+  const doneBtn = makeEl('button', { type: 'button', class: 'ds-button small primary' }, 'Done');
+  const actions = makeEl('span', { class: 'ds-voice-actions' }, cancelBtn, doneBtn);
+  const bar = makeEl('div', { class: 'ds-voice-bar', hidden: true }, wave, timer, statusText, actions);
+  const composer = makeEl('div', { class: 'ds-voice-composer' }, input, micBtn);
+  const wrap = makeEl('div', { class: 'ds-voice-wrap' }, composer, bar);
+
+  function clearTimers() {
+    if (timerId) { clearInterval(timerId); timerId = null; }
+    if (waveId) { clearInterval(waveId); waveId = null; }
+    if (statusResetId) { clearTimeout(statusResetId); statusResetId = null; }
+  }
+
+  function formatElapsed(ms) {
+    const secs = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function pulseWave(boost = 1) {
+    const reduced = typeof prefersReducedMotion === 'function' ? prefersReducedMotion(wrap) : false;
+    phase += 0.7;
+    waveBars.forEach((node, i) => {
+      const level = reduced
+        ? 0.45
+        : Math.max(0.2, Math.min(1, 0.28 + Math.abs(Math.sin(phase + i * 0.9)) * 0.72 * boost));
+      node.style?.setProperty?.('--level', level.toFixed(2));
+    });
+  }
+
+  function setButtonIcon(name) {
+    const glyph = micBtn.querySelector?.('.ds-icon');
+    if (glyph) glyph.setAttribute('data-icon', name);
+  }
+
+  function emitInput(value) {
+    if (!input) return;
+    input.value = value;
+    try {
+      if (typeof Event === 'function' && typeof input.dispatchEvent === 'function') {
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    } catch {}
+    try { onTranscript(value); } catch {}
+  }
+
+  function showNotice(message, tone = 'neutral', autoHideMs = 4500) {
+    clearTimers();
+    bar.hidden = false;
+    bar.setAttribute('data-tone', tone);
+    wave.hidden = true;
+    timer.hidden = true;
+    actions.hidden = true;
+    statusText.textContent = message;
+    if (autoHideMs > 0) {
+      statusResetId = setTimeout(() => {
+        if (!listening) { bar.hidden = true; bar.removeAttribute('data-tone'); }
+      }, autoHideMs);
+    }
+  }
+
+  function resetIdle() {
+    listening = false;
+    clearTimers();
+    micBtn.setAttribute('data-listening', 'false');
+    micBtn.setAttribute('aria-pressed', 'false');
+    micBtn.setAttribute('aria-label', label);
+    setButtonIcon('mic');
+    bar.hidden = true;
+    bar.removeAttribute('data-tone');
+    wave.hidden = false;
+    timer.hidden = false;
+    actions.hidden = false;
+    timer.textContent = '0:00';
+    statusText.textContent = '';
+  }
+
+  function start() {
+    if (isDisabled || listening) return;
+    if (!supported) {
+      showNotice('Voice input isn’t supported in this browser — type your note above.', 'warning', 5000);
+      return;
+    }
+    cancelled = false;
+    baseText = String(input?.value || '').trim();
+    finalText = '';
+    startedAt = Date.now();
+    try {
+      recognition = new SpeechCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+    } catch {
+      showNotice('Could not start voice dictation on this device.', 'danger', 5000);
+      return;
+    }
+
+    listening = true;
+    micBtn.setAttribute('data-listening', 'true');
+    micBtn.setAttribute('aria-pressed', 'true');
+    micBtn.setAttribute('aria-label', 'Stop voice dictation');
+    setButtonIcon('square');
+    bar.hidden = false;
+    bar.removeAttribute('data-tone');
+    wave.hidden = false;
+    timer.hidden = false;
+    actions.hidden = false;
+    statusText.textContent = 'Listening… speak clearly';
+    pulseWave(0.65);
+
+    timerId = setInterval(() => {
+      timer.textContent = formatElapsed(Date.now() - startedAt);
+    }, 500);
+    waveId = setInterval(() => pulseWave(0.85), 140);
+
+    recognition.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex || 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        const transcript = String(res?.[0]?.transcript || '').trim();
+        if (!transcript) continue;
+        if (res.isFinal) {
+          finalText = [finalText, transcript].filter(Boolean).join(' ').trim();
+        } else {
+          interim = [interim, transcript].filter(Boolean).join(' ').trim();
+        }
+      }
+      const combined = [baseText, finalText, interim].filter(Boolean).join(' ').trim();
+      emitInput(combined);
+      statusText.textContent = interim ? 'Transcribing live…' : 'Listening…';
+      pulseWave(1.15);
+    };
+
+    recognition.onerror = (event) => {
+      const code = event?.error || '';
+      if (code === 'aborted' && cancelled) return;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        resetIdle();
+        showNotice('Microphone access blocked. Allow microphone permission to use voice steer.', 'danger', 6000);
+      } else if (code === 'no-speech') {
+        resetIdle();
+        showNotice('No speech detected. Tap the mic to try again.', 'warning', 4000);
+      } else {
+        resetIdle();
+        showNotice('Voice dictation paused. You can type or tap the mic to retry.', 'warning', 4500);
+      }
+    };
+
+    recognition.onend = () => {
+      recognition = null;
+      if (listening) {
+        resetIdle();
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      recognition = null;
+      resetIdle();
+      showNotice('Could not start microphone right now. Tap to try again.', 'warning', 4500);
+    }
+  }
+
+  function stop() {
+    if (!listening && !recognition) return;
+    cancelled = false;
+    const active = recognition;
+    recognition = null;
+    resetIdle();
+    try { active?.stop?.(); } catch {}
+  }
+
+  function cancel() {
+    if (!listening && !recognition) return;
+    cancelled = true;
+    const active = recognition;
+    recognition = null;
+    resetIdle();
+    emitInput(baseText);
+    try { active?.abort?.(); } catch {}
+  }
+
+  function setDisabled(value) {
+    isDisabled = Boolean(value);
+    if (isDisabled) {
+      micBtn.setAttribute('aria-disabled', 'true');
+      stop();
+    } else {
+      micBtn.removeAttribute('aria-disabled');
+    }
+  }
+
+  function pulseAttention() {
+    micBtn.setAttribute('data-pulse', 'true');
+    setTimeout(() => micBtn.removeAttribute('data-pulse'), 1800);
+  }
+
+  micBtn.addEventListener('click', () => {
+    if (isDisabled) return;
+    if (listening) stop();
+    else start();
+  });
+  cancelBtn.addEventListener('click', () => cancel());
+  doneBtn.addEventListener('click', () => {
+    stop();
+    input?.focus?.({ preventScroll: true });
+  });
+
+  return {
+    element: wrap,
+    button: micBtn,
+    supported,
+    isListening: () => listening,
+    start,
+    stop,
+    cancel,
+    setDisabled,
+    pulseAttention,
+    dispose() {
+      cancelled = true;
+      clearTimers();
+      try { recognition?.abort?.(); } catch {}
+      recognition = null;
+    },
+  };
+}
+
+/**
+ * Fluid accessible modal bottom sheet (drag-to-dismiss with rubber-band & velocity projection).
+ * Renders as a bottom sheet on <=700px and a centered dialog sheet on desktop.
+ */
+export function mobileSheet({
+  title,
+  subtitle = '',
+  body,
+  footer = null,
+  onClose = () => {},
+} = {}) {
+  let isOpen = false;
+  let previouslyFocused = null;
+  let dragPointerId = null;
+  let dragStartY = 0;
+  let lastY = 0;
+  let lastTime = 0;
+  let velocity = 0;
+  let currentOffset = 0;
+
+  const makeEl = (tag, attrs = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === false || v == null) continue;
+      if (v === true) node.setAttribute(k, '');
+      else node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child == null || child === false) continue;
+      node.append(child);
+    }
+    return node;
+  };
+
+  const titleId = `ds-sheet-title-${Math.random().toString(36).slice(2, 9)}`;
+  const closeBtn = makeEl('button', { type: 'button', class: 'ds-icon-button', 'aria-label': 'Close sheet' },
+    makeEl('span', { class: 'ds-icon', 'data-icon': 'x', 'aria-hidden': 'true' }));
+  const handle = makeEl('div', { class: 'ds-sheet-handle', 'aria-hidden': 'true' });
+  const titleEl = makeEl('h2', { id: titleId }, title || '');
+  const titleGroup = makeEl('div', { class: 'ds-sheet-title-group' }, titleEl, subtitle ? makeEl('p', {}, subtitle) : null);
+  const head = makeEl('div', { class: 'ds-sheet-head' }, titleGroup, closeBtn);
+  const bodyWrap = makeEl('div', { class: 'ds-sheet-body' }, body);
+  const footWrap = footer ? makeEl('div', { class: 'ds-sheet-foot' }, footer) : null;
+  const sheet = makeEl('div', { class: 'ds-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId }, handle, head, bodyWrap, footWrap);
+  const backdrop = makeEl('div', { class: 'ds-sheet-backdrop', hidden: true, 'data-open': 'false' }, sheet);
+
+  function rubberband(overshoot, dim = 240, constant = 0.55) {
+    return (overshoot * dim * constant) / (dim + constant * Math.abs(overshoot));
+  }
+
+  function finishClose() {
+    backdrop.hidden = true;
+    backdrop.removeAttribute('data-dragging');
+    sheet.style.transform = '';
+    sheet.removeAttribute('data-dragging');
+    try { previouslyFocused?.focus?.({ preventScroll: true }); } catch {}
+    previouslyFocused = null;
+    onClose();
+  }
+
+  function close() {
+    if (!isOpen) return;
+    isOpen = false;
+    backdrop.setAttribute('data-open', 'false');
+    const reduced = typeof prefersReducedMotion === 'function' ? prefersReducedMotion(sheet) : false;
+    sheet.style.transform = '';
+    sheet.removeAttribute('data-dragging');
+    if (reduced) finishClose();
+    else setTimeout(() => { if (!isOpen) finishClose(); }, 230);
+  }
+
+  function open() {
+    if (isOpen) return;
+    previouslyFocused = typeof document !== 'undefined' ? document.activeElement : null;
+    isOpen = true;
+    if (!backdrop.parentNode && typeof document !== 'undefined' && document.body) {
+      document.body.append(backdrop);
+    }
+    backdrop.hidden = false;
+    sheet.style.transform = '';
+    const reveal = () => { if (isOpen) backdrop.setAttribute('data-open', 'true'); };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(reveal));
+    else reveal();
+    setTimeout(() => {
+      const target = bodyWrap.querySelector?.('input, textarea, button') || closeBtn;
+      target?.focus?.({ preventScroll: true });
+    }, 60);
+  }
+
+  function onPointerDown(event) {
+    if (dragPointerId !== null) return;
+    dragPointerId = event.pointerId;
+    dragStartY = event.clientY;
+    lastY = event.clientY;
+    lastTime = event.timeStamp || Date.now();
+    velocity = 0;
+    currentOffset = 0;
+    sheet.setAttribute('data-dragging', 'true');
+    handle.setPointerCapture?.(event.pointerId);
+  }
+
+  function onPointerMove(event) {
+    if (event.pointerId !== dragPointerId) return;
+    const raw = event.clientY - dragStartY;
+    const now = event.timeStamp || Date.now();
+    const dt = Math.max(1, now - lastTime);
+    velocity = (event.clientY - lastY) / dt;
+    lastY = event.clientY;
+    lastTime = now;
+    currentOffset = raw >= 0 ? raw : -rubberband(-raw, 220, 0.5);
+    sheet.style.transform = `translate3d(0, ${currentOffset}px, 0)`;
+  }
+
+  function onPointerUp(event) {
+    if (event.pointerId !== dragPointerId) return;
+    dragPointerId = null;
+    sheet.removeAttribute('data-dragging');
+    const h = sheet.getBoundingClientRect?.().height || 360;
+    if (currentOffset > h * 0.28 || velocity > 0.45) {
+      close();
+    } else {
+      sheet.style.transform = '';
+    }
+    currentOffset = 0;
+  }
+
+  const onBackdropClick = (event) => { if (event.target === backdrop) close(); };
+  const onKeyDown = (event) => { if (isOpen && event.key === 'Escape') { event.preventDefault(); close(); } };
+
+  closeBtn.addEventListener('click', close);
+  backdrop.addEventListener('click', onBackdropClick);
+  handle.addEventListener('pointerdown', onPointerDown);
+  handle.addEventListener('pointermove', onPointerMove);
+  handle.addEventListener('pointerup', onPointerUp);
+  handle.addEventListener('pointercancel', onPointerUp);
+  if (typeof document !== 'undefined') document.addEventListener('keydown', onKeyDown);
+
+  return {
+    element: backdrop,
+    sheet,
+    open,
+    close,
+    dispose() {
+      isOpen = false;
+      if (typeof document !== 'undefined') document.removeEventListener('keydown', onKeyDown);
+      backdrop.remove();
+    },
+  };
+}

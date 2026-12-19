@@ -149,7 +149,23 @@ let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPan
 let workboardPanel = null, spheresPanel = null, usagePanel = null, workboardCanvasId = null;
 let liveWorkspaceSource = null, liveStreamWorkspaceId = null, liveStreamConnected = false;
 const liveRefreshTimers = new Map();
-let workPanel = null, runtimePanel = null, pushPanel = null, workRequestId = null, workJobId = null;
+let workPanel = null, runtimePanel = null, pushPanel = null, workRequestId = null, workJobId = null, workVoiceIntent = false, attentionPendingCount = 0;
+function updateAttentionBadge(count) {
+  attentionPendingCount = Math.max(0, Math.min(999, Number(count) || 0));
+  const label = attentionPendingCount > 99 ? "99+" : attentionPendingCount > 0 ? String(attentionPendingCount) : "";
+  const badge = document.querySelector(".ds-tabbar-badge[data-badge='inbox']");
+  if (badge) {
+    badge.textContent = label;
+    badge.hidden = !label;
+  }
+  if (typeof navigator !== "undefined") {
+    if (attentionPendingCount > 0 && typeof navigator.setAppBadge === "function") {
+      navigator.setAppBadge(attentionPendingCount).catch(() => null);
+    } else if (attentionPendingCount === 0 && typeof navigator.clearAppBadge === "function") {
+      navigator.clearAppBadge().catch(() => null);
+    }
+  }
+}
 let mountedWorkKey = null;
 const workViewState = new Map();
 let workspaceNameEpoch = 0;
@@ -332,6 +348,7 @@ function readRoute() {
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
   state.view = ["inbox", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : "activity";
   workRequestId = state.view === "inbox" ? params.get("request") || null : null;
+  workVoiceIntent = state.view === "inbox" && params.get("voice") === "1";
   workJobId = state.view === "jobs" ? params.get("job") || null : null;
   workboardCanvasId = state.view === "workboard" ? params.get("canvas") || null : null;
   state.activityTab = destination.activityTab;
@@ -470,7 +487,10 @@ function render() {
     href: `#${key}`,
     "aria-current": state.view === key ? "page" : null,
     onclick: () => { if (navigationOpen) setNavigationOpen(false); },
-  }, el("span", { class: "ds-tabbar-icon", "aria-hidden": "true" }, icon(name, { size: 18 })), el("span", {}, label));
+  }, el("span", { class: "ds-tabbar-icon", "aria-hidden": "true" },
+    icon(name, { size: 18 }),
+    key === "inbox" ? el("span", { class: "ds-tabbar-badge", "data-badge": "inbox", hidden: attentionPendingCount === 0 }, attentionPendingCount > 99 ? "99+" : attentionPendingCount > 0 ? String(attentionPendingCount) : "") : null),
+    el("span", {}, label));
   const tabbarMore = button(
     [el("span", { class: "ds-tabbar-icon", "aria-hidden": "true" }, icon(navigationOpen ? "x" : "ellipsis", { size: 18 })), el("span", {}, "More")],
     () => setNavigationOpen(!navigationOpen),
@@ -530,7 +550,7 @@ function render() {
           el("a", { href: "/privacy", title: "Privacy & data" }, icon("shield-check", { size: 18 }), el("span", {}, "Privacy & data")),
           button([icon("log-out", { size: 18 }), el("span", {}, "Sign out")], signOut, { title: "Sign out" }))),
       el("div", { class: "main-column" },
-        el("main", { class: "workspace", id: "main", tabindex: -1 }, mainContent)),
+        el("main", { class: "workspace ds-view-enter", id: "main", tabindex: -1 }, mainContent)),
       el("nav", { class: "ds-tabbar app-tabbar", "aria-label": "Quick navigation" }, mobileQuickTabs.map(tabbarLink), tabbarMore)));
   palette.setGroups(paletteGroups());
   renderFriendAccess();
@@ -1959,8 +1979,9 @@ function workPageView() {
     onOpenJob: id => { location.hash = `jobs?job=${encodeURIComponent(id)}`; },
     onOpenRequest: id => { location.hash = `inbox?request=${encodeURIComponent(id)}`; } };
   workPanel = view === "inbox"
-    ? executionAttentionView({ ...options, requestId: workRequestId, onSelectRequest: id => setWorkDetail(view, id), onCloseRequest: () => setWorkDetail(view, null) })
+    ? executionAttentionView({ ...options, requestId: workRequestId, voiceIntent: workVoiceIntent, onPendingCountChange: updateAttentionBadge, onSelectRequest: id => setWorkDetail(view, id), onCloseRequest: () => setWorkDetail(view, null) })
     : jobsBoardView({ ...options, jobId: workJobId, onSelectJob: id => setWorkDetail(view, id), onCloseJob: () => setWorkDetail(view, null) });
+  if (view === "inbox") workVoiceIntent = false;
   mountedWorkKey = key;
   if (saved) requestAnimationFrame(() => { if (isCurrent()) window.scrollTo(0, saved.scroll || 0); });
   if (view === "inbox") {
@@ -2094,6 +2115,10 @@ function connectLiveWorkspaceStream() {
       else if (kind === "attention") {
         if (state.view === "inbox" || state.view === "jobs") workPanel?.refreshQuietly?.();
         if (state.view === "inbox") runtimePanel?.refreshQuietly?.();
+        else workspaceApi(orgId).attention({ status: "pending" }).then(res => {
+          const waiting = Array.isArray(res?.requests) ? res.requests.filter(r => r.status === "pending").length : 0;
+          if (state.session?.org.id === orgId) updateAttentionBadge(waiting);
+        }).catch(() => null);
       }
       else if (kind === "workboard" && state.view === "workboard") workboardPanel?.refreshQuietly?.();
       else if (kind === "spheres" && state.view === "spheres") spheresPanel?.refreshQuietly?.();
@@ -2332,13 +2357,28 @@ window.addEventListener('pageshow', event => {
 if ("serviceWorker" in navigator && (location.protocol === "https:" || ["localhost", "127.0.0.1"].includes(location.hostname))) {
   navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => null);
   navigator.serviceWorker.addEventListener("message", event => {
-    if (event.data?.type !== "engram:open-attention") return;
+    const type = event.data?.type;
+    if (type === "engram:attention-decided") {
+      const choice = event.data.choice === "deny" ? "Denied" : "Approved";
+      showToast(`${choice} from notification`, { glyph: icon(event.data.choice === "deny" ? "circle-x" : "circle-check", { size: 15 }) });
+      workPanel?.refresh?.();
+      if (state.session?.org?.id) {
+        workspaceApi(state.session.org.id).attention({ status: "pending" }).then(res => {
+          const waiting = Array.isArray(res?.requests) ? res.requests.filter(r => r.status === "pending").length : 0;
+          updateAttentionBadge(waiting);
+        }).catch(() => null);
+      }
+      return;
+    }
+    if (type !== "engram:open-attention") return;
     const reqId = typeof event.data.requestId === "string" && event.data.requestId ? event.data.requestId : null;
-    const targetHash = reqId ? `inbox?request=${encodeURIComponent(reqId)}` : "inbox";
+    const voice = Boolean(event.data.voice);
+    workVoiceIntent = voice;
+    const targetHash = reqId ? `inbox?request=${encodeURIComponent(reqId)}${voice ? "&voice=1" : ""}` : "inbox";
     if (location.hash.slice(1) !== targetHash) {
       location.hash = targetHash;
     } else if (state.view === "inbox" && reqId && workPanel?.openRequest) {
-      workPanel.openRequest(reqId);
+      workPanel.openRequest(reqId, { voice });
       workPanel.refresh?.();
     }
   });

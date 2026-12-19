@@ -136,3 +136,40 @@
   .spheres-policy-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
   .spheres-nl-form > button { width: 100%; justify-content: center; }
 }
+
+/* ── Live Fleet Quick-Steer Strip & Mobile Filters ── */
+.work-board-live-host { display: grid; gap: var(--ds-space-2); margin-bottom: var(--ds-space-4); }
+.work-board-live-host[hidden] { display: none; }
+.work-board-live-head { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); }
+.work-board-live-head .field-hint { margin: 0; font-size: var(--ds-text-xs); }
+.work-board-live-strip { display: flex; align-items: stretch; gap: var(--ds-space-2); overflow-x: auto; scroll-snap-type: x proximity; padding-bottom: 2px; scrollbar-width: none; }
+.work-board-live-strip::-webkit-scrollbar { display: none; }
+.work-board-live-chip { display: inline-flex; align-items: center; gap: var(--ds-space-2); flex: 0 0 auto; min-height: 46px; padding: 6px 12px 6px 8px; color: var(--ds-ink); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: 14px; font: inherit; text-align: left; cursor: pointer; scroll-snap-align: start; transition: border-color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out), transform 120ms var(--ds-ease-out); }
+@media (hover: hover) and (pointer: fine) {
+  .work-board-live-chip:hover { border-color: color-mix(in srgb, var(--ds-accent) 42%, var(--ds-hairline-strong)); background: color-mix(in srgb, var(--ds-accent) 5%, var(--ds-surface-raised)); }
+}
+.work-board-live-chip:active { transform: scale(0.97); }
+.work-board-live-meta { display: grid; line-height: 1.25; }
+.work-board-live-meta strong { font-size: var(--ds-text-xs); font-weight: 600; color: var(--ds-ink); white-space: nowrap; }
+.work-board-live-meta small { font-size: 11px; color: var(--ds-muted); white-space: nowrap; }
+.work-board-live-mic { display: inline-grid; place-items: center; width: 26px; height: 26px; margin-left: 4px; border-radius: 999px; color: var(--ds-accent); background: color-mix(in srgb, var(--ds-accent) 12%, transparent); flex-shrink: 0; }
+.work-board-filters-toggle { display: none; }
+.work-board-item { cursor: pointer; }
+@media (max-width: 600px) {
+  .work-board-filters-toggle { display: inline-flex; }
+  .work-board-list-side[data-filters-open='false'] > .work-board-filters { display: none; }
+  .work-board-toolbar { flex-wrap: wrap; gap: var(--ds-space-2); }
+  .work-board-live-chip { min-height: 52px; padding-inline: 10px 12px; }
+  /* Clean elevated action card in scroll flow on mobile (never occludes prompt/options above it) */
+  .work-board-detail .ds-action-bar:has(> .work-board-steer),
+  .work-board-detail .ds-action-bar.work-board-decision {
+    position: static;
+    padding: var(--ds-space-4);
+    background: var(--ds-paper);
+    border: 1px solid var(--ds-hairline-strong);
+    border-radius: 16px;
+    box-shadow: none;
+  }
+  .work-board-detail .ds-action-bar-actions > button { min-height: 48px; font-weight: 600; }
+  .work-board-question-options > button { min-height: 42px; }
+}

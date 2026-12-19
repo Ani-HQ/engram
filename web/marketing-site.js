@@ -204,3 +204,56 @@ for (const demo of document.querySelectorAll("[data-handoff]")) {
   observer.observe(demo);
   replay?.addEventListener("click", () => playHandoff(demo));
 }
+
+// Interactive hero command stage: sample Approve once / Deny / Voice steer preview.
+for (const stage of document.querySelectorAll("[data-hero-stage]")) {
+  const hud = stage.querySelector(".m-stage-hud");
+  const pill = stage.querySelector("[data-stage-pill]");
+  const status = stage.querySelector("[data-stage-status]");
+  const voiceBox = stage.querySelector("[data-stage-voice]");
+  const transcript = stage.querySelector("[data-stage-transcript]");
+  const queued = stage.querySelector("[data-stage-queued]");
+  const resetBtn = stage.querySelector('[data-stage-action="reset"]');
+  const actionBtns = [...stage.querySelectorAll("[data-stage-action]")].filter(b => b.dataset.stageAction !== "reset");
+  let voiceTimer = null;
+
+  const setState = (mode, pillText, statusText, done = false) => {
+    if (voiceTimer) { clearTimeout(voiceTimer); voiceTimer = null; }
+    if (hud) hud.dataset.stageState = mode;
+    if (pill) pill.textContent = pillText;
+    if (status) status.textContent = statusText;
+    if (voiceBox) voiceBox.dataset.active = String(mode === "voice");
+    if (resetBtn) resetBtn.hidden = !done;
+    for (const btn of actionBtns) btn.disabled = false;
+  };
+
+  stage.addEventListener("click", event => {
+    const btn = event.target.closest("[data-stage-action]");
+    if (!btn) return;
+    const action = btn.dataset.stageAction;
+    if (action === "approve") {
+      setState("approved", "Approved", "Decision saved with SHA-256 operation digest. Agent notified.", true);
+      if (transcript) transcript.textContent = "“Approved once for this session”";
+      if (queued) queued.textContent = "Delivered";
+    } else if (action === "deny") {
+      setState("denied", "Denied", "Blocked once. The agent stays paused until you steer it next.", true);
+      if (transcript) transcript.textContent = "“Denied — wait for my review”";
+      if (queued) queued.textContent = "Paused";
+    } else if (action === "voice") {
+      setState("voice", "Listening", "Simulating live browser voice dictation (no audio uploaded)…", true);
+      if (transcript) transcript.textContent = "“Run tests first…”";
+      if (queued) queued.textContent = "Listening";
+      voiceTimer = setTimeout(() => {
+        if (transcript) transcript.textContent = "“Run tests first, skip the prod seed”";
+        if (queued) queued.textContent = "Queued to Codex";
+        if (status) status.textContent = "Voice note transcribed locally and queued to Codex.";
+        if (pill) pill.textContent = "Steered";
+        if (voiceBox) voiceBox.dataset.active = "false";
+      }, reduceMotion.matches ? 50 : 1200);
+    } else if (action === "reset") {
+      setState("pending", "Waiting", "Approve once, deny, or send a quick voice steering note.", false);
+      if (transcript) transcript.textContent = "“Run tests first, skip the prod seed”";
+      if (queued) queued.textContent = "Queued to Codex";
+    }
+  });
+}
