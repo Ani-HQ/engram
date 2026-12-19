@@ -21,7 +21,8 @@ describe("native approval scope and authentication", () => {
     expect(parseRuntimeInput({ product: "cursor", host: "Mac", profile: "default", mode: "cursor-before-shell" }).product).toBe("cursor");
     expect(parseRuntimeInput({ product: "gemini-cli", host: "Mac", profile: "default", mode: "gemini-before-tool" }).product).toBe("gemini-cli");
     expect(parseRuntimeInput({ product: "devin", host: "Mac", profile: "default", mode: "devin-pre-tool" }).product).toBe("devin");
-    for (const product of ["hermes", "grok", "cursor", "antigravity", "windsurf", "other", "__proto__"]) expect(() => parseRuntimeInput({ product, host: "Mac", profile: "default", mode: "permission-hook" })).toThrow("do not support");
+    expect(parseRuntimeInput({ product: "antigravity", host: "Mac", profile: "default", mode: "antigravity-hook" }).product).toBe("antigravity");
+    for (const product of ["hermes", "grok", "cursor", "windsurf", "other", "__proto__"]) expect(() => parseRuntimeInput({ product, host: "Mac", profile: "default", mode: "permission-hook" })).toThrow("do not support");
     expect(() => parseRuntimeInput({ product: "codex", host: "Mac", profile: "default", mode: "permission-hook" })).toThrow();
   });
   test("ordinary agent keys, OAuth roles and console-like bearer tokens cannot approve", async () => {

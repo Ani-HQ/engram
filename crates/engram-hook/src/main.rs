@@ -642,6 +642,49 @@ fn extract_transcript_tail_context(path_str: &str) -> TranscriptTailExtract {
                 }
             }
         }
+
+        // 3. Antigravity JSONL (`type == "PLANNER_RESPONSE"`, bounded by `USER_INPUT`)
+        if obj.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+            break;
+        }
+        if obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs.iter().rev() {
+                    if let Some(name) = tc.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        if recent_tools.len() < 4 && !recent_tools.iter().any(|t| t == name) {
+                            recent_tools.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(content) = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if out.last_message.is_none() {
+                    let chars: Vec<char> = content.chars().collect();
+                    let tail: String = if chars.len() > 1400 {
+                        chars[chars.len() - 1400..].iter().collect()
+                    } else {
+                        content.to_string()
+                    };
+                    out.last_message = Some(redact_secrets(&tail));
+                } else if prior_text_snippet.is_none() {
+                    let first_line = content
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with("```"))
+                        .unwrap_or("");
+                    if !first_line.is_empty() {
+                        prior_text_snippet = Some(redact_secrets(
+                            &first_line.chars().take(240).collect::<String>(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     recent_tools.reverse();
@@ -674,21 +717,28 @@ fn main() {
     let terminal = capture_terminal_context();
 
     if is_permission_event(event) {
+        let tool_name_val = parsed
+            .get("tool_name")
+            .or_else(|| parsed.get("toolCall").and_then(|t| t.get("name")))
+            .and_then(Value::as_str);
+        let tool_input_val = parsed
+            .get("tool_input")
+            .or_else(|| parsed.get("toolCall").and_then(|t| t.get("args")));
         let mut perm_payload = json!({
             "runtime": runtime,
             "event": event,
             "session_id": extract_session_id(&parsed),
             "turn_id": parsed.get("turn_id").and_then(Value::as_str),
-            "tool_name": parsed.get("tool_name").and_then(Value::as_str),
-            "tool_input": parsed.get("tool_input"),
+            "tool_name": tool_name_val,
+            "tool_input": tool_input_val,
             "command": parsed.get("command").and_then(Value::as_str),
             "cwd": cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
         });
         if let (Some(obj), Some(term)) = (perm_payload.as_object_mut(), terminal) {
             obj.insert("terminal".into(), term);
         }
-        let tool_name = parsed.get("tool_name").and_then(Value::as_str).unwrap_or("");
-        let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ExitPlanMode");
+        let tool_name = tool_name_val.unwrap_or("");
+        let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ask_question" | "ExitPlanMode");
         let timeout_ms = if is_fast_question_tool {
             SOCKET_TIMEOUT_STARTUP_MS
         } else {
@@ -774,6 +824,7 @@ fn main() {
     if matches!(event, "Notification" | "Stop" | "stop" | "AfterAgent") && last_assistant_message.is_none() {
         if let Some(tp) = parsed
             .get("transcript_path")
+            .or_else(|| parsed.get("transcriptPath"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -832,6 +883,17 @@ fn main() {
         }
         if let Some(cn) = context_note {
             obj.insert("context_note".into(), Value::String(cn));
+        }
+        if let Some(tr) = parsed
+            .get("terminationReason")
+            .or_else(|| parsed.get("termination_reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("termination_reason".into(), Value::String(tr.trim().to_string()));
+        }
+        if let Some(fi) = parsed.get("fullyIdle").and_then(Value::as_bool) {
+            obj.insert("fully_idle".into(), Value::Bool(fi));
         }
     }
 
@@ -1002,5 +1064,36 @@ mod tests {
             resolve_term_program(Some("tmux"), None, false, false, false, false).as_deref(),
             Some("tmux")
         );
+    }
+
+    #[test]
+    fn extracts_antigravity_planner_response_bounded_by_user_input() {
+        let dir = std::env::temp_dir().join(format!("engram-hook-agy-test-{}", std::process::id()));
+        let gem = dir.join(".gemini").join("antigravity");
+        std::fs::create_dir_all(&gem).unwrap();
+        let tp = gem.join("transcript.jsonl");
+        let content = [
+            json!({ "type": "PLANNER_RESPONSE", "content": "Old turn question?" }).to_string(),
+            json!({ "type": "USER_INPUT", "content": "go ahead" }).to_string(),
+            json!({ "type": "PLANNER_RESPONSE", "content": "Checking files first.", "tool_calls": [{ "name": "read_file" }, { "name": "run_command" }] }).to_string(),
+            json!({ "type": "PLANNER_RESPONSE", "content": "Done! Should I deploy this now?" }).to_string(),
+        ].join("\n");
+        std::fs::write(&tp, content).unwrap();
+
+        let extracted = extract_transcript_tail_context(tp.to_str().unwrap());
+        assert_eq!(extracted.last_message.as_deref(), Some("Done! Should I deploy this now?"));
+        assert_eq!(extracted.context_note.as_deref(), Some("Checking files first."));
+        assert_eq!(extracted.recent_tools, vec!["read_file", "run_command"]);
+
+        // Ensure a turn with only USER_INPUT does not leak the previous turn's question.
+        let content2 = [
+            json!({ "type": "PLANNER_RESPONSE", "content": "Old question?" }).to_string(),
+            json!({ "type": "USER_INPUT", "content": "working on it" }).to_string(),
+        ].join("\n");
+        std::fs::write(&tp, content2).unwrap();
+        let extracted2 = extract_transcript_tail_context(tp.to_str().unwrap());
+        assert_eq!(extracted2.last_message, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

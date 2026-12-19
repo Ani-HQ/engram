@@ -135,6 +135,7 @@ pub fn approval_mode_for_harness(harness: &str) -> Option<(&'static str, &'stati
         "cursor" => Some(("cursor", "cursor-before-shell")),
         "gemini-cli" | "gemini" => Some(("gemini-cli", "gemini-before-tool")),
         "devin" => Some(("devin", "devin-pre-tool")),
+        "antigravity" | "agy" => Some(("antigravity", "antigravity-hook")),
         _ => None,
     }
 }
@@ -812,6 +813,7 @@ pub fn on_lifecycle_hook_settle_permissions(
             "UserPromptSubmit"
                 | "beforeSubmitPrompt"
                 | "BeforeAgent"
+                | "PreInvocation"
                 | "pre_user_prompt"
                 | "PreToolUse"
                 | "BeforeTool"
@@ -952,7 +954,7 @@ pub fn on_mcp_call_settle_permissions(state: &HubState, harness: &str, args: &Va
     }
     let has_exact_session_hooks = matches!(
         norm_rt.as_str(),
-        "claude-code" | "codex" | "cursor" | "gemini-cli" | "devin"
+        "claude-code" | "codex" | "cursor" | "gemini-cli" | "devin" | "antigravity"
     );
 
     let mut acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
@@ -2225,7 +2227,7 @@ pub fn handle_permission_hook_with_probe(
 
     let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
 
-    if tool_name == "AskUserQuestion" {
+    if tool_name == "AskUserQuestion" || tool_name == "ask_question" {
         let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let sid = payload.get("session_id").and_then(Value::as_str);
@@ -3460,6 +3462,65 @@ mod tests {
         let (items, _) = list_local_pending_approvals_json(&state);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["id"].as_str(), Some(qid.as_str()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_ask_question_string_options_and_pre_invocation_settle() {
+        let (title, summary, opts) = extract_ask_user_question_text(&json!({
+            "questions": [{
+                "question": "Which direction do you prefer?",
+                "options": ["Classic Click Wheel", "Cyberdeck Pad"]
+            }]
+        }));
+        assert_eq!(title, "Agent question");
+        assert!(summary.contains("Which direction do you prefer?"));
+        assert_eq!(opts, vec!["Classic Click Wheel", "Cyberdeck Pad"]);
+        assert_eq!(approval_mode_for_harness("antigravity"), Some(("antigravity", "antigravity-hook")));
+
+        let tmp = std::env::temp_dir().join(format!("engramd-agy-settle-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [9u8; 32]).unwrap();
+        let creds = CredentialStore::new(tmp.clone());
+        let state = Arc::new(HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+
+        let qid = publish_native_question_alert(
+            Some(&state),
+            &state,
+            "antigravity",
+            "Stop",
+            Some("conv_agy_1"),
+            Some("/tmp/engram"),
+            Some("engram"),
+            "Stop",
+            "Antigravity asked a question",
+            "Which direction feels strongest?",
+            Vec::new(),
+            QuestionAlertContext::default(),
+            "Test Mac",
+        )
+        .expect("question published");
+        assert_eq!(list_local_pending_approvals_json(&state).0[0]["id"].as_str(), Some(qid.as_str()));
+
+        on_lifecycle_hook_settle_permissions(&state, "antigravity", Some("conv_agy_1"), "PreInvocation");
+        assert!(list_local_pending_approvals_json(&state).0.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

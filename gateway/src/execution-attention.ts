@@ -27,6 +27,7 @@ const PRODUCT_LABELS: Record<string, string> = {
   cursor: "Cursor",
   "gemini-cli": "Gemini CLI",
   devin: "Devin",
+  antigravity: "Antigravity",
 };
 
 export { ExecutionAttentionError } from "./execution-attention-model";

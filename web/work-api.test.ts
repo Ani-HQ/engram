@@ -47,7 +47,8 @@ describe("runtime pairing form", () => {
     expect(runtimePairPayload("cursor", "Mac", "Local").mode).toBe("cursor-before-shell");
     expect(runtimePairPayload("gemini-cli", "Mac", "Local").mode).toBe("gemini-before-tool");
     expect(runtimePairPayload("devin", "Mac", "Local").mode).toBe("devin-pre-tool");
-    for (const product of ["antigravity", "windsurf", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
+    expect(runtimePairPayload("antigravity", "Mac", "Local").mode).toBe("antigravity-hook");
+    for (const product of ["windsurf", "grokbot", "hermes", "__proto__"]) expect(() => runtimePairPayload(product, "Mac", "Main")).toThrow("supported agent");
     expect(() => runtimePairPayload("codex", " ", "Main")).toThrow("machine");
   });
   test("the copyable command contains the host but no pairing credential or URL credentials", () => {

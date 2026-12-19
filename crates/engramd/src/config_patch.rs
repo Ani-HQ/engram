@@ -208,7 +208,7 @@ pub fn sync_harness_hooks(
             }
         }
         let mut def = serde_json::Map::new();
-        for event in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+        for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
             let handler = json!({
                 "type": "command",
                 "command": format!("{quoted_exe} antigravity {event}"),
@@ -216,6 +216,8 @@ pub fn sync_harness_hooks(
             });
             let val = if event == "PostToolUse" {
                 json!([{ "matcher": "*", "hooks": [handler] }])
+            } else if event == "PreToolUse" {
+                json!([{ "matcher": "ask_question", "hooks": [handler] }])
             } else {
                 json!([handler])
             };

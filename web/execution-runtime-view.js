@@ -9,6 +9,7 @@ const products = {
   cursor: { label: "Cursor", mode: "cursor-before-shell" },
   "gemini-cli": { label: "Gemini CLI", mode: "gemini-before-tool" },
   devin: { label: "Devin", mode: "devin-pre-tool" },
+  antigravity: { label: "Antigravity", mode: "antigravity-hook" },
 };
 const button = (label, onclick, attrs = {}) => h("button", { type: "button", onclick, ...attrs }, label);
 const notice = (text, error = false) => h("p", { class: "ds-notice", role: error ? "alert" : "status", "data-tone": error ? "danger" : "neutral" }, text);

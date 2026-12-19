@@ -636,44 +636,53 @@ impl HubState {
                 );
             }
             if matches!(event, "Stop" | "stop" | "AfterAgent") {
-                if let Some(question_text) = stop_question {
-                    let q_opts: Vec<String> = payload
-                        .get("question_options")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .take(6)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let q_title = payload
-                        .get("question_header")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            format!("{} asked a question", runtime_display_label(&norm_rt))
-                        });
-                    let q_ctx = build_q_context(&payload, git.as_ref());
-                    publish_native_question_alert(
-                        arc_self,
-                        self,
-                        &norm_rt,
-                        event,
-                        sid,
-                        cwd,
-                        repo_slug.as_deref(),
-                        "Stop",
-                        &q_title,
-                        &question_text,
-                        q_opts,
-                        q_ctx,
-                        &computer_name(),
-                    );
+                let termination_reason = payload
+                    .get("termination_reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                let fully_idle = payload.get("fully_idle").and_then(Value::as_bool);
+                let skip_alert = termination_reason == Some("USER_CANCELED")
+                    || fully_idle == Some(false);
+                if !skip_alert {
+                    if let Some(question_text) = stop_question {
+                        let q_opts: Vec<String> = payload
+                            .get("question_options")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .take(6)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let q_title = payload
+                            .get("question_header")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                format!("{} asked a question", runtime_display_label(&norm_rt))
+                            });
+                        let q_ctx = build_q_context(&payload, git.as_ref());
+                        publish_native_question_alert(
+                            arc_self,
+                            self,
+                            &norm_rt,
+                            event,
+                            sid,
+                            cwd,
+                            repo_slug.as_deref(),
+                            "Stop",
+                            &q_title,
+                            &question_text,
+                            q_opts,
+                            q_ctx,
+                            &computer_name(),
+                        );
+                    }
                 }
             }
         }
