@@ -1,15 +1,27 @@
 #!/usr/bin/env bun
 /**
- * Generate a macOS squircle AppIcon.icns from web/brand/engram-mark.svg
- * for Engram.app (Dock, Finder, Notification Center banners).
+ * Generate a macOS squircle AppIcon.icns (and optional Tahoe Assets.car)
+ * from web/brand/engram-mark.svg for Engram.app (Dock, Finder, Notification Center).
+ * Usage: bun scripts/build-macos-icon.ts [outIcns] [--assets-dir <ResourcesDir>]
  */
 import { Resvg } from "@resvg/resvg-js";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 const repoRoot = resolve(import.meta.dir, "..");
-const outIcns = resolve(process.argv[2] || join(repoRoot, "apps/engram-menubar/.build/AppIcon.icns"));
+const args = process.argv.slice(2);
+let outIcnsArg = "";
+let assetsDirArg = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--assets-dir" && args[i + 1]) {
+    assetsDirArg = args[++i];
+  } else if (!outIcnsArg) {
+    outIcnsArg = args[i];
+  }
+}
+const outIcns = resolve(outIcnsArg || join(repoRoot, "apps/engram-menubar/.build/AppIcon.icns"));
+const assetsDir = assetsDirArg ? resolve(assetsDirArg) : "";
 const sourceSvg = readFileSync(join(repoRoot, "web/brand/engram-mark.svg"), "utf8");
 const pathMatch = sourceSvg.match(/\bd="([^"]+)"/i);
 if (!pathMatch) {
@@ -70,7 +82,60 @@ try {
     throw new Error(`iconutil failed: ${proc.stderr.toString()}`);
   }
   const bytes = statSync(outIcns).size;
+  if (bytes <= 0) throw new Error("Generated AppIcon.icns is empty");
   console.log(`Generated ${outIcns} (${bytes} bytes)`);
+
+  if (assetsDir && existsSync("/usr/bin/actool")) {
+    mkdirSync(assetsDir, { recursive: true });
+    const xcassetsDir = join(iconsetDir, "AppIcon.xcassets");
+    const appiconsetDir = join(xcassetsDir, "AppIcon.appiconset");
+    mkdirSync(appiconsetDir, { recursive: true });
+    const images: Array<Record<string, string>> = [];
+    for (const [filename, px] of entries) {
+      writeFileSync(join(appiconsetDir, filename), readFileSync(join(actualIconset, filename)));
+      const is2x = filename.includes("@2x");
+      const base = is2x ? px / 2 : px;
+      images.push({
+        filename,
+        idiom: "mac",
+        scale: is2x ? "2x" : "1x",
+        size: `${base}x${base}`,
+      });
+    }
+    writeFileSync(
+      join(appiconsetDir, "Contents.json"),
+      JSON.stringify({ images, info: { author: "xcode", version: 1 } }, null, 2),
+    );
+    writeFileSync(
+      join(xcassetsDir, "Contents.json"),
+      JSON.stringify({ info: { author: "xcode", version: 1 } }, null, 2),
+    );
+    const partialPlist = join(iconsetDir, "partial.plist");
+    const actoolProc = Bun.spawnSync(
+      [
+        "/usr/bin/actool",
+        "--compile",
+        assetsDir,
+        "--platform",
+        "macosx",
+        "--minimum-deployment-target",
+        "14.0",
+        "--app-icon",
+        "AppIcon",
+        "--output-partial-info-plist",
+        partialPlist,
+        xcassetsDir,
+      ],
+      { stderr: "pipe", stdout: "pipe" },
+    );
+    if (actoolProc.exitCode !== 0) {
+      throw new Error(`actool failed: ${actoolProc.stderr.toString()}\n${actoolProc.stdout.toString()}`);
+    }
+    const carPath = join(assetsDir, "Assets.car");
+    const carBytes = statSync(carPath).size;
+    if (carBytes <= 0) throw new Error("Generated Assets.car is empty");
+    console.log(`Generated ${carPath} (${carBytes} bytes)`);
+  }
 } finally {
   rmSync(iconsetDir, { recursive: true, force: true });
 }

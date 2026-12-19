@@ -936,6 +936,7 @@ final class DaemonController: ObservableObject {
     private var bootGeneration: Int = 0
     private var seenLaunchedDrainIds = Set<String>()
     private var notificationBridge: AlertNotificationBridge?
+    private var hudController: AlertHUDController?
     private var seenRemoteAlertKeys = Set<String>()
     private var activeNotifiedKeys = Set<String>()
     private var recentRemoteAlertsByKey: [String: ApprovalEntry] = [:]
@@ -998,6 +999,51 @@ final class DaemonController: ObservableObject {
             center.setNotificationCategories([questionCategory, permissionCategory])
             center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         }
+        let hud = AlertHUDController(
+            onApprove: { [weak self] item, steer in
+                guard let self else { return }
+                if let steer, !steer.isEmpty {
+                    self.approvalSteerNotes[item.id] = steer
+                }
+                self.resolveApproval(item, decision: "approve")
+            },
+            onDeny: { [weak self] item, steer in
+                guard let self else { return }
+                if let steer, !steer.isEmpty {
+                    self.approvalSteerNotes[item.id] = steer
+                }
+                self.resolveApproval(item, decision: "deny")
+            },
+            onReply: { [weak self] item, note in
+                guard let self else { return }
+                self.approvalSteerNotes[item.id] = note
+                self.resolveApproval(item, decision: "dismiss", openedAgent: false)
+            },
+            onJump: { [weak self] item in
+                guard let self else { return }
+                if item.isQuestion {
+                    self.openAgentAndResolve(item)
+                } else {
+                    self.focusAgent(
+                        harness: item.harness,
+                        cwd: item.cwd,
+                        project: item.project,
+                        sessionId: item.sessionId,
+                        requestId: item.rawId,
+                        terminal: item.terminal,
+                        label: item.agentLabel
+                    )
+                }
+            },
+            onDismiss: { [weak self] item in
+                guard let self else { return }
+                self.dismissedApprovalIds.insert(item.id)
+                if item.isQuestion {
+                    self.resolveApproval(item, decision: "dismiss")
+                }
+            }
+        )
+        self.hudController = hud
         probeAndStartIfNeeded(userInitiated: false)
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -1608,6 +1654,7 @@ final class DaemonController: ObservableObject {
             center.removePendingNotificationRequests(withIdentifiers: [payload.alertKey])
             activeNotifiedKeys.remove(payload.alertKey)
         }
+        hudController?.dismiss(alertKey: payload.alertKey)
     }
 
     private func handleNotificationClick(payload: NotificationFocusPayload) {
@@ -1669,6 +1716,10 @@ final class DaemonController: ObservableObject {
             recentRemoteAlertsByKey[key] = item
         }
 
+        hudController?.reconcile(liveKeys: liveKeys)
+        let notifStyle = UserDefaults.standard.string(forKey: "edith.notificationStyle") ?? "hud"
+        let useHUD = notifStyle != "system"
+
         if Self.isRunningInsideAppBundle {
             let center = UNUserNotificationCenter.current()
             let resolvedKeys = activeNotifiedKeys.subtracting(liveKeys)
@@ -1695,12 +1746,18 @@ final class DaemonController: ObservableObject {
                         continue
                     }
                 }
+
+                if useHUD {
+                    hudController?.present(item)
+                    NSSound(named: NSSound.Name("Pop"))?.play()
+                    continue
+                }
+
                 let content = UNMutableNotificationContent()
                 let trimmedLabel = item.agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let trimmedHarness = item.harness?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let who = !trimmedLabel.isEmpty ? trimmedLabel : (!trimmedHarness.isEmpty ? trimmedHarness : "Agent")
-                let trimmedProject = item.project?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let proj = trimmedProject, !proj.isEmpty {
+                if let proj = shortProjectLabel(item.project) {
                     content.title = "\(who) · \(proj)"
                 } else {
                     content.title = who
@@ -1708,24 +1765,23 @@ final class DaemonController: ObservableObject {
 
                 let hostSuffix = item.hostAppLabel.map { " · \($0)" } ?? ""
                 if item.isQuestion {
-                    content.subtitle = "Needs your input\(hostSuffix)"
-                    let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: item.options, maxChars: 210)
+                    content.subtitle = "Question\(hostSuffix)"
+                    let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: item.options, maxChars: 155)
                     content.body = cleaned.isEmpty ? "Open Edith or switch to your agent window." : cleaned
                 } else {
-                    let toolVerb = item.tool?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let verb = (toolVerb.flatMap { $0.isEmpty ? nil : "Approve \($0)" }) ?? "Needs approval"
+                    let toolVerb = item.tool?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let verb = (toolVerb.flatMap { $0.isEmpty ? nil : "Approve \($0)" }) ?? "Approval"
                     content.subtitle = "\(verb)\(hostSuffix)"
                     let cleaned = MarkdownFormatter.notificationCommandBody(
                         command: item.command,
                         summary: item.subtitle,
                         reason: item.reason,
-                        maxChars: 210
+                        maxChars: 155
                     )
-                    content.body = cleaned.isEmpty ? "Review this permission request in Engram." : cleaned
+                    content.body = cleaned.isEmpty ? "Review this permission request in Edith." : cleaned
                 }
 
-                content.threadIdentifier = item.sessionId ?? item.repoKey ?? trimmedProject ?? who
+                content.threadIdentifier = item.sessionId ?? item.repoKey ?? shortProjectLabel(item.project) ?? who
                 content.categoryIdentifier = item.isQuestion
                     ? NotificationActionId.questionCategory
                     : NotificationActionId.permissionCategory
@@ -2155,6 +2211,7 @@ final class DaemonController: ObservableObject {
 struct MenuBarPopoverView: View {
     @ObservedObject var controller: DaemonController
     @AppStorage("edith.appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
+    @AppStorage("edith.notificationStyle") private var notificationStyle: String = "hud"
     @State private var expandedId: String?
     @State private var showOtherTools: Bool = false
     @State private var showMemoryReview: Bool = false
@@ -2287,6 +2344,22 @@ struct MenuBarPopoverView: View {
             }
 
             Spacer()
+
+            Button {
+                let next = notificationStyle == "hud" ? "system" : "hud"
+                notificationStyle = next
+            } label: {
+                Image(systemName: notificationStyle == "hud" ? "macwindow.badge.plus" : "bell")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Brand.muted)
+                    .frame(width: 26, height: 26)
+                    .background(Brand.raised)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(notificationStyle == "hud" ? "Notifications: Floating Edith HUD (click for macOS banners)" : "Notifications: macOS banners (click for Floating Edith HUD)")
+            .accessibilityLabel(notificationStyle == "hud" ? "Switch to macOS banners" : "Switch to Floating Edith HUD")
 
             Button {
                 appearanceRaw = appearance.next.rawValue
@@ -3856,7 +3929,7 @@ struct MenuBarPopoverView: View {
                     .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .help("Quit Engram Menu Bar")
+            .help("Quit Edith")
         }
     }
 
@@ -4053,11 +4126,18 @@ private final class BrandLogoStore {
         NSColor.clear.setFill()
         canvas.fill()
 
+        let isDarkMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let badgeRect = canvas.insetBy(dx: 4, dy: 4)
         let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 28, yRadius: 28)
-        NSColor(calibratedRed: 0.078, green: 0.094, blue: 0.090, alpha: 1.0).setFill()
-        badgePath.fill()
-        NSColor(calibratedRed: 0.165, green: 0.200, blue: 0.188, alpha: 1.0).setStroke()
+        if isDarkMode {
+            NSColor(calibratedRed: 0.075, green: 0.090, blue: 0.086, alpha: 1.0).setFill()
+            badgePath.fill()
+            NSColor(calibratedRed: 0.161, green: 0.196, blue: 0.184, alpha: 1.0).setStroke()
+        } else {
+            NSColor(calibratedRed: 0.961, green: 0.969, blue: 0.965, alpha: 1.0).setFill()
+            badgePath.fill()
+            NSColor(calibratedRed: 0.839, green: 0.875, blue: 0.859, alpha: 1.0).setStroke()
+        }
         badgePath.lineWidth = 2.0
         badgePath.stroke()
 
@@ -4078,7 +4158,7 @@ private final class BrandLogoStore {
         if loaded.isMono, let tinted = loaded.image.copy() as? NSImage {
             tinted.isTemplate = false
             tinted.lockFocus()
-            NSColor.white.set()
+            (isDarkMode ? NSColor.white : NSColor(calibratedRed: 0.067, green: 0.086, blue: 0.082, alpha: 1.0)).set()
             NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
             tinted.unlockFocus()
             tinted.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1.0)
@@ -5445,6 +5525,535 @@ private struct HubStartupCard: View {
     private var iconBorderColor: Color {
         if isFailed { return Brand.warning.opacity(0.36) }
         return phase.isActive ? Brand.accent.opacity(0.45) : Brand.hairline
+    }
+}
+
+private func shortProjectLabel(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+    }
+    let parts = trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+    return parts.last ?? trimmed
+}
+
+private final class AlertHUDPanel: NSPanel {
+    var allowsKeyFocus: Bool = false
+
+    override var canBecomeKey: Bool { allowsKeyFocus }
+    override var canBecomeMain: Bool { false }
+}
+
+private struct VisualEffectBlur: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+@MainActor
+private final class AlertHUDController: ObservableObject {
+    @Published var items: [ApprovalEntry] = []
+    @Published var expandedInputKey: String?
+    @Published var draftNotes: [String: String] = [:]
+    @Published var hoveredKeys: Set<String> = []
+    @Published var selectedOptions: [String: String] = [:]
+
+    let onApprove: (ApprovalEntry, String?) -> Void
+    let onDeny: (ApprovalEntry, String?) -> Void
+    let onReply: (ApprovalEntry, String) -> Void
+    let onJump: (ApprovalEntry) -> Void
+    let onDismiss: (ApprovalEntry) -> Void
+
+    private var panel: AlertHUDPanel?
+    private var hostingView: NSHostingView<AlertHUDStackView>?
+    private var autoHideTimers: [String: Timer] = [:]
+    private let panelWidth: CGFloat = 392
+
+    init(
+        onApprove: @escaping (ApprovalEntry, String?) -> Void,
+        onDeny: @escaping (ApprovalEntry, String?) -> Void,
+        onReply: @escaping (ApprovalEntry, String) -> Void,
+        onJump: @escaping (ApprovalEntry) -> Void,
+        onDismiss: @escaping (ApprovalEntry) -> Void
+    ) {
+        self.onApprove = onApprove
+        self.onDeny = onDeny
+        self.onReply = onReply
+        self.onJump = onJump
+        self.onDismiss = onDismiss
+    }
+
+    func present(_ item: ApprovalEntry) {
+        let key = item.stableAlertKey
+        if let idx = items.firstIndex(where: { $0.stableAlertKey == key }) {
+            items[idx] = item
+        } else {
+            items.insert(item, at: 0)
+        }
+        ensurePanel()
+        scheduleAutoHide(for: item)
+        relayout()
+    }
+
+    func reconcile(liveKeys: Set<String>) {
+        let stale = items.filter { !liveKeys.contains($0.stableAlertKey) }
+        guard !stale.isEmpty else { return }
+        for item in stale {
+            let key = item.stableAlertKey
+            autoHideTimers[key]?.invalidate()
+            autoHideTimers.removeValue(forKey: key)
+            hoveredKeys.remove(key)
+            draftNotes.removeValue(forKey: key)
+            selectedOptions.removeValue(forKey: key)
+            if expandedInputKey == key { expandedInputKey = nil }
+        }
+        items.removeAll { !liveKeys.contains($0.stableAlertKey) }
+        relayout()
+    }
+
+    func dismiss(alertKey: String) {
+        autoHideTimers[alertKey]?.invalidate()
+        autoHideTimers.removeValue(forKey: alertKey)
+        hoveredKeys.remove(alertKey)
+        draftNotes.removeValue(forKey: alertKey)
+        selectedOptions.removeValue(forKey: alertKey)
+        if expandedInputKey == alertKey { expandedInputKey = nil }
+        items.removeAll { $0.stableAlertKey == alertKey }
+        relayout()
+    }
+
+    func setHovered(_ key: String, hovered: Bool) {
+        if hovered {
+            hoveredKeys.insert(key)
+            autoHideTimers[key]?.invalidate()
+            autoHideTimers.removeValue(forKey: key)
+        } else {
+            hoveredKeys.remove(key)
+            if let item = items.first(where: { $0.stableAlertKey == key }), expandedInputKey != key {
+                scheduleAutoHide(for: item)
+            }
+        }
+    }
+
+    func toggleInput(for key: String) {
+        if expandedInputKey == key {
+            expandedInputKey = nil
+            panel?.allowsKeyFocus = false
+            if let item = items.first(where: { $0.stableAlertKey == key }) {
+                scheduleAutoHide(for: item)
+            }
+        } else {
+            expandedInputKey = key
+            autoHideTimers[key]?.invalidate()
+            autoHideTimers.removeValue(forKey: key)
+            panel?.allowsKeyFocus = true
+            panel?.makeKey()
+        }
+        relayout()
+    }
+
+    func submitSteer(for item: ApprovalEntry, decision: String) {
+        let key = item.stableAlertKey
+        let note = (draftNotes[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        dismiss(alertKey: key)
+        switch decision {
+        case "approve": onApprove(item, note.isEmpty ? nil : note)
+        case "deny": onDeny(item, note.isEmpty ? nil : note)
+        default:
+            if !note.isEmpty {
+                onReply(item, note)
+            }
+        }
+    }
+
+    private func scheduleAutoHide(for item: ApprovalEntry) {
+        let key = item.stableAlertKey
+        autoHideTimers[key]?.invalidate()
+        guard !hoveredKeys.contains(key), expandedInputKey != key else { return }
+        let timeout: TimeInterval = item.isQuestion ? 18 : 28
+        autoHideTimers[key] = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.dismiss(alertKey: key)
+            }
+        }
+    }
+
+    private func ensurePanel() {
+        guard panel == nil else { return }
+        let p = AlertHUDPanel(
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 140),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        let root = AlertHUDStackView(hud: self)
+        let host = NSHostingView(rootView: root)
+        host.frame = NSRect(x: 0, y: 0, width: panelWidth, height: 140)
+        p.contentView = host
+        self.panel = p
+        self.hostingView = host
+    }
+
+    private func relayout() {
+        guard let panel, let host = hostingView else { return }
+        if items.isEmpty {
+            panel.allowsKeyFocus = false
+            panel.orderOut(nil)
+            return
+        }
+        host.rootView = AlertHUDStackView(hud: self)
+        host.layoutSubtreeIfNeeded()
+        let fitted = host.fittingSize
+        let height = max(90, min(680, fitted.height))
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = NSRect(
+            x: visible.maxX - panelWidth - 14,
+            y: visible.maxY - height - 14,
+            width: panelWidth,
+            height: height
+        )
+        panel.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+}
+
+private struct AlertHUDStackView: View {
+    @ObservedObject var hud: AlertHUDController
+    @AppStorage("edith.appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
+
+    private var appearance: AppAppearance {
+        AppAppearance(rawValue: appearanceRaw) ?? .system
+    }
+
+    var body: some View {
+        let visibleItems = Array(hud.items.prefix(2))
+        let extraCount = max(0, hud.items.count - visibleItems.count)
+
+        VStack(alignment: .trailing, spacing: 10) {
+            ForEach(visibleItems, id: \.stableAlertKey) { item in
+                AlertHUDCardView(hud: hud, item: item)
+            }
+            if extraCount > 0 {
+                Text("+\(extraCount) more in Edith menu bar")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Brand.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        ZStack {
+                            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+                            Brand.surface.opacity(0.76)
+                        }
+                    )
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .frame(width: 392, alignment: .trailing)
+        .preferredColorScheme(appearance.colorScheme)
+    }
+}
+
+private struct AlertHUDCardView: View {
+    @ObservedObject var hud: AlertHUDController
+    let item: ApprovalEntry
+    @FocusState private var inputFocused: Bool
+
+    private var alertKey: String { item.stableAlertKey }
+    private var inputOpen: Bool { hud.expandedInputKey == alertKey }
+    private var who: String {
+        let label = item.agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !label.isEmpty { return label }
+        let harness = item.harness?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return harness.isEmpty ? "Agent" : harness
+    }
+    private var shortProject: String? { shortProjectLabel(item.project) }
+    private var subtitleLine: String {
+        let host = item.hostAppLabel.map { " · \($0)" } ?? ""
+        if item.isQuestion { return "Question\(host)" }
+        let tool = item.tool?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verb = (tool.flatMap { $0.isEmpty ? nil : "Approve \($0)" }) ?? "Needs approval"
+        return "\(verb)\(host)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
+                ProviderLogoMark(harness: item.harness, label: item.agentLabel, size: 34, isLive: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(who)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                        if let shortProject {
+                            Text(shortProject)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Brand.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Brand.accent.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(subtitleLine)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    hud.dismiss(alertKey: alertKey)
+                    hud.onDismiss(item)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Brand.muted)
+                        .frame(width: 22, height: 22)
+                        .background(Brand.raised.opacity(0.85))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+
+            if item.isQuestion {
+                let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: [], maxChars: 240)
+                if !cleaned.isEmpty {
+                    Text(cleaned)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Brand.ink.opacity(0.92))
+                        .lineSpacing(3)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !item.options.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(item.options.prefix(3)), id: \.self) { opt in
+                            let selected = hud.selectedOptions[alertKey] == opt
+                            Button {
+                                hud.selectedOptions[alertKey] = opt
+                                hud.draftNotes[alertKey] = opt
+                                if !inputOpen { hud.toggleInput(for: alertKey) }
+                            } label: {
+                                Text(opt)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? Brand.accent : Brand.raised)
+                                    .foregroundStyle(selected ? Brand.accentInk : Brand.ink)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Brand.accent : Brand.hairline, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else {
+                let cmd = (item.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cmd.isEmpty {
+                    Text("$ \(cmd)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(Brand.ink)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(Brand.canvas.opacity(0.85))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                let reasonText = MarkdownFormatter.notificationBody(item.cleanedContextNote ?? item.subtitle, maxChars: 140)
+                if !reasonText.isEmpty && reasonText != cmd {
+                    Text(reasonText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Brand.muted)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 7) {
+                if item.isQuestion {
+                    Button {
+                        hud.dismiss(alertKey: alertKey)
+                        hud.onJump(item)
+                    } label: {
+                        Text(item.hostAppLabel.map { "Jump to \($0)" } ?? "Jump to Agent")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        hud.toggleInput(for: alertKey)
+                    } label: {
+                        Text("Reply…")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Brand.raised)
+                            .foregroundStyle(Brand.ink)
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        hud.dismiss(alertKey: alertKey)
+                        hud.onDismiss(item)
+                    } label: {
+                        Text("Dismiss")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        hud.submitSteer(for: item, decision: "approve")
+                    } label: {
+                        Text("Approve")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        hud.submitSteer(for: item, decision: "deny")
+                    } label: {
+                        Text("Deny")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Brand.danger.opacity(0.12))
+                            .foregroundStyle(Brand.danger)
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.danger.opacity(0.35), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        hud.dismiss(alertKey: alertKey)
+                        hud.onJump(item)
+                    } label: {
+                        Text("Jump")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Brand.raised)
+                            .foregroundStyle(Brand.ink)
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        hud.toggleInput(for: alertKey)
+                    } label: {
+                        Text("Steer…")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if inputOpen {
+                HStack(spacing: 6) {
+                    TextField(
+                        item.isQuestion ? "Queue a reply for \(who)…" : "Optional steering note…",
+                        text: Binding(
+                            get: { hud.draftNotes[alertKey] ?? "" },
+                            set: { hud.draftNotes[alertKey] = $0 }
+                        )
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Brand.ink)
+                    .focused($inputFocused)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Brand.canvas)
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .onSubmit {
+                        hud.submitSteer(for: item, decision: item.isQuestion ? "dismiss" : "approve")
+                    }
+
+                    Button {
+                        hud.submitSteer(for: item, decision: item.isQuestion ? "dismiss" : "approve")
+                    } label: {
+                        Text(item.isQuestion ? "Send" : "Apply")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .onAppear {
+                    inputFocused = true
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            ZStack {
+                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+                Brand.surface.opacity(0.76)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(Brand.hairline, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 10)
+        .onHover { hovering in
+            hud.setHovered(alertKey, hovered: hovering)
+        }
     }
 }
 
