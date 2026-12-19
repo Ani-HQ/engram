@@ -880,7 +880,8 @@ private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterD
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        let listOnly = (notification.request.content.userInfo["hudPrimary"] as? Bool) == true
+        completionHandler(listOnly ? [.list] : [.banner, .list, .sound])
     }
 
     func userNotificationCenter(
@@ -1463,6 +1464,13 @@ final class DaemonController: ObservableObject {
         if item.isQuestion && decision == "dismiss" {
             dismissedApprovalIds.insert(item.id)
         }
+        if Self.isRunningInsideAppBundle {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: [item.stableAlertKey])
+            center.removePendingNotificationRequests(withIdentifiers: [item.stableAlertKey])
+            activeNotifiedKeys.remove(item.stableAlertKey)
+        }
+        hudController?.dismiss(alertKey: item.stableAlertKey)
         busyApprovalId = item.id
         var payload: [String: Any] = [
             "kind": item.kind,
@@ -1750,7 +1758,6 @@ final class DaemonController: ObservableObject {
                 if useHUD {
                     hudController?.present(item)
                     NSSound(named: NSSound.Name("Pop"))?.play()
-                    continue
                 }
 
                 let content = UNMutableNotificationContent()
@@ -1785,7 +1792,7 @@ final class DaemonController: ObservableObject {
                 content.categoryIdentifier = item.isQuestion
                     ? NotificationActionId.questionCategory
                     : NotificationActionId.permissionCategory
-                content.sound = .default
+                content.sound = useHUD ? nil : .default
                 if let attachment = BrandLogoStore.shared.notificationAttachment(
                     harness: item.harness,
                     label: item.agentLabel,
@@ -1799,6 +1806,7 @@ final class DaemonController: ObservableObject {
                     "kind": item.kind,
                     "rawId": item.rawId,
                     "isQuestion": item.isQuestion,
+                    "hudPrimary": useHUD,
                 ]
                 if let h = item.harness, !h.isEmpty { info["harness"] = h }
                 if let c = item.cwd, !c.isEmpty { info["cwd"] = c }
@@ -5838,7 +5846,6 @@ private struct AlertHUDCardView: View {
                 Spacer(minLength: 4)
                 Button {
                     hud.dismiss(alertKey: alertKey)
-                    hud.onDismiss(item)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
@@ -5848,7 +5855,7 @@ private struct AlertHUDCardView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Dismiss")
+                .help("Hide popup (stays in Notification Center)")
             }
 
             if item.isQuestion {
