@@ -1,5 +1,5 @@
 import type postgres from "postgres";
-import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseInput, publicActivitySnapshot, renderShowcaseCard, renderShowcasePage, renderShowcasePng, renderUnavailableShowcasePage, showcasePresentation, showcaseUrls, validShowcaseSlug, type ShowcaseProfile, type PublicActivity } from "./showcase-view";
+import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseCardFormat, parseShowcaseCardTheme, parseShowcaseInput, publicActivitySnapshot, renderShowcaseCard, renderShowcasePage, renderShowcasePng, renderUnavailableShowcasePage, sanitizeCardFilenamePart, showcasePresentation, showcaseUrls, validShowcaseSlug, type ShowcaseProfile, type PublicActivity } from "./showcase-view";
 export * from "./showcase-view";
 import { config, databaseSecurity, dbUrl } from "./config";
 import { currentOrg } from "./context";
@@ -340,10 +340,23 @@ export async function handlePublicShowcase(req: Request, db: postgres.Sql = sql)
     if (!activity) return new Response(req.method === "HEAD" ? null : page ? renderUnavailableShowcasePage() : "Not Found", { status: 404, headers: { ...headers, "X-Robots-Tag": "noindex", "Content-Type": page ? "text/html; charset=utf-8" : "text/plain; charset=utf-8" } });
     if (api && !api[2]) return new Response(req.method === "HEAD" ? null : JSON.stringify(activity), { headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } });
     const card = Boolean(api?.[2]);
-    const cardOptions = card && req.method !== "HEAD" ? { origin: config.publicUrl || url.origin, photo: activity.profile.photoUrl ? await cardPhoto((api ?? page)![1], db) : null } : {};
-    const body = req.method === "HEAD" ? null : card ? (api![2].endsWith("png") ? new Uint8Array(await renderShowcasePng(activity, cardOptions)) : renderShowcaseCard(activity, cardOptions)) : renderShowcasePage(activity, config.publicUrl || url.origin);
+    const format = card ? parseShowcaseCardFormat(url.searchParams.get("format")) : "og";
+    const theme = card ? parseShowcaseCardTheme(url.searchParams.get("theme")) : "dark";
+    if (card && (!format || !theme)) {
+      return new Response(!format ? "Unsupported card format" : "Unsupported card theme", { status: 400, headers: { ...headers, "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    const isPng = Boolean(card && api![2].endsWith("png"));
+    const cardOptions = card && req.method !== "HEAD" ? { origin: config.publicUrl || url.origin, photo: activity.profile.photoUrl ? await cardPhoto((api ?? page)![1], db) : null, format: format!, theme: theme! } : {};
+    const body = req.method === "HEAD" ? null : card ? (isPng ? new Uint8Array(await renderShowcasePng(activity, cardOptions)) : renderShowcaseCard(activity, cardOptions)) : renderShowcasePage(activity, config.publicUrl || url.origin);
+    const download = card && url.searchParams.get("download") === "1";
+    const filename = download ? `edith-${sanitizeCardFilenamePart(activity.profile.slug)}-${format}-${theme}.${isPng ? "png" : "svg"}` : null;
     return new Response(body, {
-      headers: { ...headers, "Content-Type": card ? (api![2].endsWith("png") ? "image/png" : "image/svg+xml; charset=utf-8") : "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" },
+      headers: {
+        ...headers,
+        "Content-Type": card ? (isPng ? "image/png" : "image/svg+xml; charset=utf-8") : "text/html; charset=utf-8",
+        ...(filename ? { "Content-Disposition": `attachment; filename="${filename}"` } : {}),
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
+      },
     });
   } catch {
     console.error("[showcase] public activity unavailable");

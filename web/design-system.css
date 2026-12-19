@@ -600,6 +600,12 @@ html[data-design-system] :is(button, .ds-button)[data-feedback='error'] { color:
 [data-motion='reduced'] .ds-progress[data-indeterminate='true'] .ds-progress-fill { transform: translateX(75%); }
 .ds-dialog, dialog { color: var(--ds-ink); background: var(--ds-surface); border: 0; border-radius: var(--ds-radius-panel); box-shadow: var(--ds-shadow-dialog); overscroll-behavior: contain; }
 .ds-dialog { width: min(460px, calc(100% - 32px)); max-height: calc(100dvh - 40px); padding: var(--ds-space-8); }
+.ds-dialog[data-size='wide'] { width: min(880px, calc(100% - 24px)); padding: var(--ds-space-6); overflow-y: auto; }
+.ds-export-stage { position: relative; display: grid; place-items: center; min-height: 280px; max-height: min(56vh, 480px); padding: var(--ds-space-4); overflow: hidden; background-color: var(--ds-surface-sunken); background-image: radial-gradient(color-mix(in srgb, var(--ds-ink) 12%, transparent) 1px, transparent 1px); background-size: 18px 18px; border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); }
+.ds-export-stage > img { display: block; max-width: 100%; max-height: min(52vh, 444px); width: auto; height: auto; border: 1px solid var(--ds-hairline-strong); border-radius: 8px; box-shadow: var(--ds-window-shadow); object-fit: contain; transition: opacity var(--ds-duration-base) var(--ds-ease-out); }
+.ds-export-stage[data-loading='true'] > img { opacity: .28; }
+.ds-export-stage[data-error='true'] > img { opacity: 0; }
+@media (max-width: 600px) { .ds-dialog[data-size='wide'] { padding: var(--ds-space-4); } .ds-export-stage { min-height: 180px; max-height: 38vh; padding: var(--ds-space-3); } .ds-export-stage > img { max-height: 34vh; } }
 dialog::backdrop { background: var(--ds-overlay-scrim); }
 .ds-dialog[open] { opacity: 1; transform: translateY(0) scale(1); filter: none; transition: opacity var(--ds-duration-overlay) var(--ds-ease-out), transform var(--ds-duration-overlay) var(--ds-ease-out), filter var(--ds-duration-overlay) var(--ds-ease-out); }
 @starting-style { .ds-dialog[open] { opacity: 0; transform: translateY(var(--ds-enter-rise)) scale(.96); filter: blur(var(--ds-enter-blur)); } }

@@ -446,6 +446,13 @@ describe("local activity demo", () => {
     const png = await request("/api/public/activity/demo-agents/card.png");
     expect(png.headers.get("content-type")).toBe("image/png");
     expect([...new Uint8Array(await png.arrayBuffer()).subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const tiktok = await request("/api/public/activity/demo-agents/card.png?format=tiktok&theme=light&download=1");
+    expect(tiktok.status).toBe(200);
+    expect(tiktok.headers.get("content-disposition")).toBe('attachment; filename="edith-demo-agents-tiktok-light.png"');
+    const tiktokBuf = Buffer.from(await tiktok.arrayBuffer());
+    expect(tiktokBuf.readUInt32BE(16)).toBe(1080);
+    expect(tiktokBuf.readUInt32BE(20)).toBe(1920);
+    expect((await request("/api/public/activity/demo-agents/card.png?format=unknown")).status).toBe(400);
     await request("/api/showcase", { method: "PUT", body: JSON.stringify({ ...profile, published: false }) });
     for (const path of ["/u/demo-agents", "/api/public/activity/demo-agents", "/api/public/activity/demo-agents/card.svg", "/api/public/activity/demo-agents/card.png"]) expect((await request(path)).status).toBe(404);
   });

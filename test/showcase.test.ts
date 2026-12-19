@@ -635,6 +635,45 @@ describe("public activity projection", () => {
     expect(png.readUInt32BE(20)).toBe(630);
     expect(png.length).toBeGreaterThan(10_000);
   });
+
+  test("renders all platform dimensions, themes, download headers, and rejects invalid params", async () => {
+    const activity = publicActivitySnapshot(profile, { ...aggregate, products: [{ product: "claude-code", agents: 2, actions: 9 }, { product: "antigravity", agents: 1, actions: 5 }] }, now);
+    const dims: Array<[string, number, number]> = [
+      ["og", 1200, 630],
+      ["x", 1600, 900],
+      ["linkedin", 1200, 627],
+      ["ig-post", 1080, 1350],
+      ["ig-square", 1080, 1080],
+      ["tiktok", 1080, 1920],
+    ];
+    for (const [format, width, height] of dims) {
+      const darkPng = await renderShowcasePng(activity, { format: format as any, theme: "dark" });
+      expect(darkPng.readUInt32BE(16)).toBe(width);
+      expect(darkPng.readUInt32BE(20)).toBe(height);
+    }
+    const lightSvg = renderShowcaseCard(activity, { format: "ig-post", theme: "light", origin: "https://engram.example" });
+    expect(lightSvg).toContain("#fafbfa");
+    expect(lightSvg).toContain("image/png;base64,");
+    expect(lightSvg).not.toContain('filter="url(#invert)"');
+
+    const html = renderShowcasePage(activity, "https://engram.example");
+    expect(html).toContain('property="og:site_name" content="Edith"');
+    expect(html).toContain('property="og:image:alt"');
+    expect(html).toContain('name="twitter:image:alt"');
+    expect(html).toMatch(/property="og:image" content="https:\/\/engram\.example\/api\/public\/activity\/my-agents\/card\.png\?v=[a-f0-9]{10}"/);
+
+    const { db } = database();
+    const dl = await handlePublicShowcase(new Request(`https://engram.example/api/public/activity/${profile.slug}/card.png?format=tiktok&theme=light&download=1`), db);
+    expect(dl?.status).toBe(200);
+    expect(dl?.headers.get("content-disposition")).toBe('attachment; filename="edith-my-agents-tiktok-light.png"');
+    const badFormat = await handlePublicShowcase(new Request(`https://engram.example/api/public/activity/${profile.slug}/card.png?format=myspace`), db);
+    expect(badFormat?.status).toBe(400);
+    const badTheme = await handlePublicShowcase(new Request(`https://engram.example/api/public/activity/${profile.slug}/card.svg?theme=neon`), db);
+    expect(badTheme?.status).toBe(400);
+    await updateShowcaseSettings(owner, { ...profile, published: false }, "https://engram.example", db);
+    const unpublished = await handlePublicShowcase(new Request(`https://engram.example/api/public/activity/${profile.slug}/card.png?format=x&theme=dark`), db);
+    expect(unpublished?.status).toBe(404);
+  });
 });
 
 describe("owner token counter switch", () => {

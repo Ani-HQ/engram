@@ -416,3 +416,37 @@ html[data-design-system] .ds-preview-body .compact.public-profile { padding: 0; 
   .showcase-layout { grid-template-columns: minmax(0, 1fr); max-width: 760px; }
   html[data-design-system] .showcase-preview.ds-preview-panel { position: static; }
 }
+
+/* Social card preview & multi-platform export dialog */
+.share-card-thumb { display: block; width: 100%; padding: 0; overflow: hidden; background: var(--ds-surface-sunken); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); cursor: pointer; text-align: left; transition: border-color var(--ds-duration-fast) var(--ds-ease-out), transform var(--ds-duration-fast) var(--ds-ease-out); }
+.share-card-thumb:hover { border-color: var(--ds-accent); }
+.share-card-thumb:active { transform: scale(.995); }
+.share-card-thumb > img { display: block; width: 100%; aspect-ratio: 1200 / 630; object-fit: cover; }
+.share-card-thumb-caption { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); padding: var(--ds-space-2) var(--ds-space-3); border-top: 1px solid var(--ds-hairline); color: var(--ds-muted); font-size: var(--ds-text-xs); }
+.share-card-thumb-caption strong { color: var(--ds-ink); font-weight: 500; }
+
+.share-export-dialog { display: grid; gap: var(--ds-space-4); }
+.share-export-head { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-3); }
+.share-export-title-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); }
+.share-export-title-wrap h2 { margin: 0; }
+.share-export-dims { font-variant-numeric: tabular-nums; }
+.share-export-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); }
+.share-export-presets { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); min-width: 0; }
+.share-export-preset { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-control); background: var(--ds-paper); color: var(--ds-muted); font-size: var(--ds-text-xs); font-weight: 500; cursor: pointer; transition: color var(--ds-duration-fast) var(--ds-ease-out), background-color var(--ds-duration-fast) var(--ds-ease-out), border-color var(--ds-duration-fast) var(--ds-ease-out); }
+.share-export-preset:hover { color: var(--ds-ink); background: var(--ds-hover-bg); }
+.share-export-preset[aria-pressed='true'] { color: var(--ds-ink); background: color-mix(in srgb, var(--ds-accent) 12%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 48%, var(--ds-hairline-strong)); }
+.share-export-preset-ratio { color: var(--ds-muted); font-family: var(--ds-font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+.share-export-preset[aria-pressed='true'] .share-export-preset-ratio { color: var(--ds-accent); }
+.share-export-theme button { display: inline-flex; align-items: center; gap: 6px; }
+.share-export-loader { position: absolute; display: inline-flex; align-items: center; gap: var(--ds-space-2); padding: 8px 14px; border-radius: 999px; background: var(--ds-surface); border: 1px solid var(--ds-hairline-strong); color: var(--ds-muted); font-size: var(--ds-text-xs); box-shadow: var(--ds-shadow-card); }
+.share-export-error { position: absolute; display: grid; justify-items: center; gap: var(--ds-space-2); padding: var(--ds-space-4); border-radius: var(--ds-radius-card); background: var(--ds-surface); border: 1px solid var(--ds-hairline-strong); text-align: center; }
+.share-export-error p { margin: 0; color: var(--ds-muted); font-size: var(--ds-text-sm); }
+.share-export-note { margin: 0; }
+.share-export-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); padding-top: var(--ds-space-2); border-top: 1px solid var(--ds-hairline); }
+.share-export-action-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); }
+.share-export-feedback { color: var(--ds-accent); font-size: var(--ds-text-xs); font-weight: 500; min-height: 18px; }
+@media (max-width: 600px) {
+  .share-export-preset { min-height: 40px; }
+  .share-export-action-buttons { width: 100%; }
+  .share-export-action-buttons > .ds-button { flex: 1 1 auto; justify-content: center; }
+}

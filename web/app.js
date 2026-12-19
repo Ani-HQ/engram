@@ -1,6 +1,7 @@
 import { api, AuthError, workspaceApi } from "./api.js";
 import { icon } from "./icons.js";
 import { profileCard, profileSkeleton, updateProfileCard, updateProfileTimes } from "./profile.js";
+import { openShareCardExporter } from "./share-card-export.js";
 import { createProfilePresentationEditor, profilePresentationChanged, profilePresentationValue } from "./profile-presentation-editor.js";
 import { createProfilePhotoEditor, profilePhotoChanged, profilePhotoUpdate } from "./profile-photo-editor.js";
 import { billingPanel, workspacePanel, workspacePending, provisioningPanel, settingsSkeleton } from "./account.js";
@@ -1698,7 +1699,12 @@ function showcaseView() {
           el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("link", { size: 14 }), "Profile"), el("code", { id: "profile-permalink", class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Profile URL. Scroll horizontally to read." }, publicUrl), copyButton("Copy", () => state.showcase.urls.page, { disabled: !saved.published, "aria-label": "Copy profile URL" })),
           saved.published && el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("code", { size: 14 }), "JSON"), el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "JSON URL. Scroll horizontally to read." }, urls.json), copyButton("Copy", urls.json, { "aria-label": "Copy JSON URL" })),
           saved.published && el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("radio", { size: 14 }), "Live API"), el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Live API URL. Scroll horizontally to read." }, urls.stream || `${urls.json}/stream`), copyButton("Copy", urls.stream || `${urls.json}/stream`, { "aria-label": "Copy live API URL" })),
-          saved.published && el("div", { class: "profile-link-actions" }, el("a", { href: urls.page, target: "_blank", rel: "noopener", class: "button-link" }, "Open profile"), el("a", { href: urls.card, target: "_blank", rel: "noopener", class: "button-link" }, icon("share-2", { size: 14 }), "Social card")),
+          saved.published && el("button", { type: "button", class: "share-card-thumb", "aria-label": "Preview and export social share cards", onclick: event => openShareCardExporter({ slug: saved.slug, jsonUrl: urls.json, displayName: saved.displayName || saved.slug, opener: event.currentTarget }) },
+            el("img", { src: `${urls.json}/card.svg?format=og&theme=dark`, alt: "Dynamic OpenGraph card preview", loading: "lazy", decoding: "async" }),
+            el("span", { class: "share-card-thumb-caption" }, el("strong", {}, "Dynamic social card"), el("span", {}, "X · LinkedIn · Instagram · TikTok"))),
+          saved.published && el("div", { class: "profile-link-actions" },
+            el("a", { href: urls.page, target: "_blank", rel: "noopener", class: "button-link" }, "Open profile"),
+            el("button", { type: "button", class: "ds-button", onclick: event => openShareCardExporter({ slug: saved.slug, jsonUrl: urls.json, displayName: saved.displayName || saved.slug, opener: event.currentTarget }) }, icon("download", { size: 14 }), "Export image")),
           !saved.published && el("p", { class: "field-hint" }, "Publish to activate the profile, JSON endpoint, and live stream. Unpublishing disables all three."),
           saved.published && el("details", {}, el("summary", {}, "Live website embed"), el("p", { class: "detail-note" }, "Paste this into your website for live counts, or use EventSource in your own design. JSON and the stream follow the sharing scope saved above."), el("pre", {}, liveEmbed(urls.stream || `${urls.json}/stream`)), copyButton("Copy live embed", liveEmbed(urls.stream || `${urls.json}/stream`))),
           saved.published && el("details", {}, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages that do not run JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Edith" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Edith" /></a>`))))),

@@ -14,7 +14,7 @@ import { activityDetail, activityPage, latestLogicalActions } from "./activity-m
 import { analyzeActions, logicalActivityId } from "../gateway/src/insights-engine";
 import { reviewPlan } from "./insight-model.js";
 import { createShowcaseStreamManager } from "../gateway/src/showcase-stream";
-import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseInput, publicActivitySnapshot, renderShowcaseCard, renderShowcasePage, renderShowcasePng, renderUnavailableShowcasePage, showcaseCategory, showcaseUrls, validShowcaseSlug, type ShowcaseProfile } from "../gateway/src/showcase-view";
+import { ShowcaseError, SHOWCASE_PAYLOAD_LIMIT, parseShowcaseCardFormat, parseShowcaseCardTheme, parseShowcaseInput, publicActivitySnapshot, renderShowcaseCard, renderShowcasePage, renderShowcasePng, renderUnavailableShowcasePage, sanitizeCardFilenamePart, showcaseCategory, showcaseUrls, validShowcaseSlug, type ShowcaseProfile } from "../gateway/src/showcase-view";
 import { normalizeProfilePhoto, normalizeSquarePng, showcasePhotoUrl } from "../gateway/src/showcase-photo";
 import { Resvg } from "@resvg/resvg-js";
 import { PRODUCTS } from "../gateway/src/public-activity";
@@ -1004,9 +1004,17 @@ async function publicShowcase(req: Request, url: URL): Promise<Response | null> 
   const activity = showcaseActivity(entry[1], entry[0]);
   if (api && !api[2]) return new Response(req.method === "HEAD" ? null : JSON.stringify(activity), { headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } });
   const card = Boolean(api?.[2]);
+  const format = card ? parseShowcaseCardFormat(url.searchParams.get("format")) : "og";
+  const theme = card ? parseShowcaseCardTheme(url.searchParams.get("theme")) : "dark";
+  if (card && (!format || !theme)) {
+    return new Response(!format ? "Unsupported card format" : "Unsupported card theme", { status: 400, headers: { ...headers, "Content-Type": "text/plain; charset=utf-8" } });
+  }
   const png = Boolean(api?.[2].endsWith("png"));
-  return new Response(req.method === "HEAD" ? null : card ? png ? await renderShowcasePng(activity, demoCardOptions(activity, url)) : renderShowcaseCard(activity, demoCardOptions(activity, url)) : renderShowcasePage(activity, url.origin).replace("</head>", '<meta name="engram-demo" content="sample-data"></head>'), {
-    headers: { ...headers, "Content-Type": card ? png ? "image/png" : "image/svg+xml; charset=utf-8" : "text/html; charset=utf-8" },
+  const cardOptions = { ...demoCardOptions(activity, url), format: format!, theme: theme! };
+  const download = card && url.searchParams.get("download") === "1";
+  const filename = download ? `edith-${sanitizeCardFilenamePart(activity.profile.slug)}-${format}-${theme}.${png ? "png" : "svg"}` : null;
+  return new Response(req.method === "HEAD" ? null : card ? png ? await renderShowcasePng(activity, cardOptions) : renderShowcaseCard(activity, cardOptions) : renderShowcasePage(activity, url.origin).replace("</head>", '<meta name="engram-demo" content="sample-data"></head>'), {
+    headers: { ...headers, "Content-Type": card ? png ? "image/png" : "image/svg+xml; charset=utf-8" : "text/html; charset=utf-8", ...(filename ? { "Content-Disposition": `attachment; filename="${filename}"` } : {}) },
   });
 }
 
