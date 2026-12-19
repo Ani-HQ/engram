@@ -5546,18 +5546,27 @@ private final class AlertHUDPanel: NSPanel {
 private struct VisualEffectBlur: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .hudWindow
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var cornerRadius: CGFloat = 20
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
         view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
         nsView.blendingMode = blendingMode
+        nsView.wantsLayer = true
+        nsView.layer?.cornerRadius = cornerRadius
+        nsView.layer?.cornerCurve = .continuous
+        nsView.layer?.masksToBounds = true
     }
 }
 
@@ -5578,7 +5587,7 @@ private final class AlertHUDController: ObservableObject {
     private var panel: AlertHUDPanel?
     private var hostingView: NSHostingView<AlertHUDStackView>?
     private var autoHideTimers: [String: Timer] = [:]
-    private let panelWidth: CGFloat = 392
+    private let panelWidth: CGFloat = 432
 
     init(
         onApprove: @escaping (ApprovalEntry, String?) -> Void,
@@ -5721,12 +5730,13 @@ private final class AlertHUDController: ObservableObject {
         host.rootView = AlertHUDStackView(hud: self)
         host.layoutSubtreeIfNeeded()
         let fitted = host.fittingSize
-        let height = max(90, min(680, fitted.height))
+        let height = max(110, min(740, fitted.height))
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Offset panel by the transparent shadow padding so the visible card stays 14pt from top-right.
         let frame = NSRect(
-            x: visible.maxX - panelWidth - 14,
-            y: visible.maxY - height - 14,
+            x: visible.maxX - panelWidth + 10,
+            y: visible.maxY - height - 4,
             width: panelWidth,
             height: height
         )
@@ -5761,7 +5771,7 @@ private struct AlertHUDStackView: View {
                     .padding(.vertical, 5)
                     .background(
                         ZStack {
-                            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+                            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 999)
                             Brand.surface.opacity(0.76)
                         }
                     )
@@ -5769,9 +5779,10 @@ private struct AlertHUDStackView: View {
                     .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
-        .frame(width: 392, alignment: .trailing)
+        .padding(.top, 10)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 28)
+        .frame(width: 432, alignment: .trailing)
         .preferredColorScheme(appearance.colorScheme)
     }
 }
@@ -5909,7 +5920,7 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 6)
                             .background(Brand.accent)
                             .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -5922,8 +5933,8 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 6)
                             .background(Brand.raised)
                             .foregroundStyle(Brand.ink)
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -5950,7 +5961,7 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 6)
                             .background(Brand.accent)
                             .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -5963,8 +5974,8 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 6)
                             .background(Brand.danger.opacity(0.12))
                             .foregroundStyle(Brand.danger)
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.danger.opacity(0.35), lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.danger.opacity(0.35), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -5978,8 +5989,8 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 6)
                             .background(Brand.raised)
                             .foregroundStyle(Brand.ink)
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -6039,18 +6050,19 @@ private struct AlertHUDCardView: View {
             }
         }
         .padding(14)
+        .frame(width: 384)
         .background(
             ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 20)
                 Brand.surface.opacity(0.76)
             }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Brand.hairline, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 10)
+        .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 7)
         .onHover { hovering in
             hud.setHovered(alertKey, hovered: hovering)
         }
