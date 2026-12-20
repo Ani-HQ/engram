@@ -11,7 +11,7 @@ import { SIGNUP_EXTENSION_URL } from "./signup-invites";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const STRIPE_VERSION = "2026-09-30.endive";
-export const CHECKOUT_OPEN_SOURCE_MESSAGE = "As Engram earns revenue, we’ll use a portion to sponsor open-source projects.";
+export const CHECKOUT_OPEN_SOURCE_MESSAGE = "As Edith earns revenue, we’ll use a portion to sponsor open-source projects.";
 const WEBHOOK_LIMIT = 512_000;
 const LIVE_STATUSES = new Set(["active", "trialing"]);
 const KNOWN_STATUSES = new Set(["active", "trialing", "past_due", "canceled", "unpaid", "incomplete", "incomplete_expired", "paused"]);

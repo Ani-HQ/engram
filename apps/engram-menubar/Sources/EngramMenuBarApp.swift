@@ -1358,10 +1358,10 @@ final class DaemonController: ObservableObject {
                         self.selectedHostPreset = h
                     }
                     if decoded.cloudSyncing {
-                        let wsName = decoded.workspace?.name ?? "Engram"
+                        let wsName = decoded.workspace?.name ?? "Edith"
                         self.lastMessage = "\(wsName) · Syncing…"
                     } else if decoded.daemon.companionLinked {
-                        let wsName = decoded.workspace?.name ?? "Engram Workspace"
+                        let wsName = decoded.workspace?.name ?? "Edith Workspace"
                         self.lastMessage = "\(wsName) · Live"
                     } else if decoded.deviceAuth?.status == "pending" {
                         self.lastMessage = "Waiting for browser approval (\(decoded.deviceAuth?.userCode ?? ""))"
@@ -2789,7 +2789,7 @@ struct MenuBarPopoverView: View {
                     Button {
                         controller.openConsole(hash: "memory")
                     } label: {
-                        Text("Open all \(reviews.count) in Engram Console →")
+                        Text("Open all \(reviews.count) in Edith Console →")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Brand.accent)
                             .frame(maxWidth: .infinity)
@@ -5119,7 +5119,7 @@ private struct RemoteAlertCard: View {
                         title: "Details",
                         action: onOpenDetails
                     )
-                    .help("Open full question details in Engram web app")
+                    .help("Open full question details in Edith web app")
                 } else {
                     Button(hasSteer ? "Approve + Note" : "Approve") {
                         onResolve("approve")

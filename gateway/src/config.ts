@@ -137,6 +137,6 @@ export const config = {
   },
   mail: {
     apiKey: secretValue(process.env.RESEND_API_KEY),
-    from: (process.env.ENGRAM_MAIL_FROM ?? "engram@updates.ani.computer").trim(),
+    from: (process.env.ENGRAM_MAIL_FROM ?? "Edith <edith@updates.ani.computer>").trim(),
   },
 };

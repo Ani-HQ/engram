@@ -67,9 +67,9 @@ export function renderOAuthAuthorizePage(parsed: OAuthAuthorizeViewParams, messa
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, noarchive">
   <title>Connect to Edith</title>
-  <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+  <link rel="icon" href="/favicon.svg?v=edith2" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="/favicon.ico?v=edith2" type="image/x-icon" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=edith2" sizes="180x180">
   <link rel="stylesheet" href="/design-system.css">
   <link rel="stylesheet" href="/oauth.css">
 </head>
@@ -162,9 +162,9 @@ export function renderOAuthConsentPage(params: OAuthConsentViewParams): Response
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, noarchive">
   <title>Approve connection — Edith</title>
-  <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+  <link rel="icon" href="/favicon.svg?v=edith2" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="/favicon.ico?v=edith2" type="image/x-icon" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=edith2" sizes="180x180">
   <link rel="stylesheet" href="/design-system.css">
   <link rel="stylesheet" href="/oauth.css">
 </head>

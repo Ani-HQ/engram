@@ -22,9 +22,11 @@ const {
 } = await import("../gateway/src/oauth");
 const {
   authorizationServerMetadata,
+  clientAllowsRedirect,
   fetchCimd,
   pkceChallenge,
   redirectAllowed,
+  redirectUriMatches,
   verifyPkce,
 } = await import("../gateway/src/oauth-as");
 const { localJwks, signJwt } = await import("../gateway/src/oauth-keys");
@@ -108,6 +110,29 @@ describe("pkce and redirects", () => {
     });
     const client = await fetchCimd("https://claude.ai/client.json", ok);
     expect(client?.redirectUris).toEqual(["https://claude.ai/api/mcp/auth_callback"]);
+  });
+
+  test("matches portless loopback redirect URIs with ephemeral ports per RFC 8252 §7.3", () => {
+    const codexClient = {
+      clientId: "https://chatgpt.com/oauth/codex/mzwCQ4HbLZFv/client.json",
+      redirectUris: [
+        "http://127.0.0.1/callback/mzwCQ4HbLZFv",
+        "http://localhost/callback/mzwCQ4HbLZFv",
+      ],
+      clientName: "Codex",
+    };
+    expect(clientAllowsRedirect(codexClient, "http://127.0.0.1:53243/callback/mzwCQ4HbLZFv")).toBe(true);
+    expect(clientAllowsRedirect(codexClient, "http://localhost:53243/callback/mzwCQ4HbLZFv")).toBe(true);
+    expect(clientAllowsRedirect(codexClient, "http://127.0.0.1/callback/mzwCQ4HbLZFv")).toBe(true);
+
+    // Reject mismatches in host, path, query, scheme, explicit port, or non-loopback ports.
+    expect(redirectUriMatches("http://127.0.0.1/callback/mzwCQ4HbLZFv", "http://localhost:53243/callback/mzwCQ4HbLZFv")).toBe(false);
+    expect(redirectUriMatches("http://127.0.0.1/callback/mzwCQ4HbLZFv", "http://127.0.0.1:53243/callback/other")).toBe(false);
+    expect(redirectUriMatches("http://127.0.0.1/callback/mzwCQ4HbLZFv", "http://127.0.0.1:53243/callback/mzwCQ4HbLZFv?x=1")).toBe(false);
+    expect(redirectUriMatches("http://127.0.0.1/callback/mzwCQ4HbLZFv", "https://127.0.0.1:53243/callback/mzwCQ4HbLZFv")).toBe(false);
+    expect(redirectUriMatches("http://127.0.0.1:41937/cb", "http://127.0.0.1:53243/cb")).toBe(false);
+    expect(redirectUriMatches("https://claude.ai/cb", "https://claude.ai:8443/cb")).toBe(false);
+    expect(redirectUriMatches("https://claude.ai/cb", "https://claude.ai/cb")).toBe(true);
   });
 });
 

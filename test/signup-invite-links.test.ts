@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type postgres from "postgres";
-import { createSignupVerification, listSignupInvites, signupInviteLink } from "../gateway/src/signup-invites";
+import { createSignupVerification, listSignupInvites, signupInviteDeliveryTarget, signupInviteLink } from "../gateway/src/signup-invites";
 import { normalizeToken } from "../gateway/src/policies";
 import { sha256 } from "../gateway/src/hash";
 
@@ -95,5 +95,29 @@ describe("recoverable invitation links", () => {
       for (const code of [alias, originalCode]) await expect(createSignupVerification("friend@example.test", "", code, "https://signup.example", store.db)).rejects.toMatchObject({ code: "invite_invalid" });
     }
     expect(store.proofs).toHaveLength(0);
+  });
+
+  test("resolves an email-bound delivery target and rejects unbound, unauthorized, or inactive invites", async () => {
+    const bound = database("friend@example.test");
+    const target = await signupInviteDeliveryTarget(actor, id, "https://signup.example/", bound.db);
+    expect(target.id).toBe(id);
+    expect(target.email).toBe("friend@example.test");
+    expect(target.accessDurationDays).toBe(60);
+    expect(typeof target.expiresAt).toBe("string");
+    expect(aliasFrom(target.inviteUrl)).toMatch(/^eg_link_v1_[a-f0-9-]{36}_[A-Za-z0-9_-]{43}$/);
+    expect(bound.calls.every(call => call.query.trim().startsWith("SELECT"))).toBe(true);
+
+    const unbound = database(null);
+    await expect(signupInviteDeliveryTarget(actor, id, "https://signup.example", unbound.db)).rejects.toMatchObject({ status: 400, code: "invite_email_required" });
+
+    for (const token of [normalizeToken({ ...actor, kind: "token" }), normalizeToken({ ...actor, role: "member" }), normalizeToken({ ...actor, orgId: 2 })]) {
+      await expect(signupInviteDeliveryTarget(token, id, "https://signup.example", bound.db)).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    }
+    for (const failure of ["expired", "revoked", "redeemed"]) {
+      bound.row.expires_at = new Date(Date.now() + (failure === "expired" ? -1 : 86_400_000));
+      bound.row.revoked_at = failure === "revoked" ? new Date() : null;
+      bound.row.redeemed_at = failure === "redeemed" ? new Date() : null;
+      await expect(signupInviteDeliveryTarget(actor, id, "https://signup.example", bound.db)).rejects.toMatchObject({ status: 409, code: "invite_unavailable" });
+    }
   });
 });

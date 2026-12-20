@@ -1,11 +1,12 @@
 import { designColor as color, designPixels as pixels, designToken as token } from "./design-tokens";
 
-export const EMAIL_TEMPLATE_IDS = ["login", "verify-signup", "team-invite", "agent-authorize", "welcome", "connect-agent", "first-memory", "second-agent"] as const;
+export const EMAIL_TEMPLATE_IDS = ["login", "verify-signup", "signup-invite", "team-invite", "agent-authorize", "welcome", "connect-agent", "first-memory", "second-agent"] as const;
 export type EmailTemplateId = typeof EMAIL_TEMPLATE_IDS[number];
 export type OnboardingEmailId = Extract<EmailTemplateId, "welcome" | "connect-agent" | "first-memory" | "second-agent">;
 type LinkInput = { url: string; orgName?: string; expiresAt?: string };
 export type EmailTemplateInput =
   | ({ template: "login" | "verify-signup" } & LinkInput)
+  | ({ template: "signup-invite"; invitedBy?: string; accessDurationDays?: number } & LinkInput)
   | ({ template: "team-invite"; orgName: string; invitedBy: string } & LinkInput)
   | ({ template: "agent-authorize"; clientName?: string; expiresInMinutes?: number } & LinkInput)
   | { template: OnboardingEmailId; appUrl: string; unsubscribeUrl: string; orgName: string };
@@ -58,6 +59,28 @@ function content(input: EmailTemplateInput): Content {
       paragraphs: ["Confirm this email address to continue to Edith. Your agents will have a shared place for useful context, decisions, and memory pages.", "You can choose a workspace name and connect your first agent after signing in."],
       cta: "Verify my email", url: link(input.url), note: input.expiresAt ? `${expiry(input.expiresAt, "")} An invitation can expire or be revoked sooner.` : "Use this link within 24 hours, or before your invitation expires if sooner. It can be used once.",
     };
+    case "signup-invite": {
+      const days = typeof input.accessDurationDays === "number" && Number.isInteger(input.accessDurationDays) && input.accessDurationDays > 0
+        ? input.accessDurationDays
+        : 60;
+      const inviter = input.invitedBy ? name(input.invitedBy, "") : "";
+      const lead = inviter
+        ? `${inviter} invited you to Edith — a shared drive for agent context, decisions, and memory pages.`
+        : "You've been invited to Edith — a shared drive for agent context, decisions, and memory pages.";
+      return {
+        subject: "You're invited to Edith early access",
+        preheader: `Claim your personal Edith workspace with ${days} days of complimentary access — no card required.`,
+        eyebrow: "EARLY ACCESS INVITATION",
+        title: "Your Edith invite is ready.",
+        paragraphs: [
+          lead,
+          `Open the link below and verify this email address to create your personal workspace with ${days} days of unlimited knowledge transfers — no card required.`,
+        ],
+        cta: "Accept invitation",
+        url: link(input.url),
+        note: expiry(input.expiresAt, "This invitation expires in 7 days and can be used once."),
+      };
+    }
     case "team-invite": return {
       subject: `You're invited to ${org} on Edith`, preheader: "Join the workspace to share useful context with the people and agents working there.", eyebrow: "WORKSPACE INVITATION", title: "A shared place to work.",
       paragraphs: [`${name(input.invitedBy, "A workspace owner")} invited you to join ${org} on Edith.`, "People authorized in this workspace can access its shared memory and activity. Accept only if you recognize the invitation."],
@@ -73,7 +96,7 @@ function content(input: EmailTemplateInput): Content {
       };
     }
     case "welcome": return {
-      subject: "Welcome to Edith. Keep the useful bits.", preheader: "Your shared drive for agent context starts with one workspace and one connected agent.", eyebrow: "WELCOME TO ENGRAM", title: "Good context deserves a home.",
+      subject: "Welcome to Edith. Keep the useful bits.", preheader: "Your shared drive for agent context starts with one workspace and one connected agent.", eyebrow: "WELCOME TO EDITH", title: "Good context deserves a home.",
       paragraphs: [`Welcome to ${org}. You've got a shared drive for agent context: a home for useful decisions, preferences, and memory pages.`, "Start with one thing you want your next task to know. A project constraint, a naming choice, or a preference you keep repeating is plenty.", "No big migration or perfect filing system to invent. Just one useful thing, saved on purpose, ready to ask for again."],
       steps: ["Connect your usual agent.", "Save one decision worth keeping.", "Recall it when you pick up the next task."],
       cta: "Open your workspace", url: link(input.appUrl), unsubscribeUrl: link(input.unsubscribeUrl), note: "Open Get started in your workspace whenever you want a hand. You can name the workspace there, too.",
@@ -113,7 +136,7 @@ export function renderEmail(input: EmailTemplateInput): RenderedEmail {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${escape(message.subject)}</title></head><body style="margin:0;padding:0;background-color:${ds.paper};color:${ds.ink};font-family:${ds.font};-webkit-text-size-adjust:100%;">
 <div style="display:none;font-size:1px;line-height:1px;color:${ds.paper};max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">${escape(message.preheader)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background-color:${ds.paper};"><tr><td align="center" style="padding:32px 12px;">
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:${ds.width}px;border-collapse:separate;"><tr><td style="padding:0 0 24px;font-family:${ds.font};font-size:26px;font-weight:700;letter-spacing:-1px;color:${ds.ink};">engram<span style="color:${ds.muted};font-family:${ds.mono};font-size:11px;font-weight:400;letter-spacing:0;">&nbsp; / &nbsp;shared context</span></td></tr>
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:${ds.width}px;border-collapse:separate;"><tr><td style="padding:0 0 24px;font-family:${ds.font};font-size:26px;font-weight:700;letter-spacing:-1px;color:${ds.ink};">edith<span style="color:${ds.muted};font-family:${ds.mono};font-size:11px;font-weight:400;letter-spacing:0;">&nbsp; / &nbsp;shared context</span></td></tr>
 <tr><td style="padding:${ds.padding}px;background-color:${ds.surface};border:1px solid ${ds.line};border-radius:${ds.radius}px;">
 <table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:separate;"><tr><td style="padding:5px 9px;background-color:${ds.accentMuted};border:1px solid ${ds.line};border-radius:${ds.controlRadius}px;font-family:${ds.mono};font-size:10px;font-weight:500;letter-spacing:1px;color:${ds.accent};">${escape(message.eyebrow)}</td></tr></table>
 <h1 style="margin:${ds.labelTitleGap}px 0 ${ds.titleBodyGap}px;font-family:${escape(ds.font)};font-size:${ds.headingSize}px;font-weight:550;letter-spacing:-.6px;line-height:1.2;color:${ds.ink};">${escape(message.title)}</h1>

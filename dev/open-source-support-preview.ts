@@ -5,9 +5,9 @@ export function openSourceSupportPreview(head = false): Response {
   const html = `<!doctype html><html lang="en" data-design-system="signal"><head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="robots" content="noindex,nofollow"><title>Open-source support · Local copy review</title>
-  <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/design-system.css">
+  <link rel="icon" href="/favicon.svg?v=edith2"><link rel="stylesheet" href="/design-system.css">
   </head><body class="ds-gallery"><div class="ds-gallery-shell">
-  <header class="ds-gallery-header"><a class="ds-gallery-brand" href="/"><img src="/brand/engram-mark.svg" width="35" height="35" alt="">engram</a><span class="ds-badge" data-tone="lilac">Local review</span></header>
+  <header class="ds-gallery-header"><a class="ds-gallery-brand" href="/"><img src="/brand/engram-mark.svg" width="35" height="35" alt="">edith</a><span class="ds-badge" data-tone="lilac">Local review</span></header>
   <main><section class="ds-gallery-section ds-stack" aria-labelledby="review-title">
   <div class="ds-heading-group"><span class="ds-eyebrow">A little back / Copy review</span><h1 id="review-title">Built with open source.<br><span class="ds-editorial">Built to give back.</span></h1><p>Proposed website, billing, and checkout copy. Nothing on this page creates a payment or changes a subscription.</p></div>
   <div class="ds-gallery-grid">

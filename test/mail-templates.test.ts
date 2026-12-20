@@ -6,6 +6,7 @@ const action = "https://engram.example/app#activity";
 const unsubscribe = "https://engram.example/email/unsubscribe?proof=example&stage=welcome";
 function sample(template: EmailTemplateId): EmailTemplateInput {
   if (template === "team-invite") return { template, url: action, orgName: "Studio", invitedBy: "owner@example.com" };
+  if (template === "signup-invite") return { template, url: action, invitedBy: "owner@example.com", accessDurationDays: 60 };
   if (["welcome", "connect-agent", "first-memory", "second-agent"].includes(template)) return { template: template as "welcome", appUrl: action, unsubscribeUrl: unsubscribe, orgName: "Studio" };
   return { template: template as "login", url: action };
 }
@@ -17,6 +18,11 @@ describe("shared email renderer", () => {
       expect(message.subject.length).toBeGreaterThan(10); expect(message.preheader.length).toBeGreaterThan(30);
       expect(message.html).toContain('lang="en"'); expect(message.html).toContain('role="presentation"'); expect(message.html).toContain("display:none");
       expect(message.text).toContain(action); expect(message.html).toContain(`href="${action}"`);
+      expect(message.html).toContain(">edith<span");
+      expect(message.subject.toLowerCase()).not.toContain("engram");
+      expect(message.preheader.toLowerCase()).not.toContain("engram");
+      expect(message.text.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
+      expect(message.html.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
       expect(message.html).not.toMatch(/<(script|svg|img|style|iframe|link)\b/i); expect(message.html).not.toMatch(/\son\w+\s*=/i); expect(message.html).not.toContain("@font-face");
       const series = ["welcome", "connect-agent", "first-memory", "second-agent"].includes(template);
       expect((message.html.match(/<a\s/g) || []).length).toBe(series ? 2 : 1);
@@ -45,7 +51,14 @@ describe("shared email renderer", () => {
 
   test("uses actual flow expiries and does not reuse the 24-hour login promise for OAuth", () => {
     expect(renderEmail(sample("login")).text).toContain("24 hours"); expect(renderEmail(sample("team-invite")).text).toContain("7 days");
+    expect(renderEmail(sample("signup-invite")).text).toContain("7 days");
     expect(renderEmail(sample("verify-signup")).text).toContain("within 24 hours, or before your invitation expires if sooner");
+    const invited = renderEmail({ template: "signup-invite", url: action, invitedBy: '<img src=x> "Ani"', accessDurationDays: 60, expiresAt: "2026-10-31T09:30:00Z" });
+    expect(invited.html).toContain("&lt;img src=x&gt; &quot;Ani&quot;");
+    expect(invited.html).not.toMatch(/<img/);
+    expect(invited.text).toContain("60 days");
+    expect(invited.text).toMatch(/31 Oct 2026.*09:30 UTC/);
+    expect(renderEmail({ template: "signup-invite", url: action }).text).toContain("You've been invited to Edith");
     const oauth = renderEmail({ template: "agent-authorize", url: action, expiresInMinutes: 15 });
     expect(oauth.text).toContain("15 minutes"); expect(oauth.text).not.toContain("24 hours"); expect(oauth.text).toContain("can complete the agent authorization request");
     const dated = renderEmail({ template: "login", url: action, expiresAt: "2026-10-25T09:30:00Z" });

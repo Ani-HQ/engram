@@ -25,7 +25,7 @@ const address = (value: unknown): value is string => singleLine(value) && /^[^\s
 const reservedHeaders = new Set(["from", "to", "cc", "bcc", "subject", "content-type", "mime-version", "reply-to", "sender", "return-path", "authorization", "cookie"]);
 
 export function mailFrom(env: NodeJS.ProcessEnv = process.env): string {
-  return (env.ENGRAM_MAIL_FROM ?? "engram@updates.ani.computer").trim();
+  return (env.ENGRAM_MAIL_FROM ?? "Edith <edith@updates.ani.computer>").trim();
 }
 
 export function mailConfigured(env: NodeJS.ProcessEnv = process.env): boolean {

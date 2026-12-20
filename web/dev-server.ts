@@ -228,7 +228,8 @@ export async function devFetch(req: Request): Promise<Response> {
 async function handleApi(req: Request, url: URL): Promise<Response> {
   const route = `${req.method} ${url.pathname}`;
   const signupLink = url.pathname.match(/^\/api\/admin\/signup-invites\/([^/]+)\/link$/);
-  const signupLinkHeaders = signupLink ? { "Cache-Control": "no-store" } : {};
+  const signupSend = url.pathname.match(/^\/api\/admin\/signup-invites\/([^/]+)\/send$/);
+  const signupLinkHeaders = signupLink || signupSend ? { "Cache-Control": "no-store" } : {};
   if (route === "GET /api/plans") return json({ mode: demoSelfHosted ? "self-hosted" : "hosted", trialDays: 14, currency: "usd", checkoutAvailable: false, plans: PLANS, addons: { jev: demoJevPricing }, demo: true });
   if (route === "GET /api/signup-policy") return json({ mode: demoSelfHosted ? "open" : "invite-only", complimentary: true, verificationRequired: true, inviteCodeRequired: !demoSelfHosted, tokenSignInAllowed: demoSelfHosted, demo: true });
   if (route === "POST /api/device/start") {
@@ -532,14 +533,33 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       }
       return json({ inviteUrl: `${url.origin}/app#invite=${encodeURIComponent(alias)}` }, 200, signupLinkHeaders);
     }
+    if (req.method === "POST" && signupSend) {
+      if (req.headers.get("x-engram-console") !== "1") return json({ error: "Use the signed-in console to send an invitation email.", code: "forbidden" }, 403, signupLinkHeaders);
+      if (!expectedWorkspace) return json({ error: "Select a workspace and try again." }, 400, signupLinkHeaders);
+      let id;
+      try { id = decodeURIComponent(signupSend[1]); } catch { return json({ error: "Invitation not found." }, 404, signupLinkHeaders); }
+      if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) return json({ error: "Invitation not found." }, 404, signupLinkHeaders);
+      const body = await bodyObject(req);
+      if (!body || Object.keys(body).length) return json({ error: "Sending does not accept invitation or account overrides." }, 400, signupLinkHeaders);
+      const invite = signupInvitations.get(id);
+      if (!invite) return json({ error: "Invitation not found." }, 404, signupLinkHeaders);
+      if (!invite.email) return json({ error: "Only email-bound invitations can be sent by email.", code: "invite_email_required" }, 400, signupLinkHeaders);
+      if (invite.revokedAt || invite.redeemedAt || Date.parse(invite.expiresAt) <= Date.now()) return json({ error: "This invitation is no longer available to share.", code: "invite_unavailable" }, 409, signupLinkHeaders);
+      return json({ sent: false, demo: true, email: invite.email }, 200, signupLinkHeaders);
+    }
     if (route === "GET /api/admin/signup-invites") return json({ invites: [...signupInvitations.values()].reverse().slice(0, 100), more: signupInvitations.size > 100 });
     if (route === "POST /api/admin/signup-invites") {
       const body = await bodyObject(req);
-      if (!body || Object.keys(body).some(key => key !== "email") || (body.email !== undefined && (typeof body.email !== "string" || !body.email.includes("@")))) return json({ error: "Use an optional email address or leave it blank." }, 400);
+      if (!body || Object.keys(body).some(key => key !== "email" && key !== "sendEmail") || (body.email !== undefined && (typeof body.email !== "string" || !body.email.includes("@")))) return json({ error: "Use an optional email address or leave it blank." }, 400);
+      if (body.sendEmail !== undefined && typeof body.sendEmail !== "boolean") return json({ error: "sendEmail must be true or false." }, 400);
+      const emailAddress = body.email?.trim().toLowerCase() || null;
+      if (body.sendEmail === true && !emailAddress) return json({ error: "Enter an email address to send the invitation by email." }, 400);
       const id = crypto.randomUUID(), inviteCode = `demo_signup_${crypto.randomUUID()}`;
-      const invite = { id, email: body.email?.trim().toLowerCase() || null, emailBound: Boolean(body.email?.trim()), createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(), revokedAt: null, redeemedAt: null, redeemedOrgId: null, accessExpiresAt: null, accessDurationDays: 60, extensionUrl: "https://x.com/anirudh_twt", complimentaryAppliedAt: null, complimentaryRevokedAt: null };
+      const invite = { id, email: emailAddress, emailBound: Boolean(emailAddress), createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(), revokedAt: null, redeemedAt: null, redeemedOrgId: null, accessExpiresAt: null, accessDurationDays: 60, extensionUrl: "https://x.com/anirudh_twt", complimentaryAppliedAt: null, complimentaryRevokedAt: null };
       signupInvitations.set(id, invite); signupCodes.set(inviteCode, id);
-      return json({ invite, inviteCode, inviteUrl: `${url.origin}/app#invite=${encodeURIComponent(inviteCode)}` }, 201);
+      const inviteUrl = `${url.origin}/app#invite=${encodeURIComponent(inviteCode)}`;
+      if (body.sendEmail === true) return json({ invite, inviteCode, inviteUrl, emailDelivery: "demo" }, 201);
+      return json({ invite, inviteCode, inviteUrl }, 201);
     }
     const revoke = url.pathname.match(/^\/api\/admin\/signup-invites\/([^/]+)\/revoke$/);
     if (req.method === "POST" && revoke) {

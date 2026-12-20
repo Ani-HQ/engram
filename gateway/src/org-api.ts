@@ -63,7 +63,7 @@ import { handleJevApi } from "./jev";
 import { handleDeviceConsoleApi, isDeviceConsolePath } from "./device-auth";
 import { getWorkspaceAccessSummary } from "./billing";
 import { oauthEnabled } from "./oauth";
-import { canManageSignupInvites, createSignupVerification, issueSignupInvite, listSignupInvites, revokeSignupInvite, signupInviteLink, SignupInviteError } from "./signup-invites";
+import { canManageSignupInvites, createSignupVerification, issueSignupInvite, listSignupInvites, revokeSignupInvite, signupInviteDeliveryTarget, signupInviteLink, SignupInviteError } from "./signup-invites";
 import { triggerProvisioning } from "./provisioning-trigger";
 import { handleContextSharingApi } from "./context-sharing";
 import { describeShareMatch } from "./share-rule-expiry";
@@ -322,14 +322,56 @@ async function handleSignupInviteAdmin(req: Request, url: URL, token: TokenRecor
       if (!body || Object.keys(body).length) return json({ error: "Link copying does not accept invitation or account overrides." }, 400);
       return json(await signupInviteLink(token, link[1], publicUrlFrom(req)));
     }
+    const send = url.pathname.match(/^\/api\/admin\/signup-invites\/([^/]+)\/send$/);
+    if (send) {
+      if (req.method !== "POST") return json({ error: "method not allowed" }, 405, { Allow: "POST" });
+      if (req.headers.get("x-engram-console") !== "1") return json({ error: "forbidden" }, 403);
+      const pin = req.headers.get("x-engram-workspace");
+      if (!pin) return json({ error: "Select a workspace and try again." }, 400);
+      if (pin !== String(token.orgId)) return json({ error: "The selected workspace changed. Please try again." }, 409);
+      if (!await canManageSignupInvites(token)) throw new SignupInviteError("Only the signup operator can manage invitation codes.", 403, "forbidden");
+      const body = await jsonObject(req);
+      if (!body || Object.keys(body).length) return json({ error: "Sending does not accept invitation or account overrides." }, 400);
+      const target = await signupInviteDeliveryTarget(token, send[1], publicUrlFrom(req));
+      const delivery = await sendMail({
+        to: target.email,
+        ...renderEmail({
+          template: "signup-invite",
+          url: target.inviteUrl,
+          expiresAt: target.expiresAt ?? undefined,
+          invitedBy: token.email ?? undefined,
+          accessDurationDays: target.accessDurationDays,
+        }),
+      });
+      if (delivery === "sent") return json({ sent: true, email: target.email }, 200);
+      if (delivery === "skipped") return json({ error: "Email delivery is not configured on this server. Copy the invite link instead.", code: "mail_unavailable" }, 503);
+      return json({ error: "The invite email could not be sent right now. Try again or copy the link instead.", code: "mail_failed" }, 502);
+    }
     if (req.method === "GET" && url.pathname === "/api/admin/signup-invites") return Response.json(await listSignupInvites(token));
     const body = await jsonObject(req);
     if (!body) return Response.json({ error: "Provide a JSON object." }, { status: 400 });
     if (req.method === "POST" && url.pathname === "/api/admin/signup-invites") {
-      if (Object.keys(body).some(key => !["email", "expiresAt"].includes(key))) return Response.json({ error: "Only email and invitation expiry may be supplied." }, { status: 400 });
+      if (Object.keys(body).some(key => !["email", "expiresAt", "sendEmail"].includes(key))) return Response.json({ error: "Only email, invitation expiry, and sendEmail may be supplied." }, { status: 400 });
       if (body.email !== undefined && body.email !== null && typeof body.email !== "string") return Response.json({ error: "Provide an email or leave it blank for a single-use invitation link." }, { status: 400 });
-      const result = await issueSignupInvite(token, text(body, "email"), body.expiresAt);
-      return Response.json({ ...result, inviteUrl: `${publicUrlFrom(req).replace(/\/$/, "")}/app#invite=${result.inviteCode}` }, { status: 201 });
+      if (body.sendEmail !== undefined && typeof body.sendEmail !== "boolean") return Response.json({ error: "sendEmail must be true or false." }, { status: 400 });
+      const emailAddress = text(body, "email");
+      if (body.sendEmail === true && !emailAddress) return Response.json({ error: "Enter an email address to send the invitation by email." }, { status: 400 });
+      const result = await issueSignupInvite(token, emailAddress, body.expiresAt);
+      const inviteUrl = `${publicUrlFrom(req).replace(/\/$/, "")}/app#invite=${result.inviteCode}`;
+      if (body.sendEmail === true && result.invite.email) {
+        const delivery = await sendMail({
+          to: result.invite.email,
+          ...renderEmail({
+            template: "signup-invite",
+            url: inviteUrl,
+            expiresAt: result.invite.expiresAt ?? undefined,
+            invitedBy: token.email ?? undefined,
+            accessDurationDays: result.invite.accessDurationDays ?? undefined,
+          }),
+        });
+        return json({ ...result, inviteUrl, emailDelivery: delivery }, 201);
+      }
+      return Response.json({ ...result, inviteUrl }, { status: 201 });
     }
     const revoke = url.pathname.match(/^\/api\/admin\/signup-invites\/([a-f0-9-]+)\/revoke$/);
     if (req.method === "POST" && revoke) {

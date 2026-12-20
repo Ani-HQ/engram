@@ -370,7 +370,7 @@ export async function createInvite(
   const normalized = normalizeEmail(email);
   if (!normalized) throw new Error("email required");
   if (role === "agent") throw new Error("invite a person, not an agent");
-  if (config.signupMode === "invite-only" && !await findMemberByEmail(normalized)) throw new InviteError(`${normalized} doesn't have an engram account yet. During the closed beta, new people need an early access invitation before they can join a workspace.`, "signup_invite_required");
+  if (config.signupMode === "invite-only" && !await findMemberByEmail(normalized)) throw new InviteError(`${normalized} doesn't have an Edith account yet. During the closed beta, new people need an early access invitation before they can join a workspace.`, "signup_invite_required");
   const org = await getOrg(orgId);
   if (org?.kind === "personal") throw new InviteError("A personal workspace has one owner. Create a team workspace to invite people.", "personal_workspace");
   const raw = `inv_${randomBytes(24).toString("base64url")}`;

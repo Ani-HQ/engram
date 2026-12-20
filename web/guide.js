@@ -371,7 +371,7 @@ for (const btn of document.querySelectorAll('[data-quick-copy]')) {
     const title = el('span', 'ds-stage-title');
 
     if (currentPath === 'mac') {
-      title.append(lucideSpan('plug-zap'), 'Engram.app · macOS Menu Bar Companion');
+      title.append(lucideSpan('plug-zap'), 'Edith · macOS Menu Bar Companion');
       const barActions = el('div', 'ds-stage-actions');
       const flowToggle = el(
         'button',

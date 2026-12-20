@@ -98,8 +98,7 @@ export async function listSignupInvites(token: TokenRecord, db: postgres.Sql = s
   });
 }
 
-/** Obtain a capability for the same unused invitation without recovering or replacing its code. */
-export async function signupInviteLink(token: TokenRecord, id: string, publicUrl: string, db: postgres.Sql = sql) {
+async function resolveAvailableInvite(token: TokenRecord, id: string, publicUrl: string, db: postgres.Sql = sql) {
   return db.begin(async tx => {
     await requireOperator(token, tx as unknown as postgres.Sql);
     if (!INVITE_ID.test(id)) throw new SignupInviteError("Invitation not found.", 404);
@@ -115,8 +114,33 @@ export async function signupInviteLink(token: TokenRecord, id: string, publicUrl
     const row = rows[0];
     if (row.link_available !== true) throw new SignupInviteError("This invitation is no longer available to share.", 409, "invite_unavailable");
     const alias = `eg_link_v1_${id}_${linkSignature(row).toString("base64url")}`;
-    return { inviteUrl: `${publicUrl.replace(/\/$/, "")}/app#invite=${alias}` };
+    return {
+      id: String(row.id),
+      email: row.email == null ? null : String(row.email),
+      inviteUrl: `${publicUrl.replace(/\/$/, "")}/app#invite=${alias}`,
+      expiresAt: iso(row.expires_at),
+      accessDurationDays: row.access_duration_days == null ? SIGNUP_ACCESS_DAYS : Number(row.access_duration_days),
+    };
   });
+}
+
+/** Obtain a capability for the same unused invitation without recovering or replacing its code. */
+export async function signupInviteLink(token: TokenRecord, id: string, publicUrl: string, db: postgres.Sql = sql) {
+  const target = await resolveAvailableInvite(token, id, publicUrl, db);
+  return { inviteUrl: target.inviteUrl };
+}
+
+/** Resolve an unused email-bound invitation and its signed alias link for outbound email delivery. */
+export async function signupInviteDeliveryTarget(token: TokenRecord, id: string, publicUrl: string, db: postgres.Sql = sql) {
+  const target = await resolveAvailableInvite(token, id, publicUrl, db);
+  if (!target.email) throw new SignupInviteError("Only email-bound invitations can be sent by email.", 400, "invite_email_required");
+  return {
+    id: target.id,
+    email: target.email,
+    inviteUrl: target.inviteUrl,
+    expiresAt: target.expiresAt,
+    accessDurationDays: target.accessDurationDays,
+  };
 }
 
 export async function revokeSignupInvite(token: TokenRecord, id: string, db: postgres.Sql = sql) {

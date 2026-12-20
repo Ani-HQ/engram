@@ -43,7 +43,7 @@ describe('local-only email review surface', () => {
       const csp = response.headers.get('content-security-policy')!;
       for (const rule of ["default-src 'none'", "script-src 'none'", "connect-src 'none'", "form-action 'none'", 'sandbox']) expect(csp).toContain(rule);
       const html = await response.text();
-      expect(html.toLowerCase()).toContain('engram'); expect(html).not.toContain('evil.invalid');
+      expect(html.toLowerCase()).toContain('edith'); expect(html).not.toContain('evil.invalid');
       expect(html).not.toMatch(/<script|<form|<iframe/i);
       expect(html).toContain('http://localhost:8099/__mail-preview/action');
       expect(await (await request(`/__mail-preview/message/${id}`, 'HEAD'))!.text()).toBe('');

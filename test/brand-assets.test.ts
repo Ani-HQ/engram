@@ -62,12 +62,12 @@ describe("client-facing brand assets", () => {
   });
 
   test("public pages and the app manifest reference only local branded icons", () => {
-    for (const page of ["index.html", "pricing.html", "privacy.html", "self-host.html"]) {
+    for (const page of ["index.html", "home.html", "guide.html", "pricing.html", "how-it-works.html", "privacy.html", "self-host.html", "support.html", "changelog.html", "not-found.html"]) {
       const html = read(page).toString();
-      expect(html).toContain('href="/favicon.ico"');
-      expect(html).toContain('href="/favicon.svg"');
-      expect(html).toContain('href="/apple-touch-icon.png"');
-      expect(html).toContain('href="/site.webmanifest"');
+      expect(html).toContain('href="/favicon.svg?v=edith2"');
+      expect(html).toContain('href="/favicon.ico?v=edith2"');
+      expect(html).toContain('href="/apple-touch-icon.png?v=edith2"');
+      expect(html).toContain('href="/site.webmanifest?v=edith2"');
     }
     const manifest = JSON.parse(read("site.webmanifest").toString());
     expect(manifest.name).toBe("Edith");

@@ -84,6 +84,32 @@ export function redirectAllowed(uri: string): boolean {
   return url.protocol === "https:" && REDIRECT_HOSTS.has(url.hostname);
 }
 
+/**
+ * Matches a requested redirect URI against a registered redirect URI.
+ * Per RFC 8252 §7.3, portless loopback registrations (127.0.0.1 or localhost)
+ * match any ephemeral port with the exact same scheme, host, path, and query.
+ */
+export function redirectUriMatches(registered: string, requested: string): boolean {
+  if (registered === requested) return true;
+  let reg: URL;
+  let req: URL;
+  try {
+    reg = new URL(registered);
+    req = new URL(requested);
+  } catch {
+    return false;
+  }
+  if (reg.username || reg.password || reg.hash || req.username || req.password || req.hash) return false;
+  if (reg.protocol !== req.protocol || (reg.protocol !== "http:" && reg.protocol !== "https:")) return false;
+  if (reg.hostname !== req.hostname || (reg.hostname !== "127.0.0.1" && reg.hostname !== "localhost")) return false;
+  if (reg.port !== "") return false;
+  return reg.pathname === req.pathname && reg.search === req.search;
+}
+
+export function clientAllowsRedirect(client: ResolvedOAuthClient, redirectUri: string): boolean {
+  return client.redirectUris.some(uri => redirectUriMatches(uri, redirectUri));
+}
+
 export function authorizationServerMetadata(host: string) {
   const branding = connectorBranding(host);
   const issuer = oauthIssuer(host);
@@ -185,12 +211,12 @@ async function authorize(req: Request, url: URL): Promise<Response> {
   }
   parsed.profile = resourceProfile.profile;
   const client = await resolveClient(parsed.clientId);
-  if (!client || !client.redirectUris.includes(parsed.redirectUri)) {
+  if (!client || !clientAllowsRedirect(client, parsed.redirectUri)) {
     return new Response("Unknown client or redirect.", { status: 400 });
   }
   if (req.method === "POST") {
     const email = normalizeEmail(text(params.email) ?? "");
-    if (!email) return authorizePage(parsed, "Enter the email on your engram org.");
+    if (!email) return authorizePage(parsed, "Enter the email on your Edith workspace.");
     return sendAuthorizeLink(req, parsed, email);
   }
   const session = await connectorSession(req);
@@ -259,7 +285,7 @@ async function continueAuthorize(req: Request, url: URL): Promise<Response> {
     email: accepted.member.email,
   });
   const client = await resolveClient(parsed.clientId);
-  if (!client || !client.redirectUris.includes(parsed.redirectUri)) {
+  if (!client || !clientAllowsRedirect(client, parsed.redirectUri)) {
     return new Response("Unknown client or redirect.", { status: 400 });
   }
   const consentPage = await beginConsent(req, parsed, client, {

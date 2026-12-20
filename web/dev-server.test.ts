@@ -210,6 +210,38 @@ describe("local activity demo", () => {
     const revoked = await copy(); expect(revoked.status).toBe(409); expect((await revoked.json()).code).toBe("invite_unavailable");
     for (const inviteCode of [alias, issued.inviteCode]) expect((await request("/api/orgs", { method: "POST", body: JSON.stringify({ email: "revoked-copy@example.com", inviteCode }) })).status).toBe(400);
   });
+  test("simulates emailing bound signup invitations with full console guards and rejects invalid sendEmail options", async () => {
+    const headers = { "X-Engram-Console": "1", "X-Engram-Workspace": "1" };
+    expect((await request("/api/admin/signup-invites", { method: "POST", headers, body: JSON.stringify({ sendEmail: true }) })).status).toBe(400);
+    expect((await request("/api/admin/signup-invites", { method: "POST", headers, body: JSON.stringify({ email: "mail-demo@example.com", sendEmail: "yes" }) })).status).toBe(400);
+    const created = await request("/api/admin/signup-invites", { method: "POST", headers, body: JSON.stringify({ email: "mail-demo@example.com", sendEmail: true }) });
+    expect(created.status).toBe(201);
+    const issued = await created.json();
+    expect(issued.emailDelivery).toBe("demo");
+    const unbound = await (await request("/api/admin/signup-invites", { method: "POST", headers, body: "{}" })).json();
+    const boundPath = `/api/admin/signup-invites/${issued.invite.id}/send`;
+    const unboundPath = `/api/admin/signup-invites/${unbound.invite.id}/send`;
+    const send = (path: string, changes: RequestInit = {}) => request(path, { method: "POST", headers, body: "{}", ...changes });
+    for (const [path, changes, status] of [
+      [boundPath, { headers: { "X-Engram-Workspace": "1" } }, 403],
+      [boundPath, { headers: { "X-Engram-Console": "1" } }, 400],
+      [boundPath, { headers: { ...headers, "X-Engram-Workspace": "2" } }, 409],
+      [boundPath, { body: JSON.stringify({ email: "override@example.com" }) }, 400],
+      [unboundPath, {}, 400],
+    ] as [string, RequestInit, number][]) {
+      const response = await send(path, changes);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    const ok = await send(boundPath);
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(await ok.json()).toEqual({ sent: false, demo: true, email: "mail-demo@example.com" });
+    await request(`/api/admin/signup-invites/${issued.invite.id}/revoke`, { method: "POST", body: "{}" });
+    const inactive = await send(boundPath);
+    expect(inactive.status).toBe(409);
+    expect((await inactive.json()).code).toBe("invite_unavailable");
+  });
   test("exposes simulated getting started evidence with workspace scoping", async () => {
     const response = await request("/api/onboarding", { headers: { "X-Engram-Workspace": "1" } });
     const data = await response.json();

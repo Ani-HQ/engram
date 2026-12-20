@@ -69,6 +69,16 @@ describe("private workspace API requests", () => {
     expect(calls[0].options.credentials).toBe("same-origin");
     expect(calls[0].url).not.toContain("example-private-alias");
   });
+  test("emails an existing signup invitation with a scoped uncached console POST", async () => {
+    globalThis.fetch = (async (url: any, options: RequestInit) => { calls.push({ url: String(url), options }); return Response.json({ sent: true, email: "friend@example.com" }); }) as typeof fetch;
+    expect(await workspaceApi(7).sendSignupInvite("invite/opaque")).toEqual({ sent: true, email: "friend@example.com" });
+    expect(calls[0].url).toBe("/api/admin/signup-invites/invite%2Fopaque/send");
+    expect(calls[0].options.method).toBe("POST"); expect(calls[0].options.cache).toBe("no-store");
+    expect(JSON.parse(String(calls[0].options.body))).toEqual({});
+    expect(new Headers(calls[0].options.headers).get("X-Engram-Workspace")).toBe("7");
+    expect(new Headers(calls[0].options.headers).get("X-Engram-Console")).toBe("1");
+    expect(calls[0].options.credentials).toBe("same-origin");
+  });
   test("reads getting started evidence with the originating workspace and no mutation", async () => {
     await workspaceApi(7).onboarding();
     expect(calls[0].url).toBe("/api/onboarding");

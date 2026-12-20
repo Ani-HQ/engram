@@ -15,9 +15,9 @@ const { renderEmail } = await import("../gateway/src/mail-templates");
 
 describe("mail config", () => {
   test("defaults to the updates.ani.computer from-address", () => {
-    expect(mailFrom({})).toBe("engram@updates.ani.computer");
+    expect(mailFrom({})).toBe("Edith <edith@updates.ani.computer>");
     expect(mailConfigured({})).toBe(false);
-    expect(mailConfigured({ RESEND_API_KEY: "re_test", ENGRAM_MAIL_FROM: "engram@updates.ani.computer" })).toBe(true);
+    expect(mailConfigured({ RESEND_API_KEY: "re_test", ENGRAM_MAIL_FROM: "Edith <edith@updates.ani.computer>" })).toBe(true);
     expect(mailConfigured({ RESEND_API_KEY: "unset" })).toBe(false);
   });
 });
@@ -79,7 +79,7 @@ describe("sendMail", () => {
     let called = 0;
     const delivery = await sendMail(
       { to: "ada@example.com", subject: "x", text: "y" },
-      { apiKey: "", from: "engram@updates.ani.computer", fetchImpl: (async () => {
+      { apiKey: "", from: "Edith <edith@updates.ani.computer>", fetchImpl: (async () => {
         called += 1;
         return new Response("ok", { status: 200 });
       }) as typeof fetch },
@@ -91,10 +91,10 @@ describe("sendMail", () => {
   test("posts to Resend and reports sent", async () => {
     let body = "";
     const delivery = await sendMail(
-      { to: "ada@example.com", subject: "Your engram login link", text: "link" },
+      { to: "ada@example.com", subject: "Your Edith login link", text: "link" },
       {
         apiKey: "re_test",
-        from: "engram@updates.ani.computer",
+        from: "Edith <edith@updates.ani.computer>",
         fetchImpl: (async (_url, init) => {
           body = String(init?.body ?? "");
           return new Response("{}", { status: 200 });
@@ -102,7 +102,7 @@ describe("sendMail", () => {
       },
     );
     expect(delivery).toBe("sent");
-    expect(body).toContain("engram@updates.ani.computer");
+    expect(body).toContain("Edith <edith@updates.ani.computer>");
     expect(body).toContain("ada@example.com");
   });
 
@@ -111,7 +111,7 @@ describe("sendMail", () => {
       { to: "ada@example.com", subject: "x", text: "y" },
       {
         apiKey: "re_test",
-        from: "engram@updates.ani.computer",
+        from: "Edith <edith@updates.ani.computer>",
         fetchImpl: (async () => new Response("no", { status: 401 })) as typeof fetch,
       },
     );
@@ -121,7 +121,7 @@ describe("sendMail", () => {
   test("sends HTML, reply-to, and unsubscribe headers while keeping idempotency in the HTTP envelope", async () => {
     let payload: any, options: RequestInit | undefined;
     const delivery = await sendMail({ to: "ada@example.com", subject: "Welcome", text: "Plain text", html: "<p>Welcome</p>", replyTo: "support@example.com", headers: { "List-Unsubscribe": "<https://engram.example/unsubscribe>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" }, idempotencyKey: "engram-welcome:42" }, {
-      apiKey: "re_test", from: "Engram <engram@example.com>", fetchImpl: (async (_url, init) => { options = init; payload = JSON.parse(String(init?.body)); return new Response("{}", { status: 200 }); }) as typeof fetch,
+      apiKey: "re_test", from: "Edith <edith@example.com>", fetchImpl: (async (_url, init) => { options = init; payload = JSON.parse(String(init?.body)); return new Response("{}", { status: 200 }); }) as typeof fetch,
     });
     expect(delivery).toBe("sent"); expect(payload).toMatchObject({ html: "<p>Welcome</p>", text: "Plain text", reply_to: "support@example.com", headers: { "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
     expect(payload).not.toHaveProperty("idempotencyKey"); expect(new Headers(options?.headers).get("Idempotency-Key")).toBe("engram-welcome:42"); expect(options?.signal).toBeInstanceOf(AbortSignal); expect(options?.redirect).toBe("error");

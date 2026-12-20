@@ -6,7 +6,7 @@ import { planCards } from "./account.js";
 
 class Element {
   tag: string; attrs: Record<string, string> = {}; children: Element[] = []; events: Record<string, Function> = {}; dataset: Record<string, string> = {};
-  value = ""; type = ""; disabled = false; open = false; text = "";
+  value = ""; type = ""; disabled = false; checked = false; open = false; text = "";
   constructor(tag: string, text = "") { this.tag = tag; this.text = text; }
   setAttribute(key: string, value: string) { this.attrs[key] = value; if (key === "type") this.type = value; if (key === "disabled") this.disabled = true; }
   removeAttribute(key: string) { delete this.attrs[key]; }
@@ -327,6 +327,100 @@ describe("operator early access invitations", () => {
     expect(signupInviteStatus({ ...invite, expiresAt: "2020-01-01" })).toBe("Code expired");
     expect(signupInviteStatus({ ...invite, redeemedAt: "2026-10-24" })).toBe("Activating free access");
     expect(signupInviteStatus({ ...redeemed, complimentaryErrorCode: "authority_conflict" })).toBe("Access needs attention");
+  });
+
+  test("email toggle stays disabled without an address and enables on input, resetting when cleared", async () => {
+    const panel = signupAdminPanel({ session: operator, api: { signupInvites: async () => ({ invites: [], more: false }) } })!;
+    const view = panel.element as Element; view.open = true; await view.fire("toggle");
+    const emailInput = input(view, "email"), toggle = input(view, "checkbox");
+    expect(toggle.disabled).toBe(true); expect(toggle.checked).toBe(false);
+    expect(button(view, "Create invite link")).toBeDefined();
+    emailInput.value = "friend@example.com"; await emailInput.fire("input");
+    expect(toggle.disabled).toBe(false);
+    toggle.checked = true; await toggle.fire("change");
+    expect(button(view, "Create and email invite")).toBeDefined();
+    emailInput.value = "   "; await emailInput.fire("input");
+    expect(toggle.disabled).toBe(true); expect(toggle.checked).toBe(false);
+    expect(button(view, "Create invite link")).toBeDefined();
+    panel.dispose();
+  });
+
+  test("creating with send toggle sends sendEmail true and reports sent, failed, and demo outcomes accurately", async () => {
+    for (const [delivery, expectedText, showSendNow] of [
+      ["sent", "Invite emailed to friend@example.com", false],
+      ["failed", "email could not be sent right now", true],
+      ["demo", "Preview mode: invite created for friend@example.com", true],
+    ] as const) {
+      const payloads: any[] = [];
+      const inviteUrl = "https://engram.example/app#invite=eg_inv_email_test";
+      const panel = signupAdminPanel({
+        session: operator,
+        api: {
+          signupInvites: async () => ({ invites: [], more: false }),
+          issueSignupInvite: async (payload: any) => { payloads.push(payload); return { invite, inviteCode: "eg_inv_email_test", inviteUrl, emailDelivery: delivery }; },
+          sendSignupInvite: async () => ({ sent: true, email: invite.email }),
+        },
+        copy: async () => {},
+      })!;
+      const view = panel.element as Element; view.open = true; await view.fire("toggle");
+      const emailInput = input(view, "email"), toggle = input(view, "checkbox");
+      emailInput.value = "friend@example.com"; await emailInput.fire("input");
+      toggle.checked = true; await toggle.fire("change");
+      await submit(view).fire("submit");
+      expect(payloads).toEqual([{ email: "friend@example.com", sendEmail: true }]);
+      expect(view.textContent).toContain(expectedText);
+      expect(view.textContent).not.toContain("eg_inv_email_test");
+      expect(emailInput.value).toBe(""); expect(toggle.checked).toBe(false); expect(toggle.disabled).toBe(true);
+      const region = find(view, item => item.attrs.class === "signup-issued");
+      const sendButtonsInRegion = all(region).filter(item => item.tag === "button" && item.textContent === "Send email");
+      expect(sendButtonsInRegion.length).toBe(showSendNow ? 1 : 0);
+      panel.dispose();
+    }
+  });
+
+  test("row Send email renders only for email-bound rows, respects usability, prevents duplicates, and handles errors and dispose", async () => {
+    const unbound = { ...invite, id: "unbound", email: null, emailBound: false };
+    const variants = [invite, unbound, { ...invite, id: "expired", expiresAt: "2020-01-01" }, { ...invite, id: "redeemed", redeemedAt: "2026-10-24" }, { ...invite, id: "revoked", revokedAt: "2026-10-24" }];
+    let sends = 0, shouldFail = true;
+    const panel = signupAdminPanel({
+      session: operator,
+      api: {
+        signupInvites: async () => ({ invites: variants }),
+        sendSignupInvite: async () => { sends++; if (shouldFail) throw new Error("Mail down"); return { sent: true, email: invite.email }; },
+      },
+    })!;
+    const view = panel.element as Element; view.open = true; await view.fire("toggle");
+    const sendButtons = all(view).filter(item => item.tag === "button" && item.textContent === "Send email");
+    expect(sendButtons).toHaveLength(4);
+    expect(sendButtons.map(item => item.disabled)).toEqual([false, true, true, true]);
+    for (const item of sendButtons) await item.fire("click");
+    expect(sends).toBe(1);
+    expect(view.textContent).toContain("Mail down");
+    expect(sendButtons[0].disabled).toBe(false);
+    shouldFail = false;
+    await sendButtons[0].fire("click");
+    expect(sends).toBe(2);
+    expect(view.textContent).toContain("Invite link emailed to friend@example.com.");
+    panel.dispose();
+
+    // Duplicate & late-response guard after close/dispose.
+    for (const dispose of [false, true]) {
+      let finish: (value: any) => void = () => {}, calls = 0;
+      const guarded = signupAdminPanel({
+        session: operator,
+        api: {
+          signupInvites: async () => ({ invites: [invite] }),
+          sendSignupInvite: () => { calls++; return new Promise(resolve => { finish = resolve; }); },
+        },
+      })!;
+      const gView = guarded.element as Element; gView.open = true; await gView.fire("toggle");
+      const control = button(gView, "Send email"), pending = control.fire("click"); await control.fire("click");
+      expect(calls).toBe(1); expect(control.disabled).toBe(true);
+      if (dispose) guarded.dispose(); else { gView.open = false; await gView.fire("toggle"); gView.open = true; await gView.fire("toggle"); }
+      finish({ sent: true, email: invite.email }); await pending;
+      expect(gView.textContent).not.toContain("Invite link emailed to friend@example.com.");
+      expect(control.disabled).toBe(false);
+    }
   });
 });
 

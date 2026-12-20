@@ -26,7 +26,7 @@ export function mailPreferencePage(state: MailPreferenceState): string {
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
 <title>${confirmation ? 'Email preferences' : state === 'unsubscribed' ? 'Email preference saved' : 'Email link unavailable'} · Edith</title>
-<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/design-system.css">
+<link rel="icon" href="/favicon.svg?v=edith2" type="image/svg+xml" sizes="any"><link rel="icon" href="/favicon.ico?v=edith2" type="image/x-icon" sizes="16x16 32x32 48x48"><link rel="apple-touch-icon" href="/apple-touch-icon.png?v=edith2" sizes="180x180"><link rel="stylesheet" href="/design-system.css">
 </head><body class="ds-mail-preference"><div class="ds-mail-preference-shell">
 <header class="ds-mail-preference-header"><a class="ds-touch-target" href="/" aria-label="Edith home"><img src="/brand/engram-mark.svg" width="32" height="32" alt=""><span>edith</span></a></header>
 <main class="ds-mail-preference-card" aria-labelledby="mail-preference-title">
