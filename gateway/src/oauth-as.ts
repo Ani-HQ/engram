@@ -391,6 +391,7 @@ async function beginConsent(
     requestedReadOnly,
     defaultAccessMode,
     defaultSpheres,
+    redirectOrigin: new URL(parsed.redirectUri).origin,
     message,
   });
 }

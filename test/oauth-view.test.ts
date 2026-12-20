@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { renderOAuthAuthorizePage, type OAuthAuthorizeViewParams } from "../gateway/src/oauth-view";
+import { renderOAuthAuthorizePage, renderOAuthConsentPage, type OAuthAuthorizeViewParams, type OAuthConsentViewParams } from "../gateway/src/oauth-view";
 
 const params: OAuthAuthorizeViewParams = Object.freeze({
   clientId: "connector", redirectUri: "http://localhost:4242/callback", challenge: "pkce-challenge",
@@ -76,5 +76,48 @@ describe("OAuth sign-in presentation", () => {
     expect(first.headers.has("Location")).toBe(false);
     expect(await first.text()).toBe(await second.text());
     expect(params.state).toBe("opaque-state");
+  });
+});
+
+describe("OAuth consent CSP form-action", () => {
+  const consentBase: OAuthConsentViewParams = Object.freeze({
+    consentId: "oacn_test",
+    consentNonce: "nonce_test",
+    email: "ada@example.com",
+    clientName: "Codex",
+    verifiedHost: "127.0.0.1",
+    provider: "codex",
+    suggestedLabel: "Codex",
+    profileSlug: null,
+    selectedOrgId: 1,
+    workspaces: [{ id: 1, name: "Personal", kind: "personal", role: "owner" }],
+    requestedReadOnly: false,
+    defaultAccessMode: "read_write",
+    defaultSpheres: ["all"],
+  });
+
+  test("allows only the exact validated callback origin for 302 form redirects", () => {
+    const loopback = renderOAuthConsentPage({ ...consentBase, redirectOrigin: "http://127.0.0.1:53588" });
+    expect(loopback.headers.get("Content-Security-Policy")).toContain("form-action 'self' http://127.0.0.1:53588;");
+
+    const connector = renderOAuthConsentPage({ ...consentBase, redirectOrigin: "https://claude.ai" });
+    expect(connector.headers.get("Content-Security-Policy")).toContain("form-action 'self' https://claude.ai;");
+  });
+
+  test("falls back strictly to form-action 'self' when redirectOrigin is omitted or invalid", () => {
+    for (const bad of [
+      undefined,
+      "https://evil.example; script-src 'unsafe-inline'",
+      "javascript:alert(1)",
+      "http://u:p@127.0.0.1:53588",
+      "https://claude.ai/path",
+    ]) {
+      const response = renderOAuthConsentPage({ ...consentBase, redirectOrigin: bad });
+      const csp = response.headers.get("Content-Security-Policy")!;
+      expect(csp).toContain("form-action 'self';");
+      expect(csp).not.toContain("unsafe-inline");
+      expect(csp).not.toContain("evil.example");
+      expect(csp).not.toContain("javascript:");
+    }
   });
 });

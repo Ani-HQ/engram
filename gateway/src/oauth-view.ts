@@ -29,16 +29,36 @@ export interface OAuthConsentViewParams {
   readonly requestedReadOnly: boolean;
   readonly defaultAccessMode: "read" | "read_write";
   readonly defaultSpheres: readonly string[];
+  readonly redirectOrigin?: string;
   readonly message?: string;
 }
 
-const OAUTH_HEADERS: HeadersInit = {
-  "Content-Type": "text/html; charset=utf-8",
-  "Cache-Control": "no-store",
-  "Referrer-Policy": "no-referrer",
-  "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-};
+function safeRedirectOrigin(value?: string): string | null {
+  if (!value) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (url.origin !== value || /[\s;,]/.test(url.origin)) return null;
+  return url.origin;
+}
+
+function oauthHeaders(redirectOrigin?: string): HeadersInit {
+  const origin = safeRedirectOrigin(redirectOrigin);
+  return {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": `default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'${origin ? ` ${origin}` : ""}; frame-ancestors 'none'`,
+  };
+}
+
+const OAUTH_HEADERS: HeadersInit = oauthHeaders();
 
 export function renderOAuthAuthorizePage(parsed: OAuthAuthorizeViewParams, message = "", link = ""): Response {
   const fields = [
@@ -222,7 +242,7 @@ export function renderOAuthConsentPage(params: OAuthConsentViewParams): Response
   </main>
 </body>
 </html>`;
-  return new Response(html, { headers: OAUTH_HEADERS });
+  return new Response(html, { headers: oauthHeaders(params.redirectOrigin) });
 }
 
 function hidden(name: string, value: string): string {
