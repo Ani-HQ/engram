@@ -2431,10 +2431,62 @@ fn file_mtime_ms(path: &Path) -> Option<i64> {
     Some(dur.as_millis() as i64)
 }
 
+fn decode_base32_ascii_stem(stem: &str) -> Option<String> {
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    let mut out: Vec<u8> = Vec::with_capacity((stem.len() * 5) / 8);
+    for byte in stem.bytes() {
+        let val: u8 = match byte.to_ascii_uppercase() {
+            b'A'..=b'Z' => byte.to_ascii_uppercase() - b'A',
+            b'2'..=b'7' => byte - b'2' + 26,
+            b'=' => break,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | (val as u32);
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            out.push(((buffer >> bits_left) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn sanitize_grok_bot_agent_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "cloud-agent".to_string()
+    } else {
+        collapsed.chars().take(40).collect()
+    }
+}
+
+fn grok_bot_awaiting_user(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        _ => false,
+    }
+}
+
 /// Discovers active Grok Bot (`Grok Bot.app` / `grok-agents`) sessions across:
 /// 1) Local Mac command execution (`~/.grokbot/local-exec-daemon.json` `inflightCount > 0`),
-/// 2) Local project workspaces (`~/.grok/agent-host-daemon/data.sqlite` + `projects/*`), and
-/// 3) Real-time cloud agent/canvas sync (`~/.grok/agent-host-daemon/cursor_agent_stores/*/.sync/index.sqlite`).
+/// 2) Local project workspaces (`~/.grok/agent-host-daemon/data.sqlite` + `projects/*`),
+/// 3) Real-time cloud agent/canvas sync (`~/.grok/agent-host-daemon/cursor_agent_stores/*/.sync/index.sqlite`), and
+/// 4) Live desktop client persistence (`~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob`:
+///    base32-named `roster.last-roster` metadata + `transcript.replicas.<uuid>` mtimes).
 fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiveSession> {
     let mut out = Vec::new();
     let ro_flags =
@@ -2602,6 +2654,127 @@ fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiv
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 4. Check live Grok Bot desktop persistence (`sand-client-persistence/*.blob`).
+    // Only metadata (id, name, timestamps, awaitingUserResponse, sidebar visibility) and replica mtimes
+    // are inspected; message text and descriptions are never read.
+    let mut seen_agent_ids: HashSet<String> = out.iter().map(|s| s.conversation_id.clone()).collect();
+    let persistence_root = home.join("Library/Application Support/Grok Bot/sand-client-persistence");
+    if persistence_root.is_dir() {
+        let mut replica_mtimes: HashMap<String, i64> = HashMap::new();
+        let mut roster_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&persistence_root) {
+            for entry in entries.flatten().take(400) {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("blob") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(decoded) = decode_base32_ascii_stem(stem) else {
+                    continue;
+                };
+                if decoded.ends_with(".roster.last-roster") {
+                    roster_paths.push(path);
+                } else if let Some((_, id)) = decoded.rsplit_once(".transcript.replicas.") {
+                    if !id.is_empty() && id.len() <= 96 {
+                        if let Some(ms) = file_mtime_ms(&path) {
+                            if now_ms.saturating_sub(ms) <= ACTIVE_SESSION_WINDOW_MS {
+                                replica_mtimes
+                                    .entry(id.to_string())
+                                    .and_modify(|prev| *prev = (*prev).max(ms))
+                                    .or_insert(ms);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for roster_path in roster_paths.into_iter().take(4) {
+            let Ok(raw) = fs::read_to_string(&roster_path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(rows) = parsed
+                .get("value")
+                .and_then(|v| v.get("rows"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for row in rows.iter().take(120) {
+                let hidden = row
+                    .get("isHiddenFromSidebar")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || row
+                        .get("isRemovedFromSidebar")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                if hidden {
+                    continue;
+                }
+                let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let updated_at = row.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                let last_act = row.get("lastActivityAt").and_then(Value::as_i64).unwrap_or(0);
+                let replica_ms = replica_mtimes.get(id).copied().unwrap_or(0);
+                let seen_ms = updated_at.max(last_act).max(replica_ms).min(now_ms);
+                if seen_ms <= 0 || now_ms.saturating_sub(seen_ms) > ACTIVE_SESSION_WINDOW_MS {
+                    continue;
+                }
+                let awaiting = grok_bot_awaiting_user(row.get("awaitingUserResponse"));
+                let badge = if awaiting {
+                    Some("Waiting")
+                } else if now_ms.saturating_sub(seen_ms) <= 120_000 {
+                    Some("Working")
+                } else {
+                    None
+                };
+                if seen_agent_ids.insert(id.to_string()) {
+                    let label = row
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(sanitize_grok_bot_agent_label)
+                        .unwrap_or_else(|| "cloud-agent".to_string());
+                    out.push(AntigravityLiveSession {
+                        conversation_id: id.to_string(),
+                        workspace_path: home
+                            .join(".grokbot")
+                            .join(label)
+                            .to_string_lossy()
+                            .to_string(),
+                        seen_ms,
+                        status_badge: badge,
+                    });
+                }
+            }
+        }
+        // Edge case: replica blob updated live before roster.last-roster flushed.
+        for (id, seen_ms) in replica_mtimes {
+            if seen_agent_ids.insert(id.clone()) {
+                let badge = if now_ms.saturating_sub(seen_ms) <= 120_000 {
+                    Some("Working")
+                } else {
+                    None
+                };
+                out.push(AntigravityLiveSession {
+                    conversation_id: id,
+                    workspace_path: home
+                        .join(".grokbot")
+                        .join("cloud-agent")
+                        .to_string_lossy()
+                        .to_string(),
+                    seen_ms,
+                    status_badge: badge,
+                });
             }
         }
     }
@@ -3233,10 +3406,10 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                     if entry.recent_tools.is_empty() {
                         entry.recent_tools.push(badge.to_string());
                     }
-                    if rt == "antigravity" && entry.session_state != "blocked" {
+                    if matches!(rt, "antigravity" | "grok-bot") && entry.session_state != "blocked" {
                         if badge == "Waiting" {
                             entry.session_state = "waiting".to_string();
-                        } else if badge == "Running" {
+                        } else if matches!(badge, "Running" | "Working") {
                             entry.session_state = "working".to_string();
                             entry.last_summary = None;
                         }
@@ -4944,6 +5117,102 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].workspace_path.ends_with("/.grokbot/canvas"));
         assert_eq!(sessions[0].status_badge, Some("Working"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn grok_bot_discovers_live_agents_from_sand_client_persistence_blobs() {
+        fn encode_base32_lower(bytes: &[u8]) -> String {
+            const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+            let mut out = String::new();
+            let mut buffer: u32 = 0;
+            let mut bits: u8 = 0;
+            for &b in bytes {
+                buffer = (buffer << 8) | (b as u32);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    out.push(ALPHA[((buffer >> bits) & 0x1F) as usize] as char);
+                }
+            }
+            if bits > 0 {
+                out.push(ALPHA[((buffer << (5 - bits)) & 0x1F) as usize] as char);
+            }
+            out
+        }
+
+        let tmp = std::env::temp_dir().join(format!("engram-grok-sand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pdir = tmp.join("Library/Application Support/Grok Bot/sand-client-persistence");
+        fs::create_dir_all(&pdir).unwrap();
+
+        let now_ms_val = now_ms();
+        let roster_key = "sand.client.slice.account.test.roster.last-roster";
+        let roster_blob = pdir.join(format!("{}.blob", encode_base32_lower(roster_key.as_bytes())));
+        assert_eq!(
+            decode_base32_ascii_stem(roster_blob.file_stem().unwrap().to_str().unwrap()).as_deref(),
+            Some(roster_key)
+        );
+        let roster_json = json!({
+            "schemaVersion": 4,
+            "value": {
+                "rows": [
+                    {
+                        "id": "agent-slick",
+                        "name": "slick",
+                        "updatedAt": now_ms_val - 20_000,
+                        "lastActivityAt": now_ms_val - 20_000,
+                        "awaitingUserResponse": null,
+                        "isHiddenFromSidebar": false,
+                        "isRemovedFromSidebar": false
+                    },
+                    {
+                        "id": "agent-wait",
+                        "name": "Kernel / Panic",
+                        "updatedAt": now_ms_val - 300_000,
+                        "lastActivityAt": now_ms_val - 300_000,
+                        "awaitingUserResponse": true,
+                        "isHiddenFromSidebar": false,
+                        "isRemovedFromSidebar": false
+                    },
+                    {
+                        "id": "agent-hidden",
+                        "name": "Hidden Bot",
+                        "updatedAt": now_ms_val - 5_000,
+                        "isHiddenFromSidebar": true
+                    },
+                    {
+                        "id": "agent-stale",
+                        "name": "Old Bot",
+                        "updatedAt": now_ms_val - 3_600_000,
+                        "isHiddenFromSidebar": false
+                    }
+                ]
+            }
+        });
+        fs::write(&roster_blob, roster_json.to_string()).unwrap();
+
+        // Also simulate a brand-new streaming transcript replica not yet flushed to roster.
+        let replica_key = "sand.client.slice.account.test.transcript.replicas.agent-streaming-1";
+        let replica_blob = pdir.join(format!("{}.blob", encode_base32_lower(replica_key.as_bytes())));
+        fs::write(&replica_blob, b"{}").unwrap();
+
+        let sessions = lookup_grok_bot_live_sessions(&tmp, now_ms_val);
+        let slick = sessions.iter().find(|s| s.conversation_id == "agent-slick").expect("slick discovered");
+        assert!(slick.workspace_path.ends_with("/.grokbot/slick"));
+        assert_eq!(slick.status_badge, Some("Working"));
+
+        let wait = sessions.iter().find(|s| s.conversation_id == "agent-wait").expect("waiting bot discovered");
+        assert!(wait.workspace_path.ends_with("/.grokbot/Kernel Panic"));
+        assert_eq!(wait.status_badge, Some("Waiting"));
+
+        let streaming = sessions.iter().find(|s| s.conversation_id == "agent-streaming-1").expect("replica discovered");
+        assert!(streaming.workspace_path.ends_with("/.grokbot/cloud-agent"));
+        assert_eq!(streaming.status_badge, Some("Working"));
+
+        assert!(!sessions.iter().any(|s| s.conversation_id == "agent-hidden"));
+        assert!(!sessions.iter().any(|s| s.conversation_id == "agent-stale"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
