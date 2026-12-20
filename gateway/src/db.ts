@@ -29,9 +29,10 @@ import { ensurePhase2Schema } from "./phase2-schema";
 import { migrateWorkboardTables } from "./workboard-schema";
 
 const gatewayMaxConns = Math.max(5, Math.min(32, Math.floor(Number(process.env.ENGRAM_GATEWAY_DB_MAX_CONNS) || 16)));
+const tenantMaxConns = Math.max(1, Math.min(8, Math.floor(Number(process.env.ENGRAM_TENANT_DB_MAX_CONNS) || 2)));
 export const sql = postgres(dbUrl("engram_gateway"), {
   max: gatewayMaxConns,
-  idle_timeout: 60,
+  idle_timeout: 20,
   connect_timeout: 2,
   onnotice: () => {},
   connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 30_000 },
@@ -80,8 +81,8 @@ export function poolFor(dbName: string): postgres.Sql {
     void victim[1].client.end({ timeout: 2 }).catch(() => {});
   }
   const pool = postgres(tenantDbUrl(dbName), {
-    max: 3,
-    idle_timeout: 60,
+    max: tenantMaxConns,
+    idle_timeout: 20,
     connect_timeout: 2,
     onnotice: () => {},
     connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 30_000 },

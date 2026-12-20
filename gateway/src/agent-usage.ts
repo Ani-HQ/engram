@@ -60,11 +60,14 @@ function cleanText(raw: unknown, field: string, maxLen: number, required = false
 }
 
 function normalizeHarness(raw: unknown): string {
-  const s = cleanText(raw, "harness", 40, true)!.toLowerCase();
-  if (!/^[a-z0-9][a-z0-9._-]{0,39}$/.test(s)) {
-    throw new AgentUsageError("harness must be a valid identifier");
-  }
-  return s;
+  const s = cleanText(raw, "harness", 80, true)!.toLowerCase();
+  if (/^[a-z0-9][a-z0-9._-]{0,39}$/.test(s)) return s;
+  const slug = s
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[-._]+$/g, "")
+    .slice(0, 40);
+  if (/^[a-z0-9][a-z0-9._-]{0,39}$/.test(slug)) return slug;
+  throw new AgentUsageError("harness must be a valid identifier");
 }
 
 function parseIso(raw: unknown, field: string): string | null {

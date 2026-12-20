@@ -99,6 +99,19 @@ describe("agent usage & quota validation", () => {
         agents: [{ harness: "codex", label: "Codex", quotaSupported: true, source: "none", windows: [{ id: "w", label: "W", usedPercent: 120 }] }],
       }),
     ).toThrow(AgentUsageError);
+
+    const slugged = parseAgentUsageUpload({
+      host: "Mac",
+      agents: [{ harness: "Antigravity on this Mac", label: "Antigravity", quotaSupported: false, source: "none", windows: [] }],
+    });
+    expect(slugged.agents[0].harness).toBe("antigravity-on-this-mac");
+
+    expect(() =>
+      parseAgentUsageUpload({
+        host: "Mac",
+        agents: [{ harness: "!!!", label: "Invalid", quotaSupported: false, source: "none", windows: [] }],
+      }),
+    ).toThrow(AgentUsageError);
   });
 
   test("enforces writer permissions and workspace scoping on upsert", async () => {

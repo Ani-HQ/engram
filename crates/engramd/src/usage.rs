@@ -801,6 +801,19 @@ pub fn read_local_today_tokens(home: &Path, now_epoch_ms: i64) -> HashMap<String
     out
 }
 
+fn is_valid_harness_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub fn collect_agent_usage(
     home: &Path,
     data_dir: &Path,
@@ -817,7 +830,7 @@ pub fn collect_agent_usage(
     for agent in discovered {
         if agent.installed || agent.connected {
             let norm = normalize_runtime_id(&agent.harness);
-            if norm != "engram-menubar" {
+            if norm != "engram-menubar" && is_valid_harness_id(&norm) {
                 harnesses
                     .entry(norm.clone())
                     .or_insert_with(|| agent.label.clone());
@@ -833,17 +846,16 @@ pub fn collect_agent_usage(
         if status != "authorized" || archived {
             continue;
         }
-        let raw_h = conn
+        let Some(raw_h) = conn
             .get("harness")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| conn.get("displayName").and_then(Value::as_str))
-            .unwrap_or("");
-        if raw_h.is_empty() {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
-        }
+        };
         let norm = normalize_runtime_id(raw_h);
-        if norm == "engram-menubar" || norm.is_empty() {
+        if norm == "engram-menubar" || !is_valid_harness_id(&norm) {
             continue;
         }
         let label = runtime_display_label(&norm);
@@ -910,6 +922,7 @@ pub fn collect_agent_usage(
         .collect();
 
     sort_snapshots(&mut items);
+    items.truncate(20);
     items
 }
 
@@ -1075,6 +1088,38 @@ mod tests {
         assert_eq!(items[0].harness, "codex");
         assert_eq!(items[1].harness, "claude-code");
         assert_eq!(items[2].harness, "cursor");
+    }
+
+    #[test]
+    fn collect_agent_usage_skips_display_name_only_remote_connections() {
+        let home = temp_dir("usage-filter");
+        let data = temp_dir("usage-filter-data");
+        let remote = vec![
+            serde_json::json!({
+                "status": "authorized",
+                "archivedAt": null,
+                "harness": null,
+                "displayName": "Antigravity on this Mac"
+            }),
+            serde_json::json!({
+                "status": "authorized",
+                "archivedAt": null,
+                "harness": "codex",
+                "displayName": "Codex on Mac"
+            }),
+            serde_json::json!({
+                "status": "authorized",
+                "archivedAt": null,
+                "harness": "bad harness name!",
+                "displayName": "Invalid"
+            }),
+        ];
+        let items = collect_agent_usage(&home, &data, "Mac", &[], &remote, 1_797_560_000_000);
+        assert!(items.iter().any(|item| item.harness == "codex"));
+        assert!(items.iter().all(|item| is_valid_harness_id(&item.harness)));
+        assert!(items.iter().all(|item| !item.harness.contains(' ')));
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]
