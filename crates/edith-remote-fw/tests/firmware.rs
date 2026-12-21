@@ -584,3 +584,354 @@ fn noise_ik_encrypted_signed_gate_decision_round_trip() {
         Ok(GateState::Approved)
     );
 }
+
+#[cfg(feature = "sim")]
+mod simulator {
+    use super::*;
+    use edith_proto::{AgentEvent, RelayClientMsg, RelayHeader, StaticSecret};
+    use futures_util::{SinkExt, StreamExt};
+    use std::process::Command;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+
+    const SIM: &str = env!("CARGO_BIN_EXE_edith-remote-sim");
+    const TOKEN: &str = "sim-test-only-token";
+    const ROUTE: [u8; 32] = [0xab; 32];
+    const DEVICE: [u8; 32] = [0x44; 32];
+    const SIGNER: [u8; 32] = [0x55; 32];
+    const PROFILE: DisplayProfile = DisplayProfile::Epaper296x128;
+
+    fn live_command(url: &str, host: &StaticSecret) -> Command {
+        let mut cmd = Command::new(SIM);
+        cmd.args(["--connect", url, "--token", TOKEN])
+            .args(["--routing-id", &hex::encode(ROUTE)])
+            .args([
+                "--host-x25519",
+                &hex::encode(PublicKey::from(host).as_bytes()),
+            ])
+            .args(["--host-ed25519", &hex::encode([0x31; 32])]);
+        cmd
+    }
+
+    #[test]
+    fn invalid_live_arguments_exit_two_without_leaking_credentials() {
+        let url = "ws://127.0.0.1:9999";
+        let userinfo = "ws://user:pass@127.0.0.1:9999";
+        for address in [url, userinfo] {
+            let out = Command::new(SIM)
+                .args(["--connect", address])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("user:pass"));
+        }
+
+        // Check that each missing field gets a specific diagnostic.
+        let key = hex::encode([0x31; 32]);
+        let mut cmd = Command::new(SIM);
+        cmd.args(["--connect", url]);
+        for (flag, value) in [
+            ("--token", TOKEN),
+            ("--routing-id", &key),
+            ("--host-x25519", &key),
+            ("--host-ed25519", &key),
+        ] {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+            cmd.args([flag, value]);
+        }
+
+        // Supply every required field so a missing option cannot mask bad input.
+        let host = StaticSecret::from([0x33; 32]);
+        for (address, extra) in [
+            (userinfo, &[][..]),
+            ("https://127.0.0.1/", &[]),
+            ("ws://127.0.0.1:65536", &[]),
+            ("ws://127.0.0.1:+9999", &[]),
+            ("ws://[bad]/", &[]),
+            ("ws://localhost/\n", &[]),
+            (url, &["--signer-secret", "bad-scalar"]),
+            (url, &["--signer-secret", &"0".repeat(64)]),
+            (url, &["--device-secret", "bad-secret"]),
+            (url, &["--device-secret", &"g".repeat(64)]),
+            (url, &["--device-id", "ab"]),
+            (url, &["--device-id", "--ascii"]),
+            (url, &["--session", &"s".repeat(97)]),
+            (url, &["--timeout-secs", "0"]),
+            (url, &["--timeout-secs", "301"]),
+            (url, &["--scale", "9"]),
+            (url, &["--auto-decision", "yes"]),
+        ] {
+            let out = live_command(address, &host).args(extra).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{address:?} {extra:?}");
+            assert!(!out.stderr.is_empty());
+            for secret in [TOKEN, "user:pass", "bad-scalar", "bad-secret"] {
+                assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
+                assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn offline_gate_ascii_still_works() {
+        let out = Command::new(SIM)
+            .args(["--screen", "gate", "--ascii"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.starts_with(b"+---"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("screen=gate"));
+    }
+
+    type Socket = WebSocketStream<TcpStream>;
+
+    async fn recv(ws: &mut Socket) -> RelayClientMsg {
+        let Message::Binary(data) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected a binary relay frame");
+        };
+        RelayClientMsg::decode(&data).unwrap()
+    }
+
+    async fn recv_packet(ws: &mut Socket) -> Vec<u8> {
+        let RelayClientMsg::Packet { header, ciphertext } = recv(ws).await else {
+            panic!("expected a relay packet");
+        };
+        assert_eq!(header.routing_id, ROUTE);
+        ciphertext
+    }
+
+    fn packet(seq: u64, ciphertext: Vec<u8>) -> Message {
+        let header = RelayHeader {
+            routing_id: ROUTE,
+            session_epoch: 1,
+            seq,
+            flags: 0,
+        };
+        Message::binary(
+            RelayClientMsg::Packet { header, ciphertext }
+                .encode()
+                .unwrap(),
+        )
+    }
+
+    async fn accept_controller(
+        listener: TcpListener,
+        host: &StaticSecret,
+        session: Option<&str>,
+    ) -> (Socket, edith_proto::Transport) {
+        let mut ws = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv(&mut ws).await,
+            RelayClientMsg::Auth {
+                token: TOKEN.into()
+            }
+        );
+        let msg1 = recv_packet(&mut ws).await;
+        let ping = b"keepalive".to_vec();
+        ws.send(Message::Ping(ping.clone().into())).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Pong(ping.into())
+        );
+        ws.send(Message::binary(RelayClientMsg::Ping.encode().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut ws).await, RelayClientMsg::Pong);
+
+        let paired = PublicKey::from(&StaticSecret::from(DEVICE));
+        let (pending, msg2) = NoiseResponder::respond(
+            host,
+            &msg1,
+            |key| key == paired.as_bytes(),
+            &mut edith_proto::OsRng,
+        )
+        .unwrap();
+        ws.send(packet(1, msg2)).await.unwrap();
+        // The responder cannot send a gate until the controller confirms Noise.
+        let (transport, first) = pending.confirm(&recv_packet(&mut ws).await).unwrap();
+        let hello = decode_envelope(&first, PROFILE).unwrap().unwrap();
+        assert_eq!(hello.body, MessageBody::Ping);
+        assert_eq!(hello.session_id, session.unwrap_or("control"));
+        assert_eq!(hello.session_epoch, if session.is_some() { 1 } else { 0 });
+        assert_eq!(hello.seq, 1);
+        (ws, transport)
+    }
+
+    async fn exercise_gate(auto: Option<&str>, blocked: bool, session: Option<&str>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let host = StaticSecret::from([0x33; 32]);
+        let mut cmd = live_command(&url, &host);
+        let png = std::env::temp_dir().join(format!("edith-gate-{}.png", rand::random::<u64>()));
+        cmd.args(["--device-secret", &hex::encode(DEVICE)])
+            .args(["--signer-secret", &hex::encode(SIGNER)])
+            .args(["--device-id", &hex::encode([0x99; 16])])
+            .args(["--ascii", "--timeout-secs", "5"]);
+        if let Some(id) = session {
+            cmd.args(["--session", id]);
+        }
+        if let Some(action) = auto {
+            cmd.args(["--auto-decision", action]);
+        } else {
+            cmd.arg("--png").arg(&png).args(["--scale", "3"]);
+        }
+        let client = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+        let (mut ws, mut transport) = accept_controller(listener, &host, session).await;
+
+        let ctx = GateContext {
+            host_ed25519_pub: &[0x31; 32],
+            boot_epoch: 7,
+            session_id: "live-simulator",
+            session_epoch: 9,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let op = sample_op();
+        let mut issued =
+            IssuedGate::issue(&ctx, &op, now, EPAPER_GATE_TTL_MS, &mut edith_proto::OsRng).unwrap();
+        let summary = if blocked {
+            "x".repeat(150)
+        } else {
+            "cargo test".into()
+        };
+        let gate = issued.to_decision_gate(GateKind::Exec, summary, TaintFlags::empty());
+        let envelope = |seq, body| Envelope {
+            session_id: ctx.session_id.into(),
+            session_epoch: ctx.session_epoch,
+            seq,
+            timestamp_ms: now,
+            body,
+        };
+        let ping = encode_envelope(&envelope(1, MessageBody::Ping), PROFILE).unwrap();
+        ws.send(packet(2, transport.encrypt(&ping).unwrap()))
+            .await
+            .unwrap();
+        let pong = transport.decrypt(&recv_packet(&mut ws).await).unwrap();
+        let pong = decode_envelope(&pong, PROFILE).unwrap().unwrap();
+        assert_eq!(pong.body, MessageBody::Pong);
+        assert_eq!(pong.session_id, ctx.session_id);
+        assert_eq!(pong.session_epoch, ctx.session_epoch);
+        assert!(pong.seq > 1);
+
+        let event = MessageBody::Event(AgentEvent::DecisionGate(gate.clone()));
+        let wire = encode_envelope(&envelope(2, event), PROFILE).unwrap();
+        ws.send(packet(3, transport.encrypt(&wire).unwrap()))
+            .await
+            .unwrap();
+        let refused = blocked && auto == Some("approve");
+        let wrong_session = session.is_some_and(|id| id != ctx.session_id);
+        if auto.is_some() && !refused && !wrong_session {
+            let reply = transport.decrypt(&recv_packet(&mut ws).await).unwrap();
+            let reply = decode_envelope(&reply, PROFILE).unwrap().unwrap();
+            assert_eq!(reply.session_id, ctx.session_id);
+            assert_eq!(reply.session_epoch, ctx.session_epoch);
+            assert!(reply.seq > pong.seq);
+            let MessageBody::Control(ControlCmd::Decide { decision, .. }) = reply.body else {
+                panic!("expected a signed decision");
+            };
+            let signer = SoftwareP256Signer::from_bytes(&SIGNER).unwrap();
+            let authority = GateAuthority {
+                context: ctx,
+                device_id: [0x99; 16],
+                caps: DeviceCaps::DECIDE,
+                revoked: false,
+                key: DeviceVerifyingKey::EcdsaP256(signer.verifying_key()),
+            };
+            let expected = if auto == Some("approve") {
+                GateState::Approved
+            } else {
+                GateState::Denied
+            };
+            assert_eq!(
+                issued.verify_and_resolve(
+                    &authority,
+                    &op,
+                    &decision,
+                    now,
+                    &mut ReplayCache::new(1)
+                ),
+                Ok(expected)
+            );
+        } else {
+            // A close frame or TCP disconnect is expected, never a decision packet.
+            assert!(matches!(
+                ws.next().await,
+                Some(Ok(Message::Close(_)) | Err(_)) | None
+            ));
+        }
+        let out = client.await.unwrap();
+        if auto.is_none() {
+            let bytes = std::fs::read(&png).unwrap();
+            std::fs::remove_file(&png).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(&bytes[16..20], &(3 * EPAPER_WIDTH as u32).to_be_bytes());
+            assert_eq!(&bytes[20..24], &(3 * EPAPER_HEIGHT as u32).to_be_bytes());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(refused || wrong_session)),
+            "{stderr}"
+        );
+        if wrong_session {
+            assert!(stderr.contains("--session"));
+            assert!(out.stdout.is_empty());
+            return;
+        }
+        if refused {
+            assert!(stderr.contains("approval_blocked"));
+        }
+        for secret in [TOKEN, &hex::encode(DEVICE), &hex::encode(SIGNER)] {
+            assert!(!stderr.contains(secret));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+        }
+        let mut fb = Framebuffer::new();
+        render_permission_gate(&mut fb, &StatusBar::default(), &gate);
+        // Compare the entire gate below the simulator's variable status bar.
+        let preview = render_ascii(&fb);
+        let body = preview.lines().skip(5).collect::<Vec<_>>().join("\n");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&body));
+    }
+
+    #[tokio::test]
+    async fn live_gate_renders_and_only_sends_authorized_decisions() {
+        for (auto, blocked, session) in [
+            (Some("approve"), false, Some("live-simulator")),
+            (Some("approve"), false, Some("other-session")),
+            (Some("deny"), false, None),
+            (Some("approve"), true, None),
+            (Some("deny"), true, None),
+            (None, false, None),
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                exercise_gate(auto, blocked, session),
+            )
+            .await
+            .expect("simulator loopback timed out");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_timeout_covers_a_stalled_websocket_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let mut cmd = live_command(&url, &StaticSecret::from([0x33; 32]));
+        cmd.args(["--timeout-secs", "1"]);
+        let client = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+        let out = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr.contains("ephemeral") && stderr.contains("timed out"));
+        assert!(!stderr.contains(TOKEN));
+    }
+}
