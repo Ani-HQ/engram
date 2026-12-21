@@ -8,6 +8,7 @@ import {
   createRemoteControlClient,
   createSigningKeyManager,
   formatDigestPrefix,
+  normalizeP256LowS,
   tierMeta,
   transitionDecisionGate,
 } from './remote-control-client.js';
@@ -314,6 +315,7 @@ describe('non-extractable WebCrypto fallback', () => {
     expect(sig.ok).toBe(false);
 
     let capturedExtractable: boolean | null = null;
+    let capturedExportFormat: string | null = null;
     const fakeSubtle = {
       generateKey: async (_alg: unknown, extractable: boolean) => {
         capturedExtractable = extractable;
@@ -322,16 +324,55 @@ describe('non-extractable WebCrypto fallback', () => {
           publicKey: { extractable: true },
         };
       },
-      exportKey: async () => new Uint8Array([0xab, 0xcd]).buffer,
-      sign: async () => new Uint8Array(64).fill(7).buffer,
+      exportKey: async (format: string) => {
+        capturedExportFormat = format;
+        return new Uint8Array([0x04, 0xab, 0xcd]).buffer;
+      },
+      sign: async () => {
+        // Valid high-S scalar: P256_N - 1
+        const buf = new Uint8Array(64);
+        const nMinus1 = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550');
+        let v = nMinus1;
+        for (let i = 63; i >= 32; i--) {
+          buf[i] = Number(v & 0xffn);
+          v >>= 8n;
+        }
+        return buf.buffer;
+      },
     };
-    const mgr = createSigningKeyManager({ cryptoImpl: { subtle: fakeSubtle } });
+    const mgr = createSigningKeyManager({ cryptoImpl: { subtle: fakeSubtle }, keyScope: 'ws:ada' });
     const ready = await mgr.ensureKey();
     expect(capturedExtractable).toBe(false);
+    expect(capturedExportFormat).toBe('raw');
     expect(ready.supported).toBe(true);
-    expect(ready.publicKeyHex).toBe('abcd');
+    expect(ready.publicKeyHex).toBe('04abcd');
     const signed = await mgr.signBytes(new Uint8Array([9, 8, 7]));
     expect(signed.ok).toBe(true);
     expect(signed.signature?.length).toBe(64);
+    // High-S input must be normalized to low-S (<= half curve order).
+    const halfOrderMsb = 0x7f;
+    expect(signed.signature![32]).toBeLessThanOrEqual(halfOrderMsb);
+    const idempotent = normalizeP256LowS(signed.signature!);
+    expect(idempotent).toEqual(signed.signature);
+  });
+
+  test('Answer form renders only for Question gates and client matches daemon tier permissions', () => {
+    const execGate = {
+      gate_id: 'g-exec',
+      kind: 'Exec',
+      summary: 'rm -rf dist',
+      taint: 0,
+      state: 'pending',
+    };
+    const execCard = renderDecisionGateCard(execGate) as unknown as MockElement;
+    expect(walk(execCard).some(n => n.getAttribute('data-action') === 'answer')).toBe(false);
+
+    const qGate = { ...execGate, gate_id: 'g-q', kind: 'Question', summary: 'Which branch?' };
+    const qCard = renderDecisionGateCard(qGate) as unknown as MockElement;
+    expect(walk(qCard).some(n => n.getAttribute('data-action') === 'answer')).toBe(true);
+
+    expect(tierMeta('NativeRpc')).toMatchObject({ canPtyWrite: false, canSteer: true, canDecide: true });
+    expect(tierMeta('LivePty')).toMatchObject({ canPtyWrite: true, canSteer: false, canDecide: false });
+    expect(tierMeta('ObservedHook')).toMatchObject({ canPtyWrite: false, canSteer: false, canDecide: false });
   });
 });

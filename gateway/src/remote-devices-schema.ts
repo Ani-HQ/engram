@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122102;
+export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122103;
 
 // Postgres is a display and revocation mirror only. The host daemon (engramd)
 // owns trust enrollment and capability grants. Live streams, pairing secrets
@@ -18,6 +18,8 @@ export async function ensureRemoteDevicesSchema(db: postgres.Sql): Promise<void>
     x25519_pub_hex text NOT NULL CHECK (x25519_pub_hex ~ '^[0-9a-f]{64}$'),
     host_id text NOT NULL CHECK (octet_length(host_id) BETWEEN 1 AND 256),
     caps_mask integer NOT NULL DEFAULT 7 CHECK (caps_mask BETWEEN 0 AND 65535),
+    routing_id_hash text CHECK (routing_id_hash ~ '^[0-9a-f]{64}$'),
+    host_bound_email text,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     revoked_at timestamptz,
     last_seen_at timestamptz,
@@ -26,7 +28,10 @@ export async function ensureRemoteDevicesSchema(db: postgres.Sql): Promise<void>
       (sig_alg = 'EcdsaP256' AND verify_key_hex ~ '^(0[23][0-9a-f]{64}|04[0-9a-f]{128})$')
     )
   )`;
+  await db`ALTER TABLE remote_paired_devices ADD COLUMN IF NOT EXISTS routing_id_hash text CHECK (routing_id_hash ~ '^[0-9a-f]{64}$')`;
+  await db`ALTER TABLE remote_paired_devices ADD COLUMN IF NOT EXISTS host_bound_email text`;
   await db`CREATE INDEX IF NOT EXISTS remote_paired_devices_org_idx ON remote_paired_devices (org_id, created_at DESC)`;
+  await db`CREATE UNIQUE INDEX IF NOT EXISTS remote_paired_devices_active_x25519_idx ON remote_paired_devices (org_id, host_id, x25519_pub_hex) WHERE revoked_at IS NULL`;
 
   await db`CREATE TABLE IF NOT EXISTS remote_pairing_sessions (
     id text PRIMARY KEY,

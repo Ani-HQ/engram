@@ -4,7 +4,7 @@ import { authenticateRequest } from "./auth";
 import { sql } from "./db";
 import { sha256 } from "./hash";
 import { getOrg } from "./orgs";
-import { canWrite, isHuman, type TokenRecord } from "./policies";
+import { canDelete, canWrite, isHuman, type TokenRecord } from "./policies";
 import { authenticateCookie, hasConsoleHeader } from "./web";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -87,14 +87,25 @@ function hex32(value: unknown, name: string): string {
   return value.toLowerCase();
 }
 
+function isLocalhostHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+}
+
 function socketUrl(value: unknown): string | null {
   if (value == null) return null;
   const url = field(value, "WebSocket URL", 2048);
   const parsed = URL.parse(url);
   if (!parsed || !/^wss?:\/\//i.test(url) || parsed.username || parsed.password ||
       url.includes("?") || url.includes("#")) throw new RemoteError("Invalid WebSocket URL");
+  if (parsed.protocol === "ws:" && !isLocalhostHost(parsed.hostname)) {
+    throw new RemoteError("WebSocket URL must use wss:// outside localhost");
+  }
   return url;
 }
+
+const MAX_PENDING_OFFERS_PER_ORG = 20;
+const MAX_ACTIVE_DEVICES_PER_ORG = 100;
 
 // Explicit projection for both list and completion. Key material, offer hashes
 // and actor email are never returned as part of a device listing.
@@ -106,6 +117,10 @@ function displayDevice(row: postgres.Row) {
   };
 }
 
+function actorEmail(actor: TokenRecord): string | null {
+  return actor.email ?? actor.issuedByEmail ?? null;
+}
+
 async function offerPairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
   const hostId = body.hostId;
   if (!validRelayId(hostId)) throw new RemoteError("Invalid hostId");
@@ -113,21 +128,36 @@ async function offerPairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
   const hostX25519PubHex = hex32(body.hostX25519PubHex, "hostX25519PubHex");
   const relayUrl = socketUrl(body.relayUrl);
   const lanUrl = socketUrl(body.lanUrl);
+  const email = actorEmail(actor);
+  if (!email) throw new RemoteError("Account email required to create pairing offer", 403);
   const id = randomBytes(16).toString("hex");
-  const pairingCode = randomBytes(32).toString("base64url");
-  const email = actor.email ?? actor.issuedByEmail ?? null;
+  const hostProvidedHash = body.pairingCodeHash !== undefined ? hex32(body.pairingCodeHash, "pairingCodeHash") : null;
+  const pairingCode = hostProvidedHash ? null : randomBytes(32).toString("base64url");
+  const pairingCodeHash = hostProvidedHash ?? sha256(pairingCode!);
   await db`DELETE FROM remote_pairing_sessions WHERE org_id = ${actor.orgId} AND expires_at <= now()`;
+  const [countRow] = await db`SELECT count(*) AS count FROM remote_pairing_sessions
+    WHERE org_id = ${actor.orgId} AND redeemed_at IS NULL AND expires_at > now()`;
+  if (Number(countRow?.count ?? 0) >= MAX_PENDING_OFFERS_PER_ORG) {
+    throw new RemoteError("Too many active pairing offers", 429);
+  }
   const [offer] = await db`INSERT INTO remote_pairing_sessions (
       id, org_id, host_id, pairing_code_hash, host_ed25519_pub_hex, host_x25519_pub_hex,
       relay_url, lan_url, created_by_email, expires_at
     ) VALUES (
-      ${id}, ${actor.orgId}, ${hostId}, ${sha256(pairingCode)}, ${hostEd25519PubHex}, ${hostX25519PubHex},
+      ${id}, ${actor.orgId}, ${hostId}, ${pairingCodeHash}, ${hostEd25519PubHex}, ${hostX25519PubHex},
       ${relayUrl}, ${lanUrl}, ${email}, now() + interval '5 minutes'
     ) RETURNING expires_at`;
-  return reply({ id, hostId, hostEd25519PubHex, hostX25519PubHex, relayUrl, lanUrl, pairingCode, expiresAt: offer.expires_at }, 201);
+  return reply({
+    id, hostId, hostEd25519PubHex, hostX25519PubHex, relayUrl, lanUrl,
+    ...(pairingCode ? { pairingCode } : {}),
+    expiresAt: offer.expires_at,
+  }, 201);
 }
 
 async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
+  if (!isHuman(actor)) throw new RemoteError("Human session required to pair a controller device", 403);
+  const email = actor.email;
+  if (!email) throw new RemoteError("Account email required to pair a controller device", 403);
   const hash = sha256(field(body.pairingCode, "pairingCode", 128));
   const label = field(body.label, "label", 160);
   const kind = field(body.kind ?? "browser", "kind", 40);
@@ -139,21 +169,26 @@ async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body)
   const keyPattern = sigAlg === "Ed25519" ? HEX_32 : /^(?:0[23][0-9a-f]{64}|04[0-9a-f]{128})$/;
   if (!keyPattern.test(verifyKey)) throw new RemoteError("Invalid verifyKeyHex");
   const x25519 = hex32(body.x25519PubHex, "x25519PubHex");
-  const email = actor.email ?? actor.issuedByEmail ?? null;
+  const routingIdHash = body.routingId !== undefined ? sha256(hex32(body.routingId, "routingId")) : null;
   const id = randomBytes(16).toString("hex");
 
   // Serialize concurrent redemptions and roll back the claim if insertion fails.
   // This only records the mirror. Trust enrollment still requires host confirmation.
   const result = await db.begin(async tx => {
+    const [activeCount] = await tx`SELECT count(*) AS count FROM remote_paired_devices
+      WHERE org_id = ${actor.orgId} AND revoked_at IS NULL`;
+    if (Number(activeCount?.count ?? 0) >= MAX_ACTIVE_DEVICES_PER_ORG) {
+      throw new RemoteError("Paired device limit reached for this workspace", 429);
+    }
     const [offer] = await tx`UPDATE remote_pairing_sessions SET redeemed_at = clock_timestamp()
       WHERE org_id = ${actor.orgId} AND pairing_code_hash = ${hash}
-        AND (created_by_email IS NULL OR created_by_email = ${email})
+        AND created_by_email = ${email}
         AND redeemed_at IS NULL AND expires_at > now() RETURNING *`;
     if (!offer) throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
     const [device] = await tx`INSERT INTO remote_paired_devices (
-        id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask
+        id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask, routing_id_hash, host_bound_email
       ) VALUES (
-        ${id}, ${actor.orgId}, ${email}, ${label}, ${kind}, ${displayProfile}, ${sigAlg}, ${verifyKey}, ${x25519}, ${offer.host_id}, ${DEFAULT_CAPS}
+        ${id}, ${actor.orgId}, ${email}, ${label}, ${kind}, ${displayProfile}, ${sigAlg}, ${verifyKey}, ${x25519}, ${offer.host_id}, ${DEFAULT_CAPS}, ${routingIdHash}, ${offer.created_by_email}
       ) RETURNING *`;
     return {
       device: displayDevice(device), hostEd25519PubHex: offer.host_ed25519_pub_hex,
@@ -173,7 +208,17 @@ function relayToken(actor: TokenRecord, device: postgres.Row, body: Body) {
   const routingId = hex32(body.routingId, "routingId");
   const role = body.role ?? "controller";
   if (role !== "host" && role !== "controller") throw new RemoteError("Invalid role");
-  if (role === "host" && actor.kind !== "token") throw new RemoteError("Host credential required", 403);
+  if (role === "host") {
+    const ownerEmail = device.host_bound_email ?? device.user_email ?? null;
+    if (actor.kind !== "token" || !ownerEmail || actorEmail(actor) !== ownerEmail) {
+      throw new RemoteError("Host credential required", 403);
+    }
+  } else if (!isHuman(actor) || !actor.email || device.user_email !== actor.email) {
+    throw new RemoteError("Device owner session required", 403);
+  }
+  if (device.routing_id_hash && sha256(routingId) !== device.routing_id_hash) {
+    throw new RemoteError("Invalid routingId for this device", 403);
+  }
   const exp = Math.floor(Date.now() / 1000) + 600;
   const token = mintRelayRoutingToken(secret, {
     routing_id: routingId, role, host_id: device.host_id, device_id: device.id, org_id: String(actor.orgId), aud, exp_unix_s: exp,
@@ -209,15 +254,25 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const org = await getOrg(actor.orgId, db);
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
     if (method === "GET") {
-      const rows = await db`SELECT id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at
-        FROM remote_paired_devices WHERE org_id = ${actor.orgId} ORDER BY created_at DESC, id`;
+      if (!isHuman(actor)) return reply({ error: "forbidden" }, 403);
+      const rows = actor.role === "owner"
+        ? await db`SELECT id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at
+            FROM remote_paired_devices WHERE org_id = ${actor.orgId} ORDER BY created_at DESC, id`
+        : await db`SELECT id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at
+            FROM remote_paired_devices WHERE org_id = ${actor.orgId} AND user_email = ${actor.email} ORDER BY created_at DESC, id`;
       return reply({ devices: rows.map(displayDevice) });
     }
     if (!canWrite(actor, org.policies)) return reply({ error: "forbidden" }, 403);
     if (id) {
-      const [row] = await db`UPDATE remote_paired_devices SET revoked_at = COALESCE(revoked_at, clock_timestamp())
-        WHERE org_id = ${actor.orgId} AND id = ${id} RETURNING id`;
-      return row ? reply({ ok: true }) : reply({ error: "Device not found" }, 404);
+      if (!isHuman(actor) || !canDelete(actor, org.policies)) return reply({ error: "forbidden" }, 403);
+      const [row] = actor.role === "owner"
+        ? await db`UPDATE remote_paired_devices SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+            WHERE org_id = ${actor.orgId} AND id = ${id} RETURNING id`
+        : await db`UPDATE remote_paired_devices SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+            WHERE org_id = ${actor.orgId} AND id = ${id} AND user_email = ${actor.email} RETURNING id`;
+      return row
+        ? reply({ ok: true, revocationScope: "account_mirror", hostRevocationPending: true })
+        : reply({ error: "Device not found" }, 404);
     }
     const body = await readBody(req);
     if (path === "/api/remote/pairing/offer") return await offerPairing(db, actor, body);
@@ -226,10 +281,15 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     // Hold the active row through signing so revocation cannot commit between
     // the authorization check and minting a new token.
     const result = await db.begin(async tx => {
-      const [device] = await tx`SELECT id, host_id FROM remote_paired_devices
+      const [device] = await tx`SELECT id, host_id, user_email, host_bound_email, routing_id_hash FROM remote_paired_devices
         WHERE org_id = ${actor.orgId} AND id = ${deviceId} AND revoked_at IS NULL FOR SHARE`;
       if (!device) throw new RemoteError("Device not found", 404);
-      if (path === "/api/remote/wakeup") return { ok: true, queued: false, reason: "push_optional" };
+      if (path === "/api/remote/wakeup") {
+        if (!isHuman(actor) || !actor.email || device.user_email !== actor.email) {
+          throw new RemoteError("Device owner session required", 403);
+        }
+        return { ok: true, queued: false, reason: "push_optional" };
+      }
       return relayToken(actor, device, body);
     });
     return reply(result);

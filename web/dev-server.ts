@@ -805,46 +805,64 @@ const demoRemoteDevices: DemoRemoteDevice[] = [
 const demoRemoteOffers = new Map<string, { workspaceId: number; hostId: string; expiresAt: number }>();
 
 function demoRemoteSessions(workspaceId: number) {
-  if (workspaceId !== demoRemoteWorkspace) return { sessions: [], metrics: { fanOut: 0, attentionDemand: 0 } };
+  if (workspaceId !== demoRemoteWorkspace) return { sessions: [], meanNeglectMs: 0, meanInteractionMs: 0, metrics: { fanOut: 0, attentionDemand: 0 } };
   const expiresAtMs = (Math.floor(Date.now() / 300_000) + 1) * 300_000;
+  const nowIso = new Date().toISOString();
   return {
+    meanNeglectMs: 90_000,
+    meanInteractionMs: 30_000,
     metrics: { meanNeglectMs: 90_000, meanInteractionMs: 30_000, fanOut: 4, attentionDemand: 0.25 },
     sessions: [
       {
-        id: "demo-retry", hostId: demoHost, harness: "claude-code", agent: "Claude Code", title: "Bound retry delays", repo: "atlas-api",
-        tier: "NativeRpc", status: "WaitingPermission", autonomy: "Guarded", tainted: true,
-        warning: "The test file came from an external pull request. Review it before running the command.",
-        gate: {
-          bootEpoch: 1, gateId: expiresAtMs.toString(16).padStart(32, "0"), kind: "Exec", summary: "bun test test/retry.test.ts",
-          taint: "UNTRUSTED_FILE", expiresAtMs,
-          operation: {
-            harness: "claude-code", tool_name: "exec", argv: ["bun", "test", "test/retry.test.ts"],
-            cwd: "/workspace/atlas-api", repo: "atlas-api", target_path: null, content_sha256: null, env_delta: [],
+        id: "demo-retry", hostId: demoHost, harness: "claude-code", agent: "claude-code", label: "Bound retry delays", repo: "atlas-api", branch: "feat/retry-bounds",
+        tier: "NativeRpc", status: "WaitingPermission", autonomy: "Guarded", taint: 2, example: true, updatedAt: nowIso,
+        items: [
+          { id: "retry-1", kind: "text", role: "user", text: "Cap exponential backoff at 8 seconds and verify the PR test file.", timestamp: nowIso },
+          { id: "retry-2", kind: "text", role: "assistant", text: "Updated src/retry.ts. I read the external PR test file and want to run it next.", timestamp: nowIso },
+          { id: "retry-3", kind: "diff", diff: [
+            "diff --git a/src/retry.ts b/src/retry.ts", "--- a/src/retry.ts", "+++ b/src/retry.ts",
+            "@@ -12,3 +12,3 @@", " export function delay(attempt: number) {",
+            "-  return 250 * 2 ** attempt", "+  return Math.min(8000, 250 * 2 ** attempt)", " }",
+          ].join("\n"), timestamp: nowIso },
+        ],
+        gates: [
+          {
+            boot_epoch: 1, gate_id: expiresAtMs.toString(16).padStart(32, "0"), kind: "Exec", summary: "bun test test/retry.test.ts",
+            taint: 2, expires_at_ms: expiresAtMs, repo: "atlas-api", state: "pending",
+            operation: {
+              harness: "claude-code", tool_name: "exec", argv: ["bun", "test", "test/retry.test.ts"],
+              cwd: "/workspace/atlas-api", repo: "atlas-api", target_path: null, content_sha256: null, env_delta: [],
+            },
+            operation_digest: "0e2215e0a42817b36c9edbbfe07dfd37110f35119f9e4e4959c1af534d43c571",
           },
-          operationDigest: "0e2215e0a42817b36c9edbbfe07dfd37110f35119f9e4e4959c1af534d43c571",
-        },
-        diff: [
-          "diff --git a/src/retry.ts b/src/retry.ts", "--- a/src/retry.ts", "+++ b/src/retry.ts",
-          "@@ -12,3 +12,3 @@", " export function delay(attempt: number) {",
-          "-  return 250 * 2 ** attempt", "+  return Math.min(8000, 250 * 2 ** attempt)", " }",
-        ].join("\n"),
-      },
-      {
-        id: "demo-sync", hostId: demoHost, harness: "codex", agent: "Codex", title: "Test offline sync", repo: "atlas-client",
-        tier: "LivePty", status: "Running", readOnly: true,
-        terminal: { cols: 80, cursorRow: 4, cursorCol: 0, rows: [
-          "$ bun test test/sync.test.ts", "test/sync.test.ts:", "(pass) resumes an interrupted upload",
-          "(pass) skips duplicate events", "Running reconnect tests…",
+        ],
+        terminal: { rev: 1, cols: 80, rows: 10, cursorRow: 2, cursorCol: 0, lines: [
+          "$ git diff --stat", " src/retry.ts | 2 +-", "Waiting for approval to run bun test test/retry.test.ts",
+          "", "", "", "", "", "", "",
         ] },
       },
       {
-        id: "demo-audit", hostId: demoHost, harness: "antigravity", agent: "Antigravity", title: "Review sync accessibility", repo: "atlas-client",
-        tier: "ObservedHook", status: "Running", readOnly: true,
-        transcript: [
-          { role: "user", text: "Check whether the sync status is announced to screen readers." },
-          { role: "assistant", text: "The offline banner has a status region. The retry counter updates outside it." },
-          { role: "assistant", text: "I’m checking the reconnect path for duplicate announcements." },
+        id: "demo-sync", hostId: demoHost, harness: "codex", agent: "codex", label: "Test offline sync", repo: "atlas-client", branch: "fix/reconnect",
+        tier: "LivePty", status: "Running", readOnly: true, taint: 0, example: true, updatedAt: nowIso,
+        items: [
+          { id: "sync-1", kind: "text", role: "assistant", text: "Attached to the supervised test runner over Live PTY.", timestamp: nowIso },
         ],
+        gates: [],
+        terminal: { rev: 2, cols: 80, rows: 10, cursorRow: 4, cursorCol: 0, lines: [
+          "$ bun test test/sync.test.ts", "test/sync.test.ts:", "(pass) resumes an interrupted upload",
+          "(pass) skips duplicate events", "Running reconnect tests…", "", "", "", "", "",
+        ] },
+      },
+      {
+        id: "demo-audit", hostId: demoHost, harness: "antigravity", agent: "antigravity", label: "Review sync accessibility", repo: "atlas-client", branch: "main",
+        tier: "ObservedHook", status: "Running", readOnly: true, taint: 0, example: true, updatedAt: nowIso,
+        items: [
+          { id: "audit-1", kind: "text", role: "user", text: "Check whether the sync status is announced to screen readers.", timestamp: nowIso },
+          { id: "audit-2", kind: "text", role: "assistant", text: "The offline banner has a status region. The retry counter updates outside it.", timestamp: nowIso },
+          { id: "audit-3", kind: "text", role: "assistant", text: "I’m checking the reconnect path for duplicate announcements.", timestamp: nowIso },
+        ],
+        gates: [],
+        terminal: { rev: 0, cols: 80, rows: 10, cursorRow: 0, cursorCol: 0, lines: ["", "", "", "", "", "", "", "", "", ""] },
       },
     ],
   };
@@ -887,6 +905,9 @@ async function handleDemoRemote(req: Request, url: URL, workspaceId: number) {
   if (route === "POST /api/remote/relay-token" || route === "POST /api/remote/wakeup") {
     if (!devices.some(device => device.id === body?.deviceId && !device.revokedAt)) return json({ error: "Device unavailable" }, 404);
     if (route === "POST /api/remote/wakeup") return json({ ok: true, queued: false, reason: "push_optional", demo: true });
+    if (typeof body?.routingId !== "string" || !/^[0-9a-f]{64}$/i.test(body.routingId)) {
+      return json({ error: "Invalid routingId" }, 400);
+    }
     return json({ demo: true, token: "demo-only", expiresAt: new Date(now + 600_000).toISOString() });
   }
   return json({ error: "not found" }, 404);

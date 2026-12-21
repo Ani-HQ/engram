@@ -166,6 +166,38 @@ pub struct DeviceTrustStore {
 }
 
 impl DeviceTrustStore {
+    pub fn open_readonly(dir: &Path) -> LiveResult<Option<Self>> {
+        let workspace = std::env::var("ENGRAM_WORKSPACE_ID").unwrap_or_else(|_| "local".into());
+        let account = std::env::var("ENGRAM_ACCOUNT_ID")
+            .unwrap_or_else(|_| format!("uid-{}", pty::current_euid()));
+        match dir.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+            Ok(meta) => {
+                if !meta.is_dir() || meta.uid() != pty::current_euid() || meta.mode() & 0o022 != 0
+                {
+                    return Err("unsafe remote data directory".into());
+                }
+            }
+        }
+        let path = dir.join(TRUST_FILE);
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+        let data = TrustData::read(&path)?;
+        if data.workspace_id != workspace || data.account_id != account {
+            return Err("remote account or workspace mismatch".into());
+        }
+        Ok(Some(Self {
+            dir: dir.into(),
+            public_keys: data.public_keys(),
+            data,
+            gates: GateRegistry::new(),
+        }))
+    }
+
     pub fn open(dir: &Path) -> LiveResult<Self> {
         let workspace = std::env::var("ENGRAM_WORKSPACE_ID").unwrap_or_else(|_| "local".into());
         let account = std::env::var("ENGRAM_ACCOUNT_ID")
@@ -351,6 +383,7 @@ impl DeviceTrustStore {
             RemotePeer {
                 host: self.host_public_keys().1,
                 connection: Connection::Pending(Some(pending)),
+                last_received_seq: 0,
             },
             msg2,
         ))
@@ -367,10 +400,11 @@ enum Connection {
 pub struct RemotePeer {
     host: [u8; 32],
     connection: Connection,
+    last_received_seq: u64,
 }
 
 impl RemotePeer {
-    fn receive(&mut self, frame: &[u8]) -> LiveResult<(&mut proto::Transport, Vec<u8>)> {
+    fn receive(&mut self, frame: &[u8]) -> LiveResult<(&mut proto::Transport, &mut u64, Vec<u8>)> {
         let body = match &mut self.connection {
             Connection::Pending(pending) => {
                 let (transport, body) =
@@ -384,7 +418,7 @@ impl RemotePeer {
         let Connection::Active(transport) = &mut self.connection else {
             unreachable!()
         };
-        Ok((transport, body))
+        Ok((transport, &mut self.last_received_seq, body))
     }
 }
 
@@ -652,11 +686,14 @@ impl TranscriptTail {
     pub fn poll(&mut self) -> LiveResult<(proto::ControlTier, Vec<AgentEvent>)> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
-        if !self.path.is_file() {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             return Err("expected a regular transcript file".into());
         }
-        let mut file = std::fs::File::open(&self.path)?;
-        let meta = file.metadata()?;
         let id = Some((meta.dev(), meta.ino()));
         if id != self.file_id || meta.len() < self.offset {
             self.file_id = id;
@@ -718,12 +755,115 @@ struct PendingGate {
     gate: proto::IssuedGate,
     opened: Instant,
     device_id: DeviceId,
+    kind: GateKind,
     action: Operation,
     taint_revision: u64,
     epaper_approve: bool,
 }
 
 const MAX_GATES: usize = 1024;
+const MAX_COMMANDS_PER_DEVICE: usize = 4096;
+
+const ALLOWED_SPAWN_BINARIES: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "agy",
+    "opencode",
+    "aider",
+    "grokbot",
+    "engramd",
+];
+
+fn is_dangerous_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV"
+                | "ENV"
+                | "NODE_OPTIONS"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+                | "GIT_CONFIG_PARAMETERS"
+                | "PATH"
+                | "IFS"
+                | "SHELLOPTS"
+                | "PS4"
+        )
+}
+
+fn validate_spawn_operation(op: &OperationSpec) -> LiveResult<()> {
+    let Some(first) = op.argv.first() else {
+        return Err("spawn operation requires a command".into());
+    };
+    if op
+        .argv
+        .iter()
+        .any(|a| a.contains('\0') || a.chars().any(char::is_control))
+    {
+        return Err("spawn arguments contain invalid control characters".into());
+    }
+    let bin_name = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !ALLOWED_SPAWN_BINARIES.contains(&bin_name) {
+        return Err(format!("spawn binary '{bin_name}' is not in the allowlist").into());
+    }
+    if let Some(cwd) = &op.cwd {
+        if cwd.contains('\0') || cwd.chars().any(char::is_control) {
+            return Err("spawn cwd contains invalid control characters".into());
+        }
+        let path = Path::new(cwd);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("spawn cwd must be an absolute path without '..'".into());
+        }
+    }
+    for (k, v) in &op.env_delta {
+        if k.contains('\0') || v.contains('\0') || is_dangerous_env_key(k) {
+            return Err(format!("disallowed environment variable '{k}'").into());
+        }
+    }
+    Ok(())
+}
+
+fn is_spoofing_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+fn sanitize_summary(text: &str) -> String {
+    text.chars()
+        .map(|c| if is_spoofing_char(c) { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+fn resolve_trusted_binary(candidates: &[&'static str], fallback_name: &str) -> LiveResult<&'static str> {
+    for &path in candidates {
+        if Path::new(path).is_file() {
+            return Ok(path);
+        }
+    }
+    Err(format!("trusted binary for '{fallback_name}' not found").into())
+}
 
 /// Retain only small status receipts once an operation leaves Pending.
 pub struct GateRegistry {
@@ -827,9 +967,18 @@ impl GateRegistry {
         } else {
             let mut fields = serde_json::to_value(op.as_ref())?;
             if let Some(obj) = fields.as_object_mut() {
+                if let Some(Value::Array(env_items)) = obj.get_mut("env_delta") {
+                    for entry in env_items.iter_mut() {
+                        if let Some(pair) = entry.as_array_mut()
+                            && pair.len() == 2
+                        {
+                            pair[1] = Value::String("<redacted>".into());
+                        }
+                    }
+                }
                 obj.retain(|_, v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
             }
-            fields.to_string()
+            sanitize_summary(&fields.to_string())
         };
         let view = gate.to_decision_gate(kind, summary, session.taint);
         // A large Spawn can fit on the wire while its escaped description
@@ -851,6 +1000,7 @@ impl GateRegistry {
                 gate,
                 opened: Instant::now(),
                 device_id: device.device_id,
+                kind,
                 action,
                 taint_revision: session.taint_revision,
                 epaper_approve,
@@ -874,18 +1024,20 @@ impl GateRegistry {
             .pending
             .get_mut(id)
             .ok_or(proto::GateError::NotPending)?;
-        if device.device_id != pending.device_id
-            || clearing != (pending.action == Operation::ClearTaint)
+        let is_reply = matches!(decision.decision, GateDecision::Reply(_));
+        if clearing != (pending.action == Operation::ClearTaint)
             || (decision.decision == GateDecision::Approve
                 && device.display_profile == DisplayProfile::Epaper296x128
                 && !pending.epaper_approve)
-            || matches!(decision.decision, GateDecision::Reply(_))
+            || (is_reply && pending.kind != GateKind::Question)
+            || (!device.caps.contains(DeviceCaps::DECIDE))
         {
             return Err(proto::GateError::Unauthorized.into());
         }
         if pending.taint_revision != session.taint_revision
             && decision.decision == GateDecision::Approve
         {
+            self.finish(id, GateState::Denied);
             return Err("session taint changed, request a new gate".into());
         }
         let key = device.key()?;
@@ -1055,8 +1207,7 @@ pub struct LiveSessionEngine {
     taint: TaintFlags,
     taint_revision: u64,
     seq: u64,
-    last_received: HashMap<DeviceId, u64>,
-    commands: HashSet<(DeviceId, [u8; 16])>,
+    commands: HashMap<DeviceId, (VecDeque<[u8; 16]>, HashSet<[u8; 16]>)>,
     pub attention: AttentionTracker,
 }
 
@@ -1073,10 +1224,24 @@ impl LiveSessionEngine {
             taint: TaintFlags::empty(),
             taint_revision: 0,
             seq: 0,
-            last_received: HashMap::new(),
-            commands: HashSet::new(),
+            commands: HashMap::new(),
             attention: AttentionTracker::default(),
         })
+    }
+
+    fn record_command(&mut self, device_id: DeviceId, cmd_id: [u8; 16]) -> bool {
+        let (order, set) = self.commands.entry(device_id).or_default();
+        if set.contains(&cmd_id) {
+            return false;
+        }
+        if order.len() >= MAX_COMMANDS_PER_DEVICE
+            && let Some(oldest) = order.pop_front()
+        {
+            set.remove(&oldest);
+        }
+        order.push_back(cmd_id);
+        set.insert(cmd_id);
+        true
     }
 
     pub fn native(
@@ -1190,11 +1355,17 @@ impl LiveSessionEngine {
     fn write_pty(&self, device: &DeviceEnrollment, cmd: &ControlCmd) -> LiveResult<()> {
         authorize_command(device.caps, self.tier(), cmd)?;
         let pty = self.pty()?;
-        pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
         match cmd {
-            ControlCmd::PtyInput { data, .. } => pty.send_input(data)?,
-            ControlCmd::Resize { cols, rows, .. } => pty.resize(*cols, *rows)?,
+            ControlCmd::PtyInput { data, .. } => {
+                pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
+                pty.send_input(data)?;
+            }
+            ControlCmd::Resize { cols, rows, .. } => {
+                pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
+                pty.resize(*cols, *rows)?;
+            }
             ControlCmd::Interrupt { .. } => {
+                // Emergency interrupts bypass the exclusive writer/resizer lease.
                 pty.interrupt()?;
             }
             _ => return Err("expected a PTY write".into()),
@@ -1239,7 +1410,7 @@ impl LiveSessionEngine {
         if peer.host != store.host_public_keys().1 {
             return Err("wrong Noise host".into());
         }
-        let (transport, plaintext) = peer.receive(frame)?;
+        let (transport, last_received_seq, plaintext) = peer.receive(frame)?;
         let lock = store.refresh_locked()?;
         let Some(paired) = store
             .data
@@ -1258,14 +1429,11 @@ impl LiveSessionEngine {
         let id = device.device_id;
         if request.session_id != self.id
             || request.session_epoch != self.epoch
-            || self
-                .last_received
-                .get(&id)
-                .is_some_and(|seq| request.seq <= *seq)
+            || request.seq <= *last_received_seq
         {
             return Err("stale or misdirected envelope".into());
         }
-        self.last_received.insert(id, request.seq);
+        *last_received_seq = request.seq;
         let now = now_ms();
         store.gates.observe_clock(now)?;
         let update_seen = paired
@@ -1278,14 +1446,23 @@ impl LiveSessionEngine {
         let mut durable = false;
         let body = match request.body {
             MessageBody::Ping => MessageBody::Pong,
+            MessageBody::ResumeFrom { .. } => {
+                if self.tier() == ControlTier::LivePty {
+                    MessageBody::Event(proto::AgentEvent::Output(
+                        proto::OutputPayload::TerminalPatch(terminal_patch(
+                            self.pty()?.take_full_snapshot(),
+                        )),
+                    ))
+                } else {
+                    MessageBody::Ack { seq: request.seq }
+                }
+            }
             MessageBody::Control(cmd) => {
                 authorize_command(device.caps, self.tier(), &cmd)?;
                 let key = (id, cmd.command_id());
-                if self.commands.len() >= 65_536
-                    || store.data.receipts.contains(&key)
-                    || !self.commands.insert(key)
+                if store.data.receipts.contains(&key) || !self.record_command(id, cmd.command_id())
                 {
-                    return Err("duplicate command or session command limit reached".into());
+                    return Err("duplicate command".into());
                 }
                 durable = matches!(
                     cmd,
@@ -1381,9 +1558,12 @@ impl LiveSessionEngine {
             }
             Spawn { .. } | Handoff { .. } => {
                 // Neither a remote argv nor a handoff target establishes local
-                // containment. Treat it as unresolved, including in Autopilot.
+                // containment. Validate at ingress and treat as unresolved, including in Autopilot.
                 let action = match cmd {
-                    Spawn { operation, .. } => Operation::Spawn(operation),
+                    Spawn { operation, .. } => {
+                        validate_spawn_operation(&operation)?;
+                        Operation::Spawn(operation)
+                    }
                     Handoff { target, .. } => Operation::Handoff(OperationSpec {
                         harness: "edith".into(),
                         tool_name: "Handoff".into(),
@@ -1514,9 +1694,44 @@ impl AttentionTracker {
 pub const MAX_DIFF_BYTES: usize = 32 * 1024;
 
 pub fn live_git_diff(dir: &Path) -> LiveResult<String> {
-    let mut child = Command::new("git")
-        .args(["diff", "--no-ext-diff", "-U3", "--no-textconv", "--"])
+    let git_bin = resolve_trusted_binary(
+        &["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"],
+        "git",
+    )?;
+    // Refuse to run git diff if repo config defines any local clean filter that could execute arbitrary code.
+    let filter_check = Command::new(git_bin)
+        .args(["config", "--local", "--get-regexp", r"^filter\..*\.clean$"])
         .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .output()?;
+    if filter_check.status.success() && !filter_check.stdout.is_empty() {
+        return Err("refusing git diff on repository with local clean filters".into());
+    }
+    let mut child = Command::new(git_bin)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.smudge=",
+            "diff",
+            "--no-ext-diff",
+            "-U3",
+            "--no-textconv",
+            "--",
+        ])
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -1568,18 +1783,25 @@ fn active_pty_sessions(dir: &Path) -> LiveResult<usize> {
     Ok(count)
 }
 
-struct TerminalMode(String);
+struct TerminalMode {
+    stty: &'static str,
+    state: String,
+}
 impl TerminalMode {
     fn raw() -> LiveResult<Self> {
-        let state = Command::new("stty")
+        let stty = resolve_trusted_binary(&["/bin/stty", "/usr/bin/stty"], "stty")?;
+        let state = Command::new(stty)
             .arg("-g")
             .stdin(Stdio::inherit())
             .output()?;
         if !state.status.success() {
             return Err("cannot read terminal mode".into());
         }
-        let guard = Self(String::from_utf8(state.stdout)?.trim().into());
-        if !Command::new("stty")
+        let guard = Self {
+            stty,
+            state: String::from_utf8(state.stdout)?.trim().into(),
+        };
+        if !Command::new(stty)
             .args(["raw", "-echo"])
             .status()?
             .success()
@@ -1592,7 +1814,7 @@ impl TerminalMode {
 
 impl Drop for TerminalMode {
     fn drop(&mut self) {
-        let _ = Command::new("stty").arg(&self.0).status();
+        let _ = Command::new(self.stty).arg(&self.state).status();
     }
 }
 
@@ -1633,7 +1855,10 @@ fn attach_cli(dir: &Path, id: &str) -> LiveResult<()> {
                 None => continue,
             },
             Ok(Some(Exited { .. })) | Ok(None) => return Ok(()),
-            Ok(Some(Error { message })) => return Err(message.into()),
+            Ok(Some(Error { message })) => {
+                eprintln!("warning: {message}");
+                continue;
+            }
             Err(pty::PtyError::Io(e))
                 if matches!(
                     e.kind(),
@@ -1721,13 +1946,23 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
             println!("{}", serde_json::to_string(&invitation)?);
         }
         "remote-status" if args.len() == 1 => {
-            let trust = DeviceTrustStore::open(dir)?;
-            let (ed, x) = trust.host_public_keys();
+            let trust = DeviceTrustStore::open_readonly(dir)?;
+            let (ed_hex, x_hex, paired_devices) = match trust {
+                Some(store) => {
+                    let (ed, x) = store.host_public_keys();
+                    (
+                        Some(hex::encode(ed)),
+                        Some(hex::encode(x)),
+                        store.devices().iter().filter(|d| !d.revoked).count(),
+                    )
+                }
+                None => (None, None, 0),
+            };
             println!(
                 "{}",
-                json!({"host_ed25519_pub":hex::encode(ed), "host_x25519_pub":hex::encode(x),
-                "paired_devices":trust.devices().iter().filter(|d| !d.revoked).count(),
-                "active_pty_sessions":active_pty_sessions(dir)?, "autonomy_default":DEFAULT_AUTONOMY})
+                json!({"host_ed25519_pub": ed_hex, "host_x25519_pub": x_hex,
+                "paired_devices": paired_devices,
+                "active_pty_sessions": active_pty_sessions(dir)?, "autonomy_default": DEFAULT_AUTONOMY})
             );
         }
         _ => return Err("invalid arguments. See engramd --help".into()),
@@ -1797,7 +2032,7 @@ mod tests {
         OperationSpec {
             harness: "codex".into(),
             tool_name: "exec".into(),
-            argv: vec!["pwd".into()],
+            argv: vec!["codex".into(), "app-server".into()],
             cwd: None,
             repo: Some("project".into()),
             target_path: None,
@@ -2321,6 +2556,34 @@ mod tests {
         let decision = c.sign(&s, &gate, GateDecision::Approve, None);
         c.send(&mut store, &mut s, decide(&decision)).unwrap();
         assert_eq!(c.executed, vec![Operation::Spawn(op())]);
+    }
+
+    #[test]
+    fn spawn_rejects_shell_traversal_and_dangerous_env() {
+        let bad_cases = [
+            OperationSpec { argv: vec!["sh".into(), "-c".into(), "id".into()], ..op() },
+            OperationSpec { cwd: Some("/tmp/../etc".into()), ..op() },
+            OperationSpec { cwd: Some("relative/dir".into()), ..op() },
+            OperationSpec { env_delta: vec![("DYLD_INSERT_LIBRARIES".into(), "/tmp/x.dylib".into())], ..op() },
+            OperationSpec { env_delta: vec![("LD_PRELOAD".into(), "/tmp/x.so".into())], ..op() },
+            OperationSpec { env_delta: vec![("NODE_OPTIONS".into(), "--require x".into())], ..op() },
+        ];
+        for bad in bad_cases {
+            assert!(validate_spawn_operation(&bad).is_err(), "expected reject: {:?}", bad);
+        }
+        assert!(validate_spawn_operation(&op()).is_ok());
+        assert_eq!(
+            sanitize_summary("git \u{202E}status\u{200B} ok"),
+            "git \u{FFFD}status\u{FFFD} ok"
+        );
+    }
+
+    #[test]
+    fn open_readonly_does_not_create_trust_store() {
+        let dir = TestDir::new();
+        let nested = dir.0.join("missing");
+        assert!(DeviceTrustStore::open_readonly(&nested).unwrap().is_none());
+        assert!(!nested.exists());
     }
 
     #[test]

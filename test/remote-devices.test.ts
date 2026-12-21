@@ -45,7 +45,7 @@ function fixture() {
     );
     CREATE TABLE remote_paired_devices (
       id PRIMARY KEY, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex,
-      host_id, caps_mask, created_at DEFAULT CURRENT_TIMESTAMP, revoked_at, last_seen_at
+      host_id, caps_mask, routing_id_hash, host_bound_email, created_at DEFAULT CURRENT_TIMESTAMP, revoked_at, last_seen_at
     );
   `);
   const query = (strings: TemplateStringsArray, ...values: (string | number | null)[]) => {
@@ -214,7 +214,15 @@ describe("remote device mirror", () => {
     expect(claims.exp_unix_s).toBeGreaterThanOrEqual(now + 600);
     expect(claims.exp_unix_s).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 600);
     process.env.EDITH_RELAY_AUD = "local-relay";
-    const daemon = normalizeToken({ name: "host", orgId: 7, kind: "token", canWrite: true });
+    const daemon = normalizeToken({ name: "host", orgId: 7, kind: "token", canWrite: true, issuedByEmail: "ada@example.test" });
+    const otherDaemon = normalizeToken({ name: "other-agent", orgId: 7, kind: "token", canWrite: true, issuedByEmail: "bob@example.test" });
+    const bob = { ...member, email: "bob@example.test" };
+    // Non-owner colleague cannot list, revoke, or mint tokens for Ada's device.
+    expect((await f.call("devices", undefined, bob)).data.devices).toEqual([]);
+    expect((await f.call("devices/" + deviceId, undefined, bob)).status).toBe(404);
+    expect((await f.call("relay-token", body, bob)).status).toBe(403);
+    expect((await f.call("relay-token", { ...body, role: "host" }, otherDaemon, { authorization: "Bearer example", "x-engram-console": "" })).status).toBe(403);
+    expect((await f.call("pairing/offer", { ...host, relayUrl: "ws://insecure.example.test/ws" })).status).toBe(400);
     const minted = await f.call("relay-token", { ...body, role: "host" }, daemon, { authorization: "Bearer example", "x-engram-console": "" });
     expect(JSON.parse(Buffer.from(minted.data.token.split(".")[0], "base64url").toString())).toMatchObject({ role: "host", aud: "local-relay" });
     expect((await f.call("wakeup", body)).data).toEqual({ ok: true, queued: false, reason: "push_optional" });
@@ -268,13 +276,13 @@ describe("app assets and offline preview", () => {
     const wasm = await devFetch(request("/vendor/edith-proto-wasm/edith_proto_bg.wasm"));
     await initProto({ module_or_path: await wasm.arrayBuffer() });
     expect(sessions).toHaveLength(3);
-    expect(sessions[0]).toMatchObject({ tier: "NativeRpc", tainted: true, harness: "claude-code" });
-    expect(sessions[0].gate.operationDigest).toBe(compute_op_digest_hex(JSON.stringify(sessions[0].gate.operation)));
-    expect(sessions[0].diff).toContain("@@");
+    expect(sessions[0]).toMatchObject({ tier: "NativeRpc", taint: 2, harness: "claude-code" });
+    expect(sessions[0].gates[0].operation_digest).toBe(compute_op_digest_hex(JSON.stringify(sessions[0].gates[0].operation)));
+    expect(sessions[0].items.some((i: any) => i.kind === "diff" && i.diff.includes("@@"))).toBe(true);
     expect(sessions[1]).toMatchObject({ tier: "LivePty", harness: "codex" });
-    expect(sessions[1].terminal.rows.length).toBeGreaterThan(1);
+    expect(sessions[1].terminal.lines.length).toBeGreaterThan(1);
     expect(sessions[2]).toMatchObject({ tier: "ObservedHook", harness: "antigravity", readOnly: true });
-    expect(sessions[2].transcript.length).toBeGreaterThan(1);
+    expect(sessions[2].items.length).toBeGreaterThan(1);
     expect(JSON.parse(compute_fan_out_json(metrics.meanNeglectMs, metrics.meanInteractionMs))).toEqual({
       fan_out: metrics.fanOut, attention_demand: metrics.attentionDemand,
     });

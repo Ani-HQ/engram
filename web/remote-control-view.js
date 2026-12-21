@@ -210,28 +210,31 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
     actions.append(approveBtn, denyBtn);
     card.append(actions);
 
-    const replyInput = h('input', {
-      type: 'text',
-      placeholder: 'Write an answer or constraint…',
-      'aria-label': `Answer for gate ${gate.gate_id}`,
-      disabled,
-    });
-    const replyForm = h(
-      'form',
-      {
-        class: 'ds-rc-gate-reply',
-        onsubmit: event => {
-          event.preventDefault();
-          const text = String(replyInput.value || '').trim();
-          if (!text) return;
-          onDecide?.(gate.gate_id, 'Reply', text);
-          replyInput.value = '';
+    if (gate.kind === 'Question') {
+      const replyInput = h('input', {
+        type: 'text',
+        placeholder: 'Write an answer or constraint…',
+        'aria-label': `Answer for gate ${gate.gate_id}`,
+        'data-draft-key': `gate-reply:${gate.gate_id}`,
+        disabled,
+      });
+      const replyForm = h(
+        'form',
+        {
+          class: 'ds-rc-gate-reply',
+          onsubmit: event => {
+            event.preventDefault();
+            const text = String(replyInput.value || '').trim();
+            if (!text) return;
+            onDecide?.(gate.gate_id, 'Reply', text);
+            replyInput.value = '';
+          },
         },
-      },
-      replyInput,
-      h('button', { type: 'submit', class: 'ds-button', 'data-action': 'answer', disabled }, 'Answer'),
-    );
-    card.append(replyForm);
+        replyInput,
+        h('button', { type: 'submit', class: 'ds-button', 'data-action': 'answer', disabled }, 'Answer'),
+      );
+      card.append(replyForm);
+    }
   } else if (gate.replyText) {
     card.append(h('p', { class: 'ds-rc-prose' }, `Answer sent: ${gate.replyText}`));
   }
@@ -250,7 +253,7 @@ const QUICK_KEYS = Object.freeze([
 
 export function renderTerminalPanel(session, { onSendInput } = {}) {
   const tier = tierMeta(session.tier);
-  const canWrite = tier.canPtyWrite;
+  const canWrite = tier.canPtyWrite && !session.readOnly;
   const term = session.terminal || { cols: 72, rows: 10, lines: [], cursorRow: 0, cursorCol: 0, rev: 0 };
 
   const wrap = h('section', { class: 'ds-rc-terminal-wrap', 'aria-label': 'Live terminal view' });
@@ -260,7 +263,9 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
         tone: 'warning',
         glyph: icon('eye', { size: 16 }),
         title: `${tier.label} is read-only`,
-        description: 'Direct PTY input and quick keys are disabled for Observed + Hook sessions. Attach a Native RPC or Live PTY session to send keystrokes.',
+        description: session.readOnly
+          ? 'Direct PTY input is disabled for this read-only session.'
+          : 'Direct PTY input and quick keys are available only on writable Live PTY sessions.',
       }),
     );
   }
@@ -328,7 +333,7 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
   const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
 
   for (const gate of session.gates || []) {
-    stream.append(renderDecisionGateCard(gate, { onDecide, onClearTaint }));
+    stream.append(renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled: !tier.canDecide }));
   }
 
   for (const item of session.items || []) {
@@ -407,10 +412,13 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
 export function remoteControlView({ client: externalClient, onError } = {}) {
   const client = externalClient || createRemoteControlClient();
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
+  const draftValues = new Map();
   let voiceState = 'idle';
-  let voiceStatusText = 'Local push-to-talk only. Audio is never uploaded to cloud servers.';
+  let voiceStatusText = 'Local push-to-talk preview. Audio is not uploaded to cloud servers.';
   let mediaRecorder = null;
   let mediaStream = null;
+  let voiceRequestSeq = 0;
+  let voiceMaxTimer = null;
   let pairingDialog = null;
   let startDialog = null;
   let disposed = false;
@@ -419,17 +427,24 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
     try { showToast(msg, { tone }); } catch { /* headless test environment */ }
   }
 
+  function stopTracks(stream) {
+    for (const track of stream?.getTracks?.() || []) track.stop?.();
+  }
+
   function stopRecording() {
+    voiceRequestSeq += 1;
+    clearTimeout(voiceMaxTimer);
+    voiceMaxTimer = null;
     try { mediaRecorder?.stop?.(); } catch { /* ignore */ }
     mediaRecorder = null;
     if (mediaStream) {
-      for (const track of mediaStream.getTracks?.() || []) track.stop?.();
+      stopTracks(mediaStream);
       mediaStream = null;
     }
   }
 
   async function toggleVoice() {
-    if (voiceState === 'recording') {
+    if (voiceState === 'recording' || voiceState === 'requesting') {
       stopRecording();
       voiceState = 'idle';
       voiceStatusText = 'Recording stopped locally. Zero cloud upload.';
@@ -443,27 +458,51 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
       render();
       return;
     }
+    const seq = ++voiceRequestSeq;
+    voiceState = 'requesting';
+    voiceStatusText = 'Waiting for microphone permission…';
+    render();
+    let stream = null;
     try {
-      mediaStream = await mediaDevices.getUserMedia({ audio: true });
+      stream = await mediaDevices.getUserMedia({ audio: true });
+      if (disposed || seq !== voiceRequestSeq) {
+        stopTracks(stream);
+        return;
+      }
+      mediaStream = stream;
       const chunks = [];
-      mediaRecorder = new globalThis.MediaRecorder(mediaStream);
-      mediaRecorder.addEventListener('dataavailable', event => {
-        if (event.data && event.data.size > 0) chunks.push(event.data);
+      let totalBytes = 0;
+      const MAX_VOICE_BYTES = 5 * 1024 * 1024;
+      const recorder = new globalThis.MediaRecorder(stream);
+      mediaRecorder = recorder;
+      recorder.addEventListener('dataavailable', event => {
+        if (event.data && event.data.size > 0 && totalBytes < MAX_VOICE_BYTES) {
+          chunks.push(event.data);
+          totalBytes += event.data.size;
+        }
       });
-      mediaRecorder.addEventListener('stop', () => {
-        if (disposed) return;
-        const totalBytes = chunks.reduce((sum, c) => sum + (c.size || 0), 0);
+      recorder.addEventListener('stop', () => {
+        clearTimeout(voiceMaxTimer);
+        voiceMaxTimer = null;
+        if (stream === mediaStream) mediaStream = null;
+        stopTracks(stream);
+        if (disposed || seq !== voiceRequestSeq) return;
         voiceState = 'idle';
         voiceStatusText = totalBytes > 0
-          ? `Captured ${Math.max(1, Math.round(totalBytes / 1024))} KB locally for host transcription (zero cloud upload).`
+          ? `Captured ${Math.max(1, Math.round(totalBytes / 1024))} KB locally (not sent — connect a paired host to transcribe).`
           : 'No audio captured. Zero cloud upload.';
         render();
       });
-      mediaRecorder.start();
+      recorder.start();
+      voiceMaxTimer = setTimeout(() => {
+        if (mediaRecorder === recorder) stopRecording();
+      }, 60_000);
       voiceState = 'recording';
-      voiceStatusText = 'Listening locally… Tap Stop when finished. Zero cloud upload.';
+      voiceStatusText = 'Listening locally (max 60s)… Tap Stop when finished. Zero cloud upload.';
       render();
     } catch {
+      if (stream) stopTracks(stream);
+      if (disposed || seq !== voiceRequestSeq) return;
       voiceState = 'error';
       voiceStatusText = 'Microphone permission denied. Enable microphone access to use push-to-talk.';
       render();
@@ -481,6 +520,7 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
     } else {
       for (const dev of devices) {
         const id = dev.id || dev.device_id || '';
+        const isRevoked = Boolean(dev.revokedAt);
         list.append(
           h(
             'li',
@@ -491,21 +531,28 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
               h('strong', {}, dev.label || dev.name || 'Paired device'),
               h('span', {}, String(id || 'unknown-id')),
             ),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'ds-button',
-                'data-variant': 'danger',
-                onclick: async () => {
-                  const res = await client.revokeDevice(id);
-                  if (res.ok) safeToast('Device revoked');
-                  else safeToast(res.error || 'Could not revoke device', 'danger');
-                  openPairingDialog();
-                },
-              },
-              'Revoke',
-            ),
+            isRevoked
+              ? pill('Revoked', { tone: 'neutral' })
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'ds-button',
+                    'data-variant': 'danger',
+                    onclick: async () => {
+                      const res = await client.revokeDevice(id);
+                      if (res.ok) {
+                        safeToast(res.hostRevocationPending
+                          ? 'Removed from account list. Also revoke on the host with engramd if offline.'
+                          : 'Device revoked');
+                      } else {
+                        safeToast(res.error || 'Could not revoke device', 'danger');
+                      }
+                      openPairingDialog();
+                    },
+                  },
+                  'Revoke',
+                ),
           ),
         );
       }
@@ -521,10 +568,10 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
         h('p', {}, 'Keys stay non-extractable inside WebCrypto. Nothing leaves your browser unencrypted.'),
       ),
       qrPairCard({
-        workspaceLabel: offer?.workspace_id || '',
-        pairingCode: offer?.pairing_code || 'LOADING…',
-        hostFingerprint: offer?.host_ed25519_pub_hex || offer?.host_fingerprint || '',
-        expiresAtMs: Number(offer?.expires_at_ms) || 0,
+        workspaceLabel: offer?.workspaceLabel || offer?.workspace_id || offer?.hostId || '',
+        pairingCode: offer?.pairingCode || offer?.pairing_code || (state.error ? 'Unavailable' : 'Host offer required'),
+        hostFingerprint: offer?.hostEd25519PubHex || offer?.host_ed25519_pub_hex || offer?.host_fingerprint || '',
+        expiresAtMs: Number(offer?.expiresAtMs ?? offer?.expires_at_ms) || 0,
         onCopyCode: async code => {
           try {
             await globalThis.navigator?.clipboard?.writeText?.(code);
@@ -721,7 +768,13 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
         ),
         h(
           'button',
-          { type: 'button', class: 'ds-button', 'data-action': 'handoff', onclick: () => openStartHandoffDialog(active) },
+          {
+            type: 'button',
+            class: 'ds-button',
+            'data-action': 'handoff',
+            disabled: !activeTier.canDecide,
+            onclick: () => openStartHandoffDialog(active),
+          },
           icon('route', { size: 14 }),
           'Start / Handoff',
         ),
@@ -758,9 +811,10 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
       autonomySwitch({
         value: state.autonomy,
         key: 'rc-autonomy',
+        disabled: !activeTier.canDecide,
         onChange: level => {
           client.setAutonomy(level);
-          safeToast(`Autonomy set to ${level}`);
+          safeToast(state.demoMode ? `Autonomy preview set to ${level}` : `Autonomy set to ${level}`);
         },
       }),
     );
@@ -772,7 +826,9 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
           onSendInput: (sessionId, data) => {
             const res = client.sendPtyInput(sessionId, data);
             if (!res.ok && res.reason === 'tier_read_only') {
-              safeToast('Observed + Hook sessions are read-only.', 'warning');
+              safeToast('Direct terminal input is unavailable for this session tier.', 'warning');
+            } else if (!res.ok && res.reason === 'no_live_transport') {
+              safeToast('Connect a paired host to send live terminal input.', 'warning');
             }
           },
         }),
@@ -782,11 +838,17 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
         renderCardsStream(active, {
           onDecide: async (gateId, decision, replyText) => {
             const res = await client.decideGate(active.id, gateId, decision, replyText);
-            if (res.ok) safeToast(decision === 'Approve' ? 'Approved once' : decision === 'Deny' ? 'Denied' : 'Answer sent');
+            if (res.ok) {
+              const prefix = res.exampleOnly ? 'Example: ' : '';
+              safeToast(`${prefix}${decision === 'Approve' ? 'Approved once' : decision === 'Deny' ? 'Denied' : 'Answer sent'}`);
+            } else {
+              safeToast(res.reason === 'no_live_transport' ? 'Connect a paired host to approve live gates.' : 'Action unavailable for this session tier.', 'warning');
+            }
           },
           onClearTaint: async gateId => {
             const res = await client.clearTaint(active.id, gateId);
-            if (res.ok) safeToast('Taint clear recorded');
+            if (res.ok) safeToast(res.exampleOnly ? 'Example: taint cleared locally' : 'Taint clear recorded');
+            else safeToast('Connect a paired host to clear session taint.', 'warning');
           },
           onSteer: (sessionId, text) => {
             const res = client.sendSteer(sessionId, text);
@@ -796,7 +858,19 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
       );
     }
 
+    root.querySelectorAll?.('input[data-draft-key], textarea[data-draft-key]')?.forEach?.(el => {
+      draftValues.set(el.getAttribute('data-draft-key'), el.value);
+    });
+    const activeEl = globalThis.document?.activeElement;
+    const focusedKey = activeEl?.getAttribute?.('data-draft-key') || null;
     root.replaceChildren(...nodes);
+    if (draftValues.size > 0) {
+      root.querySelectorAll?.('input[data-draft-key], textarea[data-draft-key]')?.forEach?.(el => {
+        const key = el.getAttribute('data-draft-key');
+        if (draftValues.has(key)) el.value = draftValues.get(key);
+        if (focusedKey && key === focusedKey) el.focus?.();
+      });
+    }
   }
 
   const unsubscribe = client.subscribe(render);

@@ -39,6 +39,7 @@ import { workboardView } from "./workboard-view.js";
 import { spheresView } from "./spheres-view.js";
 import { agentUsageView } from "./agent-usage-view.js";
 import { remoteControlView } from "./remote-control-view.js";
+import { createRemoteControlClient, clearStoredSigningKey } from "./remote-control-client.js";
 import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
@@ -2033,7 +2034,23 @@ function workPageView() {
 }
 function remotePageView() {
   remotePanel?.dispose();
-  remotePanel = remoteControlView();
+  const workspaceId = state.session?.org?.id;
+  const keyScope = state.session?.email ? `${workspaceId}:${state.session.email}` : String(workspaceId || '');
+  const scopedFetch = (url, options = {}) => fetch(url, {
+    ...options,
+    credentials: "same-origin",
+    headers: {
+      ...(options.headers || {}),
+      "X-Engram-Console": "1",
+      ...(workspaceId ? { "X-Engram-Workspace": String(workspaceId) } : {}),
+    },
+  });
+  const client = createRemoteControlClient({
+    apiFetch: scopedFetch,
+    keyScope,
+    onAuthError: () => expired(),
+  });
+  remotePanel = remoteControlView({ client });
   return [heading("Remote", "Monitor connected sessions, review gated commands, switch between cards and terminal output, and pair devices with end-to-end encryption."), remotePanel.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
@@ -2203,6 +2220,7 @@ async function signOut() {
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
   remotePanel?.dispose(); remotePanel = null;
+  clearStoredSigningKey().catch(() => {});
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -2219,6 +2237,7 @@ function expired(message = "") {
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
   remotePanel?.dispose(); remotePanel = null;
+  clearStoredSigningKey().catch(() => {});
   ++accessRequest; clearTimeout(accessRefreshTimer); accessSnapshot = null; accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -2365,7 +2384,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", () => { stopLiveWorkspaceStream(); disposeWorkViews(); workboardPanel?.dispose(); spheresPanel?.dispose(); usagePanel?.dispose(); remotePanel?.dispose(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
 window.addEventListener("pageshow", event => {
   if (!event.persisted) return;
-  if (state.session && ["inbox", "jobs", "workboard", "spheres", "usage"].includes(state.view)) render();
+  if (state.session && ["inbox", "jobs", "workboard", "spheres", "usage", "remote"].includes(state.view)) render();
   if (workspacePending(state.session)) { scheduleProvisioning(0); return; }
   connectLiveWorkspaceStream();
   if (friendAccessPresentation(state.session?.access)) refreshFriendAccess();

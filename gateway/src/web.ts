@@ -736,11 +736,18 @@ async function serveStatic(pathname: string, head = false): Promise<Response> {
 
 // A CSP source must be a single origin. In particular, URL parsing alone accepts
 // wildcards, credentials and some punctuation with meaning inside a directive.
+// Only allow wss:// outside localhost so relay tokens are never sent over plaintext ws://.
+function isLocalhostHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+}
 function relayOrigin(): string | null {
   const value = process.env.EDITH_RELAY_WS_ORIGIN;
   if (!value || !/^wss?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?\/?$/i.test(value)) return null;
   try {
-    return new URL(value).origin;
+    const parsed = new URL(value);
+    if (parsed.protocol === "ws:" && !isLocalhostHost(parsed.hostname)) return null;
+    return parsed.origin;
   } catch {
     return null;
   }

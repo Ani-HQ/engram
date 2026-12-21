@@ -7,10 +7,10 @@ export const CONTROL_TIERS = Object.freeze({
     label: 'Native RPC',
     shortLabel: 'Native RPC',
     tone: 'accent',
-    canPtyWrite: true,
+    canPtyWrite: false,
     canSteer: true,
     canDecide: true,
-    description: 'Direct structured RPC channel with live streaming, approvals, and terminal control.',
+    description: 'Direct structured RPC channel with live streaming, approvals, and steering.',
   }),
   LivePty: Object.freeze({
     id: 'LivePty',
@@ -18,8 +18,8 @@ export const CONTROL_TIERS = Object.freeze({
     shortLabel: 'Live PTY',
     tone: 'neutral',
     canPtyWrite: true,
-    canSteer: true,
-    canDecide: true,
+    canSteer: false,
+    canDecide: false,
     description: 'Attached to a supervised terminal session with live screen patches and key input.',
   }),
   ObservedHook: Object.freeze({
@@ -29,8 +29,8 @@ export const CONTROL_TIERS = Object.freeze({
     tone: 'warning',
     canPtyWrite: false,
     canSteer: false,
-    canDecide: true,
-    description: 'Read-only observation with approval hooks. Direct terminal input is unavailable for this session.',
+    canDecide: false,
+    description: 'Read-only observation from provider transcripts. Direct input and approvals are unavailable for this session.',
   }),
 });
 
@@ -236,7 +236,28 @@ function bytesToHex(bytes) {
 
 const KEY_DB_NAME = 'edith-remote-keys-v1';
 const KEY_STORE = 'signing';
-const KEY_ID = 'device-ecdsa-p256';
+const DEFAULT_KEY_SCOPE = 'device-ecdsa-p256';
+const P256_N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
+const P256_HALF_N = P256_N >> 1n;
+
+export function normalizeP256LowS(rawSig) {
+  if (!(rawSig instanceof Uint8Array) || rawSig.length !== 64) return rawSig;
+  let s = 0n;
+  for (let i = 32; i < 64; i++) s = (s << 8n) | BigInt(rawSig[i]);
+  if (s === 0n || s >= P256_N || s <= P256_HALF_N) return rawSig;
+  let lowS = P256_N - s;
+  const out = rawSig.slice();
+  for (let i = 63; i >= 32; i--) {
+    out[i] = Number(lowS & 0xffn);
+    lowS >>= 8n;
+  }
+  return out;
+}
+
+function keyIdForScope(scope) {
+  const clean = String(scope || '').trim();
+  return clean ? `${DEFAULT_KEY_SCOPE}:${clean}` : DEFAULT_KEY_SCOPE;
+}
 
 function openKeyDb() {
   if (typeof indexedDB === 'undefined' || !indexedDB) return Promise.resolve(null);
@@ -255,12 +276,12 @@ function openKeyDb() {
   });
 }
 
-async function readStoredKeyPair(db) {
+async function readStoredKeyPair(db, keyId) {
   if (!db) return null;
   return new Promise(resolve => {
     try {
       const tx = db.transaction(KEY_STORE, 'readonly');
-      const req = tx.objectStore(KEY_STORE).get(KEY_ID);
+      const req = tx.objectStore(KEY_STORE).get(keyId);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
     } catch {
@@ -269,12 +290,28 @@ async function readStoredKeyPair(db) {
   });
 }
 
-async function storeKeyPair(db, pair) {
+async function storeKeyPair(db, keyId, pair) {
   if (!db || !pair) return false;
   return new Promise(resolve => {
     try {
       const tx = db.transaction(KEY_STORE, 'readwrite');
-      tx.objectStore(KEY_STORE).put(pair, KEY_ID);
+      tx.objectStore(KEY_STORE).put(pair, keyId);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function clearStoredSigningKey(scope = '') {
+  const db = await openKeyDb();
+  if (!db) return false;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(KEY_STORE, 'readwrite');
+      if (scope) tx.objectStore(KEY_STORE).delete(keyIdForScope(scope));
+      else tx.objectStore(KEY_STORE).clear();
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
@@ -285,13 +322,14 @@ async function storeKeyPair(db, pair) {
 
 /**
  * Generates and stores a non-extractable ECDSA P-256 signing key pair via WebCrypto.
- * Only the public SPKI key is ever exported. Private key bytes never enter JS memory.
- * Falls back cleanly when WebCrypto/IndexedDB are unavailable (e.g., Bun tests).
+ * Only the raw SEC1 public key point (65 bytes, 04...) is ever exported. Private key
+ * bytes never enter JS memory. Signatures are normalized to canonical low-S.
  */
-export function createSigningKeyManager({ cryptoImpl = globalThis.crypto } = {}) {
+export function createSigningKeyManager({ cryptoImpl = globalThis.crypto, keyScope = '' } = {}) {
   let cachedPair = null;
   let cachedPubHex = '';
   let status = 'idle';
+  const keyId = keyIdForScope(keyScope);
 
   const subtle = cryptoImpl?.subtle || null;
 
@@ -305,19 +343,19 @@ export function createSigningKeyManager({ cryptoImpl = globalThis.crypto } = {})
     }
     try {
       const db = await openKeyDb();
-      let pair = await readStoredKeyPair(db);
+      let pair = await readStoredKeyPair(db, keyId);
       if (!pair?.privateKey || !pair?.publicKey || pair.privateKey.extractable !== false) {
         pair = await subtle.generateKey(
           { name: 'ECDSA', namedCurve: 'P-256' },
           false, // STRICT: non-extractable private signing key handle
           ['sign', 'verify'],
         );
-        await storeKeyPair(db, pair);
+        await storeKeyPair(db, keyId, pair);
       }
       cachedPair = pair;
       if (typeof subtle.exportKey === 'function') {
-        const spki = await subtle.exportKey('spki', pair.publicKey);
-        cachedPubHex = bytesToHex(new Uint8Array(spki));
+        const raw = await subtle.exportKey('raw', pair.publicKey);
+        cachedPubHex = bytesToHex(new Uint8Array(raw));
       }
       status = 'ready';
       return { supported: true, algorithm: 'EcdsaP256', publicKeyHex: cachedPubHex, status };
@@ -339,7 +377,7 @@ export function createSigningKeyManager({ cryptoImpl = globalThis.crypto } = {})
         cachedPair.privateKey,
         input,
       );
-      return { ok: true, signature: new Uint8Array(sigBuffer), algorithm: 'EcdsaP256', reason: null };
+      return { ok: true, signature: normalizeP256LowS(new Uint8Array(sigBuffer)), algorithm: 'EcdsaP256', reason: null };
     } catch {
       return { ok: false, signature: null, algorithm: 'EcdsaP256', reason: 'sign_failed' };
     }
@@ -563,6 +601,7 @@ function normalizeRemoteSession(raw, idx = 0) {
     repo: String(raw?.repo || ''),
     branch: String(raw?.branch || ''),
     tier,
+    readOnly: Boolean(raw?.readOnly),
     status: STATUS_META[raw?.status] ? raw.status : 'Idle',
     taint: normalizeTaintFlags(raw?.taint),
     example: Boolean(raw?.example),
@@ -584,9 +623,11 @@ export function createRemoteControlClient({
   apiFetch = (...args) => globalThis.fetch(...args),
   now = () => Date.now(),
   keyManager = null,
+  keyScope = '',
   onChange = null,
+  onAuthError = null,
 } = {}) {
-  const keys = keyManager || createSigningKeyManager();
+  const keys = keyManager || createSigningKeyManager({ keyScope });
   const listeners = new Set();
   if (typeof onChange === 'function') listeners.add(onChange);
 
@@ -642,11 +683,19 @@ export function createRemoteControlClient({
 
   async function requestJson(url, options = {}) {
     if (typeof apiFetch !== 'function') throw new Error('Network client unavailable.');
+    const headers = {
+      Accept: 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    };
     const response = await apiFetch(url, {
-      credentials: 'same-origin',
-      headers: { Accept: 'application/json', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) },
       ...options,
+      credentials: 'same-origin',
+      headers,
     });
+    if (response?.status === 401) {
+      onAuthError?.();
+    }
     if (!response?.ok) {
       const err = new Error(`Request failed (${response?.status || 'network'})`);
       err.status = response?.status || 0;
@@ -672,10 +721,12 @@ export function createRemoteControlClient({
     try {
       const data = await requestJson('/api/remote/devices');
       const devices = Array.isArray(data?.devices) ? data.devices : Array.isArray(data) ? data : [];
-      commit({ devices });
+      commit({ devices, error: '' });
       return { ok: true, devices };
     } catch (error) {
-      return { ok: false, error: error?.message || 'Could not load paired devices.' };
+      const msg = error?.message || 'Could not load paired devices.';
+      commit({ error: msg });
+      return { ok: false, error: msg };
     }
   }
 
@@ -715,41 +766,55 @@ export function createRemoteControlClient({
     return { ok: true, sessions: fallback, demoMode: true };
   }
 
-  async function requestPairingOffer() {
+  function normalizePairingOffer(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const expiresRaw = raw.expiresAt ?? raw.expires_at ?? raw.expires_at_ms;
+    const expiresAtMs = typeof expiresRaw === 'number'
+      ? expiresRaw
+      : typeof expiresRaw === 'string'
+        ? Date.parse(expiresRaw) || 0
+        : 0;
+    return {
+      ...raw,
+      hostId: raw.hostId || raw.host_id || '',
+      workspaceLabel: raw.workspaceLabel || raw.workspace_id || raw.hostId || raw.host_id || '',
+      pairingCode: raw.pairingCode || raw.pairing_code || '',
+      hostEd25519PubHex: raw.hostEd25519PubHex || raw.host_ed25519_pub_hex || raw.host_fingerprint || '',
+      expiresAtMs,
+    };
+  }
+
+  async function requestPairingOffer(params = null) {
     try {
-      let data;
-      try {
-        data = await requestJson('/api/remote/pairing/offer', { method: 'POST' });
-      } catch (err) {
-        if (err?.status === 405 || err?.status === 404) {
-          data = await requestJson('/api/remote/pairing/offer', { method: 'GET' });
-        } else {
-          throw err;
-        }
-      }
-      const offer = data?.offer || data || null;
+      const data = await requestJson('/api/remote/pairing/offer', {
+        method: 'POST',
+        body: JSON.stringify(params || {}),
+      });
+      const offer = normalizePairingOffer(data?.offer || data);
       commit({ pairingOffer: offer, error: '' });
       return { ok: true, offer };
-    } catch {
-      const demoOffer = {
-        workspace_id: 'example-workspace',
-        pairing_code: 'EXAMPLE-ONLY',
-        host_ed25519_pub_hex: '0000 0000 0000 0000 (offline preview — start daemon to pair)',
-        expires_at_ms: now() + 300_000,
-        example: true,
-      };
-      commit({ pairingOffer: demoOffer });
-      return { ok: false, offer: demoOffer, error: 'Daemon pairing endpoint unreachable. Showing an offline placeholder.' };
+    } catch (error) {
+      if (error?.status === 401 || error?.status === 403) {
+        const msg = error?.status === 401 ? 'Sign in again to pair a device.' : 'Pairing requires write access in this workspace.';
+        commit({ error: msg });
+        return { ok: false, offer: null, error: msg };
+      }
+      const msg = error?.message || 'Could not create pairing offer.';
+      commit({ error: msg });
+      return { ok: false, offer: null, error: msg };
     }
   }
 
-  async function fetchRelayToken(deviceId, role = 'controller') {
+  async function fetchRelayToken(deviceId, role = 'controller', routingId = '') {
     const id = deviceId || state.devices.find(d => !d.revokedAt)?.id || '';
     if (!id) return { ok: false, error: 'No active paired device found.' };
+    if (!/^[0-9a-f]{64}$/i.test(String(routingId || ''))) {
+      return { ok: false, error: 'A 32-byte hex routingId is required.' };
+    }
     try {
       const data = await requestJson('/api/remote/relay-token', {
         method: 'POST',
-        body: JSON.stringify({ deviceId: id, role }),
+        body: JSON.stringify({ deviceId: id, role, routingId: String(routingId).toLowerCase() }),
       });
       commit({ relayToken: data });
       return { ok: true, token: data };
@@ -761,12 +826,21 @@ export function createRemoteControlClient({
   async function revokeDevice(deviceId) {
     if (!deviceId) return { ok: false, error: 'Missing device id.' };
     try {
-      await requestJson(`/api/remote/devices/${encodeURIComponent(String(deviceId))}`, { method: 'DELETE' });
+      const res = await requestJson(`/api/remote/devices/${encodeURIComponent(String(deviceId))}`, { method: 'DELETE' });
+      const revokedAt = new Date(now()).toISOString();
       commit(prev => ({
         ...prev,
-        devices: prev.devices.filter(d => String(d.id || d.device_id) !== String(deviceId)),
+        devices: prev.devices.map(d =>
+          String(d.id || d.device_id) === String(deviceId)
+            ? { ...d, revokedAt: d.revokedAt || revokedAt }
+            : d,
+        ),
       }));
-      return { ok: true };
+      return {
+        ok: true,
+        revocationScope: res?.revocationScope || 'account_mirror',
+        hostRevocationPending: res?.hostRevocationPending !== false,
+      };
     } catch (error) {
       return { ok: false, error: error?.message || 'Could not revoke device.' };
     }
@@ -805,51 +879,65 @@ export function createRemoteControlClient({
   }
 
   async function decideGate(sessionId, gateId, decision, replyText = '') {
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session) return { ok: false, reason: 'session_not_found' };
+    if (!tierMeta(session.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
+    if (!session.example && !state.demoMode) {
+      return { ok: false, signed: false, reason: 'no_live_transport' };
+    }
     const payload = new TextEncoder().encode(JSON.stringify({ sessionId, gateId, decision, replyText, ts: now() }));
     const sigResult = await keys.signBytes(payload);
     commit(prev => ({
       ...prev,
-      sessions: prev.sessions.map(session => {
-        if (session.id !== sessionId) return session;
-        const gates = transitionDecisionGate(session.gates, gateId, decision, {
+      sessions: prev.sessions.map(item => {
+        if (item.id !== sessionId) return item;
+        const gates = transitionDecisionGate(item.gates, gateId, decision, {
           replyText,
           nowMs: now(),
           signed: sigResult.ok,
-          signatureAlg: sigResult.algorithm,
+          signatureAlg: sigResult.ok ? sigResult.algorithm : null,
         });
         const stillPending = gates.some(g => g.state === 'pending');
         return {
-          ...session,
+          ...item,
           gates,
-          status: stillPending ? session.status : 'Running',
+          status: stillPending ? item.status : 'Running',
         };
       }),
     }));
-    return { ok: true, signed: sigResult.ok, reason: sigResult.reason };
+    return { ok: true, signed: sigResult.ok, exampleOnly: true, reason: sigResult.reason };
   }
 
   async function clearTaint(sessionId, gateId = '') {
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session) return { ok: false, reason: 'session_not_found' };
+    if (!session.example && !state.demoMode) {
+      return { ok: false, signed: false, reason: 'no_live_transport' };
+    }
     const payload = new TextEncoder().encode(JSON.stringify({ action: 'ClearTaint', sessionId, gateId, ts: now() }));
     const sigResult = await keys.signBytes(payload);
     commit(prev => ({
       ...prev,
-      sessions: prev.sessions.map(session => {
-        if (session.id !== sessionId) return session;
+      sessions: prev.sessions.map(item => {
+        if (item.id !== sessionId) return item;
         return {
-          ...session,
+          ...item,
           taint: 0,
-          gates: session.gates.map(gate => (gate.gate_id === gateId || !gateId) ? { ...gate, taint: 0 } : gate),
+          gates: item.gates.map(gate => (gate.gate_id === gateId || !gateId) ? { ...gate, taint: 0 } : gate),
         };
       }),
     }));
-    return { ok: true, signed: sigResult.ok, reason: sigResult.reason };
+    return { ok: true, signed: sigResult.ok, exampleOnly: true, reason: sigResult.reason };
   }
 
   function sendPtyInput(sessionId, data) {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
-    if (!tierMeta(session.tier).canPtyWrite) {
+    if (!tierMeta(session.tier).canPtyWrite || session.readOnly) {
       return { ok: false, reason: 'tier_read_only' };
+    }
+    if (!session.example && !state.demoMode) {
+      return { ok: false, reason: 'no_live_transport' };
     }
     const text = String(data ?? '');
     if (!text) return { ok: false, reason: 'empty_input' };
@@ -868,7 +956,7 @@ export function createRemoteControlClient({
           updatedAt: new Date(now()).toISOString(),
           terminal: {
             ...term,
-            rev: term.rev + 1,
+            // Keep terminal.rev strictly host-authoritative so local echo never rejects the next patch.
             lines,
             cursorRow: nextRow,
             cursorCol: nextRow === row ? Math.min(term.cols - 1, (lines[row] || '').length) : 0,
@@ -876,7 +964,7 @@ export function createRemoteControlClient({
         };
       }),
     }));
-    return { ok: true };
+    return { ok: true, exampleOnly: true };
   }
 
   function sendSteer(sessionId, text) {
