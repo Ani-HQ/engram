@@ -1,0 +1,32 @@
+[package]
+name = "edith-remote-fw"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Ani-HQ/engram"
+description = "no_std handheld remote firmware core, security projection, and desktop simulator"
+
+# Temporary standalone workspace block for isolated slice testing.
+# Remove this block when integrating into the root Cargo.toml workspace.
+[workspace]
+
+[features]
+default = ["sim"]
+std = ["edith-proto/std", "dep:rand"]
+sim = ["std"]
+
+[dependencies]
+edith-proto = { path = "../edith-proto", default-features = false }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+rand = { version = "0.8", default-features = false, features = ["std", "std_rng", "getrandom"], optional = true }
+rand_core = { version = "0.6", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+rand_chacha = { version = "0.3", default-features = false }
+
+[[bin]]
+name = "edith-remote-sim"
+path = "src/bin/edith-remote-sim.rs"
+required-features = ["sim"]
