@@ -4,9 +4,10 @@ use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, Limited, LengthLimitError};
 use hyper::{
-    Method, Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
+    Method, Request, Response, StatusCode, body::Incoming, header::AUTHORIZATION,
+    server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -19,14 +20,21 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config, tungstenite::Message};
 
 use crate::{
-    auth::{AuthError, verify_routing_token},
+    auth::{AuthError, MAX_ID_BYTES, verify_admin_bearer, verify_routing_token},
     config::{AUTH_TIMEOUT, RelayConfig, WRITE_TIMEOUT, websocket_config},
     router::{Delivery, Router, Session},
     wire::{RelayClientMsg as Msg, RelayWireError},
 };
 
 const MAX_HEALTH_CONNECTIONS: usize = 32;
+const MAX_ADMIN_BODY_BYTES: usize = 4096;
 pub const AUTH_ERROR_CODE: u16 = 401;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeRequest {
+    device_id: String,
+}
 
 pub struct RelayServer {
     ws: TcpListener,
@@ -111,22 +119,77 @@ async fn listen<F: Future<Output = ()> + Send + 'static>(
     }
 }
 
-async fn health_connection(stream: TcpStream, router: Arc<Router>) {
-    let service = service_fn(|req: Request<Incoming>| {
-        let mut response = Response::new(Full::new(Bytes::new()));
-        if req.method() == Method::GET && req.uri().path() == "/healthz" {
-            let body = serde_json::to_vec(&router.health()).expect("integer counters");
-            *response.body_mut() = Full::new(Bytes::from(body));
-            response
-                .headers_mut()
-                .insert("content-type", "application/json".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
-        } else {
-            *response.status_mut() = StatusCode::NOT_FOUND;
+fn json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    response
+}
+
+fn empty_response(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    response
+}
+
+async fn handle_admin_revocation(req: Request<Incoming>, router: Arc<Router>) -> Response<Full<Bytes>> {
+    let mut auth_headers = req.headers().get_all(AUTHORIZATION).iter();
+    let auth_header = match (auth_headers.next(), auth_headers.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    };
+    if !verify_admin_bearer(&router.config.relay_secret, auth_header) {
+        return empty_response(StatusCode::UNAUTHORIZED);
+    }
+
+    let collected = match Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(err) => {
+            let status = if err.downcast_ref::<LengthLimitError>().is_some() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return empty_response(status);
         }
-        std::future::ready(Ok::<_, Infallible>(response))
+    };
+
+    let Ok(payload) = serde_json::from_slice::<RevokeRequest>(&collected) else {
+        return empty_response(StatusCode::BAD_REQUEST);
+    };
+    if payload.device_id.len() > MAX_ID_BYTES
+        || payload.device_id.trim().is_empty()
+        || payload.device_id.contains(char::is_control)
+    {
+        return empty_response(StatusCode::BAD_REQUEST);
+    }
+
+    router.config.revocations.revoke(&payload.device_id);
+    json_response(StatusCode::OK, Bytes::from_static(br#"{"ok":true}"#))
+}
+
+async fn health_connection(stream: TcpStream, router: Arc<Router>) {
+    let service = service_fn(move |req: Request<Incoming>| {
+        let router = router.clone();
+        async move {
+            let response = if req.method() == Method::GET && req.uri().path() == "/healthz" {
+                let body = serde_json::to_vec(&router.health()).expect("integer counters");
+                json_response(StatusCode::OK, body)
+            } else if req.method() == Method::POST && req.uri().path() == "/admin/revocations" {
+                handle_admin_revocation(req, router).await
+            } else {
+                empty_response(StatusCode::NOT_FOUND)
+            };
+            Ok::<_, Infallible>(response)
+        }
     });
     let http = http1::Builder::new()
         .keep_alive(false)

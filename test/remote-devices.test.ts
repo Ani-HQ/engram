@@ -10,7 +10,7 @@ import { handleWeb } from "../gateway/src/web";
 import { devFetch } from "../web/dev-server";
 import initProto, { compute_fan_out_json, compute_op_digest_hex } from "../web/vendor/edith-proto-wasm/edith_proto.js";
 
-const original = new Map(["EDITH_RELAY_SECRET", "EDITH_RELAY_AUD", "EDITH_RELAY_WS_ORIGIN"].map(key => [key, process.env[key]]));
+const original = new Map(["EDITH_RELAY_SECRET", "EDITH_RELAY_AUD", "EDITH_RELAY_ADMIN_URL", "EDITH_RELAY_WS_ORIGIN"].map(key => [key, process.env[key]]));
 afterEach(() => {
   for (const [key, value] of original) {
     if (value === undefined) delete process.env[key];
@@ -33,7 +33,7 @@ function request(path: string, method = "GET", body?: unknown, headers: Record<s
 
 // Execute the handler's parameterized predicates, RETURNING clauses and transactions
 // offline. SQLite uses database locking and different clock expressions.
-function fixture() {
+function fixture(fetchImpl?: typeof fetch) {
   const db = new Database(":memory:");
   db.exec(`
     CREATE TABLE orgs (id PRIMARY KEY, brain_db, data_db, home_dir, created_at DEFAULT CURRENT_TIMESTAMP);
@@ -72,7 +72,7 @@ function fixture() {
   async function call(path: string, body?: unknown, actor: TokenRecord = member, headers: Record<string, string> = {}) {
     const method = path.startsWith("devices/") ? "DELETE" : body === undefined ? "GET" : "POST";
     const response = await handleRemoteDevicesApi(request("/api/remote/" + path, method, body, headers), {
-      db: sql, authenticate: async () => actor,
+      db: sql, authenticate: async () => actor, fetchImpl,
     });
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
@@ -231,6 +231,126 @@ describe("remote device mirror", () => {
     expect((await f.call("devices")).data.devices[0].revokedAt).toBeTruthy();
     expect((await f.call("relay-token", body)).status).toBe(404);
     expect((await f.call("wakeup", body)).status).toBe(404);
+  });
+
+  test("pushes revocations to the relay admin endpoint and falls back cleanly on errors or invalid URLs", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    let behavior: () => Promise<Response> = async () => Response.json({ ok: true });
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return await behavior();
+    }) as typeof fetch;
+
+    using f = fixture(mockFetch);
+    const pairDevice = async (label: string) => {
+      const { pairingCode } = (await f.call("pairing/offer", host)).data;
+      const paired = await f.call("pairing/complete", { ...controller, label, pairingCode });
+      return paired.data.device.id as string;
+    };
+
+    const devOk = await pairDevice("Push OK");
+    process.env.EDITH_RELAY_SECRET = "  relay admin secret  ";
+    process.env.EDITH_RELAY_ADMIN_URL = "https://relay-admin.example.test/ignored/path";
+    const expectedToken = createHmac("sha256", process.env.EDITH_RELAY_SECRET).update("edith-relay-admin-v1").digest("hex");
+
+    const okRes = await f.call("devices/" + devOk);
+    expect(okRes.status).toBe(200);
+    expect(okRes.data).toEqual({
+      ok: true, revocationScope: "account_and_relay", relayRevoked: true, hostRevocationPending: true,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://relay-admin.example.test/admin/revocations");
+    expect(calls[0].init?.method).toBe("POST");
+    expect(new Headers(calls[0].init?.headers).get("authorization")).toBe(`Bearer ${expectedToken}`);
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ device_id: devOk });
+    expect(calls[0].init?.signal).toBeInstanceOf(AbortSignal);
+
+    // Localhost HTTP is allowed.
+    const devLocal = await pairDevice("Push Local");
+    process.env.EDITH_RELAY_ADMIN_URL = "http://127.0.0.1:8788";
+    const localRes = await f.call("devices/" + devLocal);
+    expect(localRes.data).toEqual({
+      ok: true, revocationScope: "account_and_relay", relayRevoked: true, hostRevocationPending: true,
+    });
+    expect(calls[1].url).toBe("http://127.0.0.1:8788/admin/revocations");
+
+    // Non-2xx relay response still succeeds in the DB mirror.
+    const dev500 = await pairDevice("Push 500");
+    behavior = async () => new Response("nope", { status: 500 });
+    const errStatusRes = await f.call("devices/" + dev500);
+    expect(errStatusRes.status).toBe(200);
+    expect(errStatusRes.data).toEqual({
+      ok: true, revocationScope: "account_mirror", relayRevoked: false, hostRevocationPending: true,
+    });
+
+    // Network/timeout rejection does not fail the DB revocation.
+    const devThrow = await pairDevice("Push Throw");
+    behavior = async () => { throw new Error("timeout"); };
+    const throwRes = await f.call("devices/" + devThrow);
+    expect(throwRes.status).toBe(200);
+    expect(throwRes.data).toEqual({
+      ok: true, revocationScope: "account_mirror", relayRevoked: false, hostRevocationPending: true,
+    });
+
+    // Unsafe admin URLs are skipped without calling fetch.
+    const callsBeforeUnsafe = calls.length;
+    for (const badUrl of [
+      "http://relay.example.test",
+      "https://user:pass@relay.example.test",
+      "https://relay.example.test?foo=1",
+      "https://relay.example.test#frag",
+    ]) {
+      process.env.EDITH_RELAY_ADMIN_URL = badUrl;
+      const res = await f.call("devices/" + devOk);
+      expect(res.status).toBe(200);
+      expect(res.data.relayRevoked).toBe(false);
+    }
+    expect(calls).toHaveLength(callsBeforeUnsafe);
+  });
+
+  test("scopes GET /api/remote/revocations to owners, owning members, and bound host tokens", async () => {
+    using f = fixture();
+    const bob = { ...member, email: "bob@example.test" };
+    const owner = { ...member, email: "owner@example.test", role: "owner" as const };
+    const hostTokenAda = normalizeToken({ name: "ada-host", orgId: 7, kind: "token", canWrite: false, issuedByEmail: "ada@example.test" });
+    const hostTokenBob = normalizeToken({ name: "bob-host", orgId: 7, kind: "token", canWrite: false, issuedByEmail: "bob@example.test" });
+    const unrelatedNoEmailToken = normalizeToken({ name: "unscoped-agent", orgId: 7, kind: "token", canWrite: false });
+    const oauthActor = { ...member, kind: "oauth" as const };
+
+    const pair = async (actor: TokenRecord, label: string) => {
+      const { pairingCode } = (await f.call("pairing/offer", host, actor)).data;
+      return (await f.call("pairing/complete", { ...controller, label, pairingCode }, actor)).data.device.id as string;
+    };
+
+    const adaRevoked = await pair(member, "Ada old");
+    const adaActive = await pair(member, "Ada active");
+    const bobRevoked = await pair(bob, "Bob old");
+    const otherOrgRevoked = await pair(other, "Other org old");
+
+    expect((await f.call("devices/" + adaRevoked, undefined, member)).status).toBe(200);
+    expect((await f.call("devices/" + bobRevoked, undefined, bob)).status).toBe(200);
+    expect((await f.call("devices/" + otherOrgRevoked, undefined, other)).status).toBe(200);
+
+    const ownerFeed = await f.call("revocations", undefined, owner);
+    expect(ownerFeed.status).toBe(200);
+    expect(new Set(ownerFeed.data.revokedDeviceIds)).toEqual(new Set([adaRevoked, bobRevoked]));
+    expect(ownerFeed.data.revokedDeviceIds).not.toContain(adaActive);
+    expect(ownerFeed.data.revokedDeviceIds).not.toContain(otherOrgRevoked);
+
+    const adaFeed = await f.call("revocations", undefined, member);
+    expect(adaFeed.status).toBe(200);
+    expect(adaFeed.data.revokedDeviceIds).toEqual([adaRevoked]);
+
+    const adaHostFeed = await f.call("revocations", undefined, hostTokenAda, { authorization: "Bearer host", "x-engram-console": "" });
+    expect(adaHostFeed.status).toBe(200);
+    expect(adaHostFeed.data.revokedDeviceIds).toEqual([adaRevoked]);
+
+    const bobHostFeed = await f.call("revocations", undefined, hostTokenBob, { authorization: "Bearer host", "x-engram-console": "" });
+    expect(bobHostFeed.status).toBe(200);
+    expect(bobHostFeed.data.revokedDeviceIds).toEqual([bobRevoked]);
+
+    expect((await f.call("revocations", undefined, unrelatedNoEmailToken, { authorization: "Bearer agent", "x-engram-console": "" })).status).toBe(403);
+    expect((await f.call("revocations", undefined, oauthActor, { authorization: "Bearer oauth", "x-engram-console": "" })).status).toBe(403);
   });
 });
 

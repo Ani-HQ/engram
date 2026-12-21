@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use edith_relay::{
-    auth::{Claims, Role, mint_routing_token},
+    auth::{Claims, Role, admin_bearer_token, mint_routing_token},
     config::RelayConfig,
     server::RelayServer,
     wire::{RelayClientMsg as Msg, RelayHeader},
@@ -120,6 +120,21 @@ impl Relay {
         bounded(stream.read_to_string(&mut response)).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 "));
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    async fn post_revocation(&self, auth_header: Option<&str>, body: &str) -> String {
+        let mut stream = bounded(TcpStream::connect(self.health)).await.unwrap();
+        let auth_line = auth_header
+            .map(|h| format!("Authorization: {h}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /admin/revocations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        bounded(stream.write_all(req.as_bytes())).await.unwrap();
+        let mut response = String::new();
+        bounded(stream.read_to_string(&mut response)).await.unwrap();
+        response
     }
 }
 
@@ -332,6 +347,60 @@ async fn revocation_disconnects_idle_peers() {
     })
     .await
     .unwrap();
+    sync(&mut separate).await;
+}
+
+#[tokio::test]
+async fn admin_revocation_endpoint_requires_bearer_and_disconnects_live_session() {
+    let relay = Relay::start(config()).await;
+    let mut host = relay.login(claims(Role::Host)).await;
+    let mut controller = relay.login(claims(Role::Controller)).await;
+    let mut separate = relay
+        .login(Claims {
+            routing_id: [0x55; 32],
+            device_id: "device-two".into(),
+            ..claims(Role::Host)
+        })
+        .await;
+
+    let valid_auth = format!("Bearer {}", admin_bearer_token(SECRET));
+    let payload = r#"{"device_id":"device-one"}"#;
+
+    for bad_auth in [None, Some("Bearer deadbeef"), Some("Basic deadbeef")] {
+        let resp = relay.post_revocation(bad_auth, payload).await;
+        assert!(resp.starts_with("HTTP/1.1 401 "), "unexpected response: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("cache-control: no-store"));
+    }
+    sync(&mut host).await;
+    sync(&mut controller).await;
+
+    for bad_body in [
+        "not-json",
+        r#"{"device_id":""}"#,
+        r#"{"device_id":"bad\nid"}"#,
+        r#"{"device_id":"ok","extra":true}"#,
+    ] {
+        let resp = relay.post_revocation(Some(&valid_auth), bad_body).await;
+        assert!(resp.starts_with("HTTP/1.1 400 "), "unexpected response for {bad_body}: {resp}");
+    }
+    let oversized = format!(r#"{{"device_id":"{}"}}"#, "a".repeat(4097));
+    let oversized_resp = relay.post_revocation(Some(&valid_auth), &oversized).await;
+    assert!(oversized_resp.starts_with("HTTP/1.1 413 "));
+
+    let ok_resp = relay.post_revocation(Some(&valid_auth), payload).await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 "), "unexpected response: {ok_resp}");
+    assert!(ok_resp.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert_eq!(ok_resp.split_once("\r\n\r\n").unwrap().1, r#"{"ok":true}"#);
+
+    timeout(Duration::from_secs(1), async {
+        disconnected(&mut controller).await;
+        disconnected(&mut host).await;
+    })
+    .await
+    .unwrap();
+
+    let token = mint_routing_token(SECRET, &claims(Role::Controller)).unwrap();
+    assert_eq!(denied(&mut relay.socket().await, Msg::Auth { token }).await, 401);
     sync(&mut separate).await;
 }
 

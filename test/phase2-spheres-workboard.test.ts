@@ -296,6 +296,24 @@ describe("Phase 2: NL Policy IR, Conformal Auto-Scoping & CRDT Workboard", () =>
     });
   });
 
+  test("dont mention private startup acquisitions in shared contexts compiles to team read deny", () => {
+    const ir = compileNaturalLanguagePolicy(
+      "dont mention anything about my previous startup acquisitions in shared contexts. it is a private jam",
+    );
+    expect(ir).toEqual({
+      version: 1,
+      effect: "deny",
+      subjects: ["group:team"],
+      spheres: ["personal"],
+      operations: ["read"],
+      topicPatterns: ["acquisitions/*", "startup/*"],
+      excludeTerms: [],
+    });
+    expect(backTranslatePolicy(ir)).toBe(
+      "Deny read access to spheres [personal] matching topics [acquisitions/*, startup/*] for [group:team].",
+    );
+  });
+
   test("/api/spheres requires owner human session and rejects unconfirmed NL policies", async () => {
     const { db, storedPolicies } = makeFakeSpheresDb();
 
