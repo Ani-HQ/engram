@@ -53,6 +53,7 @@ const CONTENT_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
   ".svg": "image/svg+xml; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".woff2": "font/woff2",
@@ -733,23 +734,55 @@ async function serveStatic(pathname: string, head = false): Promise<Response> {
   return notFound();
 }
 
-function fileResponse(pathname: string, head = false, publicBrandAsset = false, status = 200): Response {
+// A CSP source must be a single origin. In particular, URL parsing alone accepts
+// wildcards, credentials and some punctuation with meaning inside a directive.
+function relayOrigin(): string | null {
+  const value = process.env.EDITH_RELAY_WS_ORIGIN;
+  if (!value || !/^wss?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?\/?$/i.test(value)) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function appPolicy(policy: string): string {
+  const relay = relayOrigin();
+  return policy
+    .replace("script-src 'self';", "script-src 'self' 'wasm-unsafe-eval';")
+    .replace("connect-src 'self';", relay ? `connect-src 'self' ${relay};` : "connect-src 'self';");
+}
+
+// Browsers enforce the shell's fallback meta policy in addition to the header.
+// Update just the two app directives, leaving other pages and restrictions intact.
+export function applyAppMetaPolicy(html: string): string {
+  return html.replace(/<meta\s+http-equiv="Content-Security-Policy"[^>]*>/i, appPolicy);
+}
+
+export function staticContentSecurityPolicy(app: boolean, demo = false): string {
+  const policy = `default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors ${demo ? "'self'" : "'none'"}`;
+  return app ? appPolicy(policy) : policy;
+}
+
+async function fileResponse(pathname: string, head = false, publicBrandAsset = false, status = 200): Promise<Response> {
   const isSw = pathname.endsWith("/sw.js") || pathname.endsWith("\\sw.js");
-  return new Response(head ? null : Bun.file(pathname), {
+  const app = pathname === resolve(defaultWebDir(), "index.html");
+  const file = Bun.file(pathname);
+  return new Response(head ? null : app ? applyAppMetaPolicy(await file.text()) : file, {
     status,
     headers: {
       "Content-Type": contentTypeFor(pathname),
       "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "same-origin",
-      "Content-Security-Policy": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      "Content-Security-Policy": staticContentSecurityPolicy(app),
       ...(isSw ? { "Service-Worker-Allowed": "/" } : {}),
       ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}),
     },
   });
 }
 
-async function authenticateCookie(req: Request): Promise<TokenRecord | null> {
+export async function authenticateCookie(req: Request): Promise<TokenRecord | null> {
   const rawToken = parseSessionCookie(req.headers.get("cookie"));
   const actor = rawToken ? await authenticateSecret(rawToken) : null;
   // Hosted console authority comes from email verification and live membership.
