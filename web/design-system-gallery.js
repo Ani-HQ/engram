@@ -1,4 +1,4 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet } from './design-system.js';
+import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -801,4 +801,69 @@ if (openSheetPreview) {
     })(),
   });
   openSheetPreview.addEventListener('click', () => sheet.open());
+}
+
+const rcDiffGallery = document.getElementById('rc-diff-gallery');
+if (rcDiffGallery) {
+  rcDiffGallery.append(diffView({
+    filePath: 'crates/edith-proto/src/autonomy.rs',
+    patch: [
+      '@@ -40,6 +40,8 @@ pub fn evaluate_gate(',
+      '     if !in_worktree || level == Manual {',
+      '         return RequireApproval;',
+      '     }',
+      '-    Exec => Allow,',
+      '+    _ if !taint.is_empty() => RequireApproval,',
+      '+    WriteInWorktree => Allow,',
+      '     Exec | NetworkCall if level == Autopilot => Allow,',
+    ].join('\n'),
+  }));
+}
+
+const rcTerminalGallery = document.getElementById('rc-terminal-gallery');
+if (rcTerminalGallery) {
+  rcTerminalGallery.append(terminalGrid({
+    cols: 56,
+    rows: 6,
+    rev: 12,
+    cursorRow: 4,
+    cursorCol: 2,
+    lines: [
+      '$ bun test web/remote-control-view.test.ts',
+      'bun test v1.2 (example output)',
+      'pass control tier truthfulness',
+      'pass terminal patch gap requests snapshot',
+      '$ ',
+      '',
+    ],
+  }));
+}
+
+const rcPolicyGallery = document.getElementById('rc-policy-gallery');
+const rcPolicyStatus = document.getElementById('rc-policy-status');
+if (rcPolicyGallery) {
+  rcPolicyGallery.append(
+    autonomySwitch({
+      value: 'Guarded',
+      key: 'gallery-autonomy',
+      onChange: level => { if (rcPolicyStatus) rcPolicyStatus.textContent = `Example level set to ${level}.`; },
+    }),
+    taintBanner({
+      flags: (1 << 2) | (1 << 1),
+      detail: 'Example: the session read a fetched URL and an unreviewed file before proposing this command.',
+      onClear: () => { if (rcPolicyStatus) rcPolicyStatus.textContent = 'Example ClearTaint request previewed.'; },
+    }),
+  );
+}
+
+const rcPairGallery = document.getElementById('rc-pair-gallery');
+if (rcPairGallery) {
+  rcPairGallery.append(qrPairCard({
+    workspaceLabel: 'Example workspace',
+    pairingCode: 'K7MQ-9R4X',
+    hostFingerprint: 'ed25519:a4f9 12c0 88b3 4d1e 90fa 6631 cc08 77e2',
+    expiresAtMs: Date.now() + 240_000,
+    onCopyCode: () => {},
+    onRefresh: () => {},
+  }));
 }

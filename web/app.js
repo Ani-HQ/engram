@@ -38,6 +38,7 @@ import { pushNotificationsView } from "./push-notifications-view.js";
 import { workboardView } from "./workboard-view.js";
 import { spheresView } from "./spheres-view.js";
 import { agentUsageView } from "./agent-usage-view.js";
+import { remoteControlView } from "./remote-control-view.js";
 import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
@@ -53,7 +54,7 @@ const palette = commandPalette([], { placeholder: "Search pages and actions…" 
 function paletteGroups() {
   if (!state.session) return [];
   const go = (hash, label, glyph, keywords = "") => ({ label, glyph: icon(glyph, { size: 16 }), keywords, run: () => { location.hash = hash; } });
-  const pages = [go("inbox", "Attention", "bell", "permissions blocked decisions inbox"), go("jobs", "Jobs", "layers", "projects tasks work board"), go("workboard", "Workboard", "workflow", "canvases facets handoffs crdt conflicts"), go("activity", "Activity", "activity", "history tasks timeline"), go("usage", "Usage", "zap", "quota remaining limits rate tokens"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
+  const pages = [go("inbox", "Attention", "bell", "permissions blocked decisions inbox"), go("remote", "Remote", "radio", "live console terminal approval pty handoff"), go("jobs", "Jobs", "layers", "projects tasks work board"), go("workboard", "Workboard", "workflow", "canvases facets handoffs crdt conflicts"), go("activity", "Activity", "activity", "history tasks timeline"), go("usage", "Usage", "zap", "quota remaining limits rate tokens"), go("memory", "Memory", "brain", "pages decisions"), go("connect", "Connections", "plug", "agents keys")];
   if (["owner", "member"].includes(state.session.role)) pages.push(go("spheres", "Spheres", "shield-check", "compartments policy rules scopes"), go("sharing", "Sharing", "share-2", "team excerpts"), go("workspace", "Workspace settings", "settings-2", "members"));
   if (approvalsAvailable()) pages.push(go("approvals", "Memory approvals", "inbox", "requests teammates ask"));
   if (state.session.role === "owner") pages.push(go("showcase", "Public profile", "globe"), go("billing", "Plan & billing", "credit-card", "subscription"));
@@ -146,7 +147,7 @@ const connectionKeyRequests = new Map();
 const connectionMutations = new Map();
 let signupPolicy = null, signupPolicyRequest = null, authPanel = null, signupAdmin = null, jevSettingsPanel = null, pendingInviteEntry = null;
 let analyticsPanel = null, approvalsPanel = null, linkedPanel = null, sharingPanel = null, sharingSwitchError = null, handoffsPanel = null;
-let workboardPanel = null, spheresPanel = null, usagePanel = null, workboardCanvasId = null;
+let workboardPanel = null, spheresPanel = null, usagePanel = null, remotePanel = null, workboardCanvasId = null;
 let liveWorkspaceSource = null, liveStreamWorkspaceId = null, liveStreamConnected = false;
 const liveRefreshTimers = new Map();
 let workPanel = null, runtimePanel = null, pushPanel = null, globalPushPanel = null, workRequestId = null, workJobId = null, workVoiceIntent = false, attentionPendingCount = 0;
@@ -359,7 +360,7 @@ function readRoute() {
   }
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
   const fallbackView = !rawView && isMobileSurface() ? "inbox" : "activity";
-  state.view = ["inbox", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : fallbackView;
+  state.view = ["inbox", "remote", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : fallbackView;
   workRequestId = state.view === "inbox" ? params.get("request") || null : null;
   workVoiceIntent = state.view === "inbox" && params.get("voice") === "1";
   workJobId = state.view === "jobs" ? params.get("job") || null : null;
@@ -466,6 +467,7 @@ function render() {
   workboardPanel?.dispose(); workboardPanel = null;
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
+  remotePanel?.dispose(); remotePanel = null;
   disposeWorkViews();
   authPanel?.dispose(); authPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -479,14 +481,14 @@ function render() {
     return;
   }
   const orgs = state.session.orgs?.length ? state.session.orgs : [state.session.org];
-  const navigation = [["inbox", "Attention", "bell"], ["jobs", "Jobs", "layers"], ["workboard", "Workboard", "workflow"], ["activity", "Activity", "activity"], ["usage", "Usage", "zap"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
+  const navigation = [["inbox", "Attention", "bell"], ["remote", "Remote", "radio"], ["jobs", "Jobs", "layers"], ["workboard", "Workboard", "workflow"], ["activity", "Activity", "activity"], ["usage", "Usage", "zap"], ["memory", "Memory", "brain"], ["connect", "Connections", "plug"]];
   if (["owner", "member"].includes(state.session.role)) navigation.push(["spheres", "Spheres", "shield-check"], ["sharing", "Sharing", "share-2"]);
   if (approvalsAvailable()) navigation.push(["approvals", "Memory approvals", "inbox"]);
   if (state.session.role === "owner") navigation.push(["showcase", "Public profile", "globe"]);
   if (["owner", "member"].includes(state.session.role)) navigation.push(["workspace", "Workspace", "settings-2"]);
   if (state.session.role === "owner") navigation.push(["billing", "Plan & billing", "file-text"]);
   if (isOperator()) navigation.push(["analytics", "Site analytics", "filter"]);
-  const titles = { inbox: "Attention", jobs: "Jobs", workboard: "Workboard", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", usage: "Usage", memory: "Memory", connect: "Connections", spheres: "Spheres", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
+  const titles = { inbox: "Attention", remote: "Remote", jobs: "Jobs", workboard: "Workboard", approvals: "Memory approvals", analytics: "Site analytics", device: "Connect a computer", activity: "Activity", usage: "Usage", memory: "Memory", connect: "Connections", spheres: "Spheres", sharing: "Sharing", showcase: "Public profile", workspace: "Workspace", billing: "Plan & billing" };
   const navigationLink = ([key, label, name]) => el("a", { href: `#${key}`, "aria-current": state.view === key ? "page" : null, onclick: () => { if (navigationOpen) { setNavigationOpen(false); document.querySelector('#main')?.focus({ preventScroll: true }); } } }, icon(name, { size: 18 }), el("span", {}, label));
   const mobileQuickTabs = [
     ["inbox", "Attention", "bell"],
@@ -516,7 +518,7 @@ function render() {
   );
   const workspaceNavigation = navigation.filter(([key]) => !["showcase", "workspace", "billing", "analytics"].includes(key));
   const manageNavigation = navigation.filter(([key]) => ["showcase", "workspace", "billing", "analytics"].includes(key));
-  const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "workboard" ? workboardPageView() : state.view === "spheres" ? spheresPageView() : state.view === "usage" ? usagePageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
+  const content = ["inbox", "jobs"].includes(state.view) ? workPageView() : state.view === "remote" ? remotePageView() : state.view === "workboard" ? workboardPageView() : state.view === "spheres" ? spheresPageView() : state.view === "usage" ? usagePageView() : state.view === "device" ? deviceScreen() : state.view === "activity" ? activityView() : state.view === "memory" ? memoryView() : state.view === "sharing" ? selectiveSharingView() : state.view === "approvals" ? approvalsPageView() : state.view === "analytics" ? siteAnalyticsView() : state.view === "showcase" ? showcaseView() : ["workspace", "billing"].includes(state.view) ? accountView() : connectView();
   if (isMobileSurface() && state.view !== "inbox" && state.view !== "device" && ["owner", "member"].includes(state.session.role) && !isPushPromptDismissed(state.session.org.id)) {
     const workspaceId = state.session.org.id, epoch = authEpoch;
     globalPushPanel = pushNotificationsView({
@@ -1892,6 +1894,7 @@ async function switchOrg(orgId) {
   workboardPanel?.dispose(); workboardPanel = null;
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
+  remotePanel?.dispose(); remotePanel = null;
   ++accessRequest; clearTimeout(accessRefreshTimer); accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -2027,6 +2030,11 @@ function workPageView() {
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"
     ? "Decisions, questions and blockers from your agents."
     : "The goals your agents are working on, with their context and history."), pushPanel?.promptElement, workPanel.element, pushPanel?.element, runtimePanel?.element];
+}
+function remotePageView() {
+  remotePanel?.dispose();
+  remotePanel = remoteControlView();
+  return [heading("Remote", "Monitor connected sessions, review gated commands, switch between cards and terminal output, and pair devices with end-to-end encryption."), remotePanel.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
 function approvalsPageView() {
@@ -2194,6 +2202,7 @@ async function signOut() {
   workboardPanel?.dispose(); workboardPanel = null;
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
+  remotePanel?.dispose(); remotePanel = null;
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   signupAdmin?.dispose(); signupAdmin = null;
@@ -2209,6 +2218,7 @@ function expired(message = "") {
   workboardPanel?.dispose(); workboardPanel = null;
   spheresPanel?.dispose(); spheresPanel = null;
   usagePanel?.dispose(); usagePanel = null;
+  remotePanel?.dispose(); remotePanel = null;
   ++accessRequest; clearTimeout(accessRefreshTimer); accessSnapshot = null; accessError = "";
   invalidateWorkspaceNames();
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
@@ -2270,7 +2280,7 @@ async function loadViewData() {
   else if (activityHandoffsActive()) return;
   else if (state.view === "memory") { if (state.memoryTab === "review") await loadReviews(); else await loadMemories(); }
   else if (state.view === "showcase") await loadShowcase();
-  else if (["sharing", "inbox", "jobs", "workboard", "spheres", "usage"].includes(state.view)) return;
+  else if (["sharing", "remote", "inbox", "jobs", "workboard", "spheres", "usage"].includes(state.view)) return;
   else if (state.view === "device") await loadDevice();
   else if (["workspace", "billing"].includes(state.view)) await loadAccount();
   else await loadConnections();
@@ -2352,7 +2362,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { stopLiveWorkspaceStream(); previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); }
   else { if (workspacePending(state.session)) { scheduleProvisioning(0); return; } connectLiveWorkspaceStream(); if (friendAccessPresentation(state.session?.access)) refreshFriendAccess(); previewWatcher?.resume(); refreshReturnedConnections(); if (currentActivity && dialog.open) fetchActivityDetail({ quiet: true }); if (activityChecksActive() && ["queued", "running"].includes(state.insights?.job?.status)) loadInsights({ jobId: state.insights.job.id, quiet: true }); }
 });
-window.addEventListener("pagehide", () => { stopLiveWorkspaceStream(); disposeWorkViews(); workboardPanel?.dispose(); spheresPanel?.dispose(); usagePanel?.dispose(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
+window.addEventListener("pagehide", () => { stopLiveWorkspaceStream(); disposeWorkViews(); workboardPanel?.dispose(); spheresPanel?.dispose(); usagePanel?.dispose(); remotePanel?.dispose(); pendingInviteEntry = null; authPanel?.clearSecrets(); signupAdmin?.clearSecrets(); sharingPanel?.clearSecrets(); profilePhotoEditor?.dispose(); profilePhotoEditor = null; previewWatcher?.pause(); clearTimeout(activityRefreshTimer); clearTimeout(insightTimer); clearTimeout(provisioningTimer); clearTimeout(accessRefreshTimer); });
 window.addEventListener("pageshow", event => {
   if (!event.persisted) return;
   if (state.session && ["inbox", "jobs", "workboard", "spheres", "usage"].includes(state.view)) render();

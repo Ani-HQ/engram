@@ -1624,3 +1624,336 @@ export function mobileSheet({
     },
   };
 }
+
+/** Git diff hunk viewer with accessible per-line labels and tabular counts. */
+export function diffView({ filePath = 'patch.diff', added, removed, patch = '', label = '' } = {}) {
+  const rawLines = String(patch || '').replace(/\r\n/g, '\n').split('\n');
+  let addCount = 0;
+  let delCount = 0;
+  const parsed = rawLines.map(line => {
+    if (line.startsWith('@@')) return { kind: 'hunk', sigil: '@@', text: line, sr: 'Hunk header: ' };
+    if (line.startsWith('+') && !line.startsWith('+++')) { addCount += 1; return { kind: 'add', sigil: '+', text: line.slice(1), sr: 'Added line: ' }; }
+    if (line.startsWith('-') && !line.startsWith('---')) { delCount += 1; return { kind: 'del', sigil: '−', text: line.slice(1), sr: 'Removed line: ' }; }
+    if (line.startsWith(' ') && line.length > 0) return { kind: 'ctx', sigil: ' ', text: line.slice(1), sr: 'Context line: ' };
+    return { kind: 'ctx', sigil: ' ', text: line, sr: 'Context line: ' };
+  });
+  const totalAdd = Number.isFinite(added) && added >= 0 ? Math.floor(added) : addCount;
+  const totalDel = Number.isFinite(removed) && removed >= 0 ? Math.floor(removed) : delCount;
+
+  const root = document.createElement('section');
+  root.setAttribute('class', 'ds-diff');
+  root.setAttribute('aria-label', label || `Diff for ${filePath}`);
+
+  const head = document.createElement('header');
+  head.setAttribute('class', 'ds-diff-head');
+  const pathEl = document.createElement('span');
+  pathEl.setAttribute('class', 'ds-diff-path');
+  const fileGlyph = document.createElement('span');
+  fileGlyph.setAttribute('class', 'ds-icon');
+  fileGlyph.setAttribute('data-icon', 'file-text');
+  fileGlyph.setAttribute('aria-hidden', 'true');
+  const pathText = document.createElement('span');
+  pathText.textContent = String(filePath || 'patch.diff');
+  pathEl.append(fileGlyph, pathText);
+
+  const counts = document.createElement('span');
+  counts.setAttribute('class', 'ds-diff-counts');
+  counts.setAttribute('aria-label', `${totalAdd} ${totalAdd === 1 ? 'line' : 'lines'} added, ${totalDel} ${totalDel === 1 ? 'line' : 'lines'} removed`);
+  const addSpan = document.createElement('span');
+  addSpan.setAttribute('class', 'ds-diff-add-count');
+  addSpan.setAttribute('aria-hidden', 'true');
+  addSpan.textContent = `+${totalAdd}`;
+  const delSpan = document.createElement('span');
+  delSpan.setAttribute('class', 'ds-diff-del-count');
+  delSpan.setAttribute('aria-hidden', 'true');
+  delSpan.textContent = `−${totalDel}`;
+  counts.append(addSpan, delSpan);
+  head.append(pathEl, counts);
+
+  const body = document.createElement('div');
+  body.setAttribute('class', 'ds-diff-body');
+  body.setAttribute('tabindex', '0');
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', `Diff hunk lines for ${filePath}`);
+  const list = document.createElement('ol');
+  list.setAttribute('class', 'ds-diff-lines');
+  for (const row of parsed) {
+    const item = document.createElement('li');
+    item.setAttribute('class', 'ds-diff-line');
+    item.setAttribute('data-kind', row.kind);
+    const sigil = document.createElement('span');
+    sigil.setAttribute('class', 'ds-diff-sigil');
+    sigil.setAttribute('aria-hidden', 'true');
+    sigil.textContent = row.sigil;
+    const content = document.createElement('code');
+    content.setAttribute('class', 'ds-diff-text');
+    const sr = document.createElement('span');
+    sr.setAttribute('class', 'ds-rc-sr-only');
+    sr.textContent = row.sr;
+    content.append(sr, document.createTextNode ? document.createTextNode(row.text) : row.text);
+    item.append(sigil, content);
+    list.append(item);
+  }
+  body.append(list);
+  root.append(head, body);
+  return root;
+}
+
+/** Monospace virtual terminal screen for vte dirty-row output. */
+export function terminalGrid({ cols = 80, rows = 24, lines = [], cursorRow = -1, cursorCol = -1, label = 'Live terminal screen', rev = null } = {}) {
+  const safeCols = Math.max(1, Number.isFinite(cols) ? Math.floor(cols) : 80);
+  const safeRows = Math.max(1, Number.isFinite(rows) ? Math.floor(rows) : 24);
+  const safeLines = Array.isArray(lines) ? lines : [];
+
+  const root = document.createElement('div');
+  root.setAttribute('class', 'ds-terminal-grid');
+  root.setAttribute('role', 'region');
+  root.setAttribute('tabindex', '0');
+  root.setAttribute('aria-label', String(label || 'Live terminal screen'));
+  root.setAttribute('data-cols', String(safeCols));
+  root.setAttribute('data-rows', String(safeRows));
+  if (rev !== null && rev !== undefined) root.setAttribute('data-rev', String(rev));
+
+  const meta = document.createElement('div');
+  meta.setAttribute('class', 'ds-terminal-meta');
+  const dims = document.createElement('span');
+  dims.textContent = `${safeCols}×${safeRows}`;
+  meta.append(dims);
+  if (rev !== null && rev !== undefined) {
+    const revEl = document.createElement('span');
+    revEl.textContent = `rev ${rev}`;
+    meta.append(revEl);
+  }
+
+  const screen = document.createElement('div');
+  screen.setAttribute('class', 'ds-terminal-screen');
+  const rowCount = Math.max(safeLines.length, Math.min(safeRows, 48));
+  for (let r = 0; r < rowCount; r += 1) {
+    const lineText = String(safeLines[r] ?? '');
+    const rowEl = document.createElement('div');
+    rowEl.setAttribute('class', 'ds-terminal-row');
+    rowEl.setAttribute('data-row', String(r));
+    if (r === cursorRow && cursorCol >= 0) {
+      const padded = lineText.length <= cursorCol ? lineText.padEnd(cursorCol + 1, ' ') : lineText;
+      const before = padded.slice(0, cursorCol);
+      const cell = padded.slice(cursorCol, cursorCol + 1) || ' ';
+      const after = padded.slice(cursorCol + 1);
+      if (before) rowEl.append(document.createTextNode ? document.createTextNode(before) : before);
+      const cursor = document.createElement('span');
+      cursor.setAttribute('class', 'ds-terminal-cursor');
+      cursor.setAttribute('data-cursor', 'true');
+      cursor.textContent = cell;
+      rowEl.append(cursor);
+      if (after) rowEl.append(document.createTextNode ? document.createTextNode(after) : after);
+    } else {
+      rowEl.textContent = lineText || ' ';
+    }
+    screen.append(rowEl);
+  }
+
+  root.append(meta, screen);
+  return root;
+}
+
+const AUTONOMY_DESCRIPTIONS = {
+  Manual: 'Asks for your approval before every read, edit, command, and network call.',
+  Guarded: 'Allows reads and clean edits inside the worktree. Asks before commands, network calls, deploys, or tainted actions.',
+  Autopilot: 'Allows reads, clean edits, commands, and network calls inside the worktree. Always asks before pushes to main, deploys, secrets, migrations, deletes outside the worktree, or tainted actions.',
+};
+
+/** 3-level autonomy segmented switch built on .ds-segmented and slidingIndicator. */
+export function autonomySwitch({ value = 'Guarded', onChange = null, label = 'Autonomy level', disabled = false, key = '' } = {}) {
+  const levels = ['Manual', 'Guarded', 'Autopilot'];
+  let current = levels.includes(value) ? value : 'Guarded';
+
+  const root = document.createElement('div');
+  root.setAttribute('class', 'ds-autonomy-switch');
+  root.setAttribute('data-value', current);
+  if (disabled) root.setAttribute('data-disabled', 'true');
+
+  const track = document.createElement('div');
+  track.setAttribute('class', 'ds-segmented ds-autonomy-track');
+  track.setAttribute('role', 'group');
+  track.setAttribute('aria-label', String(label || 'Autonomy level'));
+
+  const note = document.createElement('p');
+  note.setAttribute('class', 'ds-autonomy-note');
+  note.setAttribute('aria-live', 'polite');
+  note.textContent = AUTONOMY_DESCRIPTIONS[current];
+
+  const buttons = levels.map(level => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = level;
+    btn.setAttribute('data-level', level);
+    btn.setAttribute('aria-pressed', String(level === current));
+    btn.disabled = Boolean(disabled);
+    btn.addEventListener('click', () => {
+      if (disabled || current === level) return;
+      current = level;
+      root.setAttribute('data-value', level);
+      note.textContent = AUTONOMY_DESCRIPTIONS[level];
+      for (const b of buttons) b.setAttribute('aria-pressed', String(b.getAttribute('data-level') === level));
+      if (typeof onChange === 'function') onChange(level);
+    });
+    return btn;
+  });
+
+  for (const btn of buttons) track.append(btn);
+  root.append(track, note);
+  if (!disabled) slidingIndicator(track, { variant: 'pill', key: key || 'ds-autonomy' });
+  return root;
+}
+
+const TAINT_LABELS = [
+  [1 << 0, 'Untrusted external input'],
+  [1 << 1, 'Untrusted file content'],
+  [1 << 2, 'Untrusted network response'],
+  [1 << 3, 'Untrusted tool output'],
+];
+
+/** Honest warning banner shown when untrusted input preceded a pending action. */
+export function taintBanner({ flags = 0, detail = '', onClear = null, clearLabel = 'Request taint clear' } = {}) {
+  const mask = Number.isFinite(flags) ? (flags | 0) : 0;
+  const activeLabels = [];
+  for (const [bit, textLabel] of TAINT_LABELS) {
+    if ((mask & bit) !== 0) activeLabels.push(textLabel);
+  }
+  if (mask !== 0 && activeLabels.length === 0) activeLabels.push('Untrusted context bit set');
+  if (activeLabels.length === 0) activeLabels.push('Untrusted input observed');
+
+  const root = document.createElement('div');
+  root.setAttribute('class', 'ds-taint-banner');
+  root.setAttribute('role', 'alert');
+  root.setAttribute('data-taint-bits', String(mask));
+
+  const iconTile = document.createElement('span');
+  iconTile.setAttribute('class', 'ds-taint-banner-icon');
+  iconTile.setAttribute('aria-hidden', 'true');
+  const glyph = document.createElement('span');
+  glyph.setAttribute('class', 'ds-icon');
+  glyph.setAttribute('data-icon', 'triangle-alert');
+  iconTile.append(glyph);
+
+  const copy = document.createElement('div');
+  copy.setAttribute('class', 'ds-taint-banner-copy');
+  const title = document.createElement('strong');
+  title.textContent = 'Untrusted input read before this action';
+  const body = document.createElement('p');
+  body.textContent = detail || 'This session stays flagged until a signed ClearTaint approval is granted. Automatic execution is blocked.';
+  const flagRow = document.createElement('div');
+  flagRow.setAttribute('class', 'ds-taint-flags');
+  for (const item of activeLabels) {
+    flagRow.append(pill(item, { tone: 'warning' }));
+  }
+  copy.append(title, body, flagRow);
+  root.append(iconTile, copy);
+
+  if (typeof onClear === 'function') {
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.setAttribute('class', 'ds-button ds-taint-action');
+    clearBtn.textContent = String(clearLabel);
+    clearBtn.addEventListener('click', onClear);
+    root.append(clearBtn);
+  }
+  return root;
+}
+
+/** E2EE pairing card displaying host key fingerprint, single-use code and expiry. */
+export function qrPairCard({
+  hostFingerprint = '',
+  pairingCode = '',
+  expiresAtMs = 0,
+  nowMs = Date.now(),
+  workspaceLabel = '',
+  qrNode = null,
+  onCopyCode = null,
+  onRefresh = null,
+} = {}) {
+  const remainingSec = expiresAtMs ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000)) : 0;
+  const expired = Boolean(expiresAtMs && remainingSec <= 0);
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  const countdown = expiresAtMs
+    ? (expired ? 'Expired' : `Expires in ${mins}:${String(secs).padStart(2, '0')}`)
+    : 'Single-use code';
+
+  const root = document.createElement('section');
+  root.setAttribute('class', 'ds-qr-pair');
+  root.setAttribute('aria-label', 'End-to-end encrypted device pairing');
+
+  const head = document.createElement('div');
+  head.setAttribute('class', 'ds-qr-pair-head');
+  const titleWrap = document.createElement('span');
+  titleWrap.setAttribute('class', 'ds-qr-pair-title');
+  const lockGlyph = document.createElement('span');
+  lockGlyph.setAttribute('class', 'ds-icon');
+  lockGlyph.setAttribute('data-icon', 'lock');
+  lockGlyph.setAttribute('aria-hidden', 'true');
+  const titleText = document.createElement('span');
+  titleText.textContent = workspaceLabel ? `Pair device · ${workspaceLabel}` : 'Pair device (E2EE)';
+  titleWrap.append(lockGlyph, titleText);
+
+  const expiryEl = document.createElement('span');
+  expiryEl.setAttribute('class', 'ds-qr-expiry');
+  if (expired) expiryEl.setAttribute('data-expired', 'true');
+  expiryEl.textContent = countdown;
+  head.append(titleWrap, expiryEl);
+
+  const body = document.createElement('div');
+  body.setAttribute('class', 'ds-qr-pair-body');
+
+  const matrix = document.createElement('div');
+  matrix.setAttribute('class', 'ds-qr-matrix');
+  if (typeof Node !== 'undefined' && qrNode instanceof Node) {
+    matrix.append(qrNode);
+  } else {
+    const codeCaption = document.createElement('span');
+    codeCaption.setAttribute('class', 'ds-qr-fingerprint-label');
+    codeCaption.textContent = 'Single-use pairing code';
+    const codeEl = document.createElement('span');
+    codeEl.setAttribute('class', 'ds-qr-code-value');
+    codeEl.setAttribute('data-pairing-code', 'true');
+    codeEl.textContent = pairingCode || '—';
+    matrix.append(codeCaption, codeEl);
+  }
+
+  const fp = document.createElement('div');
+  fp.setAttribute('class', 'ds-qr-fingerprint');
+  const fpLabel = document.createElement('span');
+  fpLabel.setAttribute('class', 'ds-qr-fingerprint-label');
+  fpLabel.textContent = 'Host Ed25519 key fingerprint (compare with terminal before approving)';
+  const fpValue = document.createElement('code');
+  fpValue.setAttribute('class', 'ds-qr-fingerprint-value');
+  fpValue.textContent = hostFingerprint || 'Unavailable';
+  fp.append(fpLabel, fpValue);
+
+  body.append(matrix, fp);
+  root.append(head, body);
+
+  if (typeof onCopyCode === 'function' || typeof onRefresh === 'function') {
+    const actions = document.createElement('div');
+    actions.setAttribute('class', 'ds-qr-pair-actions');
+    if (typeof onCopyCode === 'function') {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.setAttribute('class', 'ds-button primary');
+      copyBtn.disabled = !pairingCode || expired;
+      copyBtn.textContent = 'Copy pairing code';
+      copyBtn.addEventListener('click', () => onCopyCode(pairingCode));
+      actions.append(copyBtn);
+    }
+    if (typeof onRefresh === 'function') {
+      const refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.setAttribute('class', 'ds-button');
+      refreshBtn.textContent = expired ? 'Generate new code' : 'Rotate code';
+      refreshBtn.addEventListener('click', onRefresh);
+      actions.append(refreshBtn);
+    }
+    root.append(actions);
+  }
+
+  return root;
+}
