@@ -743,9 +743,14 @@ export function createRemoteControlClient({
     }
   }
 
-  async function fetchRelayToken() {
+  async function fetchRelayToken(deviceId, role = 'controller') {
+    const id = deviceId || state.devices.find(d => !d.revokedAt)?.id || '';
+    if (!id) return { ok: false, error: 'No active paired device found.' };
     try {
-      const data = await requestJson('/api/remote/relay-token');
+      const data = await requestJson('/api/remote/relay-token', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId: id, role }),
+      });
       commit({ relayToken: data });
       return { ok: true, token: data };
     } catch (error) {
