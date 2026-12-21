@@ -8,6 +8,7 @@ import {
   RELAY_PROTOCOL_VERSION,
   applyTerminalPatch,
   buildDemoSessions,
+  clearStoredSigningKey,
   computeLocalFanOut,
   createEmptyTerminalState,
   createRemoteControlClient,
@@ -714,6 +715,11 @@ describe('edith-proto relay_wire binary codec', () => {
     expect(isValidRelayUrl('ws://relay.engram.example/ws')).toBe(false);
     expect(isValidRelayUrl('wss://user:pass@relay.example/ws')).toBe(false);
     expect(isValidRelayUrl('wss://relay.example/ws?token=leak')).toBe(false);
+
+    // Auth token preserves leading UTF-8 BOM
+    const bomToken = '\ufefftok';
+    const bomDecoded = decodeRelayMsg(encodeRelayMsg({ type: 'Auth', token: bomToken }));
+    expect(bomDecoded).toEqual({ type: 'Auth', token: bomToken });
   });
 });
 
@@ -790,6 +796,7 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     let socket!: FakeWebSocket;
     const connectPromise = client.connectLive({
       ...pairRes.binding,
+      sessionId: 'live-sess-1',
       webSocketFactory: (url: string) => {
         socket = new FakeWebSocket(url);
         return socket as unknown as WebSocket;
@@ -813,33 +820,61 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     const { msg2, peerStatic } = responder.respond(msg1Frame.ciphertext);
     expect(bytesToHex(peerStatic)).toBe(capturedCompleteBody?.x25519PubHex);
 
-    // Deliver msg2 from relay to browser
+    // Deliver msg2 from relay to browser with non-zero session_epoch
     const msg2Packet = encodeRelayMsg({
       type: 'Packet',
-      header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: 0n, seq: 1n, flags: 0 },
+      header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: 42n, seq: 1n, flags: 0 },
       ciphertext: msg2,
     });
     socket.emit('message', { data: msg2Packet.buffer.slice(msg2Packet.byteOffset, msg2Packet.byteOffset + msg2Packet.byteLength) });
+
+    // Must remain 'connecting' until first authenticated host reply arrives
+    expect(client.getState().connectionState).toBe('connecting');
+
+    // Browser sends encrypted Ping with adopted epoch and explicit sessionId as first transport frame
+    expect(socket.sent.length).toBe(3);
+    const firstTransport = decodeRelayMsg(socket.sent[2]);
+    expect(firstTransport.type).toBe('Packet');
+    if (firstTransport.type !== 'Packet') throw new Error('expected Packet');
+    expect(firstTransport.header.session_epoch).toBe(42n);
+    const pingPlain = responder.decrypt(firstTransport.ciphertext);
+    const pingEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(pingPlain), 'RichMobile'));
+    expect(pingEnv.body).toBe('Ping');
+    expect(pingEnv.session_epoch).toBe(42);
+    expect(pingEnv.session_id).toBe('live-sess-1');
+
+    let hostSeq = 1n;
+    const sendHostEnvelope = (hex: string, epoch: bigint = 42n) => {
+      hostSeq += 1n;
+      const ct = responder.encrypt(hexToBytes(hex));
+      const pkt = encodeRelayMsg({
+        type: 'Packet',
+        header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: epoch, seq: hostSeq, flags: 0 },
+        ciphertext: ct,
+      });
+      socket.emit('message', { data: pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength) });
+    };
+
+    // Host sends authenticated Pong -> only now flips to 'connected' and resolves connectLive
+    const pongHex = wasmMod.encode_envelope_hex(JSON.stringify({
+      session_id: 'live-sess-1',
+      session_epoch: '42',
+      seq: '0',
+      timestamp_ms: String(Date.now()),
+      body: 'Pong',
+    }), 'RichMobile');
+    sendHostEnvelope(pongHex);
 
     const connRes = await connectPromise;
     expect(connRes).toEqual({ ok: true, deviceId });
     expect(client.getState().connectionState).toBe('connected');
     expect(client.getState().demoMode).toBe(false);
 
-    // Browser sends encrypted Ping as first transport frame
-    expect(socket.sent.length).toBe(3);
-    const firstTransport = decodeRelayMsg(socket.sent[2]);
-    expect(firstTransport.type).toBe('Packet');
-    if (firstTransport.type !== 'Packet') throw new Error('expected Packet');
-    const pingPlain = responder.decrypt(firstTransport.ciphertext);
-    const pingEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(pingPlain), 'RichMobile'));
-    expect(pingEnv.body).toBe('Ping');
-
     // 3. Host sends encrypted DecisionGate frame
     const gateId = 'aabbccddeeff00112233445566778899';
     const gateEnv = {
       session_id: 'live-sess-1',
-      session_epoch: '1',
+      session_epoch: '42',
       seq: '1',
       timestamp_ms: String(Date.now()),
       body: {
@@ -858,15 +893,6 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
       },
     };
     const gateHex = wasmMod.encode_envelope_hex(JSON.stringify(gateEnv), 'RichMobile');
-    const sendHostEnvelope = (hex: string) => {
-      const ct = responder.encrypt(hexToBytes(hex));
-      const pkt = encodeRelayMsg({
-        type: 'Packet',
-        header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: 0n, seq: 2n, flags: 0 },
-        ciphertext: ct,
-      });
-      socket.emit('message', { data: pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength) });
-    };
     sendHostEnvelope(gateHex);
 
     const sessionAfterGate = client.getState().sessions.find((s: any) => s.id === 'live-sess-1');
@@ -874,12 +900,21 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     expect(sessionAfterGate.gates[0].rawFrameHex).toBe(gateHex);
     expect(sessionAfterGate.gates[0].state).toBe('pending');
 
-    // 4. Controller signs & submits decision — MUST stay 'submitting' until host confirms!
-    const decideRes = await client.decideGate('live-sess-1', gateId, 'Approve');
+    // 4. Controller signs & submits decision — reserves 'submitting' synchronously and rejects double-submit!
+    const decidePromise = client.decideGate('live-sess-1', gateId, 'Approve');
+    expect(client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0].state).toBe('submitting');
+    const duplicateClickRes = await client.decideGate('live-sess-1', gateId, 'Deny');
+    expect(duplicateClickRes).toMatchObject({ ok: false, signed: false, reason: 'gate_not_pending' });
+
+    const decideRes = await decidePromise;
     expect(decideRes).toMatchObject({ ok: true, signed: true, pendingHostConfirmation: true, exampleOnly: false });
     const gateSubmitting = client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0];
     expect(gateSubmitting.state).toBe('submitting');
     expect(gateSubmitting.signed).toBe(true);
+
+    // Duplicate DecisionGate while submitting must be ignored
+    sendHostEnvelope(gateHex);
+    expect(client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0].state).toBe('submitting');
 
     // Host decrypts ControlCmd::Decide and checks signature metadata
     const decidePacket = decodeRelayMsg(socket.sent[socket.sent.length - 1]);
@@ -893,7 +928,7 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     // 5. Host confirms with GateResolved -> only now transitions to 'approved'
     const resolvedHex = wasmMod.encode_envelope_hex(JSON.stringify({
       session_id: 'live-sess-1',
-      session_epoch: '1',
+      session_epoch: '42',
       seq: '2',
       timestamp_ms: String(Date.now()),
       body: { Event: { GateResolved: { gate_id: gateId, decision: 'Approve' } } },
@@ -901,10 +936,14 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     sendHostEnvelope(resolvedHex);
     expect(client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0].state).toBe('approved');
 
-    // 5b. Live PtyInput sends encrypted ControlCmd::PtyInput without mutating terminal.rev
+    // Duplicate DecisionGate after resolution must remain 'approved'
+    sendHostEnvelope(gateHex);
+    expect(client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0].state).toBe('approved');
+
+    // 5b. Live PtyInput sends encrypted ControlCmd::PtyInput without mutating terminal.rev, and rejects >4096 UTF-8 bytes
     const ptyStatusHex = wasmMod.encode_envelope_hex(JSON.stringify({
       session_id: 'live-pty-1',
-      session_epoch: '1',
+      session_epoch: '42',
       seq: '1',
       timestamp_ms: String(Date.now()),
       body: { Event: { Status: { tier: 'LivePty', status: 'Running' } } },
@@ -912,7 +951,7 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     sendHostEnvelope(ptyStatusHex);
     const ptyPatchHex = wasmMod.encode_envelope_hex(JSON.stringify({
       session_id: 'live-pty-1',
-      session_epoch: '1',
+      session_epoch: '42',
       seq: '2',
       timestamp_ms: String(Date.now()),
       body: {
@@ -934,6 +973,7 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     sendHostEnvelope(ptyPatchHex);
     const beforePty = client.getState().sessions.find((s: any) => s.id === 'live-pty-1');
     expect(beforePty.terminal.rev).toBe(5);
+    expect(client.sendPtyInput('live-pty-1', 'é'.repeat(2049))).toEqual({ ok: false, reason: 'input_too_large' });
     const ptyRes = client.sendPtyInput('live-pty-1', 'ls\r');
     expect(ptyRes).toEqual({ ok: true, exampleOnly: false });
     const afterPty = client.getState().sessions.find((s: any) => s.id === 'live-pty-1');
@@ -944,16 +984,62 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     const ptyEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(responder.decrypt(ptyPacket.ciphertext)), 'RichMobile'));
     expect(new TextDecoder().decode(new Uint8Array(ptyEnv.body.Control.PtyInput.data))).toBe('ls\r');
 
-    // 6. disconnectLive closes socket cleanly and updates state
+    // 6. disconnectLive closes socket cleanly and updates state; sendSteer refuses disconnected live session
     client.disconnectLive();
     expect(socket.closed).toBe(true);
     expect(client.getState().connectionState).toBe('disconnected');
+    expect(client.sendSteer('live-sess-1', 'keep going')).toEqual({ ok: false, reason: 'no_live_transport' });
+
+    // 6b. disconnectLive settles a pending connectLive promise cleanly instead of hanging
+    let pendingSocket!: FakeWebSocket;
+    const pendingConnect = client.connectLive({
+      ...pairRes.binding,
+      webSocketFactory: (url: string) => {
+        pendingSocket = new FakeWebSocket(url);
+        return pendingSocket as unknown as WebSocket;
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(pendingSocket).toBeDefined();
+    client.disconnectLive();
+    expect(await pendingConnect).toEqual({ ok: false, error: 'Disconnected.' });
+    expect(pendingSocket.closed).toBe(true);
 
     // 7. revokeDevice passes through relayRevoked: true
     const revRes = await client.revokeDevice(deviceId);
     expect(revRes.relayRevoked).toBe(true);
 
     client.dispose();
+  });
+
+  test('clearStoredSigningKey removes matching localStorage bindings even without indexedDB', async () => {
+    const origStorage = (globalThis as any).localStorage;
+    const map = new Map<string, string>([
+      ['edith-remote-bindings-v1:ws1', '{"a":{"routingId":"11"}}'],
+      ['edith-remote-bindings-v1:ws2', '{"b":{"routingId":"22"}}'],
+      ['unrelated-key', 'keep'],
+    ]);
+    (globalThis as any).localStorage = {
+      get length() { return map.size; },
+      key: (i: number) => [...map.keys()][i] ?? null,
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); },
+    };
+    try {
+      const okScoped = await clearStoredSigningKey('ws1');
+      expect(okScoped).toBe(true);
+      expect(map.has('edith-remote-bindings-v1:ws1')).toBe(false);
+      expect(map.has('edith-remote-bindings-v1:ws2')).toBe(true);
+      expect(map.has('unrelated-key')).toBe(true);
+
+      const okAll = await clearStoredSigningKey('');
+      expect(okAll).toBe(true);
+      expect(map.has('edith-remote-bindings-v1:ws2')).toBe(false);
+      expect(map.has('unrelated-key')).toBe(true);
+    } finally {
+      (globalThis as any).localStorage = origStorage;
+    }
   });
 
   test('pairing dialog renders Pair this browser form and Connect/Disconnect buttons with zero inline styles', async () => {
@@ -1018,6 +1104,49 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
       }
       expect(allNodes.some(n => n.getAttribute('data-form') === 'complete-pairing')).toBe(true);
       expect(allNodes.some(n => n.getAttribute('data-action') === 'connect-live' && n.textContent === 'Connect')).toBe(true);
+      view.dispose();
+    } finally {
+      (globalThis.document as any).body = origBody;
+    }
+  });
+
+  test('opening pairing dialog with null pairingOffer does not auto-call requestPairingOffer', async () => {
+    const bodyChildren: MockElement[] = [];
+    const origBody = (globalThis.document as any).body;
+    (globalThis.document as any).body = {
+      append: (el: MockElement) => { bodyChildren.push(el); },
+    };
+    try {
+      let offerCalls = 0;
+      const mockClient = {
+        getState: () => ({
+          sessions: buildDemoSessions(),
+          activeSessionId: 'demo-claude-auth',
+          viewMode: 'cards',
+          autonomy: 'Guarded',
+          metrics: { maxParallelAgents: 3.5, meanNeglectMs: 28_000, meanInteractionMs: 11_000, attentionDemand: 0.28 },
+          devices: [],
+          bindings: {},
+          liveDeviceId: null,
+          pairingOffer: null,
+          connectionState: 'demo',
+          demoMode: true,
+          error: '',
+          signingStatus: 'ready',
+          pendingSnapshotSessions: [],
+        }),
+        subscribe: () => () => {},
+        init: async () => {},
+        loadDevices: async () => {},
+        requestPairingOffer: async () => { offerCalls += 1; return { ok: false, error: 'nope' }; },
+        dispose: () => {},
+      };
+
+      const view = remoteControlView({ client: mockClient });
+      const pairBtn = walk(view.element as unknown as MockElement).find(n => n.getAttribute('data-action') === 'pair-device')!;
+      pairBtn.dispatch('click');
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(offerCalls).toBe(0);
       view.dispose();
     } finally {
       (globalThis.document as any).body = origBody;

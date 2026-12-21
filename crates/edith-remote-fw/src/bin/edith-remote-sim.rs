@@ -67,10 +67,15 @@ enum Mode {
     Connect(Box<Live>),
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]"
+}
+
 fn relay_url(raw: &str) -> Result<Uri, &'static str> {
-    const INVALID: &str = "--connect requires a ws:// or wss:// URL without userinfo, whitespace, control characters or fragments";
+    const INVALID: &str = "--connect requires a wss:// URL (or ws:// localhost) without userinfo, query, whitespace, control characters or fragments";
     if !(raw.starts_with("ws://") || raw.starts_with("wss://"))
-        || raw.contains(['#', '\\'])
+        || raw.contains(['?', '#', '\\'])
         || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return Err(INVALID);
@@ -80,6 +85,9 @@ fn relay_url(raw: &str) -> Result<Uri, &'static str> {
     let host = authority.host();
     if authority.as_str().contains('@') || host.is_empty() {
         return Err(INVALID);
+    }
+    if raw.starts_with("ws://") && !is_loopback_host(host) {
+        return Err("--connect requires wss:// outside localhost".into());
     }
     if host.contains(['[', ']']) {
         let address = host
@@ -119,7 +127,12 @@ fn parse_args() -> Result<(Mode, Output), String> {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
-            "--ascii" => ascii = true,
+            "--ascii" => {
+                if ascii {
+                    return Err("duplicate --ascii".into());
+                }
+                ascii = true;
+            }
             "--screen" | "--png" | "--scale" | "--connect" | "--token" | "--routing-id"
             | "--host-x25519" | "--host-ed25519" | "--device-secret" | "--signer-secret"
             | "--device-id" | "--session" | "--timeout-secs" | "--auto-decision" => {
@@ -141,11 +154,14 @@ fn parse_args() -> Result<(Mode, Output), String> {
         .remove("--scale")
         .map_or(Ok(2), |s| s.parse::<u32>())
         .map_err(|_| "--scale requires an integer 1..=8")?;
+    if !(1..=8).contains(&scale) {
+        return Err("--scale must be in 1..=8".into());
+    }
     let png = flags.remove("--png").map(PathBuf::from);
     let output = Output {
-        ascii: ascii || (png.is_none() && !flags.contains_key("--connect")),
+        ascii: ascii || png.is_none(),
         png,
-        scale: scale.clamp(1, 8), // Preserve the preview's clamping behavior.
+        scale,
     };
     let Some(raw_url) = flags.remove("--connect") else {
         let screen = flags.remove("--screen").unwrap_or_else(|| "fleet".into());

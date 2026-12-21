@@ -244,6 +244,7 @@ async function pushRelayRevocation(deviceId: string, fetchImpl: typeof fetch): P
   try {
     const response = await fetchImpl(`${origin}/admin/revocations`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
@@ -251,7 +252,12 @@ async function pushRelayRevocation(deviceId: string, fetchImpl: typeof fetch): P
       body: JSON.stringify({ device_id: deviceId }),
       signal: AbortSignal.timeout(2000),
     });
-    return response.ok;
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
+      return false;
+    }
+    const payload = await response.json().catch(() => null);
+    return payload !== null && typeof payload === "object" && (payload as Record<string, unknown>).ok === true;
   } catch {
     return false;
   }

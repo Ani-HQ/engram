@@ -2050,7 +2050,7 @@ function remotePageView() {
     keyScope,
     onAuthError: () => expired(),
   });
-  remotePanel = remoteControlView({ client });
+  remotePanel = remoteControlView({ client, ownsClient: true });
   return [heading("Remote", "Monitor connected sessions, review gated commands, switch between cards and terminal output, and pair devices with end-to-end encryption."), remotePanel.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
@@ -2251,6 +2251,7 @@ function expired(message = "") {
 }
 function renderAuth(mode = "email", message = "") {
   disposeWorkViews(); workViewState.clear();
+  remotePanel?.dispose(); remotePanel = null;
   mode = signupAuthMode(mode, signupPolicy);
   sharingPanel?.dispose(); sharingPanel = null; analyticsPanel?.dispose(); analyticsPanel = null; approvalsPanel?.dispose(); approvalsPanel = null; linkedPanel?.dispose(); linkedPanel = null; handoffsPanel?.dispose(); handoffsPanel = null;
   authPanel?.dispose(); signupAdmin?.dispose(); signupAdmin = null;

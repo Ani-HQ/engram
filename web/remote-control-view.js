@@ -411,7 +411,7 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
   return stream;
 }
 
-export function remoteControlView({ client: externalClient, onError } = {}) {
+export function remoteControlView({ client: externalClient, ownsClient = !externalClient, onError } = {}) {
   const client = externalClient || createRemoteControlClient();
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
@@ -423,6 +423,7 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
   let voiceMaxTimer = null;
   let pairingDialog = null;
   let startDialog = null;
+  let lastPairedBinding = null;
   let disposed = false;
 
   function safeToast(msg, tone = 'success') {
@@ -567,12 +568,17 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
                   onclick: async () => {
                     const res = await client.revokeDevice(id);
                     if (res.ok) {
+                      if (lastPairedBinding?.deviceId && String(lastPairedBinding.deviceId).toLowerCase() === String(id).toLowerCase()) {
+                        lastPairedBinding = null;
+                      }
                       safeToast(
-                        res.relayRevoked === true
-                          ? 'Device revoked in account and disconnected from relay.'
-                          : res.hostRevocationPending
-                            ? 'Removed from account list. Also revoke on the host with engramd if offline.'
-                            : 'Device revoked',
+                        res.relayRevoked === true && res.hostRevocationPending
+                          ? 'Revoked in account and disconnected from relay. Also revoke on the host with engramd if offline.'
+                          : res.relayRevoked === true
+                            ? 'Device revoked in account and disconnected from relay.'
+                            : res.hostRevocationPending
+                              ? 'Removed from account list. Also revoke on the host with engramd if offline.'
+                              : 'Device revoked',
                       );
                     } else {
                       safeToast(res.error || 'Could not revoke device', 'danger');
@@ -627,6 +633,7 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
           const res = await client.completePairing({ pairingCode, label });
           if (res.ok) {
             pairCodeInput.value = '';
+            lastPairedBinding = res.binding || null;
             safeToast('Browser paired with host.');
           } else {
             safeToast(res.error || 'Could not complete pairing.', 'danger');
@@ -643,6 +650,37 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
         h('button', { type: 'submit', class: 'ds-button primary', 'data-action': 'complete-pairing' }, 'Pair this browser'),
       ),
     );
+
+    const enrolledBox = lastPairedBinding?.routingId
+      ? h(
+          'div',
+          { class: 'ds-rc-card', 'data-panel': 'paired-enrollment' },
+          h(
+            'div',
+            { class: 'ds-rc-card-head' },
+            h('span', { class: 'ds-rc-card-title' }, icon('shield-check', { size: 14 }), 'Enrollment details for host'),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button',
+                'data-action': 'copy-routing-id',
+                onclick: async () => {
+                  try {
+                    await globalThis.navigator?.clipboard?.writeText?.(String(lastPairedBinding.routingId));
+                    safeToast('Routing ID copied');
+                  } catch {
+                    safeToast('Select and copy the routing ID manually', 'warning');
+                  }
+                },
+              },
+              'Copy routing ID',
+            ),
+          ),
+          h('p', { class: 'ds-rc-inline-status' }, `Device ID: ${lastPairedBinding.deviceId || 'unknown'}`),
+          h('p', { class: 'ds-rc-inline-status' }, `Routing ID: ${lastPairedBinding.routingId}`),
+        )
+      : null;
 
     const dialog = h(
       'dialog',
@@ -667,10 +705,12 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
           }
         },
         onRefresh: async () => {
-          await client.requestPairingOffer();
-          openPairingDialog();
+          const res = await client.requestPairingOffer();
+          if (res?.ok && res.offer && pairingDialog?.open) openPairingDialog();
+          else if (!res?.ok) safeToast(res?.error || 'Could not create pairing offer.', 'danger');
         },
       }),
+      enrolledBox,
       completeForm,
       h('h3', { class: 'ds-rc-card-title' }, 'Paired devices'),
       list,
@@ -683,7 +723,6 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
     pairingDialog = dialog;
     document.body?.append?.(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal();
-    if (!offer) client.requestPairingOffer().then(() => { if (dialog.open) openPairingDialog(); });
   }
 
   function openStartHandoffDialog(activeSession) {
@@ -900,8 +939,18 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
         key: 'rc-autonomy',
         disabled: !activeTier.canDecide,
         onChange: level => {
-          client.setAutonomy(level);
-          safeToast(state.demoMode ? `Autonomy preview set to ${level}` : `Autonomy set to ${level}`);
+          const res = client.setAutonomy(level);
+          if (!res?.ok) {
+            safeToast(res?.reason === 'tier_read_only' ? 'Autonomy change unavailable for this session tier.' : 'Could not update autonomy policy.', 'warning');
+            return;
+          }
+          safeToast(
+            res.pendingHostConfirmation
+              ? `Requested autonomy ${level} — waiting for host confirmation`
+              : state.demoMode
+                ? `Autonomy preview set to ${level}`
+                : `Autonomy set to ${level}`,
+          );
         },
       }),
     );
@@ -914,6 +963,8 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
             const res = client.sendPtyInput(sessionId, data);
             if (!res.ok && res.reason === 'tier_read_only') {
               safeToast('Direct terminal input is unavailable for this session tier.', 'warning');
+            } else if (!res.ok && res.reason === 'input_too_large') {
+              safeToast('Terminal input exceeds the 4 KB limit.', 'warning');
             } else if (!res.ok && res.reason === 'no_live_transport') {
               safeToast('Connect a paired host to send live terminal input.', 'warning');
             }
@@ -942,7 +993,14 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
           },
           onSteer: (sessionId, text) => {
             const res = client.sendSteer(sessionId, text);
-            if (!res.ok) safeToast('Steering unavailable for this session tier.', 'warning');
+            if (!res.ok) {
+              safeToast(
+                res.reason === 'no_live_transport'
+                  ? 'Connect a paired host to steer live sessions.'
+                  : 'Steering unavailable for this session tier.',
+                'warning',
+              );
+            }
           },
         }),
       );
@@ -973,11 +1031,12 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
     refreshQuietly: () => client.loadDevices(),
     dispose() {
       disposed = true;
+      lastPairedBinding = null;
       stopRecording();
       unsubscribe();
       pairingDialog?.remove();
       startDialog?.remove();
-      if (!externalClient) client.dispose();
+      if (ownsClient) client.dispose();
     },
   };
 }

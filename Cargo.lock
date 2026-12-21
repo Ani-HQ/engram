@@ -414,12 +414,15 @@ name = "edith-remote-fw"
 version = "0.1.0"
 dependencies = [
  "edith-proto",
+ "futures-util",
  "hex",
  "p256",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "sha2",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

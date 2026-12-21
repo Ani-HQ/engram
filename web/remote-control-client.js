@@ -453,7 +453,7 @@ export function decodeRelayMsg(buffer) {
         throw new RangeError('Invalid Auth token length.');
       }
       const tokenBytes = bytes.subarray(RELAY_ENVELOPE_BYTES + 4, RELAY_ENVELOPE_BYTES + 4 + tokenLen);
-      const token = new TextDecoder('utf-8', { fatal: true }).decode(tokenBytes);
+      const token = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(tokenBytes);
       return { type: 'Auth', token };
     }
     case RELAY_TAG.Packet: {
@@ -594,10 +594,31 @@ async function storeKeyPair(db, keyId, pair) {
   });
 }
 
+function clearStoredBindings(scope = '') {
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return false;
+    if (scope) {
+      storage.removeItem(bindingsStorageKey(scope));
+      return true;
+    }
+    const keysToRemove = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith(BINDINGS_STORAGE_PREFIX)) keysToRemove.push(k);
+    }
+    for (const k of keysToRemove) storage.removeItem(k);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function clearStoredSigningKey(scope = '') {
+  const bindingsCleared = clearStoredBindings(scope);
   const db = await openKeyDb();
-  if (!db) return false;
-  return new Promise(resolve => {
+  if (!db) return bindingsCleared;
+  const dbCleared = await new Promise(resolve => {
     try {
       const tx = db.transaction(KEY_STORE, 'readwrite');
       if (scope) {
@@ -612,6 +633,7 @@ export async function clearStoredSigningKey(scope = '') {
       resolve(false);
     }
   });
+  return bindingsCleared || dbCleared;
 }
 
 async function loadOrCreateX25519Secret({ cryptoImpl = globalThis.crypto, keyScope = '', cached = null } = {}) {
@@ -943,6 +965,7 @@ export function createRemoteControlClient({
   let wasmMod = null;
   let cachedX25519Secret = null;
   let liveConn = null;
+  let connectGen = 0;
   let disposed = false;
 
   let state = {
@@ -1243,6 +1266,7 @@ export function createRemoteControlClient({
   }
 
   function disconnectLive() {
+    connectGen += 1;
     const conn = liveConn;
     liveConn = null;
     if (conn) {
@@ -1396,6 +1420,7 @@ export function createRemoteControlClient({
       try { sendEncryptedEnvelope(conn, sessionId, 'Pong', { sessionEpoch: envEpoch }); } catch { /* ignore */ }
       return;
     }
+    if (body === 'Pong') return;
     if (!body || typeof body !== 'object' || !body.Event) return;
     const event = body.Event;
     const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
@@ -1523,9 +1548,13 @@ export function createRemoteControlClient({
         rawFrameHex,
       };
       commit(prev => {
+        let changed = false;
         const sessions = ensureLiveSession(prev.sessions).map(s => {
           if (s.id !== sessionId) return s;
-          const nextGates = s.gates.some(g => g.gate_id === gateObj.gate_id)
+          const existing = s.gates.find(g => g.gate_id === gateObj.gate_id);
+          if (existing && existing.state !== 'pending') return s;
+          changed = true;
+          const nextGates = existing
             ? s.gates.map(g => (g.gate_id === gateObj.gate_id ? { ...g, ...gateObj } : g))
             : [...s.gates, gateObj];
           return {
@@ -1535,6 +1564,7 @@ export function createRemoteControlClient({
             updatedAt: timestamp,
           };
         });
+        if (!changed) return prev;
         return {
           ...prev,
           demoMode: false,
@@ -1583,21 +1613,31 @@ export function createRemoteControlClient({
     }
   }
 
+  function bytesEqual(a, b) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.byteLength !== b.byteLength) return false;
+    let diff = 0;
+    for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+  }
+
   async function connectLive({
     deviceId,
     relayUrl,
     routingId,
     hostX25519PubHex,
     hostEd25519PubHex,
+    sessionId = '',
     webSocketFactory = url => new WebSocket(url),
     timeoutMs = 15_000,
   } = {}) {
     disconnectLive();
+    const myGen = ++connectGen;
 
     const cleanDeviceId = String(deviceId || '').trim().toLowerCase();
     const cleanRoutingId = String(routingId || '').trim().toLowerCase();
     const cleanHostX = String(hostX25519PubHex || '').trim().toLowerCase();
     const cleanHostEd = String(hostEd25519PubHex || '').trim().toLowerCase();
+    const cleanSessionId = String(sessionId || '').trim();
 
     if (!cleanDeviceId) return { ok: false, error: 'Missing deviceId.' };
     if (!isValidRelayUrl(relayUrl)) {
@@ -1610,6 +1650,7 @@ export function createRemoteControlClient({
     if (!isValidHex32(cleanHostEd)) return { ok: false, error: 'Invalid hostEd25519PubHex (expected 64 hex chars).' };
 
     const mod = await ensureWasm();
+    if (disposed || myGen !== connectGen) return { ok: false, error: 'Disconnected.' };
     if (!mod?.WasmNoiseInitiator || typeof mod.decode_envelope_json !== 'function' || typeof mod.encode_envelope_hex !== 'function') {
       const msg = 'Protocol runtime (WASM) unavailable.';
       commit({ error: msg, connectionState: 'error' });
@@ -1617,6 +1658,7 @@ export function createRemoteControlClient({
     }
 
     const tokenRes = await fetchRelayToken(cleanDeviceId, 'controller', cleanRoutingId);
+    if (disposed || myGen !== connectGen) return { ok: false, error: 'Disconnected.' };
     if (!tokenRes.ok || !tokenRes.token?.token) {
       const msg = tokenRes.error || 'Could not obtain relay token.';
       commit({ error: msg, connectionState: 'error' });
@@ -1626,11 +1668,20 @@ export function createRemoteControlClient({
     let initiator = null;
     try {
       const secret = await ensureX25519Secret();
+      if (disposed || myGen !== connectGen) return { ok: false, error: 'Disconnected.' };
       initiator = mod.WasmNoiseInitiator.from_static_secret(secret);
     } catch (error) {
+      if (disposed || myGen !== connectGen) {
+        try { initiator?.free?.(); } catch { /* ignore */ }
+        return { ok: false, error: 'Disconnected.' };
+      }
       const msg = error?.message || 'Could not initialize Noise initiator.';
       commit({ error: msg, connectionState: 'error' });
       return { ok: false, error: msg };
+    }
+    if (disposed || myGen !== connectGen) {
+      try { initiator?.free?.(); } catch { /* ignore */ }
+      return { ok: false, error: 'Disconnected.' };
     }
 
     const routingIdBytes = hexToBytes(cleanRoutingId);
@@ -1642,15 +1693,16 @@ export function createRemoteControlClient({
 
     return new Promise(resolve => {
       let timer = null;
+      let settled = false;
       const settle = result => {
         if (timer) {
           clearTimeout(timer);
           timer = null;
         }
-        if (conn.settleConnect) {
-          conn.settleConnect = null;
-          resolve(result);
-        }
+        if (settled) return;
+        settled = true;
+        conn.settleConnect = null;
+        resolve(result);
       };
 
       const conn = {
@@ -1663,6 +1715,7 @@ export function createRemoteControlClient({
         hostXBytes,
         hostEdBytes,
         handshakeDone: false,
+        hostConfirmed: false,
         outboundSeq: 0n,
         sessionEpoch: 0n,
         sessionMeta: new Map(),
@@ -1674,7 +1727,7 @@ export function createRemoteControlClient({
 
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(() => {
-          if (liveConn === conn && !conn.handshakeDone) {
+          if (liveConn === conn && !conn.hostConfirmed) {
             const err = 'Relay handshake timed out.';
             commit({ error: err, connectionState: 'error', liveDeviceId: null });
             disconnectLive();
@@ -1733,7 +1786,7 @@ export function createRemoteControlClient({
           if (frame.type === 'Error') {
             const msg = `Relay error (${frame.code}).`;
             commit({ error: msg, connectionState: 'error' });
-            if (!conn.handshakeDone) {
+            if (!conn.hostConfirmed) {
               disconnectLive();
               settle({ ok: false, error: msg });
             }
@@ -1742,23 +1795,25 @@ export function createRemoteControlClient({
           if (frame.type !== 'Packet') return;
 
           if (!conn.handshakeDone) {
+            if (!bytesEqual(frame.header.routing_id, conn.routingIdBytes)) return;
             conn.initiator.finish(frame.ciphertext);
             conn.handshakeDone = true;
-            commit({ connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '' });
+            conn.sessionEpoch = frame.header.session_epoch;
             const resumeTarget = state.sessions.find(s => !s.example && s.id === state.activeSessionId);
-            if (resumeTarget) {
-              const meta = conn.sessionMeta.get(resumeTarget.id) || { sessionEpoch: 0n, lastSeq: 0n };
+            const targetSessionId = cleanSessionId || resumeTarget?.id || 'control';
+            if (resumeTarget && (!cleanSessionId || resumeTarget.id === cleanSessionId)) {
+              const meta = conn.sessionMeta.get(resumeTarget.id) || { sessionEpoch: conn.sessionEpoch, lastSeq: 0n };
+              const resumeLastSeq = meta.sessionEpoch === conn.sessionEpoch ? meta.lastSeq : 0n;
               sendEncryptedEnvelope(conn, resumeTarget.id, {
                 ResumeFrom: {
-                  session_epoch: meta.sessionEpoch.toString(),
-                  last_seq: meta.lastSeq.toString(),
+                  session_epoch: conn.sessionEpoch.toString(),
+                  last_seq: resumeLastSeq.toString(),
                   display_profile: 'RichMobile',
                 },
-              }, { sessionEpoch: meta.sessionEpoch });
+              }, { sessionEpoch: conn.sessionEpoch });
             } else {
-              sendEncryptedEnvelope(conn, 'control', 'Ping', { sessionEpoch: 0n });
+              sendEncryptedEnvelope(conn, targetSessionId, 'Ping', { sessionEpoch: conn.sessionEpoch });
             }
-            settle({ ok: true, deviceId: cleanDeviceId });
             return;
           }
 
@@ -1766,10 +1821,17 @@ export function createRemoteControlClient({
           const plainHex = bytesToHex(plaintext);
           const envJson = mod.decode_envelope_json(plainHex, 'RichMobile');
           const env = JSON.parse(envJson);
-          if (env !== null) handleIncomingEnvelope(conn, env, plainHex);
+          if (env !== null) {
+            if (!conn.hostConfirmed) {
+              conn.hostConfirmed = true;
+              commit({ connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '' });
+              settle({ ok: true, deviceId: cleanDeviceId });
+            }
+            handleIncomingEnvelope(conn, env, plainHex);
+          }
         } catch (error) {
           const msg = error?.message || 'Relay message error.';
-          if (!conn.handshakeDone) {
+          if (!conn.hostConfirmed) {
             commit({ error: msg, connectionState: 'error', liveDeviceId: null });
             disconnectLive();
             settle({ ok: false, error: msg });
@@ -1782,7 +1844,7 @@ export function createRemoteControlClient({
       const handleError = () => {
         if (liveConn !== conn || conn.closed) return;
         const msg = 'Relay WebSocket error.';
-        if (!conn.handshakeDone) {
+        if (!conn.hostConfirmed) {
           commit({ error: msg, connectionState: 'error', liveDeviceId: null });
           disconnectLive();
           settle({ ok: false, error: msg });
@@ -1793,7 +1855,7 @@ export function createRemoteControlClient({
 
       const handleClose = () => {
         if (liveConn !== conn) return;
-        const wasConnected = conn.handshakeDone;
+        const wasConfirmed = conn.hostConfirmed;
         liveConn = null;
         conn.closed = true;
         conn.snapshots.clear();
@@ -1801,7 +1863,7 @@ export function createRemoteControlClient({
         if (!disposed) {
           commit({ connectionState: 'disconnected', liveDeviceId: null });
         }
-        if (!wasConnected) settle({ ok: false, error: 'Relay connection closed before handshake completed.' });
+        if (!wasConfirmed) settle({ ok: false, error: 'Relay connection closed before handshake completed.' });
       };
 
       if (typeof ws.addEventListener === 'function') {
@@ -1857,7 +1919,7 @@ export function createRemoteControlClient({
   function setAutonomy(level) {
     if (!AUTONOMY_LEVELS.includes(level)) return { ok: false, reason: 'invalid_level' };
     const active = state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0] || null;
-    if (liveConn?.handshakeDone && active && !active.example) {
+    if (liveConn?.hostConfirmed && active && !active.example) {
       if (!tierMeta(active.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
       const res = sendEncryptedEnvelope(liveConn, active.id, {
         Control: {
@@ -1890,31 +1952,76 @@ export function createRemoteControlClient({
     return outcome;
   }
 
+  function rollbackSubmittingGate(sessionId, gateId) {
+    if (disposed) return;
+    commit(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(item => (
+        item.id === sessionId
+          ? {
+              ...item,
+              gates: item.gates.map(g => (
+                g.gate_id === gateId && g.state === 'submitting'
+                  ? { ...g, state: 'pending', signed: false, signatureAlg: null }
+                  : g
+              )),
+            }
+          : item
+      )),
+    }));
+  }
+
   async function submitSignedGateControl(session, gate, controlVariant, decisionVariant) {
-    if (!liveConn?.handshakeDone) return { ok: false, signed: false, reason: 'no_live_transport' };
+    const conn = liveConn;
+    if (!conn?.hostConfirmed) return { ok: false, signed: false, reason: 'no_live_transport' };
+    if (gate?.state !== 'pending') return { ok: false, signed: false, reason: 'gate_not_pending' };
     if (!gate?.rawFrameHex) return { ok: false, signed: false, reason: 'missing_gate_frame' };
     if (!wasmMod?.WasmGateDecision) return { ok: false, signed: false, reason: 'missing_wasm' };
-    if (!(liveConn.hostEdBytes instanceof Uint8Array) || liveConn.hostEdBytes.byteLength !== 32) {
+    if (!(conn.hostEdBytes instanceof Uint8Array) || conn.hostEdBytes.byteLength !== 32) {
       return { ok: false, signed: false, reason: 'missing_host_key' };
     }
-    if (!(liveConn.deviceIdBytes instanceof Uint8Array) || liveConn.deviceIdBytes.byteLength !== 16) {
+    if (!(conn.deviceIdBytes instanceof Uint8Array) || conn.deviceIdBytes.byteLength !== 16) {
       return { ok: false, signed: false, reason: 'invalid_device_id' };
     }
+
+    // Reserve submitting synchronously before awaiting WebCrypto to prevent double-submit races.
+    commit(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(item => (
+        item.id === session.id
+          ? {
+              ...item,
+              gates: item.gates.map(g => (
+                g.gate_id === gate.gate_id && g.state === 'pending'
+                  ? { ...g, state: 'submitting' }
+                  : g
+              )),
+            }
+          : item
+      )),
+    }));
 
     let challenge = null;
     try {
       challenge = new wasmMod.WasmGateDecision(
         gate.rawFrameHex,
-        liveConn.hostEdBytes,
-        liveConn.deviceIdBytes,
+        conn.hostEdBytes,
+        conn.deviceIdBytes,
         JSON.stringify(decisionVariant),
         'EcdsaP256',
       );
       const signingBytes = challenge.signing_bytes();
       const sigResult = await keys.signBytes(signingBytes);
+      if (disposed || liveConn !== conn || !conn.hostConfirmed) {
+        try { challenge.free?.(); } catch { /* ignore */ }
+        challenge = null;
+        rollbackSubmittingGate(session.id, gate.gate_id);
+        return { ok: false, signed: false, reason: 'no_live_transport' };
+      }
       if (!sigResult.ok || !sigResult.signature) {
         try { challenge.free?.(); } catch { /* ignore */ }
         challenge = null;
+        rollbackSubmittingGate(session.id, gate.gate_id);
         return { ok: false, signed: false, reason: sigResult.reason || 'sign_failed' };
       }
       const signedJson = challenge.finish(sigResult.signature);
@@ -1924,8 +2031,11 @@ export function createRemoteControlClient({
       const controlBody = controlVariant === 'ClearTaint'
         ? { Control: { ClearTaint: { command_id: cmdId, decision: signedDecision } } }
         : { Control: { Decide: { command_id: cmdId, decision: signedDecision } } };
-      const sent = sendEncryptedEnvelope(liveConn, session.id, controlBody);
-      if (!sent.ok) return { ok: false, signed: true, reason: sent.reason };
+      const sent = sendEncryptedEnvelope(conn, session.id, controlBody);
+      if (!sent.ok) {
+        rollbackSubmittingGate(session.id, gate.gate_id);
+        return { ok: false, signed: true, reason: sent.reason };
+      }
 
       commit(prev => ({
         ...prev,
@@ -1934,8 +2044,8 @@ export function createRemoteControlClient({
             ? {
                 ...item,
                 gates: item.gates.map(g => (
-                  g.gate_id === gate.gate_id
-                    ? { ...g, state: 'submitting', signed: true, signatureAlg: 'EcdsaP256' }
+                  g.gate_id === gate.gate_id && g.state === 'submitting'
+                    ? { ...g, signed: true, signatureAlg: 'EcdsaP256' }
                     : g
                 )),
               }
@@ -1947,6 +2057,7 @@ export function createRemoteControlClient({
       if (challenge) {
         try { challenge.free?.(); } catch { /* ignore */ }
       }
+      rollbackSubmittingGate(session.id, gate.gate_id);
       return { ok: false, signed: false, reason: error?.message || 'gate_sign_failed' };
     }
   }
@@ -1955,7 +2066,7 @@ export function createRemoteControlClient({
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
     if (!tierMeta(session.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
-    if (!session.example && liveConn?.handshakeDone) {
+    if (!session.example && liveConn?.hostConfirmed) {
       const gate = session.gates.find(g => g.gate_id === gateId);
       if (!gate) return { ok: false, signed: false, reason: 'gate_not_found' };
       const decisionVariant = decision === 'Approve'
@@ -1994,7 +2105,7 @@ export function createRemoteControlClient({
   async function clearTaint(sessionId, gateId = '') {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
-    if (!session.example && liveConn?.handshakeDone) {
+    if (!session.example && liveConn?.hostConfirmed) {
       const gate = gateId
         ? session.gates.find(g => g.gate_id === gateId)
         : session.gates.find(g => g.kind === 'ClearTaint' && g.state === 'pending');
@@ -2028,8 +2139,11 @@ export function createRemoteControlClient({
     }
     const text = String(data ?? '');
     if (!text) return { ok: false, reason: 'empty_input' };
-    if (!session.example && liveConn?.handshakeDone) {
-      const bytes = new TextEncoder().encode(text);
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > 4096) {
+      return { ok: false, reason: 'input_too_large' };
+    }
+    if (!session.example && liveConn?.hostConfirmed) {
       const sent = sendEncryptedEnvelope(liveConn, sessionId, {
         Control: {
           PtyInput: {
@@ -2077,7 +2191,7 @@ export function createRemoteControlClient({
     }
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, reason: 'empty_message' };
-    if (!session.example && liveConn?.handshakeDone) {
+    if (!session.example && liveConn?.hostConfirmed) {
       const sent = sendEncryptedEnvelope(liveConn, sessionId, {
         Control: {
           Steer: {
@@ -2087,6 +2201,8 @@ export function createRemoteControlClient({
         },
       });
       if (!sent.ok) return sent;
+    } else if (!session.example && !state.demoMode) {
+      return { ok: false, reason: 'no_live_transport' };
     }
     commit(prev => ({
       ...prev,
@@ -2162,7 +2278,12 @@ export function createRemoteControlClient({
     handoffSession,
     dispose() {
       disposed = true;
+      connectGen += 1;
       disconnectLive();
+      if (cachedX25519Secret instanceof Uint8Array) {
+        cachedX25519Secret.fill(0);
+        cachedX25519Secret = null;
+      }
       listeners.clear();
     },
   };

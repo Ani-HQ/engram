@@ -73,8 +73,13 @@ const PATCH_INTERVAL: Duration = Duration::from_millis(25);
 const MIN_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]"
+}
+
 fn relay_url(raw: &str) -> LiveResult<ureq::RequestUrl> {
-    const INVALID: &str = "expected a ws:// or wss:// relay URL without credentials or fragment";
+    const INVALID: &str = "expected a wss:// relay URL (or ws:// localhost) without credentials, query, or fragment";
     let (scheme, rest) = raw.split_once("://").ok_or(INVALID)?;
     if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
         return Err(INVALID.into());
@@ -83,7 +88,7 @@ fn relay_url(raw: &str) -> LiveResult<ureq::RequestUrl> {
     if authority.is_empty()
         || authority.contains('@')
         || authority.ends_with(':')
-        || raw.contains(['\\', '#'])
+        || raw.contains(['\\', '?', '#'])
         || raw.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(INVALID.into());
@@ -98,6 +103,9 @@ fn relay_url(raw: &str) -> LiveResult<ureq::RequestUrl> {
         || url.port() == Some(0)
     {
         return Err(INVALID.into());
+    }
+    if url.scheme() == "ws" && !url.host_str().is_some_and(is_loopback_host) {
+        return Err("relay URL must use wss:// outside localhost".into());
     }
     Ok(parsed)
 }
@@ -211,7 +219,10 @@ impl LiveRelayBridge {
                 };
                 match result {
                     Ok(()) => return Ok(()),
-                    Err(err) if err.is::<WsError>() => {}
+                    Err(err)
+                        if err.is::<WsError>()
+                            || err.is::<edith_proto::RelayWireError>()
+                            || err.is::<io::Error>() => {}
                     Err(err) => return Err(err),
                 }
                 if start.elapsed() >= MAX_RETRY {
@@ -306,43 +317,46 @@ impl Host {
                         {
                             return Ok(());
                         }
-                        Err(err) => return Err(err),
+                        // Transient snapshot timeout must not permanently kill the bridge.
+                        Err(_) => {}
                     }
                 }
             }
-            if frames.is_empty() {
-                let bytes = match ws.read() {
-                    Ok(Message::Binary(bytes)) => bytes,
-                    Ok(Message::Ping(_)) => {
-                        ws.flush()?; // Tungstenite queues the matching WebSocket pong.
-                        continue;
+            // Always give inbound control frames (e.g. Interrupt / Ping) a turn
+            // so continuous PTY output can never starve them.
+            match ws.read() {
+                Ok(Message::Binary(bytes)) => {
+                    let decoded = match RelayClientMsg::decode(&bytes) {
+                        Ok(msg) => msg,
+                        Err(edith_proto::RelayWireError::UnknownTag) => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    match decoded {
+                        RelayClientMsg::Ping => {
+                            ws.send(Message::binary(RelayClientMsg::Pong.encode()?))?;
+                        }
+                        RelayClientMsg::Packet { header, ciphertext }
+                            if header.routing_id == self.bridge.routing_id =>
+                        {
+                            frames.extend(self.packet(&mut peers, header, &ciphertext));
+                        }
+                        RelayClientMsg::Error { .. } => {
+                            return Err("relay authentication or routing denied".into());
+                        }
+                        _ => {}
                     }
-                    Ok(Message::Close(_)) => return Err(WsError::ConnectionClosed.into()),
-                    Ok(_) => continue,
-                    Err(WsError::Io(e))
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                match RelayClientMsg::decode(&bytes)? {
-                    RelayClientMsg::Ping => {
-                        ws.send(Message::binary(RelayClientMsg::Pong.encode()?))?;
-                    }
-                    RelayClientMsg::Packet { header, ciphertext }
-                        if header.routing_id == self.bridge.routing_id =>
-                    {
-                        frames = self.packet(&mut peers, header, &ciphertext);
-                    }
-                    RelayClientMsg::Error { .. } => {
-                        return Err("relay authentication or routing denied".into());
-                    }
-                    _ => {}
                 }
+                Ok(Message::Ping(_)) => {
+                    ws.flush()?; // Tungstenite queues the matching WebSocket pong.
+                }
+                Ok(Message::Close(_)) => return Err(WsError::ConnectionClosed.into()),
+                Ok(_) => {}
+                Err(WsError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
             }
             for ciphertext in frames {
                 self.bridge.seq = self
@@ -383,17 +397,24 @@ impl Host {
                     Err(_) => return Vec::new(),
                 }
             }
-            if let Some(mut pending) = peers.pending.take()
-                && let Ok(output) = self.session.handle_encrypted_command(
+            if let Some(mut pending) = peers.pending.take() {
+                match self.session.handle_encrypted_command(
                     &mut self.store,
                     &mut pending,
                     frame,
                     no_executor,
-                )
-                && !output.is_empty()
-            {
-                peers.active = Some(pending);
-                return output;
+                ) {
+                    Ok(output) if !output.is_empty() => {
+                        peers.active = Some(pending);
+                        return output;
+                    }
+                    _ => {
+                        // Preserve the pending handshake on stray/garbage frames.
+                        if !pending.is_closed() {
+                            peers.pending = Some(pending);
+                        }
+                    }
+                }
             }
         }
         // A controller can reconnect with zero or an old epoch. Never displace

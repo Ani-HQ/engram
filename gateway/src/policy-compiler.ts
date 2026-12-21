@@ -263,7 +263,8 @@ const POLICY_GRAMMAR_STOPWORDS = new Set([
   "last", "new", "old", "same", "different", "explicit", "human", "user", "users", "owner", "owners", "anyone",
   "someone", "anything", "something", "everything", "nothing", "mcp", "dont", "don", "do",
   "mention", "mentions", "mentioning", "previous", "prior", "past", "former", "contexts",
-  "jam", "jams", "discussion", "discussions",
+  "jam", "jams", "discussion", "discussions", "discuss", "discusses", "discussing",
+  "talk", "talks", "talking", "bring", "brings", "bringing", "channel", "channels", "public",
 ]);
 
 function escapeRegex(value: string): string {
