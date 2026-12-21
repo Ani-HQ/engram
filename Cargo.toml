@@ -8,6 +8,8 @@ members = [
   "crates/edith-proto",
   "crates/edith-relay",
   "crates/edith-pty",
+  "crates/edith-mobile-ffi",
+  "crates/edith-remote-fw",
 ]
 
 [workspace.package]

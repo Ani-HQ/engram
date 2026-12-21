@@ -6,10 +6,6 @@ license = "MIT"
 repository = "https://github.com/Ani-HQ/engram"
 description = "no_std handheld remote firmware core, security projection, and desktop simulator"
 
-# Temporary standalone workspace block for isolated slice testing.
-# Remove this block when integrating into the root Cargo.toml workspace.
-[workspace]
-
 [features]
 default = ["sim"]
 std = ["edith-proto/std", "dep:rand"]
