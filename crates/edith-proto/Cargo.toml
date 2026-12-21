@@ -15,7 +15,7 @@ crate-type = ["rlib", "cdylib"]
 getrandom = ["dep:getrandom", "rand_core/getrandom", "serde_json"]
 default = ["std"]
 std = ["serde_json", "rand/std", "getrandom/std"]
-wasm = ["dep:wasm-bindgen", "dep:js-sys", "getrandom/js"]
+wasm = ["getrandom", "dep:wasm-bindgen", "dep:js-sys", "getrandom/js"]
 
 [dependencies]
 bitflags = { version = "2", default-features = false, features = ["serde"] }

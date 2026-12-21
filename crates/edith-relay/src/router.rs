@@ -189,49 +189,61 @@ impl Session {
         } = &mut *state;
         let route = routes.get_mut(&header.routing_id).ok_or(AuthError)?;
         let current = route.epoch.load(Ordering::Relaxed);
-        if header.session_epoch < current {
-            // A delayed packet cannot roll back the active epoch.
-            return Ok(());
-        }
-        if header.session_epoch > current {
+        let epoch_changed = header.session_epoch != current;
+        if epoch_changed && self.claims.role == Role::Host {
+            // Host owns the random session_epoch. Clear stale-epoch frames
+            // BEFORE acquiring budget so old frames cannot block rotation.
             route.epoch.store(header.session_epoch, Ordering::Release);
             route.clear(by_age);
         }
-        while route.ring.len() >= MAX_ROUTE_FRAMES || route.bytes + raw.len() > MAX_ROUTE_BYTES {
-            route.evict(by_age);
+        // Only admit into the replay ring when this packet belongs to the
+        // route's active epoch. Controller handshake packets (e.g. Noise msg1)
+        // arriving with epoch 0 or a pre-rotation epoch are STILL delivered
+        // live to Host peers so initial handshakes and reconnects never deadlock.
+        let store_in_ring = !epoch_changed || self.claims.role == Role::Host;
+        if store_in_ring {
+            while route.ring.len() >= MAX_ROUTE_FRAMES || route.bytes + raw.len() > MAX_ROUTE_BYTES
+            {
+                route.evict(by_age);
+            }
         }
-        while self.router.budget.available_permits() < raw.len() {
-            // If all remaining bytes are in flight, shed load rather than
-            // waiting under the lock or allocating past the global limit.
-            let (_, id) = by_age.first_key_value().ok_or(AuthError)?;
-            routes.get_mut(id).unwrap().evict(by_age);
-        }
-        let permit = self
+        // Shed load cleanly if the global byte budget is full — never evict
+        // unrelated tenants' rings or disconnect an innocent publisher.
+        let Ok(permit) = self
             .router
             .budget
             .clone()
             .try_acquire_many_owned(raw.len() as u32)
-            .map_err(|_| AuthError)?;
+        else {
+            return Ok(());
+        };
         // Detach from the potentially much larger WebSocket receive buffer.
         let bytes = Bytes::from_owner(Storage {
             data: raw.into(),
             _permit: permit,
         });
         let route = routes.get_mut(&header.routing_id).unwrap();
-        let order = *next_order;
-        *next_order += 1;
-        by_age.insert(order, header.routing_id);
-        route.bytes += bytes.len();
+        let active_epoch = if store_in_ring {
+            header.session_epoch
+        } else {
+            current
+        };
         let delivery = Delivery {
-            epoch: header.session_epoch,
+            epoch: active_epoch,
             bytes,
         };
-        route.ring.push_back(Frame {
-            order,
-            sender: self.claims.role,
-            seq: header.seq,
-            delivery: delivery.clone(),
-        });
+        if store_in_ring {
+            let order = *next_order;
+            *next_order += 1;
+            by_age.insert(order, header.routing_id);
+            route.bytes += delivery.bytes.len();
+            route.ring.push_back(Frame {
+                order,
+                sender: self.claims.role,
+                seq: header.seq,
+                delivery: delivery.clone(),
+            });
+        }
 
         for peer in &mut route.peers {
             if peer.claims.role != self.claims.role

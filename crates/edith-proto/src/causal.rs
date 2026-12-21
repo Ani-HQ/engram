@@ -125,10 +125,25 @@ impl CausalLog {
                 Err(CausalError::ConflictingId)
             };
         }
-        if self.events.len() >= self.capacity
-            || (self.streams.len() >= self.capacity && !self.streams.contains_key(&id.stream()))
-        {
+        if self.events.len() >= self.capacity {
             return Err(CausalError::Full);
+        }
+        if self.streams.len() >= self.capacity && !self.streams.contains_key(&id.stream()) {
+            // Evict the oldest inactive tombstone (without live queued events)
+            // so expired stream watermarks never permanently exhaust capacity.
+            let active_streams: BTreeSet<Stream> =
+                self.events.keys().map(|e| e.stream()).collect();
+            let evict_candidate = self
+                .streams
+                .iter()
+                .filter(|(s, _)| !active_streams.contains(s))
+                .min_by_key(|(_, st)| st.last_seen_ms)
+                .map(|(s, _)| *s);
+            if let Some(evict) = evict_candidate {
+                self.streams.remove(&evict);
+            } else {
+                return Err(CausalError::Full);
+            }
         }
 
         // A late parent can close a cycle through any of its ancestors.
@@ -204,14 +219,53 @@ impl CausalLog {
         {
             return Err(CausalError::MissingParents);
         }
-        self.streams.retain(|_, state| active(state));
-        for id in ready {
-            if let Some(state) = self.streams.get_mut(&id.stream()) {
-                state.snapshot_counter = state.snapshot_counter.max(Some(id.counter));
+        // Advance snapshot_counter ONLY through contiguous ready counters per
+        // stream so an out-of-order lower counter is never dropped as covered.
+        let mut by_stream: BTreeMap<Stream, Vec<u64>> = BTreeMap::new();
+        for id in &ready {
+            by_stream.entry(id.stream()).or_default().push(id.counter);
+        }
+        let mut fully_covered_streams = BTreeSet::new();
+        for (stream_id, mut counters) in by_stream {
+            counters.sort_unstable();
+            counters.dedup();
+            if let Some(state) = self.streams.get_mut(&stream_id) {
+                let mut watermark = state.snapshot_counter;
+                let mut advanced_all = true;
+                for c in counters {
+                    let expected_next = match watermark {
+                        None => 0,
+                        Some(w) => match w.checked_add(1) {
+                            Some(n) => n,
+                            None => break,
+                        },
+                    };
+                    if c <= expected_next {
+                        watermark = Some(watermark.map_or(c, |w| w.max(c)));
+                    } else {
+                        advanced_all = false;
+                        break;
+                    }
+                }
+                state.snapshot_counter = watermark;
+                if advanced_all {
+                    fully_covered_streams.insert(stream_id);
+                }
             }
         }
-        let removed = self.events.len();
-        self.events.clear();
+        // Retain expired stream watermark tombstones (so active peers referencing
+        // snapshotted parents never stall). Capacity pressure evicts the oldest
+        // inactive tombstone during merge().
+        let before = self.events.len();
+        self.events.retain(|id, _| {
+            !ready.contains(id)
+                && self
+                    .streams
+                    .get(&id.stream())
+                    .is_some_and(|s| active(s))
+                && !fully_covered_streams.contains(&id.stream())
+        });
+        let removed = before.saturating_sub(self.events.len());
         Ok(removed)
     }
 }
@@ -310,8 +364,13 @@ mod tests {
         );
         assert_eq!(ids(&log), [reboot]);
         assert_eq!(log.compact(12, 10), Ok(1));
-        assert_eq!(log.streams.len(), 1);
         assert!(log.streams.contains_key(&reboot.stream()));
+        assert_eq!(log.streams.len(), 2); // expired tombstone preserved for active parent refs
+        // A third stream can still join by evicting the oldest inactive tombstone.
+        let third = id(2, 1, 0);
+        assert_eq!(log.merge(third.device_id, event(third, &[]), 13), Ok(true));
+        assert_eq!(log.streams.len(), 2);
+        assert!(log.streams.contains_key(&third.stream()));
     }
 
     #[test]

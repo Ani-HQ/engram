@@ -219,14 +219,35 @@ async fn resume_is_exclusive_directional_and_limited_to_the_active_epoch() {
 
     send(&mut host, packet(12, 1)).await;
     expect(&mut controller, packet(12, 1)).await;
-    // A delayed packet and a speculative Resume must not change the epoch.
-    send(&mut host, packet(11, 99)).await;
-    sync(&mut host).await;
+    // A controller packet or speculative Resume with a mismatched epoch must
+    // not rotate the host-owned random session_epoch.
+    send(&mut controller, packet(13, 50)).await;
     send(&mut controller, resume(13, 0)).await;
     send(&mut controller, resume(11, 0)).await;
     sync(&mut controller).await;
     send(&mut controller, resume(12, 0)).await;
     expect(&mut controller, packet(12, 1)).await;
+    sync(&mut controller).await;
+
+    // A host restart picks a fresh random session_epoch that may be lower than
+    // the previous one; the relay must accept the host's new epoch and clear
+    // the stale epoch buffer.
+    send(&mut host, packet(5, 1)).await;
+    expect(&mut controller, packet(5, 1)).await;
+    send(&mut controller, resume(12, 0)).await;
+    sync(&mut controller).await;
+    send(&mut controller, resume(5, 0)).await;
+    expect(&mut controller, packet(5, 1)).await;
+    sync(&mut controller).await;
+
+    // A controller handshake packet (e.g. Noise msg1) arriving with epoch 0
+    // or a stale epoch must STILL be delivered live to Host without rotating
+    // the route's active epoch. (Drain packet(13, 50) sent above first.)
+    expect(&mut host, packet(13, 50)).await;
+    send(&mut controller, packet(0, 1)).await;
+    expect(&mut host, packet(0, 1)).await;
+    send(&mut controller, resume(5, 0)).await;
+    expect(&mut controller, packet(5, 1)).await;
     sync(&mut controller).await;
 }
 
@@ -402,7 +423,7 @@ async fn replay_evicts_the_oldest_at_both_exact_route_limits() {
 }
 
 #[tokio::test]
-async fn global_cap_evicts_across_routes_and_preserves_the_newest_frames() {
+async fn global_cap_sheds_load_without_evicting_other_tenants() {
     let mut config = config();
     let budget = packet(1, 1).encode().unwrap().len() * 2;
     config.max_buffered_bytes = budget;
@@ -422,13 +443,15 @@ async fn global_cap_evicts_across_routes_and_preserves_the_newest_frames() {
     }
     send(&mut other, other_msg).await;
     sync(&mut other).await;
+    // Global budget is full: this packet is shed cleanly without disconnecting
+    // the sender and without evicting the other tenant's buffered frame.
     send(&mut host, packet(1, 3)).await;
     sync(&mut host).await;
     assert_eq!(relay.health().await["bufferedBytes"], budget);
 
     let mut controller = relay.login(claims(Role::Controller)).await;
     send(&mut controller, resume(1, 0)).await;
-    expect(&mut controller, packet(1, 3)).await;
+    expect(&mut controller, packet(1, 1)).await;
     sync(&mut controller).await;
 }
 

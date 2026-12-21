@@ -15,33 +15,61 @@ pub struct CompactGateView {
     pub allow_device_approve: bool,
 }
 
+fn is_spoofing_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+fn sanitize_spoofing_chars(text: &str) -> (String, bool) {
+    let mut spoofed = false;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_spoofing_char(c) {
+            spoofed = true;
+            out.push('\u{FFFD}');
+        } else {
+            out.push(c);
+        }
+    }
+    (out, spoofed)
+}
+
 pub fn project_gate_for_epaper(gate: &DecisionGate) -> CompactGateView {
     let text = &gate.summary;
     let is_truncated = text.len() > EPAPER_SUMMARY_BYTES;
+    let (raw_summary, spoofed_in_full) = sanitize_spoofing_chars(text);
     let summary = if is_truncated {
         let budget = EPAPER_SUMMARY_BYTES - MARKER.len();
-        let head = text.floor_char_boundary(budget / 2);
-        let tail = text.ceil_char_boundary(text.len() - (budget - head));
+        let head = raw_summary.floor_char_boundary(budget / 2);
+        let tail = raw_summary.ceil_char_boundary(raw_summary.len() - (budget - head));
         let mut out = String::with_capacity(EPAPER_SUMMARY_BYTES);
-        out.push_str(&text[..head]);
+        out.push_str(&raw_summary[..head]);
         out.push_str(MARKER);
-        out.push_str(&text[tail..]);
+        out.push_str(&raw_summary[tail..]);
         out
     } else {
-        text.clone()
+        raw_summary
     };
-    // A truncated executable may hide a second command in the middle.
-    let risky = !gate.taint.is_empty()
-        || matches!(
-            gate.kind,
-            GateKind::Destructive | GateKind::External | GateKind::Exec | GateKind::ClearTaint
-        );
+    // Block on-device approve for any truncated non-Question gate (not just
+    // known risky kinds) and for any control/bidi/zero-width/line-break spoofed text.
+    let block_truncated = is_truncated && (gate.kind != GateKind::Question || !gate.taint.is_empty());
     CompactGateView {
         summary,
         kind: gate.kind,
         taint: gate.taint,
         is_truncated,
-        allow_device_approve: !(text.trim().is_empty() || is_truncated && risky),
+        allow_device_approve: !(text.trim().is_empty() || block_truncated || spoofed_in_full),
     }
 }
 

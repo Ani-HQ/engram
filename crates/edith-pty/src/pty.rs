@@ -189,7 +189,12 @@ impl RawPty {
                     return Err(io::Error::last_os_error());
                 }
                 for target_fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-                    if libc::dup2(slave_fd_for_child, target_fd) < 0 {
+                    if slave_fd_for_child == target_fd {
+                        // POSIX dup2(fd, fd) is a no-op and preserves FD_CLOEXEC.
+                        if libc::fcntl(target_fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    } else if libc::dup2(slave_fd_for_child, target_fd) < 0 {
                         return Err(io::Error::last_os_error());
                     }
                 }
@@ -361,13 +366,33 @@ impl RawPty {
             0x03
         };
 
-        if self.enqueue_input(&[vintr]).is_ok() {
-            return Ok(InterruptMethod::VintrByte(vintr));
+        // Write VINTR directly when the write queue is empty so it never gets
+        // stuck behind blocked input; only report VintrByte if the single byte
+        // was actually accepted by the kernel tty line discipline.
+        if !self.has_pending_writes() {
+            loop {
+                let rc = unsafe { libc::write(fd, (&vintr as *const u8).cast(), 1) };
+                if rc == 1 {
+                    return Ok(InterruptMethod::VintrByte(vintr));
+                }
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                }
+                break;
+            }
         }
 
         if have_termios && (termios.c_lflag & libc::ISIG) != 0 {
-            let fg_pgid = unsafe { libc::tcgetpgrp(fd) };
+            let mut fg_pgid = unsafe { libc::tcgetpgrp(fd) };
             let self_pgid = unsafe { libc::getpgrp() };
+            // On macOS/BSD tcgetpgrp(master_fd) can return -1 (ENOTTY) because
+            // the master is not the daemon's controlling tty; fall back to child_pid.
+            if fg_pgid <= 1 && !self.reaped {
+                fg_pgid = self.child_pid;
+            }
             if fg_pgid > 1 && fg_pgid != self_pgid {
                 let rc = unsafe { libc::killpg(fg_pgid, libc::SIGINT) };
                 if rc == 0 {
@@ -425,10 +450,13 @@ impl RawPty {
     /// Acquire or renew the single active writer/resizer lease.
     pub fn acquire_lease(&mut self, holder_id: impl Into<String>, ttl: Duration) -> Result<u64> {
         self.clear_expired_lease();
+        let expires_at = Instant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| PtyError::InvalidLease)?;
         let holder = holder_id.into();
         if let Some(active) = &mut self.lease {
             if active.holder_id == holder {
-                active.expires_at = Instant::now() + ttl;
+                active.expires_at = expires_at;
                 return Ok(active.token);
             }
             return Err(PtyError::LeaseConflict {
@@ -440,7 +468,7 @@ impl RawPty {
         self.lease = Some(LeaseState {
             holder_id: holder,
             token,
-            expires_at: Instant::now() + ttl,
+            expires_at,
         });
         Ok(token)
     }
@@ -448,13 +476,16 @@ impl RawPty {
     /// Renew an existing active writer/resizer lease.
     pub fn renew_lease(&mut self, holder_id: &str, token: u64, ttl: Duration) -> Result<()> {
         self.clear_expired_lease();
+        let expires_at = Instant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| PtyError::InvalidLease)?;
         let Some(active) = &mut self.lease else {
             return Err(PtyError::InvalidLease);
         };
         if active.holder_id != holder_id || active.token != token {
             return Err(PtyError::InvalidLease);
         }
-        active.expires_at = Instant::now() + ttl;
+        active.expires_at = expires_at;
         Ok(())
     }
 
@@ -490,11 +521,13 @@ impl RawPty {
         Ok(())
     }
 
-    /// Drain all currently buffered output bytes from the PTY master.
+    /// Drain up to a bounded batch of buffered output bytes from the PTY master
+    /// so a chatty grandchild holding the slave open cannot stall shutdown or OOM.
     pub fn drain_remaining(&mut self, out: &mut Vec<u8>) -> Result<usize> {
+        const MAX_DRAIN_ITERS: usize = 64;
         let mut buf = [0u8; 4096];
         let mut total = 0usize;
-        loop {
+        for _ in 0..MAX_DRAIN_ITERS {
             match self.read_nonblocking(&mut buf)? {
                 ReadOutcome::Bytes(n) => {
                     out.extend_from_slice(&buf[..n]);
@@ -504,6 +537,17 @@ impl RawPty {
             }
         }
         Ok(total)
+    }
+
+    fn discard_remaining(&mut self) {
+        const MAX_DISCARD_ITERS: usize = 64;
+        let mut buf = [0u8; 4096];
+        for _ in 0..MAX_DISCARD_ITERS {
+            match self.read_nonblocking(&mut buf) {
+                Ok(ReadOutcome::Bytes(_)) => continue,
+                _ => break,
+            }
+        }
     }
 
     /// Non-blocking `waitpid(child_pid, WNOHANG)`.
@@ -595,12 +639,11 @@ impl RawPty {
         if let Some(code) = self.try_reap()? {
             return Ok(Some(code));
         }
-        let mut sink = Vec::new();
         let _ = self.signal(libc::SIGHUP);
         let _ = self.signal(libc::SIGTERM);
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
-            let _ = self.drain_remaining(&mut sink);
+            self.discard_remaining();
             if let Some(code) = self.try_reap()? {
                 return Ok(Some(code));
             }
@@ -614,7 +657,7 @@ impl RawPty {
             }
         }
         // Close master before blocking waitpid so macOS ttywait() never stalls exit.
-        let _ = self.drain_remaining(&mut sink);
+        self.discard_remaining();
         drop(self.master.take());
         self.reap_blocking()
     }
@@ -622,8 +665,9 @@ impl RawPty {
 
 impl Drop for RawPty {
     fn drop(&mut self) {
+        // Close master before reaping so a live child receives SIGHUP/EOF.
+        drop(self.master.take());
         if !self.reaped {
-            // Reap immediately if the child has already exited to avoid leaving zombies.
             let _ = self.try_reap();
         }
     }

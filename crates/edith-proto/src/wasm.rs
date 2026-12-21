@@ -83,16 +83,21 @@ pub fn decode_envelope_json(
     serde_json::to_string(&envelope).map_err(error)
 }
 
+fn js_safe_u64(val: f64, label: &str) -> Result<u64, JsValue> {
+    if !val.is_finite() || val < 0.0 || val.fract() != 0.0 || val > 9_007_199_254_740_991.0 {
+        return Err(error(alloc::format!("{label} must be a non-negative safe integer")));
+    }
+    Ok(val as u64)
+}
+
 #[wasm_bindgen]
 pub fn compute_fan_out_json(
-    mean_neglect_ms: u32,
-    mean_interaction_ms: u32,
+    mean_neglect_ms: f64,
+    mean_interaction_ms: f64,
 ) -> Result<String, JsValue> {
-    serde_json::to_string(&compute_fan_out(
-        mean_neglect_ms.into(),
-        mean_interaction_ms.into(),
-    ))
-    .map_err(error)
+    let neglect = js_safe_u64(mean_neglect_ms, "mean_neglect_ms")?;
+    let interaction = js_safe_u64(mean_interaction_ms, "mean_interaction_ms")?;
+    serde_json::to_string(&compute_fan_out(neglect, interaction)).map_err(error)
 }
 
 /// Keep the paired X25519 key in this object across reconnects. Signing

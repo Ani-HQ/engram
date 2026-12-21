@@ -99,6 +99,14 @@ impl SessionState {
         });
     }
 
+    fn broadcast_diff(&mut self, diff: TerminalDiff) {
+        if let Ok(frames) = self.snapshot_messages(diff) {
+            for frame in frames {
+                self.broadcast(frame);
+            }
+        }
+    }
+
     fn snapshot_messages(&mut self, diff: TerminalDiff) -> Result<Vec<ControlMessage>> {
         let single = ControlMessage::Output { diff: diff.clone() };
         let encoded = serde_json::to_vec(&single)?;
@@ -107,7 +115,10 @@ impl SessionState {
         }
         let snapshot_id = self.next_snapshot_id;
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
-        let chunks = chunk_snapshot(&diff, snapshot_id, MAX_RICH_SNAPSHOT_CHUNK)?;
+        // Raw socket chunks are capped at 16_000 bytes so worst-case JSON
+        // escaping stays comfortably under MAX_CONTROL_FRAME_BYTES (65_536).
+        let chunk_cap = MAX_RICH_SNAPSHOT_CHUNK.min(16_000);
+        let chunks = chunk_snapshot(&diff, snapshot_id, chunk_cap)?;
         Ok(chunks
             .into_iter()
             .map(|chunk| ControlMessage::SnapshotChunk { chunk })
@@ -272,10 +283,10 @@ impl PtySession {
         Ok(method)
     }
 
-    /// Export a full snapshot of the current [`ScreenGrid`].
+    /// Export a non-mutating full snapshot of the current [`ScreenGrid`].
     pub fn take_full_snapshot(&self) -> TerminalDiff {
-        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.grid.take_full_snapshot()
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.grid.snapshot()
     }
 
     /// Take an incremental dirty-row diff from the backing [`ScreenGrid`].
@@ -461,9 +472,11 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
             let _ = st.pty.flush_write_queue();
         }
 
-        // Drain all currently available PTY output into ScreenGrid.
+        // Drain up to a bounded batch of PTY output so continuous floods never
+        // starve shutdown checks or control socket clients.
         let mut got_bytes = false;
-        loop {
+        const MAX_READ_ITERS_PER_TICK: usize = 64;
+        for _ in 0..MAX_READ_ITERS_PER_TICK {
             match st.pty.read_nonblocking(&mut read_buf) {
                 Ok(ReadOutcome::Bytes(n)) => {
                     st.grid.advance(&read_buf[..n]);
@@ -485,18 +498,20 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
             pending_flush_at = Some(Instant::now() + coalesce_interval);
         }
 
-        // Flush coalesced dirty-row diffs when subscribers exist.
+        // Flush coalesced dirty-row diffs when subscribers exist; always clear
+        // the deadline once due so we never spin in a zero-timeout poll loop.
         let flush_due = pending_flush_at.is_some_and(|at| Instant::now() >= at);
-        if (flush_due || master_eof) && !st.subscribers.is_empty() {
-            if let Some(diff) = st.grid.take_diff() {
-                st.broadcast(ControlMessage::Output { diff });
+        if flush_due || master_eof {
+            if !st.subscribers.is_empty()
+                && let Some(diff) = st.grid.take_diff()
+            {
+                st.broadcast_diff(diff);
             }
-            pending_flush_at = None;
-        } else if master_eof {
             pending_flush_at = None;
         }
 
-        // Check for child exit after draining available PTY output.
+        // Check for child exit after draining available PTY output without
+        // blocking on waitpid() while holding the session mutex.
         if master_eof {
             let mut extra = Vec::new();
             let _ = st.pty.drain_remaining(&mut extra);
@@ -505,15 +520,19 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
                 if !st.subscribers.is_empty()
                     && let Some(diff) = st.grid.take_diff()
                 {
-                    st.broadcast(ControlMessage::Output { diff });
+                    st.broadcast_diff(diff);
                 }
             }
-            let code = st.pty.reap_blocking().ok().flatten();
-            st.exited = true;
-            st.exit_code = code;
-            st.broadcast(ControlMessage::Exited { code });
-            shared.exit_cv.notify_all();
-            break;
+            if let Ok(Some(code)) = st.pty.try_reap() {
+                st.exited = true;
+                st.exit_code = Some(code);
+                st.broadcast(ControlMessage::Exited { code: Some(code) });
+                shared.exit_cv.notify_all();
+                break;
+            }
+            drop(st);
+            thread::sleep(Duration::from_millis(20));
+            continue;
         } else if let Ok(Some(code)) = st.pty.try_reap() {
             // Child exited before master returned EOF: drain any trailing bytes first.
             let mut extra = Vec::new();
@@ -524,7 +543,7 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
             if !st.subscribers.is_empty()
                 && let Some(diff) = st.grid.take_diff()
             {
-                st.broadcast(ControlMessage::Output { diff });
+                st.broadcast_diff(diff);
             }
             st.exited = true;
             st.exit_code = Some(code);
@@ -638,6 +657,17 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
             Ok(Some(msg)) => match msg {
                 ControlMessage::Attach => {
                     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let had_subscribers = !st.subscribers.is_empty();
+                    if had_subscribers {
+                        if let Some(diff) = st.grid.take_diff() {
+                            st.broadcast_diff(diff);
+                        }
+                    }
+                    let snap = if had_subscribers {
+                        st.grid.snapshot()
+                    } else {
+                        st.grid.take_full_snapshot()
+                    };
                     if sub_id.is_none() {
                         let id = st.next_sub_id;
                         st.next_sub_id = st.next_sub_id.saturating_add(1);
@@ -647,7 +677,6 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
                         });
                         sub_id = Some(id);
                     }
-                    let snap = st.grid.take_full_snapshot();
                     if let Ok(frames) = st.snapshot_messages(snap) {
                         for frame in frames {
                             let _ = tx.try_send(frame);
@@ -710,6 +739,12 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
                 ControlMessage::Interrupt => {
                     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.exited {
+                        if let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
+                            let _ = tx.try_send(ControlMessage::Error {
+                                message: err.to_string(),
+                            });
+                            continue;
+                        }
                         if let Err(err) = st.pty.interrupt() {
                             let _ = tx.try_send(ControlMessage::Error {
                                 message: err.to_string(),
@@ -722,7 +757,7 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
                 }
                 ControlMessage::RequestSnapshot => {
                     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let snap = st.grid.take_full_snapshot();
+                    let snap = st.grid.snapshot();
                     if let Ok(frames) = st.snapshot_messages(snap) {
                         for frame in frames {
                             let _ = tx.try_send(frame);

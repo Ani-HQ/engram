@@ -823,6 +823,27 @@ impl ScreenGrid {
         })
     }
 
+    /// Non-mutating full snapshot (`base_rev: None`) for late-joining or
+    /// resyncing viewers so existing subscribers never lose dirty rows.
+    pub fn snapshot(&self) -> TerminalDiff {
+        let mut dirty_rows = Vec::with_capacity(self.state.rows);
+        for r in 0..self.state.rows {
+            dirty_rows.push(DirtyRow {
+                row: r as u16,
+                text: GridState::format_row(&self.state.cells[r], self.state.cols),
+            });
+        }
+        TerminalDiff {
+            rev: self.rev,
+            base_rev: None,
+            cols: self.state.cols as u16,
+            rows: self.state.rows as u16,
+            cursor_row: self.state.cursor_row as u16,
+            cursor_col: self.state.cursor_col as u16,
+            dirty_rows,
+        }
+    }
+
     /// Emit a full snapshot (`base_rev: None`) containing every visible row.
     pub fn take_full_snapshot(&mut self) -> TerminalDiff {
         self.rev = self.rev.saturating_add(1);
