@@ -1,0 +1,2553 @@
+//! Local authority for remote control. Provider transcripts are observations,
+//! never grants. Only the host can enroll keys or issue an executable gate.
+
+use crate::store::now_ms;
+use edith_proto::{
+    self as proto, AutonomyLevel, ControlCmd, ControlTier, DeviceCaps, DisplayProfile,
+    GateDecision, GateKind, GateState, MessageBody, OperationClass, OperationSpec,
+    SignatureAlgorithm, TaintFlags,
+};
+use edith_pty::{self as pty, PtyAttachClient, PtyConfig, PtySession};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub type LiveResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type DeviceId = [u8; 16];
+const DEFAULT_AUTONOMY: AutonomyLevel = AutonomyLevel::Guarded;
+const TRUST_FILE: &str = "remote-devices.json";
+
+fn random_id() -> String {
+    let mut bytes = [0; 16];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeviceEnrollment {
+    pub device_id: DeviceId,
+    pub label: String,
+    pub display_profile: DisplayProfile,
+    pub sig_alg: SignatureAlgorithm,
+    pub verify_key_bytes: Vec<u8>,
+    pub x25519_pub: [u8; 32],
+    pub caps: DeviceCaps,
+}
+
+enum VerifyKey {
+    Ed(ed25519_dalek::VerifyingKey),
+    P256(p256::ecdsa::VerifyingKey),
+}
+
+impl DeviceEnrollment {
+    fn key(&self) -> LiveResult<VerifyKey> {
+        Ok(match self.sig_alg {
+            SignatureAlgorithm::Ed25519 => {
+                let key = ed25519_dalek::VerifyingKey::from_bytes(
+                    self.verify_key_bytes.as_slice().try_into()?,
+                )
+                .map_err(|_| "invalid Ed25519 key")?;
+                if key.is_weak() {
+                    return Err("weak signing key".into());
+                }
+                VerifyKey::Ed(key)
+            }
+            SignatureAlgorithm::EcdsaP256 => VerifyKey::P256(
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(&self.verify_key_bytes)
+                    .map_err(|_| "invalid P-256 key")?,
+            ),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PairedDevice {
+    #[serde(flatten)]
+    pub device: DeviceEnrollment,
+    pub revoked: bool,
+    pub paired_at_ms: i64,
+    pub last_seen_ms: Option<i64>,
+}
+
+// The wire offer already contains the one-time code. These discovery hints
+// are QR metadata and never participate in deciding who is trusted.
+#[derive(Serialize)]
+pub struct PairingInvitation {
+    #[serde(flatten)]
+    pub offer: proto::PairingOffer,
+    pub host_label: String,
+    pub relay_url: Option<String>,
+    pub lan_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingPair {
+    code_hash: [u8; 32],
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TrustData {
+    workspace_id: String,
+    account_id: String,
+    ed25519_seed: [u8; 32],
+    x25519_secret: [u8; 32],
+    devices: Vec<PairedDevice>,
+    pending: Option<PendingPair>,
+    // Durable idempotency receipts contain no prompts, commands, or terminal bytes.
+    receipts: VecDeque<(DeviceId, [u8; 16])>,
+}
+
+impl TrustData {
+    fn public_keys(&self) -> ([u8; 32], [u8; 32]) {
+        (
+            ed25519_dalek::SigningKey::from_bytes(&self.ed25519_seed)
+                .verifying_key()
+                .to_bytes(),
+            proto::PublicKey::from(&proto::StaticSecret::from(self.x25519_secret)).to_bytes(),
+        )
+    }
+
+    fn active(&self, id: DeviceId) -> LiveResult<&DeviceEnrollment> {
+        self.devices
+            .iter()
+            .find(|d| d.device.device_id == id && !d.revoked)
+            .map(|d| &d.device)
+            .ok_or_else(|| "unknown or revoked device".into())
+    }
+
+    fn read(path: &Path) -> LiveResult<Self> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.uid() != pty::current_euid() || meta.mode() & 0o777 != 0o600 {
+            return Err("remote trust file must be a private, owner-only 0600 file".into());
+        }
+        serde_json::from_reader(io::BufReader::new(File::open(path)?))
+            .map_err(|_| "invalid remote trust file".into())
+    }
+
+    fn save(&self, dir: &Path) -> LiveResult<()> {
+        let tmp = dir.join(format!(".remote-{}.tmp", random_id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| -> LiveResult<()> {
+            file.write_all(&serde_json::to_vec(self)?)?;
+            file.sync_all()?;
+            fs::rename(&tmp, dir.join(TRUST_FILE))?;
+            File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+/// One per daemon. A directory lock also serializes short-lived CLI processes
+/// across atomic replacements of the data file (its inode changes on rename).
+pub struct DeviceTrustStore {
+    dir: PathBuf,
+    public_keys: ([u8; 32], [u8; 32]),
+    data: TrustData,
+    gates: GateRegistry,
+}
+
+impl DeviceTrustStore {
+    pub fn open(dir: &Path) -> LiveResult<Self> {
+        let workspace = std::env::var("ENGRAM_WORKSPACE_ID").unwrap_or_else(|_| "local".into());
+        let account = std::env::var("ENGRAM_ACCOUNT_ID")
+            .unwrap_or_else(|_| format!("uid-{}", pty::current_euid()));
+        Self::open_scoped(dir, &workspace, &account)
+    }
+
+    pub fn open_scoped(dir: &Path, workspace: &str, account: &str) -> LiveResult<Self> {
+        if workspace.trim().is_empty() || account.trim().is_empty() {
+            return Err("missing pairing scope".into());
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != pty::current_euid() || meta.mode() & 0o022 != 0 {
+            return Err("unsafe remote data directory".into());
+        }
+        let lock = File::open(dir)?;
+        lock.lock()?;
+        let path = dir.join(TRUST_FILE);
+        let data = match path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let data = TrustData {
+                    workspace_id: workspace.into(),
+                    account_id: account.into(),
+                    ed25519_seed: ed25519_dalek::SigningKey::generate(&mut OsRng).to_bytes(),
+                    x25519_secret: proto::generate_static_secret(&mut OsRng)?.to_bytes(),
+                    devices: Vec::new(),
+                    pending: None,
+                    receipts: VecDeque::new(),
+                };
+                data.save(dir)?;
+                data
+            }
+            _ => TrustData::read(&path)?,
+        };
+        if data.workspace_id != workspace || data.account_id != account {
+            return Err("remote account or workspace mismatch".into());
+        }
+        Ok(Self {
+            dir: dir.into(),
+            public_keys: data.public_keys(),
+            data,
+            gates: GateRegistry::new(),
+        })
+    }
+
+    fn refresh_locked(&mut self) -> LiveResult<File> {
+        let lock = File::open(&self.dir)?;
+        lock.lock()?;
+        let data = TrustData::read(&self.dir.join(TRUST_FILE))?;
+        if data.workspace_id != self.data.workspace_id
+            || data.account_id != self.data.account_id
+            || data.ed25519_seed != self.data.ed25519_seed
+            || data.x25519_secret != self.data.x25519_secret
+        {
+            return Err("remote trust root changed".into());
+        }
+        for device in &data.devices {
+            if device.revoked {
+                self.gates.revoke(device.device.device_id);
+            }
+        }
+        self.data = data;
+        Ok(lock)
+    }
+
+    pub fn host_public_keys(&self) -> ([u8; 32], [u8; 32]) {
+        self.public_keys
+    }
+
+    pub fn devices(&self) -> &[PairedDevice] {
+        &self.data.devices
+    }
+
+    pub fn create_pairing_offer(
+        &mut self,
+        host_label: &str,
+        relay_url: Option<String>,
+        lan_url: Option<String>,
+        ttl_ms: i64,
+    ) -> LiveResult<PairingInvitation> {
+        if !(1..=proto::MAX_GATE_TTL_MS).contains(&ttl_ms) {
+            return Err("invalid pairing lifetime".into());
+        }
+        let _lock = self.refresh_locked()?;
+        let now = now_ms();
+        let pairing_code = random_id();
+        let expires_at_ms = now + ttl_ms;
+        self.data.pending = Some(PendingPair {
+            code_hash: Sha256::digest(pairing_code.as_bytes()).into(),
+            issued_at_ms: now,
+            expires_at_ms,
+        });
+        self.data.save(&self.dir)?;
+        let (host_ed25519_pub, host_x25519_pub) = self.host_public_keys();
+        Ok(PairingInvitation {
+            offer: proto::PairingOffer {
+                workspace_id: self.data.workspace_id.clone(),
+                account_id: self.data.account_id.clone(),
+                host_ed25519_pub,
+                host_x25519_pub,
+                pairing_code,
+                expires_at_ms,
+            },
+            host_label: host_label.into(),
+            relay_url,
+            lan_url,
+        })
+    }
+
+    /// Only a local host confirmation of this exact key pair and grants may
+    /// set confirm_pair. This API is deliberately absent from ControlCmd.
+    pub fn enroll_device(
+        &mut self,
+        pairing_code: &str,
+        device: DeviceEnrollment,
+        confirm_pair: bool,
+    ) -> LiveResult<()> {
+        let _lock = self.refresh_locked()?;
+        let now = now_ms();
+        let hash: [u8; 32] = Sha256::digest(pairing_code.as_bytes()).into();
+        if !confirm_pair
+            || !self.data.pending.as_ref().is_some_and(|p| {
+                (p.issued_at_ms..p.expires_at_ms).contains(&now) && hash == p.code_hash
+            })
+        {
+            return Err("pairing requires a live invitation and host confirmation".into());
+        }
+        device.key()?;
+        if !proto::StaticSecret::from(self.data.x25519_secret)
+            .diffie_hellman(&proto::PublicKey::from(device.x25519_pub))
+            .was_contributory()
+            || self.data.devices.iter().any(|d| {
+                d.device.device_id == device.device_id || d.device.x25519_pub == device.x25519_pub
+            })
+        {
+            return Err("invalid or duplicate device identity".into());
+        }
+        self.data.pending = None;
+        self.data.devices.push(PairedDevice {
+            device,
+            revoked: false,
+            paired_at_ms: now,
+            last_seen_ms: None,
+        });
+        self.data.save(&self.dir)
+    }
+
+    pub fn revoke_device(&mut self, id: DeviceId) -> LiveResult<()> {
+        let _lock = self.refresh_locked()?;
+        self.revoke_locked(id)
+    }
+
+    fn revoke_locked(&mut self, id: DeviceId) -> LiveResult<()> {
+        let device = self
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| d.device.device_id == id)
+            .ok_or("unknown device")?;
+        device.revoked = true;
+        self.gates.revoke(id);
+        self.data.save(&self.dir)
+    }
+
+    pub fn respond(&mut self, msg1: &[u8]) -> LiveResult<(RemotePeer, Vec<u8>)> {
+        let _lock = self.refresh_locked()?;
+        let (pending, msg2) = proto::NoiseResponder::respond(
+            &proto::StaticSecret::from(self.data.x25519_secret),
+            msg1,
+            |key| {
+                self.data
+                    .devices
+                    .iter()
+                    .any(|d| !d.revoked && &d.device.x25519_pub == key)
+            },
+            &mut OsRng,
+        )?;
+        Ok((
+            RemotePeer {
+                host: self.host_public_keys().1,
+                connection: Connection::Pending(Some(pending)),
+            },
+            msg2,
+        ))
+    }
+}
+
+enum Connection {
+    Pending(Option<proto::NoiseResponder>),
+    Active(proto::Transport),
+    Closed,
+}
+
+/// Only a successful IK confirmation can produce the authenticated transport.
+pub struct RemotePeer {
+    host: [u8; 32],
+    connection: Connection,
+}
+
+impl RemotePeer {
+    fn receive(&mut self, frame: &[u8]) -> LiveResult<(&mut proto::Transport, Vec<u8>)> {
+        let body = match &mut self.connection {
+            Connection::Pending(pending) => {
+                let (transport, body) =
+                    pending.take().ok_or("connection closed")?.confirm(frame)?;
+                self.connection = Connection::Active(transport);
+                body
+            }
+            Connection::Active(transport) => transport.decrypt(frame)?,
+            Connection::Closed => return Err("connection closed".into()),
+        };
+        let Connection::Active(transport) = &mut self.connection else {
+            unreachable!()
+        };
+        Ok((transport, body))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harness {
+    ClaudeCode,
+    Codex,
+    Antigravity,
+    GrokBot,
+}
+
+impl Harness {
+    pub fn native_args(self) -> LiveResult<&'static [&'static str]> {
+        match self {
+            Self::ClaudeCode => Ok(&[
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--permission-prompt-tool",
+                "stdio",
+            ]),
+            Self::Codex => Ok(&["app-server", "--stdio"]),
+            _ => Err("observed harness has no native transport".into()),
+        }
+    }
+}
+
+/// Untrusted provider events. A request ID here is for the provider's RPC
+/// response only. The daemon issues its own gate and verifies its decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEvent {
+    AssistantText(String),
+    Thinking(String),
+    ToolStart {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolEnd {
+        id: String,
+        output: Value,
+    },
+    DecisionGate {
+        request_id: Value,
+        request: Value,
+    },
+}
+
+fn content_block(block: &Value) -> Option<AgentEvent> {
+    use AgentEvent::*;
+    Some(match block["type"].as_str()? {
+        "text" | "output_text" | "text_delta" => AssistantText(block["text"].as_str()?.into()),
+        "thinking" | "thinking_delta" => Thinking(block["thinking"].as_str()?.into()),
+        "tool_use" => ToolStart {
+            id: block["id"].as_str()?.into(),
+            name: block["name"].as_str()?.into(),
+            input: block["input"].clone(),
+        },
+        "tool_result" => ToolEnd {
+            id: block["tool_use_id"].as_str()?.into(),
+            output: block["content"].clone(),
+        },
+        _ => return None,
+    })
+}
+
+fn assistant_content(value: &Value) -> Vec<AgentEvent> {
+    match value {
+        Value::String(text) => vec![AgentEvent::AssistantText(text.clone())],
+        Value::Array(blocks) => blocks.iter().filter_map(content_block).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn provider_events(harness: Harness, record: &Value) -> Vec<AgentEvent> {
+    use AgentEvent::*;
+    let kind = record["type"].as_str().unwrap_or_default();
+    let payload = &record["payload"];
+    let params = &record["params"];
+    let method = record["method"].as_str().unwrap_or_default();
+    let mut events = Vec::new();
+    match harness {
+        Harness::ClaudeCode => match kind {
+            "assistant" => return assistant_content(&record["message"]["content"]),
+            "user" => {
+                if let Some(blocks) = record["message"]["content"].as_array() {
+                    events.extend(
+                        blocks
+                            .iter()
+                            .filter(|b| b["type"] == "tool_result")
+                            .filter_map(content_block),
+                    );
+                }
+            }
+            "stream_event" => events.extend(content_block(&record["event"]["delta"])),
+            "control_request"
+                if record["request"]["subtype"] == "can_use_tool"
+                    && record["request_id"].is_string() =>
+            {
+                events.push(DecisionGate {
+                    request_id: record["request_id"].clone(),
+                    request: record["request"].clone(),
+                });
+            }
+            _ => {}
+        },
+        Harness::Codex => match method {
+            "item/agentMessage/delta" => return assistant_content(&params["delta"]),
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(delta) = params["delta"].as_str() {
+                    events.push(Thinking(delta.into()));
+                }
+            }
+            "item/started" | "item/completed" => {
+                let item = &params["item"];
+                let name = item["type"].as_str().unwrap_or_default();
+                if matches!(
+                    name,
+                    "commandExecution"
+                        | "fileChange"
+                        | "mcpToolCall"
+                        | "dynamicToolCall"
+                        | "webSearch"
+                ) {
+                    let id = item["id"].as_str().unwrap_or_default().into();
+                    events.push(if method == "item/started" {
+                        ToolStart {
+                            id,
+                            name: name.into(),
+                            input: item.clone(),
+                        }
+                    } else {
+                        ToolEnd {
+                            id,
+                            output: item.clone(),
+                        }
+                    });
+                }
+            }
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+            | "item/tool/requestUserInput"
+                if record["id"].is_number() || record["id"].is_string() =>
+            {
+                events.push(DecisionGate {
+                    request_id: record["id"].clone(),
+                    request: record.clone(),
+                });
+            }
+            "" if kind == "response_item" && payload["role"] == "assistant" => {
+                return assistant_content(&payload["content"]);
+            }
+            "" if kind == "event_msg" && payload["type"] == "agent_message" => {
+                return assistant_content(&payload["message"]);
+            }
+            "" if kind == "event_msg" && payload["type"] == "task_complete" => {
+                return assistant_content(&payload["last_agent_message"]);
+            }
+            _ => {}
+        },
+        Harness::Antigravity if kind == "PLANNER_RESPONSE" => {
+            events = assistant_content(&record["content"]);
+            if let Some(tools) = record["tool_calls"].as_array() {
+                for tool in tools {
+                    if let Some(name) = tool["name"].as_str() {
+                        events.push(ToolStart {
+                            id: tool["id"].as_str().unwrap_or_default().into(),
+                            name: name.into(),
+                            input: tool["arguments"].clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Harness::GrokBot => {
+            let msg = record.get("message").unwrap_or(record);
+            if msg["role"] == "assistant" || record["role"] == "assistant" || kind == "assistant" {
+                return assistant_content(
+                    msg.get("content")
+                        .or_else(|| msg.get("text"))
+                        .unwrap_or(msg),
+                );
+            }
+        }
+        _ => {}
+    }
+    events
+}
+
+const TRANSCRIPT_CHUNK: u64 = 64 * 1024;
+
+fn native_record(line: &str) -> LiveResult<Value> {
+    if line.len() > TRANSCRIPT_CHUNK as usize {
+        return Err("native record too large".into());
+    }
+    Ok(serde_json::from_str(line)?)
+}
+
+pub fn parse_native_event(harness: Harness, line: &str) -> LiveResult<Vec<AgentEvent>> {
+    harness.native_args()?;
+    Ok(provider_events(harness, &native_record(line)?))
+}
+
+/// Format steering only. Approval replies belong to the verified gate path.
+pub fn format_native_command(
+    harness: Harness,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    cmd: &proto::ControlCmd,
+) -> LiveResult<String> {
+    use proto::ControlCmd::{Interrupt, Steer};
+    let id = hex::encode(cmd.command_id());
+    let msg = match (harness, cmd) {
+        (Harness::ClaudeCode, Steer { text, .. }) => json!({
+            "type": "user", "session_id": thread_id, "parent_tool_use_id": null,
+            "message": { "role": "user", "content": text }
+        }),
+        (Harness::ClaudeCode, Interrupt { .. }) => json!({
+            "type": "control_request", "request_id": id, "request": {"subtype":"interrupt"}
+        }),
+        (Harness::Codex, Steer { text, .. }) => {
+            let mut params = json!({"threadId":thread_id, "input":[{"type":"text","text":text}]});
+            let method = if let Some(turn) = turn_id {
+                params["expectedTurnId"] = json!(turn);
+                "turn/steer"
+            } else {
+                "turn/start"
+            };
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        }
+        (Harness::Codex, Interrupt { .. }) => {
+            let turn = turn_id.ok_or("interrupt requires an active turn")?;
+            json!({"jsonrpc":"2.0","id":id,"method":"turn/interrupt",
+                   "params":{"threadId":thread_id,"turnId":turn}})
+        }
+        _ => return Err("unsupported native command".into()),
+    };
+    Ok(format!("{msg}\n"))
+}
+
+pub struct TranscriptTail {
+    path: PathBuf,
+    harness: Harness,
+    file_id: Option<(u64, u64)>,
+    offset: u64,
+    skipping: bool,
+}
+
+impl TranscriptTail {
+    pub fn new(path: impl Into<PathBuf>, harness: Harness) -> Self {
+        Self {
+            path: path.into(),
+            harness,
+            file_id: None,
+            offset: 0,
+            skipping: false,
+        }
+    }
+
+    /// Start near EOF. Reopen each poll to detect rotation, reading at most
+    /// one chunk even if an untrusted transcript contains no line breaks.
+    pub fn poll(&mut self) -> LiveResult<(proto::ControlTier, Vec<AgentEvent>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        if !self.path.is_file() {
+            return Err("expected a regular transcript file".into());
+        }
+        let mut file = std::fs::File::open(&self.path)?;
+        let meta = file.metadata()?;
+        let id = Some((meta.dev(), meta.ino()));
+        if id != self.file_id || meta.len() < self.offset {
+            self.file_id = id;
+            self.offset = meta.len().saturating_sub(TRANSCRIPT_CHUNK);
+            self.skipping = self.offset != 0;
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut data = Vec::new();
+        file.take(TRANSCRIPT_CHUNK).read_to_end(&mut data)?;
+        let mut events = Vec::new();
+        for line in data.split_inclusive(|b| *b == b'\n') {
+            let complete = line.ends_with(b"\n");
+            if !complete && !self.skipping && line.len() < TRANSCRIPT_CHUNK as usize {
+                break; // Read an incomplete line again after the next append.
+            }
+            self.offset += line.len() as u64;
+            if self.skipping || !complete {
+                self.skipping = !complete;
+                continue;
+            }
+            if let Ok(record) = serde_json::from_slice(line) {
+                events.extend(
+                    provider_events(self.harness, &record)
+                        .into_iter()
+                        .filter(|e| !matches!(e, AgentEvent::DecisionGate { .. })),
+                );
+            }
+        }
+        Ok((proto::ControlTier::ObservedHook, events))
+    }
+}
+
+/// The exact operation the host will dispatch. A network-supplied Spawn
+/// never selects the native permission path, even if its tool name matches.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Operation {
+    Native(OperationSpec),
+    Spawn(OperationSpec),
+    Handoff(OperationSpec),
+    ClearTaint,
+}
+
+impl Operation {
+    fn spec(&self) -> std::borrow::Cow<'_, OperationSpec> {
+        use std::borrow::Cow;
+        match self {
+            Self::Native(op) | Self::Spawn(op) | Self::Handoff(op) => Cow::Borrowed(op),
+            Self::ClearTaint => Cow::Owned(proto::clear_taint_operation()),
+        }
+    }
+}
+
+pub enum OperationRoute {
+    Allowed(Operation),
+    Pending(proto::DecisionGate),
+}
+
+struct PendingGate {
+    gate: proto::IssuedGate,
+    opened: Instant,
+    device_id: DeviceId,
+    action: Operation,
+    taint_revision: u64,
+    epaper_approve: bool,
+}
+
+const MAX_GATES: usize = 1024;
+
+/// Retain only small status receipts once an operation leaves Pending.
+pub struct GateRegistry {
+    boot_epoch: u64,
+    replay: proto::ReplayCache,
+    pending: HashMap<String, PendingGate>,
+    finished: VecDeque<(String, GateState)>,
+}
+
+impl GateRegistry {
+    fn new() -> Self {
+        Self {
+            boot_epoch: OsRng.next_u64(),
+            replay: proto::ReplayCache::new(4096),
+            pending: HashMap::new(),
+            finished: VecDeque::new(),
+        }
+    }
+
+    fn finish(&mut self, id: &str, state: GateState) -> PendingGate {
+        let resolved = self
+            .pending
+            .remove(id)
+            .expect("gate under exclusive dispatch");
+        if self.finished.len() == MAX_GATES {
+            self.finished.pop_front();
+        }
+        self.finished.push_back((id.into(), state));
+        resolved
+    }
+
+    fn invalidate(&mut self, state: GateState, matches: impl Fn(&PendingGate) -> bool) {
+        let ids: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, g)| matches(g))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.finish(&id, state);
+        }
+    }
+
+    fn revoke(&mut self, device_id: DeviceId) {
+        self.invalidate(GateState::Denied, |g| g.device_id == device_id);
+    }
+
+    fn observe_clock(&mut self, now: i64) -> LiveResult<()> {
+        let rollback = self.replay.observe_clock(now).is_err();
+        self.invalidate(GateState::Expired, |g| {
+            rollback || now > g.gate.expires_at_ms()
+        });
+        if rollback {
+            self.boot_epoch = OsRng.next_u64();
+            self.replay = proto::ReplayCache::new(4096);
+            return Err(proto::GateError::ClockRollback.into());
+        }
+        Ok(())
+    }
+
+    pub fn state(&mut self, id: &str) -> Option<GateState> {
+        let _ = self.observe_clock(now_ms());
+        if self.pending.contains_key(id) {
+            return Some(GateState::Pending);
+        }
+        self.finished
+            .iter()
+            .rev()
+            .find(|(key, _)| key == id)
+            .map(|(_, state)| *state)
+    }
+
+    fn issue(
+        &mut self,
+        session: &LiveSessionEngine,
+        host: &[u8; 32],
+        device: &DeviceEnrollment,
+        action: Operation,
+        kind: GateKind,
+        ttl: Option<i64>,
+    ) -> LiveResult<proto::DecisionGate> {
+        let now = now_ms();
+        self.observe_clock(now)?;
+        if !device.caps.contains(DeviceCaps::DECIDE) || self.pending.len() >= MAX_GATES {
+            return Err("cannot issue gate to this device".into());
+        }
+        let default_ttl = match device.display_profile {
+            DisplayProfile::Epaper296x128 => proto::EPAPER_GATE_TTL_MS,
+            DisplayProfile::RichMobile => proto::MAX_GATE_TTL_MS,
+        };
+        let op = action.spec();
+        let gate = proto::IssuedGate::issue(
+            &session.context(host, self.boot_epoch),
+            &op,
+            now,
+            ttl.unwrap_or(default_ttl),
+            &mut OsRng,
+        )?;
+        let summary = if kind == GateKind::ClearTaint {
+            "Clear session taint".into()
+        } else {
+            let mut fields = serde_json::to_value(op.as_ref())?;
+            if let Some(obj) = fields.as_object_mut() {
+                obj.retain(|_, v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+            }
+            fields.to_string()
+        };
+        let view = gate.to_decision_gate(kind, summary, session.taint);
+        // A large Spawn can fit on the wire while its escaped description
+        // cannot. Do not leave a gate pending if it cannot be presented.
+        proto::encode_envelope(
+            &proto::Envelope {
+                session_id: session.id.clone(),
+                session_epoch: session.epoch,
+                seq: u64::MAX,
+                timestamp_ms: now,
+                body: MessageBody::Event(proto::AgentEvent::DecisionGate(view.clone())),
+            },
+            device.display_profile,
+        )?;
+        let epaper_approve = proto::project_gate_for_epaper(&view).allow_device_approve;
+        self.pending.insert(
+            view.gate_id.clone(),
+            PendingGate {
+                gate,
+                opened: Instant::now(),
+                device_id: device.device_id,
+                action,
+                taint_revision: session.taint_revision,
+                epaper_approve,
+            },
+        );
+        Ok(view)
+    }
+
+    fn resolve(
+        &mut self,
+        session: &mut LiveSessionEngine,
+        host: &[u8; 32],
+        device: &DeviceEnrollment,
+        decision: &proto::SignedGateDecision,
+        clearing: bool,
+    ) -> LiveResult<Option<Operation>> {
+        let now = now_ms();
+        self.observe_clock(now)?;
+        let id = &decision.gate_id;
+        let pending = self
+            .pending
+            .get_mut(id)
+            .ok_or(proto::GateError::NotPending)?;
+        if device.device_id != pending.device_id
+            || clearing != (pending.action == Operation::ClearTaint)
+            || (decision.decision == GateDecision::Approve
+                && device.display_profile == DisplayProfile::Epaper296x128
+                && !pending.epaper_approve)
+            || matches!(decision.decision, GateDecision::Reply(_))
+        {
+            return Err(proto::GateError::Unauthorized.into());
+        }
+        if pending.taint_revision != session.taint_revision
+            && decision.decision == GateDecision::Approve
+        {
+            return Err("session taint changed, request a new gate".into());
+        }
+        let key = device.key()?;
+        let authority = proto::GateAuthority {
+            context: session.context(host, self.boot_epoch),
+            device_id: device.device_id,
+            caps: device.caps,
+            revoked: false, // Only an active record from the locked store reaches here.
+            key: match &key {
+                VerifyKey::Ed(k) => proto::DeviceVerifyingKey::Ed25519(k),
+                VerifyKey::P256(k) => proto::DeviceVerifyingKey::EcdsaP256(k),
+            },
+        };
+        // verify_and_resolve recomputes the digest from the retained operation,
+        // checks the peer, context, expiry and signature, then consumes the nonce.
+        let state = pending.gate.verify_and_resolve(
+            &authority,
+            &pending.action.spec(),
+            decision,
+            now,
+            &mut self.replay,
+        )?;
+        let mut resolved = self.finish(id, state);
+        if clearing && state == GateState::Approved {
+            let mut taint = proto::SessionTaint::new(authority.context);
+            taint.observe(session.taint);
+            if !taint.clear(&mut resolved.gate) {
+                return Err("invalid taint approval".into());
+            }
+            session.taint = taint.flags();
+            session.taint_revision += 1;
+        }
+        session.attention.gate_resolved(resolved.opened);
+        Ok((state == GateState::Approved && !clearing).then_some(resolved.action))
+    }
+}
+
+impl DeviceTrustStore {
+    pub fn gate_state(&mut self, id: &str) -> LiveResult<Option<GateState>> {
+        let _lock = self.refresh_locked()?;
+        Ok(self.gates.state(id))
+    }
+
+    /// Class and containment come from the local harness/worktree resolver.
+    /// A controller cannot supply either of them on the wire.
+    pub fn route_operation(
+        &mut self,
+        session: &LiveSessionEngine,
+        device_id: DeviceId,
+        op: OperationSpec,
+        class: OperationClass,
+        in_worktree: bool,
+        ttl_ms: Option<i64>,
+    ) -> LiveResult<OperationRoute> {
+        if session.tier() != ControlTier::NativeRpc || op == proto::clear_taint_operation() {
+            return Err("expected a native operation".into());
+        }
+        let _lock = self.refresh_locked()?;
+        let device = self.data.active(device_id)?;
+        let action = Operation::Native(op);
+        if session.evaluate(class, in_worktree) == proto::GateEvaluation::Allow {
+            return Ok(OperationRoute::Allowed(action));
+        }
+        let kind = match class {
+            OperationClass::Exec => GateKind::Exec,
+            OperationClass::NetworkCall | OperationClass::WriteOutsideWorktree => {
+                GateKind::External
+            }
+            OperationClass::ReadOnly | OperationClass::WriteInWorktree => GateKind::Permission,
+            _ => GateKind::Destructive,
+        };
+        Ok(OperationRoute::Pending(self.gates.issue(
+            session,
+            &self.public_keys.0,
+            device,
+            action,
+            kind,
+            ttl_ms,
+        )?))
+    }
+
+    pub fn request_clear_taint(
+        &mut self,
+        session: &LiveSessionEngine,
+        device_id: DeviceId,
+    ) -> LiveResult<proto::DecisionGate> {
+        let _lock = self.refresh_locked()?;
+        let device = self.data.active(device_id)?;
+        if session.tier() != ControlTier::NativeRpc {
+            return Err("not a semantic session".into());
+        }
+        self.gates.issue(
+            session,
+            &self.public_keys.0,
+            device,
+            Operation::ClearTaint,
+            GateKind::ClearTaint,
+            None,
+        )
+    }
+}
+
+/// Combine the protocol's minimum grants with the actual adapter. In
+/// particular STEER alone cannot inject VINTR into a terminal.
+pub fn authorize_command(caps: DeviceCaps, tier: ControlTier, cmd: &ControlCmd) -> LiveResult<()> {
+    use ControlCmd::*;
+    use ControlTier::*;
+    let supported = match cmd {
+        PtyInput { .. } | Resize { .. } | RequestSnapshot { .. } => tier == LivePty,
+        Interrupt { .. } => {
+            tier == NativeRpc || (tier == LivePty && caps.contains(DeviceCaps::PTY_WRITE))
+        }
+        Decide { .. }
+        | ClearTaint { .. }
+        | Steer { .. }
+        | SetAutonomy { .. }
+        | Spawn { .. }
+        | Handoff { .. } => tier == NativeRpc,
+        RevokeDevice { .. } => true,
+    };
+    if !supported || !caps.contains(cmd.required_caps()) {
+        return Err("command not permitted for this device and session tier".into());
+    }
+    Ok(())
+}
+
+pub fn terminal_patch(diff: pty::TerminalDiff) -> proto::TerminalPatch {
+    proto::TerminalPatch {
+        rev: diff.rev,
+        base_rev: diff.base_rev,
+        cols: diff.cols,
+        rows: diff.rows,
+        cursor_row: diff.cursor_row,
+        cursor_col: diff.cursor_col,
+        dirty_rows: diff
+            .dirty_rows
+            .into_iter()
+            .map(|d| proto::DirtyRow {
+                row: d.row,
+                text: d.text,
+            })
+            .collect(),
+    }
+}
+
+enum Adapter {
+    Native {
+        harness: Harness,
+        turn_id: Option<String>,
+        input: Box<dyn Write + Send>,
+    },
+    Pty(PtySession),
+    Observed(TranscriptTail),
+}
+
+enum Effect {
+    Execute(Operation),
+    NativeInput(String),
+}
+
+/// Each instance is a single session. The adapter fixes its tier for life.
+pub struct LiveSessionEngine {
+    id: String,
+    epoch: u64,
+    adapter: Adapter,
+    autonomy: AutonomyLevel,
+    taint: TaintFlags,
+    taint_revision: u64,
+    seq: u64,
+    last_received: HashMap<DeviceId, u64>,
+    commands: HashSet<(DeviceId, [u8; 16])>,
+    pub attention: AttentionTracker,
+}
+
+impl LiveSessionEngine {
+    fn new(id: String, adapter: Adapter) -> LiveResult<Self> {
+        if !(1..=96).contains(&id.len()) || !id.is_ascii() {
+            return Err("invalid session id".into());
+        }
+        Ok(Self {
+            id,
+            epoch: OsRng.next_u64(),
+            adapter,
+            autonomy: DEFAULT_AUTONOMY,
+            taint: TaintFlags::empty(),
+            taint_revision: 0,
+            seq: 0,
+            last_received: HashMap::new(),
+            commands: HashSet::new(),
+            attention: AttentionTracker::default(),
+        })
+    }
+
+    pub fn native(
+        id: &str,
+        harness: Harness,
+        input: impl Write + Send + 'static,
+    ) -> LiveResult<Self> {
+        harness.native_args()?;
+        Self::new(
+            id.into(),
+            Adapter::Native {
+                harness,
+                turn_id: None,
+                input: Box::new(input),
+            },
+        )
+    }
+
+    pub fn observe_transcript(id: &str, path: &Path, harness: Harness) -> LiveResult<Self> {
+        Self::new(
+            id.into(),
+            Adapter::Observed(TranscriptTail::new(path, harness)),
+        )
+    }
+
+    pub fn run_wrapped_session(dir: &Path, config: PtyConfig) -> LiveResult<Self> {
+        let id = random_id();
+        let pty = PtySession::spawn(dir, &id, config)?;
+        Self::new(id, Adapter::Pty(pty))
+    }
+
+    pub fn attach_session(dir: &Path, id: &str) -> LiveResult<PtyAttachClient> {
+        Ok(PtyAttachClient::connect(dir, id)?)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.id
+    }
+    pub fn session_epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn tier(&self) -> ControlTier {
+        match self.adapter {
+            Adapter::Native { .. } => ControlTier::NativeRpc,
+            Adapter::Pty(_) => ControlTier::LivePty,
+            Adapter::Observed(_) => ControlTier::ObservedHook,
+        }
+    }
+
+    pub fn status(&self, status: proto::SessionStatus) -> proto::AgentEvent {
+        proto::AgentEvent::Status {
+            tier: self.tier(),
+            status,
+        }
+    }
+
+    pub fn native_events(&mut self, line: &str) -> LiveResult<Vec<AgentEvent>> {
+        let Adapter::Native {
+            harness, turn_id, ..
+        } = &mut self.adapter
+        else {
+            return Err("expected native session".into());
+        };
+        let record = native_record(line)?;
+        if *harness == Harness::Codex {
+            if let Some(thread) = record["params"]["threadId"].as_str()
+                && thread != self.id
+            {
+                return Err("wrong Codex thread".into());
+            }
+            match record["method"].as_str() {
+                Some("turn/started") => {
+                    *turn_id = record["params"]["turn"]["id"].as_str().map(str::to_owned)
+                }
+                Some("turn/completed") => *turn_id = None,
+                _ => {}
+            }
+        }
+        let events = provider_events(*harness, &record);
+        if events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolEnd { .. }))
+        {
+            self.observe_taint(TaintFlags::UNTRUSTED_TOOL);
+        }
+        Ok(events)
+    }
+
+    pub fn poll_transcript(&mut self) -> LiveResult<(ControlTier, Vec<AgentEvent>)> {
+        let Adapter::Observed(tail) = &mut self.adapter else {
+            return Err("expected transcript session".into());
+        };
+        let batch = tail.poll()?;
+        if !batch.1.is_empty() {
+            self.observe_taint(TaintFlags::UNTRUSTED_FILE);
+        }
+        Ok(batch)
+    }
+
+    fn pty(&self) -> LiveResult<&PtySession> {
+        match &self.adapter {
+            Adapter::Pty(session) => Ok(session),
+            _ => Err("expected live PTY".into()),
+        }
+    }
+
+    pub fn take_patch(&self) -> LiveResult<Option<proto::TerminalPatch>> {
+        Ok(self.pty()?.take_diff().map(terminal_patch))
+    }
+
+    fn write_pty(&self, device: &DeviceEnrollment, cmd: &ControlCmd) -> LiveResult<()> {
+        authorize_command(device.caps, self.tier(), cmd)?;
+        let pty = self.pty()?;
+        pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
+        match cmd {
+            ControlCmd::PtyInput { data, .. } => pty.send_input(data)?,
+            ControlCmd::Resize { cols, rows, .. } => pty.resize(*cols, *rows)?,
+            ControlCmd::Interrupt { .. } => {
+                pty.interrupt()?;
+            }
+            _ => return Err("expected a PTY write".into()),
+        }
+        Ok(())
+    }
+
+    fn context<'a>(&'a self, host: &'a [u8; 32], boot_epoch: u64) -> proto::GateContext<'a> {
+        proto::GateContext {
+            host_ed25519_pub: host,
+            boot_epoch,
+            session_id: &self.id,
+            session_epoch: self.epoch,
+        }
+    }
+
+    pub fn observe_taint(&mut self, flags: TaintFlags) {
+        self.taint |= flags;
+        if !flags.is_empty() {
+            self.taint_revision += 1;
+        }
+    }
+
+    pub fn taint(&self) -> TaintFlags {
+        self.taint
+    }
+
+    pub fn evaluate(&self, class: OperationClass, in_worktree: bool) -> proto::GateEvaluation {
+        proto::autonomy::evaluate_gate(self.autonomy, &class, self.taint, in_worktree)
+    }
+
+    /// Pass exactly the approved, immutable operation to the local executor.
+    /// The caller owns the harness/process lifecycle. A response may span
+    /// several encrypted envelopes for a large terminal snapshot.
+    pub fn handle_encrypted_command(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+        frame: &[u8],
+        execute: impl FnOnce(Operation) -> LiveResult<()>,
+    ) -> LiveResult<Vec<Vec<u8>>> {
+        if peer.host != store.host_public_keys().1 {
+            return Err("wrong Noise host".into());
+        }
+        let (transport, plaintext) = peer.receive(frame)?;
+        let lock = store.refresh_locked()?;
+        let Some(paired) = store
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| !d.revoked && &d.device.x25519_pub == transport.peer_static())
+        else {
+            peer.connection = Connection::Closed;
+            return Err("unknown or revoked peer".into());
+        };
+        let device = paired.device.clone();
+        let profile = device.display_profile;
+        let Some(request) = proto::decode_envelope(&plaintext, profile)? else {
+            return Ok(Vec::new());
+        };
+        let id = device.device_id;
+        if request.session_id != self.id
+            || request.session_epoch != self.epoch
+            || self
+                .last_received
+                .get(&id)
+                .is_some_and(|seq| request.seq <= *seq)
+        {
+            return Err("stale or misdirected envelope".into());
+        }
+        self.last_received.insert(id, request.seq);
+        let now = now_ms();
+        store.gates.observe_clock(now)?;
+        let update_seen = paired
+            .last_seen_ms
+            .is_none_or(|last| now.saturating_sub(last) >= 30_000);
+        if update_seen {
+            paired.last_seen_ms = Some(now);
+        }
+        let mut effect = None;
+        let mut durable = false;
+        let body = match request.body {
+            MessageBody::Ping => MessageBody::Pong,
+            MessageBody::Control(cmd) => {
+                authorize_command(device.caps, self.tier(), &cmd)?;
+                let key = (id, cmd.command_id());
+                if self.commands.len() >= 65_536
+                    || store.data.receipts.contains(&key)
+                    || !self.commands.insert(key)
+                {
+                    return Err("duplicate command or session command limit reached".into());
+                }
+                durable = matches!(
+                    cmd,
+                    ControlCmd::Decide { .. }
+                        | ControlCmd::ClearTaint { .. }
+                        | ControlCmd::Spawn { .. }
+                        | ControlCmd::Handoff { .. }
+                );
+                let (body, action) = self.dispatch(store, &device, cmd, request.seq)?;
+                effect = action;
+                if durable {
+                    if store.data.receipts.len() == 4096 {
+                        store.data.receipts.pop_front();
+                    }
+                    store.data.receipts.push_back(key);
+                }
+                body
+            }
+            _ => return Err("expected a controller command".into()),
+        };
+        if durable || update_seen {
+            store.data.save(&store.dir)?;
+        }
+        drop(lock);
+        // Never hold the trust file lock across potentially blocking harness I/O.
+        match effect {
+            Some(Effect::Execute(op)) => execute(op)?,
+            Some(Effect::NativeInput(line)) => {
+                let Adapter::Native { input, .. } = &mut self.adapter else {
+                    unreachable!()
+                };
+                input.write_all(line.as_bytes())?;
+                input.flush()?;
+            }
+            None => {}
+        }
+        self.encrypt_response(transport, profile, body)
+    }
+
+    fn dispatch(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        device: &DeviceEnrollment,
+        cmd: ControlCmd,
+        seq: u64,
+    ) -> LiveResult<(MessageBody, Option<Effect>)> {
+        use ControlCmd::*;
+        use proto::AgentEvent as Event;
+        let mut effect = None;
+        let ack = MessageBody::Ack { seq };
+        let body = match &cmd {
+            Decide { decision, .. } | ClearTaint { decision, .. } => {
+                let clearing = matches!(cmd, ClearTaint { .. });
+                effect = store
+                    .gates
+                    .resolve(self, &store.public_keys.0, device, decision, clearing)?
+                    .map(Effect::Execute);
+                MessageBody::Event(Event::GateResolved {
+                    gate_id: decision.gate_id.clone(),
+                    decision: decision.decision.clone(),
+                })
+            }
+            SetAutonomy { level, .. } => {
+                self.autonomy = *level;
+                MessageBody::Event(Event::AutonomyChanged(*level))
+            }
+            RevokeDevice { device_id, .. } => {
+                store.revoke_locked(*device_id)?;
+                ack
+            }
+            RequestSnapshot { .. } => {
+                MessageBody::Event(Event::Output(proto::OutputPayload::TerminalPatch(
+                    terminal_patch(self.pty()?.take_full_snapshot()),
+                )))
+            }
+            Steer { .. } | Interrupt { .. } if self.tier() == ControlTier::NativeRpc => {
+                let Adapter::Native {
+                    harness, turn_id, ..
+                } = &self.adapter
+                else {
+                    unreachable!()
+                };
+                let line = format_native_command(*harness, &self.id, turn_id.as_deref(), &cmd)?;
+                if matches!(cmd, Steer { .. }) {
+                    self.observe_taint(TaintFlags::UNTRUSTED_INPUT);
+                }
+                effect = Some(Effect::NativeInput(line));
+                ack
+            }
+            PtyInput { .. } | Resize { .. } | Interrupt { .. } => {
+                self.write_pty(device, &cmd)?;
+                ack
+            }
+            Spawn { .. } | Handoff { .. } => {
+                // Neither a remote argv nor a handoff target establishes local
+                // containment. Treat it as unresolved, including in Autopilot.
+                let action = match cmd {
+                    Spawn { operation, .. } => Operation::Spawn(operation),
+                    Handoff { target, .. } => Operation::Handoff(OperationSpec {
+                        harness: "edith".into(),
+                        tool_name: "Handoff".into(),
+                        argv: vec![target],
+                        cwd: None,
+                        repo: None,
+                        target_path: None,
+                        content_sha256: None,
+                        env_delta: Vec::new(),
+                    }),
+                    _ => unreachable!(),
+                };
+                if self.evaluate(OperationClass::Exec, false)
+                    == proto::GateEvaluation::RequireApproval
+                {
+                    let gate = store.gates.issue(
+                        self,
+                        &store.public_keys.0,
+                        device,
+                        action,
+                        GateKind::Exec,
+                        None,
+                    )?;
+                    MessageBody::Event(Event::DecisionGate(gate))
+                } else {
+                    effect = Some(Effect::Execute(action));
+                    ack
+                }
+            }
+            Steer { .. } => return Err("steer requires native RPC".into()),
+        };
+        Ok((body, effect))
+    }
+
+    fn encrypt_response(
+        &mut self,
+        transport: &mut proto::Transport,
+        profile: DisplayProfile,
+        body: MessageBody,
+    ) -> LiveResult<Vec<Vec<u8>>> {
+        use proto::{AgentEvent::Output, OutputPayload};
+        let mut response = proto::Envelope {
+            session_id: self.id.clone(),
+            session_epoch: self.epoch,
+            seq: self.seq.checked_add(1).ok_or("sequence exhausted")?,
+            timestamp_ms: now_ms(),
+            body,
+        };
+        match proto::encode_envelope(&response, profile) {
+            Ok(plain) => {
+                self.seq = response.seq;
+                Ok(vec![transport.encrypt(&plain)?])
+            }
+            Err(proto::WireError::FrameTooLarge) => {
+                let MessageBody::Event(Output(OutputPayload::TerminalPatch(ref patch))) =
+                    response.body
+                else {
+                    return Err(proto::WireError::FrameTooLarge.into());
+                };
+                let chunks = proto::split_snapshot(
+                    patch,
+                    OsRng.next_u64(),
+                    proto::max_frame_for_profile(profile) - 256,
+                )?;
+                chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        self.seq = self.seq.checked_add(1).ok_or("sequence exhausted")?;
+                        response.seq = self.seq;
+                        response.body =
+                            MessageBody::Event(Output(OutputPayload::SnapshotChunk(chunk)));
+                        Ok(transport.encrypt(&proto::encode_envelope(&response, profile)?)?)
+                    })
+                    .collect()
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AttentionTracker {
+    samples: VecDeque<(u64, u64)>,
+    last_response: Option<Instant>,
+}
+
+impl AttentionTracker {
+    // Estimate a complete cycle only when two decisions do not overlap.
+    // Interaction time here includes the wait for the controller's reply.
+    fn gate_resolved(&mut self, opened: Instant) {
+        let now = Instant::now();
+        if let Some(previous) = self.last_response.replace(now)
+            && let Some(neglect) = opened.checked_duration_since(previous)
+        {
+            self.record(
+                neglect.as_millis() as u64,
+                now.duration_since(opened).as_millis() as u64,
+            );
+        }
+    }
+
+    pub fn record(&mut self, neglect_ms: u64, interaction_ms: u64) {
+        if self.samples.len() == 128 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((neglect_ms, interaction_ms));
+    }
+
+    pub fn fan_out(&self) -> proto::FanOutMetrics {
+        let n = self.samples.len().max(1) as u128;
+        let (nt, it) = self.samples.iter().fold((0u128, 0u128), |(a, b), &(x, y)| {
+            (a + x as u128, b + y as u128)
+        });
+        proto::metrics::compute_fan_out((nt / n) as u64, (it / n) as u64)
+    }
+
+    pub fn should_interrupt(
+        &self,
+        urgency: u8,
+        blocks: bool,
+        state: proto::UserAttentionState,
+        defer_cost: u8,
+    ) -> proto::AlertRoute {
+        proto::metrics::should_interrupt(urgency, blocks, state, defer_cost)
+    }
+}
+
+pub const MAX_DIFF_BYTES: usize = 32 * 1024;
+
+pub fn live_git_diff(dir: &Path) -> LiveResult<String> {
+    let mut child = Command::new("git")
+        .args(["diff", "--no-ext-diff", "-U3", "--no-textconv", "--"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut buf = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped git stdout")
+        .take(MAX_DIFF_BYTES as u64 + 1)
+        .read_to_end(&mut buf);
+    let truncated = buf.len() > MAX_DIFF_BYTES;
+    if truncated || read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    if !truncated && !status.success() {
+        return Err("git diff failed. Check that the directory is a Git working tree.".into());
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    text.truncate(text.floor_char_boundary(MAX_DIFF_BYTES));
+    Ok(text)
+}
+
+fn active_pty_sessions(dir: &Path) -> LiveResult<usize> {
+    let path = pty::pty_socket_dir(dir);
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    pty::ensure_secure_dir(&path)?;
+    let mut count = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_socket()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .strip_suffix(".sock")
+                .is_some_and(|s| {
+                    s.len() == pty::SOCKET_HASH_HEX_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            && let Ok(stream) = UnixStream::connect(entry.path())
+            && pty::verify_peer_uid(&stream, pty::current_euid()).is_ok()
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+struct TerminalMode(String);
+impl TerminalMode {
+    fn raw() -> LiveResult<Self> {
+        let state = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()?;
+        if !state.status.success() {
+            return Err("cannot read terminal mode".into());
+        }
+        let guard = Self(String::from_utf8(state.stdout)?.trim().into());
+        if !Command::new("stty")
+            .args(["raw", "-echo"])
+            .status()?
+            .success()
+        {
+            return Err("cannot set terminal mode".into());
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalMode {
+    fn drop(&mut self) {
+        let _ = Command::new("stty").arg(&self.0).status();
+    }
+}
+
+fn attach_cli(dir: &Path, id: &str) -> LiveResult<()> {
+    use pty::ControlMessage::*;
+    let mut client = LiveSessionEngine::attach_session(dir, id)?;
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if interactive {
+        eprintln!("Attached. Press Ctrl-] to detach.");
+    }
+    let _mode = interactive.then(TerminalMode::raw).transpose()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0; pty::MAX_INPUT_BYTES];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    client.set_read_timeout(Some(Duration::from_millis(30)))?;
+    let mut assembler = pty::SnapshotAssembler::new(1024 * 1024);
+    let mut rev = None;
+    let mut out = io::stdout().lock();
+    loop {
+        for bytes in rx.try_iter().take(8) {
+            if interactive && bytes.contains(&0x1d) {
+                client.detach()?;
+                return Ok(());
+            }
+            client.send_input(&bytes)?;
+        }
+        let diff = match client.read_message() {
+            Ok(Some(Output { diff })) => diff,
+            Ok(Some(SnapshotChunk { chunk })) => match assembler.push(chunk)? {
+                Some(diff) => diff,
+                None => continue,
+            },
+            Ok(Some(Exited { .. })) | Ok(None) => return Ok(()),
+            Ok(Some(Error { message })) => return Err(message.into()),
+            Err(pty::PtyError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+            _ => continue,
+        };
+        let patch = terminal_patch(diff);
+        patch.validate()?;
+        if patch.needs_snapshot(rev) {
+            client.request_snapshot()?;
+            continue;
+        }
+        rev = Some(patch.rev);
+        if interactive && patch.base_rev.is_none() {
+            write!(out, "\x1b[2J")?;
+        }
+        for row in patch.dirty_rows {
+            if interactive {
+                write!(out, "\x1b[{};1H\x1b[2K{}", row.row + 1, row.text)?;
+            } else if !row.text.trim().is_empty() {
+                writeln!(out, "{}", row.text)?;
+            }
+        }
+        if interactive {
+            write!(
+                out,
+                "\x1b[{};{}H",
+                patch.cursor_row + 1,
+                patch.cursor_col + 1
+            )?;
+        }
+        out.flush()?;
+    }
+}
+
+pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
+    match args[0].as_str() {
+        "run" => {
+            let [_, sep, cmd, rest @ ..] = args else {
+                return Err("usage: engramd run -- <cmd> [args...]".into());
+            };
+            if sep != "--" {
+                return Err("usage: engramd run -- <cmd> [args...]".into());
+            }
+            let engine = LiveSessionEngine::run_wrapped_session(
+                dir,
+                PtyConfig {
+                    program: cmd.clone(),
+                    args: rest.to_vec(),
+                    ..PtyConfig::default()
+                },
+            )?;
+            let Adapter::Pty(session) = engine.adapter else {
+                unreachable!()
+            };
+            println!(
+                "{}",
+                json!({"session_id": session.session_id(), "socket_path":session.socket_path()})
+            );
+            io::stdout().flush()?;
+            if let Some(code) = session.run_holder_until_exit()?
+                && code != 0
+            {
+                std::process::exit(code);
+            }
+        }
+        "attach" if args.len() == 2 => attach_cli(dir, &args[1])?,
+        "pair" => {
+            let label = match &args[1..] {
+                [] => "engramd",
+                [opt, label] if opt == "--label" && !label.trim().is_empty() => label,
+                _ => return Err("usage: engramd pair [--label NAME]".into()),
+            };
+            let invitation = DeviceTrustStore::open(dir)?.create_pairing_offer(
+                label,
+                std::env::var("ENGRAMD_RELAY_URL").ok(),
+                std::env::var("ENGRAMD_LAN_URL").ok(),
+                300_000,
+            )?;
+            println!("{}", serde_json::to_string(&invitation)?);
+        }
+        "remote-status" if args.len() == 1 => {
+            let trust = DeviceTrustStore::open(dir)?;
+            let (ed, x) = trust.host_public_keys();
+            println!(
+                "{}",
+                json!({"host_ed25519_pub":hex::encode(ed), "host_x25519_pub":hex::encode(x),
+                "paired_devices":trust.devices().iter().filter(|d| !d.revoked).count(),
+                "active_pty_sessions":active_pty_sessions(dir)?, "autonomy_default":DEFAULT_AUTONOMY})
+            );
+        }
+        _ => return Err("invalid arguments. See engramd --help".into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{DecisionGate, GateEvaluation::*, SignatureAlgorithm::*, SignedGateDecision};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            // Leave space for the hashed socket name on macOS.
+            let path = PathBuf::from(format!("/tmp/engram-s4-{}", random_id()));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn store(&self) -> DeviceTrustStore {
+            DeviceTrustStore::open_scoped(&self.0, "ws", "tester").unwrap()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn enrollment(secret: &proto::StaticSecret, alg: SignatureAlgorithm) -> DeviceEnrollment {
+        let verify_key_bytes = match alg {
+            Ed25519 => ed25519_dalek::SigningKey::from_bytes(&[11; 32])
+                .verifying_key()
+                .to_bytes()
+                .to_vec(),
+            EcdsaP256 => p256::ecdsa::SigningKey::from_slice(&[12; 32])
+                .unwrap()
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .to_vec(),
+        };
+        DeviceEnrollment {
+            device_id: rand::random(),
+            label: "phone".into(),
+            display_profile: DisplayProfile::RichMobile,
+            sig_alg: alg,
+            verify_key_bytes,
+            x25519_pub: proto::PublicKey::from(secret).to_bytes(),
+            caps: DeviceCaps::all(),
+        }
+    }
+
+    fn offer(store: &mut DeviceTrustStore) -> String {
+        store
+            .create_pairing_offer("laptop", None, None, 300_000)
+            .unwrap()
+            .offer
+            .pairing_code
+    }
+
+    fn op() -> OperationSpec {
+        OperationSpec {
+            harness: "codex".into(),
+            tool_name: "exec".into(),
+            argv: vec!["pwd".into()],
+            cwd: None,
+            repo: Some("project".into()),
+            target_path: None,
+            content_sha256: None,
+            env_delta: vec![],
+        }
+    }
+
+    fn native() -> LiveSessionEngine {
+        LiveSessionEngine::native("thread", Harness::Codex, io::sink()).unwrap()
+    }
+
+    struct Controller {
+        device: DeviceEnrollment,
+        secret: proto::StaticSecret,
+        peer: RemotePeer,
+        transport: proto::Transport,
+        seq: u64,
+        host: [u8; 32],
+        executed: Vec<Operation>,
+    }
+
+    impl Controller {
+        fn pair(
+            store: &mut DeviceTrustStore,
+            alg: SignatureAlgorithm,
+            caps: DeviceCaps,
+            profile: DisplayProfile,
+        ) -> Self {
+            let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+            let mut device = enrollment(&secret, alg);
+            device.caps = caps;
+            device.display_profile = profile;
+            let code = offer(store);
+            store.enroll_device(&code, device.clone(), true).unwrap();
+            let (host, x) = store.host_public_keys();
+            let (init, msg1) = proto::NoiseInitiator::start(&secret, x, &mut OsRng).unwrap();
+            let (peer, msg2) = store.respond(&msg1).unwrap();
+            let transport = init.finish(&msg2).unwrap();
+            Self {
+                device,
+                secret,
+                peer,
+                transport,
+                host,
+                seq: 0,
+                executed: vec![],
+            }
+        }
+
+        fn phone(store: &mut DeviceTrustStore) -> Self {
+            Self::pair(
+                store,
+                Ed25519,
+                DeviceCaps::all(),
+                DisplayProfile::RichMobile,
+            )
+        }
+
+        fn gate(
+            &self,
+            store: &mut DeviceTrustStore,
+            s: &LiveSessionEngine,
+            ttl: Option<i64>,
+        ) -> DecisionGate {
+            let route = store
+                .route_operation(
+                    s,
+                    self.device.device_id,
+                    op(),
+                    OperationClass::Deploy,
+                    true,
+                    ttl,
+                )
+                .unwrap();
+            let OperationRoute::Pending(gate) = route else {
+                panic!("deploy must be gated");
+            };
+            gate
+        }
+
+        fn sign(
+            &self,
+            s: &LiveSessionEngine,
+            gate: &DecisionGate,
+            decision: GateDecision,
+            nonce: Option<[u8; 16]>,
+        ) -> SignedGateDecision {
+            let mut d = gate
+                .new_decision(
+                    decision,
+                    self.device.device_id,
+                    self.device.sig_alg,
+                    &mut OsRng,
+                )
+                .unwrap();
+            if let Some(nonce) = nonce {
+                d.nonce = nonce;
+            }
+            let bytes =
+                proto::canonical_gate_signing_bytes(&s.context(&self.host, gate.boot_epoch), &d);
+            d.signature = match self.device.sig_alg {
+                Ed25519 => {
+                    proto::sign_ed25519(&ed25519_dalek::SigningKey::from_bytes(&[11; 32]), &bytes)
+                }
+                EcdsaP256 => proto::sign_p256(
+                    &p256::ecdsa::SigningKey::from_slice(&[12; 32]).unwrap(),
+                    &bytes,
+                ),
+            };
+            d
+        }
+
+        fn frame(&mut self, s: &LiveSessionEngine, cmd: ControlCmd) -> Vec<u8> {
+            self.seq += 1;
+            let envelope = proto::Envelope {
+                session_id: s.id.clone(),
+                session_epoch: s.epoch,
+                seq: self.seq,
+                timestamp_ms: 0,
+                body: MessageBody::Control(cmd),
+            };
+            self.transport
+                .encrypt(&proto::encode_envelope(&envelope, self.device.display_profile).unwrap())
+                .unwrap()
+        }
+
+        fn send(
+            &mut self,
+            store: &mut DeviceTrustStore,
+            s: &mut LiveSessionEngine,
+            cmd: ControlCmd,
+        ) -> LiveResult<MessageBody> {
+            let frame = self.frame(s, cmd);
+            let responses =
+                s.handle_encrypted_command(store, &mut self.peer, &frame, |action| {
+                    self.executed.push(action);
+                    Ok(())
+                })?;
+            assert_eq!(responses.len(), 1);
+            let plain = self.transport.decrypt(&responses[0])?;
+            let reply = proto::decode_envelope(&plain, self.device.display_profile)?.unwrap();
+            assert_eq!((&reply.session_id, reply.session_epoch), (&s.id, s.epoch));
+            Ok(reply.body)
+        }
+    }
+
+    fn decide(d: &SignedGateDecision) -> ControlCmd {
+        ControlCmd::Decide {
+            command_id: rand::random(),
+            decision: d.clone(),
+        }
+    }
+
+    fn clear(d: &SignedGateDecision) -> ControlCmd {
+        ControlCmd::ClearTaint {
+            command_id: rand::random(),
+            decision: d.clone(),
+        }
+    }
+
+    #[test]
+    fn private_pairing_is_scoped_confirmed_and_single_use_across_processes() {
+        let dir = TestDir::new();
+        let mut first = dir.store();
+        let host = first.host_public_keys();
+        let mut second = dir.store();
+        assert!(DeviceTrustStore::open_scoped(&dir.0, "other", "tester").is_err());
+        let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+        let device = enrollment(&secret, Ed25519);
+        let (_, msg1) = proto::NoiseInitiator::start(&secret, host.1, &mut OsRng).unwrap();
+        assert!(second.respond(&msg1).is_err());
+        let code = offer(&mut first);
+        let path = dir.0.join(TRUST_FILE);
+        assert!(!fs::read_to_string(&path).unwrap().contains(&code));
+        assert!(second.enroll_device(&code, device.clone(), false).is_err());
+        assert!(second.enroll_device("wrong", device.clone(), true).is_err());
+        second.enroll_device(&code, device.clone(), true).unwrap();
+        let other = enrollment(
+            &proto::generate_static_secret(&mut OsRng).unwrap(),
+            EcdsaP256,
+        );
+        assert!(first.enroll_device(&code, other.clone(), true).is_err());
+        let duplicate = DeviceEnrollment {
+            x25519_pub: device.x25519_pub,
+            ..other
+        };
+        let new_code = offer(&mut first);
+        assert!(first.enroll_device(&new_code, duplicate, true).is_err());
+        let reopened = dir.store();
+        assert_eq!(reopened.host_public_keys(), host);
+        assert_eq!(reopened.devices().len(), 1);
+        assert_eq!(reopened.devices()[0].device.device_id, device.device_id);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        first.revoke_device(device.device_id).unwrap();
+        assert!(dir.store().devices()[0].revoked);
+        assert!(second.respond(&msg1).is_err());
+    }
+
+    #[test]
+    fn capabilities_and_tiers_both_restrict_commands() {
+        use ControlTier::*;
+        let command_id = [1; 16];
+        let input = ControlCmd::PtyInput {
+            command_id,
+            data: vec![1],
+        };
+        let resize = ControlCmd::Resize {
+            command_id,
+            cols: 80,
+            rows: 25,
+        };
+        let interrupt = ControlCmd::Interrupt { command_id };
+        for cmd in [&input, &resize] {
+            assert!(authorize_command(DeviceCaps::STEER, LivePty, cmd).is_err());
+            assert!(authorize_command(DeviceCaps::PTY_WRITE, LivePty, cmd).is_ok());
+            assert!(authorize_command(DeviceCaps::all(), ObservedHook, cmd).is_err());
+            assert!(authorize_command(DeviceCaps::all(), NativeRpc, cmd).is_err());
+        }
+        assert!(authorize_command(DeviceCaps::STEER, LivePty, &interrupt).is_err());
+        assert!(authorize_command(DeviceCaps::STEER, NativeRpc, &interrupt).is_ok());
+        assert!(authorize_command(DeviceCaps::all(), ObservedHook, &interrupt).is_err());
+        for (cap, cmd) in [
+            (
+                DeviceCaps::ADMIN,
+                ControlCmd::SetAutonomy {
+                    command_id,
+                    level: AutonomyLevel::Autopilot,
+                },
+            ),
+            (
+                DeviceCaps::SPAWN,
+                ControlCmd::Spawn {
+                    command_id,
+                    operation: op(),
+                },
+            ),
+            (
+                DeviceCaps::SPAWN,
+                ControlCmd::Handoff {
+                    command_id,
+                    target: "agent".into(),
+                },
+            ),
+            (
+                DeviceCaps::STEER,
+                ControlCmd::Steer {
+                    command_id,
+                    text: "hello".into(),
+                },
+            ),
+        ] {
+            assert!(authorize_command(DeviceCaps::all() - cap, NativeRpc, &cmd).is_err());
+            assert!(authorize_command(cap, NativeRpc, &cmd).is_ok());
+        }
+    }
+
+    #[test]
+    fn noise_ik_binds_peer_signature_operation_and_nonce_before_dispatch() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut a = Controller::phone(&mut store);
+        let mut b = Controller::phone(&mut store);
+        let mut s = native();
+        let gate = a.gate(&mut store, &s, None);
+        let d = a.sign(&s, &gate, GateDecision::Approve, None);
+        assert_eq!(gate.gate_id.len(), 32);
+        assert!(b.send(&mut store, &mut s, decide(&d)).is_err());
+        assert!(a.send(&mut store, &mut s, clear(&d)).is_err());
+        let mut bad = d.clone();
+        bad.signature.bytes[0] ^= 1;
+        assert!(a.send(&mut store, &mut s, decide(&bad)).is_err());
+        let mut bad = d.clone();
+        bad.operation_digest[0] ^= 1;
+        assert!(a.send(&mut store, &mut s, decide(&bad)).is_err());
+        let mut bad = d.clone();
+        bad.gate_expires_at_ms += 10000;
+        assert!(a.send(&mut store, &mut s, decide(&bad)).is_err());
+        assert_eq!(
+            store.gate_state(&gate.gate_id).unwrap(),
+            Some(GateState::Pending)
+        );
+        assert!(a.executed.is_empty() && b.executed.is_empty());
+        let cmd = decide(&d);
+        let response = a.send(&mut store, &mut s, cmd.clone()).unwrap();
+        assert!(matches!(
+            response,
+            MessageBody::Event(proto::AgentEvent::GateResolved {
+                decision: GateDecision::Approve,
+                ..
+            })
+        ));
+        assert_eq!(
+            store.gate_state(&gate.gate_id).unwrap(),
+            Some(GateState::Approved)
+        );
+        assert!(a.send(&mut store, &mut s, cmd).is_err());
+        assert!(a.send(&mut store, &mut s, decide(&d)).is_err());
+        let next = a.gate(&mut store, &s, None);
+        let replay = a.sign(&s, &next, GateDecision::Approve, Some(d.nonce));
+        let err = a.send(&mut store, &mut s, decide(&replay)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<proto::GateError>(),
+            Some(&proto::GateError::Replay)
+        );
+        let deny = a.sign(&s, &next, GateDecision::Deny, None);
+        a.send(&mut store, &mut s, decide(&deny)).unwrap();
+        assert_eq!(
+            store.gate_state(&next.gate_id).unwrap(),
+            Some(GateState::Denied)
+        );
+        assert_eq!(a.executed, vec![Operation::Native(op())]);
+    }
+
+    #[test]
+    fn p256_approval_and_rollback_invalidate_all_pending_gates() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut c = Controller::pair(
+            &mut store,
+            EcdsaP256,
+            DeviceCaps::DECIDE,
+            DisplayProfile::Epaper296x128,
+        );
+        let mut s = native();
+        let before = now_ms();
+        let gate = c.gate(&mut store, &s, None);
+        assert!((before + 60_000..=now_ms() + 60_000).contains(&gate.expires_at_ms));
+        let d = c.sign(&s, &gate, GateDecision::Approve, None);
+        c.send(&mut store, &mut s, decide(&d)).unwrap();
+        assert_eq!(c.executed.len(), 1);
+        let g1 = c.gate(&mut store, &s, None);
+        let g2 = c.gate(&mut store, &native(), None);
+        let old = c.sign(&s, &g1, GateDecision::Approve, None);
+        assert!(store.gates.observe_clock(before - 1).is_err());
+        for id in [&g1.gate_id, &g2.gate_id] {
+            assert_eq!(store.gate_state(id).unwrap(), Some(GateState::Expired));
+        }
+        assert_ne!(c.gate(&mut store, &s, None).boot_epoch, g1.boot_epoch);
+        assert!(c.send(&mut store, &mut s, decide(&old)).is_err());
+    }
+
+    #[test]
+    fn deadline_and_revocation_are_authoritative_even_on_active_transport() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut c = Controller::phone(&mut store);
+        let mut s = native();
+        assert!(
+            store
+                .route_operation(
+                    &s,
+                    c.device.device_id,
+                    op(),
+                    OperationClass::Exec,
+                    true,
+                    Some(300_001)
+                )
+                .is_err()
+        );
+        let expired = c.gate(&mut store, &s, Some(1));
+        let d = c.sign(&s, &expired, GateDecision::Approve, None);
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(c.send(&mut store, &mut s, decide(&d)).is_err());
+        assert_eq!(
+            store.gate_state(&expired.gate_id).unwrap(),
+            Some(GateState::Expired)
+        );
+        let live = c.gate(&mut store, &s, None);
+        let approve = c.sign(&s, &live, GateDecision::Approve, None);
+        dir.store().revoke_device(c.device.device_id).unwrap();
+        assert!(c.send(&mut store, &mut s, decide(&approve)).is_err());
+        assert_eq!(
+            store.gate_state(&live.gate_id).unwrap(),
+            Some(GateState::Denied)
+        );
+        assert!(matches!(c.peer.connection, Connection::Closed));
+        assert!(c.executed.is_empty());
+    }
+
+    #[test]
+    fn sticky_taint_requires_a_fresh_explicit_clear_approval() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut c = Controller::phone(&mut store);
+        let mut s = native();
+        c.send(
+            &mut store,
+            &mut s,
+            ControlCmd::SetAutonomy {
+                command_id: [1; 16],
+                level: AutonomyLevel::Autopilot,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.evaluate(OperationClass::Exec, true), Allow);
+        s.observe_taint(TaintFlags::UNTRUSTED_FILE);
+        s.observe_taint(TaintFlags::UNTRUSTED_NETWORK);
+        s.observe_taint(TaintFlags::empty());
+        let flags = TaintFlags::UNTRUSTED_FILE | TaintFlags::UNTRUSTED_NETWORK;
+        assert_eq!(s.taint(), flags);
+        assert_eq!(s.evaluate(OperationClass::Exec, true), RequireApproval);
+        let normal = c.gate(&mut store, &s, None);
+        let approve = c.sign(&s, &normal, GateDecision::Approve, None);
+        c.send(&mut store, &mut s, decide(&approve)).unwrap();
+        assert_eq!(s.taint(), flags);
+        let gate = store.request_clear_taint(&s, c.device.device_id).unwrap();
+        let d = c.sign(&s, &gate, GateDecision::Approve, None);
+        assert!(c.send(&mut store, &mut s, decide(&d)).is_err());
+        let mut forged = d.clone();
+        forged.signature.bytes.fill(0);
+        assert!(c.send(&mut store, &mut s, clear(&forged)).is_err());
+        s.observe_taint(TaintFlags::UNTRUSTED_FILE);
+        assert!(c.send(&mut store, &mut s, clear(&d)).is_err());
+        assert_eq!(s.taint(), flags);
+        let fresh = store.request_clear_taint(&s, c.device.device_id).unwrap();
+        let d = c.sign(&s, &fresh, GateDecision::Approve, None);
+        c.send(&mut store, &mut s, clear(&d)).unwrap();
+        assert_eq!(s.taint(), TaintFlags::empty());
+        assert_eq!(s.evaluate(OperationClass::Exec, true), Allow);
+        assert_eq!(s.evaluate(OperationClass::Deploy, true), RequireApproval);
+        assert_eq!(c.executed.len(), 1);
+    }
+
+    #[test]
+    fn encrypted_pty_rejects_viewer_writes_and_emits_real_shell_patch() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut viewer = Controller::pair(
+            &mut store,
+            Ed25519,
+            DeviceCaps::VIEW,
+            DisplayProfile::RichMobile,
+        );
+        let mut writer = Controller::phone(&mut store);
+        let mut s = LiveSessionEngine::run_wrapped_session(
+            &dir.0,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "read n; echo ANSWER_$((n+2))".into()],
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.tier(), ControlTier::LivePty);
+        assert_eq!(active_pty_sessions(&dir.0).unwrap(), 1);
+        let first = s.take_patch().unwrap().unwrap();
+        assert!(first.base_rev.is_none());
+        let input = ControlCmd::PtyInput {
+            command_id: [3; 16],
+            data: b"40\n".to_vec(),
+        };
+        assert!(viewer.send(&mut store, &mut s, input.clone()).is_err());
+        let resize = ControlCmd::Resize {
+            command_id: [4; 16],
+            cols: 100,
+            rows: 30,
+        };
+        writer.send(&mut store, &mut s, resize).unwrap();
+        let snap = viewer
+            .send(
+                &mut store,
+                &mut s,
+                ControlCmd::RequestSnapshot {
+                    command_id: [5; 16],
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(snap,MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::TerminalPatch(p))) if p.cols==100 && p.base_rev.is_none())
+        );
+        writer.send(&mut store, &mut s, input.clone()).unwrap();
+        assert!(writer.send(&mut store, &mut s, input).is_err());
+        assert_eq!(
+            s.pty()
+                .unwrap()
+                .wait_for_exit(Duration::from_secs(5))
+                .unwrap(),
+            Some(0)
+        );
+        let patch = s.take_patch().unwrap().unwrap();
+        patch.validate().unwrap();
+        assert_eq!(patch.base_rev, Some(first.rev));
+        assert!(
+            patch
+                .dirty_rows
+                .iter()
+                .any(|r| r.text.contains("ANSWER_42"))
+        );
+    }
+
+    #[test]
+    fn encrypted_spawn_requires_gate_and_ignores_transport_replay() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut c = Controller::phone(&mut store);
+        let mut s = native();
+        let frame = c.frame(
+            &s,
+            ControlCmd::Spawn {
+                command_id: [1; 16],
+                operation: op(),
+            },
+        );
+        let response = s
+            .handle_encrypted_command(&mut store, &mut c.peer, &frame, |_| panic!("not approved"))
+            .unwrap();
+        let msg = proto::decode_envelope(
+            &c.transport.decrypt(&response[0]).unwrap(),
+            DisplayProfile::RichMobile,
+        )
+        .unwrap()
+        .unwrap();
+        let MessageBody::Event(proto::AgentEvent::DecisionGate(gate)) = msg.body else {
+            panic!("missing gate");
+        };
+        assert!(
+            s.handle_encrypted_command(&mut store, &mut c.peer, &frame, |_| panic!())
+                .is_err()
+        );
+        let decision = c.sign(&s, &gate, GateDecision::Approve, None);
+        c.send(&mut store, &mut s, decide(&decision)).unwrap();
+        assert_eq!(c.executed, vec![Operation::Spawn(op())]);
+    }
+
+    #[test]
+    fn native_steering_is_bound_to_host_thread_epoch_and_command_id_across_reconnect() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut c = Controller::phone(&mut store);
+        let path = dir.0.join("input.ndjson");
+        let mut s =
+            LiveSessionEngine::native("thread", Harness::Codex, File::create_new(&path).unwrap())
+                .unwrap();
+        let cmd = ControlCmd::Steer {
+            command_id: [7; 16],
+            text: "continue".into(),
+        };
+        let wrong_epoch = c.frame(&native(), cmd.clone());
+        assert!(
+            s.handle_encrypted_command(&mut store, &mut c.peer, &wrong_epoch, |_| panic!())
+                .is_err()
+        );
+        assert!(
+            s.native_events(
+                r#"{"method":"turn/started","params":{"threadId":"other","turn":{"id":"bad"}}}"#
+            )
+            .is_err()
+        );
+        s.native_events(
+            r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t"}}}"#,
+        )
+        .unwrap();
+
+        let other = TestDir::new();
+        let mut other_store = other.store();
+        let code = offer(&mut other_store);
+        other_store
+            .enroll_device(&code, c.device.clone(), true)
+            .unwrap();
+        assert!(c.send(&mut other_store, &mut s, cmd.clone()).is_err());
+        c.send(&mut store, &mut s, cmd.clone()).unwrap();
+        assert!(s.taint().contains(TaintFlags::UNTRUSTED_INPUT));
+
+        let (init, msg1) =
+            proto::NoiseInitiator::start(&c.secret, store.host_public_keys().1, &mut OsRng)
+                .unwrap();
+        let (peer, msg2) = store.respond(&msg1).unwrap();
+        c.peer = peer;
+        c.transport = init.finish(&msg2).unwrap();
+        assert!(c.send(&mut store, &mut s, cmd).is_err());
+        let sent: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(sent["method"], "turn/steer");
+        assert_eq!(sent["params"]["expectedTurnId"], "t");
+    }
+
+    #[test]
+    fn large_epaper_snapshot_round_trips_as_encrypted_chunks() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let profile = DisplayProfile::Epaper296x128;
+        let mut c = Controller::pair(&mut store, Ed25519, DeviceCaps::VIEW, profile);
+        let mut s = LiveSessionEngine::run_wrapped_session(
+            &dir.0,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf '%06000d' 0".into()],
+                cols: 100,
+                rows: 80,
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.pty()
+                .unwrap()
+                .wait_for_exit(Duration::from_secs(5))
+                .unwrap(),
+            Some(0)
+        );
+        let expected = terminal_patch(s.pty().unwrap().take_full_snapshot());
+        let frame = c.frame(
+            &s,
+            ControlCmd::RequestSnapshot {
+                command_id: [1; 16],
+            },
+        );
+        let frames = s
+            .handle_encrypted_command(&mut store, &mut c.peer, &frame, |_| panic!())
+            .unwrap();
+        assert!(frames.len() > 1);
+        let mut assembler = proto::SnapshotAssembler::new(1, 32 * 1024);
+        let mut result = None;
+        for frame in frames.into_iter().rev() {
+            let plain = c.transport.decrypt(&frame).unwrap();
+            let msg = proto::decode_envelope(&plain, profile).unwrap().unwrap();
+            let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::SnapshotChunk(
+                chunk,
+            ))) = msg.body
+            else {
+                panic!("expected chunk");
+            };
+            result = assembler.push(chunk).unwrap();
+        }
+        assert_eq!(result, Some(expected));
+    }
+
+    #[test]
+    fn bounded_git_diff_handles_non_repo_and_large_changes() {
+        let dir = TestDir::new();
+        assert!(live_git_diff(&dir.0).is_err());
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(&dir.0)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        assert_eq!(live_git_diff(&dir.0).unwrap(), "");
+        fs::write(dir.0.join("data"), "abc\n".repeat(MAX_DIFF_BYTES)).unwrap();
+        git(&["add", "-N", "data"]);
+        let diff = live_git_diff(&dir.0).unwrap();
+        assert!(diff.starts_with("diff --git") && diff.contains("+abc"));
+        assert_eq!(diff.len(), MAX_DIFF_BYTES);
+    }
+
+    #[test]
+    fn attention_uses_recent_interactions_and_respects_focus() {
+        let mut tracker = AttentionTracker::default();
+        tracker.record(1000, 500);
+        tracker.record(2000, 500);
+        assert_eq!(tracker.fan_out().fan_out, 4.0);
+        assert_eq!(tracker.fan_out().attention_demand, 0.25);
+        assert_eq!(
+            tracker.should_interrupt(80, true, proto::UserAttentionState::Available, 5),
+            proto::AlertRoute::BuzzNow
+        );
+        assert_eq!(
+            tracker.should_interrupt(80, true, proto::UserAttentionState::DoNotDisturb, 5),
+            proto::AlertRoute::QuietInbox
+        );
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    #[test]
+    fn native_records_and_commands() {
+        use AgentEvent::*;
+        use Harness::*;
+        let events = parse_native_event(ClaudeCode, r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"check"},{"type":"text","text":"ok"},{"type":"tool_use","id":"u","name":"Read","input":{}}]}}"#).unwrap();
+        assert!(
+            matches!(&events[..], [Thinking(_), AssistantText(t), ToolStart { .. }] if t == "ok")
+        );
+        let result = parse_native_event(ClaudeCode, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u","content":"ok"}]}}"#).unwrap();
+        assert!(matches!(&result[..], [ToolEnd { id, .. }] if id == "u"));
+        let gate = parse_native_event(Codex, r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}"#).unwrap();
+        assert!(matches!(&gate[..], [DecisionGate{request_id,..}] if request_id == &json!(7)));
+        assert_eq!(
+            parse_native_event(
+                Codex,
+                r#"{"method":"item/agentMessage/delta","params":{"delta":"hi"}}"#
+            )
+            .unwrap(),
+            vec![AssistantText("hi".into())]
+        );
+        let cmd = proto::ControlCmd::Steer {
+            command_id: [9; 16],
+            text: "x\n\"".into(),
+        };
+        for h in [ClaudeCode, Codex] {
+            let line = format_native_command(h, "s", Some("t"), &cmd).unwrap();
+            assert_eq!(line.lines().count(), 1);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if h == ClaudeCode {
+                assert_eq!(v["message"]["content"], "x\n\"");
+            } else {
+                assert_eq!(v["method"], "turn/steer");
+                assert_eq!(v["params"]["expectedTurnId"], "t");
+            }
+        }
+        assert!(format_native_command(GrokBot, "s", None, &cmd).is_err());
+    }
+
+    #[test]
+    fn observed_tail_handles_partial_appends_and_skips_gates() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("tail-{}", rand::random::<u64>()));
+        let mut f = std::fs::File::create_new(&path).unwrap();
+        let mut tail = TranscriptTail::new(&path, Harness::ClaudeCode);
+        writeln!(f, r#"{{"type":"control_request","request_id":"x","request":{{"subtype":"can_use_tool"}}}}"#).unwrap();
+        f.write_all(br#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#)
+            .unwrap();
+        assert!(tail.poll().unwrap().1.is_empty());
+        f.write_all(b"\n").unwrap();
+        assert_eq!(
+            tail.poll().unwrap(),
+            (
+                proto::ControlTier::ObservedHook,
+                vec![AgentEvent::AssistantText("hi".into())]
+            )
+        );
+        assert!(tail.poll().unwrap().1.is_empty());
+        for (harness, line) in [
+            (
+                Harness::Codex,
+                r#"{"type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"hi"}]}}"#,
+            ),
+            (
+                Harness::Antigravity,
+                r#"{"type":"PLANNER_RESPONSE","content":"hi"}"#,
+            ),
+            (Harness::GrokBot, r#"{"role":"assistant","content":"hi"}"#),
+        ] {
+            std::fs::write(&path, format!("{}\n{line}\n", "x".repeat(128 * 1024))).unwrap();
+            let mut tail = TranscriptTail::new(&path, harness);
+            assert_eq!(
+                tail.poll().unwrap(),
+                (
+                    proto::ControlTier::ObservedHook,
+                    vec![AgentEvent::AssistantText("hi".into())]
+                )
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
