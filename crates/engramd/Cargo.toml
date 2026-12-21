@@ -23,3 +23,10 @@ serde_json = "1"
 sha2 = "0.10"
 toml_edit = "0.22"
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+
+[dev-dependencies]
+edith-relay = { path = "../edith-relay" }
+edith-remote-fw = { path = "../edith-remote-fw" }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio-tungstenite = "0.28"

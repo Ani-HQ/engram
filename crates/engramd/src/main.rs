@@ -10,6 +10,8 @@ mod remote_control;
 mod store;
 mod usage;
 pub mod voice;
+#[cfg(test)]
+mod e2e_live_loop;
 
 use crate::config_patch::{patch_harness, supported_harnesses};
 use crate::hub::{run_hub, HubState};
