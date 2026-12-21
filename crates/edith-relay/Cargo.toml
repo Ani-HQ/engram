@@ -4,11 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
-[workspace] # // removed on root merge
-
 [dependencies]
 base64 = "0.22"
 bytes = "1"
+edith-proto = { path = "../edith-proto", default-features = false }
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 hmac = "0.12"

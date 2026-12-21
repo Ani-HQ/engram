@@ -1,0 +1,21 @@
+{
+  "name": "edith-proto",
+  "type": "module",
+  "description": "Shared Edith remote control protocol, transport, and controller bindings",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ani-HQ/engram"
+  },
+  "files": [
+    "edith_proto_bg.wasm",
+    "edith_proto.js",
+    "edith_proto.d.ts"
+  ],
+  "main": "edith_proto.js",
+  "types": "edith_proto.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

@@ -6,9 +6,6 @@ license = "MIT"
 repository = "https://github.com/Ani-HQ/engram"
 description = "Shared Edith remote control protocol, transport, and controller bindings"
 
-# Removed on root merge.
-[workspace]
-
 [lib]
 crate-type = ["rlib", "cdylib"]
 

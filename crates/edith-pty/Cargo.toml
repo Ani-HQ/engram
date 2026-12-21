@@ -6,9 +6,6 @@ license = "MIT"
 repository = "https://github.com/Ani-HQ/engram"
 description = "Crash-surviving Unix PTY hypervisor, ScreenGrid VT parser, and UID-verified local control socket for Edith Remote Control."
 
-# Temporary standalone workspace; remove on root workspace merge.
-[workspace]
-
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

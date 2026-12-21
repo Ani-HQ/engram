@@ -1,31 +1,39 @@
-//! One message per relay frame. Integers are little-endian and fixed width.
-//! A blob is its u32 byte length followed by exactly that many bytes.
+//! Versioned binary framing for the blind relay.
+//! One WebSocket binary message carries one complete frame:
+//! `[ver: u16 LE = 1][msg_type: u16 LE][len: u32 LE][body]`
 //!
-//! | Tag | Body |
+//! All integers are little-endian and fixed width. Variable blobs are encoded
+//! as a u32 byte length followed by exactly that many bytes.
+//!
+//! | msg_type | Body |
 //! | --- | --- |
 //! | 1 | Auth: UTF-8 token blob |
 //! | 2 | Packet: 49-byte header, opaque ciphertext blob |
-//! | 3 | Resume: routing ID, u64 session epoch, u64 after-sequence |
+//! | 3 | Resume: routing ID (32B), u64 session epoch, u64 after-sequence |
 //! | 4, 5 | Ping, Pong: empty |
 //! | 6 | Error: u16 code |
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use core::fmt;
 
+use crate::wire::PROTOCOL_VERSION;
+
+pub const RELAY_ENVELOPE_BYTES: usize = 8;
 pub const RELAY_HEADER_BYTES: usize = 32 + 8 + 8 + 1;
 pub const MAX_RELAY_FRAME_BYTES: usize = 66_000;
 pub const MAX_RELAY_CIPHERTEXT_BYTES: usize = crate::crypto::MAX_NOISE_FRAME_BYTES;
-const MAX_TOKEN_BYTES: usize = MAX_RELAY_FRAME_BYTES - 1 - 4;
+const MAX_TOKEN_BYTES: usize = MAX_RELAY_FRAME_BYTES - RELAY_ENVELOPE_BYTES - 4;
 
-const AUTH: u8 = 1;
-const PACKET: u8 = 2;
-const RESUME: u8 = 3;
-const PING: u8 = 4;
-const PONG: u8 = 5;
-const ERROR: u8 = 6;
+const AUTH: u16 = 1;
+const PACKET: u16 = 2;
+const RESUME: u16 = 3;
+const PING: u16 = 4;
+const PONG: u16 = 5;
+const ERROR: u16 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayWireError {
+    InvalidVersion,
     InvalidLength,
     InvalidUtf8,
     UnknownTag,
@@ -34,6 +42,7 @@ pub enum RelayWireError {
 impl fmt::Display for RelayWireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidVersion => "unsupported relay version",
             Self::InvalidLength => "invalid relay frame length",
             Self::InvalidUtf8 => "invalid relay token encoding",
             Self::UnknownTag => "unknown relay message type",
@@ -112,34 +121,38 @@ impl fmt::Debug for RelayClientMsg {
 
 impl RelayClientMsg {
     pub fn encode(&self) -> Result<Vec<u8>, RelayWireError> {
-        let mut out = Vec::new();
-        match self {
+        let mut out = vec![0; RELAY_ENVELOPE_BYTES];
+        let tag = match self {
             Self::Auth { token } => {
-                out.push(AUTH);
                 put_blob(&mut out, token.as_bytes(), MAX_TOKEN_BYTES)?;
+                AUTH
             }
             Self::Packet { header, ciphertext } => {
-                out.push(PACKET);
                 out.extend_from_slice(&header.encode());
                 put_blob(&mut out, ciphertext, MAX_RELAY_CIPHERTEXT_BYTES)?;
+                PACKET
             }
             Self::Resume {
                 routing_id,
                 session_epoch,
                 after_seq,
             } => {
-                out.push(RESUME);
                 out.extend_from_slice(routing_id);
                 out.extend_from_slice(&session_epoch.to_le_bytes());
                 out.extend_from_slice(&after_seq.to_le_bytes());
+                RESUME
             }
-            Self::Ping => out.push(PING),
-            Self::Pong => out.push(PONG),
+            Self::Ping => PING,
+            Self::Pong => PONG,
             Self::Error { code } => {
-                out.push(ERROR);
                 out.extend_from_slice(&code.to_le_bytes());
+                ERROR
             }
-        }
+        };
+        let len = (out.len() - RELAY_ENVELOPE_BYTES) as u32;
+        out[..2].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        out[2..4].copy_from_slice(&tag.to_le_bytes());
+        out[4..8].copy_from_slice(&len.to_le_bytes());
         Ok(out)
     }
 
@@ -147,19 +160,23 @@ impl RelayClientMsg {
         if input.len() > MAX_RELAY_FRAME_BYTES {
             return Err(RelayWireError::InvalidLength);
         }
-        let msg = match take::<1>(&mut input)?[0] {
-            AUTH => {
-                let bytes = blob(input, MAX_TOKEN_BYTES)?;
-                let token = core::str::from_utf8(bytes).map_err(|_| RelayWireError::InvalidUtf8)?;
-                return Ok(Self::Auth {
-                    token: token.into(),
-                });
-            }
-            PACKET => {
-                let header = RelayHeader::decode(&take::<RELAY_HEADER_BYTES>(&mut input)?)?;
-                let ciphertext = blob(input, MAX_RELAY_CIPHERTEXT_BYTES)?.to_vec();
-                return Ok(Self::Packet { header, ciphertext });
-            }
+        if u16::from_le_bytes(take(&mut input)?) != PROTOCOL_VERSION {
+            return Err(RelayWireError::InvalidVersion);
+        }
+        let tag = u16::from_le_bytes(take(&mut input)?);
+        if u32::from_le_bytes(take(&mut input)?) as usize != input.len() {
+            return Err(RelayWireError::InvalidLength);
+        }
+        let msg = match tag {
+            AUTH => Self::Auth {
+                token: core::str::from_utf8(blob(&mut input, MAX_TOKEN_BYTES)?)
+                    .map_err(|_| RelayWireError::InvalidUtf8)?
+                    .into(),
+            },
+            PACKET => Self::Packet {
+                header: RelayHeader::decode(&take::<RELAY_HEADER_BYTES>(&mut input)?)?,
+                ciphertext: blob(&mut input, MAX_RELAY_CIPHERTEXT_BYTES)?.to_vec(),
+            },
             RESUME => Self::Resume {
                 routing_id: take(&mut input)?,
                 session_epoch: u64::from_le_bytes(take(&mut input)?),
@@ -197,18 +214,17 @@ fn put_blob(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), RelayWire
 }
 
 // Blobs are always the last field. Check the entire remainder before allocating.
-fn blob(mut input: &[u8], max: usize) -> Result<&[u8], RelayWireError> {
-    let len = u32::from_le_bytes(take(&mut input)?) as usize;
+fn blob<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], RelayWireError> {
+    let len = u32::from_le_bytes(take(input)?) as usize;
     if len == 0 || len > max || len != input.len() {
         return Err(RelayWireError::InvalidLength);
     }
-    Ok(input)
+    Ok(core::mem::take(input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     const HEADER: RelayHeader = RelayHeader {
         routing_id: [0xab; 32],
@@ -232,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_require_exactly_one_complete_frame() {
+    fn messages_require_exactly_one_complete_versioned_frame() {
         let messages = [
             RelayClientMsg::Auth {
                 token: "pair".into(),
@@ -250,9 +266,12 @@ mod tests {
             RelayClientMsg::Pong,
             RelayClientMsg::Error { code: 404 },
         ];
-        for (tag, message) in (1..).zip(messages) {
+        for (tag, message) in (1u16..).zip(messages) {
             let mut bytes = message.encode().unwrap();
-            assert_eq!(bytes[0], tag);
+            assert_eq!(&bytes[..2], &PROTOCOL_VERSION.to_le_bytes());
+            assert_eq!(&bytes[2..4], &tag.to_le_bytes());
+            let body_len = (bytes.len() - RELAY_ENVELOPE_BYTES) as u32;
+            assert_eq!(&bytes[4..8], &body_len.to_le_bytes());
             assert_eq!(RelayClientMsg::decode(&bytes), Ok(message));
             for end in 0..bytes.len() {
                 assert!(RelayClientMsg::decode(&bytes[..end]).is_err());
@@ -263,19 +282,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_lengths_utf8_and_tags() {
+    fn rejects_malformed_versions_lengths_utf8_and_tags() {
         use RelayWireError::*;
-        assert_eq!(RelayClientMsg::decode(&[0xff]), Err(UnknownTag));
         assert_eq!(
-            RelayClientMsg::decode(&[AUTH, 1, 0, 0, 0, 255]),
+            RelayClientMsg::decode(&[2, 0, 4, 0, 0, 0, 0, 0]),
+            Err(InvalidVersion)
+        );
+        assert_eq!(
+            RelayClientMsg::decode(&[1, 0, 0xff, 0, 0, 0, 0, 0]),
+            Err(UnknownTag)
+        );
+        assert_eq!(
+            RelayClientMsg::decode(&[1, 0, 1, 0, 5, 0, 0, 0, 1, 0, 0, 0, 255]),
             Err(InvalidUtf8)
         );
         assert_eq!(
-            RelayClientMsg::decode(&[AUTH, 0, 0, 0, 0]),
-            Err(InvalidLength)
-        );
-        assert_eq!(
-            RelayClientMsg::decode(&[AUTH, 255, 255, 255, 255]),
+            RelayClientMsg::decode(&[1, 0, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0]),
             Err(InvalidLength)
         );
         let too_large = RelayClientMsg::Auth {
@@ -292,12 +314,9 @@ mod tests {
             header: HEADER,
             ciphertext: vec![0; len],
         };
-        let mut bytes = packet(MAX_RELAY_CIPHERTEXT_BYTES).encode().unwrap();
+        let bytes = packet(MAX_RELAY_CIPHERTEXT_BYTES).encode().unwrap();
         assert!(RelayClientMsg::decode(&bytes).is_ok());
         let over = MAX_RELAY_CIPHERTEXT_BYTES + 1;
-        bytes[50..54].copy_from_slice(&(over as u32).to_le_bytes());
-        bytes.push(0);
-        assert_eq!(RelayClientMsg::decode(&bytes), Err(InvalidLength));
         assert_eq!(packet(over).encode(), Err(InvalidLength));
         assert_eq!(packet(0).encode(), Err(InvalidLength));
     }

@@ -5,6 +5,9 @@ members = [
   "crates/engram-core-ffi",
   "crates/engramd",
   "crates/engram-hook",
+  "crates/edith-proto",
+  "crates/edith-relay",
+  "crates/edith-pty",
 ]
 
 [workspace.package]
