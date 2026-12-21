@@ -48,6 +48,7 @@ import {
   SERVER_INSTRUCTIONS,
 } from "./proxy";
 import { handleWeb } from "./web";
+import { handleRemoteDevicesApi } from "./remote-devices";
 import { processingOrg } from "./privacy";
 import { handleSharedContextMcp } from "./shared-context-mcp";
 import { isSharedContextSlug } from "./shared-context-read";
@@ -347,6 +348,7 @@ const server = Bun.serve({
       // Browsers get a short connector hint; non-SSE probes still see 405.
       return mcpMethodNotAllowed(req);
     }
+    if (url.pathname.startsWith("/api/remote/")) return handleRemoteDevicesApi(req);
     return handleWeb(req);
   },
 });

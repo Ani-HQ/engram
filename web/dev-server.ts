@@ -32,6 +32,7 @@ if (import.meta.main) {
 const { ActionError, actionInputFingerprint, parseActionInput, parseActionsQuery } = await import("../gateway/src/actions");
 const { parseInsightRequest } = await import("../gateway/src/insights");
 const { oauthActorName } = await import("../gateway/src/oauth");
+const { applyAppMetaPolicy, staticContentSecurityPolicy } = await import("../gateway/src/web");
 
 const PORT = Number(Bun.env.PORT || 8099);
 const demoSelfHosted = Bun.env.ENGRAM_DEMO_SELF_HOSTED === "1";
@@ -211,7 +212,8 @@ export async function devFetch(req: Request): Promise<Response> {
   if (url.pathname === '/__ui-review/app' && ['GET', 'HEAD'].includes(req.method)) return serveStatic(new URL('/app', url), req.method === 'HEAD');
   const sharedMcp = await devSharedMcp(req);
   if (sharedMcp) return sharedMcp;
-  if (url.pathname.startsWith("/api/") && /^Bearer egs_/.test(req.headers.get("authorization") || "")) return json({ error: "Approved-context credentials cannot access workspace APIs." }, 401);
+  const remote = url.pathname.startsWith("/api/remote/");
+  if (url.pathname.startsWith("/api/") && /^Bearer egs_/.test(req.headers.get("authorization") || "")) return json({ error: "Approved-context credentials cannot access workspace APIs." }, 401, remote ? demoRemoteHeaders : {});
   if (url.pathname === "/__open-source-review") return ["GET", "HEAD"].includes(req.method) ? openSourceSupportPreview(req.method === "HEAD") : new Response("Method Not Allowed", { status: 405 });
   const mailPreview = await devMailPreview(req);
   if (mailPreview) return mailPreview;
@@ -220,7 +222,13 @@ export async function devFetch(req: Request): Promise<Response> {
   if (url.pathname === "/hosted") return Response.redirect("https://engram.ani.computer/pricing", 302);
   const showcase = await publicShowcase(req, url);
   if (showcase) return showcase;
-  if (url.pathname.startsWith("/api/")) return reviewApi(req, () => handleApi(req, url));
+  if (url.pathname.startsWith("/api/")) {
+    const response = await reviewApi(req, () => handleApi(req, url));
+    if (remote) {
+      for (const [key, value] of Object.entries(demoRemoteHeaders)) response.headers.set(key, value);
+    }
+    return response;
+  }
   if (!["GET", "HEAD"].includes(req.method)) return new Response("Method Not Allowed", { status: 405 });
   return serveStatic(url, req.method === "HEAD");
 }
@@ -297,6 +305,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   const expectedWorkspace = req.headers.get("x-engram-workspace");
   if (expectedWorkspace && expectedWorkspace !== String(session.org.id)) return json({ error: "The selected workspace changed. Please start the export again." }, 409, signupLinkHeaders);
   const workspaceId = session.org.id;
+  if (url.pathname.startsWith("/api/remote/")) return handleDemoRemote(req, url, workspaceId);
   if (url.pathname === "/api/agent-usage") {
     if (req.headers.get("x-engram-console") !== "1" || !expectedWorkspace) return json({ error: "Select a workspace first." }, 400);
     if (req.method === "GET") {
@@ -774,6 +783,115 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   return json({ error: "not found" }, 404);
 }
 
+// Local fixtures only. Neither session content nor simulated credentials leave the demo.
+const demoRemoteHeaders = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const demoRemoteWorkspace = session.org.id;
+const demoHost = "studio-mac";
+const demoPairingDetails = {
+  hostEd25519PubHex: "ab".repeat(32), hostX25519PubHex: "cd".repeat(32), relayUrl: null, lanUrl: null,
+};
+type DemoRemoteDevice = {
+  workspaceId: number; hostId: string; id: string; label: string; kind: string; displayProfile: string;
+  sigAlg: string; capsMask: number; createdAt: string; revokedAt: string | null; lastSeenAt: string | null;
+};
+const demoRemoteDevices: DemoRemoteDevice[] = [
+  { workspaceId: demoRemoteWorkspace, hostId: demoHost, id: "11".repeat(16), label: "Ada’s phone", kind: "phone",
+    displayProfile: "RichMobile", sigAlg: "EcdsaP256", capsMask: 7, createdAt: new Date(Date.now() - 86_400_000).toISOString(),
+    revokedAt: null, lastSeenAt: new Date().toISOString() },
+  { workspaceId: demoRemoteWorkspace, hostId: demoHost, id: "22".repeat(16), label: "Desk display", kind: "handheld",
+    displayProfile: "Epaper296x128", sigAlg: "EcdsaP256", capsMask: 3, createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+    revokedAt: null, lastSeenAt: new Date(Date.now() - 60_000).toISOString() },
+];
+const demoRemoteOffers = new Map<string, { workspaceId: number; hostId: string; expiresAt: number }>();
+
+function demoRemoteSessions(workspaceId: number) {
+  if (workspaceId !== demoRemoteWorkspace) return { sessions: [], metrics: { fanOut: 0, attentionDemand: 0 } };
+  const expiresAtMs = (Math.floor(Date.now() / 300_000) + 1) * 300_000;
+  return {
+    metrics: { meanNeglectMs: 90_000, meanInteractionMs: 30_000, fanOut: 4, attentionDemand: 0.25 },
+    sessions: [
+      {
+        id: "demo-retry", hostId: demoHost, harness: "claude-code", agent: "Claude Code", title: "Bound retry delays", repo: "atlas-api",
+        tier: "NativeRpc", status: "WaitingPermission", autonomy: "Guarded", tainted: true,
+        warning: "The test file came from an external pull request. Review it before running the command.",
+        gate: {
+          bootEpoch: 1, gateId: expiresAtMs.toString(16).padStart(32, "0"), kind: "Exec", summary: "bun test test/retry.test.ts",
+          taint: "UNTRUSTED_FILE", expiresAtMs,
+          operation: {
+            harness: "claude-code", tool_name: "exec", argv: ["bun", "test", "test/retry.test.ts"],
+            cwd: "/workspace/atlas-api", repo: "atlas-api", target_path: null, content_sha256: null, env_delta: [],
+          },
+          operationDigest: "0e2215e0a42817b36c9edbbfe07dfd37110f35119f9e4e4959c1af534d43c571",
+        },
+        diff: [
+          "diff --git a/src/retry.ts b/src/retry.ts", "--- a/src/retry.ts", "+++ b/src/retry.ts",
+          "@@ -12,3 +12,3 @@", " export function delay(attempt: number) {",
+          "-  return 250 * 2 ** attempt", "+  return Math.min(8000, 250 * 2 ** attempt)", " }",
+        ].join("\n"),
+      },
+      {
+        id: "demo-sync", hostId: demoHost, harness: "codex", agent: "Codex", title: "Test offline sync", repo: "atlas-client",
+        tier: "LivePty", status: "Running", readOnly: true,
+        terminal: { cols: 80, cursorRow: 4, cursorCol: 0, rows: [
+          "$ bun test test/sync.test.ts", "test/sync.test.ts:", "(pass) resumes an interrupted upload",
+          "(pass) skips duplicate events", "Running reconnect tests…",
+        ] },
+      },
+      {
+        id: "demo-audit", hostId: demoHost, harness: "antigravity", agent: "Antigravity", title: "Review sync accessibility", repo: "atlas-client",
+        tier: "ObservedHook", status: "Running", readOnly: true,
+        transcript: [
+          { role: "user", text: "Check whether the sync status is announced to screen readers." },
+          { role: "assistant", text: "The offline banner has a status region. The retry counter updates outside it." },
+          { role: "assistant", text: "I’m checking the reconnect path for duplicate announcements." },
+        ],
+      },
+    ],
+  };
+}
+
+async function handleDemoRemote(req: Request, url: URL, workspaceId: number) {
+  const route = `${req.method} ${url.pathname}`;
+  const devices = demoRemoteDevices.filter(device => device.workspaceId === workspaceId);
+  if (route === "GET /api/remote/devices") return json({ devices, demo: true });
+  if (route === "GET /api/remote/demo-sessions") return json({ ...demoRemoteSessions(workspaceId), demo: true });
+  if (!session.canWrite || session.role === "guest" || req.headers.get("x-engram-console") !== "1") return json({ error: "forbidden" }, 403);
+  const deletion = url.pathname.match(/^\/api\/remote\/devices\/([^/]+)$/);
+  if (req.method === "DELETE" && deletion) {
+    const device = devices.find(item => item.id === deletion[1]);
+    if (!device) return json({ error: "Device not found" }, 404);
+    device.revokedAt ??= new Date().toISOString();
+    return json({ ok: true, demo: true });
+  }
+  const body = await bodyObject(req);
+  const now = Date.now();
+  if (route === "POST /api/remote/pairing/offer") {
+    for (const [key, entry] of demoRemoteOffers) if (entry.expiresAt <= now) demoRemoteOffers.delete(key);
+    const hostId = string(body?.hostId) || demoHost, pairingCode = randomBytes(32).toString("base64url"), expiresAt = now + 300_000;
+    demoRemoteOffers.set(createHash("sha256").update(pairingCode).digest("hex"), { workspaceId, hostId, expiresAt });
+    return json({ id: randomBytes(16).toString("hex"), hostId, pairingCode, expiresAt: new Date(expiresAt).toISOString(),
+      ...demoPairingDetails, demo: true }, 201);
+  }
+  if (route === "POST /api/remote/pairing/complete") {
+    const hash = createHash("sha256").update(string(body?.pairingCode)).digest("hex");
+    const offer = demoRemoteOffers.get(hash);
+    if (!offer || offer.workspaceId !== workspaceId || offer.expiresAt <= now) return json({ error: "Pairing code unavailable" }, 409);
+    demoRemoteOffers.delete(hash);
+    const device = { workspaceId, id: randomBytes(16).toString("hex"), hostId: offer.hostId,
+      label: string(body.label) || "Demo browser", kind: string(body.kind) || "browser", capsMask: 7,
+      displayProfile: string(body.displayProfile) || "RichMobile", sigAlg: string(body.sigAlg) || "Ed25519",
+      createdAt: new Date(now).toISOString(), revokedAt: null, lastSeenAt: null };
+    demoRemoteDevices.push(device);
+    return json({ device, ...demoPairingDetails, demo: true }, 201);
+  }
+  if (route === "POST /api/remote/relay-token" || route === "POST /api/remote/wakeup") {
+    if (!devices.some(device => device.id === body?.deviceId && !device.revokedAt)) return json({ error: "Device unavailable" }, 404);
+    if (route === "POST /api/remote/wakeup") return json({ ok: true, queued: false, reason: "push_optional", demo: true });
+    return json({ demo: true, token: "demo-only", expiresAt: new Date(now + 600_000).toISOString() });
+  }
+  return json({ error: "not found" }, 404);
+}
+
 function demoExternalStatus() {
   return { consented: session.org.policies.externalAiProcessing === true, generativeConsented: session.org.policies.externalAiProcessing === true, jevConsented: session.org.policies.jevProcessing === true, configured: demoJevSummary().configured, jevConfigured: demoJevSummary().configured, embeddingConfigured: false, generativeConfigured: false };
 }
@@ -1216,14 +1334,18 @@ async function serveStatic(url: URL, head = false): Promise<Response> {
     file = Bun.file(fileUrl);
     if (!await file.exists()) return new Response(head ? null : "Not Found", { status: 404 });
   }
-  const type = ({ ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8", ".woff2": "font/woff2", ".ttf": "font/ttf", ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".xml": "application/xml; charset=utf-8", ".txt": "text/plain; charset=utf-8" } as Record<string, string>)[extname(fileUrl.pathname)];
-  const content = head ? null : extname(fileUrl.pathname) === ".html" ? (await file.text()).replace("</head>", '<meta name="engram-demo" content="sample-data"></head>') : file;
+  const type = ({ ".wasm": "application/wasm", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8", ".woff2": "font/woff2", ".ttf": "font/ttf", ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".xml": "application/xml; charset=utf-8", ".txt": "text/plain; charset=utf-8" } as Record<string, string>)[extname(fileUrl.pathname)];
   const assetPath = fileUrl.pathname.slice(root.pathname.length - 1);
+  let content: BodyInit | null = head ? null : file;
+  if (!head && extname(fileUrl.pathname) === ".html") {
+    const html = (await file.text()).replace("</head>", '<meta name="engram-demo" content="sample-data"></head>');
+    content = assetPath === "/index.html" ? applyAppMetaPolicy(html) : html;
+  }
   const publicBrandAsset = assetPath.startsWith("/brand/") || ["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png", "/site.webmanifest"].includes(assetPath);
   // Only this loopback sample-data server permits same-origin review frames.
   // Production's static responses keep frame-ancestors 'none'.
   const isSw = assetPath === "/sw.js";
-  return new Response(content, { status, headers: { ...(type ? { "Content-Type": type } : {}), "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'", ...(isSw ? { "Service-Worker-Allowed": "/" } : {}), ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}) } });
+  return new Response(content, { status, headers: { ...(type ? { "Content-Type": type } : {}), "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": staticContentSecurityPolicy(assetPath === "/index.html", true), ...(isSw ? { "Service-Worker-Allowed": "/" } : {}), ...(publicBrandAsset ? { "Access-Control-Allow-Origin": "*" } : {}) } });
 }
 
 async function bodyObject(req: Request): Promise<any> {
