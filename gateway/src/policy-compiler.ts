@@ -262,6 +262,8 @@ const POLICY_GRAMMAR_STOPWORDS = new Set([
   "the", "for", "off", "out", "over", "under", "above", "below", "via", "per", "than", "then", "also", "first",
   "last", "new", "old", "same", "different", "explicit", "human", "user", "users", "owner", "owners", "anyone",
   "someone", "anything", "something", "everything", "nothing", "mcp", "dont", "don", "do",
+  "mention", "mentions", "mentioning", "previous", "prior", "past", "former", "contexts",
+  "jam", "jams", "discussion", "discussions",
 ]);
 
 function escapeRegex(value: string): string {
@@ -343,7 +345,7 @@ export function compileNaturalLanguagePolicy(
     if (slug) subjects.add(`profile:${slug}`);
   }
 
-  if (/\b(?:(?:with|to|from|for|by)\s+(?:the\s+|my\s+|our\s+)?team|the\s+team|my\s+team|our\s+team|team\s+members?|teammates?|coworkers?|colleagues?|everyone\s+else|other\s+members?|shared\s+agents?|team\s+agents?)\b/.test(mainClause)) {
+  if (/\b(?:(?:with|to|from|for|by)\s+(?:the\s+|my\s+|our\s+)?team|the\s+team|my\s+team|our\s+team|team\s+members?|teammates?|coworkers?|colleagues?|everyone\s+else|other\s+members?|shared\s+(?:agents?|contexts?|channels?|chats?)|public\s+contexts?|team\s+agents?)\b/.test(mainClause)) {
     subjects.add("group:team");
   }
   if (/\b(?:work|business|company)\s+(?:agents?|assistants?|bots?|connections?|connectors?|tools?)\b/.test(mainClause)) {
@@ -366,6 +368,7 @@ export function compileNaturalLanguagePolicy(
     .replace(/\b(?:business|personal)\s+chatgpt\b/g, " ")
     .replace(/\bclaude\s+(?:mobile|code|desktop)\b/g, " ")
     .replace(/\b(?:work|business|company|personal|team|shared)\s+(?:agents?|assistants?|bots?|connections?|connectors?|tools?)\b/g, " ")
+    .replace(/\b(?:shared\s+(?:contexts?|channels?|chats?)|public\s+contexts?)\b/g, " ")
     .replace(/\b(?:with|to|from|for|by)\s+(?:the\s+|my\s+|our\s+)?(?:team|team\s+members?|teammates?|coworkers?|colleagues?|everyone\s+else|other\s+members?)\b/g, " ");
 
   const spheres = new Set<string>();
@@ -390,7 +393,7 @@ export function compileNaturalLanguagePolicy(
   }
 
   const operations = new Set<PolicyOperation>();
-  if (/\b(?:reads?|reading|recalls?|recalling|search(?:es|ing)?|views?|viewing|sees?|seeing|access(?:es|ing)?|shares?|sharing|exposes?|exposing|reveals?|revealing|leaks?|leaking|discloses?|disclosing|shows?|showing|surfaces?|surfacing|hide|hidden|keep\s+.+\s+(?:private|secret))\b/.test(mainClause)) {
+  if (/\b(?:reads?|reading|recalls?|recalling|search(?:es|ing)?|views?|viewing|sees?|seeing|access(?:es|ing)?|shares?|sharing|exposes?|exposing|reveals?|revealing|leaks?|leaking|discloses?|disclosing|shows?|showing|surfaces?|surfacing|mentions?|mentioning|bring\s+up|talk\s+about|discuss(?:es|ing)?|hide|hidden|keep\s+.+\s+(?:private|secret))\b/.test(mainClause)) {
     operations.add("read");
   }
   if (/\b(?:writes?|writing|saves?|saving|remembers?|remembering|stores?|storing|records?|recording|logs?|logging|updates?|updating|edits?|editing|modif(?:y|ies|ying)|puts?|posts?|posting|publish(?:es|ing)?|sends?|sending|handoffs?)\b/.test(mainClause)) {

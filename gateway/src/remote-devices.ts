@@ -14,6 +14,7 @@ const INVALID_TEXT = /[\p{Cc}\p{Cs}]/u;
 const DEFAULT_CAPS = 0x07; // VIEW | DECIDE | STEER. Only engramd can grant additional rights.
 const METHODS = new Map([
   ["/api/remote/devices", "GET"],
+  ["/api/remote/revocations", "GET"],
   ["/api/remote/pairing/offer", "POST"],
   ["/api/remote/pairing/complete", "POST"],
   ["/api/remote/relay-token", "POST"],
@@ -226,9 +227,40 @@ function relayToken(actor: TokenRecord, device: postgres.Row, body: Body) {
   return { token, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
+function validateRelayAdminUrl(raw: string | undefined): string | null {
+  if (!raw || INVALID_TEXT.test(raw)) return null;
+  const parsed = URL.parse(raw);
+  if (!parsed || parsed.username || parsed.password || raw.includes("?") || raw.includes("#")) return null;
+  if (parsed.protocol === "https:") return parsed.origin;
+  if (parsed.protocol === "http:" && isLocalhostHost(parsed.hostname)) return parsed.origin;
+  return null;
+}
+
+async function pushRelayRevocation(deviceId: string, fetchImpl: typeof fetch): Promise<boolean> {
+  const origin = validateRelayAdminUrl(process.env.EDITH_RELAY_ADMIN_URL);
+  const secret = process.env.EDITH_RELAY_SECRET;
+  if (!origin || !secret?.trim() || secret.trim() === "unset") return false;
+  const token = createHmac("sha256", secret).update("edith-relay-admin-v1").digest("hex");
+  try {
+    const response = await fetchImpl(`${origin}/admin/revocations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ device_id: deviceId }),
+      signal: AbortSignal.timeout(2000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 interface RemoteDependencies {
   db?: postgres.Sql;
   authenticate?: (req: Request) => Promise<TokenRecord | null>;
+  fetchImpl?: typeof fetch;
 }
 
 export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependencies = {}): Promise<Response> {
@@ -254,6 +286,23 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const org = await getOrg(actor.orgId, db);
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
     if (method === "GET") {
+      if (path === "/api/remote/revocations") {
+        let rows: postgres.Row[];
+        if (isHuman(actor)) {
+          rows = actor.role === "owner"
+            ? await db`SELECT id FROM remote_paired_devices WHERE org_id = ${actor.orgId} AND revoked_at IS NOT NULL ORDER BY revoked_at DESC, id`
+            : await db`SELECT id FROM remote_paired_devices WHERE org_id = ${actor.orgId} AND user_email = ${actor.email} AND revoked_at IS NOT NULL ORDER BY revoked_at DESC, id`;
+        } else if (actor.kind === "token") {
+          const email = actorEmail(actor);
+          if (!email) return reply({ error: "forbidden" }, 403);
+          rows = await db`SELECT id FROM remote_paired_devices
+            WHERE org_id = ${actor.orgId} AND (host_bound_email = ${email} OR user_email = ${email}) AND revoked_at IS NOT NULL
+            ORDER BY revoked_at DESC, id`;
+        } else {
+          return reply({ error: "forbidden" }, 403);
+        }
+        return reply({ revokedDeviceIds: rows.map(row => String(row.id)) });
+      }
       if (!isHuman(actor)) return reply({ error: "forbidden" }, 403);
       const rows = actor.role === "owner"
         ? await db`SELECT id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at
@@ -270,9 +319,14 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
             WHERE org_id = ${actor.orgId} AND id = ${id} RETURNING id`
         : await db`UPDATE remote_paired_devices SET revoked_at = COALESCE(revoked_at, clock_timestamp())
             WHERE org_id = ${actor.orgId} AND id = ${id} AND user_email = ${actor.email} RETURNING id`;
-      return row
-        ? reply({ ok: true, revocationScope: "account_mirror", hostRevocationPending: true })
-        : reply({ error: "Device not found" }, 404);
+      if (!row) return reply({ error: "Device not found" }, 404);
+      const relayRevoked = await pushRelayRevocation(id, deps.fetchImpl ?? globalThis.fetch);
+      return reply({
+        ok: true,
+        revocationScope: relayRevoked ? "account_and_relay" : "account_mirror",
+        relayRevoked,
+        hostRevocationPending: true,
+      });
     }
     const body = await readBody(req);
     if (path === "/api/remote/pairing/offer") return await offerPairing(db, actor, body);

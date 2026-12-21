@@ -13,7 +13,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
 const MAX_TOKEN_BYTES: usize = 8192;
-const MAX_ID_BYTES: usize = 256;
+pub(crate) const MAX_ID_BYTES: usize = 256;
+const ADMIN_TOKEN_DOMAIN: &[u8] = b"edith-relay-admin-v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +138,29 @@ fn signature(secret: &[u8], payload: &str) -> Result<[u8; 32], AuthError> {
     Ok(mac.finalize().into_bytes().into())
 }
 
+pub fn admin_bearer_token(relay_secret: &[u8]) -> String {
+    if relay_secret.is_empty() {
+        return String::new();
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(relay_secret).expect("HMAC accepts any key size");
+    mac.update(ADMIN_TOKEN_DOMAIN);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_admin_bearer(relay_secret: &[u8], auth_header: Option<&str>) -> bool {
+    if relay_secret.is_empty() {
+        return false;
+    }
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some(provided) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let expected = admin_bearer_token(relay_secret);
+    bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+}
+
 pub fn mint_routing_token(secret: &[u8], claims: &Claims) -> Result<String, AuthError> {
     claims.validate()?;
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|_| AuthError)?);
@@ -245,5 +269,19 @@ mod tests {
         .await
         .unwrap();
         assert!(revocations.is_revoked("client"));
+    }
+
+    #[test]
+    fn admin_bearer_token_verifies_in_constant_time_and_rejects_empty_or_malformed() {
+        let token = admin_bearer_token(KEY);
+        assert_eq!(token.len(), 64);
+        assert!(verify_admin_bearer(KEY, Some(&format!("Bearer {token}"))));
+        assert!(!verify_admin_bearer(KEY, None));
+        assert!(!verify_admin_bearer(KEY, Some(&token)));
+        assert!(!verify_admin_bearer(KEY, Some(&format!("Basic {token}"))));
+        assert!(!verify_admin_bearer(KEY, Some("Bearer wrong")));
+        assert!(!verify_admin_bearer(b"other-key", Some(&format!("Bearer {token}"))));
+        assert!(admin_bearer_token(b"").is_empty());
+        assert!(!verify_admin_bearer(b"", Some("Bearer ")));
     }
 }
