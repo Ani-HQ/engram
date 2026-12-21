@@ -9,7 +9,12 @@ description = "Engram thin local companion hub: OS Keychain root auth, Unix-sock
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["rand_core", "zeroize"] }
+edith-proto = { path = "../edith-proto" }
+edith-pty = { path = "../edith-pty" }
 engram-core = { path = "../engram-core" }
+hex = "0.4"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

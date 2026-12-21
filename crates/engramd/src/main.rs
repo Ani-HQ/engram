@@ -5,6 +5,7 @@ mod config_patch;
 mod handoff;
 mod hub;
 mod keychain;
+pub mod live_control;
 mod remote_control;
 mod store;
 mod usage;
@@ -74,6 +75,10 @@ fn print_usage() {
            engramd serve [--port <port>]          Start Unix-socket (+ optional loopback HTTP) hub\n  \
            engramd stdio                          Bridge stdin/stdout MCP JSON-RPC through engramd\n  \
            engramd status                         Print daemon, Keychain, cache, and WAL status\n  \
+           engramd run -- <cmd> [args...]         Run a command in a local PTY holder\n  \
+           engramd attach <session-id>            Attach to a running PTY\n  \
+           engramd pair [--label NAME]            Print a five-minute QR pairing invitation\n  \
+           engramd remote-status                  Show host public keys and remote session counts\n  \
            engramd auth set --host URL --token T  Save single root credential in OS Keychain\n  \
            engramd auth status                    Show configured host & Keychain backend\n  \
            engramd auth logout                    Remove root credential from OS Keychain\n  \
@@ -121,6 +126,9 @@ fn main() {
     }
 
     let result: Result<(), String> = match args[0].as_str() {
+        "run" | "attach" | "pair" | "remote-status" => {
+            live_control::cli(&default_data_dir(), &args).map_err(|err| err.to_string())
+        }
         "serve" => {
             let mut port: Option<u16> = Some(41937);
             let mut i = 1;
