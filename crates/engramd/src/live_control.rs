@@ -19,6 +19,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt}
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub type LiveResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -275,6 +277,11 @@ impl DeviceTrustStore {
         &self.data.devices
     }
 
+    pub(crate) fn refresh(&mut self) -> LiveResult<()> {
+        drop(self.refresh_locked()?);
+        Ok(())
+    }
+
     pub fn create_pairing_offer(
         &mut self,
         host_label: &str,
@@ -349,21 +356,26 @@ impl DeviceTrustStore {
         self.data.save(&self.dir)
     }
 
-    pub fn revoke_device(&mut self, id: DeviceId) -> LiveResult<()> {
+    /// Returns true only for the process that newly revoked this device.
+    pub fn revoke_device(&mut self, id: DeviceId) -> LiveResult<bool> {
         let _lock = self.refresh_locked()?;
         self.revoke_locked(id)
     }
 
-    fn revoke_locked(&mut self, id: DeviceId) -> LiveResult<()> {
+    fn revoke_locked(&mut self, id: DeviceId) -> LiveResult<bool> {
         let device = self
             .data
             .devices
             .iter_mut()
             .find(|d| d.device.device_id == id)
             .ok_or("unknown device")?;
+        if device.revoked {
+            return Ok(false);
+        }
         device.revoked = true;
         self.gates.revoke(id);
-        self.data.save(&self.dir)
+        self.data.save(&self.dir)?;
+        Ok(true)
     }
 
     pub fn respond(&mut self, msg1: &[u8]) -> LiveResult<(RemotePeer, Vec<u8>)> {
@@ -384,6 +396,8 @@ impl DeviceTrustStore {
                 host: self.host_public_keys().1,
                 connection: Connection::Pending(Some(pending)),
                 last_received_seq: 0,
+                last_patch_rev: None,
+                can_view: false,
             },
             msg2,
         ))
@@ -401,10 +415,16 @@ pub struct RemotePeer {
     host: [u8; 32],
     connection: Connection,
     last_received_seq: u64,
+    last_patch_rev: Option<u64>,
+    can_view: bool,
 }
 
 impl RemotePeer {
-    fn receive(&mut self, frame: &[u8]) -> LiveResult<(&mut proto::Transport, &mut u64, Vec<u8>)> {
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self.connection, Connection::Closed)
+    }
+
+    fn receive(&mut self, frame: &[u8]) -> LiveResult<Vec<u8>> {
         let body = match &mut self.connection {
             Connection::Pending(pending) => {
                 let (transport, body) =
@@ -415,10 +435,7 @@ impl RemotePeer {
             Connection::Active(transport) => transport.decrypt(frame)?,
             Connection::Closed => return Err("connection closed".into()),
         };
-        let Connection::Active(transport) = &mut self.connection else {
-            unreachable!()
-        };
-        Ok((transport, &mut self.last_received_seq, body))
+        Ok(body)
     }
 }
 
@@ -1183,19 +1200,183 @@ pub fn terminal_patch(diff: pty::TerminalDiff) -> proto::TerminalPatch {
     }
 }
 
+fn patch_body(patch: proto::TerminalPatch) -> MessageBody {
+    MessageBody::Event(proto::AgentEvent::Output(
+        proto::OutputPayload::TerminalPatch(patch),
+    ))
+}
+
+/// A bridge attaches to an existing holder. Dropping it disconnects only this
+/// subscriber. Keep blocking frame reads (including partial frames) off the
+/// relay loop, and bound the number of queued screen updates.
+struct AttachedPty {
+    socket: UnixStream,
+    updates: std::sync::mpsc::Receiver<pty::Result<proto::TerminalPatch>>,
+    resync: Arc<AtomicBool>,
+    lease: Option<(DeviceId, Instant)>,
+}
+
+impl AttachedPty {
+    const QUEUE_SIZE: usize = 8;
+
+    fn connect(dir: &Path, id: &str) -> LiveResult<Self> {
+        validate_pty_session_id(id)?;
+        pty::ensure_secure_dir(&pty::pty_socket_dir(dir))?;
+        let mut socket = UnixStream::connect(pty::socket_path(dir, id)?)?;
+        pty::verify_peer_uid(&socket, pty::current_euid())?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        pty::write_frame(&mut socket, &pty::ControlMessage::Attach)?;
+        let mut reader = socket.try_clone()?;
+        let (tx, updates) = std::sync::mpsc::sync_channel(Self::QUEUE_SIZE);
+        let resync = Arc::new(AtomicBool::new(false));
+        let overflow = Arc::clone(&resync);
+        std::thread::Builder::new()
+            .name("engramd-pty-reader".into())
+            .spawn(move || {
+                use pty::ControlMessage::*;
+                use std::sync::mpsc::TrySendError;
+                let mut assembler = pty::SnapshotAssembler::new(1024 * 1024);
+                loop {
+                    let result = match pty::read_frame(&mut reader) {
+                        Ok(Some(Output { diff })) => Ok(diff),
+                        Ok(Some(SnapshotChunk { chunk })) => match assembler.push(chunk) {
+                            Ok(Some(diff)) => Ok(diff),
+                            Ok(None) => continue,
+                            Err(err) => Err(err),
+                        },
+                        Ok(Some(Exited { .. }) | None) => break,
+                        Ok(Some(Error { .. })) => {
+                            // The holder may rate-limit a resize or reject a write.
+                            // Never retry uncertain input or forward local diagnostics.
+                            eprintln!("engramd: PTY holder rejected a control request");
+                            continue;
+                        }
+                        Ok(_) => Err(pty::PtyError::InvalidFrame(
+                            "unexpected holder message".into(),
+                        )),
+                        Err(err) => Err(err),
+                    };
+                    let failed = result.is_err();
+                    // Keep draining the holder even while the relay is offline.
+                    // A lost delta (including the last one) requires a full view.
+                    match tx.try_send(result.map(terminal_patch)) {
+                        Err(TrySendError::Full(_)) => overflow.store(true, Ordering::Release),
+                        Err(TrySendError::Disconnected(_)) => break,
+                        Ok(()) => {}
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            socket,
+            updates,
+            resync,
+            lease: None,
+        })
+    }
+
+    fn take_patch(&self) -> LiveResult<Option<proto::TerminalPatch>> {
+        use std::sync::mpsc::TryRecvError;
+        if self.resync.swap(false, Ordering::AcqRel) {
+            return Ok(Some(self.snapshot()?));
+        }
+        match self.updates.try_recv() {
+            Ok(result) => Ok(Some(result?)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(pty::PtyError::SessionClosed.into()),
+        }
+    }
+
+    fn snapshot(&self) -> LiveResult<proto::TerminalPatch> {
+        // Discard queued initial/resize frames before requesting a fresh view.
+        for update in self.updates.try_iter().take(Self::QUEUE_SIZE) {
+            update?;
+        }
+        pty::write_frame(&mut &self.socket, &pty::ControlMessage::RequestSnapshot)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let patch = self
+                .updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
+            if patch.base_rev.is_none() {
+                return Ok(patch);
+            }
+        }
+        Err("PTY snapshot timed out".into())
+    }
+
+    fn write(&mut self, id: DeviceId, cmd: &ControlCmd) -> LiveResult<()> {
+        use pty::ControlMessage;
+        let message = match cmd {
+            ControlCmd::PtyInput { data, .. } => ControlMessage::Input {
+                bytes: data.clone(),
+            },
+            ControlCmd::Resize { cols, rows, .. } => ControlMessage::Resize {
+                cols: *cols,
+                rows: *rows,
+            },
+            ControlCmd::Interrupt { .. } => {
+                return Ok(pty::write_frame(
+                    &mut self.socket,
+                    &ControlMessage::Interrupt,
+                )?);
+            }
+            _ => return Err("expected a PTY write".into()),
+        };
+        // Different Noise peers may attach in succession over one local socket.
+        let now = Instant::now();
+        if let Some((other, until)) = self.lease
+            && id != other
+            && now < until
+        {
+            return Err("PTY writer lease held by another device".into());
+        }
+        pty::write_frame(&mut self.socket, &message)?;
+        self.lease = Some((id, now + Duration::from_secs(5)));
+        if matches!(message, ControlMessage::Resize { .. }) {
+            pty::write_frame(&mut self.socket, &ControlMessage::RequestSnapshot)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttachedPty {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 enum Adapter {
     Native {
         harness: Harness,
         turn_id: Option<String>,
-        input: Box<dyn Write + Send>,
+        input: Arc<Mutex<dyn Write + Send>>,
     },
     Pty(PtySession),
+    Attached(AttachedPty),
     Observed(TranscriptTail),
 }
 
 enum Effect {
     Execute(Operation),
     NativeInput(String),
+    Snapshot,
+    PtyWrite(DeviceId, ControlCmd),
+}
+
+fn send_native_line(input: &Mutex<dyn Write + Send>, line: String) -> LiveResult<()> {
+    let mut writer = input.lock().map_err(|_| "native input unavailable")?;
+    writer.write_all(line.as_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct CommandHistory {
+    order: VecDeque<[u8; 16]>,
+    seen: HashSet<[u8; 16]>,
 }
 
 /// Each instance is a single session. The adapter fixes its tier for life.
@@ -1207,7 +1388,8 @@ pub struct LiveSessionEngine {
     taint: TaintFlags,
     taint_revision: u64,
     seq: u64,
-    commands: HashMap<DeviceId, (VecDeque<[u8; 16]>, HashSet<[u8; 16]>)>,
+    // Local voice commands have no Noise peer. Keep their receipts separate.
+    commands: HashMap<Option<DeviceId>, CommandHistory>,
     pub attention: AttentionTracker,
 }
 
@@ -1229,18 +1411,18 @@ impl LiveSessionEngine {
         })
     }
 
-    fn record_command(&mut self, device_id: DeviceId, cmd_id: [u8; 16]) -> bool {
-        let (order, set) = self.commands.entry(device_id).or_default();
-        if set.contains(&cmd_id) {
+    fn record_command(&mut self, device_id: Option<DeviceId>, cmd_id: [u8; 16]) -> bool {
+        let CommandHistory { order, seen } = self.commands.entry(device_id).or_default();
+        if seen.contains(&cmd_id) {
             return false;
         }
         if order.len() >= MAX_COMMANDS_PER_DEVICE
             && let Some(oldest) = order.pop_front()
         {
-            set.remove(&oldest);
+            seen.remove(&oldest);
         }
         order.push_back(cmd_id);
-        set.insert(cmd_id);
+        seen.insert(cmd_id);
         true
     }
 
@@ -1255,7 +1437,7 @@ impl LiveSessionEngine {
             Adapter::Native {
                 harness,
                 turn_id: None,
-                input: Box::new(input),
+                input: Arc::new(Mutex::new(input)),
             },
         )
     }
@@ -1277,6 +1459,10 @@ impl LiveSessionEngine {
         Ok(PtyAttachClient::connect(dir, id)?)
     }
 
+    pub fn bridge_session(dir: &Path, id: &str) -> LiveResult<Self> {
+        Self::new(id.into(), Adapter::Attached(AttachedPty::connect(dir, id)?))
+    }
+
     pub fn session_id(&self) -> &str {
         &self.id
     }
@@ -1286,7 +1472,7 @@ impl LiveSessionEngine {
     pub fn tier(&self) -> ControlTier {
         match self.adapter {
             Adapter::Native { .. } => ControlTier::NativeRpc,
-            Adapter::Pty(_) => ControlTier::LivePty,
+            Adapter::Pty(_) | Adapter::Attached(_) => ControlTier::LivePty,
             Adapter::Observed(_) => ControlTier::ObservedHook,
         }
     }
@@ -1349,19 +1535,31 @@ impl LiveSessionEngine {
     }
 
     pub fn take_patch(&self) -> LiveResult<Option<proto::TerminalPatch>> {
-        Ok(self.pty()?.take_diff().map(terminal_patch))
+        match &self.adapter {
+            Adapter::Attached(pty) => pty.take_patch(),
+            _ => Ok(self.pty()?.take_diff().map(terminal_patch)),
+        }
     }
 
-    fn write_pty(&self, device: &DeviceEnrollment, cmd: &ControlCmd) -> LiveResult<()> {
-        authorize_command(device.caps, self.tier(), cmd)?;
+    fn full_snapshot(&self) -> LiveResult<proto::TerminalPatch> {
+        match &self.adapter {
+            Adapter::Attached(pty) => pty.snapshot(),
+            _ => Ok(terminal_patch(self.pty()?.take_full_snapshot())),
+        }
+    }
+
+    fn write_pty(&mut self, device_id: DeviceId, cmd: &ControlCmd) -> LiveResult<()> {
+        if let Adapter::Attached(pty) = &mut self.adapter {
+            return pty.write(device_id, cmd);
+        }
         let pty = self.pty()?;
         match cmd {
             ControlCmd::PtyInput { data, .. } => {
-                pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
+                pty.acquire_lease(&hex::encode(device_id), Duration::from_secs(5))?;
                 pty.send_input(data)?;
             }
             ControlCmd::Resize { cols, rows, .. } => {
-                pty.acquire_lease(&hex::encode(device.device_id), Duration::from_secs(5))?;
+                pty.acquire_lease(&hex::encode(device_id), Duration::from_secs(5))?;
                 pty.resize(*cols, *rows)?;
             }
             ControlCmd::Interrupt { .. } => {
@@ -1393,6 +1591,40 @@ impl LiveSessionEngine {
         self.taint
     }
 
+    fn native_line(&mut self, cmd: &ControlCmd) -> LiveResult<String> {
+        let Adapter::Native {
+            harness, turn_id, ..
+        } = &self.adapter
+        else {
+            return Err("expected native session".into());
+        };
+        let line = format_native_command(*harness, &self.id, turn_id.as_deref(), cmd)?;
+        if matches!(cmd, ControlCmd::Steer { .. }) {
+            self.observe_taint(TaintFlags::UNTRUSTED_INPUT);
+        }
+        Ok(line)
+    }
+
+    pub(crate) async fn apply_voice_steer(
+        &mut self,
+        caps: DeviceCaps,
+        cmd: ControlCmd,
+    ) -> LiveResult<()> {
+        authorize_command(caps, self.tier(), &cmd)?;
+        let ControlCmd::Steer { command_id, .. } = cmd else {
+            return Err("expected voice steering".into());
+        };
+        if !self.record_command(None, command_id) {
+            return Err("duplicate command".into());
+        }
+        let line = self.native_line(&cmd)?;
+        let Adapter::Native { input, .. } = &self.adapter else {
+            unreachable!()
+        };
+        let input = Arc::clone(input);
+        tokio::task::spawn_blocking(move || send_native_line(&input, line)).await?
+    }
+
     pub fn evaluate(&self, class: OperationClass, in_worktree: bool) -> proto::GateEvaluation {
         proto::autonomy::evaluate_gate(self.autonomy, &class, self.taint, in_worktree)
     }
@@ -1410,7 +1642,10 @@ impl LiveSessionEngine {
         if peer.host != store.host_public_keys().1 {
             return Err("wrong Noise host".into());
         }
-        let (transport, last_received_seq, plaintext) = peer.receive(frame)?;
+        let plaintext = peer.receive(frame)?;
+        let Connection::Active(transport) = &mut peer.connection else {
+            unreachable!()
+        };
         let lock = store.refresh_locked()?;
         let Some(paired) = store
             .data
@@ -1429,11 +1664,12 @@ impl LiveSessionEngine {
         let id = device.device_id;
         if request.session_id != self.id
             || request.session_epoch != self.epoch
-            || request.seq <= *last_received_seq
+            || request.seq <= peer.last_received_seq
         {
             return Err("stale or misdirected envelope".into());
         }
-        *last_received_seq = request.seq;
+        peer.last_received_seq = request.seq;
+        peer.can_view = device.caps.contains(DeviceCaps::VIEW);
         let now = now_ms();
         store.gates.observe_clock(now)?;
         let update_seen = paired
@@ -1444,23 +1680,22 @@ impl LiveSessionEngine {
         }
         let mut effect = None;
         let mut durable = false;
-        let body = match request.body {
+        let mut body = match request.body {
             MessageBody::Ping => MessageBody::Pong,
             MessageBody::ResumeFrom { .. } => {
                 if self.tier() == ControlTier::LivePty {
-                    MessageBody::Event(proto::AgentEvent::Output(
-                        proto::OutputPayload::TerminalPatch(terminal_patch(
-                            self.pty()?.take_full_snapshot(),
-                        )),
-                    ))
-                } else {
-                    MessageBody::Ack { seq: request.seq }
+                    if !device.caps.contains(DeviceCaps::VIEW) {
+                        return Err("terminal view not permitted".into());
+                    }
+                    effect = Some(Effect::Snapshot);
                 }
+                MessageBody::Ack { seq: request.seq }
             }
             MessageBody::Control(cmd) => {
                 authorize_command(device.caps, self.tier(), &cmd)?;
                 let key = (id, cmd.command_id());
-                if store.data.receipts.contains(&key) || !self.record_command(id, cmd.command_id())
+                if store.data.receipts.contains(&key)
+                    || !self.record_command(Some(id), cmd.command_id())
                 {
                     return Err("duplicate command".into());
                 }
@@ -1491,11 +1726,16 @@ impl LiveSessionEngine {
         match effect {
             Some(Effect::Execute(op)) => execute(op)?,
             Some(Effect::NativeInput(line)) => {
-                let Adapter::Native { input, .. } = &mut self.adapter else {
+                let Adapter::Native { input, .. } = &self.adapter else {
                     unreachable!()
                 };
-                input.write_all(line.as_bytes())?;
-                input.flush()?;
+                send_native_line(input, line)?;
+            }
+            Some(Effect::PtyWrite(id, cmd)) => self.write_pty(id, &cmd)?,
+            Some(Effect::Snapshot) => {
+                let patch = self.full_snapshot()?;
+                peer.last_patch_rev = Some(patch.rev);
+                body = patch_body(patch);
             }
             None => {}
         }
@@ -1534,26 +1774,15 @@ impl LiveSessionEngine {
                 ack
             }
             RequestSnapshot { .. } => {
-                MessageBody::Event(Event::Output(proto::OutputPayload::TerminalPatch(
-                    terminal_patch(self.pty()?.take_full_snapshot()),
-                )))
+                effect = Some(Effect::Snapshot);
+                ack
             }
             Steer { .. } | Interrupt { .. } if self.tier() == ControlTier::NativeRpc => {
-                let Adapter::Native {
-                    harness, turn_id, ..
-                } = &self.adapter
-                else {
-                    unreachable!()
-                };
-                let line = format_native_command(*harness, &self.id, turn_id.as_deref(), &cmd)?;
-                if matches!(cmd, Steer { .. }) {
-                    self.observe_taint(TaintFlags::UNTRUSTED_INPUT);
-                }
-                effect = Some(Effect::NativeInput(line));
+                effect = Some(Effect::NativeInput(self.native_line(&cmd)?));
                 ack
             }
             PtyInput { .. } | Resize { .. } | Interrupt { .. } => {
-                self.write_pty(device, &cmd)?;
+                effect = Some(Effect::PtyWrite(device.device_id, cmd));
                 ack
             }
             Spawn { .. } | Handoff { .. } => {
@@ -1598,6 +1827,37 @@ impl LiveSessionEngine {
         Ok((body, effect))
     }
 
+    /// Stream only after the first authenticated command. A quiet controller
+    /// can still be revoked by another process while terminal output continues.
+    pub(crate) fn encrypted_patch(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+    ) -> LiveResult<Vec<Vec<u8>>> {
+        let Connection::Active(transport) = &mut peer.connection else {
+            return Ok(Vec::new());
+        };
+        if !peer.can_view || self.tier() != ControlTier::LivePty {
+            return Ok(Vec::new());
+        }
+        let patch = match self.take_patch()? {
+            Some(patch) if !patch.needs_snapshot(peer.last_patch_rev) => patch,
+            None if peer.last_patch_rev.is_some() => return Ok(Vec::new()),
+            _ => self.full_snapshot()?,
+        };
+        store.refresh()?;
+        let Some(device) = store.devices().iter().find(|d| {
+            !d.revoked
+                && d.device.caps.contains(DeviceCaps::VIEW)
+                && &d.device.x25519_pub == transport.peer_static()
+        }) else {
+            peer.connection = Connection::Closed;
+            return Ok(Vec::new());
+        };
+        peer.last_patch_rev = Some(patch.rev);
+        self.encrypt_response(transport, device.device.display_profile, patch_body(patch))
+    }
+
     fn encrypt_response(
         &mut self,
         transport: &mut proto::Transport,
@@ -1622,6 +1882,14 @@ impl LiveSessionEngine {
                     response.body
                 else {
                     return Err(proto::WireError::FrameTooLarge.into());
+                };
+                // Only full snapshots are chunkable, even for an oversized delta.
+                let full;
+                let patch = if patch.base_rev.is_some() {
+                    full = self.full_snapshot()?;
+                    &full
+                } else {
+                    patch
                 };
                 let chunks = proto::split_snapshot(
                     patch,
@@ -1899,8 +2167,216 @@ fn attach_cli(dir: &Path, id: &str) -> LiveResult<()> {
     }
 }
 
+pub(crate) fn validate_pty_session_id(id: &str) -> LiveResult<()> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a 32-digit hexadecimal PTY session ID".into());
+    }
+    Ok(())
+}
+
+fn run_pty_holder(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    validate_pty_session_id(id)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut session = PtySession::spawn(dir, id, config)?;
+            // edith-pty binds with 0600 before spawning the command. Publish
+            // the detached socket as 0700 only after startup succeeds.
+            fs::set_permissions(session.socket_path(), fs::Permissions::from_mode(0o700))?;
+            while !session.is_exited() {
+                tokio::select! {
+                    _ = terminate.recv() => break,
+                    _ = interrupt.recv() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+            session.shutdown()?;
+            Ok(())
+        })
+}
+
+fn wait_for_holder(child: &mut std::process::Child, path: &Path) -> LiveResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("PTY holder exited before becoming ready ({status})").into());
+        }
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.file_type().is_socket()
+            && meta.uid() == pty::current_euid()
+            && meta.mode() & 0o777 == 0o700
+        {
+            // connect_path verifies the peer UID. An initial frame proves the
+            // accept loop is running, even if we observed the bind mid-setup.
+            let mut client = match PtyAttachClient::connect_path(path) {
+                Err(pty::PtyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                result => result?,
+            };
+            client.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+            if matches!(
+                client.read_message()?,
+                Some(
+                    pty::ControlMessage::Output { .. } | pty::ControlMessage::SnapshotChunk { .. }
+                )
+            ) {
+                return Ok(());
+            }
+            return Err("PTY holder closed during startup".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err("timed out waiting for the detached PTY holder".into())
+}
+
+fn spawn_detached_holder(
+    dir: &Path,
+    id: &str,
+    mut holder: Command,
+) -> LiveResult<(std::process::Child, PathBuf)> {
+    use std::os::unix::process::CommandExt;
+
+    let path = pty::socket_path(dir, id)?;
+    pty::ensure_secure_dir(&pty::pty_socket_dir(dir))?;
+    if path.try_exists()? {
+        return Err("PTY socket already exists".into());
+    }
+    holder
+        .env("ENGRAMD_DATA_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches only the forked child.
+    unsafe {
+        holder.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = holder.spawn()?;
+    if let Err(err) = wait_for_holder(&mut child, &path) {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A failed exec can leave a bound socket behind. Never unlink a
+        // non-socket or a listener that another process is serving.
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket() && m.uid() == pty::current_euid())
+            && UnixStream::connect(&path)
+                .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+        {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(err);
+    }
+    Ok((child, path))
+}
+
+fn required_flags<'a, const N: usize>(
+    args: &'a [String],
+    names: [&str; N],
+) -> LiveResult<[&'a str; N]> {
+    let mut values = [""; N];
+    let mut args = args.iter();
+    while let Some(name) = args.next() {
+        let i = names
+            .iter()
+            .position(|&n| n == name)
+            .ok_or("unexpected flag")?;
+        if !values[i].is_empty() {
+            return Err(format!("duplicate {name}").into());
+        }
+        values[i] = if name == "--confirm" {
+            "true"
+        } else {
+            args.next()
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {name}"))?
+        };
+    }
+    for (name, value) in names.into_iter().zip(values) {
+        if value.is_empty() {
+            return Err(format!("missing required {name}").into());
+        }
+    }
+    Ok(values)
+}
+
+fn remote_bridge(dir: &Path, args: &[String]) -> LiveResult<()> {
+    use hex::FromHex;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let [url, token, route, id] =
+        required_flags(args, ["--relay", "--token", "--routing-id", "--session"])?;
+    let routing_id =
+        <[u8; 32]>::from_hex(route).map_err(|_| "expected a 64-digit hexadecimal routing ID")?;
+    let bridge = crate::live_relay::LiveRelayBridge::new(url, token, routing_id)?;
+    validate_pty_session_id(id)?;
+    let store = DeviceTrustStore::open_readonly(dir)?
+        .ok_or("pair a device before starting the relay bridge")?;
+    let session = LiveSessionEngine::bridge_session(dir, id)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            bridge
+                .run(store, session, async {
+                    tokio::select! {
+                        _ = terminate.recv() => {}
+                        _ = interrupt.recv() => {}
+                    }
+                })
+                .await
+        })
+}
+
 pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
     match args[0].as_str() {
+        "run" if args.get(1).is_some_and(|arg| arg == "--detach") => {
+            let [_, _, sep, cmd, rest @ ..] = args else {
+                return Err("usage: engramd run --detach -- <cmd> [args...]".into());
+            };
+            if sep != "--" || cmd.is_empty() {
+                return Err("usage: engramd run --detach -- <cmd> [args...]".into());
+            }
+            let id = random_id();
+            let mut holder = Command::new(std::env::current_exe()?);
+            holder.args(["__pty-holder", &id, "--", cmd]).args(rest);
+            let (_child, path) = spawn_detached_holder(dir, &id, holder)?;
+            println!(
+                "{}",
+                json!({"session_id": id, "socket_path": path, "detached": true})
+            );
+        }
+        "__pty-holder" => {
+            let [_, id, sep, cmd, rest @ ..] = args else {
+                return Err("invalid PTY holder arguments".into());
+            };
+            if sep != "--" || cmd.is_empty() {
+                return Err("invalid PTY holder arguments".into());
+            }
+            run_pty_holder(
+                dir,
+                id,
+                PtyConfig {
+                    program: cmd.clone(),
+                    args: rest.to_vec(),
+                    ..PtyConfig::default()
+                },
+            )?;
+        }
         "run" => {
             let [_, sep, cmd, rest @ ..] = args else {
                 return Err("usage: engramd run -- <cmd> [args...]".into());
@@ -1931,6 +2407,16 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
             }
         }
         "attach" if args.len() == 2 => attach_cli(dir, &args[1])?,
+        "remote-bridge" => remote_bridge(dir, &args[1..])?,
+        "enroll" => {
+            let [code, data, _] =
+                required_flags(&args[1..], ["--code", "--device-json", "--confirm"])?;
+            let device: DeviceEnrollment =
+                serde_json::from_str(data).map_err(|_| "invalid device JSON")?;
+            let id = hex::encode(device.device_id);
+            DeviceTrustStore::open(dir)?.enroll_device(code, device, true)?;
+            println!("{}", json!({"device_id": id, "enrolled": true}));
+        }
         "pair" => {
             let label = match &args[1..] {
                 [] => "engramd",
@@ -1994,6 +2480,93 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn detached_holder_survives_launch_and_cleans_up_on_sigterm() {
+        const CHILD_ID: &str = "ENGRAMD_TEST_PTY_HOLDER_ID";
+        // Unit tests re-exec the test harness, so dispatch the same internal
+        // command here that the installed binary receives through main.
+        if let Ok(id) = std::env::var(CHILD_ID) {
+            assert_eq!(
+                unsafe { libc::getsid(0) },
+                std::process::id() as libc::pid_t
+            );
+            cli(
+                &crate::default_data_dir(),
+                &[
+                    "__pty-holder".into(),
+                    id,
+                    "--".into(),
+                    "/bin/sleep".into(),
+                    "10".into(),
+                ],
+            )
+            .unwrap();
+            return;
+        }
+        let dir = TestDir::new();
+        let id = random_id();
+        let mut holder = Command::new(std::env::current_exe().unwrap());
+        holder
+            .args([
+                "--exact",
+                "live_control::tests::detached_holder_survives_launch_and_cleans_up_on_sigterm",
+            ])
+            .env(CHILD_ID, &id);
+        let (mut child, path) = spawn_detached_holder(&dir.0, &id, holder).unwrap();
+        let pid = child.id() as libc::pid_t;
+        assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o700);
+        let peer = UnixStream::connect(&path).unwrap();
+        pty::verify_peer_uid(&peer, pty::current_euid()).unwrap();
+        drop(peer);
+        assert!(child.try_wait().unwrap().is_none());
+        // SAFETY: this is the unreaped child we just spawned.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "holder failed to stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child.wait().unwrap().success());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn attached_bridge_resyncs_after_viewer_backpressure() {
+        let dir = TestDir::new();
+        let id = random_id();
+        let _holder = PtySession::spawn(
+            &dir.0,
+            &id,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "read line".into()],
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let mut attached = AttachedPty::connect(&dir.0, &id).unwrap();
+        for _ in 0..AttachedPty::QUEUE_SIZE {
+            pty::write_frame(&mut attached.socket, &pty::ControlMessage::RequestSnapshot).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !attached.resync.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let patch = attached.take_patch().unwrap().unwrap();
+        patch.validate().unwrap();
+        assert_eq!(patch.base_rev, None);
+        assert!(!attached.resync.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn holder_requires_a_generated_session_id() {
+        for invalid in ["", "../", &"1".repeat(31), &"x".repeat(32), &"0".repeat(33)] {
+            assert!(validate_pty_session_id(invalid).is_err());
+        }
+        assert!(validate_pty_session_id(&random_id()).is_ok());
     }
 
     fn enrollment(secret: &proto::StaticSecret, alg: SignatureAlgorithm) -> DeviceEnrollment {

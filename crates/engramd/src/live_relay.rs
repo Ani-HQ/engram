@@ -1,0 +1,947 @@
+//! One pairwise relay route for a host-owned live session. The relay sees only
+//! routing headers. Enrollment, Noise confirmation and command grants stay local.
+
+use crate::live_control::{DeviceId, DeviceTrustStore, LiveResult, LiveSessionEngine, RemotePeer};
+use crate::voice::{self, Transcriber, VoiceTranscriptEvent};
+use edith_proto::{self as proto, DeviceCaps, RelayClientMsg, RelayHeader};
+use hex::FromHex;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message, client::client_with_config, protocol::WebSocketConfig,
+};
+use ureq::rustls::{
+    self,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+
+/// The account mirror can only remove grants. Ignore malformed and unknown
+/// IDs independently so one bad entry cannot prevent a later revocation.
+pub fn sync_account_revocations(
+    store: &mut DeviceTrustStore,
+    revoked_ids: &[String],
+) -> LiveResult<usize> {
+    store.refresh()?;
+    let mut count = 0;
+    for raw in revoked_ids {
+        let Ok(id) = DeviceId::from_hex(raw) else {
+            continue;
+        };
+        if store
+            .devices()
+            .iter()
+            .any(|d| d.device.device_id == id && !d.revoked)
+            && store.revoke_device(id)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub async fn route_voice_audio_to_session(
+    session: &mut LiveSessionEngine,
+    device_caps: DeviceCaps,
+    command_id: [u8; 16],
+    audio: Vec<u8>,
+    ext: String,
+    transcriber: Arc<dyn Transcriber + Send + Sync>,
+) -> LiveResult<VoiceTranscriptEvent> {
+    let id = session.session_id().to_owned();
+    let tier = session.tier();
+    let (event, cmd) = tokio::task::spawn_blocking(move || {
+        voice::transcribe_and_build_steer(
+            &id,
+            command_id,
+            &audio,
+            &ext,
+            device_caps,
+            tier,
+            transcriber.as_ref(),
+        )
+    })
+    .await??;
+    session.apply_voice_steer(device_caps, cmd).await?;
+    Ok(event)
+}
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PATCH_INTERVAL: Duration = Duration::from_millis(25);
+const MIN_RETRY: Duration = Duration::from_millis(100);
+const MAX_RETRY: Duration = Duration::from_secs(5);
+
+fn relay_url(raw: &str) -> LiveResult<ureq::RequestUrl> {
+    const INVALID: &str = "expected a ws:// or wss:// relay URL without credentials or fragment";
+    let (scheme, rest) = raw.split_once("://").ok_or(INVALID)?;
+    if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
+        return Err(INVALID.into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().ok_or(INVALID)?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.ends_with(':')
+        || raw.contains(['\\', '#'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(INVALID.into());
+    }
+    // Parse only, without issuing an HTTP request. Use the same canonical URL
+    // for DNS, certificate verification and the WebSocket upgrade.
+    let parsed = ureq::get(raw).request_url().map_err(|_| INVALID)?;
+    let url = parsed.as_url();
+    if !matches!(url.scheme(), "ws" | "wss")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(INVALID.into());
+    }
+    Ok(parsed)
+}
+
+// The daemon already ships Rustls via ureq. Use the system's PEM trust
+// bundle and normal hostname verification. Never downgrade wss to ws.
+fn tls_config() -> LiveResult<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for path in [
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
+        if let Ok(certs) = CertificateDer::pem_file_iter(path) {
+            roots.add_parsable_certificates(certs.filter_map(Result::ok));
+            if !roots.is_empty() {
+                break;
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err("no system TLS trust bundle available for wss".into());
+    }
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+pub struct LiveRelayBridge {
+    url: ureq::RequestUrl,
+    auth: Vec<u8>,
+    routing_id: [u8; 32],
+    seq: u64,
+}
+
+impl LiveRelayBridge {
+    pub fn new(url: &str, token: &str, routing_id: [u8; 32]) -> LiveResult<Self> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid relay token".into());
+        }
+        Ok(Self {
+            url: relay_url(url)?,
+            auth: RelayClientMsg::Auth {
+                token: token.into(),
+            }
+            .encode()?,
+            routing_id,
+            seq: 0,
+        })
+    }
+
+    /// Keep the session epoch, sequence and command receipts across transient
+    /// disconnects. Each WebSocket starts with fresh Noise handshake state.
+    pub async fn run(
+        self,
+        store: DeviceTrustStore,
+        session: LiveSessionEngine,
+        shutdown: impl Future<Output = ()>,
+    ) -> LiveResult<()> {
+        let host = self.url.host().trim_matches(['[', ']']).to_owned();
+        let port = self
+            .url
+            .as_url()
+            .port_or_known_default()
+            .ok_or("invalid relay port")?;
+        let tls = if self.url.scheme() == "wss" {
+            Some(tokio::task::spawn_blocking(tls_config).await??)
+        } else {
+            None
+        };
+        let mut state = Host {
+            bridge: self,
+            store,
+            session,
+        };
+        let mut delay = MIN_RETRY;
+        tokio::pin!(shutdown);
+        loop {
+            let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+            let result = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                result = timeout(IO_TIMEOUT, connect) => result,
+            };
+            if let Ok(Ok(tcp)) = result {
+                let tcp = tcp.into_std()?;
+                tcp.set_nonblocking(false)?;
+                tcp.set_nodelay(true)?;
+                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                let cancel = CancelSocket(tcp.try_clone()?);
+                let tls = tls.clone();
+                let start = Instant::now();
+                // Rustls, the trust-store file lock, fsync and local socket
+                // writes are synchronous. Keep them all off Tokio workers.
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let result = state.exchange(tcp, tls);
+                    (state, result)
+                });
+                let result;
+                (state, result) = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => {
+                        drop(cancel);
+                        let _ = task.await?;
+                        return Ok(());
+                    }
+                    result = &mut task => result?,
+                };
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.is::<WsError>() => {}
+                    Err(err) => return Err(err),
+                }
+                if start.elapsed() >= MAX_RETRY {
+                    delay = MIN_RETRY;
+                }
+            }
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = sleep(delay) => delay = (delay * 2).min(MAX_RETRY),
+            }
+        }
+    }
+}
+
+// Closing the shared socket also interrupts a blocked read/write or upgrade
+// when the future is cancelled without an explicit shutdown signal.
+struct CancelSocket(TcpStream);
+
+impl Drop for CancelSocket {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+struct Host {
+    bridge: LiveRelayBridge,
+    store: DeviceTrustStore,
+    session: LiveSessionEngine,
+}
+
+#[derive(Default)]
+struct Peers {
+    pending: Option<RemotePeer>,
+    active: Option<RemotePeer>,
+}
+
+impl Host {
+    fn exchange(
+        &mut self,
+        tcp: TcpStream,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> LiveResult<()> {
+        let control = tcp.try_clone()?;
+        if let Some(config) = tls {
+            let host = self.bridge.url.host().trim_matches(['[', ']']);
+            let name = ServerName::try_from(host.to_owned())?;
+            let conn = rustls::ClientConnection::new(config, name)?;
+            self.pump(rustls::StreamOwned::new(conn, tcp), control)
+        } else {
+            self.pump(tcp, control)
+        }
+    }
+
+    fn pump(&mut self, stream: impl Read + Write, control: TcpStream) -> LiveResult<()> {
+        let config = WebSocketConfig::default()
+            .read_buffer_size(4096)
+            .write_buffer_size(0)
+            .max_write_buffer_size(256_000)
+            .max_frame_size(Some(proto::MAX_RELAY_FRAME_BYTES))
+            .max_message_size(Some(proto::MAX_RELAY_FRAME_BYTES));
+        let (mut ws, _) =
+            client_with_config(self.bridge.url.as_url().as_str(), stream, Some(config)).map_err(
+                |error| -> Box<dyn std::error::Error + Send + Sync> {
+                    use tokio_tungstenite::tungstenite::HandshakeError::Failure;
+                    match error {
+                        Failure(WsError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                            "relay TLS verification or handshake failed".into()
+                        }
+                        Failure(WsError::Http(response)) if response.status().is_client_error() => {
+                            "relay denied WebSocket upgrade".into()
+                        }
+                        _ => WsError::ConnectionClosed.into(),
+                    }
+                },
+            )?;
+        ws.send(Message::binary(self.bridge.auth.clone()))?;
+        control.set_read_timeout(Some(PATCH_INTERVAL))?;
+        let mut peers = Peers::default();
+        let mut tick = Instant::now();
+        loop {
+            let mut frames = Vec::new();
+            if tick.elapsed() >= PATCH_INTERVAL {
+                tick = Instant::now();
+                if let Some(peer) = &mut peers.active {
+                    match self.session.encrypted_patch(&mut self.store, peer) {
+                        Ok(output) => frames = output,
+                        Err(err)
+                            if matches!(
+                                err.downcast_ref(),
+                                Some(edith_pty::PtyError::SessionClosed)
+                            ) =>
+                        {
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if frames.is_empty() {
+                let bytes = match ws.read() {
+                    Ok(Message::Binary(bytes)) => bytes,
+                    Ok(Message::Ping(_)) => {
+                        ws.flush()?; // Tungstenite queues the matching WebSocket pong.
+                        continue;
+                    }
+                    Ok(Message::Close(_)) => return Err(WsError::ConnectionClosed.into()),
+                    Ok(_) => continue,
+                    Err(WsError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                match RelayClientMsg::decode(&bytes)? {
+                    RelayClientMsg::Ping => {
+                        ws.send(Message::binary(RelayClientMsg::Pong.encode()?))?;
+                    }
+                    RelayClientMsg::Packet { header, ciphertext }
+                        if header.routing_id == self.bridge.routing_id =>
+                    {
+                        frames = self.packet(&mut peers, header, &ciphertext);
+                    }
+                    RelayClientMsg::Error { .. } => {
+                        return Err("relay authentication or routing denied".into());
+                    }
+                    _ => {}
+                }
+            }
+            for ciphertext in frames {
+                self.bridge.seq = self
+                    .bridge
+                    .seq
+                    .checked_add(1)
+                    .ok_or("relay sequence exhausted")?;
+                let header = RelayHeader {
+                    routing_id: self.bridge.routing_id,
+                    session_epoch: self.session.session_epoch(),
+                    seq: self.bridge.seq,
+                    flags: 0,
+                };
+                ws.send(Message::binary(
+                    RelayClientMsg::Packet { header, ciphertext }.encode()?,
+                ))?;
+            }
+        }
+    }
+
+    fn packet(&mut self, peers: &mut Peers, header: RelayHeader, frame: &[u8]) -> Vec<Vec<u8>> {
+        // The relay header is only a routing hint. The engine independently
+        // verifies the encrypted epoch, session ID, sequence and device grants.
+        let no_executor = |_| Err("relay has no local operation executor".into());
+        if peers.active.as_ref().is_some_and(RemotePeer::is_closed) {
+            peers.active = None;
+        }
+        if header.session_epoch == self.session.session_epoch() {
+            if let Some(active) = &mut peers.active {
+                match self.session.handle_encrypted_command(
+                    &mut self.store,
+                    active,
+                    frame,
+                    no_executor,
+                ) {
+                    Ok(output) => return output,
+                    Err(err) if err.is::<proto::CryptoError>() => {}
+                    Err(_) => return Vec::new(),
+                }
+            }
+            if let Some(mut pending) = peers.pending.take()
+                && let Ok(output) = self.session.handle_encrypted_command(
+                    &mut self.store,
+                    &mut pending,
+                    frame,
+                    no_executor,
+                )
+                && !output.is_empty()
+            {
+                peers.active = Some(pending);
+                return output;
+            }
+        }
+        // A controller can reconnect with zero or an old epoch. Never displace
+        // a confirmed peer on msg1 alone, even if the Noise static key is known.
+        if let Ok((candidate, msg2)) = self.store.respond(frame) {
+            peers.pending = Some(candidate);
+            return vec![msg2];
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_control::{self, DeviceEnrollment, Harness};
+    use crate::store::now_ms;
+    use crate::voice::{TempAudioGuard, VoiceError};
+    use edith_proto::{ControlCmd, DisplayProfile, Envelope, GateState, MessageBody, TaintFlags};
+    use edith_pty::{PtyConfig, PtySession};
+    use edith_relay::{
+        auth::{Claims, Role, mint_routing_token},
+        config::RelayConfig,
+        server::RelayServer,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use rand::rngs::OsRng;
+    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+    const ROUTE: [u8; 32] = [0xaa; 32];
+    const ID: DeviceId = [0xbc; 16];
+    const PROFILE: DisplayProfile = DisplayProfile::RichMobile;
+    const SECRET: &[u8] = b"loopback relay test signing secret";
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let path = PathBuf::from(format!("/tmp/s10-{}", rand::random::<u64>()));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn store(&self) -> DeviceTrustStore {
+            DeviceTrustStore::open(&self.0).unwrap()
+        }
+
+        fn enroll(&self, id: DeviceId, caps: DeviceCaps) -> proto::StaticSecret {
+            let key = proto::generate_static_secret(&mut OsRng).unwrap();
+            let device = DeviceEnrollment {
+                device_id: id,
+                label: "controller".into(),
+                display_profile: PROFILE,
+                sig_alg: proto::SignatureAlgorithm::Ed25519,
+                verify_key_bytes: ed25519_dalek::SigningKey::generate(&mut OsRng)
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec(),
+                x25519_pub: proto::PublicKey::from(&key).to_bytes(),
+                caps,
+            };
+            let code = self
+                .store()
+                .create_pairing_offer("host", None, None, 60_000)
+                .unwrap()
+                .offer
+                .pairing_code;
+            let mut args = vec![
+                "enroll".into(),
+                "--code".into(),
+                code,
+                "--device-json".into(),
+                serde_json::to_string(&device).unwrap(),
+            ];
+            assert!(live_control::cli(&self.0, &args).is_err());
+            assert!(
+                !self
+                    .store()
+                    .devices()
+                    .iter()
+                    .any(|d| d.device.device_id == id)
+            );
+            args.push("--confirm".into());
+            live_control::cli(&self.0, &args).unwrap();
+            key
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validates_relay_url_token_and_flags_before_connecting() {
+        for raw in [
+            "",
+            "https://host",
+            "ws://",
+            "ws:///path",
+            "ws:/host/x://y",
+            "ws://@host",
+            "wss://user:secret@host/",
+            "ws://host:0",
+            "ws://host:65536",
+            "ws://bad host/",
+            "ws://host/#fragment",
+            "ws://host\\x",
+            "ws://\nhost",
+        ] {
+            assert!(
+                LiveRelayBridge::new(raw, "token", ROUTE).is_err(),
+                "{raw:?}"
+            );
+        }
+        for url in [
+            "ws://127.0.0.1:8787/",
+            "wss://relay.example/path",
+            "ws://[::1]",
+        ] {
+            assert!(LiveRelayBridge::new(url, "token", ROUTE).is_ok());
+        }
+        for token in ["", " ", "two words", "bad\n"] {
+            assert!(LiveRelayBridge::new("ws://host", token, ROUTE).is_err());
+        }
+        let dir = Dir::new();
+        let mut args: Vec<String> = [
+            "remote-bridge",
+            "--session",
+            &hex::encode(ID),
+            "--relay",
+            "ws://host",
+            "--token",
+            "token",
+            "--routing-id",
+            "abc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let error = |args: &[String]| live_control::cli(&dir.0, args).unwrap_err().to_string();
+        assert!(error(&args).contains("routing ID"));
+        args.pop();
+        assert!(error(&args).contains("missing value"));
+        args.extend([hex::encode(ROUTE), "--token".into(), "second".into()]);
+        assert!(error(&args).contains("duplicate"));
+        args[9] = "--unexpected".into();
+        assert!(error(&args).contains("unexpected"));
+    }
+
+    #[test]
+    fn account_revocation_denies_gates_once_and_ignores_malformed_ids() {
+        let dir = Dir::new();
+        let mut stale = dir.store();
+        let secret = dir.enroll(ID, DeviceCaps::DECIDE);
+        let mut store = dir.store();
+        let session = LiveSessionEngine::native("thread", Harness::Codex, io::sink()).unwrap();
+        let gate = store.request_clear_taint(&session, ID).unwrap();
+        assert_eq!(
+            store.gate_state(&gate.gate_id).unwrap(),
+            Some(GateState::Pending)
+        );
+        let mut ids = vec![
+            "".into(),
+            "ab".repeat(15),
+            "00".repeat(17),
+            "zz".repeat(16),
+            "é".repeat(16),
+            hex::encode([0; 16]),
+            format!(" {} ", hex::encode(ID)),
+        ];
+        assert_eq!(sync_account_revocations(&mut store, &ids).unwrap(), 0);
+        ids.extend([hex::encode_upper(ID), hex::encode(ID)]);
+        assert_eq!(sync_account_revocations(&mut store, &ids).unwrap(), 1);
+        assert_eq!(
+            store.gate_state(&gate.gate_id).unwrap(),
+            Some(GateState::Denied)
+        );
+        assert_eq!(sync_account_revocations(&mut stale, &ids).unwrap(), 0);
+        assert!(stale.devices()[0].revoked);
+        let (_, msg1) =
+            proto::NoiseInitiator::start(&secret, store.host_public_keys().1, &mut OsRng).unwrap();
+        assert!(store.respond(&msg1).is_err());
+    }
+
+    struct LocalVoice(std::thread::ThreadId);
+
+    impl Transcriber for LocalVoice {
+        fn engine(&self) -> &'static str {
+            "local-test"
+        }
+
+        fn transcribe(&self, audio: &TempAudioGuard) -> Result<String, VoiceError> {
+            assert_ne!(std::thread::current().id(), self.0);
+            assert_eq!(fs::read(audio.path())?, b"recording");
+            Ok(" review\nchanges ".into())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn voice_runs_off_worker_and_steers_only_authorized_native_sessions() {
+        let dir = Dir::new();
+        let path = dir.0.join("input");
+        let mut session =
+            LiveSessionEngine::native("thread", Harness::Codex, fs::File::create(&path).unwrap())
+                .unwrap();
+        session
+            .native_events(
+                r#"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t"}}}"#,
+            )
+            .unwrap();
+        let mut observed =
+            LiveSessionEngine::observe_transcript("observed", &path, Harness::Codex).unwrap();
+        let engine = Arc::new(LocalVoice(std::thread::current().id()));
+        for (target, caps) in [
+            (&mut session, DeviceCaps::VIEW),
+            (&mut observed, DeviceCaps::STEER),
+        ] {
+            let err = route_voice_audio_to_session(
+                target,
+                caps,
+                ID,
+                vec![],
+                "wav".into(),
+                engine.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<VoiceError>(),
+                Some(&VoiceError::Unauthorized)
+            );
+            assert!(target.taint().is_empty());
+        }
+        assert!(fs::read(&path).unwrap().is_empty());
+        let event = route_voice_audio_to_session(
+            &mut session,
+            DeviceCaps::STEER,
+            ID,
+            b"recording".to_vec(),
+            "wav".into(),
+            engine,
+        )
+        .await
+        .unwrap();
+        assert_eq!(event.session_id, "thread");
+        assert_eq!(event.transcript, "review changes");
+        assert!(event.local_only);
+        assert!(session.taint().contains(TaintFlags::UNTRUSTED_INPUT));
+        let sent: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(sent["id"], hex::encode(ID));
+        assert_eq!(sent["method"], "turn/steer");
+        assert_eq!(sent["params"]["expectedTurnId"], "t");
+        assert_eq!(sent["params"]["input"][0]["text"], event.transcript);
+    }
+
+    type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+    fn token(role: Role) -> String {
+        mint_routing_token(
+            SECRET,
+            &Claims {
+                role,
+                routing_id: ROUTE,
+                host_id: "host".into(),
+                device_id: hex::encode(ID),
+                org_id: "org".into(),
+                aud: "test".into(),
+                exp_unix_s: (now_ms() / 1000) as u64 + 60,
+            },
+        )
+        .unwrap()
+    }
+
+    async fn send(ws: &mut Client, message: RelayClientMsg) {
+        ws.send(Message::binary(message.encode().unwrap()))
+            .await
+            .unwrap();
+    }
+
+    fn header(session_epoch: u64, seq: u64) -> RelayHeader {
+        RelayHeader {
+            session_epoch,
+            routing_id: ROUTE,
+            seq,
+            flags: 0,
+        }
+    }
+
+    fn packet(epoch: u64, seq: u64, ciphertext: Vec<u8>) -> RelayClientMsg {
+        RelayClientMsg::Packet {
+            header: header(epoch, seq),
+            ciphertext,
+        }
+    }
+
+    async fn receive(ws: &mut Client) -> (RelayHeader, Vec<u8>) {
+        let data = ws.next().await.unwrap().unwrap().into_data();
+        let RelayClientMsg::Packet { header, ciphertext } = RelayClientMsg::decode(&data).unwrap()
+        else {
+            panic!("expected relay packet")
+        };
+        assert_eq!(header.routing_id, ROUTE);
+        (header, ciphertext)
+    }
+
+    fn encrypt(
+        session_id: &str,
+        epoch: u64,
+        seq: u64,
+        body: MessageBody,
+        transport: &mut proto::Transport,
+    ) -> Vec<u8> {
+        let env = Envelope {
+            session_id: session_id.into(),
+            session_epoch: epoch,
+            seq,
+            timestamp_ms: now_ms(),
+            body,
+        };
+        transport
+            .encrypt(&proto::encode_envelope(&env, PROFILE).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn replacement_requires_confirmation_and_revocation_stops_unsolicited_output() {
+        let dir = Dir::new();
+        let viewer = dir.enroll(ID, DeviceCaps::VIEW);
+        let writer = dir.enroll([2; 16], DeviceCaps::PTY_WRITE);
+        let mut host = Host {
+            bridge: LiveRelayBridge::new("ws://localhost", "test", ROUTE).unwrap(),
+            store: dir.store(),
+            session: LiveSessionEngine::run_wrapped_session(
+                &dir.0,
+                PtyConfig {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "read line".into()],
+                    ..PtyConfig::default()
+                },
+            )
+            .unwrap(),
+        };
+        let id = host.session.session_id().to_owned();
+        let epoch = host.session.session_epoch();
+        let key = host.store.host_public_keys().1;
+        let mut peers = Peers::default();
+        let start = |host: &mut Host, peers: &mut Peers, secret: &proto::StaticSecret| {
+            let (init, msg1) = proto::NoiseInitiator::start(secret, key, &mut OsRng).unwrap();
+            let response = host.packet(peers, header(0, 1), &msg1);
+            init.finish(&response[0]).unwrap()
+        };
+        let mut first = start(&mut host, &mut peers, &viewer);
+        assert!(peers.active.is_none());
+        let ping = encrypt(&id, epoch, 1, MessageBody::Ping, &mut first);
+        assert_eq!(host.packet(&mut peers, header(epoch, 2), &ping).len(), 1);
+        let mut second = start(&mut host, &mut peers, &writer);
+        let ping = encrypt(&id, epoch, 2, MessageBody::Ping, &mut first);
+        assert_eq!(host.packet(&mut peers, header(epoch, 3), &ping).len(), 1);
+        assert!(dir.store().revoke_device(ID).unwrap());
+        let peer = peers.active.as_mut().unwrap();
+        assert!(
+            host.session
+                .encrypted_patch(&mut host.store, peer)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(peer.is_closed());
+        let ping = encrypt(&id, epoch, 1, MessageBody::Ping, &mut second);
+        assert_eq!(host.packet(&mut peers, header(epoch, 2), &ping).len(), 1);
+        let resume = MessageBody::ResumeFrom {
+            session_epoch: epoch,
+            last_seq: 0,
+            display_profile: PROFILE,
+        };
+        let frame = encrypt(&id, epoch, 2, resume, &mut second);
+        assert!(host.packet(&mut peers, header(epoch, 3), &frame).is_empty());
+        assert!(
+            host.session
+                .encrypted_patch(&mut host.store, peers.active.as_mut().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_authenticates_again_answers_pings_and_stops() {
+        let dir = Dir::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let bridge = LiveRelayBridge::new(&url, "test", ROUTE).unwrap();
+        let session = LiveSessionEngine::native("thread", Harness::Codex, io::sink()).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(bridge.run(dir.store(), session, async {
+            let _ = stopped.await;
+        }));
+        timeout(IO_TIMEOUT, async {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let auth = ws.next().await.unwrap().unwrap().into_data();
+                assert_eq!(
+                    RelayClientMsg::decode(&auth).unwrap(),
+                    RelayClientMsg::Auth {
+                        token: "test".into()
+                    }
+                );
+                if attempt == 0 {
+                    continue; // Abruptly drop this connection.
+                }
+                ws.send(Message::binary(RelayClientMsg::Ping.encode().unwrap()))
+                    .await
+                    .unwrap();
+                let pong = ws.next().await.unwrap().unwrap().into_data();
+                assert_eq!(RelayClientMsg::decode(&pong).unwrap(), RelayClientMsg::Pong);
+                ws.send(Message::Ping(vec![7].into())).await.unwrap();
+                assert_eq!(
+                    ws.next().await.unwrap().unwrap(),
+                    Message::Pong(vec![7].into())
+                );
+            }
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_bridge_relays_encrypted_shell_input_and_dirty_rows() {
+        let dir = Dir::new();
+        let secret = dir.enroll(ID, DeviceCaps::VIEW | DeviceCaps::PTY_WRITE);
+        let store = dir.store();
+        let host_key = store.host_public_keys().1;
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        let holder = PtySession::spawn(
+            &dir.0,
+            &id,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "read line; echo LIVE_BRIDGE_${line}; read finish".into(),
+                ],
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        // Exercise the same attach path as remote-bridge, in a separate engine
+        // from the holder. The controller never accesses the PTY directly.
+        let session = LiveSessionEngine::bridge_session(&dir.0, &id).unwrap();
+        let epoch = session.session_epoch();
+        let mut cfg = RelayConfig::new(SECRET, "test");
+        cfg.bind = ([127, 0, 0, 1], 0).into();
+        cfg.health_addr = None;
+        let relay = RelayServer::bind(cfg).await.unwrap();
+        let url = format!("ws://{}/", relay.local_addr());
+        let server = tokio::spawn(relay.run());
+        let bridge = LiveRelayBridge::new(&url, &token(Role::Host), ROUTE).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let bridge_task = tokio::spawn(bridge.run(store, session, async {
+            let _ = stopped.await;
+        }));
+        timeout(IO_TIMEOUT, async {
+            let (mut ws, _) = connect_async(&url).await.unwrap();
+            send(
+                &mut ws,
+                RelayClientMsg::Auth {
+                    token: token(Role::Controller),
+                },
+            )
+            .await;
+            // The relay has no Auth ACK. Retry only msg1 until the host joins.
+            let (init, msg1) = proto::NoiseInitiator::start(&secret, host_key, &mut OsRng).unwrap();
+            let (header, msg2) = loop {
+                send(&mut ws, packet(0, 1, msg1.clone())).await;
+                if let Ok(reply) = timeout(Duration::from_millis(300), receive(&mut ws)).await {
+                    break reply;
+                }
+            };
+            assert_eq!(header.session_epoch, epoch);
+            let mut transport = init.finish(&msg2).unwrap();
+            let ping = encrypt(
+                &id,
+                header.session_epoch,
+                1,
+                MessageBody::Ping,
+                &mut transport,
+            );
+            send(&mut ws, packet(epoch, 2, ping)).await;
+            let mut seq = header.seq;
+            let mut rev = None;
+            let mut pong = false;
+            let mut ack = false;
+            loop {
+                let (header, frame) = receive(&mut ws).await;
+                assert_eq!(header.session_epoch, epoch);
+                assert!(header.seq > seq);
+                seq = header.seq;
+                let plain = transport.decrypt(&frame).unwrap();
+                let reply = proto::decode_envelope(&plain, PROFILE).unwrap().unwrap();
+                assert_eq!(reply.session_id, id);
+                assert_eq!(reply.session_epoch, epoch);
+                match reply.body {
+                    MessageBody::Pong => pong = true,
+                    MessageBody::Ack { seq: 2 } => ack = true,
+                    MessageBody::Event(proto::AgentEvent::Output(
+                        proto::OutputPayload::TerminalPatch(patch),
+                    )) => {
+                        patch.validate().unwrap();
+                        assert_eq!(patch.base_rev, rev);
+                        if rev.is_none() {
+                            assert!(pong);
+                            let input = MessageBody::Control(ControlCmd::PtyInput {
+                                command_id: [1; 16],
+                                data: b"OK\n".to_vec(),
+                            });
+                            send(
+                                &mut ws,
+                                packet(epoch, 3, encrypt(&id, epoch, 2, input, &mut transport)),
+                            )
+                            .await;
+                        } else if patch
+                            .dirty_rows
+                            .iter()
+                            .any(|row| row.text.contains("LIVE_BRIDGE_OK"))
+                        {
+                            assert!(ack);
+                            break;
+                        }
+                        rev = Some(patch.rev);
+                    }
+                    _ => panic!("unexpected response"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for LIVE_BRIDGE_OK");
+        stop.send(()).unwrap();
+        timeout(IO_TIMEOUT, bridge_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!holder.is_exited());
+        server.abort();
+    }
+}
