@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { autonomySwitch, diffView, qrPairCard, taintBanner, terminalGrid } from './design-system.js';
 import {
+  RELAY_ENVELOPE_BYTES,
+  RELAY_HEADER_BYTES,
+  RELAY_PROTOCOL_VERSION,
   applyTerminalPatch,
   buildDemoSessions,
   computeLocalFanOut,
   createEmptyTerminalState,
   createRemoteControlClient,
   createSigningKeyManager,
+  decodeRelayMsg,
+  encodeRelayMsg,
   formatDigestPrefix,
+  isValidRelayUrl,
   normalizeP256LowS,
   tierMeta,
   transitionDecisionGate,
 } from './remote-control-client.js';
 import {
+  remoteControlView,
   renderDecisionGateCard,
   renderSessionStrip,
   renderTerminalPanel,
@@ -85,6 +94,9 @@ class MockElement {
   }
   querySelectorAll() { return []; }
   querySelector() { return null; }
+  remove() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   get textContent(): string {
     return this._text + this.children.map(c => c.textContent).join('');
   }
@@ -374,5 +386,641 @@ describe('non-extractable WebCrypto fallback', () => {
     expect(tierMeta('NativeRpc')).toMatchObject({ canPtyWrite: false, canSteer: true, canDecide: true });
     expect(tierMeta('LivePty')).toMatchObject({ canPtyWrite: true, canSteer: false, canDecide: false });
     expect(tierMeta('ObservedHook')).toMatchObject({ canPtyWrite: false, canSteer: false, canDecide: false });
+  });
+});
+
+// --- Minimal Node/Bun Noise_IK_25519_ChaChaPoly_SHA256 responder for real WASM tests ---
+const NOISE_PROTOCOL_NAME = Buffer.from('Noise_IK_25519_ChaChaPoly_SHA256', 'ascii');
+const NOISE_PROLOGUE = Buffer.from('EDITH-NOISE-IK-v1', 'ascii');
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+
+function sha256(parts: Uint8Array[]): Buffer {
+  const h = createHash('sha256');
+  for (const p of parts) h.update(p);
+  return h.digest();
+}
+
+function hkdf2(salt: Uint8Array, ikm: Uint8Array): [Buffer, Buffer] {
+  const prk = createHmac('sha256', salt).update(ikm).digest();
+  const t1 = createHmac('sha256', prk).update(Buffer.from([1])).digest();
+  const t2 = createHmac('sha256', prk).update(Buffer.concat([t1, Buffer.from([2])])).digest();
+  return [t1, t2];
+}
+
+function x25519Keypair() {
+  const pair = generateKeyPairSync('x25519');
+  const privDer = pair.privateKey.export({ format: 'der', type: 'pkcs8' }) as Buffer;
+  const pubDer = pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+  return {
+    privRaw: privDer.subarray(privDer.length - 32),
+    pubRaw: pubDer.subarray(pubDer.length - 32),
+  };
+}
+
+function x25519Dh(privRaw: Uint8Array, pubRaw: Uint8Array): Buffer {
+  const privKey = createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, privRaw]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const pubKey = createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, pubRaw]),
+    format: 'der',
+    type: 'spki',
+  });
+  return diffieHellman({ privateKey: privKey, publicKey: pubKey });
+}
+
+function nonce12(counter: bigint): Buffer {
+  const buf = Buffer.alloc(12);
+  buf.writeBigUInt64LE(counter, 4);
+  return buf;
+}
+
+// --- Minimal RFC 8439 ChaCha20-Poly1305 (pure TS; Bun's node:crypto omits it) ---
+function rotl32(v: number, n: number): number {
+  return ((v << n) | (v >>> (32 - n))) >>> 0;
+}
+
+function qround(s: Uint32Array, a: number, b: number, c: number, d: number) {
+  s[a] = (s[a] + s[b]) >>> 0; s[d] = rotl32(s[d] ^ s[a], 16);
+  s[c] = (s[c] + s[d]) >>> 0; s[b] = rotl32(s[b] ^ s[c], 12);
+  s[a] = (s[a] + s[b]) >>> 0; s[d] = rotl32(s[d] ^ s[a], 8);
+  s[c] = (s[c] + s[d]) >>> 0; s[b] = rotl32(s[b] ^ s[c], 7);
+}
+
+function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array): Uint8Array {
+  const kv = new DataView(key.buffer, key.byteOffset, key.byteLength);
+  const nv = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  const init = new Uint32Array([
+    0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+    kv.getUint32(0, true), kv.getUint32(4, true), kv.getUint32(8, true), kv.getUint32(12, true),
+    kv.getUint32(16, true), kv.getUint32(20, true), kv.getUint32(24, true), kv.getUint32(28, true),
+    counter >>> 0, nv.getUint32(0, true), nv.getUint32(4, true), nv.getUint32(8, true),
+  ]);
+  const s = init.slice();
+  for (let i = 0; i < 10; i++) {
+    qround(s, 0, 4, 8, 12); qround(s, 1, 5, 9, 13); qround(s, 2, 6, 10, 14); qround(s, 3, 7, 11, 15);
+    qround(s, 0, 5, 10, 15); qround(s, 1, 6, 11, 12); qround(s, 2, 7, 8, 13); qround(s, 3, 4, 9, 14);
+  }
+  const out = new Uint8Array(64);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < 16; i++) ov.setUint32(i * 4, (s[i] + init[i]) >>> 0, true);
+  return out;
+}
+
+function chacha20Xor(key: Uint8Array, counter: number, nonce: Uint8Array, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(data.length);
+  for (let offset = 0, blk = 0; offset < data.length; offset += 64, blk++) {
+    const ks = chacha20Block(key, counter + blk, nonce);
+    const end = Math.min(64, data.length - offset);
+    for (let i = 0; i < end; i++) out[offset + i] = data[offset + i] ^ ks[i];
+  }
+  return out;
+}
+
+function readLeBigInt(bytes: Uint8Array): bigint {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+  return n;
+}
+
+function poly1305Tag(oneTimeKey: Uint8Array, msg: Uint8Array): Uint8Array {
+  const rBytes = oneTimeKey.slice(0, 16);
+  rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
+  rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
+  const r = readLeBigInt(rBytes);
+  const s = readLeBigInt(oneTimeKey.subarray(16, 32));
+  const p = (1n << 130n) - 5n;
+  let acc = 0n;
+  for (let offset = 0; offset < msg.length; offset += 16) {
+    const chunk = msg.subarray(offset, Math.min(offset + 16, msg.length));
+    const n = readLeBigInt(chunk) | (1n << BigInt(chunk.length * 8));
+    acc = ((acc + n) * r) % p;
+  }
+  acc = (acc + s) & ((1n << 128n) - 1n);
+  const tag = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    tag[i] = Number((acc >> BigInt(i * 8)) & 0xffn);
+  }
+  return tag;
+}
+
+function poly1305MacData(ad: Uint8Array, ct: Uint8Array): Uint8Array {
+  const pad16 = (len: number) => (len % 16 === 0 ? 0 : 16 - (len % 16));
+  const total = ad.length + pad16(ad.length) + ct.length + pad16(ct.length) + 16;
+  const mac = new Uint8Array(total);
+  mac.set(ad, 0);
+  const ctOff = ad.length + pad16(ad.length);
+  mac.set(ct, ctOff);
+  const dv = new DataView(mac.buffer);
+  dv.setBigUint64(total - 16, BigInt(ad.length), true);
+  dv.setBigUint64(total - 8, BigInt(ct.length), true);
+  return mac;
+}
+
+function aeadEncrypt(key: Uint8Array, counter: bigint, ad: Uint8Array, plaintext: Uint8Array): Buffer {
+  const nonce = nonce12(counter);
+  const otk = chacha20Block(key, 0, nonce).subarray(0, 32);
+  const ct = chacha20Xor(key, 1, nonce, plaintext);
+  const tag = poly1305Tag(otk, poly1305MacData(ad, ct));
+  return Buffer.concat([ct, tag]);
+}
+
+function aeadDecrypt(key: Uint8Array, counter: bigint, ad: Uint8Array, ciphertext: Uint8Array): Buffer {
+  const nonce = nonce12(counter);
+  const ct = ciphertext.subarray(0, ciphertext.length - 16);
+  const tag = ciphertext.subarray(ciphertext.length - 16);
+  const otk = chacha20Block(key, 0, nonce).subarray(0, 32);
+  const expected = poly1305Tag(otk, poly1305MacData(ad, ct));
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= tag[i] ^ expected[i];
+  if (diff !== 0) throw new Error('AEAD authentication failed');
+  return Buffer.from(chacha20Xor(key, 1, nonce, ct));
+}
+
+function createNoiseResponder(hostStatic: { privRaw: Buffer; pubRaw: Buffer }) {
+  let hash = NOISE_PROTOCOL_NAME;
+  let ck = NOISE_PROTOCOL_NAME;
+  let k = Buffer.alloc(32);
+  let sendKey: Buffer | null = null;
+  let recvKey: Buffer | null = null;
+  let nextSend = 0n;
+
+  const mixHash = (b: Uint8Array) => { hash = sha256([hash, b]); };
+  const mixDh = (priv: Uint8Array, pub: Uint8Array) => {
+    const [nextCk, nextK] = hkdf2(ck, x25519Dh(priv, pub));
+    ck = nextCk;
+    k = nextK;
+  };
+  const encryptAndHash = (pt: Uint8Array) => {
+    const out = aeadEncrypt(k, 0n, hash, pt);
+    mixHash(out);
+    return out;
+  };
+  const decryptAndHash = (ct: Uint8Array) => {
+    const pt = aeadDecrypt(k, 0n, hash, ct);
+    mixHash(ct);
+    return pt;
+  };
+
+  mixHash(NOISE_PROLOGUE);
+  mixHash(hostStatic.pubRaw);
+
+  return {
+    respond(msg1: Uint8Array) {
+      expect(msg1.byteLength).toBe(96);
+      const remoteE = msg1.subarray(0, 32);
+      mixHash(remoteE);
+      mixDh(hostStatic.privRaw, remoteE);
+      const remoteS = decryptAndHash(msg1.subarray(32, 80));
+      mixDh(hostStatic.privRaw, remoteS);
+      decryptAndHash(msg1.subarray(80));
+
+      const eph = x25519Keypair();
+      mixHash(eph.pubRaw);
+      mixDh(eph.privRaw, remoteE);
+      mixDh(eph.privRaw, remoteS);
+      const tag = encryptAndHash(new Uint8Array(0));
+      const msg2 = new Uint8Array(Buffer.concat([eph.pubRaw, tag]));
+
+      const [i2r, r2i] = hkdf2(ck, new Uint8Array(0));
+      recvKey = i2r;
+      sendKey = r2i;
+      return { msg2, peerStatic: new Uint8Array(remoteS) };
+    },
+    encrypt(pt: Uint8Array): Uint8Array {
+      const prefix = Buffer.alloc(8);
+      prefix.writeBigUInt64LE(nextSend, 0);
+      const body = aeadEncrypt(sendKey!, nextSend, new Uint8Array(0), pt);
+      nextSend += 1n;
+      return new Uint8Array(Buffer.concat([prefix, body]));
+    },
+    decrypt(frame: Uint8Array): Uint8Array {
+      const counter = Buffer.from(frame.buffer, frame.byteOffset, 8).readBigUInt64LE(0);
+      return new Uint8Array(aeadDecrypt(recvKey!, counter, new Uint8Array(0), frame.subarray(8)));
+    },
+  };
+}
+
+class FakeWebSocket {
+  binaryType = 'arraybuffer';
+  listeners: Record<string, Function[]> = {};
+  sent: Uint8Array[] = [];
+  closed = false;
+  constructor(public url: string) {}
+  addEventListener(type: string, fn: Function) {
+    (this.listeners[type] ||= []).push(fn);
+  }
+  send(data: Uint8Array) {
+    this.sent.push(new Uint8Array(data));
+  }
+  close() {
+    this.closed = true;
+    this.emit('close', {});
+  }
+  emit(type: string, event: Record<string, unknown>) {
+    for (const fn of this.listeners[type] || []) fn(event);
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+describe('edith-proto relay_wire binary codec', () => {
+  test('round-trips all 6 frame types byte-for-byte with BigInt u64 LE and rejects malformed frames', () => {
+    expect(RELAY_PROTOCOL_VERSION).toBe(1);
+    expect(RELAY_ENVELOPE_BYTES).toBe(8);
+    expect(RELAY_HEADER_BYTES).toBe(49);
+
+    const routingId = new Uint8Array(32).fill(0xab);
+    const messages = [
+      { type: 'Auth', token: 'pair-token-xyz' },
+      {
+        type: 'Packet',
+        header: {
+          routing_id: routingId,
+          session_epoch: 0x0102030405060708n,
+          seq: 0x1234n,
+          flags: 0xfe,
+        },
+        ciphertext: new Uint8Array(96).fill(0x55),
+      },
+      {
+        type: 'Resume',
+        routing_id: new Uint8Array(32).fill(1),
+        session_epoch: 9n,
+        after_seq: 0xffffffffffffffffn,
+      },
+      { type: 'Ping' },
+      { type: 'Pong' },
+      { type: 'Error', code: 404 },
+    ] as const;
+
+    messages.forEach((msg, idx) => {
+      const encoded = encodeRelayMsg(msg);
+      const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+      expect(view.getUint16(0, true)).toBe(1);
+      expect(view.getUint16(2, true)).toBe(idx + 1);
+      expect(view.getUint32(4, true)).toBe(encoded.byteLength - 8);
+
+      // Verify decoding from a sub-slice with non-zero byteOffset
+      const padded = new Uint8Array(encoded.byteLength + 7);
+      padded.set(encoded, 3);
+      const sub = padded.subarray(3, 3 + encoded.byteLength);
+      expect(decodeRelayMsg(sub)).toEqual(msg);
+
+      // Verify Packet header exact byte layout (matches relay_wire.rs header_has_a_fixed_layout)
+      if (msg.type === 'Packet') {
+        expect(Array.from(encoded.subarray(8 + 32, 8 + 49))).toEqual([
+          8, 7, 6, 5, 4, 3, 2, 1, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0xfe,
+        ]);
+      }
+
+      // Truncated and trailing bytes must throw
+      expect(() => decodeRelayMsg(encoded.subarray(0, encoded.byteLength - 1))).toThrow();
+      const extra = new Uint8Array(encoded.byteLength + 1);
+      extra.set(encoded);
+      expect(() => decodeRelayMsg(extra)).toThrow();
+    });
+
+    // Wrong version
+    expect(() => decodeRelayMsg(new Uint8Array([2, 0, 4, 0, 0, 0, 0, 0]))).toThrow();
+    // Unknown tag
+    expect(() => decodeRelayMsg(new Uint8Array([1, 0, 0xff, 0, 0, 0, 0, 0]))).toThrow();
+    // Invalid UTF-8 in Auth token
+    expect(() => decodeRelayMsg(new Uint8Array([1, 0, 1, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0xff]))).toThrow();
+    // Empty Auth token
+    expect(() => encodeRelayMsg({ type: 'Auth', token: '' })).toThrow();
+    // Empty Packet ciphertext
+    expect(() => encodeRelayMsg({
+      type: 'Packet',
+      header: { routing_id: routingId, session_epoch: 0n, seq: 1n, flags: 0 },
+      ciphertext: new Uint8Array(0),
+    })).toThrow();
+
+    // Relay URL policy checks
+    expect(isValidRelayUrl('wss://relay.engram.example/ws')).toBe(true);
+    expect(isValidRelayUrl('ws://127.0.0.1:8787/ws')).toBe(true);
+    expect(isValidRelayUrl('ws://localhost:8787/ws')).toBe(true);
+    expect(isValidRelayUrl('ws://relay.engram.example/ws')).toBe(false);
+    expect(isValidRelayUrl('wss://user:pass@relay.example/ws')).toBe(false);
+    expect(isValidRelayUrl('wss://relay.example/ws?token=leak')).toBe(false);
+  });
+});
+
+describe('real vendored WASM Noise IK transport and signed DecisionGate flow', () => {
+  test('completes pairing, Noise IK handshake, gate receipt with rawFrameHex, submits without optimistic approval, resolves on host GateResolved, and cleans up', async () => {
+    const wasmMod = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    const wasmBytes = readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url));
+    wasmMod.initSync({ module: wasmBytes });
+
+    const hostStatic = x25519Keypair();
+    const hostEdPub = new Uint8Array(32).fill(0x22);
+    const deviceId = '11223344556677889900aabbccddeeff';
+    const relayUrl = 'ws://127.0.0.1:9191/ws';
+    const hostXHex = bytesToHex(hostStatic.pubRaw);
+    const hostEdHex = bytesToHex(hostEdPub);
+
+    let capturedCompleteBody: Record<string, unknown> | null = null;
+    const client = createRemoteControlClient({
+      keyScope: 'test-live-s11',
+      wasmLoader: async () => wasmMod,
+      apiFetch: async (url: string, init?: RequestInit) => {
+        if (url === '/api/remote/pairing/complete') {
+          capturedCompleteBody = JSON.parse(String(init?.body || '{}'));
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              device: { id: deviceId, hostId: 'host-mac', label: 'Test browser', kind: 'browser' },
+              hostEd25519PubHex: hostEdHex,
+              hostX25519PubHex: hostXHex,
+              relayUrl,
+              lanUrl: null,
+            }),
+          };
+        }
+        if (url === '/api/remote/devices') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              devices: [{ id: deviceId, hostId: 'host-mac', label: 'Test browser', revokedAt: null }],
+            }),
+          };
+        }
+        if (url === '/api/remote/relay-token') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ token: 'relay-jwt-test', expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+          };
+        }
+        if (url === '/api/remote/devices/' + deviceId && init?.method === 'DELETE') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, relayRevoked: true, revocationScope: 'account_mirror', hostRevocationPending: false }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    // 1. Complete pairing
+    const pairRes = await client.completePairing({ pairingCode: 'PAIR-1234', label: 'Test browser' });
+    expect(pairRes.ok).toBe(true);
+    expect(capturedCompleteBody?.sigAlg).toBe('EcdsaP256');
+    expect(String(capturedCompleteBody?.verifyKeyHex || '')).toMatch(/^04[0-9a-f]{128}$/);
+    expect(String(capturedCompleteBody?.x25519PubHex || '')).toMatch(/^[0-9a-f]{64}$/);
+    expect(String(capturedCompleteBody?.routingId || '')).toMatch(/^[0-9a-f]{64}$/);
+    expect(pairRes.binding.relayUrl).toBe(relayUrl);
+
+    // 2. Connect live over fake WebSocket using real Noise IK responder
+    const responder = createNoiseResponder(hostStatic);
+    let socket!: FakeWebSocket;
+    const connectPromise = client.connectLive({
+      ...pairRes.binding,
+      webSocketFactory: (url: string) => {
+        socket = new FakeWebSocket(url);
+        return socket as unknown as WebSocket;
+      },
+    });
+
+    // Wait a tick for async token fetch + WS creation
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(socket).toBeDefined();
+    socket.emit('open', {});
+
+    // Verify Auth frame + msg1 Packet
+    expect(socket.sent.length).toBe(2);
+    const authFrame = decodeRelayMsg(socket.sent[0]);
+    expect(authFrame).toEqual({ type: 'Auth', token: 'relay-jwt-test' });
+    const msg1Frame = decodeRelayMsg(socket.sent[1]);
+    expect(msg1Frame.type).toBe('Packet');
+    if (msg1Frame.type !== 'Packet') throw new Error('expected Packet');
+    expect(msg1Frame.header.seq).toBe(1n);
+
+    const { msg2, peerStatic } = responder.respond(msg1Frame.ciphertext);
+    expect(bytesToHex(peerStatic)).toBe(capturedCompleteBody?.x25519PubHex);
+
+    // Deliver msg2 from relay to browser
+    const msg2Packet = encodeRelayMsg({
+      type: 'Packet',
+      header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: 0n, seq: 1n, flags: 0 },
+      ciphertext: msg2,
+    });
+    socket.emit('message', { data: msg2Packet.buffer.slice(msg2Packet.byteOffset, msg2Packet.byteOffset + msg2Packet.byteLength) });
+
+    const connRes = await connectPromise;
+    expect(connRes).toEqual({ ok: true, deviceId });
+    expect(client.getState().connectionState).toBe('connected');
+    expect(client.getState().demoMode).toBe(false);
+
+    // Browser sends encrypted Ping as first transport frame
+    expect(socket.sent.length).toBe(3);
+    const firstTransport = decodeRelayMsg(socket.sent[2]);
+    expect(firstTransport.type).toBe('Packet');
+    if (firstTransport.type !== 'Packet') throw new Error('expected Packet');
+    const pingPlain = responder.decrypt(firstTransport.ciphertext);
+    const pingEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(pingPlain), 'RichMobile'));
+    expect(pingEnv.body).toBe('Ping');
+
+    // 3. Host sends encrypted DecisionGate frame
+    const gateId = 'aabbccddeeff00112233445566778899';
+    const gateEnv = {
+      session_id: 'live-sess-1',
+      session_epoch: '1',
+      seq: '1',
+      timestamp_ms: String(Date.now()),
+      body: {
+        Event: {
+          DecisionGate: {
+            boot_epoch: '7',
+            gate_id: gateId,
+            operation_digest: Array.from(new Uint8Array(32).fill(0x9a)),
+            expires_at_ms: String(Date.now() + 120_000),
+            repo: 'edith/core',
+            kind: 'Exec',
+            summary: 'bun test',
+            taint: 'UNTRUSTED_FILE',
+          },
+        },
+      },
+    };
+    const gateHex = wasmMod.encode_envelope_hex(JSON.stringify(gateEnv), 'RichMobile');
+    const sendHostEnvelope = (hex: string) => {
+      const ct = responder.encrypt(hexToBytes(hex));
+      const pkt = encodeRelayMsg({
+        type: 'Packet',
+        header: { routing_id: hexToBytes(pairRes.binding.routingId), session_epoch: 0n, seq: 2n, flags: 0 },
+        ciphertext: ct,
+      });
+      socket.emit('message', { data: pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength) });
+    };
+    sendHostEnvelope(gateHex);
+
+    const sessionAfterGate = client.getState().sessions.find((s: any) => s.id === 'live-sess-1');
+    expect(sessionAfterGate).toBeDefined();
+    expect(sessionAfterGate.gates[0].rawFrameHex).toBe(gateHex);
+    expect(sessionAfterGate.gates[0].state).toBe('pending');
+
+    // 4. Controller signs & submits decision — MUST stay 'submitting' until host confirms!
+    const decideRes = await client.decideGate('live-sess-1', gateId, 'Approve');
+    expect(decideRes).toMatchObject({ ok: true, signed: true, pendingHostConfirmation: true, exampleOnly: false });
+    const gateSubmitting = client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0];
+    expect(gateSubmitting.state).toBe('submitting');
+    expect(gateSubmitting.signed).toBe(true);
+
+    // Host decrypts ControlCmd::Decide and checks signature metadata
+    const decidePacket = decodeRelayMsg(socket.sent[socket.sent.length - 1]);
+    expect(decidePacket.type).toBe('Packet');
+    if (decidePacket.type !== 'Packet') throw new Error('expected Packet');
+    const decideEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(responder.decrypt(decidePacket.ciphertext)), 'RichMobile'));
+    expect(decideEnv.body.Control.Decide.decision.gate_id).toBe(gateId);
+    expect(decideEnv.body.Control.Decide.decision.signature.alg).toBe('EcdsaP256');
+    expect(decideEnv.body.Control.Decide.decision.signature.bytes.length).toBe(64);
+
+    // 5. Host confirms with GateResolved -> only now transitions to 'approved'
+    const resolvedHex = wasmMod.encode_envelope_hex(JSON.stringify({
+      session_id: 'live-sess-1',
+      session_epoch: '1',
+      seq: '2',
+      timestamp_ms: String(Date.now()),
+      body: { Event: { GateResolved: { gate_id: gateId, decision: 'Approve' } } },
+    }), 'RichMobile');
+    sendHostEnvelope(resolvedHex);
+    expect(client.getState().sessions.find((s: any) => s.id === 'live-sess-1').gates[0].state).toBe('approved');
+
+    // 5b. Live PtyInput sends encrypted ControlCmd::PtyInput without mutating terminal.rev
+    const ptyStatusHex = wasmMod.encode_envelope_hex(JSON.stringify({
+      session_id: 'live-pty-1',
+      session_epoch: '1',
+      seq: '1',
+      timestamp_ms: String(Date.now()),
+      body: { Event: { Status: { tier: 'LivePty', status: 'Running' } } },
+    }), 'RichMobile');
+    sendHostEnvelope(ptyStatusHex);
+    const ptyPatchHex = wasmMod.encode_envelope_hex(JSON.stringify({
+      session_id: 'live-pty-1',
+      session_epoch: '1',
+      seq: '2',
+      timestamp_ms: String(Date.now()),
+      body: {
+        Event: {
+          Output: {
+            TerminalPatch: {
+              rev: '5',
+              base_rev: null,
+              cols: 40,
+              rows: 6,
+              cursor_row: 0,
+              cursor_col: 0,
+              dirty_rows: [{ row: 0, text: '$ ' }],
+            },
+          },
+        },
+      },
+    }), 'RichMobile');
+    sendHostEnvelope(ptyPatchHex);
+    const beforePty = client.getState().sessions.find((s: any) => s.id === 'live-pty-1');
+    expect(beforePty.terminal.rev).toBe(5);
+    const ptyRes = client.sendPtyInput('live-pty-1', 'ls\r');
+    expect(ptyRes).toEqual({ ok: true, exampleOnly: false });
+    const afterPty = client.getState().sessions.find((s: any) => s.id === 'live-pty-1');
+    expect(afterPty.terminal.rev).toBe(5);
+    const ptyPacket = decodeRelayMsg(socket.sent[socket.sent.length - 1]);
+    expect(ptyPacket.type).toBe('Packet');
+    if (ptyPacket.type !== 'Packet') throw new Error('expected Packet');
+    const ptyEnv = JSON.parse(wasmMod.decode_envelope_json(bytesToHex(responder.decrypt(ptyPacket.ciphertext)), 'RichMobile'));
+    expect(new TextDecoder().decode(new Uint8Array(ptyEnv.body.Control.PtyInput.data))).toBe('ls\r');
+
+    // 6. disconnectLive closes socket cleanly and updates state
+    client.disconnectLive();
+    expect(socket.closed).toBe(true);
+    expect(client.getState().connectionState).toBe('disconnected');
+
+    // 7. revokeDevice passes through relayRevoked: true
+    const revRes = await client.revokeDevice(deviceId);
+    expect(revRes.relayRevoked).toBe(true);
+
+    client.dispose();
+  });
+
+  test('pairing dialog renders Pair this browser form and Connect/Disconnect buttons with zero inline styles', async () => {
+    const bodyChildren: MockElement[] = [];
+    const origBody = (globalThis.document as any).body;
+    (globalThis.document as any).body = {
+      append: (el: MockElement) => { bodyChildren.push(el); },
+    };
+    try {
+      const boundId = '33'.repeat(16);
+      const mockClient = {
+        getState: () => ({
+          sessions: buildDemoSessions(),
+          activeSessionId: 'demo-claude-auth',
+          viewMode: 'cards',
+          autonomy: 'Guarded',
+          metrics: { maxParallelAgents: 3.5, meanNeglectMs: 28_000, meanInteractionMs: 11_000, attentionDemand: 0.28 },
+          devices: [{ id: boundId, label: 'Work browser', revokedAt: null }],
+          bindings: {
+            [boundId]: {
+              deviceId: boundId,
+              hostId: 'studio-mac',
+              hostEd25519PubHex: '22'.repeat(32),
+              hostX25519PubHex: '44'.repeat(32),
+              relayUrl: 'wss://relay.example.test/ws',
+              lanUrl: null,
+              routingId: '55'.repeat(32),
+              label: 'Work browser',
+            },
+          },
+          liveDeviceId: null,
+          pairingOffer: { pairingCode: 'PAIR-9999', hostEd25519PubHex: '22'.repeat(32), expiresAtMs: Date.now() + 60_000 },
+          connectionState: 'demo',
+          demoMode: true,
+          error: '',
+          signingStatus: 'ready',
+          pendingSnapshotSessions: [],
+        }),
+        getBinding: (id: string) => mockClient.getState().bindings[id as keyof ReturnType<typeof mockClient.getState>['bindings']] || null,
+        subscribe: () => () => {},
+        init: async () => {},
+        loadDevices: async () => {},
+        requestPairingOffer: async () => ({ ok: true }),
+        completePairing: async () => ({ ok: true }),
+        connectLive: async () => ({ ok: true }),
+        disconnectLive: () => {},
+        revokeDevice: async () => ({ ok: true, relayRevoked: true }),
+        dispose: () => {},
+      };
+
+      const view = remoteControlView({ client: mockClient });
+      const rootEl = view.element as unknown as MockElement;
+      const pairBtn = walk(rootEl).find(n => n.getAttribute('data-action') === 'pair-device')!;
+      expect(pairBtn).toBeDefined();
+      pairBtn.dispatch('click');
+
+      const dialog = bodyChildren.find(el => el.tag === 'dialog')!;
+      expect(dialog).toBeDefined();
+      const allNodes = walk(dialog);
+      for (const el of allNodes) {
+        expect(el.getAttribute('style')).toBeNull();
+      }
+      expect(allNodes.some(n => n.getAttribute('data-form') === 'complete-pairing')).toBe(true);
+      expect(allNodes.some(n => n.getAttribute('data-action') === 'connect-live' && n.textContent === 'Connect')).toBe(true);
+      view.dispose();
+    } finally {
+      (globalThis.document as any).body = origBody;
+    }
   });
 });

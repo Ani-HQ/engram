@@ -879,7 +879,7 @@ async function handleDemoRemote(req: Request, url: URL, workspaceId: number) {
     const device = devices.find(item => item.id === deletion[1]);
     if (!device) return json({ error: "Device not found" }, 404);
     device.revokedAt ??= new Date().toISOString();
-    return json({ ok: true, demo: true });
+    return json({ ok: true, revocationScope: "account_mirror", hostRevocationPending: true, relayRevoked: false, demo: true });
   }
   const body = await bodyObject(req);
   const now = Date.now();
@@ -894,6 +894,9 @@ async function handleDemoRemote(req: Request, url: URL, workspaceId: number) {
     const hash = createHash("sha256").update(string(body?.pairingCode)).digest("hex");
     const offer = demoRemoteOffers.get(hash);
     if (!offer || offer.workspaceId !== workspaceId || offer.expiresAt <= now) return json({ error: "Pairing code unavailable" }, 409);
+    if (body?.routingId !== undefined && (typeof body.routingId !== "string" || !/^[0-9a-f]{64}$/i.test(body.routingId))) {
+      return json({ error: "Invalid routingId" }, 400);
+    }
     demoRemoteOffers.delete(hash);
     const device = { workspaceId, id: randomBytes(16).toString("hex"), hostId: offer.hostId,
       label: string(body.label) || "Demo browser", kind: string(body.kind) || "browser", capsMask: 7,
