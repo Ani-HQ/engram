@@ -6,6 +6,7 @@ mod handoff;
 mod hub;
 mod keychain;
 pub mod live_control;
+pub mod live_relay;
 mod remote_control;
 mod store;
 mod usage;
@@ -79,8 +80,13 @@ fn print_usage() {
            engramd stdio                          Bridge stdin/stdout MCP JSON-RPC through engramd\n  \
            engramd status                         Print daemon, Keychain, cache, and WAL status\n  \
            engramd run -- <cmd> [args...]         Run a command in a local PTY holder\n  \
+           engramd run --detach -- <cmd> [args...]  Keep the PTY running after this terminal closes\n  \
            engramd attach <session-id>            Attach to a running PTY\n  \
            engramd pair [--label NAME]            Print a five-minute QR pairing invitation\n  \
+           engramd enroll --code <code> --device-json <json> --confirm\n    \
+             Confirm the device keys and permissions for a pairing invitation\n  \
+           engramd remote-bridge --relay <ws_url> --token <token> --routing-id <hex> --session <id>\n    \
+             Connect a running PTY to a ws:// or wss:// relay until Ctrl-C\n  \
            engramd remote-status                  Show host public keys and remote session counts\n  \
            engramd auth set --host URL --token T  Save single root credential in OS Keychain\n  \
            engramd auth status                    Show configured host & Keychain backend\n  \
@@ -129,7 +135,7 @@ fn main() {
     }
 
     let result: Result<(), String> = match args[0].as_str() {
-        "run" | "attach" | "pair" | "remote-status" => {
+        "run" | "__pty-holder" | "attach" | "pair" | "enroll" | "remote-bridge" | "remote-status" => {
             live_control::cli(&default_data_dir(), &args).map_err(|err| err.to_string())
         }
         "serve" => {
