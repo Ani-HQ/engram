@@ -104,6 +104,36 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        if let Ok(entries) = fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = path.symlink_metadata() {
+                    if meta.is_file() {
+                        if let Ok(mut f) = OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&path)
+                        {
+                            let zeros = [0u8; 8192];
+                            let mut left = meta.len().min((MAX_AUDIO_BYTES + 1) as u64) as usize;
+                            while left != 0 {
+                                let n = left.min(zeros.len());
+                                if f.write_all(&zeros[..n]).is_err() {
+                                    break;
+                                }
+                                left -= n;
+                            }
+                            let _ = f.sync_data();
+                        }
+                        let _ = fs::remove_file(&path);
+                    } else if meta.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -276,9 +306,13 @@ impl LocalBinaryTranscriber {
             let prefix = Path::new(prefix);
             for engine in ["whisper-cli", "whisper-cpp", "mlx_whisper"] {
                 let binary = prefix.join("bin").join(engine);
-                if !fs::metadata(&binary)
-                    .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
-                {
+                let euid = unsafe { libc::geteuid() };
+                if !fs::metadata(&binary).is_ok_and(|m| {
+                    m.is_file()
+                        && (m.uid() == 0 || m.uid() == euid)
+                        && m.mode() & 0o111 != 0
+                        && m.mode() & 0o022 == 0
+                }) {
                     continue;
                 }
                 let mlx = engine == "mlx_whisper";
@@ -303,6 +337,7 @@ impl LocalBinaryTranscriber {
             .current_dir(&audio.directory.0)
             .env_clear()
             .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+            .env("TMPDIR", &audio.directory.0)
             .env("PYTHONNOUSERSITE", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("HF_HUB_OFFLINE", "1")
@@ -375,12 +410,29 @@ impl Transcriber for LocalBinaryTranscriber {
     }
 
     fn transcribe(&self, audio: &TempAudioGuard) -> Result<String, VoiceError> {
-        let mut output = PrivateFile::create(
-            audio.directory.0.join("transcript.txt"),
-            MAX_TRANSCRIPT_BYTES + 1,
-        )?;
+        let out_path = audio.directory.0.join("transcript.txt");
+        // Keep an RAII guard on the pre-created file, AND re-open post-run with O_NOFOLLOW
+        // so atomic-rename writes by the engine are read accurately and zeroized on drop.
+        let mut initial = PrivateFile::create(out_path.clone(), MAX_TRANSCRIPT_BYTES + 1)?;
         run_bounded(self.command(audio), TRANSCRIPTION_TIMEOUT)?;
-        read_transcript(&mut output.file)
+        let post = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&out_path)
+            .map_err(|_| VoiceError::EmptyTranscript)?;
+        let meta = post.metadata().map_err(|_| VoiceError::Io)?;
+        if !meta.is_file() {
+            return Err(VoiceError::EngineFailed);
+        }
+        let mut guard = PrivateFile {
+            path: out_path,
+            file: post,
+            limit: (MAX_TRANSCRIPT_BYTES + 1) * 4,
+        };
+        let result = read_transcript(&mut guard.file);
+        drop(initial.file.flush());
+        result
     }
 }
 
@@ -389,9 +441,10 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<(), VoiceError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    // Limit the text file itself as well as the subsequent read. One byte of
-    // headroom distinguishes a valid full transcript from a truncated one.
-    let limit = (MAX_TRANSCRIPT_BYTES + 1) as libc::rlim_t;
+    // Generous disk-fill safety ceiling so Metal shader caches and decoded PCM
+    // intermediates are not killed with SIGXFSZ; read_transcript() enforces the
+    // exact 16 KiB transcript cap and returns VoiceError::TranscriptTooLong.
+    let limit = (64 * 1024 * 1024) as libc::rlim_t;
     let bounds = libc::rlimit {
         rlim_cur: limit,
         rlim_max: limit,
@@ -408,24 +461,26 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<(), VoiceError> {
     }
     let start = Instant::now();
     let mut child = cmd.spawn()?;
-    let error = loop {
+    let outcome = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err(VoiceError::EngineFailed),
-            Err(_) => break VoiceError::Io,
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_)) => break Err(VoiceError::EngineFailed),
+            Err(_) => break Err(VoiceError::Io),
             Ok(None) => {}
         }
         if start.elapsed() >= timeout {
-            break VoiceError::Timeout;
+            break Err(VoiceError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // SAFETY: process_group(0) makes the unreaped child its group leader.
-    // Kill its decoder helpers too, then reap our exact child.
+    // SAFETY: process_group(0) makes the child its group leader. Always clean up
+    // lingering decoder grandchildren on every exit path, then reap if needed.
     unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-    let _ = child.kill();
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
     let _ = child.wait();
-    Err(error)
+    outcome
 }
 
 fn read_transcript(file: &mut File) -> Result<String, VoiceError> {

@@ -182,8 +182,9 @@ fn main() {
     if let Some(url) = &args.connect {
         let has_token = args.token.as_deref().is_some_and(|t| !t.is_empty());
         eprintln!(
-            "note: live relay transport ({url}, token_provided={has_token}) is not enabled in the zero-dep simulator binary; rendering local preview."
+            "error: live relay transport ({url}, token_provided={has_token}) is not supported in this offline preview simulator binary."
         );
+        std::process::exit(2);
     }
 
     let mut state = build_state();

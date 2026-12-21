@@ -207,7 +207,11 @@ pub unsafe extern "C" fn edith_compute_operation_digest(
 ) -> i32 {
     status(|| {
         let out = checked(out_digest32.cast::<[u8; 32]>())?;
-        let op = unsafe { json(op_json, op_json_len)? };
+        let op: proto::OperationSpec = unsafe { json(op_json, op_json_len)? };
+        let mut seen = std::collections::HashSet::with_capacity(op.env_delta.len());
+        if op.env_delta.iter().any(|(k, _)| !seen.insert(k.as_str())) {
+            return Err(EDITH_ERR_PROTO);
+        }
         unsafe { out.write(proto::compute_operation_digest(&op)) };
         Ok(())
     })

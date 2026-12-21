@@ -276,13 +276,27 @@ pub fn render_fleet_home(
         }
     }
 
-    draw_soft_keys(fb, "Select", "Back", "Lock");
+    draw_soft_keys(fb, "Select", "Quotas", "Lock");
+}
+
+/// Returns `true` only when `edith_proto::project_gate_for_epaper` permits
+/// on-device approval AND every character in the rendered summary can be drawn
+/// faithfully with the built-in printable ASCII `0x20..=0x7E` font (preventing
+/// invisible blanks or homoglyph boxes from being approved on-device).
+pub fn allow_handheld_approve(gate: &DecisionGate) -> bool {
+    let view = project_gate_for_epaper(gate);
+    if !view.allow_device_approve {
+        return false;
+    }
+    let rendered = ascii_display_text(&view.summary);
+    !rendered.trim().is_empty() && rendered.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 /// Renders the Permission Gate confirmation screen using
-/// [`edith_proto::project_gate_for_epaper`].
+/// [`edith_proto::project_gate_for_epaper`] and [`allow_handheld_approve`].
 pub fn render_permission_gate(fb: &mut Framebuffer, status: &StatusBar, gate: &DecisionGate) {
     let view = project_gate_for_epaper(gate);
+    let can_approve = allow_handheld_approve(gate);
     draw_status_bar(fb, status);
 
     let mut y = 17i32;
@@ -306,8 +320,8 @@ pub fn render_permission_gate(fb: &mut Framebuffer, status: &StatusBar, gate: &D
     }
 
     let max_lines = if !view.taint.is_empty() {
-        if view.allow_device_approve { 4 } else { 3 }
-    } else if view.allow_device_approve {
+        if can_approve { 4 } else { 3 }
+    } else if can_approve {
         5
     } else {
         4
@@ -322,10 +336,10 @@ pub fn render_permission_gate(fb: &mut Framebuffer, status: &StatusBar, gate: &D
     // Show SHA-256 operation digest prefix so the user can cross-check on host/phone.
     let digest_hex = hex::encode(&gate.operation_digest[..8]);
     let digest_line = format!("sha256:{digest_hex}...");
-    let digest_y = if view.allow_device_approve { 98 } else { 83 };
+    let digest_y = if can_approve { 98 } else { 83 };
     draw_text_clipped(fb, MARGIN_X, digest_y, CONTENT_W, &digest_line, true);
 
-    if view.allow_device_approve {
+    if can_approve {
         draw_soft_keys(fb, "Approve", "Deny", "Lock");
     } else {
         fb.fill_rect(MARGIN_X, 95, CONTENT_W as i32, 14, true);

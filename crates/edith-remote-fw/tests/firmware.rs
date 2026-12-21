@@ -219,21 +219,37 @@ fn permission_gate_and_signer_block_truncated_tainted_and_spoofed_gates() {
         Err(SignerError::DeviceApprovalBlocked)
     );
 
-    // 5. Controller refuses to emit RequestApprove on blocked gate and renders banner.
+    // 5. Controller refuses to emit RequestApprove on blocked gate and matches soft-key labels:
+    //    Primary ("Deny") -> RequestDeny, Secondary ("Back") -> FleetHome (ControllerAction::None).
     let mut ctrl = make_controller();
+    let mut fb_ctrl = Framebuffer::new();
     ctrl.present_gate(truncated.clone());
     assert_eq!(ctrl.haptics.tactons.last(), Some(&Tacton::WarningTaint));
+    // Must ignore buttons before render() commits the gate to e-paper.
+    assert_eq!(ctrl.handle_button(Button::Primary), ControllerAction::None);
+    ctrl.render(&mut fb_ctrl);
     assert_eq!(
         ctrl.handle_button(Button::Primary),
-        ControllerAction::ApprovalBlocked {
-            gate_id: truncated.gate_id.clone()
-        }
-    );
-    assert_eq!(
-        ctrl.handle_button(Button::Secondary),
         ControllerAction::RequestDeny {
             gate_id: truncated.gate_id.clone()
         }
+    );
+    assert_eq!(ctrl.handle_button(Button::Secondary), ControllerAction::None);
+    assert_eq!(ctrl.screen, Screen::FleetHome);
+
+    // Non-ASCII invisible/homoglyph gate summary must also be blocked on handheld.
+    let mut non_ascii = good.clone();
+    non_ascii.summary = "rm -rf ./\u{2800}\u{3164}".into();
+    assert_eq!(
+        sign_gate_decision(&ctx, &non_ascii, GateDecision::Approve, device_id, nonce, &mut signer),
+        Err(SignerError::DeviceApprovalBlocked)
+    );
+
+    // Context boot_epoch mismatch must fail closed.
+    let bad_ctx = GateContext { boot_epoch: ctx.boot_epoch + 1, ..ctx };
+    assert_eq!(
+        sign_gate_decision(&bad_ctx, &good, GateDecision::Approve, device_id, nonce, &mut signer),
+        Err(SignerError::ContextMismatch)
     );
 
     // Rendered blocked gate differs visibly from clean gate (has APPROVE ON PHONE bar).
@@ -255,7 +271,9 @@ fn pocket_lock_blocks_accidental_approvals_and_restores_screen() {
     let op = sample_op();
     let gate = clean_gate(&op);
     let mut ctrl = make_controller();
+    let mut fb_lock = Framebuffer::new();
     ctrl.present_gate(gate.clone());
+    ctrl.render(&mut fb_lock);
     assert_eq!(ctrl.screen, Screen::PermissionGate);
 
     assert_eq!(ctrl.handle_button(Button::HoldLock), ControllerAction::Locked);

@@ -7,8 +7,10 @@ use alloc::{vec, vec::Vec};
 use core::fmt;
 use edith_proto::{BLE_HEADER_BYTES, HEADER_BYTES, MAX_EPAPER_FRAME_BYTES, ble_payload_limit};
 
-/// Maximum assembled message size accepted over BLE (full e-paper frame + header).
-pub const MAX_BLE_MESSAGE_BYTES: usize = MAX_EPAPER_FRAME_BYTES + HEADER_BYTES;
+/// Noise transport framing overhead (8-byte counter + 16-byte Poly1305 tag).
+pub const NOISE_FRAME_OVERHEAD_BYTES: usize = 24;
+/// Maximum assembled message size accepted over BLE (full encrypted e-paper frame + header + Noise overhead).
+pub const MAX_BLE_MESSAGE_BYTES: usize = MAX_EPAPER_FRAME_BYTES + HEADER_BYTES + NOISE_FRAME_OVERHEAD_BYTES;
 /// Maximum chunks permitted for a single message (covers `MAX_BLE_MESSAGE_BYTES` at MTU 23).
 pub const MAX_BLE_CHUNKS: usize = 512;
 /// Maximum simultaneous in-flight reassembly buffers on the handheld.
@@ -214,15 +216,18 @@ impl BleReassembler {
             return Ok(None);
         }
 
-        if self.pending.len() >= MAX_CONCURRENT_ASSEMBLIES {
-            return Err(BleError::BufferFull);
-        }
-
+        // Single-fragment messages need no assembly slot; handle them before
+        // checking concurrent multi-fragment capacity so incomplete floods
+        // cannot block single-PDU traffic (e.g. Noise handshakes or gate decisions).
         if total == 1 {
             if payload.len() > MAX_BLE_MESSAGE_BYTES {
                 return Err(BleError::MessageTooLarge);
             }
             return Ok(Some(payload.to_vec()));
+        }
+
+        if self.pending.len() >= MAX_CONCURRENT_ASSEMBLIES {
+            return Err(BleError::BufferFull);
         }
 
         let mut entry = PendingMessage::new(msg_id, total, now_ms);

@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use edith_proto::{
     DecisionGate, GateContext, GateDecision, GateError, SignatureAlgorithm, SignatureBytes,
-    SignedGateDecision, canonical_gate_signing_bytes, normalize_p256_signature,
-    project_gate_for_epaper, sign_p256,
+    SignedGateDecision, canonical_gate_signing_bytes, normalize_p256_signature, sign_p256,
 };
+use crate::screens::allow_handheld_approve;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
 /// Errors produced when signing a gate decision on the handheld.
@@ -21,6 +21,8 @@ pub enum SignerError {
     DeviceApprovalBlocked,
     /// Gate identifier is not valid 32-character ASCII hex.
     InvalidGateId,
+    /// Signing context boot epoch does not match the gate's boot epoch.
+    ContextMismatch,
     /// Underlying protocol signature validation failed.
     Protocol(GateError),
 }
@@ -32,6 +34,7 @@ impl fmt::Display for SignerError {
             Self::SigningFailed => "signer failed to produce signature",
             Self::DeviceApprovalBlocked => "gate cannot be approved on handheld display",
             Self::InvalidGateId => "invalid gate identifier",
+            Self::ContextMismatch => "gate boot epoch does not match signing context",
             Self::Protocol(_) => "signature normalization failed",
         })
     }
@@ -117,8 +120,10 @@ pub fn sign_gate_decision(
     if !is_valid_gate_id(&gate.gate_id) {
         return Err(SignerError::InvalidGateId);
     }
-    if matches!(decision, GateDecision::Approve) && !project_gate_for_epaper(gate).allow_device_approve
-    {
+    if ctx.boot_epoch != gate.boot_epoch {
+        return Err(SignerError::ContextMismatch);
+    }
+    if matches!(decision, GateDecision::Approve) && !allow_handheld_approve(gate) {
         return Err(SignerError::DeviceApprovalBlocked);
     }
 

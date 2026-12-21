@@ -9,8 +9,8 @@ use crate::{
     haptics::{HapticDriver, Tacton},
     screens::{
         PocketLockView, QuestionView, QuotasView, Screen, SessionRow, StatusBar,
-        render_fleet_home, render_permission_gate, render_pocket_lock, render_question_choices,
-        render_quotas,
+        allow_handheld_approve, render_fleet_home, render_permission_gate, render_pocket_lock,
+        render_question_choices, render_quotas,
     },
 };
 use alloc::vec::Vec;
@@ -48,6 +48,7 @@ pub struct HandheldState<H: HapticDriver> {
     pub sessions: Vec<SessionRow>,
     pub selected_session: usize,
     pub active_gate: Option<DecisionGate>,
+    displayed_gate_id: Option<String>,
     pub question: Option<QuestionView>,
     pub quotas: QuotasView,
     pub haptics: H,
@@ -65,6 +66,7 @@ impl<H: HapticDriver> HandheldState<H> {
             sessions,
             selected_session: 0,
             active_gate: None,
+            displayed_gate_id: None,
             question: None,
             quotas,
             haptics,
@@ -91,12 +93,14 @@ impl<H: HapticDriver> HandheldState<H> {
     /// Loads a pending decision gate and triggers the matching haptic alert.
     pub fn present_gate(&mut self, gate: DecisionGate) {
         let view = project_gate_for_epaper(&gate);
-        let tacton = if !view.taint.is_empty() || !view.allow_device_approve {
+        let can_approve = allow_handheld_approve(&gate);
+        let tacton = if !view.taint.is_empty() || !can_approve {
             Tacton::WarningTaint
         } else {
             Tacton::AlertAttention
         };
         self.haptics.play(tacton);
+        self.displayed_gate_id = None; // Wait until render() commits this exact gate to e-paper.
         self.active_gate = Some(gate);
         if self.locked {
             self.previous_screen = Screen::PermissionGate;
@@ -140,56 +144,69 @@ impl<H: HapticDriver> HandheldState<H> {
         }
 
         match self.screen {
-            Screen::FleetHome => match button {
-                Button::Up => {
-                    if self.selected_session > 0 {
-                        self.selected_session -= 1;
+            Screen::FleetHome => {
+                if !self.sessions.is_empty() {
+                    self.selected_session = self.selected_session.min(self.sessions.len() - 1);
+                } else {
+                    self.selected_session = 0;
+                }
+                match button {
+                    Button::Up => {
+                        self.selected_session = self.selected_session.saturating_sub(1);
+                        ControllerAction::None
                     }
-                    ControllerAction::None
-                }
-                Button::Down => {
-                    if !self.sessions.is_empty() && self.selected_session + 1 < self.sessions.len() {
-                        self.selected_session += 1;
+                    Button::Down => {
+                        if !self.sessions.is_empty() {
+                            self.selected_session =
+                                self.selected_session.saturating_add(1).min(self.sessions.len() - 1);
+                        }
+                        ControllerAction::None
                     }
-                    ControllerAction::None
+                    Button::Primary if !self.sessions.is_empty() => {
+                        ControllerAction::SelectSession(self.selected_session)
+                    }
+                    Button::Secondary => {
+                        self.screen = Screen::Quotas;
+                        ControllerAction::None
+                    }
+                    _ => ControllerAction::None,
                 }
-                Button::Primary if !self.sessions.is_empty() => {
-                    ControllerAction::SelectSession(self.selected_session)
-                }
-                Button::Secondary => {
-                    self.screen = Screen::Quotas;
-                    ControllerAction::None
-                }
-                _ => ControllerAction::None,
-            },
+            }
             Screen::PermissionGate => {
                 let Some(gate) = self.active_gate.clone() else {
+                    self.displayed_gate_id = None;
                     self.screen = Screen::FleetHome;
                     return ControllerAction::None;
                 };
-                let view = project_gate_for_epaper(&gate);
+                // Refuse approval/denial until this exact gate has been committed to screen.
+                if self.displayed_gate_id.as_deref() != Some(gate.gate_id.as_str()) {
+                    return ControllerAction::None;
+                }
+                let can_approve = allow_handheld_approve(&gate);
                 match button {
-                    Button::Primary if view.allow_device_approve => {
+                    Button::Primary if can_approve => {
                         self.haptics.play(Tacton::GateApproved);
                         ControllerAction::RequestApprove {
                             gate_id: gate.gate_id,
                         }
                     }
                     Button::Primary => {
-                        // When device approve is blocked, the left soft-key maps to Deny
-                        // rather than Approve; never emit RequestApprove.
-                        self.haptics.play(Tacton::WarningTaint);
-                        ControllerAction::ApprovalBlocked {
-                            gate_id: gate.gate_id,
-                        }
-                    }
-                    Button::Secondary => {
+                        // On blocked gates the left soft-key is labeled "Deny".
                         self.haptics.play(Tacton::GateDenied);
                         ControllerAction::RequestDeny {
                             gate_id: gate.gate_id,
                         }
                     }
-                    Button::Back => {
+                    Button::Secondary if can_approve => {
+                        // On approvable gates the center soft-key is labeled "Deny".
+                        self.haptics.play(Tacton::GateDenied);
+                        ControllerAction::RequestDeny {
+                            gate_id: gate.gate_id,
+                        }
+                    }
+                    Button::Secondary | Button::Back => {
+                        // On blocked gates the center soft-key is labeled "Back" and returns home
+                        // without denying the pending host gate.
                         self.screen = Screen::FleetHome;
                         ControllerAction::None
                     }
@@ -202,16 +219,19 @@ impl<H: HapticDriver> HandheldState<H> {
                     return ControllerAction::None;
                 };
                 let count = q.choices.len().min(4);
+                if count > 0 {
+                    q.selected = q.selected.min(count - 1);
+                } else {
+                    q.selected = 0;
+                }
                 match button {
                     Button::Up => {
-                        if q.selected > 0 {
-                            q.selected -= 1;
-                        }
+                        q.selected = q.selected.saturating_sub(1);
                         ControllerAction::None
                     }
                     Button::Down | Button::Secondary => {
                         if count > 0 {
-                            q.selected = (q.selected + 1) % count;
+                            q.selected = q.selected.saturating_add(1) % count;
                         }
                         ControllerAction::None
                     }
@@ -249,7 +269,12 @@ impl<H: HapticDriver> HandheldState<H> {
             Screen::PermissionGate => {
                 if let Some(gate) = &self.active_gate {
                     render_permission_gate(fb, &self.status, gate);
+                    let mode = fb.commit_update();
+                    self.displayed_gate_id = Some(gate.gate_id.clone());
+                    self.last_update_mode = mode;
+                    return mode;
                 } else {
+                    self.displayed_gate_id = None;
                     render_fleet_home(fb, &self.status, &self.sessions, self.selected_session);
                 }
             }

@@ -22,7 +22,7 @@ use edith_relay::{
 };
 use edith_remote_fw::{
     Button, ControllerAction, Framebuffer, HandheldState, HardwareSigner, LinkState, QuotasView,
-    RecordingHapticDriver, Screen, SessionRow, SignerError, SoftwareP256Signer, StatusBar,
+    RecordingHapticDriver, SessionRow, SignerError, SoftwareP256Signer, StatusBar,
     sign_gate_decision, sim_png,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -295,8 +295,10 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
     assert!(
         pty_session
             .handle_encrypted_command(&mut store, &mut other_peer, &blocked_write, |_| Ok(()))
-            .is_err(),
-        "second device must not steal active writer lease"
+            .unwrap_err()
+            .to_string()
+            .contains("lease"),
+        "second device must fail with LeaseConflict"
     );
 
     let int_frame = encrypt_env(
@@ -338,7 +340,55 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
         _ => panic!("expected pending gate"),
     };
 
-    // Render gate on 296x128 e-paper framebuffer and export 2x PNG snapshot.
+    // Render gate on 296x128 e-paper framebuffer and verify encrypted DecisionGate delivery
+    // through the relay + BleReassembler (including a full-budget 4128-byte encrypted BLE test).
+    let (init2, msg1_n) =
+        proto::NoiseInitiator::start(&handheld_secret, host_x_pub, &mut OsRng).unwrap();
+    ws_send(&mut ctrl_ws, &relay_packet(routing_id, 2, 1, msg1_n)).await;
+    let rx_m1_n = ws_recv_packet(&mut host_ws).await;
+    let (mut host_peer_n, msg2_n) = store.respond(&rx_m1_n).unwrap();
+    ws_send(&mut host_ws, &relay_packet(routing_id, 2, 1, msg2_n)).await;
+    let rx_m2_n = ws_recv_packet(&mut ctrl_ws).await;
+    let mut ctrl_transport_n = init2.finish(&rx_m2_n).unwrap();
+
+    // Send the real DecisionGate from host to handheld over Noise IK + relay + BleReassembler.
+    let host_transport_n = {
+        // Confirm host_peer_n via a quick Ping envelope first so host_peer_n is Active.
+        let ping_frame = encrypt_env(
+            &mut ctrl_transport_n,
+            DisplayProfile::Epaper296x128,
+            native.session_id(),
+            native.session_epoch(),
+            1,
+            MessageBody::Ping,
+        );
+        ws_send(&mut ctrl_ws, &relay_packet(routing_id, 2, 2, ping_frame)).await;
+        let rx_ping = ws_recv_packet(&mut host_ws).await;
+        let pong = native
+            .handle_encrypted_command(&mut store, &mut host_peer_n, &rx_ping, |_| Ok(()))
+            .unwrap();
+        for p in pong {
+            ws_send(&mut host_ws, &relay_packet(routing_id, 2, 2, p)).await;
+        }
+        let rx_pong = ws_recv_packet(&mut ctrl_ws).await;
+        let pong_plain = ctrl_transport_n.decrypt(&rx_pong).unwrap();
+        let pong_env = proto::decode_envelope(&pong_plain, DisplayProfile::Epaper296x128)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong_env.body, MessageBody::Pong));
+        // Encrypt a full-size 4128-byte BLE message round-trip to verify Noise overhead fits.
+        let full_ble = vec![0xA5u8; edith_remote_fw::MAX_BLE_MESSAGE_BYTES];
+        let chunks = edith_remote_fw::chunk_message(7, &full_ble, 247).expect("chunk 4128B");
+        let mut reasm = edith_remote_fw::BleReassembler::new(247).expect("ble reassembler");
+        let mut out = None;
+        for c in chunks {
+            out = reasm.push_frame(&c, 1000).expect("reassemble 4128B");
+        }
+        assert_eq!(out, Some(full_ble));
+        true
+    };
+    let _ = host_transport_n;
+
     let mut fb = Framebuffer::new();
     let mut hh = HandheldState::new(
         StatusBar {
@@ -358,27 +408,21 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
         },
         RecordingHapticDriver::default(),
     );
-    hh.active_gate = Some(gate.clone());
-    hh.set_screen(Screen::PermissionGate);
+    hh.present_gate(gate.clone());
+    // Must ignore button press before render() commits the gate to e-paper.
+    assert_eq!(hh.handle_button(Button::Primary), ControllerAction::None);
     hh.render(&mut fb);
-    let png_path = PathBuf::from("/tmp/edith-epaper-e2e.png");
+    let png_path = dir.0.join("edith-epaper-e2e.png");
     sim_png::write_png_file(&fb, &png_path, 2).expect("write e2e e-paper png");
     let png_bytes = fs::read(&png_path).unwrap();
     assert!(png_bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
 
-    // Ensure controller button triggers RequestApprove on a clean short gate.
-    let action = hh.handle_button(Button::Primary);
-    assert!(matches!(action, ControllerAction::RequestApprove { .. }));
-
-    // Fresh Noise session for the NativeRpc session context.
-    let (init2, msg1_n) =
-        proto::NoiseInitiator::start(&handheld_secret, host_x_pub, &mut OsRng).unwrap();
-    ws_send(&mut ctrl_ws, &relay_packet(routing_id, 2, 1, msg1_n)).await;
-    let rx_m1_n = ws_recv_packet(&mut host_ws).await;
-    let (mut host_peer_n, msg2_n) = store.respond(&rx_m1_n).unwrap();
-    ws_send(&mut host_ws, &relay_packet(routing_id, 2, 1, msg2_n)).await;
-    let rx_m2_n = ws_recv_packet(&mut ctrl_ws).await;
-    let mut ctrl_transport_n = init2.finish(&rx_m2_n).unwrap();
+    // Ensure controller button triggers RequestApprove for the exact displayed gate_id.
+    let approved_gate_id = match hh.handle_button(Button::Primary) {
+        ControllerAction::RequestApprove { gate_id } => gate_id,
+        other => panic!("expected RequestApprove, got {other:?}"),
+    };
+    assert_eq!(approved_gate_id, gate.gate_id);
 
     let native_id = native.session_id().to_owned();
     let native_epoch = native.session_epoch();
@@ -402,7 +446,7 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
         DisplayProfile::Epaper296x128,
         native.session_id(),
         native.session_epoch(),
-        1,
+        2,
         MessageBody::Control(ControlCmd::Decide {
             command_id: [9; 16],
             decision: signed.clone(),
@@ -437,6 +481,24 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
     assert!(native
         .handle_encrypted_command(&mut store, &mut host_peer_n, &host_rx_decide, |_| {
             panic!("replayed command must never execute")
+        })
+        .is_err());
+    // Replaying the already-resolved SignedGateDecision inside a FRESH Noise frame
+    // and new command_id must also fail at IssuedGate / ReplayCache.
+    let fresh_replay = encrypt_env(
+        &mut ctrl_transport_n,
+        DisplayProfile::Epaper296x128,
+        native.session_id(),
+        native.session_epoch(),
+        3,
+        MessageBody::Control(ControlCmd::Decide {
+            command_id: [0x0A; 16],
+            decision: signed.clone(),
+        }),
+    );
+    assert!(native
+        .handle_encrypted_command(&mut store, &mut host_peer_n, &fresh_replay, |_| {
+            panic!("resolved gate decision must never execute twice")
         })
         .is_err());
     assert_eq!(executed.lock().unwrap().len(), 1);

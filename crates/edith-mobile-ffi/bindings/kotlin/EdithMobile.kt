@@ -19,6 +19,16 @@ internal class EdithSizeT(value: Long = 0) : IntegerType(Native.SIZE_T_SIZE, val
     override fun toShort() = toLong().toShort()
 }
 
+internal class EdithUInt16(value: Int = 0) : IntegerType(2, value.toLong(), true) {
+    override fun toByte() = toLong().toByte()
+    override fun toShort() = toLong().toShort()
+}
+
+internal class EdithUInt8(value: Int = 0) : IntegerType(1, value.toLong(), true) {
+    override fun toByte() = toLong().toByte()
+    override fun toShort() = toLong().toShort()
+}
+
 @Structure.FieldOrder("ptr", "len", "cap")
 internal class EdithBytes : Structure(), Structure.ByValue {
     @JvmField var ptr: Pointer? = null
@@ -27,10 +37,11 @@ internal class EdithBytes : Structure(), Structure.ByValue {
 }
 
 // EdithBytes outputs use a pointer to the structure. Only free takes it by value.
-private interface EdithApi : Library {
+// Marked internal (JVM public) so JNA Proxy works under JPMS / isolated Android classloaders.
+internal interface EdithApi : Library {
     fun edith_abi_version(): Int
     fun edith_error_message(code: Int): Pointer
-    fun edith_ble_payload_limit(attMtu: Short): EdithSizeT
+    fun edith_ble_payload_limit(attMtu: EdithUInt16): EdithSizeT
     fun edith_compute_fan_out(
         neglect: Double, interaction: Double, fanOut: DoubleByReference, demand: DoubleByReference
     ): Int
@@ -52,8 +63,8 @@ private interface EdithApi : Library {
     fun edith_transport_encrypt(transport: Pointer, input: ByteArray, len: EdithSizeT, out: Pointer): Int
     fun edith_transport_decrypt(transport: Pointer, input: ByteArray, len: EdithSizeT, out: Pointer): Int
     fun edith_transport_free(transport: Pointer): Int
-    fun edith_encode_envelope(json: ByteArray, len: EdithSizeT, profile: Byte, out: Pointer): Int
-    fun edith_decode_envelope(frame: ByteArray, len: EdithSizeT, profile: Byte, out: Pointer): Int
+    fun edith_encode_envelope(json: ByteArray, len: EdithSizeT, profile: EdithUInt8, out: Pointer): Int
+    fun edith_decode_envelope(frame: ByteArray, len: EdithSizeT, profile: EdithUInt8, out: Pointer): Int
     fun edith_bytes_free(bytes: EdithBytes): Int
 }
 
@@ -75,7 +86,7 @@ object EdithMobile {
 
     fun abiVersion(): UInt = api.edith_abi_version().toUInt()
     fun errorMessage(code: Int): String = api.edith_error_message(code).getString(0, "UTF-8")
-    fun blePayloadLimit(attMtu: UShort): Int = api.edith_ble_payload_limit(attMtu.toShort()).toInt()
+    fun blePayloadLimit(attMtu: UShort): Int = api.edith_ble_payload_limit(EdithUInt16(attMtu.toInt())).toInt()
 
     private fun checkStatus(code: Int) {
         if (code != EDITH_OK) throw EdithError(code)
@@ -141,12 +152,12 @@ object EdithMobile {
 
     fun encodeEnvelope(envelopeJson: String, profile: DisplayProfile): ByteArray {
         val json = envelopeJson.utf8()
-        return bytes { api.edith_encode_envelope(json.input(), json.len, profile.code, it) }
+        return bytes { api.edith_encode_envelope(json.input(), json.len, EdithUInt8(profile.code.toInt()), it) }
     }
 
     /** Decode authenticated plaintext. Returns the JSON literal "null" for unknown messages. */
     fun decodeEnvelope(frame: ByteArray, profile: DisplayProfile): String =
-        bytes { api.edith_decode_envelope(frame.input(), frame.len, profile.code, it) }
+        bytes { api.edith_decode_envelope(frame.input(), frame.len, EdithUInt8(profile.code.toInt()), it) }
             .decodeToString(throwOnInvalidSequence = true)
 
     /**
