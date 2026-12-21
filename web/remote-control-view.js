@@ -152,13 +152,15 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
       pill(
         state === 'pending'
           ? 'Pending'
-          : state === 'approved'
-            ? 'Approved'
-            : state === 'denied'
-              ? 'Denied'
-              : state === 'replied'
-                ? 'Replied'
-                : 'Expired',
+          : state === 'submitting'
+            ? 'Confirming…'
+            : state === 'approved'
+              ? 'Approved'
+              : state === 'denied'
+                ? 'Denied'
+                : state === 'replied'
+                  ? 'Replied'
+                  : 'Expired',
         { tone: state === 'pending' ? 'warning' : state === 'approved' ? 'accent' : state === 'denied' ? 'danger' : 'neutral' },
       ),
     ),
@@ -521,6 +523,66 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
       for (const dev of devices) {
         const id = dev.id || dev.device_id || '';
         const isRevoked = Boolean(dev.revokedAt);
+        const binding = state.bindings?.[id] || client.getBinding?.(id) || null;
+        const isActiveLive = Boolean(
+          state.liveDeviceId
+          && String(state.liveDeviceId).toLowerCase() === String(id).toLowerCase()
+          && (state.connectionState === 'connected' || state.connectionState === 'connecting'),
+        );
+        const rowActions = h('div', { class: 'ds-rc-gate-actions' });
+        if (!isRevoked && binding?.relayUrl) {
+          rowActions.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: isActiveLive ? 'ds-button' : 'ds-button primary',
+                'data-action': isActiveLive ? 'disconnect-live' : 'connect-live',
+                'data-device-id': id,
+                onclick: async () => {
+                  if (isActiveLive) {
+                    client.disconnectLive();
+                    safeToast('Disconnected from relay.');
+                  } else {
+                    const res = await client.connectLive(binding);
+                    if (res.ok) safeToast('Connected to paired host.');
+                    else safeToast(res.error || 'Could not connect to relay.', 'danger');
+                  }
+                  if (pairingDialog?.open) openPairingDialog();
+                },
+              },
+              isActiveLive ? 'Disconnect' : 'Connect',
+            ),
+          );
+        }
+        rowActions.append(
+          isRevoked
+            ? pill('Revoked', { tone: 'neutral' })
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'ds-button',
+                  'data-variant': 'danger',
+                  onclick: async () => {
+                    const res = await client.revokeDevice(id);
+                    if (res.ok) {
+                      safeToast(
+                        res.relayRevoked === true
+                          ? 'Device revoked in account and disconnected from relay.'
+                          : res.hostRevocationPending
+                            ? 'Removed from account list. Also revoke on the host with engramd if offline.'
+                            : 'Device revoked',
+                      );
+                    } else {
+                      safeToast(res.error || 'Could not revoke device', 'danger');
+                    }
+                    openPairingDialog();
+                  },
+                },
+                'Revoke',
+              ),
+        );
         list.append(
           h(
             'li',
@@ -531,32 +593,56 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
               h('strong', {}, dev.label || dev.name || 'Paired device'),
               h('span', {}, String(id || 'unknown-id')),
             ),
-            isRevoked
-              ? pill('Revoked', { tone: 'neutral' })
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'ds-button',
-                    'data-variant': 'danger',
-                    onclick: async () => {
-                      const res = await client.revokeDevice(id);
-                      if (res.ok) {
-                        safeToast(res.hostRevocationPending
-                          ? 'Removed from account list. Also revoke on the host with engramd if offline.'
-                          : 'Device revoked');
-                      } else {
-                        safeToast(res.error || 'Could not revoke device', 'danger');
-                      }
-                      openPairingDialog();
-                    },
-                  },
-                  'Revoke',
-                ),
+            rowActions,
           ),
         );
       }
     }
+
+    const pairCodeInput = h('input', {
+      id: 'rc-pair-code',
+      name: 'pairingCode',
+      type: 'text',
+      placeholder: 'Paste pairing code from host…',
+      required: true,
+      autocomplete: 'off',
+    });
+    const deviceLabelInput = h('input', {
+      id: 'rc-pair-label',
+      name: 'label',
+      type: 'text',
+      value: 'Browser console',
+      placeholder: 'Browser console',
+    });
+    const completeForm = h(
+      'form',
+      {
+        class: 'ds-rc-dialog-form',
+        'data-form': 'complete-pairing',
+        onsubmit: async event => {
+          event.preventDefault();
+          const pairingCode = String(pairCodeInput.value || '').trim();
+          const label = String(deviceLabelInput.value || '').trim() || 'Browser console';
+          if (!pairingCode) return;
+          const res = await client.completePairing({ pairingCode, label });
+          if (res.ok) {
+            pairCodeInput.value = '';
+            safeToast('Browser paired with host.');
+          } else {
+            safeToast(res.error || 'Could not complete pairing.', 'danger');
+          }
+          if (pairingDialog?.open) openPairingDialog();
+        },
+      },
+      h('h3', { class: 'ds-rc-card-title' }, 'Pair this browser'),
+      h('label', { class: 'ds-field', for: 'rc-pair-code' }, 'Pairing code', pairCodeInput),
+      h('label', { class: 'ds-field', for: 'rc-pair-label' }, 'Device label', deviceLabelInput),
+      h(
+        'div',
+        { class: 'ds-rc-dialog-actions' },
+        h('button', { type: 'submit', class: 'ds-button primary', 'data-action': 'complete-pairing' }, 'Pair this browser'),
+      ),
+    );
 
     const dialog = h(
       'dialog',
@@ -585,6 +671,7 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
           openPairingDialog();
         },
       }),
+      completeForm,
       h('h3', { class: 'ds-rc-card-title' }, 'Paired devices'),
       list,
       h(
@@ -840,14 +927,17 @@ export function remoteControlView({ client: externalClient, onError } = {}) {
             const res = await client.decideGate(active.id, gateId, decision, replyText);
             if (res.ok) {
               const prefix = res.exampleOnly ? 'Example: ' : '';
-              safeToast(`${prefix}${decision === 'Approve' ? 'Approved once' : decision === 'Deny' ? 'Denied' : 'Answer sent'}`);
+              const label = res.pendingHostConfirmation
+                ? 'Sent signed decision — waiting for host confirmation'
+                : `${prefix}${decision === 'Approve' ? 'Approved once' : decision === 'Deny' ? 'Denied' : 'Answer sent'}`;
+              safeToast(label);
             } else {
               safeToast(res.reason === 'no_live_transport' ? 'Connect a paired host to approve live gates.' : 'Action unavailable for this session tier.', 'warning');
             }
           },
           onClearTaint: async gateId => {
             const res = await client.clearTaint(active.id, gateId);
-            if (res.ok) safeToast(res.exampleOnly ? 'Example: taint cleared locally' : 'Taint clear recorded');
+            if (res.ok) safeToast(res.pendingHostConfirmation ? 'Sent signed taint clear — waiting for host confirmation' : res.exampleOnly ? 'Example: taint cleared locally' : 'Taint clear recorded');
             else safeToast('Connect a paired host to clear session taint.', 'warning');
           },
           onSteer: (sessionId, text) => {

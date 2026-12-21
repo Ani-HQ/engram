@@ -193,7 +193,7 @@ export function transitionDecisionGate(gates, gateId, decision, meta = {}) {
           : 'pending';
   return list.map(gate => {
     if (!gate || gate.gate_id !== gateId) return gate;
-    if (gate.state && gate.state !== 'pending') return gate;
+    if (gate.state && gate.state !== 'pending' && gate.state !== 'submitting') return gate;
     return {
       ...gate,
       state: nextState,
@@ -237,8 +237,298 @@ function bytesToHex(bytes) {
 const KEY_DB_NAME = 'edith-remote-keys-v1';
 const KEY_STORE = 'signing';
 const DEFAULT_KEY_SCOPE = 'device-ecdsa-p256';
+const DEFAULT_X25519_SCOPE = 'device-x25519';
+const BINDINGS_STORAGE_PREFIX = 'edith-remote-bindings-v1';
 const P256_N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
 const P256_HALF_N = P256_N >> 1n;
+
+export const RELAY_PROTOCOL_VERSION = 1;
+export const RELAY_ENVELOPE_BYTES = 8;
+export const RELAY_HEADER_BYTES = 49;
+const MAX_RELAY_FRAME_BYTES = 66_000;
+const MAX_RELAY_CIPHERTEXT_BYTES = 65_543; // 8-byte counter + 65519-byte plaintext + 16-byte tag
+const MAX_RELAY_TOKEN_BYTES = MAX_RELAY_FRAME_BYTES - RELAY_ENVELOPE_BYTES - 4;
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
+const RELAY_TAG = Object.freeze({
+  Auth: 1,
+  Packet: 2,
+  Resume: 3,
+  Ping: 4,
+  Pong: 5,
+  Error: 6,
+});
+
+const MAX_SNAPSHOT_CONCURRENT = 4;
+const MAX_SNAPSHOT_PARTS = 1024;
+const MAX_SNAPSHOT_BYTES = 256 * 1024;
+
+function hexToBytes(hex) {
+  const clean = String(hex || '').trim().toLowerCase();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function isValidHex32(hex) {
+  return typeof hex === 'string' && /^[0-9a-f]{64}$/i.test(hex.trim());
+}
+
+function randomBytes(length, cryptoImpl = globalThis.crypto) {
+  const out = new Uint8Array(length);
+  if (cryptoImpl && typeof cryptoImpl.getRandomValues === 'function') {
+    cryptoImpl.getRandomValues(out);
+    return out;
+  }
+  throw new Error('Secure random source unavailable.');
+}
+
+function isLocalhostHostname(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+}
+
+export function isValidRelayUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 2048 || trimmed.includes('?') || trimmed.includes('#')) return false;
+  if (!/^wss?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'wss:') return true;
+    if (parsed.protocol === 'ws:') return isLocalhostHostname(parsed.hostname);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function toU64BigInt(value, label) {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > MAX_U64) throw new RangeError(`Invalid u64 for ${label}`);
+    return value;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  throw new RangeError(`Invalid u64 for ${label}`);
+}
+
+function asUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new TypeError('Expected binary buffer.');
+}
+
+/**
+ * Encodes an edith-proto::relay_wire frame byte-for-byte:
+ * `[ver: u16 LE = 1][msg_type: u16 LE][len: u32 LE][body]`
+ */
+export function encodeRelayMsg(msg) {
+  if (!msg || typeof msg !== 'object') throw new TypeError('Invalid relay message.');
+  let tag;
+  let body;
+
+  switch (msg.type) {
+    case 'Auth': {
+      if (typeof msg.token !== 'string') throw new TypeError('Auth token must be a string.');
+      const tokenBytes = new TextEncoder().encode(msg.token);
+      if (tokenBytes.byteLength === 0 || tokenBytes.byteLength > MAX_RELAY_TOKEN_BYTES) {
+        throw new RangeError('Invalid relay auth token length.');
+      }
+      tag = RELAY_TAG.Auth;
+      body = new Uint8Array(4 + tokenBytes.byteLength);
+      new DataView(body.buffer).setUint32(0, tokenBytes.byteLength, true);
+      body.set(tokenBytes, 4);
+      break;
+    }
+    case 'Packet': {
+      const header = msg.header;
+      if (!header || typeof header !== 'object') throw new TypeError('Packet header is required.');
+      const routingId = header.routing_id ?? header.routingId;
+      if (!(routingId instanceof Uint8Array) || routingId.byteLength !== 32) {
+        throw new RangeError('Packet routing_id must be 32 bytes.');
+      }
+      const sessionEpoch = toU64BigInt(header.session_epoch ?? header.sessionEpoch, 'session_epoch');
+      const seq = toU64BigInt(header.seq, 'seq');
+      const flags = Number(header.flags);
+      if (!Number.isInteger(flags) || flags < 0 || flags > 0xff) {
+        throw new RangeError('Packet flags must be a u8.');
+      }
+      const ciphertext = asUint8Array(msg.ciphertext);
+      if (ciphertext.byteLength === 0 || ciphertext.byteLength > MAX_RELAY_CIPHERTEXT_BYTES) {
+        throw new RangeError('Invalid packet ciphertext length.');
+      }
+      tag = RELAY_TAG.Packet;
+      body = new Uint8Array(RELAY_HEADER_BYTES + 4 + ciphertext.byteLength);
+      const view = new DataView(body.buffer);
+      body.set(routingId, 0);
+      view.setBigUint64(32, sessionEpoch, true);
+      view.setBigUint64(40, seq, true);
+      view.setUint8(48, flags);
+      view.setUint32(RELAY_HEADER_BYTES, ciphertext.byteLength, true);
+      body.set(ciphertext, RELAY_HEADER_BYTES + 4);
+      break;
+    }
+    case 'Resume': {
+      const routingId = msg.routing_id ?? msg.routingId;
+      if (!(routingId instanceof Uint8Array) || routingId.byteLength !== 32) {
+        throw new RangeError('Resume routing_id must be 32 bytes.');
+      }
+      const sessionEpoch = toU64BigInt(msg.session_epoch ?? msg.sessionEpoch, 'session_epoch');
+      const afterSeq = toU64BigInt(msg.after_seq ?? msg.afterSeq, 'after_seq');
+      tag = RELAY_TAG.Resume;
+      body = new Uint8Array(48);
+      const view = new DataView(body.buffer);
+      body.set(routingId, 0);
+      view.setBigUint64(32, sessionEpoch, true);
+      view.setBigUint64(40, afterSeq, true);
+      break;
+    }
+    case 'Ping':
+      tag = RELAY_TAG.Ping;
+      body = new Uint8Array(0);
+      break;
+    case 'Pong':
+      tag = RELAY_TAG.Pong;
+      body = new Uint8Array(0);
+      break;
+    case 'Error': {
+      const code = Number(msg.code);
+      if (!Number.isInteger(code) || code < 0 || code > 0xffff) {
+        throw new RangeError('Error code must be a u16.');
+      }
+      tag = RELAY_TAG.Error;
+      body = new Uint8Array(2);
+      new DataView(body.buffer).setUint16(0, code, true);
+      break;
+    }
+    default:
+      throw new Error(`Unknown relay message type: ${String(msg.type)}`);
+  }
+
+  const totalLen = RELAY_ENVELOPE_BYTES + body.byteLength;
+  if (totalLen > MAX_RELAY_FRAME_BYTES) throw new RangeError('Relay frame exceeds maximum length.');
+  const frame = new Uint8Array(totalLen);
+  const envView = new DataView(frame.buffer);
+  envView.setUint16(0, RELAY_PROTOCOL_VERSION, true);
+  envView.setUint16(2, tag, true);
+  envView.setUint32(4, body.byteLength, true);
+  frame.set(body, RELAY_ENVELOPE_BYTES);
+  return frame;
+}
+
+/**
+ * Decodes and strictly validates an edith-proto::relay_wire binary frame.
+ * Enforces version === 1, exact frame length, bounds checks, and UTF-8 validity.
+ */
+export function decodeRelayMsg(buffer) {
+  const bytes = asUint8Array(buffer);
+  if (bytes.byteLength < RELAY_ENVELOPE_BYTES || bytes.byteLength > MAX_RELAY_FRAME_BYTES) {
+    throw new RangeError('Invalid relay frame length.');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint16(0, true);
+  if (version !== RELAY_PROTOCOL_VERSION) {
+    throw new Error(`Unsupported relay protocol version: ${version}`);
+  }
+  const tag = view.getUint16(2, true);
+  const len = view.getUint32(4, true);
+  if (RELAY_ENVELOPE_BYTES + len !== bytes.byteLength) {
+    throw new RangeError('Relay frame length mismatch.');
+  }
+
+  switch (tag) {
+    case RELAY_TAG.Auth: {
+      if (len < 4) throw new RangeError('Truncated Auth frame.');
+      const tokenLen = view.getUint32(RELAY_ENVELOPE_BYTES, true);
+      if (tokenLen === 0 || tokenLen > MAX_RELAY_TOKEN_BYTES || 4 + tokenLen !== len) {
+        throw new RangeError('Invalid Auth token length.');
+      }
+      const tokenBytes = bytes.subarray(RELAY_ENVELOPE_BYTES + 4, RELAY_ENVELOPE_BYTES + 4 + tokenLen);
+      const token = new TextDecoder('utf-8', { fatal: true }).decode(tokenBytes);
+      return { type: 'Auth', token };
+    }
+    case RELAY_TAG.Packet: {
+      if (len < RELAY_HEADER_BYTES + 4) throw new RangeError('Truncated Packet frame.');
+      const base = RELAY_ENVELOPE_BYTES;
+      const routing_id = bytes.slice(base, base + 32);
+      const session_epoch = view.getBigUint64(base + 32, true);
+      const seq = view.getBigUint64(base + 40, true);
+      const flags = view.getUint8(base + 48);
+      const ctLen = view.getUint32(base + RELAY_HEADER_BYTES, true);
+      if (ctLen === 0 || ctLen > MAX_RELAY_CIPHERTEXT_BYTES || RELAY_HEADER_BYTES + 4 + ctLen !== len) {
+        throw new RangeError('Invalid Packet ciphertext length.');
+      }
+      const ctStart = base + RELAY_HEADER_BYTES + 4;
+      return {
+        type: 'Packet',
+        header: { routing_id, session_epoch, seq, flags },
+        ciphertext: bytes.slice(ctStart, ctStart + ctLen),
+      };
+    }
+    case RELAY_TAG.Resume: {
+      if (len !== 48) throw new RangeError('Invalid Resume frame length.');
+      const base = RELAY_ENVELOPE_BYTES;
+      return {
+        type: 'Resume',
+        routing_id: bytes.slice(base, base + 32),
+        session_epoch: view.getBigUint64(base + 32, true),
+        after_seq: view.getBigUint64(base + 40, true),
+      };
+    }
+    case RELAY_TAG.Ping:
+      if (len !== 0) throw new RangeError('Invalid Ping frame length.');
+      return { type: 'Ping' };
+    case RELAY_TAG.Pong:
+      if (len !== 0) throw new RangeError('Invalid Pong frame length.');
+      return { type: 'Pong' };
+    case RELAY_TAG.Error:
+      if (len !== 2) throw new RangeError('Invalid Error frame length.');
+      return { type: 'Error', code: view.getUint16(RELAY_ENVELOPE_BYTES, true) };
+    default:
+      throw new Error(`Unknown relay message type: ${tag}`);
+  }
+}
+
+function bindingsStorageKey(scope) {
+  const clean = String(scope || '').trim();
+  return clean ? `${BINDINGS_STORAGE_PREFIX}:${clean}` : BINDINGS_STORAGE_PREFIX;
+}
+
+function readStoredBindings(scope) {
+  try {
+    if (typeof globalThis.localStorage === 'undefined' || !globalThis.localStorage) return {};
+    const raw = globalThis.localStorage.getItem(bindingsStorageKey(scope));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredBindings(scope, bindings) {
+  try {
+    if (typeof globalThis.localStorage === 'undefined' || !globalThis.localStorage) return false;
+    globalThis.localStorage.setItem(bindingsStorageKey(scope), JSON.stringify(bindings || {}));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function x25519KeyIdForScope(scope) {
+  const clean = String(scope || '').trim();
+  return clean ? `${DEFAULT_X25519_SCOPE}:${clean}` : DEFAULT_X25519_SCOPE;
+}
 
 export function normalizeP256LowS(rawSig) {
   if (!(rawSig instanceof Uint8Array) || rawSig.length !== 64) return rawSig;
@@ -310,14 +600,31 @@ export async function clearStoredSigningKey(scope = '') {
   return new Promise(resolve => {
     try {
       const tx = db.transaction(KEY_STORE, 'readwrite');
-      if (scope) tx.objectStore(KEY_STORE).delete(keyIdForScope(scope));
-      else tx.objectStore(KEY_STORE).clear();
+      if (scope) {
+        tx.objectStore(KEY_STORE).delete(keyIdForScope(scope));
+        tx.objectStore(KEY_STORE).delete(x25519KeyIdForScope(scope));
+      } else {
+        tx.objectStore(KEY_STORE).clear();
+      }
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
       resolve(false);
     }
   });
+}
+
+async function loadOrCreateX25519Secret({ cryptoImpl = globalThis.crypto, keyScope = '', cached = null } = {}) {
+  if (cached instanceof Uint8Array && cached.byteLength === 32) return cached;
+  const db = await openKeyDb();
+  const keyId = x25519KeyIdForScope(keyScope);
+  const stored = await readStoredKeyPair(db, keyId);
+  if (stored?.secret instanceof Uint8Array && stored.secret.byteLength === 32) {
+    return stored.secret.slice();
+  }
+  const secret = randomBytes(32, cryptoImpl);
+  await storeKeyPair(db, keyId, { secret });
+  return secret;
 }
 
 /**
@@ -622,16 +929,20 @@ function normalizeRemoteSession(raw, idx = 0) {
 export function createRemoteControlClient({
   apiFetch = (...args) => globalThis.fetch(...args),
   now = () => Date.now(),
+  cryptoImpl = globalThis.crypto,
   keyManager = null,
   keyScope = '',
+  wasmLoader = null,
   onChange = null,
   onAuthError = null,
 } = {}) {
-  const keys = keyManager || createSigningKeyManager({ keyScope });
+  const keys = keyManager || createSigningKeyManager({ cryptoImpl, keyScope });
   const listeners = new Set();
   if (typeof onChange === 'function') listeners.add(onChange);
 
   let wasmMod = null;
+  let cachedX25519Secret = null;
+  let liveConn = null;
   let disposed = false;
 
   let state = {
@@ -646,6 +957,8 @@ export function createRemoteControlClient({
       attentionDemand: 0,
     },
     devices: [],
+    bindings: readStoredBindings(keyScope),
+    liveDeviceId: null,
     pairingOffer: null,
     relayToken: null,
     connectionState: 'idle',
@@ -705,10 +1018,42 @@ export function createRemoteControlClient({
     return response.json();
   }
 
+  async function ensureWasm() {
+    if (wasmMod) return wasmMod;
+    wasmMod = await loadProtoWasm(wasmLoader ? { loader: wasmLoader } : undefined);
+    return wasmMod;
+  }
+
+  async function ensureX25519Secret() {
+    cachedX25519Secret = await loadOrCreateX25519Secret({
+      cryptoImpl,
+      keyScope,
+      cached: cachedX25519Secret,
+    });
+    return cachedX25519Secret;
+  }
+
+  function saveBinding(binding) {
+    const id = String(binding?.deviceId || '').trim();
+    if (!id) return;
+    const next = { ...state.bindings, [id]: binding };
+    writeStoredBindings(keyScope, next);
+    commit({ bindings: next });
+  }
+
+  function removeBinding(deviceId) {
+    const id = String(deviceId || '').trim();
+    if (!id || !Object.hasOwn(state.bindings, id)) return;
+    const next = { ...state.bindings };
+    delete next[id];
+    writeStoredBindings(keyScope, next);
+    commit({ bindings: next });
+  }
+
   async function init() {
     commit({ connectionState: 'loading', error: '' });
     const [loadedWasm, keyInfo] = await Promise.all([
-      loadProtoWasm(),
+      ensureWasm(),
       keys.ensureKey(),
     ]);
     wasmMod = loadedWasm;
@@ -823,11 +1168,663 @@ export function createRemoteControlClient({
     }
   }
 
+  async function completePairing({ pairingCode, label = 'Browser console', routingId = '' } = {}) {
+    const code = String(pairingCode || '').trim();
+    if (!code) return { ok: false, error: 'Pairing code is required.' };
+    const cleanLabel = String(label || 'Browser console').trim() || 'Browser console';
+
+    let resolvedRoutingId = String(routingId || '').trim().toLowerCase();
+    if (resolvedRoutingId) {
+      if (!isValidHex32(resolvedRoutingId)) {
+        return { ok: false, error: 'Invalid routingId (expected 64 hex characters).' };
+      }
+    } else {
+      resolvedRoutingId = bytesToHex(randomBytes(32, cryptoImpl));
+    }
+
+    const mod = await ensureWasm();
+    if (!mod?.WasmNoiseInitiator) {
+      return { ok: false, error: 'Protocol runtime (WASM) unavailable.' };
+    }
+
+    const keyInfo = await keys.ensureKey();
+    if (!keyInfo.supported || !keyInfo.publicKeyHex) {
+      return { ok: false, error: 'WebCrypto P-256 signing key unavailable.' };
+    }
+
+    let x25519PubHex = '';
+    let tempInitiator = null;
+    try {
+      const secret = await ensureX25519Secret();
+      tempInitiator = mod.WasmNoiseInitiator.from_static_secret(secret);
+      x25519PubHex = bytesToHex(tempInitiator.static_public_key());
+    } catch (error) {
+      return { ok: false, error: error?.message || 'Could not derive X25519 pairing key.' };
+    } finally {
+      try { tempInitiator?.free?.(); } catch { /* ignore */ }
+    }
+
+    try {
+      const data = await requestJson('/api/remote/pairing/complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          pairingCode: code,
+          label: cleanLabel,
+          kind: 'browser',
+          displayProfile: 'RichMobile',
+          sigAlg: 'EcdsaP256',
+          verifyKeyHex: keyInfo.publicKeyHex,
+          x25519PubHex,
+          routingId: resolvedRoutingId,
+        }),
+      });
+      const device = data?.device || null;
+      const deviceId = String(device?.id || data?.deviceId || '');
+      const binding = {
+        deviceId,
+        hostId: String(device?.hostId || data?.hostId || ''),
+        hostEd25519PubHex: String(data?.hostEd25519PubHex || '').toLowerCase(),
+        hostX25519PubHex: String(data?.hostX25519PubHex || '').toLowerCase(),
+        relayUrl: data?.relayUrl || null,
+        lanUrl: data?.lanUrl || null,
+        routingId: resolvedRoutingId,
+        label: String(device?.label || cleanLabel),
+      };
+      if (deviceId) saveBinding(binding);
+      await loadDevices();
+      return { ok: true, binding, device };
+    } catch (error) {
+      const msg = error?.status === 409
+        ? 'Pairing code is invalid, expired, or already used.'
+        : error?.message || 'Could not complete pairing.';
+      commit({ error: msg });
+      return { ok: false, error: msg };
+    }
+  }
+
+  function disconnectLive() {
+    const conn = liveConn;
+    liveConn = null;
+    if (conn) {
+      conn.closed = true;
+      conn.snapshots.clear();
+      try { conn.ws?.close?.(); } catch { /* ignore */ }
+      try { conn.initiator?.free?.(); } catch { /* ignore */ }
+      if (conn.settleConnect) {
+        const settle = conn.settleConnect;
+        conn.settleConnect = null;
+        settle({ ok: false, error: 'Disconnected.' });
+      }
+    }
+    if (!disposed) {
+      commit(prev => ({
+        ...prev,
+        liveDeviceId: null,
+        connectionState: prev.connectionState === 'connected' || prev.connectionState === 'connecting'
+          ? 'disconnected'
+          : prev.connectionState,
+      }));
+    }
+  }
+
+  function recordSnapshotChunk(conn, sessionId, chunk) {
+    if (!chunk || typeof chunk !== 'object') return { complete: false, error: 'invalid_chunk' };
+    const rev = String(chunk.rev ?? '0');
+    const part = Number(chunk.part);
+    const total = Number(chunk.total);
+    const data = chunk.data instanceof Uint8Array
+      ? chunk.data
+      : Array.isArray(chunk.data)
+        ? new Uint8Array(chunk.data)
+        : null;
+    if (!Number.isInteger(part) || !Number.isInteger(total) || total < 1 || total > MAX_SNAPSHOT_PARTS || part < 0 || part >= total || !data || data.byteLength === 0) {
+      return { complete: false, error: 'invalid_chunk' };
+    }
+    const key = `${sessionId}:${rev}`;
+    let totalBuffered = 0;
+    for (const entry of conn.snapshots.values()) totalBuffered += entry.bytes;
+
+    let entry = conn.snapshots.get(key);
+    if (!entry) {
+      while (conn.snapshots.size >= MAX_SNAPSHOT_CONCURRENT) {
+        const oldestKey = conn.snapshots.keys().next().value;
+        const oldest = conn.snapshots.get(oldestKey);
+        conn.snapshots.delete(oldestKey);
+        totalBuffered -= oldest?.bytes || 0;
+      }
+      entry = { rev, total, bytes: 0, parts: new Map() };
+      conn.snapshots.set(key, entry);
+    } else if (entry.total !== total) {
+      return { complete: false, error: 'snapshot_conflict' };
+    }
+    const existing = entry.parts.get(part);
+    if (existing) {
+      if (existing.byteLength !== data.byteLength || existing.some((b, i) => b !== data[i])) {
+        return { complete: false, error: 'snapshot_conflict' };
+      }
+      return { complete: false, duplicate: true };
+    }
+    if (totalBuffered + data.byteLength > MAX_SNAPSHOT_BYTES) {
+      conn.snapshots.delete(key);
+      return { complete: false, error: 'snapshot_capacity' };
+    }
+    entry.parts.set(part, data);
+    entry.bytes += data.byteLength;
+    if (entry.parts.size < entry.total) {
+      return { complete: false, received: entry.parts.size, total: entry.total };
+    }
+    const assembled = new Uint8Array(entry.bytes);
+    let offset = 0;
+    for (let i = 0; i < entry.total; i++) {
+      const piece = entry.parts.get(i);
+      if (!piece) return { complete: false, error: 'missing_part' };
+      assembled.set(piece, offset);
+      offset += piece.byteLength;
+    }
+    conn.snapshots.delete(key);
+    return { complete: true, rev, bytes: assembled };
+  }
+
+  function sendEncryptedEnvelope(conn, sessionId, body, { sessionEpoch = null } = {}) {
+    if (!conn?.handshakeDone || !conn.initiator || !wasmMod?.encode_envelope_hex) {
+      return { ok: false, reason: 'no_live_transport' };
+    }
+    const meta = conn.sessionMeta.get(sessionId) || { sessionEpoch: 0n, lastSeq: 0n };
+    const epoch = sessionEpoch !== null ? toU64BigInt(sessionEpoch, 'session_epoch') : meta.sessionEpoch;
+    const seq = meta.lastSeq + 1n;
+    meta.sessionEpoch = epoch;
+    meta.lastSeq = seq;
+    conn.sessionMeta.set(sessionId, meta);
+
+    const envelope = {
+      session_id: String(sessionId),
+      session_epoch: epoch.toString(),
+      seq: seq.toString(),
+      timestamp_ms: String(now()),
+      body,
+    };
+    const frameHex = wasmMod.encode_envelope_hex(JSON.stringify(envelope), 'RichMobile');
+    const plainBytes = hexToBytes(frameHex);
+    if (!plainBytes) return { ok: false, reason: 'encode_failed' };
+    const ciphertext = conn.initiator.encrypt(plainBytes);
+    conn.outboundSeq += 1n;
+    const packet = encodeRelayMsg({
+      type: 'Packet',
+      header: {
+        routing_id: conn.routingIdBytes,
+        session_epoch: conn.sessionEpoch,
+        seq: conn.outboundSeq,
+        flags: 0,
+      },
+      ciphertext,
+    });
+    conn.ws.send(packet);
+    return { ok: true, seq };
+  }
+
+  function parseDecimalBigInt(val, fallback = 0n) {
+    try {
+      if (typeof val === 'bigint') return val >= 0n ? val : fallback;
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return BigInt(Math.floor(val));
+      if (typeof val === 'string' && /^\d+$/.test(val.trim())) return BigInt(val.trim());
+    } catch { /* fallback */ }
+    return fallback;
+  }
+
+  function normalizeIncomingGateDecision(decision) {
+    if (decision === 'Approve' || decision === 'Deny') return { type: decision, replyText: '' };
+    if (decision && typeof decision === 'object' && typeof decision.Reply === 'string') {
+      return { type: 'Reply', replyText: decision.Reply };
+    }
+    return { type: 'Expire', replyText: '' };
+  }
+
+  function handleIncomingEnvelope(conn, env, rawFrameHex) {
+    if (!env || typeof env !== 'object') return;
+    const sessionId = String(env.session_id || '');
+    if (!sessionId) return;
+    const envEpoch = parseDecimalBigInt(env.session_epoch, 0n);
+    const envSeq = parseDecimalBigInt(env.seq, 0n);
+    const prevMeta = conn.sessionMeta.get(sessionId) || { sessionEpoch: envEpoch, lastSeq: 0n };
+    conn.sessionMeta.set(sessionId, {
+      sessionEpoch: envEpoch,
+      lastSeq: envSeq > prevMeta.lastSeq ? envSeq : prevMeta.lastSeq,
+    });
+
+    const body = env.body;
+    if (body === 'Ping') {
+      try { sendEncryptedEnvelope(conn, sessionId, 'Pong', { sessionEpoch: envEpoch }); } catch { /* ignore */ }
+      return;
+    }
+    if (!body || typeof body !== 'object' || !body.Event) return;
+    const event = body.Event;
+    const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
+
+    const ensureLiveSession = list => {
+      const nonDemo = list.filter(s => !s.example);
+      if (nonDemo.some(s => s.id === sessionId)) return nonDemo;
+      return [
+        ...nonDemo,
+        normalizeRemoteSession({
+          id: sessionId,
+          label: sessionId,
+          agent: 'other',
+          tier: 'NativeRpc',
+          status: 'Idle',
+          example: false,
+          updatedAt: timestamp,
+          items: [],
+          gates: [],
+          terminal: createEmptyTerminalState(80, 24),
+        }),
+      ];
+    };
+
+    if (event.Status && typeof event.Status === 'object') {
+      const { tier, status } = event.Status;
+      commit(prev => {
+        const sessions = ensureLiveSession(prev.sessions).map(s => (
+          s.id === sessionId
+            ? {
+                ...s,
+                tier: tierMeta(tier).id,
+                status: STATUS_META[status] ? status : s.status,
+                updatedAt: timestamp,
+              }
+            : s
+        ));
+        return {
+          ...prev,
+          demoMode: false,
+          sessions,
+          activeSessionId: sessions.some(s => s.id === prev.activeSessionId) ? prev.activeSessionId : sessions[0]?.id || null,
+        };
+      });
+      return;
+    }
+
+    if (event.Output && typeof event.Output === 'object') {
+      const out = event.Output;
+      if (typeof out.Text === 'string') {
+        commit(prev => ({
+          ...prev,
+          demoMode: false,
+          sessions: ensureLiveSession(prev.sessions).map(s => (
+            s.id === sessionId
+              ? {
+                  ...s,
+                  updatedAt: timestamp,
+                  items: [...s.items, { id: `txt-${envSeq.toString()}-${now()}`, kind: 'text', role: 'assistant', text: out.Text, timestamp }],
+                }
+              : s
+          )),
+        }));
+      } else if (typeof out.Diff === 'string') {
+        commit(prev => ({
+          ...prev,
+          demoMode: false,
+          sessions: ensureLiveSession(prev.sessions).map(s => (
+            s.id === sessionId
+              ? {
+                  ...s,
+                  updatedAt: timestamp,
+                  items: [...s.items, { id: `diff-${envSeq.toString()}-${now()}`, kind: 'diff', filePath: 'patch.diff', patch: out.Diff, timestamp }],
+                }
+              : s
+          )),
+        }));
+      } else if (out.TerminalPatch && typeof out.TerminalPatch === 'object') {
+        let needsSnapshot = false;
+        commit(prev => {
+          const sessions = ensureLiveSession(prev.sessions).map(s => {
+            if (s.id !== sessionId) return s;
+            const res = applyTerminalPatch(s.terminal, out.TerminalPatch);
+            needsSnapshot = res.needsSnapshot;
+            return res.applied ? { ...s, terminal: res.state, updatedAt: timestamp } : s;
+          });
+          const pending = new Set(prev.pendingSnapshotSessions);
+          if (needsSnapshot) pending.add(sessionId);
+          else pending.delete(sessionId);
+          return { ...prev, demoMode: false, sessions, pendingSnapshotSessions: [...pending] };
+        });
+        if (needsSnapshot) {
+          try {
+            sendEncryptedEnvelope(conn, sessionId, {
+              Control: { RequestSnapshot: { command_id: Array.from(randomBytes(16, cryptoImpl)) } },
+            });
+          } catch { /* ignore */ }
+        }
+      } else if (out.SnapshotChunk && typeof out.SnapshotChunk === 'object') {
+        const res = recordSnapshotChunk(conn, sessionId, out.SnapshotChunk);
+        if (res.complete) {
+          commit(prev => ({
+            ...prev,
+            demoMode: false,
+            pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
+          }));
+        }
+      }
+      return;
+    }
+
+    if (event.DecisionGate && typeof event.DecisionGate === 'object') {
+      const rawGate = event.DecisionGate;
+      const digestHex = Array.isArray(rawGate.operation_digest) || rawGate.operation_digest instanceof Uint8Array
+        ? bytesToHex(rawGate.operation_digest)
+        : String(rawGate.operation_digest || '');
+      const gateObj = {
+        ...rawGate,
+        operation_digest: digestHex,
+        expires_at_ms: Number(parseDecimalBigInt(rawGate.expires_at_ms, 0n)),
+        boot_epoch: rawGate.boot_epoch,
+        taint: normalizeTaintFlags(rawGate.taint),
+        state: 'pending',
+        example: false,
+        rawFrameHex,
+      };
+      commit(prev => {
+        const sessions = ensureLiveSession(prev.sessions).map(s => {
+          if (s.id !== sessionId) return s;
+          const nextGates = s.gates.some(g => g.gate_id === gateObj.gate_id)
+            ? s.gates.map(g => (g.gate_id === gateObj.gate_id ? { ...g, ...gateObj } : g))
+            : [...s.gates, gateObj];
+          return {
+            ...s,
+            status: gateObj.kind === 'Question' ? 'WaitingQuestion' : 'WaitingPermission',
+            gates: nextGates,
+            updatedAt: timestamp,
+          };
+        });
+        return {
+          ...prev,
+          demoMode: false,
+          sessions,
+          activeSessionId: sessions.some(s => s.id === prev.activeSessionId) ? prev.activeSessionId : sessions[0]?.id || null,
+        };
+      });
+      return;
+    }
+
+    if (event.GateResolved && typeof event.GateResolved === 'object') {
+      const { gate_id, decision } = event.GateResolved;
+      const { type, replyText } = normalizeIncomingGateDecision(decision);
+      commit(prev => ({
+        ...prev,
+        demoMode: false,
+        sessions: ensureLiveSession(prev.sessions).map(s => {
+          if (s.id !== sessionId) return s;
+          const gates = transitionDecisionGate(s.gates, gate_id, type, { replyText, nowMs: now() });
+          const stillPending = gates.some(g => g.state === 'pending' || g.state === 'submitting');
+          return {
+            ...s,
+            gates,
+            status: stillPending ? s.status : 'Running',
+            updatedAt: timestamp,
+          };
+        }),
+      }));
+      return;
+    }
+
+    if (event.AutonomyChanged && AUTONOMY_LEVELS.includes(event.AutonomyChanged)) {
+      commit({ autonomy: event.AutonomyChanged });
+      return;
+    }
+
+    if (event.TaintChanged !== undefined) {
+      const bits = normalizeTaintFlags(event.TaintChanged);
+      commit(prev => ({
+        ...prev,
+        demoMode: false,
+        sessions: ensureLiveSession(prev.sessions).map(s => (
+          s.id === sessionId ? { ...s, taint: bits, updatedAt: timestamp } : s
+        )),
+      }));
+    }
+  }
+
+  async function connectLive({
+    deviceId,
+    relayUrl,
+    routingId,
+    hostX25519PubHex,
+    hostEd25519PubHex,
+    webSocketFactory = url => new WebSocket(url),
+    timeoutMs = 15_000,
+  } = {}) {
+    disconnectLive();
+
+    const cleanDeviceId = String(deviceId || '').trim().toLowerCase();
+    const cleanRoutingId = String(routingId || '').trim().toLowerCase();
+    const cleanHostX = String(hostX25519PubHex || '').trim().toLowerCase();
+    const cleanHostEd = String(hostEd25519PubHex || '').trim().toLowerCase();
+
+    if (!cleanDeviceId) return { ok: false, error: 'Missing deviceId.' };
+    if (!isValidRelayUrl(relayUrl)) {
+      const msg = 'Relay URL must use wss:// (or ws:// on localhost only).';
+      commit({ error: msg, connectionState: 'error' });
+      return { ok: false, error: msg };
+    }
+    if (!isValidHex32(cleanRoutingId)) return { ok: false, error: 'Invalid routingId (expected 64 hex chars).' };
+    if (!isValidHex32(cleanHostX)) return { ok: false, error: 'Invalid hostX25519PubHex (expected 64 hex chars).' };
+    if (!isValidHex32(cleanHostEd)) return { ok: false, error: 'Invalid hostEd25519PubHex (expected 64 hex chars).' };
+
+    const mod = await ensureWasm();
+    if (!mod?.WasmNoiseInitiator || typeof mod.decode_envelope_json !== 'function' || typeof mod.encode_envelope_hex !== 'function') {
+      const msg = 'Protocol runtime (WASM) unavailable.';
+      commit({ error: msg, connectionState: 'error' });
+      return { ok: false, error: msg };
+    }
+
+    const tokenRes = await fetchRelayToken(cleanDeviceId, 'controller', cleanRoutingId);
+    if (!tokenRes.ok || !tokenRes.token?.token) {
+      const msg = tokenRes.error || 'Could not obtain relay token.';
+      commit({ error: msg, connectionState: 'error' });
+      return { ok: false, error: msg };
+    }
+
+    let initiator = null;
+    try {
+      const secret = await ensureX25519Secret();
+      initiator = mod.WasmNoiseInitiator.from_static_secret(secret);
+    } catch (error) {
+      const msg = error?.message || 'Could not initialize Noise initiator.';
+      commit({ error: msg, connectionState: 'error' });
+      return { ok: false, error: msg };
+    }
+
+    const routingIdBytes = hexToBytes(cleanRoutingId);
+    const hostXBytes = hexToBytes(cleanHostX);
+    const hostEdBytes = hexToBytes(cleanHostEd);
+    const deviceIdBytes = hexToBytes(cleanDeviceId);
+
+    commit({ connectionState: 'connecting', liveDeviceId: cleanDeviceId, error: '' });
+
+    return new Promise(resolve => {
+      let timer = null;
+      const settle = result => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (conn.settleConnect) {
+          conn.settleConnect = null;
+          resolve(result);
+        }
+      };
+
+      const conn = {
+        ws: null,
+        initiator,
+        deviceId: cleanDeviceId,
+        deviceIdBytes,
+        routingId: cleanRoutingId,
+        routingIdBytes,
+        hostXBytes,
+        hostEdBytes,
+        handshakeDone: false,
+        outboundSeq: 0n,
+        sessionEpoch: 0n,
+        sessionMeta: new Map(),
+        snapshots: new Map(),
+        closed: false,
+        settleConnect: settle,
+      };
+      liveConn = conn;
+
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (liveConn === conn && !conn.handshakeDone) {
+            const err = 'Relay handshake timed out.';
+            commit({ error: err, connectionState: 'error', liveDeviceId: null });
+            disconnectLive();
+            settle({ ok: false, error: err });
+          }
+        }, timeoutMs);
+      }
+
+      let ws;
+      try {
+        ws = webSocketFactory(relayUrl);
+        ws.binaryType = 'arraybuffer';
+        conn.ws = ws;
+      } catch (error) {
+        const msg = error?.message || 'Could not open relay WebSocket.';
+        liveConn = null;
+        try { initiator.free?.(); } catch { /* ignore */ }
+        commit({ error: msg, connectionState: 'error', liveDeviceId: null });
+        settle({ ok: false, error: msg });
+        return;
+      }
+
+      const handleOpen = () => {
+        if (liveConn !== conn || conn.closed) return;
+        try {
+          ws.send(encodeRelayMsg({ type: 'Auth', token: tokenRes.token.token }));
+          const msg1 = conn.initiator.start(conn.hostXBytes);
+          conn.outboundSeq = 1n;
+          ws.send(encodeRelayMsg({
+            type: 'Packet',
+            header: {
+              routing_id: conn.routingIdBytes,
+              session_epoch: conn.sessionEpoch,
+              seq: conn.outboundSeq,
+              flags: 0,
+            },
+            ciphertext: msg1,
+          }));
+        } catch (error) {
+          const msg = error?.message || 'Noise handshake start failed.';
+          commit({ error: msg, connectionState: 'error', liveDeviceId: null });
+          disconnectLive();
+          settle({ ok: false, error: msg });
+        }
+      };
+
+      const handleMessage = event => {
+        if (liveConn !== conn || conn.closed) return;
+        try {
+          const frame = decodeRelayMsg(event.data);
+          if (frame.type === 'Ping') {
+            ws.send(encodeRelayMsg({ type: 'Pong' }));
+            return;
+          }
+          if (frame.type === 'Pong') return;
+          if (frame.type === 'Error') {
+            const msg = `Relay error (${frame.code}).`;
+            commit({ error: msg, connectionState: 'error' });
+            if (!conn.handshakeDone) {
+              disconnectLive();
+              settle({ ok: false, error: msg });
+            }
+            return;
+          }
+          if (frame.type !== 'Packet') return;
+
+          if (!conn.handshakeDone) {
+            conn.initiator.finish(frame.ciphertext);
+            conn.handshakeDone = true;
+            commit({ connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '' });
+            const resumeTarget = state.sessions.find(s => !s.example && s.id === state.activeSessionId);
+            if (resumeTarget) {
+              const meta = conn.sessionMeta.get(resumeTarget.id) || { sessionEpoch: 0n, lastSeq: 0n };
+              sendEncryptedEnvelope(conn, resumeTarget.id, {
+                ResumeFrom: {
+                  session_epoch: meta.sessionEpoch.toString(),
+                  last_seq: meta.lastSeq.toString(),
+                  display_profile: 'RichMobile',
+                },
+              }, { sessionEpoch: meta.sessionEpoch });
+            } else {
+              sendEncryptedEnvelope(conn, 'control', 'Ping', { sessionEpoch: 0n });
+            }
+            settle({ ok: true, deviceId: cleanDeviceId });
+            return;
+          }
+
+          const plaintext = conn.initiator.decrypt(frame.ciphertext);
+          const plainHex = bytesToHex(plaintext);
+          const envJson = mod.decode_envelope_json(plainHex, 'RichMobile');
+          const env = JSON.parse(envJson);
+          if (env !== null) handleIncomingEnvelope(conn, env, plainHex);
+        } catch (error) {
+          const msg = error?.message || 'Relay message error.';
+          if (!conn.handshakeDone) {
+            commit({ error: msg, connectionState: 'error', liveDeviceId: null });
+            disconnectLive();
+            settle({ ok: false, error: msg });
+          } else {
+            commit({ error: msg });
+          }
+        }
+      };
+
+      const handleError = () => {
+        if (liveConn !== conn || conn.closed) return;
+        const msg = 'Relay WebSocket error.';
+        if (!conn.handshakeDone) {
+          commit({ error: msg, connectionState: 'error', liveDeviceId: null });
+          disconnectLive();
+          settle({ ok: false, error: msg });
+        } else {
+          commit({ error: msg });
+        }
+      };
+
+      const handleClose = () => {
+        if (liveConn !== conn) return;
+        const wasConnected = conn.handshakeDone;
+        liveConn = null;
+        conn.closed = true;
+        conn.snapshots.clear();
+        try { conn.initiator?.free?.(); } catch { /* ignore */ }
+        if (!disposed) {
+          commit({ connectionState: 'disconnected', liveDeviceId: null });
+        }
+        if (!wasConnected) settle({ ok: false, error: 'Relay connection closed before handshake completed.' });
+      };
+
+      if (typeof ws.addEventListener === 'function') {
+        ws.addEventListener('open', handleOpen);
+        ws.addEventListener('message', handleMessage);
+        ws.addEventListener('error', handleError);
+        ws.addEventListener('close', handleClose);
+      } else {
+        ws.onopen = handleOpen;
+        ws.onmessage = handleMessage;
+        ws.onerror = handleError;
+        ws.onclose = handleClose;
+      }
+    });
+  }
+
   async function revokeDevice(deviceId) {
     if (!deviceId) return { ok: false, error: 'Missing device id.' };
     try {
       const res = await requestJson(`/api/remote/devices/${encodeURIComponent(String(deviceId))}`, { method: 'DELETE' });
       const revokedAt = new Date(now()).toISOString();
+      if (liveConn?.deviceId === String(deviceId).toLowerCase()) disconnectLive();
+      removeBinding(deviceId);
       commit(prev => ({
         ...prev,
         devices: prev.devices.map(d =>
@@ -840,6 +1837,7 @@ export function createRemoteControlClient({
         ok: true,
         revocationScope: res?.revocationScope || 'account_mirror',
         hostRevocationPending: res?.hostRevocationPending !== false,
+        relayRevoked: res?.relayRevoked === true,
       };
     } catch (error) {
       return { ok: false, error: error?.message || 'Could not revoke device.' };
@@ -857,8 +1855,22 @@ export function createRemoteControlClient({
   }
 
   function setAutonomy(level) {
-    if (!AUTONOMY_LEVELS.includes(level)) return;
+    if (!AUTONOMY_LEVELS.includes(level)) return { ok: false, reason: 'invalid_level' };
+    const active = state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0] || null;
+    if (liveConn?.handshakeDone && active && !active.example) {
+      if (!tierMeta(active.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
+      const res = sendEncryptedEnvelope(liveConn, active.id, {
+        Control: {
+          SetAutonomy: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            level,
+          },
+        },
+      });
+      return res.ok ? { ok: true, pendingHostConfirmation: true } : res;
+    }
     commit({ autonomy: level });
+    return { ok: true, exampleOnly: state.demoMode };
   }
 
   function applyPatch(sessionId, patch) {
@@ -878,10 +1890,81 @@ export function createRemoteControlClient({
     return outcome;
   }
 
+  async function submitSignedGateControl(session, gate, controlVariant, decisionVariant) {
+    if (!liveConn?.handshakeDone) return { ok: false, signed: false, reason: 'no_live_transport' };
+    if (!gate?.rawFrameHex) return { ok: false, signed: false, reason: 'missing_gate_frame' };
+    if (!wasmMod?.WasmGateDecision) return { ok: false, signed: false, reason: 'missing_wasm' };
+    if (!(liveConn.hostEdBytes instanceof Uint8Array) || liveConn.hostEdBytes.byteLength !== 32) {
+      return { ok: false, signed: false, reason: 'missing_host_key' };
+    }
+    if (!(liveConn.deviceIdBytes instanceof Uint8Array) || liveConn.deviceIdBytes.byteLength !== 16) {
+      return { ok: false, signed: false, reason: 'invalid_device_id' };
+    }
+
+    let challenge = null;
+    try {
+      challenge = new wasmMod.WasmGateDecision(
+        gate.rawFrameHex,
+        liveConn.hostEdBytes,
+        liveConn.deviceIdBytes,
+        JSON.stringify(decisionVariant),
+        'EcdsaP256',
+      );
+      const signingBytes = challenge.signing_bytes();
+      const sigResult = await keys.signBytes(signingBytes);
+      if (!sigResult.ok || !sigResult.signature) {
+        try { challenge.free?.(); } catch { /* ignore */ }
+        challenge = null;
+        return { ok: false, signed: false, reason: sigResult.reason || 'sign_failed' };
+      }
+      const signedJson = challenge.finish(sigResult.signature);
+      challenge = null; // consumed by finish()
+      const signedDecision = JSON.parse(signedJson);
+      const cmdId = Array.from(randomBytes(16, cryptoImpl));
+      const controlBody = controlVariant === 'ClearTaint'
+        ? { Control: { ClearTaint: { command_id: cmdId, decision: signedDecision } } }
+        : { Control: { Decide: { command_id: cmdId, decision: signedDecision } } };
+      const sent = sendEncryptedEnvelope(liveConn, session.id, controlBody);
+      if (!sent.ok) return { ok: false, signed: true, reason: sent.reason };
+
+      commit(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(item => (
+          item.id === session.id
+            ? {
+                ...item,
+                gates: item.gates.map(g => (
+                  g.gate_id === gate.gate_id
+                    ? { ...g, state: 'submitting', signed: true, signatureAlg: 'EcdsaP256' }
+                    : g
+                )),
+              }
+            : item
+        )),
+      }));
+      return { ok: true, signed: true, pendingHostConfirmation: true, exampleOnly: false };
+    } catch (error) {
+      if (challenge) {
+        try { challenge.free?.(); } catch { /* ignore */ }
+      }
+      return { ok: false, signed: false, reason: error?.message || 'gate_sign_failed' };
+    }
+  }
+
   async function decideGate(sessionId, gateId, decision, replyText = '') {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
     if (!tierMeta(session.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
+    if (!session.example && liveConn?.handshakeDone) {
+      const gate = session.gates.find(g => g.gate_id === gateId);
+      if (!gate) return { ok: false, signed: false, reason: 'gate_not_found' };
+      const decisionVariant = decision === 'Approve'
+        ? 'Approve'
+        : decision === 'Deny'
+          ? 'Deny'
+          : { Reply: String(replyText || '') };
+      return submitSignedGateControl(session, gate, 'Decide', decisionVariant);
+    }
     if (!session.example && !state.demoMode) {
       return { ok: false, signed: false, reason: 'no_live_transport' };
     }
@@ -911,6 +1994,13 @@ export function createRemoteControlClient({
   async function clearTaint(sessionId, gateId = '') {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
+    if (!session.example && liveConn?.handshakeDone) {
+      const gate = gateId
+        ? session.gates.find(g => g.gate_id === gateId)
+        : session.gates.find(g => g.kind === 'ClearTaint' && g.state === 'pending');
+      if (!gate) return { ok: false, signed: false, reason: 'gate_not_found' };
+      return submitSignedGateControl(session, gate, 'ClearTaint', 'Approve');
+    }
     if (!session.example && !state.demoMode) {
       return { ok: false, signed: false, reason: 'no_live_transport' };
     }
@@ -936,11 +2026,23 @@ export function createRemoteControlClient({
     if (!tierMeta(session.tier).canPtyWrite || session.readOnly) {
       return { ok: false, reason: 'tier_read_only' };
     }
+    const text = String(data ?? '');
+    if (!text) return { ok: false, reason: 'empty_input' };
+    if (!session.example && liveConn?.handshakeDone) {
+      const bytes = new TextEncoder().encode(text);
+      const sent = sendEncryptedEnvelope(liveConn, sessionId, {
+        Control: {
+          PtyInput: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            data: Array.from(bytes),
+          },
+        },
+      });
+      return sent.ok ? { ok: true, exampleOnly: false } : sent;
+    }
     if (!session.example && !state.demoMode) {
       return { ok: false, reason: 'no_live_transport' };
     }
-    const text = String(data ?? '');
-    if (!text) return { ok: false, reason: 'empty_input' };
     commit(prev => ({
       ...prev,
       sessions: prev.sessions.map(item => {
@@ -975,6 +2077,17 @@ export function createRemoteControlClient({
     }
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, reason: 'empty_message' };
+    if (!session.example && liveConn?.handshakeDone) {
+      const sent = sendEncryptedEnvelope(liveConn, sessionId, {
+        Control: {
+          Steer: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            text: clean,
+          },
+        },
+      });
+      if (!sent.ok) return sent;
+    }
     commit(prev => ({
       ...prev,
       sessions: prev.sessions.map(item => item.id === sessionId ? {
@@ -983,7 +2096,7 @@ export function createRemoteControlClient({
         items: [...item.items, { id: `steer-${now()}`, kind: 'text', role: 'user', text: clean, timestamp: new Date(now()).toISOString() }],
       } : item),
     }));
-    return { ok: true };
+    return { ok: true, exampleOnly: Boolean(session.example || state.demoMode) };
   }
 
   function startSession({ harness = 'claude-code', repo = '', prompt = '' } = {}) {
@@ -1031,7 +2144,11 @@ export function createRemoteControlClient({
     loadDevices,
     loadDemoSessions,
     requestPairingOffer,
+    completePairing,
     fetchRelayToken,
+    connectLive,
+    disconnectLive,
+    getBinding: deviceId => state.bindings?.[String(deviceId || '').toLowerCase()] || state.bindings?.[String(deviceId || '')] || null,
     revokeDevice,
     selectSession,
     setViewMode,
@@ -1045,6 +2162,7 @@ export function createRemoteControlClient({
     handoffSession,
     dispose() {
       disposed = true;
+      disconnectLive();
       listeners.clear();
     },
   };
