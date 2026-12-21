@@ -43,6 +43,7 @@ export function formatResetCountdown(resetsAt, nowMs = Date.now()) {
 function sourceCaption(item) {
   if (item.source === "codex-session-log") return "From local Codex session logs";
   if (item.source === "claude-statusline") return "From Claude Code statusLine";
+  if (item.source === "antigravity-cli") return "From Antigravity CLI";
   return "Quota not exposed by provider";
 }
 

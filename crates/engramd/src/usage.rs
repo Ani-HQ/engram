@@ -23,6 +23,10 @@ const SCAN_BUDGET_MS: u128 = 160;
 const CODEX_LIVE_CACHE_TTL_MS: i64 = 60_000;
 const CODEX_LIVE_FAIL_CACHE_TTL_MS: i64 = 10_000;
 const CODEX_LIVE_PROBE_TIMEOUT_MS: u64 = 4_000;
+const AGY_LIVE_CACHE_TTL_MS: i64 = 120_000;
+const AGY_LIVE_FAIL_CACHE_TTL_MS: i64 = 30_000;
+const AGY_LIVE_PROBE_TIMEOUT_MS: u64 = 15_000;
+const AGY_QUOTA_MAX_AGE_MS: i64 = 7 * 86_400_000;
 
 #[derive(Default)]
 struct CodexLiveCache {
@@ -33,6 +37,16 @@ struct CodexLiveCache {
 }
 
 static CODEX_LIVE_CACHE: OnceLock<Mutex<CodexLiveCache>> = OnceLock::new();
+
+#[derive(Default)]
+struct AgyLiveCache {
+    home: Option<PathBuf>,
+    probed_at_ms: i64,
+    in_flight: bool,
+    reading: Option<AntigravityQuotaReading>,
+}
+
+static AGY_LIVE_CACHE: OnceLock<Mutex<AgyLiveCache>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +104,19 @@ pub struct ClaudeQuotaReading {
     pub windows: Vec<QuotaWindow>,
     pub session_cost_usd: Option<f64>,
     pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AntigravityQuotaReading {
+    pub windows: Vec<QuotaWindow>,
+    pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityQuotaFile {
+    pub observed_at_ms: i64,
+    pub windows: Vec<QuotaWindow>,
 }
 
 fn round_one(val: f64) -> f64 {
@@ -334,11 +361,12 @@ pub fn parse_codex_app_server_rate_limits(val: &Value, now_epoch_ms: i64) -> Opt
     })
 }
 
-fn build_codex_probe_path(codex_bin: &Path, home: &Path) -> std::ffi::OsString {
+fn build_probe_path(bin: &Path, home: &Path) -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(parent) = codex_bin.parent() {
+    if let Some(parent) = bin.parent() {
         dirs.push(parent.to_path_buf());
     }
+    dirs.push(home.join(".local/bin"));
     dirs.push(home.join(".local/share/fnm/aliases/default/bin"));
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
@@ -372,7 +400,7 @@ fn probe_codex_live_quota(home: &Path, now_epoch_ms: i64) -> Option<(i64, CodexQ
 
     let mut probed: Option<CodexQuotaReading> = None;
     if let Some(codex_bin) = find_binary("codex", home) {
-        let path_env = build_codex_probe_path(&codex_bin, home);
+        let path_env = build_probe_path(&codex_bin, home);
         if let Ok(mut child) = Command::new(&codex_bin)
             .args(["app-server", "--stdio"])
             .env("PATH", path_env)
@@ -627,6 +655,279 @@ pub fn read_claude_quota(data_dir: &Path, now_epoch_ms: i64) -> Option<ClaudeQuo
     })
 }
 
+fn sanitize_window_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' || lower == '-' {
+            out.push(lower);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let fb: String = fallback
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if fb.is_empty() {
+        "quota".into()
+    } else {
+        fb.to_ascii_lowercase()
+    }
+}
+
+fn agy_group_prefix(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        "Gemini".into()
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        "Claude/GPT".into()
+    } else if trimmed.is_empty() {
+        "Quota".into()
+    } else {
+        trimmed.chars().take(24).collect()
+    }
+}
+
+pub fn parse_antigravity_usage_json(val: &Value, now_epoch_ms: i64) -> Option<AntigravityQuotaReading> {
+    let groups = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)?;
+
+    let mut seen_ids = HashSet::new();
+    let mut windows = Vec::new();
+
+    for group in groups {
+        let group_name = group.get("name").and_then(Value::as_str).unwrap_or("");
+        let group_prefix = agy_group_prefix(group_name);
+        let Some(raw_buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let mut buckets: Vec<&Value> = raw_buckets.iter().collect();
+        buckets.sort_by_key(|b| match b.get("window").and_then(Value::as_str) {
+            Some("5h") => 0u8,
+            Some("weekly") => 1u8,
+            _ => 2u8,
+        });
+
+        for bucket in buckets {
+            if windows.len() >= 4 {
+                break;
+            }
+            let remaining_fraction = bucket.get("remaining_fraction").and_then(Value::as_f64)?;
+            if !remaining_fraction.is_finite() || !(0.0..=1.0).contains(&remaining_fraction) {
+                continue;
+            }
+            let used_percent = (1.0 - remaining_fraction) * 100.0;
+            let window_key = bucket.get("window").and_then(Value::as_str).unwrap_or("").trim();
+            let bucket_name = bucket.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let (window_label, window_minutes) = match window_key {
+                "5h" => ("5h".to_string(), Some(300)),
+                "weekly" => ("Weekly".to_string(), Some(10_080)),
+                other if !other.is_empty() => (other.to_string(), None),
+                _ if !bucket_name.is_empty() => (bucket_name.to_string(), None),
+                _ => ("Limit".to_string(), None),
+            };
+            let label: String = format!("{group_prefix} · {window_label}")
+                .chars()
+                .take(60)
+                .collect();
+            let raw_id = bucket.get("id").and_then(Value::as_str).unwrap_or("");
+            let fallback_id = format!("{group_prefix}-{window_key}");
+            let mut id = sanitize_window_id(raw_id, &fallback_id);
+            if !seen_ids.insert(id.clone()) {
+                let mut suffix = 2u32;
+                loop {
+                    let s = format!("_{suffix}");
+                    let base: String = id.chars().take(32usize.saturating_sub(s.len())).collect();
+                    let candidate = format!("{base}{s}");
+                    if seen_ids.insert(candidate.clone()) {
+                        id = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            let resets_at_secs = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_utc_ms)
+                .map(|ms| ms / 1_000);
+            if let Some(win) = clean_window(id, label, used_percent, window_minutes, resets_at_secs, now_epoch_ms) {
+                windows.push(win);
+            }
+        }
+        if windows.len() >= 4 {
+            break;
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    Some(AntigravityQuotaReading {
+        windows,
+        observed_at: Some(format_utc_iso_ms(now_epoch_ms)),
+    })
+}
+
+fn read_antigravity_quota_file(data_dir: &Path, now_epoch_ms: i64) -> Option<AntigravityQuotaReading> {
+    let raw = fs::read_to_string(data_dir.join("antigravity-quota.json")).ok()?;
+    let file: AntigravityQuotaFile = serde_json::from_str(&raw).ok()?;
+    if file.observed_at_ms <= 0 || now_epoch_ms.saturating_sub(file.observed_at_ms) > AGY_QUOTA_MAX_AGE_MS {
+        return None;
+    }
+    let mut windows = file.windows;
+    for w in &mut windows {
+        w.expired = w
+            .resets_at
+            .as_deref()
+            .and_then(parse_iso_utc_ms)
+            .map(|ms| ms <= now_epoch_ms)
+            .unwrap_or(false);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(AntigravityQuotaReading {
+        windows,
+        observed_at: Some(format_utc_iso_ms(file.observed_at_ms)),
+    })
+}
+
+fn write_antigravity_quota_file(data_dir: &Path, reading: &AntigravityQuotaReading, observed_at_ms: i64) {
+    let file = AntigravityQuotaFile {
+        observed_at_ms,
+        windows: reading.windows.clone(),
+    };
+    if let Ok(rendered) = serde_json::to_string_pretty(&file) {
+        let _ = write_private_bytes(&data_dir.join("antigravity-quota.json"), rendered.as_bytes());
+    }
+}
+
+pub fn antigravity_quota_updated_ms() -> i64 {
+    AGY_LIVE_CACHE
+        .get_or_init(|| Mutex::new(AgyLiveCache::default()))
+        .lock()
+        .map(|g| g.probed_at_ms)
+        .unwrap_or(0)
+}
+
+fn has_antigravity_dir(home: &Path) -> bool {
+    home.join(".gemini").join("antigravity").is_dir()
+        || home.join(".gemini").join("antigravity-cli").is_dir()
+}
+
+fn refresh_antigravity_reading_expiry(mut reading: AntigravityQuotaReading, now_epoch_ms: i64) -> AntigravityQuotaReading {
+    for w in &mut reading.windows {
+        w.expired = w
+            .resets_at
+            .as_deref()
+            .and_then(parse_iso_utc_ms)
+            .map(|ms| ms <= now_epoch_ms)
+            .unwrap_or(false);
+    }
+    reading
+}
+
+pub fn read_antigravity_quota(home: &Path, data_dir: &Path, now_epoch_ms: i64) -> Option<AntigravityQuotaReading> {
+    let has_ag_dir = has_antigravity_dir(home);
+    let cache_lock = AGY_LIVE_CACHE.get_or_init(|| Mutex::new(AgyLiveCache::default()));
+
+    let (should_spawn, cached_reading) = if let Ok(mut guard) = cache_lock.lock() {
+        let same_home = guard.home.as_deref() == Some(home);
+        let age = now_epoch_ms.saturating_sub(guard.probed_at_ms);
+        let ttl = if guard.reading.is_some() {
+            AGY_LIVE_CACHE_TTL_MS
+        } else {
+            AGY_LIVE_FAIL_CACHE_TTL_MS
+        };
+        let due = has_ag_dir && !guard.in_flight && (!same_home || guard.probed_at_ms <= 0 || age >= ttl);
+        let cached = if same_home {
+            guard.reading.clone()
+        } else {
+            None
+        };
+        if due {
+            guard.in_flight = true;
+        }
+        (due, cached)
+    } else {
+        (false, None)
+    };
+
+    if should_spawn {
+        if let Some(agy_bin) = find_binary("agy", home) {
+            let home_buf = home.to_path_buf();
+            let data_buf = data_dir.to_path_buf();
+            std::thread::spawn(move || {
+                let mut probed: Option<AntigravityQuotaReading> = None;
+                let path_env = build_probe_path(&agy_bin, &home_buf);
+                if let Ok(mut child) = Command::new(&agy_bin)
+                    .args(["usage", "--json"])
+                    .env("PATH", path_env)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = stdout.read_to_end(&mut buf);
+                            let _ = tx.send(buf);
+                        });
+                        if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(AGY_LIVE_PROBE_TIMEOUT_MS)) {
+                            let done_ms = now_ms();
+                            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                probed = parse_antigravity_usage_json(&val, done_ms);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+
+                let done_ms = now_ms();
+                if let Some(ref reading) = probed {
+                    write_antigravity_quota_file(&data_buf, reading, done_ms);
+                }
+                let lock = AGY_LIVE_CACHE.get_or_init(|| Mutex::new(AgyLiveCache::default()));
+                if let Ok(mut guard) = lock.lock() {
+                    let same_home = guard.home.as_deref() == Some(home_buf.as_path());
+                    guard.in_flight = false;
+                    guard.home = Some(home_buf);
+                    guard.probed_at_ms = done_ms;
+                    if probed.is_some() || guard.reading.is_none() || !same_home {
+                        guard.reading = probed;
+                    }
+                }
+            });
+        } else if let Ok(mut guard) = cache_lock.lock() {
+            guard.in_flight = false;
+            guard.home = Some(home.to_path_buf());
+            guard.probed_at_ms = now_epoch_ms;
+        }
+    }
+
+    cached_reading
+        .map(|r| refresh_antigravity_reading_expiry(r, now_epoch_ms))
+        .or_else(|| read_antigravity_quota_file(data_dir, now_epoch_ms))
+}
+
 pub fn read_local_today_tokens(home: &Path, now_epoch_ms: i64) -> HashMap<String, u64> {
     let mut out = HashMap::new();
     let started = Instant::now();
@@ -824,6 +1125,7 @@ pub fn collect_agent_usage(
 ) -> Vec<AgentUsageSnapshot> {
     let codex_quota = read_codex_quota(home, now_epoch_ms);
     let claude_quota = read_claude_quota(data_dir, now_epoch_ms);
+    let antigravity_quota = read_antigravity_quota(home, data_dir, now_epoch_ms);
     let today_tokens = read_local_today_tokens(home, now_epoch_ms);
 
     let mut harnesses: HashMap<String, String> = HashMap::new();
@@ -871,6 +1173,12 @@ pub fn collect_agent_usage(
             .entry("claude-code".into())
             .or_insert_with(|| "Claude Code".into());
     }
+    let has_ag_dir = has_antigravity_dir(home);
+    if antigravity_quota.is_some() || has_ag_dir {
+        harnesses
+            .entry("antigravity".into())
+            .or_insert_with(|| "Antigravity".into());
+    }
 
     let mut items: Vec<AgentUsageSnapshot> = harnesses
         .into_iter()
@@ -902,6 +1210,25 @@ pub fn collect_agent_usage(
                     windows: q.windows,
                     today_tokens: tok,
                     session_cost_usd: q.session_cost_usd,
+                    observed_at: q.observed_at.or_else(|| Some(format_utc_iso_ms(now_epoch_ms))),
+                }
+            } else if harness == "antigravity" {
+                let q = antigravity_quota.clone().unwrap_or_default();
+                let has_agy = !q.windows.is_empty() || (has_ag_dir && find_binary("agy", home).is_some());
+                AgentUsageSnapshot {
+                    harness,
+                    label,
+                    host: Some(host.to_string()),
+                    quota_supported: has_agy,
+                    source: if has_agy {
+                        "antigravity-cli".into()
+                    } else {
+                        "none".into()
+                    },
+                    plan_type: None,
+                    windows: q.windows,
+                    today_tokens: tok,
+                    session_cost_usd: None,
                     observed_at: q.observed_at.or_else(|| Some(format_utc_iso_ms(now_epoch_ms))),
                 }
             } else {
@@ -1183,5 +1510,119 @@ mod tests {
         assert_eq!(reading.windows[0].remaining_percent, 100.0);
         assert_eq!(reading.windows[0].window_minutes, Some(10080));
         assert_eq!(reading.windows[0].resets_at.as_deref(), Some("2026-12-25T08:55:59.000Z"));
+    }
+
+    #[test]
+    fn antigravity_usage_json_parses_groups_windows_and_resets() {
+        let json: Value = serde_json::from_str(
+            r#"{
+              "conversation_id": "",
+              "status": "SUCCESS",
+              "command": {
+                "name": "usage",
+                "data": {
+                  "groups": [
+                    {
+                      "name": "Gemini Models",
+                      "buckets": [
+                        {
+                          "id": "gemini-weekly",
+                          "name": "Weekly Limit Remaining",
+                          "window": "weekly",
+                          "remaining_fraction": 0.8782,
+                          "reset_time": "2026-12-24T08:50:39Z"
+                        },
+                        {
+                          "id": "gemini-5h",
+                          "name": "Five Hour Limit Remaining",
+                          "window": "5h",
+                          "remaining_fraction": 0.9742,
+                          "reset_time": "2026-12-20T08:52:58Z"
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Claude and GPT models",
+                      "buckets": [
+                        {
+                          "id": "3p-weekly",
+                          "name": "Weekly Limit Remaining",
+                          "window": "weekly",
+                          "remaining_fraction": 1
+                        },
+                        {
+                          "id": "3p-5h",
+                          "name": "Five Hour Limit Remaining",
+                          "window": "5h",
+                          "remaining_fraction": 1
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let now = parse_iso_utc_ms("2026-12-21T04:15:00Z").unwrap();
+        let reading = parse_antigravity_usage_json(&json, now).unwrap();
+        assert_eq!(reading.windows.len(), 4);
+
+        assert_eq!(reading.windows[0].id, "gemini-5h");
+        assert_eq!(reading.windows[0].label, "Gemini · 5h");
+        assert_eq!(reading.windows[0].window_minutes, Some(300));
+        assert_eq!(reading.windows[0].remaining_percent, 97.4);
+        assert_eq!(reading.windows[0].used_percent, 2.6);
+        assert!(reading.windows[0].expired);
+
+        assert_eq!(reading.windows[1].id, "gemini-weekly");
+        assert_eq!(reading.windows[1].label, "Gemini · Weekly");
+        assert_eq!(reading.windows[1].window_minutes, Some(10_080));
+        assert_eq!(reading.windows[1].remaining_percent, 87.8);
+        assert!(!reading.windows[1].expired);
+
+        assert_eq!(reading.windows[2].id, "3p-5h");
+        assert_eq!(reading.windows[2].label, "Claude/GPT · 5h");
+        assert_eq!(reading.windows[2].remaining_percent, 100.0);
+        assert!(!reading.windows[2].expired);
+
+        assert_eq!(reading.windows[3].id, "3p-weekly");
+        assert_eq!(reading.windows[3].label, "Claude/GPT · Weekly");
+        assert_eq!(reading.windows[3].remaining_percent, 100.0);
+        assert!(!reading.windows[3].expired);
+    }
+
+    #[test]
+    fn antigravity_quota_file_roundtrip_and_expiry() {
+        let data = temp_dir("agy-file");
+        let now = parse_iso_utc_ms("2026-12-21T04:15:00Z").unwrap();
+        let reading = AntigravityQuotaReading {
+            windows: vec![QuotaWindow {
+                id: "gemini-5h".into(),
+                label: "Gemini · 5h".into(),
+                used_percent: 2.6,
+                remaining_percent: 97.4,
+                window_minutes: Some(300),
+                resets_at: Some("2026-12-21T08:52:58.000Z".into()),
+                expired: false,
+            }],
+            observed_at: Some(format_utc_iso_ms(now)),
+        };
+
+        write_antigravity_quota_file(&data, &reading, now);
+        let fresh = read_antigravity_quota_file(&data, now + 60_000).unwrap();
+        assert_eq!(fresh.windows.len(), 1);
+        assert!(!fresh.windows[0].expired);
+        assert_eq!(fresh.windows[0].remaining_percent, 97.4);
+
+        // Past reset time marks window expired dynamically
+        let past_reset = parse_iso_utc_ms("2026-12-21T09:00:00Z").unwrap();
+        let after_reset = read_antigravity_quota_file(&data, past_reset).unwrap();
+        assert!(after_reset.windows[0].expired);
+
+        // Stale > 7d reading is ignored
+        assert!(read_antigravity_quota_file(&data, now + AGY_QUOTA_MAX_AGE_MS + 1_000).is_none());
+        let _ = fs::remove_dir_all(&data);
     }
 }

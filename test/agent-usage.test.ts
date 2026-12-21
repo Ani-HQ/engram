@@ -228,6 +228,36 @@ describe("agent usage & quota validation", () => {
     expect(overview.agents[3].todayTokens).toBeNull();
   });
 
+  test("accepts antigravity-cli source with 4 quota windows", () => {
+    const now = new Date("2026-12-21T04:15:00Z");
+    const parsed = parseAgentUsageUpload(
+      {
+        host: "MacBook-Pro.local",
+        agents: [
+          {
+            harness: "antigravity",
+            label: "Antigravity",
+            quotaSupported: true,
+            source: "antigravity-cli",
+            windows: [
+              { id: "gemini-5h", label: "Gemini · 5h", usedPercent: 2.6, remainingPercent: 97.4, windowMinutes: 300, resetsAt: "2026-12-21T08:52:58Z" },
+              { id: "gemini-weekly", label: "Gemini · Weekly", usedPercent: 12.2, remainingPercent: 87.8, windowMinutes: 10080, resetsAt: "2026-12-24T08:50:39Z" },
+              { id: "3p-5h", label: "Claude/GPT · 5h", usedPercent: 0, remainingPercent: 100, windowMinutes: 300 },
+              { id: "3p-weekly", label: "Claude/GPT · Weekly", usedPercent: 0, remainingPercent: 100, windowMinutes: 10080 },
+            ],
+          },
+        ],
+      },
+      now,
+    );
+    expect(parsed.agents).toHaveLength(1);
+    expect(parsed.agents[0].source).toBe("antigravity-cli");
+    expect(parsed.agents[0].quotaSupported).toBe(true);
+    expect(parsed.agents[0].windows).toHaveLength(4);
+    expect(parsed.agents[0].windows[0].id).toBe("gemini-5h");
+    expect(parsed.agents[0].windows[0].remainingPercent).toBe(97.4);
+  });
+
   test("sortAgentUsageItems puts active lowest-remaining agents before waiting quota-capable agents before token-only agents", () => {
     const sorted = sortAgentUsageItems([
       { harness: "cursor", label: "Cursor", host: null, quotaSupported: false, source: "none", planType: null, windows: [], todayTokens: 500, sessionCostUsd: null, observedAt: null },

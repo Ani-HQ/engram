@@ -61,8 +61,12 @@ fn cached_agent_usage_json(
     remote_connections: &[Value],
 ) -> Vec<Value> {
     let now = now_ms();
+    let agy_updated_ms = crate::usage::antigravity_quota_updated_ms();
     if let Ok(guard) = state.cloud_overview.lock() {
-        if !guard.agent_usage.is_empty() && now.saturating_sub(guard.agent_usage_updated_ms) < 20_000 {
+        if !guard.agent_usage.is_empty()
+            && now.saturating_sub(guard.agent_usage_updated_ms) < 20_000
+            && agy_updated_ms <= guard.agent_usage_updated_ms
+        {
             return guard.agent_usage.clone();
         }
     }
@@ -775,14 +779,40 @@ fn refresh_cloud_overview_worker(state: &Arc<HubState>, mut c: RootCredential) {
             &next_connections,
             sync_now,
         );
-        let _ = console_request(
+        let host_name = computer_name();
+        let post_res = console_request(
             &c.host,
             &session,
             c.workspace_id,
             "POST",
             "/api/agent-usage",
-            Some(&json!({ "host": computer_name(), "agents": usage_items })),
+            Some(&json!({ "host": host_name, "agents": usage_items })),
         );
+        if let Ok(resp) = post_res {
+            if resp.status == 400 && resp.body.to_string().contains("Invalid quota source") {
+                let compat_items: Vec<Value> = usage_items
+                    .iter()
+                    .map(|item| {
+                        let mut cloned = item.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            let src = obj.get("source").and_then(Value::as_str).unwrap_or("none");
+                            if !matches!(src, "codex-session-log" | "claude-statusline" | "none") {
+                                obj.insert("source".into(), json!("none"));
+                            }
+                        }
+                        cloned
+                    })
+                    .collect();
+                let _ = console_request(
+                    &c.host,
+                    &session,
+                    c.workspace_id,
+                    "POST",
+                    "/api/agent-usage",
+                    Some(&json!({ "host": host_name, "agents": compat_items })),
+                );
+            }
+        }
         // Advance last_usage_sync_ms on every attempt so transient errors honor
         // the 30s cadence instead of spinning in a tight retry loop.
         usage_sync_attempted = Some((usage_items, sync_now));

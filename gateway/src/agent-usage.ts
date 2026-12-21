@@ -9,7 +9,7 @@ const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosnif
 const MAX_UPLOAD_BYTES = 32_768;
 const MAX_AGENTS = 20;
 const MAX_WINDOWS = 4;
-const ALLOWED_SOURCES = new Set(["codex-session-log", "claude-statusline", "none"]);
+const ALLOWED_SOURCES = new Set(["codex-session-log", "claude-statusline", "antigravity-cli", "none"]);
 
 export interface QuotaWindowSnapshot {
   id: string;
@@ -26,7 +26,7 @@ export interface AgentUsageItem {
   label: string;
   host: string | null;
   quotaSupported: boolean;
-  source: "codex-session-log" | "claude-statusline" | "none";
+  source: "codex-session-log" | "claude-statusline" | "antigravity-cli" | "none";
   planType: string | null;
   windows: QuotaWindowSnapshot[];
   todayTokens: number | null;
