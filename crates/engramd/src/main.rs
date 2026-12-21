@@ -9,6 +9,7 @@ pub mod live_control;
 mod remote_control;
 mod store;
 mod usage;
+pub mod voice;
 
 use crate::config_patch::{patch_harness, supported_harnesses};
 use crate::hub::{run_hub, HubState};
