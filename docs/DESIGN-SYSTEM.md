@@ -698,4 +698,18 @@ leaking/losing baseline) and `.ds-bench-track > .ds-bench-fill` (`--ds-bench-pct
 published benchmark card must cite real measured values, explicit sample counts (`N`), and a
 reproducible command or committed result file — never estimated or placeholder percentages.
 
+## Remote Control Primitives (`diffView`, `terminalGrid`, `autonomySwitch`, `taintBanner`, `qrPairCard`)
+
+Shared primitives used by the Live Remote Control console (`#remote`) and demonstrated in `/design-system#remote-control`:
+
+| Pattern | API | Requirements |
+| --- | --- | --- |
+| Git diff hunk | `diffView({ filePath, added, removed, patch, label })` / `.ds-diff` | Monospace hunk viewer with tabular `+N`/`−M` counts, semantic accent/danger tints for light and dark mode, horizontal scroll container (`role="region"`), and screen-reader labels on every line (`Added line:`, `Removed line:`, `Hunk header:`, `Context line:`). |
+| Virtual terminal grid | `terminalGrid({ cols, rows, lines, cursorRow, cursorCol, label, rev })` / `.ds-terminal-grid` | Monospace `vte` dirty-row screen inside a focusable scroll region with dimension/revision header and high-contrast `.ds-terminal-cursor` cell. Disallow PTY writes on `Observed + Hook` sessions. |
+| Autonomy switch | `autonomySwitch({ value, onChange, label, disabled, key })` / `.ds-autonomy-switch` | 3-level segmented control (`Manual`, `Guarded`, `Autopilot`) built on `.ds-segmented` and `slidingIndicator` with a live plain-English boundary description. |
+| Taint warning banner | `taintBanner({ flags, detail, onClear, clearLabel })` / `.ds-taint-banner` | High-contrast warning banner (`role="alert"`) listing active untrusted-input flags (`UNTRUSTED_INPUT`, `UNTRUSTED_FILE`, `UNTRUSTED_NETWORK`, `UNTRUSTED_TOOL`) with an optional signed `ClearTaint` request action. |
+| E2EE pairing card | `qrPairCard({ hostFingerprint, pairingCode, expiresAtMs, nowMs, workspaceLabel, qrNode, onCopyCode, onRefresh })` / `.ds-qr-pair` | Displays the single-use pairing code (or caller-supplied real QR node), pinned Ed25519 host key fingerprint, and tabular expiry timer with no fake QR placeholder graphics. |
+
+Every primitive uses semantic tokens only, zero inline `style` attributes, zero hover underlines, Lucide icons only, and stops motion under `prefers-reduced-motion`. Demo/sample sessions must always be labeled as examples.
+
 

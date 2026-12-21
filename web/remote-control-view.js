@@ -1,0 +1,819 @@
+// Live Remote Control console view (#remote).
+// Consumes shared design-system primitives only; no inline styles and no hover underlines.
+import { icon } from './icons.js';
+import { agentVisual, visualIcon } from './tooling.js';
+import {
+  autonomySwitch,
+  banner,
+  diffView,
+  emptyState,
+  identityMark,
+  loadingState,
+  pill,
+  qrPairCard,
+  showToast,
+  slidingIndicator,
+  taintBanner,
+  terminalGrid,
+} from './design-system.js';
+import {
+  createRemoteControlClient,
+  formatDigestPrefix,
+  statusMeta,
+  tierMeta,
+} from './remote-control-client.js';
+
+function h(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key.startsWith('on') && typeof value === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), value);
+    } else if (key === 'disabled' || key === 'open' || key === 'hidden' || key === 'required') {
+      node[key] = Boolean(value);
+    } else {
+      node.setAttribute(key, value === true ? '' : String(value));
+    }
+  }
+  for (const child of children.flat()) {
+    if (child == null || child === false) continue;
+    node.append(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+function formatClockTime(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function formatFanOutValue(metrics) {
+  const value = Number(metrics?.maxParallelAgents) || 0;
+  if (value <= 0) return '—';
+  return `${value.toFixed(1)}×`;
+}
+
+function formatReplyMs(ms) {
+  const n = Number(ms) || 0;
+  if (n <= 0) return 'Reply time unavailable';
+  if (n < 1000) return `${Math.round(n)} ms avg reply`;
+  return `${(n / 1000).toFixed(1)} s avg reply`;
+}
+
+export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {}) {
+  const strip = h('section', { class: 'ds-rc-strip', 'aria-label': 'Connected agent sessions' });
+  const list = h('div', { class: 'ds-rc-sessions', role: 'group', 'aria-label': 'Select session' });
+
+  for (const session of sessions) {
+    const tier = tierMeta(session.tier);
+    const st = statusMeta(session.status);
+    const visual = agentVisual(session.agent);
+    const mark = identityMark(visualIcon(visual, { size: 18 }), {
+      size: 'md',
+      presence: st.presence,
+      label: `${session.label} (${st.label})`,
+    });
+    const pendingCount = (session.gates || []).filter(g => g.state === 'pending').length;
+    const chip = h(
+      'button',
+      {
+        type: 'button',
+        class: 'ds-rc-session-chip',
+        'data-session-id': session.id,
+        'data-tier': tier.id,
+        'aria-pressed': String(session.id === activeId),
+        onclick: () => onSelect?.(session.id),
+      },
+      mark,
+      h(
+        'span',
+        { class: 'ds-rc-session-copy' },
+        h(
+          'span',
+          { class: 'ds-rc-session-title' },
+          session.label,
+          pendingCount > 0 ? pill(`${pendingCount} gate${pendingCount === 1 ? '' : 's'}`, { tone: 'warning' }) : null,
+          session.example ? pill('Example', { tone: 'neutral' }) : null,
+        ),
+        h(
+          'span',
+          { class: 'ds-rc-session-meta' },
+          icon(st.glyph, { size: 12, class: st.state === 'running' ? 'ds-spin' : '' }),
+          st.label,
+          ' · ',
+          tier.label,
+        ),
+      ),
+    );
+    list.append(chip);
+  }
+
+  const fanOut = h(
+    'aside',
+    { class: 'ds-rc-fanout', 'aria-label': 'Parallel agent capacity' },
+    h('span', { class: 'ds-rc-fanout-label' }, 'Max parallel agents'),
+    h('strong', { class: 'ds-rc-fanout-value', 'data-fanout-value': 'true' }, formatFanOutValue(metrics)),
+    h('span', { class: 'ds-rc-fanout-note' }, formatReplyMs(metrics?.meanInteractionMs)),
+  );
+
+  strip.append(list, fanOut);
+  return strip;
+}
+
+export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled = false } = {}) {
+  const digestPrefix = formatDigestPrefix(gate.operation_digest, 12);
+  const state = gate.state || 'pending';
+  const taintBits = Number(gate.taint) || 0;
+  const card = h(
+    'article',
+    {
+      class: 'ds-rc-card',
+      'data-kind': 'gate',
+      'data-gate-id': gate.gate_id,
+      'data-state': state,
+      'aria-label': `Decision gate: ${gate.kind || 'Approval'}`,
+    },
+    h(
+      'header',
+      { class: 'ds-rc-card-head' },
+      h(
+        'span',
+        { class: 'ds-rc-card-title' },
+        icon(state === 'approved' ? 'circle-check' : state === 'denied' ? 'circle-x' : 'shield-check', { size: 15 }),
+        `Decision gate · ${gate.kind || 'Approval'}`,
+        gate.example ? pill('Example', { tone: 'neutral' }) : null,
+      ),
+      pill(
+        state === 'pending'
+          ? 'Pending'
+          : state === 'approved'
+            ? 'Approved'
+            : state === 'denied'
+              ? 'Denied'
+              : state === 'replied'
+                ? 'Replied'
+                : 'Expired',
+        { tone: state === 'pending' ? 'warning' : state === 'approved' ? 'accent' : state === 'denied' ? 'danger' : 'neutral' },
+      ),
+    ),
+    taintBits !== 0
+      ? taintBanner({
+          flags: taintBits,
+          onClear: state === 'pending' && typeof onClearTaint === 'function'
+            ? () => onClearTaint(gate.gate_id)
+            : null,
+        })
+      : null,
+    h('pre', { class: 'ds-rc-gate-cmd' }, gate.summary || 'No command summary supplied.'),
+    h(
+      'div',
+      { class: 'ds-rc-gate-meta' },
+      digestPrefix
+        ? h('span', {}, 'SHA-256: ', h('code', { class: 'ds-rc-gate-digest', 'data-digest-prefix': digestPrefix }, digestPrefix))
+        : null,
+      gate.repo ? h('span', {}, `Repo: ${gate.repo}`) : null,
+      gate.signed ? h('span', {}, `Signed (${gate.signatureAlg || 'WebCrypto'})`) : null,
+    ),
+  );
+
+  if (state === 'pending') {
+    const actions = h('div', { class: 'ds-rc-gate-actions' });
+    const approveBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'ds-button primary',
+        'data-action': 'approve',
+        disabled,
+        onclick: () => onDecide?.(gate.gate_id, 'Approve'),
+      },
+      'Approve once',
+    );
+    const denyBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'ds-button',
+        'data-variant': 'danger',
+        'data-action': 'deny',
+        disabled,
+        onclick: () => onDecide?.(gate.gate_id, 'Deny'),
+      },
+      'Deny',
+    );
+    actions.append(approveBtn, denyBtn);
+    card.append(actions);
+
+    const replyInput = h('input', {
+      type: 'text',
+      placeholder: 'Write an answer or constraint…',
+      'aria-label': `Answer for gate ${gate.gate_id}`,
+      disabled,
+    });
+    const replyForm = h(
+      'form',
+      {
+        class: 'ds-rc-gate-reply',
+        onsubmit: event => {
+          event.preventDefault();
+          const text = String(replyInput.value || '').trim();
+          if (!text) return;
+          onDecide?.(gate.gate_id, 'Reply', text);
+          replyInput.value = '';
+        },
+      },
+      replyInput,
+      h('button', { type: 'submit', class: 'ds-button', 'data-action': 'answer', disabled }, 'Answer'),
+    );
+    card.append(replyForm);
+  } else if (gate.replyText) {
+    card.append(h('p', { class: 'ds-rc-prose' }, `Answer sent: ${gate.replyText}`));
+  }
+
+  return card;
+}
+
+const QUICK_KEYS = Object.freeze([
+  Object.freeze({ label: '↑', name: 'Up arrow', seq: '\x1b[A' }),
+  Object.freeze({ label: '↓', name: 'Down arrow', seq: '\x1b[B' }),
+  Object.freeze({ label: '↵', name: 'Enter', seq: '\r' }),
+  Object.freeze({ label: 'Tab', name: 'Tab', seq: '\t' }),
+  Object.freeze({ label: 'Esc', name: 'Escape', seq: '\x1b' }),
+  Object.freeze({ label: 'Ctrl-C', name: 'Interrupt (Ctrl-C)', seq: '\x03' }),
+]);
+
+export function renderTerminalPanel(session, { onSendInput } = {}) {
+  const tier = tierMeta(session.tier);
+  const canWrite = tier.canPtyWrite;
+  const term = session.terminal || { cols: 72, rows: 10, lines: [], cursorRow: 0, cursorCol: 0, rev: 0 };
+
+  const wrap = h('section', { class: 'ds-rc-terminal-wrap', 'aria-label': 'Live terminal view' });
+  if (!canWrite) {
+    wrap.append(
+      banner({
+        tone: 'warning',
+        glyph: icon('eye', { size: 16 }),
+        title: `${tier.label} is read-only`,
+        description: 'Direct PTY input and quick keys are disabled for Observed + Hook sessions. Attach a Native RPC or Live PTY session to send keystrokes.',
+      }),
+    );
+  }
+
+  wrap.append(
+    terminalGrid({
+      cols: term.cols,
+      rows: term.rows,
+      lines: term.lines,
+      cursorRow: term.cursorRow,
+      cursorCol: term.cursorCol,
+      rev: term.rev,
+      label: `Terminal output for ${session.label}`,
+    }),
+  );
+
+  const keyRow = h('div', { class: 'ds-rc-quick-keys', role: 'group', 'aria-label': 'Terminal quick keys' });
+  for (const key of QUICK_KEYS) {
+    keyRow.append(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button ds-rc-key-btn',
+          'data-quick-key': key.label,
+          'aria-label': canWrite ? key.name : `${key.name} (unavailable on ${tier.label})`,
+          title: canWrite ? key.name : `Unavailable on ${tier.label} sessions`,
+          disabled: !canWrite,
+          onclick: () => onSendInput?.(session.id, key.seq),
+        },
+        key.label,
+      ),
+    );
+  }
+  wrap.append(keyRow);
+
+  const cmdInput = h('input', {
+    type: 'text',
+    placeholder: canWrite ? 'Send text to terminal…' : `Terminal input disabled (${tier.label})`,
+    'aria-label': 'Terminal input',
+    disabled: !canWrite,
+  });
+  const form = h(
+    'form',
+    {
+      class: 'ds-rc-pty-input',
+      onsubmit: event => {
+        event.preventDefault();
+        if (!canWrite) return;
+        const text = String(cmdInput.value || '');
+        if (!text) return;
+        onSendInput?.(session.id, `${text}\r`);
+        cmdInput.value = '';
+      },
+    },
+    cmdInput,
+    h('button', { type: 'submit', class: 'ds-button primary', disabled: !canWrite }, 'Send input'),
+  );
+  wrap.append(form);
+  return wrap;
+}
+
+export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } = {}) {
+  const tier = tierMeta(session.tier);
+  const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
+
+  for (const gate of session.gates || []) {
+    stream.append(renderDecisionGateCard(gate, { onDecide, onClearTaint }));
+  }
+
+  for (const item of session.items || []) {
+    if (item.kind === 'thinking') {
+      stream.append(
+        h(
+          'details',
+          { class: 'ds-rc-thinking' },
+          h('summary', {}, icon('chevron-right', { size: 13 }), item.title || 'Thinking', item.timestamp ? ` · ${formatClockTime(item.timestamp)}` : ''),
+          h('p', { class: 'ds-rc-thinking-body' }, item.text || ''),
+        ),
+      );
+    } else if (item.kind === 'tool') {
+      stream.append(
+        h(
+          'div',
+          { class: 'ds-rc-tool-row' },
+          icon('terminal', { size: 14 }),
+          h('span', {}, `${item.tool || 'tool'}: ${item.summary || ''}`),
+        ),
+      );
+    } else if (item.kind === 'diff') {
+      stream.append(diffView({ filePath: item.filePath || 'patch.diff', patch: item.patch || '' }));
+    } else {
+      const label = item.role === 'user' ? 'You' : session.label;
+      stream.append(
+        h(
+          'article',
+          { class: 'ds-rc-card', 'data-kind': 'message' },
+          h(
+            'header',
+            { class: 'ds-rc-card-head' },
+            h(
+              'span',
+              { class: 'ds-rc-card-title' },
+              item.role === 'user' ? icon('user', { size: 14 }) : icon('sparkles', { size: 14 }),
+              label,
+              item.streaming ? pill('Live', { tone: 'accent' }) : null,
+            ),
+            item.timestamp ? h('span', { class: 'ds-rc-card-time' }, formatClockTime(item.timestamp)) : null,
+          ),
+          h('p', { class: 'ds-rc-prose' }, item.text || ''),
+        ),
+      );
+    }
+  }
+
+  const steerInput = h('input', {
+    type: 'text',
+    placeholder: tier.canSteer ? `Steer ${session.label}…` : `Steering unavailable on ${tier.label}`,
+    'aria-label': `Steer ${session.label}`,
+    disabled: !tier.canSteer,
+  });
+  stream.append(
+    h(
+      'form',
+      {
+        class: 'ds-rc-pty-input',
+        onsubmit: event => {
+          event.preventDefault();
+          if (!tier.canSteer) return;
+          const text = String(steerInput.value || '').trim();
+          if (!text) return;
+          onSteer?.(session.id, text);
+          steerInput.value = '';
+        },
+      },
+      steerInput,
+      h('button', { type: 'submit', class: 'ds-button', disabled: !tier.canSteer }, 'Send note'),
+    ),
+  );
+
+  return stream;
+}
+
+export function remoteControlView({ client: externalClient, onError } = {}) {
+  const client = externalClient || createRemoteControlClient();
+  const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
+  let voiceState = 'idle';
+  let voiceStatusText = 'Local push-to-talk only. Audio is never uploaded to cloud servers.';
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let pairingDialog = null;
+  let startDialog = null;
+  let disposed = false;
+
+  function safeToast(msg, tone = 'success') {
+    try { showToast(msg, { tone }); } catch { /* headless test environment */ }
+  }
+
+  function stopRecording() {
+    try { mediaRecorder?.stop?.(); } catch { /* ignore */ }
+    mediaRecorder = null;
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks?.() || []) track.stop?.();
+      mediaStream = null;
+    }
+  }
+
+  async function toggleVoice() {
+    if (voiceState === 'recording') {
+      stopRecording();
+      voiceState = 'idle';
+      voiceStatusText = 'Recording stopped locally. Zero cloud upload.';
+      render();
+      return;
+    }
+    const mediaDevices = globalThis.navigator?.mediaDevices;
+    if (!mediaDevices?.getUserMedia || typeof globalThis.MediaRecorder === 'undefined') {
+      voiceState = 'error';
+      voiceStatusText = 'Microphone recording is unavailable in this browser. Type your note instead.';
+      render();
+      return;
+    }
+    try {
+      mediaStream = await mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      mediaRecorder = new globalThis.MediaRecorder(mediaStream);
+      mediaRecorder.addEventListener('dataavailable', event => {
+        if (event.data && event.data.size > 0) chunks.push(event.data);
+      });
+      mediaRecorder.addEventListener('stop', () => {
+        if (disposed) return;
+        const totalBytes = chunks.reduce((sum, c) => sum + (c.size || 0), 0);
+        voiceState = 'idle';
+        voiceStatusText = totalBytes > 0
+          ? `Captured ${Math.max(1, Math.round(totalBytes / 1024))} KB locally for host transcription (zero cloud upload).`
+          : 'No audio captured. Zero cloud upload.';
+        render();
+      });
+      mediaRecorder.start();
+      voiceState = 'recording';
+      voiceStatusText = 'Listening locally… Tap Stop when finished. Zero cloud upload.';
+      render();
+    } catch {
+      voiceState = 'error';
+      voiceStatusText = 'Microphone permission denied. Enable microphone access to use push-to-talk.';
+      render();
+    }
+  }
+
+  function openPairingDialog() {
+    pairingDialog?.remove();
+    const state = client.getState();
+    const offer = state.pairingOffer;
+    const list = h('ul', { class: 'ds-rc-device-list', 'aria-label': 'Paired devices' });
+    const devices = state.devices || [];
+    if (devices.length === 0) {
+      list.append(h('li', { class: 'ds-rc-inline-status' }, 'No paired devices reported yet.'));
+    } else {
+      for (const dev of devices) {
+        const id = dev.id || dev.device_id || '';
+        list.append(
+          h(
+            'li',
+            { class: 'ds-rc-device-row' },
+            h(
+              'div',
+              { class: 'ds-rc-device-info' },
+              h('strong', {}, dev.label || dev.name || 'Paired device'),
+              h('span', {}, String(id || 'unknown-id')),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button',
+                'data-variant': 'danger',
+                onclick: async () => {
+                  const res = await client.revokeDevice(id);
+                  if (res.ok) safeToast('Device revoked');
+                  else safeToast(res.error || 'Could not revoke device', 'danger');
+                  openPairingDialog();
+                },
+              },
+              'Revoke',
+            ),
+          ),
+        );
+      }
+    }
+
+    const dialog = h(
+      'dialog',
+      { class: 'ds-dialog', 'aria-labelledby': 'rc-pair-title' },
+      h(
+        'div',
+        { class: 'ds-heading-group' },
+        h('h2', { id: 'rc-pair-title' }, 'Pair a device'),
+        h('p', {}, 'Keys stay non-extractable inside WebCrypto. Nothing leaves your browser unencrypted.'),
+      ),
+      qrPairCard({
+        workspaceLabel: offer?.workspace_id || '',
+        pairingCode: offer?.pairing_code || 'LOADING…',
+        hostFingerprint: offer?.host_ed25519_pub_hex || offer?.host_fingerprint || '',
+        expiresAtMs: Number(offer?.expires_at_ms) || 0,
+        onCopyCode: async code => {
+          try {
+            await globalThis.navigator?.clipboard?.writeText?.(code);
+            safeToast('Pairing code copied');
+          } catch {
+            safeToast('Select and copy the pairing code manually', 'warning');
+          }
+        },
+        onRefresh: async () => {
+          await client.requestPairingOffer();
+          openPairingDialog();
+        },
+      }),
+      h('h3', { class: 'ds-rc-card-title' }, 'Paired devices'),
+      list,
+      h(
+        'form',
+        { method: 'dialog', class: 'ds-rc-dialog-actions' },
+        h('button', { type: 'submit', class: 'ds-button primary' }, 'Close'),
+      ),
+    );
+    pairingDialog = dialog;
+    document.body?.append?.(dialog);
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    if (!offer) client.requestPairingOffer().then(() => { if (dialog.open) openPairingDialog(); });
+  }
+
+  function openStartHandoffDialog(activeSession) {
+    startDialog?.remove();
+    const harnessSelect = h(
+      'select',
+      { id: 'rc-start-harness', name: 'harness' },
+      h('option', { value: 'claude-code' }, 'Claude Code (Native RPC)'),
+      h('option', { value: 'codex' }, 'Codex (Native RPC)'),
+      h('option', { value: 'gemini-cli' }, 'Gemini CLI (Observed + Hook)'),
+    );
+    const repoInput = h('input', {
+      id: 'rc-start-repo',
+      type: 'text',
+      value: activeSession?.repo || '',
+      placeholder: 'owner/repository',
+    });
+    const promptInput = h('textarea', {
+      id: 'rc-start-prompt',
+      rows: 3,
+      placeholder: 'Initial task or handoff note…',
+    });
+
+    const dialog = h(
+      'dialog',
+      { class: 'ds-dialog', 'aria-labelledby': 'rc-start-title' },
+      h(
+        'div',
+        { class: 'ds-heading-group' },
+        h('h2', { id: 'rc-start-title' }, activeSession ? 'Start or hand off session' : 'Start remote session'),
+        h('p', {}, activeSession ? `Launch a new session or hand off context from ${activeSession.label}.` : 'Start a new supervised agent session.'),
+      ),
+      h(
+        'form',
+        {
+          class: 'ds-rc-dialog-form',
+          onsubmit: event => {
+            event.preventDefault();
+            const harness = harnessSelect.value || 'claude-code';
+            const repo = repoInput.value || '';
+            const prompt = promptInput.value || '';
+            if (activeSession) client.handoffSession({ fromSessionId: activeSession.id, targetHarness: harness, note: prompt });
+            else client.startSession({ harness, repo, prompt });
+            dialog.close?.();
+            safeToast(activeSession ? 'Handoff session queued' : 'Session started');
+          },
+        },
+        h('label', { class: 'ds-field', for: 'rc-start-harness' }, 'Agent runtime', harnessSelect),
+        h('label', { class: 'ds-field', for: 'rc-start-repo' }, 'Repository', repoInput),
+        h('label', { class: 'ds-field', for: 'rc-start-prompt' }, 'Task / handoff note', promptInput),
+        h(
+          'div',
+          { class: 'ds-rc-dialog-actions' },
+          h('button', { type: 'button', class: 'ds-button', onclick: () => dialog.close?.() }, 'Cancel'),
+          h('button', { type: 'submit', class: 'ds-button primary' }, activeSession ? 'Hand off' : 'Start session'),
+        ),
+      ),
+    );
+    startDialog = dialog;
+    document.body?.append?.(dialog);
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+  }
+
+  function render() {
+    if (disposed) return;
+    const state = client.getState();
+    const active = state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0] || null;
+    const nodes = [];
+
+    if (state.demoMode) {
+      nodes.push(
+        banner({
+          tone: 'neutral',
+          glyph: icon('info', { size: 16 }),
+          title: 'Example remote sessions',
+          description: 'Previewing local sample sessions across all three control tiers. Connect a paired daemon to control live agents.',
+        }),
+      );
+    }
+
+    if (state.connectionState === 'loading' && state.sessions.length === 0) {
+      nodes.push(loadingState({ label: 'Connecting to remote sessions…', lines: 3 }));
+      root.replaceChildren(...nodes);
+      return;
+    }
+
+    if (state.error) {
+      nodes.push(
+        banner({
+          tone: 'danger',
+          glyph: icon('circle-alert', { size: 16 }),
+          title: 'Remote control error',
+          description: state.error,
+          action: h('button', { type: 'button', class: 'ds-button', onclick: () => client.loadDemoSessions() }, 'Retry'),
+        }),
+      );
+    }
+
+    if (!active) {
+      nodes.push(
+        emptyState({
+          glyph: icon('radio', { size: 22 }),
+          title: 'No remote sessions yet',
+          description: 'Pair a computer or start a remote session to monitor agents and approve gated actions.',
+          action: h('button', { type: 'button', class: 'ds-button primary', onclick: openPairingDialog }, 'Pair a device'),
+        }),
+      );
+      root.replaceChildren(...nodes);
+      return;
+    }
+
+    const activeTier = tierMeta(active.tier);
+    nodes.push(
+      renderSessionStrip(state.sessions, active.id, state.metrics, {
+        onSelect: id => client.selectSession(id),
+      }),
+    );
+
+    const viewSwitch = h(
+      'div',
+      { class: 'ds-segmented', role: 'group', 'aria-label': 'Session view mode' },
+      h(
+        'button',
+        {
+          type: 'button',
+          'aria-pressed': String(state.viewMode === 'cards'),
+          'data-view-mode': 'cards',
+          onclick: () => client.setViewMode('cards'),
+        },
+        'Cards',
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          'aria-pressed': String(state.viewMode === 'terminal'),
+          'data-view-mode': 'terminal',
+          onclick: () => client.setViewMode('terminal'),
+        },
+        'Terminal',
+      ),
+    );
+    slidingIndicator(viewSwitch, { variant: 'pill', key: 'rc-view-mode' });
+
+    const controlsBar = h(
+      'div',
+      { class: 'ds-rc-controls' },
+      h(
+        'div',
+        { class: 'ds-rc-controls-left' },
+        viewSwitch,
+        pill(activeTier.label, { tone: activeTier.tone }),
+        active.repo ? h('span', { class: 'ds-rc-inline-status' }, `${active.repo}${active.branch ? ` · ${active.branch}` : ''}`) : null,
+      ),
+      h(
+        'div',
+        { class: 'ds-rc-controls-right' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'ds-button',
+            'data-action': 'voice-ptt',
+            'aria-pressed': String(voiceState === 'recording'),
+            onclick: toggleVoice,
+          },
+          icon(voiceState === 'recording' ? 'mic-off' : 'mic', { size: 14 }),
+          voiceState === 'recording' ? 'Stop voice' : 'Push to talk',
+        ),
+        h(
+          'button',
+          { type: 'button', class: 'ds-button', 'data-action': 'handoff', onclick: () => openStartHandoffDialog(active) },
+          icon('route', { size: 14 }),
+          'Start / Handoff',
+        ),
+        h(
+          'button',
+          { type: 'button', class: 'ds-button', 'data-action': 'pair-device', onclick: openPairingDialog },
+          icon('key-round', { size: 14 }),
+          'Pair device',
+        ),
+      ),
+    );
+    nodes.push(controlsBar);
+
+    nodes.push(
+      h(
+        'div',
+        { class: 'ds-rc-voice-bar', 'data-state': voiceState, role: 'status', 'aria-live': 'polite' },
+        icon(voiceState === 'recording' ? 'mic' : voiceState === 'error' ? 'circle-alert' : 'lock', { size: 13 }),
+        h('span', {}, voiceStatusText),
+      ),
+    );
+
+    const autonomyBar = h(
+      'section',
+      { class: 'ds-rc-autonomy-bar', 'aria-label': 'Autonomy policy' },
+      h(
+        'div',
+        { class: 'ds-rc-autonomy-head' },
+        h('span', { class: 'ds-rc-autonomy-label' }, icon('shield-check', { size: 14 }), 'Autonomy policy'),
+        state.signingStatus === 'ready'
+          ? pill('WebCrypto P-256 ready', { tone: 'accent' })
+          : pill('Local preview signing', { tone: 'neutral' }),
+      ),
+      autonomySwitch({
+        value: state.autonomy,
+        key: 'rc-autonomy',
+        onChange: level => {
+          client.setAutonomy(level);
+          safeToast(`Autonomy set to ${level}`);
+        },
+      }),
+    );
+    nodes.push(autonomyBar);
+
+    if (state.viewMode === 'terminal') {
+      nodes.push(
+        renderTerminalPanel(active, {
+          onSendInput: (sessionId, data) => {
+            const res = client.sendPtyInput(sessionId, data);
+            if (!res.ok && res.reason === 'tier_read_only') {
+              safeToast('Observed + Hook sessions are read-only.', 'warning');
+            }
+          },
+        }),
+      );
+    } else {
+      nodes.push(
+        renderCardsStream(active, {
+          onDecide: async (gateId, decision, replyText) => {
+            const res = await client.decideGate(active.id, gateId, decision, replyText);
+            if (res.ok) safeToast(decision === 'Approve' ? 'Approved once' : decision === 'Deny' ? 'Denied' : 'Answer sent');
+          },
+          onClearTaint: async gateId => {
+            const res = await client.clearTaint(active.id, gateId);
+            if (res.ok) safeToast('Taint clear recorded');
+          },
+          onSteer: (sessionId, text) => {
+            const res = client.sendSteer(sessionId, text);
+            if (!res.ok) safeToast('Steering unavailable for this session tier.', 'warning');
+          },
+        }),
+      );
+    }
+
+    root.replaceChildren(...nodes);
+  }
+
+  const unsubscribe = client.subscribe(render);
+  render();
+  client.init().catch(err => onError?.(err));
+
+  return {
+    element: root,
+    client,
+    refreshQuietly: () => client.loadDevices(),
+    dispose() {
+      disposed = true;
+      stopRecording();
+      unsubscribe();
+      pairingDialog?.remove();
+      startDialog?.remove();
+      if (!externalClient) client.dispose();
+    },
+  };
+}
