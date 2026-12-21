@@ -1,0 +1,49 @@
+[package]
+name = "edith-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Ani-HQ/engram"
+description = "Shared Edith remote control protocol, transport, and controller bindings"
+
+# Removed on root merge.
+[workspace]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Both hosted profiles enable this optional dependency via getrandom/std
+# or getrandom/js. Bare-metal builds need neither OsRng nor the JSON codec.
+getrandom = ["dep:getrandom", "rand_core/getrandom", "serde_json"]
+default = ["std"]
+std = ["serde_json", "rand/std", "getrandom/std"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "getrandom/js"]
+
+[dependencies]
+bitflags = { version = "2", default-features = false, features = ["serde"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+getrandom = { version = "0.2", default-features = false, optional = true }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false }
+hmac = { version = "0.12", default-features = false }
+js-sys = { version = "0.3", optional = true }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+rand = { version = "0.8", default-features = false, optional = true }
+rand_core = { version = "0.6", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
+sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+wasm-bindgen = { version = "0.2", optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+rand_chacha = { version = "0.3", default-features = false }
+snow = "0.9"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
