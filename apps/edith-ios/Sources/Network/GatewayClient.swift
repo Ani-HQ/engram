@@ -1,0 +1,310 @@
+import CryptoKit
+import Foundation
+
+struct RemoteDevice: Decodable, Equatable, Identifiable {
+    let id, label, kind, displayProfile, sigAlg, hostId: String
+    let capsMask: Int
+    let createdAt, revokedAt, lastSeenAt: String?
+}
+
+struct Revocation: Decodable {
+    let ok, relayRevoked, hostRevocationPending: Bool
+    let revocationScope: String
+}
+
+enum GatewayError: LocalizedError, Equatable {
+    case invalidURL, invalidLink, invalidCode, signInRequired, invalidResponse, unavailable, status(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: "Enter an HTTPS gateway address without credentials, a path or a query."
+        case .invalidLink: "Paste a sign-in link from this gateway or a valid session token."
+        case .invalidCode: "Enter the one-time code shown on your Mac."
+        case .signInRequired, .status(401): "Sign in to the gateway to continue."
+        case .invalidResponse: "The gateway returned an unexpected response. Refresh to check the current status."
+        case .unavailable: "This request is no longer available. Refresh it or respond in the agent."
+        case .status(403): "Your account does not have access to this action."
+        case .status(404): "The gateway could not find this account or item."
+        case .status(409): "The workspace changed or the request expired or was already used. Refresh and try again."
+        case .status(429): "The gateway reached a limit. Try again later."
+        case .status(let code): "The gateway could not complete the request (HTTP \(code))."
+        }
+    }
+}
+
+func gatewayProblem(_ error: Error) -> String {
+    if let error = error as? GatewayError { return error.localizedDescription }
+    if error is URLError { return "Couldn’t reach the gateway. Check the address and your connection." }
+    if error is DecodingError { return GatewayError.invalidResponse.localizedDescription }
+    return "Couldn’t complete the request. Unlock your device and check the gateway settings."
+}
+
+extension Data {
+    var gatewayHex: String { map { String(format: "%02x", $0) }.joined() }
+
+    init?(gatewayHex value: String, count: Int) {
+        guard value.utf8.count == count * 2, value.allSatisfy(\.isHexDigit) else { return nil }
+        self.init(capacity: count)
+        var tail = value[...]
+        while !tail.isEmpty {
+            guard let byte = UInt8(tail.prefix(2), radix: 16) else { return nil }
+            append(byte)
+            tail = tail.dropFirst(2)
+        }
+    }
+}
+
+/// A gateway owns its own cookie and selected workspace. Never let URLSession
+/// persist them, attach another session's cookies or forward a redirect.
+final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) { completionHandler(nil) }
+}
+
+@MainActor
+final class GatewayClient {
+    nonisolated static let defaultBaseURL = URL(string: "https://engram.ani.computer")!
+    let baseURL: URL
+    let store: KeychainStore
+    private let http: URLSession
+    private var session: GatewaySession?
+    var workspaceID: Int? { session?.workspaceID }
+    var workspaceName: String? { session?.workspaceName }
+    private var attentionPath = "/api/execution-attention"
+    private var requests: [AttentionRequest] = []
+
+    init(baseURL: URL = GatewayClient.defaultBaseURL, store: KeychainStore = .init(),
+         configuration: URLSessionConfiguration = .ephemeral) throws {
+        self.baseURL = try Self.baseURL(baseURL.absoluteString)
+        self.store = store
+        self.session = try store.session(for: self.baseURL)
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 15
+        self.http = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
+    }
+
+    deinit { http.invalidateAndCancel() }
+
+    nonisolated static func routingID(for code: String) -> Data {
+        Data(SHA256.hash(data: Data("edith-route-v1:\(code)".utf8)))
+    }
+
+    nonisolated static func baseURL(_ input: String) throws -> URL {
+        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.isEmpty { return defaultBaseURL }
+        return try checkedURL(address, socket: false)
+    }
+
+    private nonisolated static func checkedURL(_ address: String, socket: Bool) throws -> URL {
+        guard var url = URLComponents(string: address), let host = url.host?.lowercased(), !host.isEmpty,
+              let scheme = url.scheme?.lowercased(), url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil, socket || url.path.isEmpty || url.path == "/",
+              scheme == (socket ? "wss" : "https") ||
+                (scheme == (socket ? "ws" : "http") && ["localhost", "127.0.0.1", "[::1]"].contains(host))
+        else { throw GatewayError.invalidURL }
+        url.host = host
+        url.scheme = scheme
+        if !socket { url.path = "" }
+        guard let result = url.url else { throw GatewayError.invalidURL }
+        return result
+    }
+
+    func requestSignInLink(email: String) async throws {
+        struct Delivery: Decodable { let sent: Bool }
+        let (data, _) = try await send("/api/login/email", method: "POST", body: ["email": email])
+        guard try JSONDecoder().decode(Delivery.self, from: data).sent else { throw GatewayError.invalidResponse }
+    }
+
+    /// Only send the one-use fragment to its issuing gateway. The authenticated
+    /// human session from this exchange also authorizes the console endpoints.
+    func signIn(token: String) async throws {
+        struct Account: Decodable {
+            struct Org: Decodable { let id: Int; let name: String }
+            let email, role: String
+            let org: Org
+        }
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret: String
+        let data: Data
+        if Self.validSession(value) {
+            secret = value
+            (data, _) = try await send("/api/me", cookie: secret)
+        } else {
+            guard var url = URLComponents(string: value), url.host != nil, url.path == "/app",
+                  let fragment = url.fragment, fragment.wholeMatch(of: #/join=inv_[A-Za-z0-9_-]{32}/#) != nil
+            else { throw GatewayError.invalidLink }
+            url.fragment = nil
+            url.path = ""
+            guard let origin = url.string, try Self.baseURL(origin) == baseURL else { throw GatewayError.invalidLink }
+            let response: HTTPURLResponse
+            (data, response) = try await send("/api/invites/accept", method: "POST",
+                                              body: ["token": String(fragment.dropFirst(5))])
+            guard let header = response.value(forHTTPHeaderField: "Set-Cookie"),
+                  let sessionCookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: baseURL)
+                    .first(where: { $0.name == "engram_session" }),
+                  Self.validSession(sessionCookie.value) else { throw GatewayError.invalidResponse }
+            secret = sessionCookie.value
+        }
+        let actor = try JSONDecoder().decode(Account.self, from: data)
+        guard ["owner", "member"].contains(actor.role), !actor.email.isEmpty, actor.org.id > 0 else {
+            throw GatewayError.signInRequired
+        }
+        let next = GatewaySession(token: secret, email: actor.email, workspaceID: actor.org.id, workspaceName: actor.org.name)
+        try store.setSession(next, for: baseURL)
+        session = next
+        requests = []
+    }
+
+    private static func validSession(_ value: String) -> Bool {
+        value.wholeMatch(of: #/ens_[A-Za-z0-9_-]{32}/#) != nil
+    }
+
+    func signOut() throws {
+        try store.setSession(nil, for: baseURL)
+        session = nil
+        requests = []
+    }
+
+    func bindings() throws -> [HostBinding] {
+        guard let session else { return [] }
+        return try store.bindings(for: baseURL, session: session)
+    }
+
+    func pair(code: String, label: String = "iPhone") async throws -> HostBinding {
+        struct Completion: Decodable {
+            let device: RemoteDevice
+            let hostEd25519PubHex, hostX25519PubHex: String
+            let relayUrl, lanUrl: String?
+        }
+        guard let session else { throw GatewayError.signInRequired }
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, code.utf16.count <= 128 else { throw GatewayError.invalidCode }
+        let routing = Self.routingID(for: code)
+        let signing = P256.Signing.PrivateKey()
+        let agreement = Curve25519.KeyAgreement.PrivateKey()
+        let response: Completion = try await request("/api/remote/pairing/complete", method: "POST", body: [
+            "pairingCode": code, "label": label, "kind": "ios", "displayProfile": "RichMobile",
+            "sigAlg": "EcdsaP256", "routingId": routing.gatewayHex,
+            "verifyKeyHex": signing.publicKey.x963Representation.gatewayHex,
+            "x25519PubHex": agreement.publicKey.rawRepresentation.gatewayHex
+        ])
+        let device = response.device
+        guard let id = Data(gatewayHex: device.id, count: 16), device.revokedAt == nil,
+              device.displayProfile == "RichMobile", device.sigAlg == "EcdsaP256", !device.hostId.isEmpty,
+              let ed = Data(gatewayHex: response.hostEd25519PubHex, count: 32),
+              let x = Data(gatewayHex: response.hostX25519PubHex, count: 32) else { throw GatewayError.invalidResponse }
+        let binding = HostBinding(
+            deviceBytes: id, hostID: device.hostId, label: device.label, routingID: routing,
+            hostEd25519: ed, hostX25519: x,
+            relayURL: try response.relayUrl.map { try Self.checkedURL($0, socket: true) },
+            lanURL: try response.lanUrl.map { try Self.checkedURL($0, socket: true) },
+            capsMask: device.capsMask
+        )
+        var hosts = try bindings()
+        guard !hosts.contains(where: { $0.id == binding.id }) else { throw GatewayError.invalidResponse }
+        hosts.append(binding)
+        try store.saveIdentity(signing: signing, agreement: agreement, for: binding)
+        do {
+            try store.setBindings(hosts, for: baseURL, session: session)
+        } catch {
+            try? store.removeIdentity(for: binding)
+            throw error
+        }
+        return binding
+    }
+
+    func relayToken(for binding: HostBinding) async throws -> String {
+        struct Token: Decodable { let token: String }
+        guard try bindings().contains(binding) else { throw GatewayError.unavailable }
+        let result: Token = try await request("/api/remote/relay-token", method: "POST", body: [
+            "deviceId": binding.deviceID, "routingId": binding.routingID.gatewayHex, "role": "controller"
+        ])
+        guard !result.token.isEmpty, try bindings().contains(binding) else { throw GatewayError.unavailable }
+        return result.token
+    }
+
+    func devices() async throws -> [RemoteDevice] {
+        struct Listing: Decodable { let devices: [RemoteDevice] }
+        let result: Listing = try await request("/api/remote/devices")
+        return result.devices
+    }
+
+    func revoke(deviceID: String) async throws -> Revocation {
+        guard let session else { throw GatewayError.signInRequired }
+        guard Data(gatewayHex: deviceID, count: 16) != nil else { throw GatewayError.invalidResponse }
+        let result: Revocation = try await request("/api/remote/devices/\(deviceID)", method: "DELETE")
+        guard result.ok else { throw GatewayError.invalidResponse }
+        let current = try bindings()
+        let remaining = current.filter { $0.deviceID != deviceID }
+        try store.setBindings(remaining, for: baseURL, session: session)
+        if let binding = current.first(where: { $0.deviceID == deviceID }) {
+            try store.removeIdentity(for: binding)
+        }
+        return result
+    }
+
+    func attention() async throws -> [AttentionRequest] {
+        struct Inbox: Decodable { let requests: [AttentionRequest] }
+        let inbox: Inbox
+        do {
+            inbox = try await request(attentionPath)
+        } catch GatewayError.status(404) where attentionPath == "/api/execution-attention" {
+            // gateway/src/org-api.ts currently mounts execution-attention.ts
+            // here. Discover on GET only. Never replay a decision POST.
+            attentionPath = "/api/attention"
+            inbox = try await request(attentionPath)
+        }
+        requests = inbox.requests
+        return requests
+    }
+
+    func resolve(_ request: AttentionRequest, choice: String, optionID: String? = nil,
+                 steeringNote: String? = nil) async throws -> AttentionRequest {
+        struct Result: Decodable { let request: AttentionRequest }
+        guard requests.contains(request) else { throw GatewayError.unavailable }
+        let body = try request.decisionBody(choice: choice, optionID: optionID, steeringNote: steeringNote)
+        // A timed-out decision has unknown delivery. Require a refresh before retrying.
+        requests.removeAll { $0.id == request.id }
+        let result: Result = try await self.request("\(attentionPath)/\(request.id)/decision", method: "POST", body: body)
+        let current = result.request
+        guard current.id == request.id, current.operationDigest == request.operationDigest,
+              current.decision == choice, current.decisionOptionId == optionID, current.status != "pending"
+        else { throw GatewayError.invalidResponse }
+        return current
+    }
+
+    private func request<T: Decodable>(_ path: String, method: String = "GET",
+                                       body: [String: String]? = nil) async throws -> T {
+        guard let session else { throw GatewayError.signInRequired }
+        let (data, _) = try await send(path, method: method, body: body,
+                                       cookie: session.token, workspaceID: session.workspaceID)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func send(_ path: String, method: String = "GET", body: [String: String]? = nil,
+                      cookie: String? = nil, workspaceID: Int? = nil) async throws -> (Data, HTTPURLResponse) {
+        let original = session
+        var request = URLRequest(url: baseURL.appending(path: path))
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue("1", forHTTPHeaderField: "X-Engram-Console")
+        if let cookie { request.setValue("engram_session=\(cookie)", forHTTPHeaderField: "Cookie") }
+        if let workspaceID { request.setValue(String(workspaceID), forHTTPHeaderField: "X-Engram-Workspace") }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(body)
+        }
+        let (data, response) = try await http.data(for: request)
+        try Task.checkCancellation()
+        guard session == original else { throw CancellationError() }
+        guard let response = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }
+        guard (200..<300).contains(response.statusCode) else { throw GatewayError.status(response.statusCode) }
+        return (data, response)
+    }
+}

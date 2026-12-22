@@ -1,0 +1,54 @@
+name: Edith
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  preGenCommand: bash prepare-assets.sh
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Edith:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - path: .build/Assets.xcassets
+      - path: ../../web/vendor/LICENSE-lucide.txt
+    dependencies:
+      - framework: Frameworks/EdithMobileFFI.xcframework
+        embed: false
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: computer.ani.edith.ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Hold the microphone to dictate a steering message for your session.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Turn your speech into an editable message for you to review before sending.
+  EdithTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Edith
+      - framework: Frameworks/EdithMobileFFI.xcframework
+        embed: false
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: computer.ani.edith.ios.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Edith.app/Edith
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  Edith:
+    build:
+      targets:
+        Edith: all
+        EdithTests: [test]
+    test:
+      targets: [EdithTests]

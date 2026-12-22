@@ -1,0 +1,232 @@
+import CryptoKit
+import Foundation
+
+enum RelayFailure: Error {
+    case malformed, denied, disconnected, invalidGate
+}
+
+typealias WireObject = [String: Any]
+
+// Rust emits JSON numbers through 2^53 - 1 and decimal strings beyond it.
+private func integer<T: FixedWidthInteger>(_ value: Any?) throws -> T {
+    if let text = (value as? String) ?? (value as? NSNumber)?.stringValue,
+       let number = T(text) { return number }
+    throw RelayFailure.malformed
+}
+
+struct SessionEnvelope {
+    let id: String
+    let epoch: UInt64
+    let sequence: UInt64
+    let body: Any
+
+    static func decode(_ frame: Data) throws -> Self? {
+        let json = try MobileFFI.decodeEnvelope(frame)
+        let value = try JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed)
+        if value is NSNull { return nil }
+        guard let object = value as? WireObject, let id = object["session_id"] as? String,
+              let body = object["body"] else { throw RelayFailure.malformed }
+        return try Self(id: id, epoch: integer(object["session_epoch"]),
+                        sequence: integer(object["seq"]), body: body)
+    }
+
+    func encode() throws -> Data {
+        try MobileFFI.encodeEnvelope(JSONSerialization.data(withJSONObject: [
+            "session_id": id, "session_epoch": String(epoch), "seq": String(sequence),
+            "timestamp_ms": String(Int64(Date.now.timeIntervalSince1970 * 1000)), "body": body
+        ] as WireObject))
+    }
+
+    static func randomID() -> [UInt8] {
+        SymmetricKey(size: .bits128).withUnsafeBytes { Array($0) }
+    }
+
+    static func control(_ name: String, _ arguments: WireObject = [:]) -> WireObject {
+        var payload = arguments
+        payload["command_id"] = randomID()
+        return ["Control": [name: payload]]
+    }
+}
+
+enum GateChoice: Equatable {
+    case approve, deny, reply(String)
+
+    var wireValue: Any {
+        switch self {
+        case .approve: "Approve"
+        case .deny: "Deny"
+        case let .reply(text): ["Reply": text]
+        }
+    }
+}
+
+struct SessionGate: Identifiable, Equatable {
+    let id: String
+    let bootEpoch: UInt64
+    let digest: [UInt8]
+    let expiryMS: Int64
+    let kind: String
+    let summary: String
+    let repo: String?
+    let taint: String
+    var submitted = false
+
+    var expiresAt: Date { Date(timeIntervalSince1970: TimeInterval(expiryMS) / 1000) }
+
+    init(_ object: WireObject) throws {
+        guard let gateID = object["gate_id"] as? String,
+              let bytes = object["operation_digest"] as? [UInt8], bytes.count == 32,
+              let kind = object["kind"] as? String, let summary = object["summary"] as? String,
+              let taint = object["taint"] as? String else { throw RelayFailure.malformed }
+        id = gateID
+        bootEpoch = try integer(object["boot_epoch"])
+        digest = bytes
+        expiryMS = try integer(object["expires_at_ms"])
+        self.kind = kind
+        self.summary = summary
+        self.taint = taint
+        repo = object["repo"] as? String
+    }
+
+    func signedControl(_ choice: GateChoice, sessionID: String, epoch: UInt64,
+                       binding: HostBinding, key: P256.Signing.PrivateKey) throws -> WireObject {
+        guard !submitted, expiresAt > .now, !summary.isEmpty else { throw RelayFailure.invalidGate }
+        switch choice {
+        case .approve where kind == "Question": throw RelayFailure.invalidGate
+        case .reply(let text) where kind != "Question" || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            throw RelayFailure.invalidGate
+        default: break
+        }
+        let context: WireObject = [
+            "host_ed25519_pub": Array(binding.hostEd25519), "boot_epoch": String(bootEpoch),
+            "session_id": sessionID, "session_epoch": String(epoch)
+        ]
+        var signature: WireObject = ["alg": "EcdsaP256", "bytes": [UInt8](repeating: 0, count: 64)]
+        var decision: WireObject = [
+            "gate_id": id, "operation_digest": digest, "decision": choice.wireValue,
+            "gate_expires_at_ms": String(expiryMS), "repo": repo as Any,
+            "device_id": Array(binding.deviceBytes), "nonce": SessionEnvelope.randomID(),
+            "signature": signature
+        ]
+        let bytes = try MobileFFI.gateSigningBytes(
+            context: JSONSerialization.data(withJSONObject: context),
+            decision: JSONSerialization.data(withJSONObject: decision))
+        let raw = try key.signature(for: bytes).rawRepresentation
+        signature["bytes"] = Array(try MobileFFI.normalizeP256LowS(raw))
+        decision["signature"] = signature
+        return SessionEnvelope.control(kind == "ClearTaint" ? "ClearTaint" : "Decide", ["decision": decision])
+    }
+}
+
+struct LiveSession: Identifiable {
+    struct Entry: Identifiable {
+        enum Kind { case text, diff, resolution }
+        let id: UInt64
+        let kind: Kind
+        let text: String
+    }
+
+    let id: String
+    let epoch: UInt64
+    var tier: String?
+    var status: String?
+    var lastSequence: UInt64?
+    var output: [Entry] = []
+    var screen = TerminalScreen()
+    var gates: [SessionGate] = []
+    var taint = ""
+    var awaitingSnapshot = false
+
+    var resumeBody: WireObject {
+        ["ResumeFrom": ["session_epoch": String(epoch), "last_seq": String(lastSequence ?? 0),
+                        "display_profile": "RichMobile"]]
+    }
+
+    var tierName: String {
+        switch tier {
+        case "NativeRpc": "Native RPC"
+        case "LivePty": "Live terminal"
+        case "ObservedHook": "Observed + hook"
+        default: "Session"
+        }
+    }
+
+    var statusText: String {
+        switch status {
+        case "WaitingPermission": "Needs permission"
+        case "WaitingQuestion": "Needs an answer"
+        default: status ?? "Status unknown"
+        }
+    }
+
+    private mutating func append(_ text: String, kind: Entry.Kind, sequence: UInt64) {
+        output.append(Entry(id: sequence, kind: kind, text: text))
+        // Bound both the number and size of rendered rows on long-lived sessions.
+        var bytes = 0
+        for index in output.indices.reversed() {
+            bytes += output[index].text.utf8.count
+            if bytes > 512 * 1024 || output.count - index > 256 {
+                output.removeFirst(index + 1)
+                break
+            }
+        }
+    }
+
+    /// Returns a recovery command only if the screen needs a fresh base.
+    mutating func apply(_ envelope: SessionEnvelope) throws -> WireObject? {
+        guard id == envelope.id, epoch == envelope.epoch else { throw RelayFailure.malformed }
+        let seq = envelope.sequence
+        if let lastSequence, seq <= lastSequence { return nil }
+        lastSequence = seq
+        guard let body = envelope.body as? WireObject, let event = body["Event"] as? WireObject else { return nil }
+        if let update = event["Status"] as? WireObject {
+            tier = update["tier"] as? String
+            status = update["status"] as? String
+            if status == "Exited" { gates.removeAll() }
+        } else if let payload = event["Output"] as? WireObject {
+            if let text = payload["Text"] as? String {
+                append(text, kind: .text, sequence: seq)
+            } else if let diff = payload["Diff"] as? String {
+                append(diff, kind: .diff, sequence: seq)
+            } else if let bytes = payload["PtyChunk"] as? [UInt8] {
+                append(String(decoding: bytes, as: UTF8.self), kind: .text, sequence: seq)
+            } else {
+                // A single-session bridge can emit a patch before its first Status.
+                if tier == nil { tier = "LivePty" }
+                do {
+                    let previous = screen.revision
+                    if let patch = payload["TerminalPatch"] as? WireObject {
+                        try screen.apply(patch: patch)
+                    } else if let chunk = payload["SnapshotChunk"] as? WireObject {
+                        try screen.append(chunk: chunk)
+                    }
+                    if previous != screen.revision { awaitingSnapshot = false }
+                } catch {
+                    if !awaitingSnapshot {
+                        awaitingSnapshot = true
+                        return SessionEnvelope.control("RequestSnapshot")
+                    }
+                }
+            }
+        } else if let object = event["DecisionGate"] as? WireObject {
+            let gate = try SessionGate(object)
+            gates.removeAll { $0.expiresAt <= .now }
+            if let existing = gates.first(where: { $0.id == gate.id }) {
+                var original = existing
+                original.submitted = false
+                guard original == gate else { throw RelayFailure.invalidGate }
+            } else if gate.expiresAt > .now {
+                guard gates.count < 128 else { throw RelayFailure.malformed }
+                gates.append(gate)
+            }
+        } else if let resolved = event["GateResolved"] as? WireObject,
+                  let gateID = resolved["gate_id"] as? String {
+            gates.removeAll { $0.id == gateID }
+            let choice = (resolved["decision"] as? String) ?? "Reply"
+            append("Host confirmed · \(choice)", kind: .resolution, sequence: seq)
+        } else if let flags = event["TaintChanged"] as? String {
+            taint = flags
+        }
+        return nil
+    }
+}
