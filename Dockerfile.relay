@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.88-bookworm AS builder
+WORKDIR /src
+
+# Copy only workspace metadata and crates required to build edith-relay.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/edith-proto crates/edith-proto
+COPY crates/edith-relay crates/edith-relay
+COPY crates/edith-pty crates/edith-pty
+COPY crates/edith-mobile-ffi crates/edith-mobile-ffi
+COPY crates/edith-remote-fw crates/edith-remote-fw
+COPY crates/engram-core crates/engram-core
+COPY crates/engram-core-ffi crates/engram-core-ffi
+COPY crates/engram-hook crates/engram-hook
+COPY crates/engramd crates/engramd
+
+RUN cargo build --release --locked -p edith-relay
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home edith
+
+USER edith
+WORKDIR /home/edith
+COPY --from=builder /src/target/release/edith-relay /usr/local/bin/edith-relay
+
+# Public WebSocket relay listener (8787) and private admin/health listener (8788).
+ENV EDITH_RELAY_LISTEN=0.0.0.0:8787 \
+    EDITH_RELAY_HEALTH_LISTEN=127.0.0.1:8788
+EXPOSE 8787 8788
+
+ENTRYPOINT ["/usr/local/bin/edith-relay"]
