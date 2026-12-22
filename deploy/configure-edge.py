@@ -6,6 +6,7 @@ Only per-rule POST/PATCH endpoints are used; no ruleset replacement or deletion.
 """
 import argparse
 import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -18,7 +19,7 @@ import urllib.request
 API = "https://api.cloudflare.com/client/v4"
 PROJECT = "ani-hq"
 ZONE = "ani.computer"
-HOST = "engram.ani.computer"
+DEFAULT_HOST = "engram.ani.computer"
 PHASE = "http_config_settings"
 SECRETS = ("cloudflare-api-token", "cloudflare-zone-id")
 REFS = ("engram_self_contained_pages", "engram_machine_clients")
@@ -28,12 +29,6 @@ MACHINE_PATHS = (
     "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
     "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration",
     "/.well-known/openid-configuration/mcp",
-)
-EXPRESSIONS = (
-    '(http.host eq "' + HOST + '")',
-    '(http.host eq "' + HOST + '" and (http.request.uri.path in {'
-    + " ".join(json.dumps(path) for path in MACHINE_PATHS)
-    + '} or starts_with(http.request.uri.path, "/api/")))',
 )
 PARAMETERS = ({"disable_rum": True, "email_obfuscation": False}, {"bic": False})
 DRAFT = pathlib.Path(__file__).with_name("cloudflare-config-rules.json")
@@ -54,7 +49,24 @@ def require(condition, code, stage="configuration_read"):
         raise EdgeError(code, stage)
 
 
-def load_rules(path=DRAFT):
+def hostname(value):
+    if not value.isascii() or len(value) > 253 or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]", value.lower()):
+        raise argparse.ArgumentTypeError("expected a bare DNS hostname, e.g. edith.example.com")
+    return value.lower()
+
+
+def expressions(host):
+    match = "http.host eq " + json.dumps(host)
+    return (
+        "(" + match + ")",
+        "(" + match + " and (http.request.uri.path in {"
+        + " ".join(json.dumps(path) for path in MACHINE_PATHS)
+        + '} or starts_with(http.request.uri.path, "/api/")))',
+    )
+
+
+def load_rules(path=DRAFT, host=DEFAULT_HOST):
     try:
         raw = pathlib.Path(path).read_bytes()
         require(len(raw) <= 16_384, "invalid_prepared_rules", "plan")
@@ -64,7 +76,8 @@ def load_rules(path=DRAFT):
     except Exception:
         raise EdgeError("invalid_prepared_rules", "plan") from None
     require(isinstance(rules, list) and len(rules) == 2, "invalid_prepared_rules", "plan")
-    for rule, ref, expression, parameters in zip(rules, REFS, EXPRESSIONS, PARAMETERS):
+    # Verify the checked-in draft exactly before rendering any other hostname.
+    for rule, ref, expression, parameters in zip(rules, REFS, expressions(DEFAULT_HOST), PARAMETERS):
         require(isinstance(rule, dict) and set(rule) == FIELDS, "invalid_prepared_rules", "plan")
         require(rule["ref"] == ref and rule["expression"] == expression
                 and rule["action"] == "set_config" and rule["enabled"] is True,
@@ -75,12 +88,18 @@ def load_rules(path=DRAFT):
                 and set(rule["action_parameters"]) == set(parameters)
                 and all(rule["action_parameters"][key] is value for key, value in parameters.items()),
                 "invalid_prepared_rules", "plan")
+    if host != DEFAULT_HOST:
+        # Stable, bounded refs let old and new hosts coexist in one zone.
+        suffix = hashlib.sha256(host.encode("ascii")).hexdigest()[:16]
+        for rule, expression in zip(rules, expressions(host)):
+            rule["expression"] = expression
+            rule["ref"] += "_" + suffix
     return rules
 
 
-def plan(rules):
-    return {"mode": "plan", "offline": True, "project": PROJECT, "zone": ZONE,
-            "hostname": HOST, "phase": PHASE, "rules": rules,
+def plan(rules, host=DEFAULT_HOST, zone_name=ZONE):
+    return {"mode": "plan", "offline": True, "project": PROJECT, "zone": zone_name,
+            "hostname": host, "phase": PHASE, "rules": rules,
             "credentialSources": list(SECRETS), "mutations": "owned per-rule POST/PATCH only",
             "missingEntrypoint": "refuse; create a Configuration Rule in the dashboard first",
             "requiredPermissions": ["Zone Read", "Config Settings Read", "Config Settings Write"],
@@ -178,8 +197,9 @@ def owned_rules(state, desired):
     return found
 
 
-def unrelated_snapshot(state):
-    return [copy.deepcopy(rule) for rule in state["rules"] if rule.get("ref") not in REFS]
+def unrelated_snapshot(state, desired):
+    refs = {rule["ref"] for rule in desired}
+    return [copy.deepcopy(rule) for rule in state["rules"] if rule.get("ref") not in refs]
 
 
 def preserve_unrelated(state, baseline):
@@ -198,19 +218,19 @@ def matches(rule, target):
 def verified(state, desired):
     found = owned_rules(state, desired)
     return (len(found) == 2 and all(matches(found[target["ref"]], target) for target in desired)
-            and [rule.get("ref") for rule in state["rules"][-2:]] == list(REFS))
+            and [rule.get("ref") for rule in state["rules"][-2:]] == [rule["ref"] for rule in desired])
 
 
-def configure(api, zone, desired):
+def configure(api, zone, desired, host=DEFAULT_HOST, zone_name=ZONE):
     attempted = False
     changes = 0
     try:
         identity = api.request("GET", "/zones/" + zone, stage="zone_identity")
-        require(identity.get("id") == zone and identity.get("name") == ZONE
+        require(identity.get("id") == zone and identity.get("name") == zone_name
                 and identity.get("status") == "active", "zone_identity_mismatch", "zone_identity")
         state = entrypoint(api, zone)
         initial_id = state["id"]
-        baseline = unrelated_snapshot(state)
+        baseline = unrelated_snapshot(state, desired)
         owned_rules(state, desired)  # Check BOTH refs before any write.
         if not verified(state, desired):
             for target in desired:
@@ -235,8 +255,8 @@ def configure(api, zone, desired):
         require(final["id"] == initial_id, "configuration_entrypoint_changed", "configuration_verify")
         preserve_unrelated(final, baseline)
         require(verified(final, desired), "owned_rules_not_verified", "configuration_verify")
-        return {"ok": True, "mode": "run", "zone": ZONE, "hostname": HOST, "verified": True,
-                "changedRules": changes, "ownedRefs": list(REFS), "unrelatedRulesPreserved": True}
+        return {"ok": True, "mode": "run", "zone": zone_name, "hostname": host, "verified": True,
+                "changedRules": changes, "ownedRefs": [rule["ref"] for rule in desired], "unrelatedRulesPreserved": True}
     except EdgeError as error:
         error.changes_possible = error.changes_possible or attempted
         raise
@@ -244,12 +264,12 @@ def configure(api, zone, desired):
         raise EdgeError("configuration_failed", changes_possible=attempted) from None
 
 
-def failure(error):
+def failure(error, zone_name=ZONE):
     report = {"ok": False, "reason": error.code, "stage": error.stage,
               "changesMayHaveApplied": error.changes_possible}
     if error.code == "permission_denied":
-        report["requiredPermission"] = ("Zone Read scoped to ani.computer" if error.stage == "zone_identity"
-                                         else "Config Settings Read and Config Settings Write scoped to ani.computer")
+        report["requiredPermission"] = (f"Zone Read scoped to {zone_name}" if error.stage == "zone_identity"
+                                         else f"Config Settings Read and Config Settings Write scoped to {zone_name}")
         report["nextStep"] = "Use the Cloudflare dashboard or an appropriately scoped token; do not broaden zone security settings"
     if error.code == "configuration_entrypoint_missing":
         report["nextStep"] = "Create a hostname-scoped Configuration Rule in the Cloudflare dashboard, then rerun; no entrypoint was created"
@@ -259,21 +279,31 @@ def failure(error):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--project", choices=(PROJECT,), default=PROJECT)
+    parser.add_argument("--host", type=hostname, default=DEFAULT_HOST, help="Exact public hostname")
+    parser.add_argument("--zone", type=hostname, help="Expected Cloudflare zone, required for --run outside ani.computer")
     parser.add_argument("--run", action="store_true", help="Apply the two prepared rules using dedicated in-memory secrets")
     args = parser.parse_args(argv)
+    # Zone boundaries cannot be inferred from arbitrary DNS label counts.
+    zone_name = args.zone
+    if zone_name is None and (args.host == ZONE or args.host.endswith("." + ZONE)):
+        zone_name = ZONE
+    if zone_name and args.host != zone_name and not args.host.endswith("." + zone_name):
+        parser.error("--host must belong to --zone")
+    if args.run and not zone_name:
+        parser.error("provide --zone to verify the destination zone before applying rules")
     try:
-        desired = load_rules()
+        desired = load_rules(host=args.host)
         if not args.run:
-            print(json.dumps(plan(desired), indent=2, sort_keys=True))
+            print(json.dumps(plan(desired, args.host, zone_name), indent=2, sort_keys=True))
             return 0
         token, zone = (read_secret(name) for name in SECRETS)
         require(ID.fullmatch(zone), "invalid_zone_credential", "credentials")
-        print(json.dumps(configure(Cloudflare(token), zone, desired), sort_keys=True))
+        print(json.dumps(configure(Cloudflare(token), zone, desired, args.host, zone_name), sort_keys=True))
         return 0
     except EdgeError as error:
-        print(json.dumps(failure(error), sort_keys=True), file=sys.stderr)
+        print(json.dumps(failure(error, zone_name), sort_keys=True), file=sys.stderr)
         return 1
     except Exception:
         print(json.dumps(failure(EdgeError("configuration_failed"))), file=sys.stderr)

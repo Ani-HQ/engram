@@ -300,16 +300,12 @@ struct HandoffTaskEntry: Decodable, Identifiable, Equatable {
 }
 
 private func isSelfEngramHost(appPath: String?, appName: String?) -> Bool {
-    if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines),
-       (name.caseInsensitiveCompare("Engram") == .orderedSame || name.caseInsensitiveCompare("Edith") == .orderedSame) {
+    if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       ["edith", "engram", "edith.app", "engram.app"].contains(name) {
         return true
     }
-    if let path = appPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !path.isEmpty,
-       URL(fileURLWithPath: path).lastPathComponent.caseInsensitiveCompare("Engram.app") == .orderedSame {
-        return true
-    }
-    return false
+    guard let path = appPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return false }
+    return ["edith.app", "engram.app"].contains(URL(fileURLWithPath: path).lastPathComponent.lowercased())
 }
 
 private func friendlyHostAppLabel(from terminal: TerminalFocusInfo?) -> String? {
@@ -1147,6 +1143,25 @@ struct RemoteStatusResponse: Decodable, Equatable {
     let error: String?
 }
 
+enum HostPreset: String {
+    case cloud = "https://engram.ani.computer"
+    case local = "http://127.0.0.1:8787"
+    case custom
+
+    func origin(customHost: String) -> String? {
+        guard self == .custom else { return rawValue }
+        let value = customHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URLComponents(string: value, encodingInvalidCharacters: false),
+              let host = url.host?.lowercased(), !host.isEmpty,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host)),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.isEmpty || url.path == "/",
+              url.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return value.hasSuffix("/") ? String(value.dropLast()) : value
+    }
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     @Published var overview: AdminOverview?
@@ -1154,7 +1169,9 @@ final class DaemonController: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var busyHarness: String?
     @Published var busyApprovalId: String?
-    @Published var selectedHostPreset: String = "https://engram.ani.computer"
+    @Published var selectedHostPreset: HostPreset = .cloud
+    @Published var customHost = ""
+    var signInHost: String? { selectedHostPreset.origin(customHost: customHost) }
     @Published var ruleInput: String = ""
     @Published var compiledRule: CompiledRulePreview?
     @Published var isCompilingRule: Bool = false
@@ -1529,6 +1546,11 @@ final class DaemonController: ObservableObject {
                 self.isRefreshingOverview = false
                 if code == 200, let data, let decoded = try? JSONDecoder().decode(AdminOverview.self, from: data) {
                     self.consecutiveOverviewFailures = 0
+                    // Periodic refreshes must leave a sign-in choice or draft in progress alone.
+                    if let host = decoded.daemon.host, !host.isEmpty, host != self.overview?.daemon.host {
+                        self.selectedHostPreset = HostPreset(rawValue: host) ?? .custom
+                        if self.selectedHostPreset == .custom { self.customHost = host }
+                    }
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         self.overview = decoded
                         if bootGen == nil || bootGen == self.bootGeneration {
@@ -1548,9 +1570,6 @@ final class DaemonController: ObservableObject {
                                 self.lastMessage = msg
                             }
                         }
-                    }
-                    if let h = decoded.daemon.host, !h.isEmpty {
-                        self.selectedHostPreset = h
                     }
                     if decoded.cloudSyncing {
                         let wsName = decoded.workspace?.name ?? "Edith"
@@ -2624,7 +2643,7 @@ final class DaemonController: ObservableObject {
     func consoleURL(hash: String? = nil) -> URL? {
         let rawHost = (overview?.daemon.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? overview!.daemon.host!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : selectedHostPreset
+            : signInHost ?? HostPreset.cloud.rawValue
         let trimmed = rawHost.hasSuffix("/") ? String(rawHost.dropLast()) : rawHost
         let appBase = trimmed.hasSuffix("/app") ? trimmed : "\(trimmed)/app"
         let full = hash.map { "\(appBase)#\($0)" } ?? appBase
@@ -3193,22 +3212,35 @@ struct MenuBarPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 6) {
-                    HostPill(
-                        title: "Edith Cloud",
-                        selected: controller.selectedHostPreset == "https://engram.ani.computer"
-                    ) {
-                        controller.selectedHostPreset = "https://engram.ani.computer"
+                    HostPill(title: "Edith Cloud", selected: controller.selectedHostPreset == .cloud) {
+                        controller.selectedHostPreset = .cloud
                     }
-                    HostPill(
-                        title: "Local :8787",
-                        selected: controller.selectedHostPreset == "http://127.0.0.1:8787"
-                    ) {
-                        controller.selectedHostPreset = "http://127.0.0.1:8787"
+                    HostPill(title: "Local :8787", selected: controller.selectedHostPreset == .local) {
+                        controller.selectedHostPreset = .local
+                    }
+                    HostPill(title: "Custom", selected: controller.selectedHostPreset == .custom) {
+                        controller.selectedHostPreset = .custom
+                    }
+                }
+                .disabled(controller.isBusy)
+
+                if controller.selectedHostPreset == .custom {
+                    TextField("https://host.example.com", text: $controller.customHost)
+                        .accessibilityLabel("Custom host URL")
+                        .autocorrectionDisabled()
+                        .disabled(controller.isBusy)
+                    if !controller.customHost.isEmpty && controller.signInHost == nil {
+                        Text("Enter an HTTPS host without credentials, path or query. HTTP works on localhost.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.warning)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
                 Button {
-                    controller.startDeviceSignIn(host: controller.selectedHostPreset, connectAll: true)
+                    if let host = controller.signInHost {
+                        controller.startDeviceSignIn(host: host, connectAll: true)
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "bolt.fill")
@@ -3222,7 +3254,7 @@ struct MenuBarPopoverView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(controller.isBusy)
+                .disabled(controller.isBusy || controller.signInHost == nil)
             }
         }
         .padding(10)
@@ -4882,8 +4914,10 @@ private final class BrandLogoStore {
             candidates.append(res.appendingPathComponent("brands"))
         }
         candidates.append(home.appendingPathComponent(".local/share/engram/brands"))
-        candidates.append(home.appendingPathComponent(".local/share/engram/dist/Engram.app/Contents/Resources/brands"))
+        candidates.append(URL(fileURLWithPath: "/Applications/Edith.app/Contents/Resources/brands"))
         candidates.append(URL(fileURLWithPath: "/Applications/Engram.app/Contents/Resources/brands"))
+        candidates.append(home.appendingPathComponent(".local/share/engram/dist/Edith.app/Contents/Resources/brands"))
+        candidates.append(home.appendingPathComponent(".local/share/engram/dist/Engram.app/Contents/Resources/brands"))
 
         for dir in candidates {
             let manifestURL = dir.appendingPathComponent("manifest.json")

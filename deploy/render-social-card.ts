@@ -12,6 +12,7 @@ const muted = color("muted");
 const accent = color("accent");
 const cardFonts = resolve(root, "gateway/assets/card-fonts");
 const fontFamily = "Inter Variable Display, Inter, Arial, sans-serif";
+const hostname = new URL(process.env.ENGRAM_PUBLIC_URL || "https://engram.ani.computer").hostname;
 
 const markSvg = readFileSync(resolve(root, "web/brand/engram-mark.svg"), "utf8");
 const markPath = markSvg.match(/<path\b[^>]*\bd="([^"]+)"/i)?.[1];
@@ -116,9 +117,7 @@ ${cross(1172, 602)}
   <text x="395" y="492" fill="#9ca8a3" font-size="13" font-weight="600" text-anchor="middle">+ 16 more</text>
 
   <!-- Footer URL -->
-  <text x="68" y="564" fill="#7c8984" font-size="16" font-weight="400">engram.ani.computer</text>
-  <text x="242" y="564" fill="#4f5b56" font-size="16" font-weight="400">·</text>
-  <text x="258" y="564" fill="#7c8984" font-size="15" font-weight="400">MIT self-hostable</text>
+  <text x="68" y="564" fill="#7c8984" font-size="16" font-weight="400">${Bun.escapeHTML(hostname)}<tspan dx="12" fill="#4f5b56">·</tspan><tspan dx="12" font-size="15">MIT self-hostable</tspan></text>
 
   <!-- Right column: sculpted product preview cards -->
   <!-- Card 1: Remote Approval HUD -->
