@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026122201;
+export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026122202;
 
 // Execution permission tickets are central private control metadata. They never
 // become memory-sharing approvals or public-profile receipts.
@@ -110,4 +110,19 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     UNIQUE(org_id, reviewer_email, endpoint_hash)
   )`;
   await db`CREATE INDEX IF NOT EXISTS execution_push_subscriptions_reviewer_idx ON execution_push_subscriptions(org_id, reviewer_email, created_at DESC)`;
+  await db`CREATE TABLE IF NOT EXISTS execution_apns_devices (
+    id text PRIMARY KEY,
+    org_id int NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    reviewer_email text NOT NULL,
+    reviewer_member_id bigint NOT NULL,
+    device_token text NOT NULL,
+    token_hash text NOT NULL,
+    environment text NOT NULL CHECK (environment IN ('production', 'sandbox')),
+    bundle_id text NOT NULL,
+    device_label text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    last_used_at timestamptz,
+    UNIQUE(org_id, reviewer_email, token_hash)
+  )`;
+  await db`CREATE INDEX IF NOT EXISTS execution_apns_devices_reviewer_idx ON execution_apns_devices(org_id, reviewer_email, created_at DESC)`;
 }

@@ -7,7 +7,7 @@ describe("/download/macos redirect contract", () => {
     const devTs = readFileSync(new URL("../web/dev-server.ts", import.meta.url), "utf8");
     const configTs = readFileSync(new URL("../gateway/src/config.ts", import.meta.url), "utf8");
 
-    expect(configTs).toContain("https://github.com/Ani-HQ/engram/releases/download/v0.1.0/Engram-macOS-arm64.dmg");
+    expect(configTs).toContain("https://github.com/Ani-HQ/engram/releases/download/v0.2.0/Edith-macOS-arm64.dmg");
     expect(configTs).toContain("EDITH_MACOS_DMG_URL");
     expect(webTs).toContain('url.pathname === "/download/macos"');
     expect(webTs).toContain('Location: config.macosDownloadUrl');

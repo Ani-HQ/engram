@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 import UserNotifications
 
 @MainActor
@@ -14,6 +15,14 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         case approve, deny, reply(String), open
     }
 
+    static var apnsEnvironment: String {
+        #if DEBUG
+        "sandbox"
+        #else
+        "production"
+        #endif
+    }
+
     private enum Identifier {
         static let prefix = "edith.pending."
         static let approve = "EDITH_APPROVE"
@@ -23,7 +32,12 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     @Published private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     @Published private(set) var errorMessage: String?
+    @Published private(set) var deviceToken: String?
+    @Published private(set) var pushRegistered = false
+    @Published private(set) var pushStatusNote: String?
     var onAction: (@MainActor @Sendable (String, Action) async -> Void)?
+    var onDeviceToken: (@MainActor @Sendable (String, String) async -> Void)?
+    var onRemoteAction: (@MainActor @Sendable (String, Kind, Action) async -> Void)?
 
     private let center = UNUserNotificationCenter.current()
     private var scheduling: [String: UUID] = [:]
@@ -49,16 +63,46 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     func refresh() async {
         authorizationStatus = await center.notificationSettings().authorizationStatus
+        if [.authorized, .provisional, .ephemeral].contains(authorizationStatus) {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
     }
 
     func requestPermission() async {
         errorMessage = nil
         do {
-            _ = try await center.requestAuthorization(options: [.alert, .sound])
+            let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            if granted {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
         } catch {
             errorMessage = "Couldn’t request notifications. Check Settings and try again."
         }
         await refresh()
+    }
+
+    func didRegisterRemoteToken(_ data: Data) {
+        let hex = data.map { String(format: "%02x", $0) }.joined()
+        deviceToken = hex
+        pushStatusNote = nil
+        let env = Self.apnsEnvironment
+        Task { [weak self] in
+            await self?.onDeviceToken?(hex, env)
+        }
+    }
+
+    func didFailRemoteRegistration(_ error: Error) {
+        #if targetEnvironment(simulator)
+        _ = error
+        #else
+        pushRegistered = false
+        pushStatusNote = "Couldn’t register for push alerts right now."
+        #endif
+    }
+
+    func setPushRegistered(_ registered: Bool, note: String? = nil) {
+        pushRegistered = registered
+        pushStatusNote = note
     }
 
     /// Use an opaque request ID. Keep operations, session output and keys off the lock screen.
@@ -109,21 +153,35 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
         let request = response.notification.request
+        let isRemote = request.trigger is UNPushNotificationTrigger || request.content.userInfo["edith"] != nil
+
+        if isRemote {
+            guard let edith = request.content.userInfo["edith"] as? [AnyHashable: Any],
+                  let requestId = edith["requestId"] as? String,
+                  !requestId.isEmpty else { return }
+            let kind = Kind(rawValue: request.content.categoryIdentifier) ?? .review
+            guard let action = Self.mapAction(kind: kind, response: response) else { return }
+            await onRemoteAction?(requestId, kind, action)
+            return
+        }
+
         guard request.trigger == nil, request.identifier.hasPrefix(Identifier.prefix),
               let kind = Kind(rawValue: request.content.categoryIdentifier) else { return }
         let id = String(request.identifier.dropFirst(Identifier.prefix.count))
-        guard !id.isEmpty else { return }
-        let action: Action
+        guard !id.isEmpty, let action = Self.mapAction(kind: kind, response: response) else { return }
+        await onAction?(id, action)
+    }
+
+    private nonisolated static func mapAction(kind: Kind, response: UNNotificationResponse) -> Action? {
         switch (kind, response.actionIdentifier) {
-        case (_, UNNotificationDefaultActionIdentifier): action = .open
-        case (.permission, Identifier.approve): action = .approve
-        case (.permission, Identifier.deny): action = .deny
+        case (_, UNNotificationDefaultActionIdentifier): return .open
+        case (.permission, Identifier.approve): return .approve
+        case (.permission, Identifier.deny): return .deny
         case (.question, Identifier.reply):
             guard let input = response as? UNTextInputNotificationResponse,
-                  !input.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            action = .reply(input.userText)
-        default: return
+                  !input.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .reply(input.userText)
+        default: return nil
         }
-        await onAction?(id, action)
     }
 }

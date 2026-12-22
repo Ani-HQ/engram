@@ -19,6 +19,14 @@ import {
   saveReviewerPushSubscription,
   type PushSendOptions,
 } from "./web-push";
+import {
+  dispatchApnsToReviewer,
+  isApnsConfigured,
+  listReviewerApnsDevices,
+  removeReviewerApnsDevice,
+  saveReviewerApnsDevice,
+  type ApnsSendOptions,
+} from "./apns-push";
 
 const PRODUCT_LABELS: Record<string, string> = {
   "claude-code": "Claude Code",
@@ -211,7 +219,15 @@ export async function decideExecutionRequest(token: TokenRecord, value: string, 
 }
 export async function listAttentionPushState(token: TokenRecord, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
-  return listReviewerPushState(actor.orgId, actor.email!, db);
+  const [webPush, apnsDevices] = await Promise.all([
+    listReviewerPushState(actor.orgId, actor.email!, db),
+    listReviewerApnsDevices(actor.orgId, actor.email!, db),
+  ]);
+  return {
+    ...webPush,
+    apnsConfigured: isApnsConfigured(),
+    apnsDevices,
+  };
 }
 export async function subscribeAttentionPush(token: TokenRecord, raw: unknown, db: postgres.Sql = sql, options: { allowLoopbackForTest?: boolean } = {}) {
   const actor = requirePerson(token); checkWorkspace(actor);
@@ -222,23 +238,56 @@ export async function unsubscribeAttentionPush(token: TokenRecord, raw: unknown,
   const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
   return removeReviewerPushSubscription(actor.orgId, actor.email!, raw, db, options);
 }
-export async function sendTestAttentionPush(token: TokenRecord, db: postgres.Sql = sql, options: PushSendOptions = {}) {
+export async function registerAttentionApnsDevice(token: TokenRecord, raw: unknown, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor);
   const member = await reviewerMembership(actor, db);
-  const delivery = await dispatchPushToReviewer(
-    actor.orgId,
-    actor.email!,
-    member.id,
-    {
-      kind: "attention_test",
-      title: "Edith push alerts active",
-      body: "Approve, deny, or voice-steer waiting agents straight from your alerts.",
-      tag: `engram-push-test-${actor.orgId}`,
-      url: "/app#inbox",
-    },
-    db,
-    options,
-  );
+  return saveReviewerApnsDevice(actor.orgId, actor.email!, member.id, raw, db);
+}
+export async function unregisterAttentionApnsDevice(token: TokenRecord, raw: unknown, db: postgres.Sql = sql) {
+  const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
+  return removeReviewerApnsDevice(actor.orgId, actor.email!, raw, db);
+}
+export async function sendTestAttentionPush(
+  token: TokenRecord,
+  db: postgres.Sql = sql,
+  options: PushSendOptions = {},
+  apnsOptions: ApnsSendOptions = {},
+) {
+  const actor = requirePerson(token); checkWorkspace(actor);
+  const member = await reviewerMembership(actor, db);
+  const [webDelivery, apnsDelivery] = await Promise.all([
+    dispatchPushToReviewer(
+      actor.orgId,
+      actor.email!,
+      member.id,
+      {
+        kind: "attention_test",
+        title: "Edith push alerts active",
+        body: "Approve, deny, or voice-steer waiting agents straight from your alerts.",
+        tag: `engram-push-test-${actor.orgId}`,
+        url: "/app#inbox",
+      },
+      db,
+      options,
+    ),
+    dispatchApnsToReviewer(
+      actor.orgId,
+      actor.email!,
+      member.id,
+      {
+        kind: "attention_test",
+        workspaceId: actor.orgId,
+        tag: `engram-push-test-${actor.orgId}`,
+      },
+      db,
+      apnsOptions,
+    ),
+  ]);
+  const delivery = {
+    sent: webDelivery.sent + apnsDelivery.sent,
+    removed: webDelivery.removed + apnsDelivery.removed,
+    failed: webDelivery.failed + apnsDelivery.failed,
+  };
   if (delivery.sent === 0 && delivery.removed === 0 && delivery.failed === 0) {
     throw new ExecutionAttentionError("Enable push alerts on a device before sending a test notification.", 409, "no_push_subscriptions");
   }
@@ -401,31 +450,53 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     const pendingRows = await db`SELECT count(*)::int AS n FROM execution_requests
       WHERE org_id = ${runtime.org_id} AND status = 'pending' AND (expires_at IS NULL OR expires_at > now())`.catch(() => [{ n: 1 }]);
     const pendingCount = Math.max(1, Number(pendingRows[0]?.n ?? 1));
-    await dispatchPushToReviewer(
-      Number(runtime.org_id),
-      String(runtime.reviewer_email),
-      runtime.reviewer_member_id,
-      {
-        kind: isQuestion ? "attention_question" : "attention_permission",
-        requestId: result.requestId,
-        workspaceId: Number(runtime.org_id),
-        ...(isQuestion || input.scopeRedacted ? {} : { operationDigest: input.operationDigest }),
-        canQuickDecide: !isQuestion && !input.scopeRedacted,
-        pendingCount,
-        title: `${label}${input.project ? ` · ${input.project}` : ""}`,
-        body: pushBody,
-        tag: `engram-req-${result.requestId}`,
-        url: `/app#inbox?request=${encodeURIComponent(result.requestId)}`,
-      },
-      db,
-      pushOptions,
-    ).catch(error => {
-      console.warn(
-        "[web-push] dispatch error:",
-        error instanceof Error ? error.name || "error" : "error",
-      );
-      return null;
-    });
+    await Promise.all([
+      dispatchPushToReviewer(
+        Number(runtime.org_id),
+        String(runtime.reviewer_email),
+        runtime.reviewer_member_id,
+        {
+          kind: isQuestion ? "attention_question" : "attention_permission",
+          requestId: result.requestId,
+          workspaceId: Number(runtime.org_id),
+          ...(isQuestion || input.scopeRedacted ? {} : { operationDigest: input.operationDigest }),
+          canQuickDecide: !isQuestion && !input.scopeRedacted,
+          pendingCount,
+          title: `${label}${input.project ? ` · ${input.project}` : ""}`,
+          body: pushBody,
+          tag: `engram-req-${result.requestId}`,
+          url: `/app#inbox?request=${encodeURIComponent(result.requestId)}`,
+        },
+        db,
+        pushOptions,
+      ).catch(error => {
+        console.warn(
+          "[web-push] dispatch error:",
+          error instanceof Error ? error.name || "error" : "error",
+        );
+        return null;
+      }),
+      dispatchApnsToReviewer(
+        Number(runtime.org_id),
+        String(runtime.reviewer_email),
+        runtime.reviewer_member_id,
+        {
+          kind: isQuestion ? "attention_question" : "attention_permission",
+          requestId: result.requestId,
+          workspaceId: Number(runtime.org_id),
+          productLabel: label,
+          pendingCount,
+          tag: `engram-req-${result.requestId}`,
+        },
+        db,
+      ).catch(error => {
+        console.warn(
+          "[apns-push] dispatch error:",
+          error instanceof Error ? error.name || "error" : "error",
+        );
+        return null;
+      }),
+    ]);
   }
   return result;
 }
@@ -578,6 +649,13 @@ export async function handleAttentionApi(req: Request, token: TokenRecord, db: p
     }
     if (path === "/api/attention/push/test" && req.method === "POST") {
       return json(await sendTestAttentionPush(token, db));
+    }
+    if (path === "/api/attention/push/apns") {
+      if (req.method === "POST") return json(await registerAttentionApnsDevice(token, await body(req), db), 201);
+      if (req.method === "DELETE") return json(await unregisterAttentionApnsDevice(token, await body(req), db));
+    }
+    if (path === "/api/attention/push/apns/unsubscribe" && req.method === "POST") {
+      return json(await unregisterAttentionApnsDevice(token, await body(req), db));
     }
     if (path === "/api/attention/runtimes") {
       if (req.method === "GET") return json(await listExecutionRuntimes(token, db));

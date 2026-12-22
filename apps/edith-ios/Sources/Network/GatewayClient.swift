@@ -279,6 +279,22 @@ final class GatewayClient {
         return current
     }
 
+    func registerAPNsDevice(token: String, environment: String, deviceLabel: String = "iPhone") async throws -> Bool {
+        struct Registration: Decodable { let configured: Bool }
+        let result: Registration = try await request("/api/attention/push/apns", method: "POST", body: [
+            "deviceToken": token,
+            "environment": environment,
+            "deviceLabel": deviceLabel,
+        ])
+        return result.configured
+    }
+
+    func sendTestPush() async throws -> Int {
+        struct Delivery: Decodable { let sent: Int }
+        let result: Delivery = try await request("/api/attention/push/test", method: "POST", body: [:])
+        return result.sent
+    }
+
     private func request<T: Decodable>(_ path: String, method: String = "GET",
                                        body: [String: String]? = nil) async throws -> T {
         guard let session else { throw GatewayError.signInRequired }

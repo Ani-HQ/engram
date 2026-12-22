@@ -31,6 +31,7 @@ RUNTIME_SECRETS = {
     "ENGRAM_OAUTH_PRIVATE_KEY": "engram-oauth-private-key",
     "JEV_API_KEY": "engram-jev-api-key",
     "EDITH_RELAY_SECRET": "edith-relay-secret",
+    "EDITH_APNS_KEY_PEM": "edith-apns-key-pem",
 }
 PROVISIONER_SECRETS = {key: RUNTIME_SECRETS[key] for key in ("ENGRAM_DB_URL_TEMPLATE", "ENGRAM_TENANT_CREDENTIAL_KEY")}
 PROVISIONER_SECRETS["ENGRAM_PROVISIONER_DB_URL_TEMPLATE"] = "engram-provisioner-db-url-template"
@@ -100,6 +101,9 @@ def runtime_environment(args):
         values["ENGRAM_JEV_MARKUP_BPS"] = args.jev_markup_bps
     if getattr(args, "edith_relay_ws_origin", ""):
         values["EDITH_RELAY_WS_ORIGIN"] = args.edith_relay_ws_origin
+    values["EDITH_APNS_KEY_ID"] = "T3R3F7N485"
+    values["EDITH_APNS_TEAM_ID"] = "3ST4L4QFU7"
+    values["EDITH_APNS_BUNDLE_ID"] = "computer.ani.edith.ios"
     return values
 
 

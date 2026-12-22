@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build Engram.app (macOS menu-bar companion + engramd + engram-hook) and wrap in a .dmg.
-# Set APPLE_SIGNING_IDENTITY for Developer ID signing, and APPLE_NOTARY_PROFILE
-# (a `xcrun notarytool store-credentials` Keychain profile) for Apple notarization + stapling.
+# Build Edith.app (macOS menu-bar companion + engramd + engram-hook) and wrap in a .dmg.
+# Set APPLE_SIGNING_IDENTITY for Developer ID signing, and either APPLE_NOTARY_PROFILE
+# (a `xcrun notarytool store-credentials` Keychain profile) or APPLE_NOTARY_KEY,
+# APPLE_NOTARY_KEY_ID, and APPLE_NOTARY_ISSUER for Apple notarization + stapling.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -43,14 +44,24 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Edith</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
+
+NOTARY_ARGS=()
+NOTARY_DESC=""
+if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+  NOTARY_ARGS=(--keychain-profile "$APPLE_NOTARY_PROFILE")
+  NOTARY_DESC="profile $APPLE_NOTARY_PROFILE"
+elif [ -n "${APPLE_NOTARY_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER:-}" ]; then
+  NOTARY_ARGS=(--key "$APPLE_NOTARY_KEY" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER")
+  NOTARY_DESC="API key $APPLE_NOTARY_KEY_ID"
+fi
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   echo "== Signing inner binaries and $APP_NAME with $APPLE_SIGNING_IDENTITY"
@@ -60,11 +71,11 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
   codesign --verify --deep --strict "$APP"
 
-  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
-    echo "== Notarizing and stapling $APP_NAME with profile $APPLE_NOTARY_PROFILE"
-    APP_ZIP="$STAGE/Engram-app.zip"
+  if [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
+    echo "== Notarizing and stapling $APP_NAME with $NOTARY_DESC"
+    APP_ZIP="$STAGE/Edith-app.zip"
     ditto -c -k --keepParent "$APP" "$APP_ZIP"
-    xcrun notarytool submit "$APP_ZIP" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun notarytool submit "$APP_ZIP" "${NOTARY_ARGS[@]}" --wait
     xcrun stapler staple "$APP"
     xcrun stapler validate "$APP"
     spctl -a -vv -t exec "$APP"
@@ -84,9 +95,9 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT_DMG"
   codesign --verify --strict "$OUT_DMG"
 
-  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
-    echo "== Notarizing and stapling $OUT_DMG with profile $APPLE_NOTARY_PROFILE"
-    xcrun notarytool submit "$OUT_DMG" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+  if [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
+    echo "== Notarizing and stapling $OUT_DMG with $NOTARY_DESC"
+    xcrun notarytool submit "$OUT_DMG" "${NOTARY_ARGS[@]}" --wait
     xcrun stapler staple "$OUT_DMG"
     xcrun stapler validate "$OUT_DMG"
     spctl -a -vv -t open --context context:primary-signature "$OUT_DMG"

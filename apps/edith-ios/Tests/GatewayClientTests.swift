@@ -96,6 +96,13 @@ final class GatewayClientTests: XCTestCase {
         let item = try XCTUnwrap(inbox.first)
         let result = try await restored.resolve(item, choice: "approve", optionID: "once:1")
         XCTAssertEqual(result.status, "decision_queued")
+        let apnsConfigured = try await restored.registerAPNsDevice(
+            token: String(repeating: "ab", count: 32),
+            environment: "sandbox"
+        )
+        XCTAssertTrue(apnsConfigured)
+        let sentCount = try await restored.sendTestPush()
+        XCTAssertEqual(sentCount, 1)
         let revoked = try await restored.revoke(deviceID: host.deviceID)
         XCTAssertTrue(revoked.hostRevocationPending)
         XCTAssertTrue(try restored.bindings().isEmpty)
@@ -173,6 +180,11 @@ private final class GatewayFixture: URLProtocol {
             item["decision"] = "approve"
             item["decisionOptionId"] = "once:1"
             json = ["request": item]
+        case ("POST", "/api/attention/push/apns"):
+            status = 201
+            json = ["configured": true, "device": ["id": "ead_" + String(repeating: "1", count: 32), "environment": "sandbox"]]
+        case ("POST", "/api/attention/push/test"):
+            json = ["sent": 1, "removed": 0, "failed": 0]
         case ("DELETE", "/api/remote/devices/\(device)"):
             json = ["ok": true, "relayRevoked": true, "hostRevocationPending": true, "revocationScope": "account_and_relay"]
         default:

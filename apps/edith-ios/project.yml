@@ -22,9 +22,17 @@ targets:
       - framework: Frameworks/EdithMobileFFI.xcframework
         embed: false
       - sdk: Security.framework
+    info:
+      path: .build/Info.plist
+      properties:
+        UIBackgroundModes:
+          - remote-notification
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: computer.ani.edith.ios
+        DEVELOPMENT_TEAM: "3ST4L4QFU7"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Edith.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -42,6 +50,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: computer.ani.edith.ios.tests
+        DEVELOPMENT_TEAM: "3ST4L4QFU7"
+        CODE_SIGN_STYLE: Automatic
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Edith.app/Edith
         BUNDLE_LOADER: $(TEST_HOST)
 schemes:

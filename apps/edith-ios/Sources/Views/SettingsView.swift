@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var confirming = false
     @State private var revoking = false
     @State private var requestingAlerts = false
+    @State private var sendingTestAlert = false
     @State private var loadID: UUID?
     @State private var issue: String?
     @State private var notice: String?
@@ -154,6 +155,7 @@ struct SettingsView: View {
                     requestingAlerts = true
                     Task {
                         await notifications.requestPermission()
+                        await model.syncAPNsRegistration()
                         model.syncNotifications()
                         requestingAlerts = false
                     }
@@ -162,8 +164,33 @@ struct SettingsView: View {
             } else if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                 Button("Open notification settings") { openURL(url) }
             }
+            if model.gateway?.workspaceID != nil, notifications.pushRegistered {
+                Label("Push alerts active on this iPhone", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(Theme.success)
+                Button(sendingTestAlert ? "Sending test alert…" : "Send test alert") {
+                    sendingTestAlert = true
+                    Task {
+                        defer { sendingTestAlert = false }
+                        guard let gateway = model.gateway else { return }
+                        do {
+                            let sent = try await gateway.sendTestPush()
+                            notice = sent > 0
+                                ? "Test alert sent to \(sent) device\(sent == 1 ? "" : "s")."
+                                : "No push devices received the test alert."
+                        } catch {
+                            notice = gatewayProblem(error)
+                        }
+                    }
+                }
+                .disabled(sendingTestAlert)
+            } else if let note = notifications.pushStatusNote {
+                Text(note).foregroundStyle(Theme.muted)
+            } else if model.gateway?.workspaceID == nil {
+                Text("Sign in to register this iPhone for real-time push alerts.")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+            }
             if let error = notifications.errorMessage { Text(error).foregroundStyle(Theme.muted) }
-            Text("Edith can alert you to incoming requests while the app is running. Alerts may pause when iOS suspends the app.")
+            Text("Edith sends lock-screen alerts without commands or secrets. Unlock and open Edith to review the full request.")
                 .font(.footnote).foregroundStyle(Theme.muted)
         }
         .listRowBackground(Theme.surface)

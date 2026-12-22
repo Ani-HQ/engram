@@ -25,6 +25,7 @@ final class AppModel: ObservableObject {
     @Published var problem: String?
     @Published var approval: Approval?
     private var notified = Set<String>()
+    private var lastRegisteredAPNsKey: String?
     private var scope = UUID()
     var pollingID: UUID { scope }
 
@@ -39,6 +40,8 @@ final class AppModel: ObservableObject {
     init() {
         relay.onGatesChanged = { [weak self] in self?.syncNotifications() }
         notifications.onAction = { [weak self] id, action in await self?.handle(id, action) }
+        notifications.onDeviceToken = { [weak self] _, _ in await self?.syncAPNsRegistration() }
+        notifications.onRemoteAction = { [weak self] id, kind, action in await self?.handleRemote(id, kind, action) }
         do { try configure(UserDefaults.standard.string(forKey: "gatewayURL") ?? "") }
         catch { problem = "Unlock your device and check the gateway in Settings." }
     }
@@ -58,6 +61,8 @@ final class AppModel: ObservableObject {
         resolving = nil
         refreshError = nil
         uncertain.removeAll()
+        lastRegisteredAPNsKey = nil
+        notifications.setPushRegistered(false)
         relay.disconnect()
         gateway = client
         activeHost = nil
@@ -71,6 +76,7 @@ final class AppModel: ObservableObject {
         try await gateway.signIn(token: token)
         guard self.gateway === gateway else { throw CancellationError() }
         try activate(gateway)
+        await syncAPNsRegistration()
     }
 
     func signOut() throws {
@@ -222,6 +228,48 @@ final class AppModel: ObservableObject {
                 guard let self, self.notified.contains(id) else { return }
                 await self.notifications.schedule(id: id, kind: item.kind)
             }
+        }
+    }
+
+    func syncAPNsRegistration() async {
+        guard let gateway, let workspaceID = gateway.workspaceID,
+              let token = notifications.deviceToken else { return }
+        let env = NotificationManager.apnsEnvironment
+        let key = "\(gatewayURL)|\(workspaceID)|\(token)|\(env)"
+        guard key != lastRegisteredAPNsKey else { return }
+        let original = scope
+        do {
+            let configured = try await gateway.registerAPNsDevice(token: token, environment: env)
+            guard original == scope else { return }
+            lastRegisteredAPNsKey = key
+            notifications.setPushRegistered(configured, note: configured ? nil : "Server APNs is not configured yet.")
+        } catch {
+            guard original == scope else { return }
+            notifications.setPushRegistered(false, note: "Couldn’t register this iPhone for push alerts.")
+        }
+    }
+
+    private func handleRemote(_ requestID: String, _ kind: NotificationManager.Kind,
+                              _ action: NotificationManager.Action) async {
+        if !refreshing { await refresh() }
+        guard let request = requests.first(where: { $0.id == requestID }) else {
+            problem = "This request is no longer available. Check the latest session on your Mac."
+            return
+        }
+        path = [.request(requestID)]
+        switch (kind, action) {
+        case (.permission, .deny):
+            await resolve(request, choice: "deny")
+        case (.permission, .approve):
+            approval = Approval(id: requestID, detail: request.operationText) { [weak self] in
+                guard let self, let current = self.requests.first(where: { $0.id == requestID }),
+                      current.canDecide else { return }
+                await self.resolve(current, choice: "approve")
+            }
+        case let (.question, .reply(text)):
+            await resolve(request, choice: "approve", option: "custom", note: text)
+        default:
+            break
         }
     }
 
