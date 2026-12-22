@@ -1,11 +1,11 @@
 {
   "manifest_version": "0.3",
-  "name": "engram",
-  "display_name": "Engram",
+  "name": "edith",
+  "display_name": "Edith",
   "version": "0.1.0",
-  "description": "Shared drive for agent context: memory pages, decisions, and task handoffs routed through your local engramd Keychain hub.",
+  "description": "Shared memory, decision handoffs, and remote approvals routed through your local engramd Keychain hub.",
   "author": {
-    "name": "Engram",
+    "name": "Edith",
     "url": "https://engram.ani.computer"
   },
   "homepage": "https://engram.ani.computer",

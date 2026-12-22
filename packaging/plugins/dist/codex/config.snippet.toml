@@ -1,0 +1,3 @@
+# Add to ~/.codex/config.toml (set Authorization header via secure storage or OAuth)
+[mcp_servers.engram]
+url = "https://engram.ani.computer/mcp"

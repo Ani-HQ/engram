@@ -1,0 +1,11 @@
+{
+  "name": "edith",
+  "version": "0.1.0",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "engram": {
+      "httpUrl": "https://engram.ani.computer/mcp"
+    }
+  }
+}

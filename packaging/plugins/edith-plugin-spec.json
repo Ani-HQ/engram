@@ -1,0 +1,65 @@
+{
+  "name": "edith",
+  "displayName": "Edith",
+  "version": "0.1.0",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "homepage": "https://engram.ani.computer",
+  "repository": "https://github.com/Ani-HQ/engram",
+  "license": "MIT",
+  "author": {
+    "name": "Edith",
+    "url": "https://engram.ani.computer"
+  },
+  "mcp": {
+    "serverKey": "engram",
+    "transport": "streamable-http",
+    "endpoint": "https://engram.ani.computer/mcp",
+    "oauthSupported": true,
+    "localCommand": "engramd",
+    "localArgs": ["stdio"]
+  },
+  "tools": [
+    "whoami",
+    "remember",
+    "recall",
+    "search",
+    "get_page",
+    "list_pages",
+    "put_page",
+    "checkpoint_task",
+    "find_tasks",
+    "resume_task"
+  ],
+  "hooks": {
+    "command": "engram-hook",
+    "events": [
+      "SessionStart",
+      "PreInvocation",
+      "PreToolUse",
+      "PostToolUse",
+      "Notification",
+      "Stop",
+      "SessionEnd"
+    ]
+  },
+  "skill": {
+    "id": "edith-memory",
+    "title": "Edith shared memory and handoffs",
+    "summary": "Check open tasks and scoped memories before guessing prior context, and record durable decisions or checkpoints via Edith MCP.",
+    "instructions": [
+      "Call whoami first when verifying a new connection or workspace scope.",
+      "Use find_tasks and recall before guessing prior project decisions or handoffs.",
+      "Use remember or checkpoint_task to save concise, durable decisions and next steps without credentials or raw private transcripts.",
+      "Keep personal, work, project, and client spheres separated; ask before saving sensitive context across spheres."
+    ]
+  },
+  "keywords": [
+    "mcp",
+    "memory",
+    "handoff",
+    "multi-agent",
+    "remote-control",
+    "approvals",
+    "spheres"
+  ]
+}

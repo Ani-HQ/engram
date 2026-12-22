@@ -1,0 +1,29 @@
+{
+  "id": "edith",
+  "name": "Edith",
+  "version": "0.1.0",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "category": "productivity",
+  "transport": "streamable-http",
+  "endpoint": "https://engram.ani.computer/mcp",
+  "auth": {
+    "type": "oauth2",
+    "supported": true,
+    "notes": "Uses standard OAuth 2.0 account linking and workspace-scoped MCP access."
+  },
+  "defaultSphereRecommendation": "personal",
+  "homepage": "https://engram.ani.computer",
+  "documentation": "https://github.com/Ani-HQ/engram/blob/main/docs/WIRING.md",
+  "tools": [
+    "whoami",
+    "remember",
+    "recall",
+    "search",
+    "get_page",
+    "list_pages",
+    "put_page",
+    "checkpoint_task",
+    "find_tasks",
+    "resume_task"
+  ]
+}

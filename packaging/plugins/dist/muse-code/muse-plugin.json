@@ -1,0 +1,18 @@
+{
+  "name": "edith",
+  "displayName": "Edith",
+  "version": "0.1.0",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "homepage": "https://engram.ani.computer",
+  "repository": "https://github.com/Ani-HQ/engram",
+  "license": "MIT",
+  "mcpServers": {
+    "engram": {
+      "type": "http",
+      "url": "https://engram.ani.computer/mcp"
+    }
+  },
+  "skills": [
+    "skills/edith-memory"
+  ]
+}

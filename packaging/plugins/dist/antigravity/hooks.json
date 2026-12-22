@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PreInvocation": "engram-hook --runtime antigravity --event PreInvocation",
+    "Stop": "engram-hook --runtime antigravity --event Stop",
+    "SessionStart": "engram-hook --runtime antigravity --event SessionStart"
+  }
+}

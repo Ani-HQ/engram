@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "engram-hook --runtime cursor --event sessionStart"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "engram-hook --runtime cursor --event beforeShellExecution"
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "engram-hook --runtime cursor --event postToolUse"
+      }
+    ],
+    "stop": [
+      {
+        "command": "engram-hook --runtime cursor --event Stop"
+      }
+    ]
+  }
+}

@@ -12,6 +12,7 @@
     "typecheck": "bunx tsc --noEmit",
     "ci": "bash scripts/ci.sh",
     "bench:longmemeval": "bun benchmarks/longmemeval.ts",
+    "build:plugins": "bun scripts/build-agent-plugins.ts",
     "smoke:harnesses": "bun scripts/smoke-harnesses.ts"
   },
   "dependencies": {

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "computer.ani/edith",
+  "title": "Edith",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/Ani-HQ/engram",
+    "source": "github"
+  },
+  "websiteUrl": "https://engram.ani.computer",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://engram.ani.computer/mcp"
+    }
+  ]
+}

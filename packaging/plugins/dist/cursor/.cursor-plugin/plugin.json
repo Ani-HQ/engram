@@ -1,0 +1,22 @@
+{
+  "name": "edith",
+  "displayName": "Edith",
+  "version": "0.1.0",
+  "description": "Scoped shared memory, decision handoffs, and remote approvals across coding and personal AI agents.",
+  "author": {
+    "name": "Edith",
+    "url": "https://engram.ani.computer"
+  },
+  "homepage": "https://engram.ani.computer",
+  "repository": "https://github.com/Ani-HQ/engram",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "memory",
+    "handoff",
+    "multi-agent",
+    "remote-control",
+    "approvals",
+    "spheres"
+  ]
+}
