@@ -17,10 +17,23 @@ if [ -z "$PROJECT_ID" ]; then
 fi
 
 echo "== Building ${IMAGE} via Dockerfile.relay"
+build_dir="$(mktemp -d)"
+build_cfg="${build_dir}/cloudbuild.yaml"
+trap 'rm -rf "$build_dir"' EXIT
+cat >"$build_cfg" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    env: ['DOCKER_BUILDKIT=1']
+    args: ['build', '-f', 'Dockerfile.relay', '-t', '${_IMAGE}', '.']
+images:
+  - '${_IMAGE}'
+options:
+  logging: CLOUD_LOGGING_ONLY
+YAML
 gcloud builds submit \
   --project "$PROJECT_ID" \
-  --tag "$IMAGE" \
-  --file Dockerfile.relay \
+  --config "$build_cfg" \
+  --substitutions "_IMAGE=${IMAGE}" \
   .
 
 echo "== Deploying ${SERVICE_NAME} to Cloud Run (${REGION})"
