@@ -27,7 +27,11 @@ benchmarks/.cache/
 **/*.pyc
 target/
 apps/
-packaging/
+packaging/*
+!packaging/plugins/
+!packaging/mcpb/
+packaging/mcpb/*
+!packaging/mcpb/manifest.json
 *.mcpb
 *.dmg
 !.env.example
