@@ -1,0 +1,43 @@
+/* Compose the shared session chips into a wrap-safe picker. Keep the terminal
+   grid's own horizontal scroll region independent of the surrounding page. */
+.ds-rc,
+.ds-rc :is(.ds-rc-card, .ds-rc-stream, .ds-rc-terminal-wrap) {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.ds-rc .ds-rc-sessions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  align-items: stretch;
+  max-block-size: 40vh;
+  padding: var(--ds-space-1);
+  overflow: auto;
+}
+
+.ds-rc-sessions:only-child {
+  grid-column: 1 / -1;
+}
+
+.ds-rc .ds-rc-session-chip {
+  min-inline-size: 0;
+  justify-content: start;
+}
+
+.ds-rc .ds-rc-session-copy {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ds-rc .ds-rc-session-title,
+.ds-rc .ds-rc-session-meta {
+  white-space: normal;
+  flex-wrap: wrap;
+}
+
+.ds-rc-session-name,
+.ds-rc-card-title,
+.ds-rc-gate-meta > *,
+.ds-rc-inline-status {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
