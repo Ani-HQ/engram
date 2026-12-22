@@ -66,7 +66,7 @@ function database(initial: ShowcaseProfile | null = profile) {
       }
       return [{ org_id: orgId, slug: value.slug, display_name: value.displayName, bio: value.bio, published: value.published, show_activity: value.showActivity === true, show_tokens: value.showTokens !== false, layout: value.layout, highlights: value.highlights, source_teams: value.sourceTeams, photo_digest: photos.get(orgId)?.digest ?? null, ...(query.includes("photo_png") ? { photo_png: photos.get(orgId)?.bytes ?? null } : {}), email: "private@example.com" }];
     }
-    if (query.includes("WITH latest_reports")) return eventRows;
+    if (query.includes("WITH unkeyed_events")) return eventRows;
     if (query.includes("WITH authorized_product_connections")) return [];
     if (query.includes("FROM token_usage_sessions")) { tokenHook?.(); return [tokenRow]; }
     if (query.includes("FROM coding_activity_daily")) return [];
@@ -406,7 +406,7 @@ describe("public activity projection", () => {
     store.events([event]);
     const hidden = await getPublicActivity(profile.slug, store.db, now);
     expect(hidden?.activity).toEqual({ enabled: false, events: [] });
-    expect(store.calls.some(call => call.query.includes("WITH latest_reports"))).toBe(false);
+    expect(store.calls.some(call => call.query.includes("WITH unkeyed_events"))).toBe(false);
     const preview = await getShowcaseSettings(owner, "https://engram.example", store.db);
     expect(preview.profile.showActivity).toBe(false);
     expect(preview.preview.activity.events).toHaveLength(1);
@@ -417,13 +417,13 @@ describe("public activity projection", () => {
     expect(visible?.activity.events[0].agent).toEqual({ product: "codex", label: "Codex" });
     expect(visible?.activity.events[0].service).toBe("github");
     for (const secret of ["secret-", "private-org", "private-repo", "private-agent", "pull/42"]) expect(JSON.stringify(visible)).not.toContain(secret);
-    const query = store.calls.find(call => call.query.includes("WITH latest_reports"))!;
-    expect(query.values).toEqual([7, 7, 7, 7]);
+    const query = store.calls.find(call => call.query.includes("WITH unkeyed_events"))!;
+    expect(query.values).toEqual([7, 7, 7, 7, 7, 7]);
     expect(query.query).toContain("payload_fingerprint");
     expect(query.query).toContain("jevProcessing");
     expect(query.query).toContain("LIMIT 20");
     for (const field of ["summary", "task_title", "current_step", "detail", "run_id", "arg_summary"]) expect(query.query).not.toContain(field);
-    expect(query.query).toContain("(harness IS NULL AND source_label IS NULL)");
+    expect(query.query).toContain("(h.harness IS NOT NULL OR h.source_label IS NOT NULL)");
     const { showActivity, ...legacy } = profile;
     expect((await updateShowcaseSettings(owner, legacy, "https://engram.example", store.db)).profile.showActivity).toBe(false);
   });
@@ -441,17 +441,20 @@ describe("public activity projection", () => {
     expect(result?.stats).toEqual({ totalActions: 17, completedActions: 13, failedActions: 2, runningActions: 2, activeAgents: 3, activeDays: 4, completedTasks: 5 });
     expect(result?.tools).toEqual([{ category: "code", count: 10 }, { category: "email", count: 7 }]);
     const query = calls.find(call => call.query.includes("WITH ledger"))!;
+    expect(query.query).toContain("WITH ledger AS MATERIALIZED");
+    expect(query.query).toContain("tool_counts AS (");
     expect(query.query).toContain("UNION ALL");
-    expect(query.query).toContain("FROM action_events WHERE org_id");
+    expect(query.query).toContain("FROM action_events");
     expect(query.query).toContain("FROM audit_log LEFT JOIN tokens registered_source");
     expect(query.query).toContain("WHERE audit_log.org_id");
     expect(query.query).toContain("'list_actions', 'record_action', 'whoami'");
     expect(query.query).toContain("count(*) FILTER (WHERE tool = 'agent.task' AND status = 'completed') AS completed_tasks");
     expect(query.query).toContain("AT TIME ZONE 'UTC'");
-    expect(query.values.slice(0, 4)).toEqual(["7:", 7, 7, "2026-10-21T23:48:00.000Z"]);
+    expect(query.values.slice(0, 4)).toEqual(["7:", 7, 7, 7]);
+    expect(query.values).toContain("2026-10-21T23:48:00.000Z");
     expect(query.values).toContain("2026-07-31T00:00:00.000Z");
     expect(query.values).toContain("2026-10-23T00:00:00.000Z");
-    expect(query.query).toContain("row_number() OVER");
+    expect(query.query).toContain("DISTINCT ON (agent, action_key)");
     expect(query.query).toContain("recorded_at >= bounds.recent_cutoff");
     expect(result?.live).toEqual({ workingAgents: 1, recentlyActiveAgents: 2, completedAgents: 3, failedAgents: 1, workingActions: 1, staleActions: 1, lastActivityAt: "2026-10-22T00:02:00.000Z", checkedAt: now.toISOString(), freshnessSeconds: 900, workingProducts: [], workingUntil: null });
     // harness is read only to group agents by product; it leaves through the allowlist below.

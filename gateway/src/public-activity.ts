@@ -154,31 +154,42 @@ export function publicActivityLedger(db: postgres.Sql, orgId: number, agents?: s
   const reportedScope = agents ? db`AND agent = ANY(${agents}::text[])` : db``;
   const observedScope = agents ? db`AND audit_log.token_name = ANY(${agents}::text[])` : db``;
   return db`
-    WITH latest_reports AS (
-      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, payload_fingerprint,
-        first_value(harness) OVER (
-          PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-          ORDER BY (harness IS NULL AND source_label IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-        ) AS effective_harness,
-        row_number() OVER (
-          PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-          ORDER BY occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC
-        ) AS action_version
-      FROM action_events WHERE org_id = ${orgId} ${reportedScope}
-    ), report_events AS (
-      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, effective_harness AS harness, payload_fingerprint
-      FROM latest_reports WHERE action_version = 1 AND tool NOT IN ('list_actions', 'record_action', 'whoami')
+    WITH unkeyed_events AS (
+      SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, harness, payload_fingerprint
+      FROM action_events
+      WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NULL
+        AND tool NOT IN ('list_actions', 'record_action', 'whoami')
       ORDER BY recorded_at DESC, id DESC LIMIT 20
+    ), keyed_latest AS (
+      SELECT DISTINCT ON (agent, action_key) id, agent, action_key, tool, resource, status, evidence, recorded_at, harness, payload_fingerprint
+      FROM action_events
+      WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NOT NULL
+      ORDER BY agent, action_key, occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC
+    ), keyed_top AS (
+      SELECT * FROM keyed_latest
+      WHERE tool NOT IN ('list_actions', 'record_action', 'whoami')
+      ORDER BY recorded_at DESC, id DESC LIMIT 20
+    ), keyed_events AS (
+      SELECT k.id, k.agent, k.action_key, k.tool, k.resource, k.status, k.evidence, k.recorded_at,
+        coalesce(k.harness, (
+          SELECT h.harness FROM action_events h
+          WHERE h.org_id = ${orgId} AND h.agent = k.agent AND h.action_key = k.action_key
+            AND (h.harness IS NOT NULL OR h.source_label IS NOT NULL)
+          ORDER BY h.occurred_at DESC, h.recorded_at DESC, h.id DESC LIMIT 1
+        )) AS harness,
+        k.payload_fingerprint
+      FROM keyed_top k
     ), observed_events AS (
-      SELECT 'audit:' || audit_log.id::text, token_name, NULL, tool,
-        CASE WHEN slug IS NOT NULL THEN 'engram://' || slug ELSE NULL END,
-        CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, 'observed', ts, registered_source.harness, NULL
+      SELECT 'audit:' || audit_log.id::text AS id, token_name AS agent, NULL::text AS action_key, tool,
+        CASE WHEN slug IS NOT NULL THEN 'engram://' || slug ELSE NULL END AS resource,
+        CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END AS status,
+        'observed'::text AS evidence, ts AS recorded_at, registered_source.harness, NULL::text AS payload_fingerprint
       FROM audit_log LEFT JOIN tokens registered_source
         ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
       WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')
       ORDER BY audit_log.ts DESC, audit_log.id DESC LIMIT 20
     ), events AS (
-      SELECT * FROM report_events UNION ALL SELECT * FROM observed_events
+      SELECT * FROM unkeyed_events UNION ALL SELECT * FROM keyed_events UNION ALL SELECT * FROM observed_events
     ) SELECT id, agent, action_key, tool, resource, status, evidence, recorded_at, harness, payload_fingerprint,
       ${orgId}::integer AS org_id,
       EXISTS (SELECT 1 FROM orgs o JOIN workspace_jev_settings j ON j.org_id = o.id

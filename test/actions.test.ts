@@ -29,7 +29,7 @@ function database() {
       approach: values[13], task_title: values[14], outcome: values[15], current_step: values[16], harness: values[17], source_label: values[18], source_kind: values[19],
     }]);
     if (query.includes("pg_advisory_xact_lock") || query.includes("SELECT tool, status") || query.includes("AND event_id =")) return Promise.resolve([]);
-    if (query.includes("array_agg")) return Promise.resolve([{ agents: ["codex"], tools: [action.tool] }]);
+    if (query.includes("SELECT array_agg(DISTINCT agent")) return Promise.resolve([{ agents: ["codex"], tools: [action.tool] }]);
     if (query.includes("WITH ledger")) return Promise.resolve([action, {
       ...action, id: "audit:2", evidence: "observed", status: "failed", tool: "remember",
     }]);
@@ -118,9 +118,10 @@ describe("shared action queries", () => {
     expect(result.actions[0]).toMatchObject({ id: "action-1", evidence: "reported", occurredAt: now.toISOString() });
     const ledger = calls.find(call => call.query.includes("UNION ALL"))!;
     expect(ledger.query).toContain("UNION ALL");
-    const reports = calls.find(call => call.query.includes("AS action_version"))!;
-    expect(reports.query).toContain("FROM action_events WHERE org_id");
-    expect(reports.query).toContain("PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)");
+    const reports = calls.find(call => call.query.includes("DISTINCT ON (agent, action_key)"))!;
+    expect(calls.some(call => call.query.includes("action_key IS NULL"))).toBe(true);
+    expect(reports.query).toContain("action_key IS NOT NULL");
+    expect(reports.query).toContain("DISTINCT ON (agent, action_key)");
     expect(reports.query).toContain("recorded_at DESC, (status <> 'running') DESC, id DESC");
     expect(ledger.query).toContain("WHERE audit_log.org_id");
     expect(ledger.query).toContain("registered_source.org_id = audit_log.org_id");

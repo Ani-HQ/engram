@@ -50,8 +50,8 @@ describe("private grouped activity", () => {
     expect(result).toMatchObject({ checkedAt: now.toISOString(), freshnessSeconds: 900, agents: ["agent-a", "agent-b"] });
     const query = store.calls[0];
     expect(query.values.slice(0, 2)).toEqual([7, 7]);
-    expect(query.query).toContain("PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)");
-    expect(query.query).toContain("first_value(nullif(approach, ''))");
+    expect(query.query).toContain("DISTINCT ON (agent, action_key)");
+    expect(query.query).toContain("effective_approach");
     expect(query.query).toContain("encode(sha256(convert_to(json_build_array(agent, action_key)::text");
     expect(query.query).toContain("EXISTS (SELECT 1 FROM ledger WHERE activity_id = grouped.activity_id");
     expect(query.query).toContain("FROM matching WHERE status = 'completed'");
@@ -100,10 +100,11 @@ describe("task and memory stream boundaries", () => {
     const store = database();
     await listActivities(actor, { kind: "tasks", limit: 1 }, store.db, now);
     const query = store.calls[0];
-    expect(query.query).toContain("WITH all_ledger AS");
-    expect(query.query).toContain("ledger AS (SELECT * FROM all_ledger candidate");
-    expect(query.query).toContain("related.activity_id = candidate.activity_id AND related.evidence = 'reported'");
-    expect(query.query.indexOf("ledger AS (SELECT")).toBeLessThan(query.query.indexOf("LIMIT"));
+    expect(query.query).toContain("WITH all_ledger AS MATERIALIZED");
+    expect(query.query).toContain("reported_activities AS MATERIALIZED");
+    expect(query.query).toContain("ledger AS MATERIALIZED (SELECT * FROM all_ledger candidate");
+    expect(query.query).toContain("candidate.activity_id IN (SELECT activity_id FROM reported_activities)");
+    expect(query.query.indexOf("ledger AS MATERIALIZED (SELECT")).toBeLessThan(query.query.indexOf("LIMIT"));
     expect(query.query).toContain("array_agg(DISTINCT resource ORDER BY resource)");
     expect(query.values.filter(value => value === "tasks")).toHaveLength(3);
     expect(query.query).toContain("AS agents,\n      (SELECT array_agg(DISTINCT tool ORDER BY tool) FROM ledger)");

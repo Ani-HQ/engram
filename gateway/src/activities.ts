@@ -136,11 +136,12 @@ export async function listActivities(token: TokenRecord, raw: unknown = {}, db: 
   const ledger = activityLedger(db, actor.orgId), groups = grouped(db), columns = projection(db), filter = matches(db, query);
   const recent = new Date(now.getTime() - 900_000).toISOString();
   const rows = await db`
-    WITH all_ledger AS (${ledger}),
-    ledger AS (SELECT * FROM all_ledger candidate WHERE ${view}::text = 'all'
-      OR (${view}::text = 'tasks' AND EXISTS (SELECT 1 FROM all_ledger related WHERE related.activity_id = candidate.activity_id AND related.evidence = 'reported'))
-      OR (${view}::text = 'memory' AND NOT EXISTS (SELECT 1 FROM all_ledger related WHERE related.activity_id = candidate.activity_id AND related.evidence = 'reported'))),
-    bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), grouped AS (${groups}),
+    WITH all_ledger AS MATERIALIZED (${ledger}),
+    reported_activities AS MATERIALIZED (SELECT DISTINCT activity_id FROM all_ledger WHERE evidence = 'reported'),
+    ledger AS MATERIALIZED (SELECT * FROM all_ledger candidate WHERE ${view}::text = 'all'
+      OR (${view}::text = 'tasks' AND candidate.activity_id IN (SELECT activity_id FROM reported_activities))
+      OR (${view}::text = 'memory' AND candidate.activity_id NOT IN (SELECT activity_id FROM reported_activities))),
+    bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), grouped AS MATERIALIZED (${groups}),
     matching AS (SELECT * FROM grouped WHERE ${filter}),
     page AS (SELECT * FROM matching WHERE (${query.status}::text IS NULL OR status = ${query.status})
       ORDER BY updated_at DESC, activity_id DESC LIMIT ${query.limit + 1} OFFSET ${query.offset}),
@@ -166,7 +167,7 @@ export async function getActivity(token: TokenRecord, id: string, db: postgres.S
   const ledger = activityLedger(db, actor.orgId), groups = grouped(db), columns = projection(db);
   const recent = new Date(now.getTime() - 900_000).toISOString();
   const rows = await db`
-    WITH ledger AS (${ledger}), bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), grouped AS (${groups})
+    WITH ledger AS MATERIALIZED (${ledger}), bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), grouped AS (${groups})
     SELECT ${columns},
       (SELECT jsonb_agg(to_jsonb(child) ORDER BY started_at ASC, occurred_at ASC, recorded_at ASC, id ASC)
         FROM ledger child WHERE child.activity_id = p.activity_id) AS actions

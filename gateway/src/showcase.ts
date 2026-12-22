@@ -165,9 +165,9 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
   const end = new Date(Date.UTC(queryAt.getUTCFullYear(), queryAt.getUTCMonth(), queryAt.getUTCDate()) + 86_400_000).toISOString();
   const recent = new Date(queryAt.getTime() - 15 * 60_000).toISOString();
   const sources = resolvedSources ?? await profileSources(db, orgId, profile.kind === "personal" ? "personal" : "team", profile.sourceTeams ?? [], sourceOwnerEmail);
-  const connectedProducts = await currentConnectedProducts(db, sources, queryAt);
   const hermesAliases = Object.entries(AGENT_PRODUCT_ALIASES).filter(([, product]) => product === "hermes").map(([alias]) => alias);
   const openclawAliases = Object.entries(AGENT_PRODUCT_ALIASES).filter(([, product]) => product === "openclaw").map(([alias]) => alias);
+  const knownProducts = Object.keys(PRODUCTS).filter(product => product !== "other");
   const productKey = db`CASE WHEN lower(harness) = ANY(${hermesAliases}::text[]) THEN 'hermes'
     WHEN lower(harness) = ANY(${openclawAliases}::text[]) THEN 'openclaw' ELSE lower(harness) END`;
   let ledger: any;
@@ -177,29 +177,33 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
     const scoped = db`SELECT ${String(source.orgId) + ":"} || agent AS agent, tool, status, occurred_at, recorded_at, harness FROM (${part}) source_activity`;
     ledger = ledger ? db`${ledger} UNION ALL ${scoped}` : scoped;
     // Optional source metadata can be omitted on a lifecycle's terminal row.
-    // Read its append-only history without adding it to the logical counts.
+    // Collapse per (source, agent) without adding rows to logical counts.
     const sourceScope = source.agents ? db`AND agent = ANY(${source.agents}::text[])` : db``;
-    const history = db`SELECT ${String(source.orgId) + ":"} || agent AS agent, harness, recorded_at, occurred_at
-      FROM action_events WHERE org_id = ${source.orgId} ${sourceScope}`;
+    const history = db`SELECT agent, harness, recorded_at, occurred_at FROM (
+      SELECT DISTINCT ON (agent) ${String(source.orgId) + ":"} || agent AS agent, harness, recorded_at, occurred_at
+      FROM action_events WHERE org_id = ${source.orgId} ${sourceScope} AND harness IS NOT NULL
+        AND ${productKey} = ANY(${knownProducts}::text[])
+      ORDER BY agent, recorded_at DESC, occurred_at DESC, ${productKey} COLLATE "C"
+    ) source_latest`;
     sourceHistory = sourceHistory ? db`${sourceHistory} UNION ALL ${history}` : history;
   }
   // This query returns aggregates. The optional ledger below passes through a
   // separate closed projection before any event enters a public response.
-  const rows = await db`
-    WITH ledger AS (${ledger}), bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), categorized AS (
-      SELECT *, ${showcaseCategorySql(db)} AS category FROM ledger
+  const aggregateRowsPromise = db`
+    WITH ledger AS MATERIALIZED (${ledger}), bounds AS (SELECT ${recent}::timestamptz AS recent_cutoff), tool_counts AS (
+      SELECT tool, count(*) AS count FROM ledger GROUP BY tool
+    ), categories AS (
+      SELECT ${showcaseCategorySql(db)} AS category, sum(count) AS count FROM tool_counts GROUP BY 1
     ), days AS (
       SELECT to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date, count(*) AS count
       FROM ledger WHERE occurred_at >= ${start}::timestamptz AND occurred_at < ${end}::timestamptz
       GROUP BY 1
-    ), categories AS (
-      SELECT category, count(*) AS count FROM categorized GROUP BY category
     ), latest_products AS (
       -- A connection can correct an old product label without outvoting its
       -- history. Unidentified receipts never erase its last known product.
       SELECT DISTINCT ON (agent) agent, ${productKey} AS product
       FROM (SELECT agent, harness, recorded_at, occurred_at FROM ledger UNION ALL ${sourceHistory}) source_history
-      WHERE ${productKey} = ANY(${Object.keys(PRODUCTS).filter(product => product !== "other")}::text[])
+      WHERE ${productKey} = ANY(${knownProducts}::text[])
       ORDER BY agent, recorded_at DESC, occurred_at DESC, ${productKey} COLLATE "C"
     ), agent_products AS (
       -- Source-history rows never change the logical action count.
@@ -236,10 +240,22 @@ async function getOrgActivitySnapshot(profile: ShowcaseProfile, orgId: number, d
       (SELECT coalesce(json_agg(products), '[]'::json) FROM products) AS products,
       (SELECT coalesce(json_agg(working_products), '[]'::json) FROM working_products) AS working_products
     FROM ledger CROSS JOIN bounds`;
-  const events = profile.showActivity === true || preview ? (await Promise.all(sources.map(async source => (await publicActivityLedger(db, source.orgId, source.agents)).map(row => ({ ...row, agent: `${source.orgId}:${row.agent}` }))))).flat() : [];
+  // Two bounded parallel waves (<= 3 queries each) protect the 8-connection Cloud Run pool
+  // and preserve ordering so receipts arriving during the aggregate read are included in events.
+  const [rows, connectedProducts] = await Promise.all([
+    aggregateRowsPromise,
+    currentConnectedProducts(db, sources, queryAt),
+  ]);
+  const eventsPromise = profile.showActivity === true || preview
+    ? Promise.all(sources.map(async source => (await publicActivityLedger(db, source.orgId, source.agents)).map(row => ({ ...row, agent: `${source.orgId}:${row.agent}` })))).then(parts => parts.flat())
+    : Promise.resolve([]);
   // Hidden token counters are never read for a public snapshot.
-  const tokens = profile.showTokens !== false || preview ? await tokenUsageSourcesRow(db, sources, queryAt) : null;
-  const coding = await codingActivitySourcesRow(db, sources, start, end);
+  const tokensPromise = profile.showTokens !== false || preview ? tokenUsageSourcesRow(db, sources, queryAt) : Promise.resolve(null);
+  const [events, tokens, coding] = await Promise.all([
+    eventsPromise,
+    tokensPromise,
+    codingActivitySourcesRow(db, sources, start, end),
+  ]);
   // Receipts may arrive while these reads are pending. Observe after the reads
   // so a newly received running event is not mistaken for a future timestamp.
   // An explicitly supplied clock remains fixed for deterministic callers.
@@ -358,8 +374,11 @@ export async function handlePublicShowcase(req: Request, db: postgres.Sql = sql)
         "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
       },
     });
-  } catch {
-    console.error("[showcase] public activity unavailable");
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? String((error as any).code)
+      : error instanceof Error ? error.name : "error";
+    console.error("[showcase] public activity unavailable", code);
     return new Response("Activity is temporarily unavailable", { status: 503, headers });
   }
 }

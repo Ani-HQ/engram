@@ -262,60 +262,76 @@ export async function recordAction(token: TokenRecord, raw: unknown, db: postgre
 }
 
 // Both the private history and public aggregates consume the latest logical
-// action, while the underlying lifecycle events remain append-only. The boolean
-// partition flag keeps a legacy event ID distinct from an identical action key.
+// action, while the underlying lifecycle events remain append-only. Splitting
+// unkeyed rows (already unique by id PK) from keyed rows avoids sorting every
+// row through window functions and prevents TOAST spills on large ledgers.
 export function actionLedger(db: postgres.Sql, orgId: number, options: { aggregate?: boolean; agents?: string[] } = {}) {
   const reportedScope = options.agents ? db`AND agent = ANY(${options.agents}::text[])` : db``;
   const observedScope = options.agents ? db`AND audit_log.token_name = ANY(${options.agents}::text[])` : db``;
-  const privateHistory = options.aggregate ? db`` : db`,
-    first_value(nullif(approach, '')) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY (nullif(approach, '') IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-    ) AS effective_approach,
-    first_value(summary) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY occurred_at ASC, recorded_at ASC, id ASC
-    ) AS first_summary,
-    first_value(nullif(task_title, '')) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY (nullif(task_title, '') IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-    ) AS effective_task_title,
-    first_value(nullif(outcome, '')) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY (nullif(outcome, '') IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-    ) AS effective_outcome,
-    first_value(nullif(current_step, '')) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY (nullif(current_step, '') IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-    ) AS effective_current_step,
-    first_value(jsonb_build_object('harness', harness, 'source_label', source_label, 'source_kind', source_kind)) OVER (
-      PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ORDER BY (harness IS NULL AND source_label IS NULL) ASC, occurred_at DESC, recorded_at DESC, id DESC
-    ) AS effective_source`;
-  const reports = db`
-    SELECT * FROM (
-      SELECT *, row_number() OVER (
-        PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-        ORDER BY occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC
-      ) AS action_version, min(occurred_at) OVER (
-        PARTITION BY agent, (action_key IS NULL), coalesce(action_key, id)
-      ) AS started_at ${privateHistory}
-      FROM action_events WHERE org_id = ${orgId} ${reportedScope}
-    ) latest_reports WHERE action_version = 1`;
-  if (options.aggregate) return db`
-    SELECT agent, lower(tool) AS tool, status, occurred_at, recorded_at, harness FROM (${reports}) reports
-    WHERE tool NOT IN ('list_actions', 'record_action', 'whoami')
-    UNION ALL
-    SELECT token_name, lower(tool), CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, ts, ts, registered_source.harness
-    FROM audit_log LEFT JOIN tokens registered_source
-      ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
-    WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
+  if (options.aggregate) {
+    const unkeyed = db`
+      SELECT agent, lower(tool) AS tool, status, occurred_at, recorded_at, harness
+      FROM action_events
+      WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NULL
+        AND lower(tool) NOT IN ('list_actions', 'record_action', 'whoami')`;
+    const keyed = db`
+      SELECT agent, lower(tool) AS tool, status, occurred_at, recorded_at, harness FROM (
+        SELECT DISTINCT ON (agent, action_key) agent, tool, status, occurred_at, recorded_at, harness
+        FROM action_events
+        WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NOT NULL
+        ORDER BY agent, action_key, occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC
+      ) latest_keyed
+      WHERE lower(tool) NOT IN ('list_actions', 'record_action', 'whoami')`;
+    return db`
+      ${unkeyed}
+      UNION ALL
+      ${keyed}
+      UNION ALL
+      SELECT token_name, lower(tool), CASE WHEN outcome = 'ok' THEN 'completed' ELSE 'failed' END, ts, ts, registered_source.harness
+      FROM audit_log LEFT JOIN tokens registered_source
+        ON registered_source.org_id = audit_log.org_id AND registered_source.name = audit_log.token_name
+      WHERE audit_log.org_id = ${orgId} ${observedScope} AND tool NOT IN ('list_actions', 'record_action', 'whoami')`;
+  }
+  const unkeyed = db`
+    SELECT id, agent, tool, summary, resource, status, evidence, run_id, occurred_at, recorded_at, detail, action_key, event_id,
+           nullif(approach, '') AS approach, occurred_at AS started_at, summary AS first_summary,
+           nullif(task_title, '') AS task_title, nullif(outcome, '') AS outcome,
+           CASE WHEN status = 'running' THEN nullif(current_step, '') ELSE NULL END AS current_step,
+           harness, source_label, source_kind
+    FROM action_events
+    WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NULL`;
+  const keyedLatest = db`
+    SELECT DISTINCT ON (agent, action_key)
+      id, agent, tool, summary, resource, status, evidence, run_id, occurred_at, recorded_at, detail, action_key, event_id
+    FROM action_events
+    WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NOT NULL
+    ORDER BY agent, action_key, occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC`;
+  const keyedAgg = db`
+    SELECT agent, action_key,
+      min(occurred_at) AS started_at,
+      (array_agg(summary ORDER BY occurred_at ASC, recorded_at ASC, id ASC))[1] AS first_summary,
+      (array_agg(nullif(approach, '') ORDER BY occurred_at DESC, recorded_at DESC, id DESC) FILTER (WHERE nullif(approach, '') IS NOT NULL))[1] AS effective_approach,
+      (array_agg(nullif(task_title, '') ORDER BY occurred_at DESC, recorded_at DESC, id DESC) FILTER (WHERE nullif(task_title, '') IS NOT NULL))[1] AS effective_task_title,
+      (array_agg(nullif(outcome, '') ORDER BY occurred_at DESC, recorded_at DESC, id DESC) FILTER (WHERE nullif(outcome, '') IS NOT NULL))[1] AS effective_outcome,
+      (array_agg(nullif(current_step, '') ORDER BY occurred_at DESC, recorded_at DESC, id DESC) FILTER (WHERE nullif(current_step, '') IS NOT NULL))[1] AS effective_current_step,
+      coalesce(
+        (array_agg(jsonb_build_object('harness', harness, 'source_label', source_label, 'source_kind', source_kind)
+          ORDER BY occurred_at DESC, recorded_at DESC, id DESC) FILTER (WHERE harness IS NOT NULL OR source_label IS NOT NULL))[1],
+        jsonb_build_object('harness', NULL, 'source_label', NULL, 'source_kind', NULL)
+      ) AS effective_source
+    FROM action_events
+    WHERE org_id = ${orgId} ${reportedScope} AND action_key IS NOT NULL
+    GROUP BY agent, action_key`;
   return db`
-    SELECT id, agent, tool, summary, resource, status, evidence, run_id, occurred_at, recorded_at, detail, action_key, event_id, effective_approach AS approach, started_at, first_summary,
-           effective_task_title AS task_title, effective_outcome AS outcome,
-           CASE WHEN status = 'running' THEN effective_current_step ELSE NULL END AS current_step,
-           effective_source->>'harness' AS harness, effective_source->>'source_label' AS source_label, effective_source->>'source_kind' AS source_kind
-    FROM (${reports}) reports
+    ${unkeyed}
+    UNION ALL
+    SELECT l.id, l.agent, l.tool, l.summary, l.resource, l.status, l.evidence, l.run_id, l.occurred_at, l.recorded_at, l.detail, l.action_key, l.event_id,
+           a.effective_approach AS approach, a.started_at, a.first_summary,
+           a.effective_task_title AS task_title, a.effective_outcome AS outcome,
+           CASE WHEN l.status = 'running' THEN a.effective_current_step ELSE NULL END AS current_step,
+           a.effective_source->>'harness' AS harness, a.effective_source->>'source_label' AS source_label, a.effective_source->>'source_kind' AS source_kind
+    FROM (${keyedLatest}) l
+    JOIN (${keyedAgg}) a ON a.agent = l.agent AND a.action_key = l.action_key
     UNION ALL
     SELECT 'audit:' || audit_log.id::text, token_name, tool,
            replace(tool, '_', ' ') || CASE WHEN outcome = 'ok' THEN '' ELSE ' (' || outcome || ')' END,

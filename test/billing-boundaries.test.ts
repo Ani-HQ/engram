@@ -32,12 +32,12 @@ test("expired hosted workspaces reject direct and indirect writes while retainin
       if (query.includes("WITH authorized_product_connections")) return [];
       if (query.trim().replace(/\\s+/g, " ") === "CASE WHEN lower(harness) = ANY(?::text[]) THEN 'hermes' WHEN lower(harness) = ANY(?::text[]) THEN 'openclaw' ELSE lower(harness) END") return [];
       // Read-only source metadata used by the public preview after unpublishing.
-      if (query.trim().replace(/\\s+/g, " ") === "SELECT ? || agent AS agent, harness, recorded_at, occurred_at FROM action_events WHERE org_id = ? ?") {
+      if (query.trim().replace(/\\s+/g, " ").startsWith("SELECT agent, harness, recorded_at, occurred_at FROM ( SELECT DISTINCT ON (agent) ? || agent AS agent, harness, recorded_at, occurred_at FROM action_events WHERE org_id = ?")) {
         if (values[0] !== "7:" || values[1] !== 7) throw new Error("Source history must stay pinned to the expired workspace");
         return [];
       }
       // SQL fragments for the public aggregate used by a permitted unpublish.
-      if (!query.trim() || query.includes("AS action_version") || query.includes("SELECT agent, lower(tool) AS tool") || query.includes("source_activity")) return [];
+      if (!query.trim() || query.includes("DISTINCT ON (agent, action_key)") || query.includes("SELECT agent, lower(tool) AS tool") || query.includes("SELECT token_name, lower(tool)") || query.includes("source_activity")) return [];
       if (query.trim().replace(/\\s+/g, " ") === "? WHEN lower(tool) ~ ? THEN ?") {
         if (!["code", "files", "email", "calendar", "cloud", "browser", "data", "memory", "tasks"].includes(values[2])) throw new Error("Public categories must remain closed labels");
         return [];
