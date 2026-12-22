@@ -1,0 +1,297 @@
+import Combine
+import Foundation
+
+// A connection owns one WebSocket and one fresh Noise key schedule.
+@MainActor
+private final class RelayConnection {
+    private let network: URLSession
+    private let socket: URLSessionWebSocketTask
+    private let binding: HostBinding
+    let store: KeychainStore
+    private var transport: NoiseTransport?
+    private var packetSeq: UInt64 = 0
+    private var envelopeSeq: UInt64 = 0
+    private var heartbeat: Task<Void, Never>?
+    private var lastReply = ContinuousClock.now
+    private var confirmed = false
+    private var hostEpoch: UInt64 = 0
+
+    init(binding: HostBinding, url: URL, store: KeychainStore) {
+        self.binding = binding
+        self.store = store
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        network = URLSession(configuration: config, delegate: RejectRedirects(), delegateQueue: nil)
+        socket = network.webSocketTask(with: url)
+        socket.maximumMessageSize = RelayWireCodec.maxFrameBytes
+    }
+
+    func close() {
+        heartbeat?.cancel()
+        heartbeat = nil
+        socket.cancel(with: .goingAway, reason: nil)
+        network.invalidateAndCancel()
+        transport?.close()
+        transport = nil
+    }
+
+    private func initiator() throws -> NoiseInitiator {
+        var secret = try store.agreementKey(for: binding).rawRepresentation
+        defer { secret.resetBytes(in: secret.indices) }
+        return try NoiseInitiator(secret: secret, host: binding.hostX25519)
+    }
+
+    func open(token: String) async throws {
+        socket.resume()
+        heartbeat = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(15))
+                while !Task.isCancelled {
+                    try await self?.checkHost()
+                    try await Task.sleep(for: .seconds(20))
+                }
+            } catch {
+                if !Task.isCancelled { self?.close() }
+            }
+        }
+        try await sendFrame(.auth(token))
+        let handshake = try initiator()
+        defer { handshake.close() }
+        try await packet(handshake.message1, epoch: 0)
+        let (header, message2) = try await receivePacket()
+        try Task.checkCancellation()
+        transport = try handshake.finish(message2)
+        // The outer epoch is only a routing hint. Confirm with a command-free
+        // encrypted Ping to engramd's hub, and wait for authenticated traffic.
+        hostEpoch = header.sessionEpoch
+        try await send("Ping", id: "hub-live", epoch: hostEpoch)
+    }
+
+    private func checkHost() async throws {
+        guard confirmed, lastReply.duration(to: .now) < .seconds(50) else {
+            throw RelayFailure.disconnected
+        }
+        try await send("Ping", id: "hub-live", epoch: hostEpoch)
+    }
+
+    private func sendFrame(_ frame: RelayWireCodec.Frame) async throws {
+        let data = try RelayWireCodec.encode(frame)
+        // Submit synchronously before the first suspension. A concurrent key
+        // press cannot overtake an earlier encrypted packet.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            socket.send(.data(data)) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+    }
+
+    private func packet(_ data: Data, epoch: UInt64) async throws {
+        guard packetSeq < .max else { throw RelayFailure.disconnected }
+        packetSeq += 1
+        try await sendFrame(.packet(header: .init(routingID: binding.routingID,
+                sessionEpoch: epoch, seq: packetSeq, flags: 0), ciphertext: data))
+    }
+
+    func send(_ body: Any, id: String, epoch: UInt64) async throws {
+        guard let transport, envelopeSeq < .max else { throw RelayFailure.disconnected }
+        envelopeSeq += 1
+        let frame = try SessionEnvelope(id: id, epoch: epoch, sequence: envelopeSeq, body: body).encode()
+        let ciphertext = try transport.encrypt(frame)
+        do {
+            // The relay has one epoch per route. Individual session epochs
+            // belong only to the authenticated envelopes on that route.
+            try await packet(ciphertext, epoch: hostEpoch)
+        } catch {
+            // Never retry a write with uncertain delivery, or reuse its counter.
+            close()
+            throw error
+        }
+    }
+
+    private func receivePacket() async throws -> (RelayWireCodec.Header, Data) {
+        while true {
+            guard case let .data(data) = try await socket.receive() else { throw RelayFailure.malformed }
+            try Task.checkCancellation()
+            switch try RelayWireCodec.decode(data) {
+            case .ping: try await sendFrame(.pong)
+            case .pong: continue
+            case .error: throw RelayFailure.denied
+            case let .packet(header, ciphertext) where header.routingID == binding.routingID:
+                return (header, ciphertext)
+            default: throw RelayFailure.malformed
+            }
+        }
+    }
+
+    func receive() async throws -> SessionEnvelope {
+        while let transport {
+            let (_, ciphertext) = try await receivePacket()
+            let plaintext = try transport.decrypt(ciphertext)
+            guard let envelope = try SessionEnvelope.decode(plaintext) else { continue }
+            confirmed = true
+            lastReply = .now
+            if envelope.id == "hub-live" { hostEpoch = envelope.epoch }
+            if envelope.body as? String == "Ping" {
+                try await send("Pong", id: envelope.id, epoch: envelope.epoch)
+            }
+            return envelope
+        }
+        throw RelayFailure.disconnected
+    }
+}
+
+@MainActor
+final class EdithRelaySession: ObservableObject {
+    enum State: String {
+        case offline = "Offline", connecting = "Connecting", connected = "Connected"
+        case retrying = "Reconnecting", unavailable = "No relay", denied = "Access denied"
+    }
+
+    @Published private(set) var state: State = .offline
+    @Published private(set) var sessions: [LiveSession] = []
+    var onGatesChanged: (() -> Void)?
+    private var binding: HostBinding?
+    private var connection: RelayConnection?
+    private var worker: Task<Void, Never>?
+
+    func disconnect() {
+        worker?.cancel()
+        worker = nil
+        connection?.close()
+        connection = nil
+        binding = nil
+        state = .offline
+        sessions = []
+        onGatesChanged?()
+    }
+
+    func connect(_ host: HostBinding, gateway: GatewayClient) {
+        disconnect()
+        guard let url = host.relayURL else { state = .unavailable; return }
+        binding = host
+        state = .connecting
+        worker = Task { [weak self] in
+            var delay = 1
+            var resume: [String: LiveSession] = [:]
+            while !Task.isCancelled {
+                do {
+                    let token = try await gateway.relayToken(for: host)
+                    try Task.checkCancellation()
+                    let channel = RelayConnection(binding: host, url: url, store: gateway.store)
+                    defer { channel.close() }
+                    self?.connection = channel
+                    try await channel.open(token: token)
+                    while !Task.isCancelled {
+                        let envelope = try await channel.receive()
+                        guard let self, self.connection === channel, !Task.isCancelled else { return }
+                        if self.state != .connected {
+                            self.state = .connected
+                            // Old ciphertext is unusable under fresh IK keys. Ask
+                            // the host for updates inside the new secure channel.
+                            for previous in resume.values {
+                                try await channel.send(previous.resumeBody, id: previous.id, epoch: previous.epoch)
+                            }
+                        }
+                        try Task.checkCancellation()
+                        delay = 1
+                        // A heartbeat or command receipt is not an observed session.
+                        guard (envelope.body as? WireObject)?["Event"] != nil else { continue }
+                        try await self.receive(envelope, via: channel, previous: resume[envelope.id])
+                        if self.sessions.contains(where: { $0.id == envelope.id }) {
+                            resume[envelope.id] = nil
+                        }
+                    }
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    self.connection = nil
+                    if !self.sessions.isEmpty {
+                        resume.removeAll()
+                        for var session in self.sessions where session.status != "Exited" {
+                            // Keep output and the terminal base, never stale
+                            // approval controls or unfinished snapshot parts.
+                            session.gates = []
+                            session.screen.discardPartialSnapshots()
+                            session.awaitingSnapshot = false
+                            resume[session.id] = session
+                        }
+                    }
+                    self.sessions = []
+                    self.onGatesChanged?()
+                    if let failure = error as? GatewayError,
+                       [.signInRequired, .unavailable, .status(401), .status(403), .status(404), .status(409)].contains(failure) {
+                        self.state = .denied
+                        return
+                    }
+                    self.state = .retrying
+                }
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                delay = min(30, delay * 2)
+            }
+        }
+    }
+
+    private func receive(_ envelope: SessionEnvelope, via channel: RelayConnection, previous: LiveSession?) async throws {
+        let index = sessions.firstIndex { $0.id == envelope.id }
+        let current = index.map { sessions[$0] }
+        var session = (current ?? previous).flatMap { $0.epoch == envelope.epoch ? $0 : nil }
+            ?? LiveSession(id: envelope.id, epoch: envelope.epoch)
+        if let last = session.lastSequence, last >= envelope.sequence { return }
+        let recovery = try session.apply(envelope)
+        if let index { sessions[index] = session }
+        else {
+            guard sessions.count < 100 else { throw RelayFailure.malformed }
+            sessions.append(session)
+        }
+        if current?.gates != session.gates || current?.tier != session.tier { onGatesChanged?() }
+        if let recovery { try await channel.send(recovery, id: session.id, epoch: session.epoch) }
+    }
+
+    enum Command {
+        case decide(SessionGate, GateChoice), pty(Data), interrupt, steer(String)
+    }
+
+    func permits(_ command: Command, in session: LiveSession) -> Bool {
+        guard let binding, state == .connected, session.status != "Exited",
+              let live = sessions.first(where: { $0.id == session.id && $0.epoch == session.epoch }),
+              live.tier == session.tier, live.status != "Exited" else { return false }
+        let caps = binding.capsMask
+        switch command {
+        case .decide(let gate, _):
+            return live.tier == "NativeRpc" && caps & 2 != 0 && live.gates.contains(gate)
+                && !gate.submitted && gate.expiresAt > .now && !gate.summary.isEmpty
+        case .steer: return live.tier == "NativeRpc" && caps & 4 != 0
+        case .pty: return live.tier == "LivePty" && caps & 8 != 0
+        case .interrupt:
+            return caps & 4 != 0 && (live.tier == "NativeRpc" || (live.tier == "LivePty" && caps & 8 != 0))
+        }
+    }
+
+    func send(_ command: Command, to session: LiveSession) async throws {
+        guard let connection, let binding, permits(command, in: session) else { throw RelayFailure.denied }
+        let body: WireObject
+        switch command {
+        case .decide(let gate, let choice):
+            guard let i = sessions.firstIndex(where: { $0.id == session.id }),
+                  let j = sessions[i].gates.firstIndex(of: gate) else { throw RelayFailure.invalidGate }
+            body = try gate.signedControl(choice, sessionID: session.id, epoch: session.epoch,
+                                          binding: binding, key: connection.store.signingKey(for: binding))
+            sessions[i].gates[j].submitted = true
+            onGatesChanged?()
+        case .pty(let data):
+            guard (1...4096).contains(data.count) else { throw RelayFailure.malformed }
+            body = SessionEnvelope.control("PtyInput", ["data": Array(data)])
+        case .interrupt:
+            body = SessionEnvelope.control("Interrupt")
+        case .steer(let text):
+            guard !text.isEmpty, text.utf8.count <= 32_768 else { throw RelayFailure.malformed }
+            body = SessionEnvelope.control("Steer", ["text": text])
+        }
+        try await connection.send(body, id: session.id, epoch: session.epoch)
+        guard self.connection === connection else { throw RelayFailure.disconnected }
+    }
+
+    deinit { worker?.cancel() }
+}

@@ -1,0 +1,187 @@
+import Security
+import XCTest
+@testable import Edith
+
+final class GatewayClientTests: XCTestCase {
+    func testGatewayOriginValidation() throws {
+        XCTAssertEqual(try GatewayClient.baseURL(""), GatewayClient.defaultBaseURL)
+        XCTAssertEqual(try GatewayClient.baseURL("https://HOST.example/").absoluteString, "https://host.example")
+        XCTAssertEqual(try GatewayClient.baseURL("http://127.0.0.1:8080").port, 8080)
+        for url in ["http://gateway.example", "https://user@host.example", "file:///abc",
+                    "https://host.example/path", "https://host.example?foo", "https://host.example#bar"] {
+            XCTAssertThrowsError(try GatewayClient.baseURL(url))
+        }
+    }
+
+    func testNativeChoicesPreserveServerLabelsAndExactBindings() throws {
+        let item = try decode(InboxFixture.question)
+        XCTAssertTrue(item.canDecide)
+        XCTAssertTrue(item.operationText.contains("nested"))
+        XCTAssertEqual(item.interactiveOptions.map(\.label), ["Use suggested values", "Stop"])
+        XCTAssertEqual(item.interactiveOptions.first?.description, "Only this run")
+        let body = try item.decisionBody(choice: "approve", optionID: "once:1", steeringNote: nil)
+        XCTAssertEqual(body, ["choice": "approve", "optionId": "once:1", "operationDigest": InboxFixture.digest])
+        XCTAssertThrowsError(try item.decisionBody(choice: "deny", optionID: "once:1", steeringNote: nil))
+        XCTAssertThrowsError(try item.decisionBody(choice: "approve", optionID: "readonly", steeringNote: nil))
+        XCTAssertThrowsError(try item.decisionBody(choice: "approve", optionID: nil, steeringNote: nil))
+        XCTAssertThrowsError(try item.decisionBody(choice: "approve", optionID: "custom", steeringNote: " "))
+        let reply = try item.decisionBody(choice: "approve", optionID: "custom", steeringNote: "Only the docs")
+        XCTAssertEqual(reply["steeringNote"], "Only the docs")
+        XCTAssertEqual(reply["optionId"], "custom")
+    }
+
+    func testUnavailableAndReportedItemsAreReadOnly() throws {
+        for (key, value) in [
+            ("canDecide", false as Any), ("scopeRedacted", true), ("status", "acknowledged"),
+            ("operation", ["tool": "empty"]), ("operationDigest", "bad"),
+            ("expiresAt", "2000-01-01T00:00:00.000Z"), ("source", "reported")
+        ] {
+            var json = InboxFixture.question
+            json[key] = value
+            let item = try decode(json)
+            XCTAssertFalse(item.canDecide)
+            XCTAssertThrowsError(try item.decisionBody(choice: "approve", optionID: "once:1", steeringNote: nil))
+        }
+        var report = InboxFixture.question
+        report["source"] = "reported"
+        report["operation"] = [:] as [String: String]
+        report["operationDigest"] = NSNull()
+        report["nativeOptions"] = nil
+        let item = try decode(report)
+        XCTAssertFalse(item.canDecide)
+        XCTAssertTrue(item.nativeOptions.isEmpty)
+    }
+
+    private func decode(_ fields: [String: Any]) throws -> AttentionRequest {
+        try JSONDecoder().decode(AttentionRequest.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+
+    @MainActor
+    func testAccountPinningPairingAttentionAndRevocation() async throws {
+        let service = "computer.ani.edith.ios.tests." + UUID().uuidString
+        defer {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        let store = KeychainStore(service: service)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatewayFixture.self]
+        let baseURL = try GatewayClient.baseURL("https://example.invalid")
+        let gateway = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        let login = "/app#join=inv_" + String(repeating: "a", count: 32)
+        do {
+            try await gateway.signIn(token: "https://different.invalid" + login)
+            XCTFail("A link for a different gateway must be rejected")
+        } catch GatewayError.invalidLink {}
+        try await gateway.signIn(token: baseURL.absoluteString + login)
+        XCTAssertEqual(gateway.workspaceID, 42)
+        let host = try await gateway.pair(code: "example")
+        XCTAssertEqual(host.deviceBytes.count, 16)
+        XCTAssertEqual(host.hostX25519.count, 32)
+        XCTAssertEqual(host.relayURL?.scheme, "wss")
+
+        // A fresh client restores only its own session and keychain bindings.
+        let restored = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        XCTAssertTrue(try restored.bindings() == [host])
+        let signer = try store.signingKey(for: host)
+        let controller = try store.agreementKey(for: host)
+        XCTAssertEqual(signer.publicKey.x963Representation.count, 65)
+        XCTAssertEqual(controller.publicKey.rawRepresentation.count, 32)
+        XCTAssertThrowsError(try store.saveIdentity(signing: signer, agreement: controller, for: host))
+        XCTAssertNil(try GatewayClient(store: store).workspaceID)
+        let other = GatewaySession(token: "", email: "member@example.invalid", workspaceID: 43, workspaceName: "Other")
+        XCTAssertTrue(try store.bindings(for: baseURL, session: other).isEmpty)
+        let token = try await restored.relayToken(for: host)
+        XCTAssertFalse(token.isEmpty)
+        let inbox = try await restored.attention()
+        let item = try XCTUnwrap(inbox.first)
+        let result = try await restored.resolve(item, choice: "approve", optionID: "once:1")
+        XCTAssertEqual(result.status, "decision_queued")
+        let revoked = try await restored.revoke(deviceID: host.deviceID)
+        XCTAssertTrue(revoked.hostRevocationPending)
+        XCTAssertTrue(try restored.bindings().isEmpty)
+        XCTAssertThrowsError(try store.agreementKey(for: host))
+        XCTAssertThrowsError(try store.signingKey(for: host))
+        let pairedAgain = try await restored.pair(code: "second example")
+        let nextKey = try store.agreementKey(for: pairedAgain)
+        XCTAssertTrue(nextKey.publicKey.rawRepresentation != controller.publicKey.rawRepresentation)
+        try restored.signOut()
+        XCTAssertTrue(try store.session(for: baseURL) == nil)
+    }
+}
+
+private enum InboxFixture {
+    static let id = "ear_" + String(repeating: "b", count: 32)
+    static let digest = String(repeating: "a", count: 64)
+    static var question: [String: Any] {
+        [
+            "id": id, "title": "Choose values", "summary": "Review options", "source": "native",
+            "kind": "question", "product": "codex", "status": "pending", "canDecide": true,
+            "scopeRedacted": false, "operationDigest": digest, "expiresAt": "2099-07-01T00:00:00.123Z",
+            "operation": ["tool": "example", "arguments": ["nested": [1, 2, 3]]],
+            "nativeOptions": [
+                ["id": "once:1", "label": "Use suggested values", "description": "Only this run",
+                 "tone": "primary", "decision": "approve", "interactive": true],
+                ["id": "readonly", "label": "Open locally", "decision": "approve", "interactive": false],
+                ["id": "stop", "label": "Stop", "tone": "danger", "decision": "deny", "interactive": true]
+            ]
+        ]
+    }
+}
+
+/// Entirely local. Return an error for any unrecognized path or authorization.
+private final class GatewayFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let path = url.path()
+        let cookie = "engram_session=ens_" + String(repeating: "b", count: 32)
+        let device = String(repeating: "c", count: 32)
+        let key = String(repeating: "d", count: 64)
+        let signIn = path == "/api/invites/accept"
+        let authorized = request.value(forHTTPHeaderField: "Cookie") == cookie &&
+            request.value(forHTTPHeaderField: "X-Engram-Workspace") == "42"
+        guard url.host == "example.invalid", request.value(forHTTPHeaderField: "X-Engram-Console") == "1",
+              signIn || authorized else {
+            client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired))
+            return
+        }
+        var status = 200
+        var headers = ["Content-Type": "application/json"]
+        let json: [String: Any]
+        switch (request.httpMethod, path) {
+        case ("POST", "/api/invites/accept"):
+            headers["Set-Cookie"] = cookie + "; HttpOnly; Secure; Path=/; SameSite=Strict"
+            json = ["email": "member@example.invalid", "role": "member", "org": ["id": 42, "name": "Test"]]
+        case ("POST", "/api/remote/pairing/complete"):
+            status = 201
+            json = ["device": ["id": device, "label": "Test", "hostId": "Test Mac", "kind": "ios",
+                               "sigAlg": "EcdsaP256", "displayProfile": "RichMobile", "capsMask": 7],
+                    "hostEd25519PubHex": key, "hostX25519PubHex": key, "relayUrl": "wss://relay.invalid/ws"]
+        case ("POST", "/api/remote/relay-token"):
+            json = ["token": "local-test"]
+        case ("GET", "/api/execution-attention"):
+            status = 404
+            json = [:]
+        case ("GET", "/api/attention"):
+            json = ["requests": [InboxFixture.question]]
+        case ("POST", "/api/attention/\(InboxFixture.id)/decision"):
+            var item = InboxFixture.question
+            item["status"] = "decision_queued"
+            item["decision"] = "approve"
+            item["decisionOptionId"] = "once:1"
+            json = ["request": item]
+        case ("DELETE", "/api/remote/devices/\(device)"):
+            json = ["ok": true, "relayRevoked": true, "hostRevocationPending": true, "revocationScope": "account_and_relay"]
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: json))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

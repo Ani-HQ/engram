@@ -1,0 +1,164 @@
+import SwiftUI
+
+struct AttentionDetailView: View {
+    let id: String
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let error = model.refreshError { Notice(text: error) }
+                if let request = model.requests.first(where: { $0.id == id }) {
+                    NativeReview(request: request)
+                } else {
+                    Text("This request is no longer in your inbox. Check its status in the agent.")
+                }
+            }
+            .padding(16).frame(maxWidth: 720)
+        }
+        .background(Theme.paper)
+        .navigationTitle("Review request").navigationBarTitleDisplayMode(.inline)
+        .refreshable { await model.refresh() }
+    }
+}
+
+struct NativeReview: View {
+    let request: AttentionRequest
+    @EnvironmentObject private var model: AppModel
+    @State private var note = ""
+
+    private var busy: Bool { model.resolving != nil || model.refreshing }
+    private var uncertain: Bool { model.uncertain.contains(request.id) }
+    private var status: String {
+        switch request.status {
+        case "decision_queued": "Decision queued. Waiting for the agent."
+        case "decision_returned": "Decision returned to the agent."
+        case "acknowledged": "The agent acknowledged the decision."
+        case "response_window_ended": "The response window ended."
+        default: request.status.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(request.source == "native" ? "Native request · \(request.product)" : "Agent report · \(request.product)")
+                .font(.subheadline).foregroundStyle(Theme.muted)
+            Text(request.title).font(.title3.bold())
+            if let host = request.host { Text(host).font(Theme.mono).foregroundStyle(Theme.muted) }
+            if request.summary != request.title { Text(request.summary).textSelection(.enabled) }
+            if let reason = request.reason { Text(reason).foregroundStyle(Theme.muted) }
+            if !request.operationText.isEmpty {
+                Text(request.operationText).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
+            }
+            if let digest = request.operationDigest {
+                DisclosureGroup("Operation digest") {
+                    Text(digest).font(Theme.mono).textSelection(.enabled)
+                }.font(.footnote)
+            }
+            if uncertain || model.refreshError != nil {
+                Button("Check status") { Task { await model.refresh() } }.disabled(busy)
+            } else if model.resolving == request.id {
+                ProgressView("Sending decision…")
+            } else if request.status != "pending" {
+                Text(status).font(.headline)
+            } else {
+                if request.canDecide && request.kind == "permission" {
+                    TextField("Optional instructions", text: $note, axis: .vertical)
+                        .lineLimit(1...6).textFieldStyle(.roundedBorder)
+                }
+                ForEach(request.nativeOptions) { option in
+                    Button {
+                        submit(option.decision, option.id)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(option.label).font(.headline)
+                                .foregroundStyle(option.tone == "danger" ? Theme.danger :
+                                    option.tone == "primary" ? Theme.success : Theme.ink)
+                            if let description = option.description {
+                                Text(description).font(.subheadline).foregroundStyle(Theme.muted)
+                            }
+                            if !option.interactive { Text("Available in the agent").font(.caption) }
+                        }
+                        .multilineTextAlignment(.leading).frame(minHeight: 44)
+                        .panel(option.tone == "primary" ? Theme.accent.opacity(0.08) : Theme.sunken, padding: 12)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!option.interactive || !request.canDecide || busy || note.utf16.count > 1000)
+                }
+                if !request.canDecide {
+                    Notice(text: request.decisionUnavailableReason ?? "Read-only. Review this request in the agent.")
+                } else if request.kind == "question" {
+                    TextField("Write a custom answer", text: $note, axis: .vertical)
+                        .lineLimit(1...6).textFieldStyle(.roundedBorder)
+                    Button("Send reply") { submit("approve", "custom") }
+                        .buttonStyle(PrimaryAction())
+                        .disabled(busy || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf16.count > 1000)
+                } else if request.interactiveOptions.isEmpty {
+                    HStack {
+                        Button("Deny", role: .destructive) { submit("deny") }.frame(minWidth: 88, minHeight: 48)
+                        Button("Approve once") { submit("approve") }.buttonStyle(PrimaryAction())
+                    }
+                    .disabled(busy || note.utf16.count > 1000)
+                }
+                if note.utf16.count > 1000 { Notice(text: "Keep your message within 1,000 characters.") }
+            }
+        }
+        .panel()
+    }
+
+    private func submit(_ choice: String, _ option: String? = nil) {
+        let input = request.kind == "question" && option != "custom" ? nil : note
+        Task { await model.resolve(request, choice: choice, option: option, note: input) }
+    }
+}
+
+struct GateReview: View {
+    let session: LiveSession
+    let gate: SessionGate
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var relay: EdithRelaySession
+    @State private var reply = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(gate.kind == "ClearTaint" ? "Clear untrusted input flags" : gate.kind).font(.headline)
+            if let repo = gate.repo { Text(repo).font(.callout).foregroundStyle(Theme.muted) }
+            if !gate.taint.isEmpty { Notice(text: "Untrusted input · \(gate.taint)", icon: "triangle-alert") }
+            Text(gate.summary).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
+            DisclosureGroup("Operation digest") {
+                Text(Data(gate.digest).gatewayHex).font(Theme.mono).textSelection(.enabled)
+            }.font(.footnote)
+            if gate.submitted {
+                Text("Decision sent. Waiting for host confirmation.").foregroundStyle(Theme.muted)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { time in
+                    if time.date >= gate.expiresAt {
+                        Text("The response window ended.")
+                    } else if relay.permits(.decide(gate, .deny), in: session) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Time remaining · \(gate.expiresAt, style: .timer)").font(.caption.monospacedDigit())
+                            if gate.kind == "Question" {
+                                TextField("Your answer", text: $reply, axis: .vertical)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            HStack {
+                                Button("Deny", role: .destructive) { submit(.deny) }.frame(minWidth: 88, minHeight: 48)
+                                if gate.kind == "Question" {
+                                    Button("Reply") { submit(.reply(reply)) }.buttonStyle(PrimaryAction())
+                                        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                } else {
+                                    Button("Approve once") { submit(.approve) }.buttonStyle(PrimaryAction())
+                                }
+                            }
+                        }
+                    } else { Text("Review this request on your Mac.") }
+                }
+            }
+        }
+        .panel()
+    }
+
+    private func submit(_ choice: GateChoice) {
+        Task { await model.send(.decide(gate, choice), to: session) }
+    }
+}

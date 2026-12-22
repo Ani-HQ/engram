@@ -1,0 +1,120 @@
+import Foundation
+
+struct NativeOption: Decodable, Identifiable, Equatable {
+    let id, label, decision: String
+    let description, tone: String?
+    let interactive: Bool
+}
+
+struct AttentionRequest: Decodable, Identifiable, Equatable {
+    let id, title, summary, source, kind, product, status: String
+    let sessionId, host, reason, operationDigest, decisionUnavailableReason, project: String?
+    let decision, decisionOptionId, expiresAt, responseWindowEndsAt: String?
+    let scopeRedacted: Bool
+    private let operation: Operation
+    private let options: [NativeOption]?
+    private let authorized: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, summary, source, kind, product, status
+        case sessionId, host, reason, operationDigest, decisionUnavailableReason, project
+        case decision, decisionOptionId, expiresAt, responseWindowEndsAt, scopeRedacted, operation
+        case options = "nativeOptions"
+        case authorized = "canDecide"
+    }
+
+    var nativeOptions: [NativeOption] { options ?? [] }
+    var interactiveOptions: [NativeOption] { nativeOptions.filter(\.interactive) }
+    var operationText: String { operation.text }
+
+    var canDecide: Bool {
+        guard authorized, source == "native", status == "pending", !scopeRedacted,
+              kind == "permission" || (kind == "question" && !interactiveOptions.isEmpty),
+              ["claude-code", "codex", "openclaw", "cursor", "gemini-cli", "devin", "antigravity"].contains(product),
+              id.hasPrefix("ear_"), Data(gatewayHex: String(id.dropFirst(4)), count: 16) != nil,
+              let operationDigest, Data(gatewayHex: operationDigest, count: 32) != nil,
+              operation.complete, !operationText.isEmpty, nativeOptions.count <= 8,
+              Set(nativeOptions.map(\.id)).count == nativeOptions.count else { return false }
+        for deadline in [expiresAt, responseWindowEndsAt].compactMap({ $0 }) {
+            let date = (try? Date(deadline, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+                ?? (try? Date(deadline, strategy: .iso8601))
+            guard let date, date > Date() else { return false }
+        }
+        return true
+    }
+
+    /// Keep native option identifiers intact. A question's free-text answer
+    /// uses the gateway's explicit custom option and cannot imply a generic yes.
+    func decisionBody(choice: String, optionID: String?, steeringNote: String?) throws -> [String: String] {
+        guard canDecide, let operationDigest, ["approve", "deny"].contains(choice) else {
+            throw GatewayError.unavailable
+        }
+        var body = ["choice": choice, "operationDigest": operationDigest]
+        if let note = steeringNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            guard note.utf16.count <= 1000 else { throw GatewayError.unavailable }
+            body["steeringNote"] = note
+        }
+        if let optionID {
+            if optionID == "custom" {
+                guard kind == "question", choice == "approve", body["steeringNote"] != nil else {
+                    throw GatewayError.unavailable
+                }
+            } else {
+                guard interactiveOptions.contains(where: { $0.id == optionID && $0.decision == choice }) else {
+                    throw GatewayError.unavailable
+                }
+            }
+            body["optionId"] = optionID
+        } else if kind != "permission" || !interactiveOptions.isEmpty {
+            throw GatewayError.unavailable
+        }
+        return body
+    }
+
+    private struct Operation: Codable, Equatable {
+        let tool, command, cwd: String?
+        let resources: [String]?
+        let arguments: [String: Argument]?
+
+        var complete: Bool {
+            guard let tool, !tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || arguments?.isEmpty == false
+        }
+
+        var text: String {
+            guard tool != nil else { return "" }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            guard let json = try? encoder.encode(self) else { return "" }
+            return String(decoding: json, as: UTF8.self)
+        }
+    }
+
+    // Tool arguments may contain nested objects, arrays and nulls. Preserve
+    // the entire scope for review, including values that aren't strings.
+    private enum Argument: Codable, Equatable {
+        case text(String), bool(Bool), number(Decimal), array([Argument]), object([String: Argument]), null
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if value.decodeNil() { self = .null }
+            else if let s = try? value.decode(String.self) { self = .text(s) }
+            else if let b = try? value.decode(Bool.self) { self = .bool(b) }
+            else if let n = try? value.decode(Decimal.self) { self = .number(n) }
+            else if let list = try? value.decode([Argument].self) { self = .array(list) }
+            else { self = .object(try value.decode([String: Argument].self)) }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var value = encoder.singleValueContainer()
+            switch self {
+            case .text(let s): try value.encode(s)
+            case .bool(let b): try value.encode(b)
+            case .number(let n): try value.encode(n)
+            case .array(let list): try value.encode(list)
+            case .object(let fields): try value.encode(fields)
+            case .null: try value.encodeNil()
+            }
+        }
+    }
+}
