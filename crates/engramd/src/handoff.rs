@@ -758,6 +758,9 @@ pub fn normalize_runtime_id(raw: &str) -> String {
         "gemini" | "gemini-cli" => "gemini-cli".to_string(),
         "agy" | "antigravity" => "antigravity".to_string(),
         "grokbot" | "grok-bot" | "grok_bot" | "grok" => "grok-bot".to_string(),
+        "meta-muse" | "meta muse" | "muse" => "muse".to_string(),
+        "muse-code" | "muse_code" | "muse code" => "muse-code".to_string(),
+        "instinct" => "instinct".to_string(),
         "chatgpt" | "chatgpt-desktop" => "chatgpt".to_string(),
         "roo" | "roocode" | "roo-code" => "roo-code".to_string(),
         "aider-desk" => "aider".to_string(),
@@ -774,6 +777,9 @@ pub fn runtime_display_label(rt: &str) -> String {
         "cursor" => "Cursor".to_string(),
         "antigravity" => "Antigravity".to_string(),
         "grok-bot" => "Grok Bot".to_string(),
+        "muse" => "Muse".to_string(),
+        "muse-code" => "Muse Code".to_string(),
+        "instinct" => "Instinct".to_string(),
         "chatgpt" => "ChatGPT".to_string(),
         "vscode" => "VS Code".to_string(),
         "windsurf" => "Windsurf".to_string(),
@@ -2601,6 +2607,20 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
         "aider" => Some("aider"),
         "goose" => Some("goose"),
         "opencode" => Some("opencode"),
+        "muse" => {
+            if matches!(
+                first_sub,
+                "mcp" | "doctor" | "config" | "auth" | "version" | "help"
+            ) || tokens
+                .iter()
+                .skip(sub_idx)
+                .any(|t| matches!(*t, "--version" | "-v" | "--help" | "-h"))
+            {
+                None
+            } else {
+                Some("muse-code")
+            }
+        }
         "openclaw" => Some("openclaw"),
         "hermes" => Some("hermes"),
         "amp" => Some("amp"),
@@ -6132,5 +6152,39 @@ mod tests {
         assert_eq!(revived[0]["sessionId"], "parent_conv");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recognizes_muse_muse_code_and_instinct_runtimes_and_processes() {
+        assert_eq!(normalize_runtime_id("Meta Muse"), "muse");
+        assert_eq!(normalize_runtime_id("muse_code"), "muse-code");
+        assert_eq!(normalize_runtime_id("Instinct"), "instinct");
+        assert_eq!(runtime_display_label("muse"), "Muse");
+        assert_eq!(runtime_display_label("muse-code"), "Muse Code");
+        assert_eq!(runtime_display_label("instinct"), "Instinct");
+        assert_eq!(classify_os_agent_process("muse", "muse exec --json"), Some("muse-code"));
+        assert_eq!(classify_os_agent_process("muse", "muse mcp list"), None);
+        assert_eq!(classify_os_agent_process("muse", "muse --version"), None);
+        let cat = current_catalog(&Arc::new(HubState {
+            data_dir: std::env::temp_dir().join("engram-muse-cat"),
+            credentials: CredentialStore::new_isolated_for_test(std::env::temp_dir().join("engram-muse-cat")),
+            store: EncryptedLocalStore::open(
+                &std::env::temp_dir().join(format!("engram-muse-cat-{}.sqlite", std::process::id())),
+                [7u8; 32],
+            ).unwrap(),
+            socket_path: std::env::temp_dir().join("engram-muse-cat.sock"),
+            http_port: None,
+            local_secret: "secret".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        }), None);
+        assert!(cat.harnesses.iter().any(|h| h.harness == "muse-code"));
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("engram-muse-cat-{}.sqlite", std::process::id())));
     }
 }

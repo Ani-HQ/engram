@@ -73,6 +73,12 @@ export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgent
       step("Copy the endpoint", endpointBlock(true)),
       step(`Add a connector in ${agent.label}`, h("p", {}, `In ${agent.label}, add Edith as a custom MCP connector with the endpoint above, then sign in to your Edith workspace when prompted.`)),
       step("Sign in", h("p", {}, "Sign-in is available when your client and this Edith installation support OAuth. If it doesn’t, use an access key below.")));
+  } else if (agent.personal) {
+    steps.append(
+      step("Create a scoped access key", h("p", {}, `Create an Edith access key below for ${agent.label}. Keep its scope limited to your personal sphere so work and client notes stay separated.`)),
+      step(`Paste the endpoint or setup prompt into ${agent.label}`,
+        h("p", {}, "Copy the endpoint above (or the setup prompt under Any agent) into the agent’s MCP or connector settings, and store the key only in its secure credential vault.")),
+      step("Verify with whoami", h("p", {}, `Ask ${agent.label} to call Edith’s whoami tool to confirm it connected to the right workspace.`)));
   } else {
     steps.append(
       step("Create an access key", h("p", {}, `In ${agent.label}, use the endpoint below and an Edith access key as the bearer token. Create the key below; it is shown once.`)),

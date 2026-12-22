@@ -2,11 +2,16 @@
 // clients never supply a product identity through this shared boundary.
 const products = new Set([
   'codex', 'claude-code', 'claude', 'cursor', 'chatgpt', 'grok-bot', 'grok',
+  'muse', 'muse-code', 'instinct',
   'gemini-cli', 'antigravity', 'opencode', 'cline', 'windsurf', 'aider', 'goose',
   'amp', 'github-copilot', 'openclaw', 'hermes', 'devin', 'vscode', 'other',
 ]);
 
 export const AGENT_PRODUCT_ALIASES = Object.freeze({
+  'meta-muse': 'muse',
+  'meta muse': 'muse',
+  muse_code: 'muse-code',
+  'muse code': 'muse-code',
   'hermes-agent': 'hermes',
   hermes_agent: 'hermes',
   'hermes agent': 'hermes',

@@ -9,10 +9,13 @@ export const onboardingAgents = [
   { id: "github-copilot", label: "GitHub Copilot CLI", harness: "copilot" },
   { id: "opencode", label: "OpenCode", harness: "opencode" },
   { id: "openclaw", label: "OpenClaw Gateway", harness: "openclaw" },
+  { id: "muse-code", label: "Muse Code", harness: "muse-code" },
   { id: "windsurf", label: "Windsurf", harness: "windsurf" },
   { id: "claude", label: "Claude", oauth: true },
   { id: "chatgpt", label: "ChatGPT", oauth: true },
   { id: "grok", label: "Grok", oauth: true },
+  { id: "muse", label: "Muse", oauth: true, personal: true },
+  { id: "instinct", label: "Instinct", personal: true },
   { id: "grok-bot", label: "Grok Bot", providerManaged: true },
   { id: "vscode", label: "VS Code", harness: "vscode" },
   { id: "other", label: "Another MCP client" },
@@ -126,7 +129,7 @@ export function accessKeyConfiguration(agentId, mcp, token = "<access-token>") {
   if (agentId === "gemini-cli") return JSON.stringify({ mcpServers: { engram: { httpUrl: mcp, headers: connection.headers } } }, null, 2);
   if (agentId === "opencode") return JSON.stringify({ mcp: { engram: { type: "remote", ...connection } } }, null, 2);
   if (agentId === "openclaw") return JSON.stringify({ mcp: { servers: { engram: { transport: "streamable-http", ...connection } } } }, null, 2);
-  if (["claude-code", "github-copilot"].includes(agentId)) return JSON.stringify({ mcpServers: { engram: { type: "http", ...connection } } }, null, 2);
+  if (["claude-code", "github-copilot", "muse-code"].includes(agentId)) return JSON.stringify({ mcpServers: { engram: { type: "http", ...connection } } }, null, 2);
   return JSON.stringify(agentId === "vscode" ? { servers: { engram: { type: "http", ...connection } } } : { mcpServers: { engram: connection } }, null, 2);
 }
 

@@ -82,7 +82,7 @@ describe("generic connection composer", () => {
   });
 
   test("OAuth setup help remains optional while access-key creation stays available", () => {
-    for (const helpAgentId of ["claude", "chatgpt", "grok"]) {
+    for (const helpAgentId of ["claude", "chatgpt", "grok", "muse"]) {
       const view = render({ helpAgentId, helpExpanded: true });
       expect(view.textContent).toContain("add Edith as a custom MCP connector with the endpoint above");
       expect(view.textContent).toContain("sign in to your Edith workspace");
@@ -95,7 +95,7 @@ describe("generic connection composer", () => {
   });
 
   test("key-client help uses configuration examples with placeholders, never draft credentials", () => {
-    for (const helpAgentId of ["codex", "vscode", "cline", "grok-bot", "other"]) {
+    for (const helpAgentId of ["codex", "vscode", "cline", "grok-bot", "muse-code", "other"]) {
       const view = render({ helpAgentId, helpExpanded: true, draft: { name: "Office", token: "eng_NEVER_RENDER_THIS" } });
       const example = find(view, node => node.tag === "pre" && node.attrs["aria-label"]?.includes("MCP configuration example"));
       expect(example.textContent).toContain(endpoint); expect(example.textContent).toContain("<access-token>");
@@ -115,6 +115,14 @@ describe("generic connection composer", () => {
     expect(nodes(view).filter(node => node.tag === "select")).toHaveLength(1);
     expect(nodes(view).filter(node => node.tag === "select" && node.attrs.required !== undefined)).toHaveLength(0);
     expect(nodes(view).filter(node => node.attrs["aria-selected"] === "true")).toHaveLength(1);
+  });
+
+  test("personal agent setup guidance scopes credentials to the personal sphere", () => {
+    const view = render({ helpAgentId: "instinct", helpExpanded: true });
+    expect(view.textContent).toContain("Create a scoped access key");
+    expect(view.textContent).toContain("personal sphere");
+    expect(view.textContent).toContain("Verify with whoami");
+    expect(tab(view).attrs.id).toBe("connection-tab-instinct");
   });
 
   test("disclosure callbacks preserve independently controlled open states", () => {

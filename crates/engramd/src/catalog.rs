@@ -174,6 +174,13 @@ pub fn default_launch_for_harness(harness: &str) -> AgentLaunchSpec {
                 "/Applications/Zed Preview.app".into(),
             ],
         },
+        "muse-code" => AgentLaunchSpec {
+            mode: "terminal_cli".into(),
+            binary: Some("muse".into()),
+            prompt_delivery: Some("clipboard".into()),
+            prompt_flag: None,
+            apps: vec![],
+        },
         "opencode" | "openclaw" | "hermes" | "amp" | "devin" | "goose" | "aider" | "cagent" => {
             AgentLaunchSpec {
                 mode: "terminal_cli".into(),
@@ -452,6 +459,29 @@ pub fn default_catalog() -> AgentCatalogPayload {
                 "launch": {
                     "mode": "terminal_cli",
                     "binary": "opencode",
+                    "promptDelivery": "clipboard"
+                }
+            },
+            {
+                "harness": "muse-code",
+                "label": "Muse Code",
+                "category": "cli",
+                "iconSymbol": "terminal",
+                "detect": {
+                    "apps": [],
+                    "binaries": ["muse"],
+                    "homePaths": [".muse"]
+                },
+                "patch": {
+                    "configRelPath": ".muse/mcp.json",
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": {
+                    "mode": "terminal_cli",
+                    "binary": "muse",
                     "promptDelivery": "clipboard"
                 }
             },

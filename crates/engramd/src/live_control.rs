@@ -787,6 +787,7 @@ const ALLOWED_SPAWN_BINARIES: &[&str] = &[
     "gemini",
     "agy",
     "opencode",
+    "muse",
     "aider",
     "grokbot",
     "engramd",

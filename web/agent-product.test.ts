@@ -7,6 +7,9 @@ describe('closed product identity', () => {
     for (const source of ['OpenClaw', 'open-claw', 'open_claw', 'Open Claw', 'OpenClaw Gateway', 'openclaw-gateway', 'openclaw_gateway']) expect(canonicalAgentProduct(source)).toBe('openclaw');
     expect(canonicalAgentProduct(' Codex ')).toBe('codex');
     expect(canonicalAgentProduct('antigravity')).toBe('antigravity');
+    for (const source of ['Muse', 'meta-muse', 'Meta Muse']) expect(canonicalAgentProduct(source)).toBe('muse');
+    for (const source of ['muse-code', 'muse_code', 'Muse Code']) expect(canonicalAgentProduct(source)).toBe('muse-code');
+    expect(canonicalAgentProduct('Instinct')).toBe('instinct');
   });
 
   test('does not infer a product from a nickname, model, bridge or lookalike', () => {

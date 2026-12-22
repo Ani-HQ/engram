@@ -11,7 +11,8 @@ const brands = {
 };
 
 export const agentSources = Object.freeze([
-  ['grok-bot', 'Grok Bot'], ['grok', 'Grok'], ['codex', 'Codex'], ['claude-code', 'Claude Code'],
+  ['grok-bot', 'Grok Bot'], ['grok', 'Grok'], ['muse', 'Muse'], ['muse-code', 'Muse Code'], ['instinct', 'Instinct'],
+  ['codex', 'Codex'], ['claude-code', 'Claude Code'],
   ['claude', 'Claude'], ['cursor', 'Cursor'], ['chatgpt', 'ChatGPT'], ['gemini-cli', 'Gemini CLI'],
   ['antigravity', 'Antigravity'],
   ['opencode', 'OpenCode'], ['cline', 'Cline'], ['windsurf', 'Windsurf'], ['goose', 'Goose'],
@@ -19,7 +20,8 @@ export const agentSources = Object.freeze([
   ['hermes', 'Hermes Agent'], ['other', 'Custom agent'],
 ].map(source => Object.freeze(source)));
 export const sourceBrands = Object.freeze({
-  'grok-bot': 'grok-bot', grok: 'grok', codex: 'codex', 'claude-code': 'claude', 'claude-desktop': 'claude', claude: 'claude',
+  'grok-bot': 'grok-bot', grok: 'grok', muse: 'muse', 'muse-code': 'muse', instinct: 'instinct',
+  codex: 'codex', 'claude-code': 'claude', 'claude-desktop': 'claude', claude: 'claude',
   cursor: 'cursor', chatgpt: 'openai', 'gemini-cli': 'gemini', gemini: 'gemini', antigravity: 'antigravity', opencode: 'opencode',
   cline: 'cline', windsurf: 'windsurf', goose: 'goose', amp: 'amp', 'github-copilot': 'githubcopilot', copilot: 'githubcopilot',
   openclaw: 'openclaw', hermes: 'hermesagent', 'hermes-agent': 'hermesagent', devin: 'devin', 'devin-cli': 'devin', vscode: 'vscode',

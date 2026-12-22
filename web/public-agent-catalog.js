@@ -7,6 +7,7 @@ export const publicAgentCatalog = Object.freeze([
   ['chatgpt', 'ChatGPT', '/vendor/brands/openai.svg', 'mono'],
   ['grok-bot', 'Grok Bot', '/vendor/brands/grok-bot.svg', 'mono'],
   ['muse', 'Muse', '/vendor/brands/muse.svg', 'color'],
+  ['muse-code', 'Muse Code', '/vendor/brands/muse.svg', 'color'],
   ['instinct', 'Instinct', '/vendor/brands/instinct.png', 'color'],
   ['windsurf', 'Windsurf', '/vendor/brands/windsurf.svg', 'mono'],
   ['devin', 'Devin', '/vendor/brands/devin.svg', 'color'],
