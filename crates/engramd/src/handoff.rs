@@ -20,6 +20,7 @@ use std::thread;
 
 const STALE_LAUNCH_SCRIPT_MS: i64 = 10 * 60 * 1000;
 const ACTIVE_SESSION_WINDOW_MS: i64 = 10 * 60 * 1000;
+const WAITING_SUMMARY_WINDOW_MS: i64 = 3 * 60 * 1000;
 const SESSION_RETENTION_MS: i64 = 30 * 60 * 1000;
 const OS_SCAN_CACHE_TTL_MS: i64 = 4 * 1000;
 const DRAIN_TIMEOUT_MS: i64 = 25 * 1000;
@@ -802,6 +803,308 @@ fn active_session_key(repo_key: &str, norm_rt: &str, session_id: Option<&str>) -
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentResolution {
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+}
+
+fn open_sqlite_readonly(db_path: &Path) -> Option<rusqlite::Connection> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let ro_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match rusqlite::Connection::open_with_flags(db_path, ro_flags) {
+        Ok(c) => c,
+        Err(_) => {
+            let uri = format!("file:{}?mode=ro&immutable=1", db_path.to_string_lossy());
+            let uri_flags = ro_flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+            rusqlite::Connection::open_with_flags(&uri, uri_flags).ok()?
+        }
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(80));
+    Some(conn)
+}
+
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == column)
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        rusqlite::params![table],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+pub fn detect_subagent_in_antigravity_db(db_path: &Path, conv_id: &str) -> SubagentResolution {
+    let clean_id = conv_id.trim();
+    if clean_id.is_empty() {
+        return SubagentResolution::default();
+    }
+    let Some(conn) = open_sqlite_readonly(db_path) else {
+        return SubagentResolution::default();
+    };
+    if sqlite_table_exists(&conn, "conversation_summaries") {
+        let has_depth = table_has_column(&conn, "conversation_summaries", "nesting_depth");
+        let has_agent_name = table_has_column(&conn, "conversation_summaries", "agent_name");
+        let depth_expr = if has_depth { "COALESCE(nesting_depth, 0)" } else { "0" };
+        let agent_expr = if has_agent_name { "COALESCE(agent_name, '')" } else { "''" };
+        let sql = format!(
+            "SELECT COALESCE(parent_conversation_id, ''), {depth_expr}, {agent_expr} \
+             FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+        );
+        if let Ok((parent_id, depth, agent_name)) = conn.query_row(
+            &sql,
+            rusqlite::params![clean_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0).unwrap_or_default(),
+                    row.get::<_, i64>(1).unwrap_or(0),
+                    row.get::<_, String>(2).unwrap_or_default(),
+                ))
+            },
+        ) {
+            let parent = parent_id.trim();
+            if !parent.is_empty() || depth > 0 || !agent_name.trim().is_empty() {
+                return SubagentResolution {
+                    is_subagent: true,
+                    parent_session_id: (!parent.is_empty()).then(|| parent.to_string()),
+                };
+            }
+        }
+    }
+    if sqlite_table_exists(&conn, "conversation_parents") {
+        if let Ok(parent_id) = conn.query_row(
+            "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+            rusqlite::params![clean_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            let parent = parent_id.trim();
+            if !parent.is_empty() {
+                return SubagentResolution {
+                    is_subagent: true,
+                    parent_session_id: Some(parent.to_string()),
+                };
+            }
+        }
+    }
+    SubagentResolution::default()
+}
+
+pub fn resolve_hook_subagent(
+    state: &HubState,
+    norm_rt: &str,
+    sid: Option<&str>,
+    payload: &Value,
+) -> SubagentResolution {
+    let explicit_parent = payload
+        .get("parent_conversation_id")
+        .or_else(|| payload.get("parentConversationId"))
+        .or_else(|| payload.get("parent_session_id"))
+        .or_else(|| payload.get("parentSessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let nesting_depth = payload
+        .get("nesting_depth")
+        .or_else(|| payload.get("nestingDepth"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let is_sub_flag = payload
+        .get("is_subagent")
+        .or_else(|| payload.get("isSubagent"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_agent_id = payload
+        .get("agent_id")
+        .or_else(|| payload.get("agentId"))
+        .or_else(|| payload.get("subagent_id"))
+        .or_else(|| payload.get("subagentId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if explicit_parent.is_some() || nesting_depth > 0 || is_sub_flag || has_agent_id {
+        return SubagentResolution {
+            is_subagent: true,
+            parent_session_id: explicit_parent,
+        };
+    }
+
+    if norm_rt == "antigravity" && state.http_port.is_some() {
+        if let Some(clean_sid) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+            let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+            let db_path = home.join(".gemini/antigravity/conversation_summaries.db");
+            return detect_subagent_in_antigravity_db(&db_path, clean_sid);
+        }
+    }
+
+    SubagentResolution::default()
+}
+
+pub fn touch_parent_subagent_activity(
+    state: &HubState,
+    repo_key: &str,
+    norm_rt: &str,
+    parent_sid: &str,
+    event: &str,
+) {
+    let clean_parent = parent_sid.trim();
+    if clean_parent.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let Ok(mut guard) = state.active_sessions.lock() else {
+        return;
+    };
+    let parent_key = active_session_key(repo_key, norm_rt, Some(clean_parent));
+    let Some(entry) = guard.get_mut(&parent_key) else {
+        return;
+    };
+    if entry.last_event == "SessionEnd" {
+        return;
+    }
+    entry.last_seen_ms = entry.last_seen_ms.max(now);
+    if matches!(event, "Stop" | "stop" | "SessionEnd" | "sessionEnd") {
+        entry.subagent_count = entry.subagent_count.saturating_sub(1);
+    } else if matches!(
+        event,
+        "SessionStart" | "sessionStart" | "PreInvocation" | "BeforeAgent" | "UserPromptSubmit"
+    ) {
+        entry.subagent_count = entry.subagent_count.saturating_add(1);
+    }
+}
+
+pub fn prune_antigravity_sessions_against_db(state: &HubState, db_path: &Path, now_ms: i64) {
+    let Some(conn) = open_sqlite_readonly(db_path) else {
+        return;
+    };
+    let Ok(mut guard) = state.active_sessions.lock() else {
+        return;
+    };
+    let has_summaries = sqlite_table_exists(&conn, "conversation_summaries");
+    let has_depth = has_summaries && table_has_column(&conn, "conversation_summaries", "nesting_depth");
+    let has_agent_name = has_summaries && table_has_column(&conn, "conversation_summaries", "agent_name");
+    let has_parents_table = sqlite_table_exists(&conn, "conversation_parents");
+    let depth_expr = if has_depth { "COALESCE(nesting_depth, 0)" } else { "0" };
+    let agent_expr = if has_agent_name { "COALESCE(agent_name, '')" } else { "''" };
+    let summary_sql = format!(
+        "SELECT COALESCE(parent_conversation_id, ''), {depth_expr}, {agent_expr}, \
+                COALESCE(killed, 0), COALESCE(not_fully_idle, 0), COALESCE(status, ''), \
+                COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) \
+         FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+    );
+
+    guard.retain(|_, entry| {
+        if entry.runtime != "antigravity" {
+            return true;
+        }
+        let Some(ref sid) = entry.session_id else {
+            return true;
+        };
+        let clean_sid = sid.trim();
+        if clean_sid.is_empty() {
+            return true;
+        }
+        if has_summaries {
+            if let Ok((parent_id, depth, agent_name, killed, busy, status, mod_sec)) =
+                conn.query_row(&summary_sql, rusqlite::params![clean_sid], |row| {
+                    Ok((
+                        row.get::<_, String>(0).unwrap_or_default(),
+                        row.get::<_, i64>(1).unwrap_or(0),
+                        row.get::<_, String>(2).unwrap_or_default(),
+                        row.get::<_, i64>(3).unwrap_or(0),
+                        row.get::<_, i64>(4).unwrap_or(0),
+                        row.get::<_, String>(5).unwrap_or_default(),
+                        row.get::<_, i64>(6).unwrap_or(0),
+                    ))
+                })
+            {
+                if !parent_id.trim().is_empty() || depth > 0 || !agent_name.trim().is_empty() || killed != 0 {
+                    return false;
+                }
+                let is_idle = busy == 0 && status.to_ascii_uppercase().contains("IDLE");
+                if is_idle && mod_sec > 0 {
+                    let mod_ms = mod_sec.saturating_mul(1000).min(now_ms);
+                    if now_ms.saturating_sub(mod_ms) > WAITING_SUMMARY_WINDOW_MS {
+                        return false;
+                    }
+                }
+            }
+        }
+        if has_parents_table {
+            if let Ok(parent_id) = conn.query_row(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+                rusqlite::params![clean_sid],
+                |row| row.get::<_, String>(0),
+            ) {
+                if !parent_id.trim().is_empty() {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+}
+
+pub fn dismiss_active_sessions(
+    state: &HubState,
+    mode: Option<&str>,
+    repo_key: Option<&str>,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+) -> usize {
+    let now = now_ms();
+    let Ok(mut guard) = state.active_sessions.lock() else {
+        return 0;
+    };
+    let clean_mode = mode.map(str::trim).unwrap_or("");
+    let clean_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
+    let clean_rt = runtime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_runtime_id);
+    let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut count = 0usize;
+    for entry in guard.values_mut() {
+        let matched = match clean_mode {
+            "waiting" => entry.session_state == "waiting",
+            "group" => {
+                entry.session_state != "blocked"
+                    && clean_rk == Some(entry.repo_key.as_str())
+                    && clean_rt.as_deref() == Some(entry.runtime.as_str())
+            }
+            _ => {
+                let rk_ok = clean_rk == Some(entry.repo_key.as_str());
+                let rt_ok = clean_rt.as_deref() == Some(entry.runtime.as_str());
+                let sid_ok = match clean_sid {
+                    Some(target) => entry.session_id.as_deref() == Some(target),
+                    None => entry.session_id.is_none(),
+                };
+                rk_ok && rt_ok && sid_ok
+            }
+        };
+        if matched {
+            let stamp = now.max(entry.last_seen_ms);
+            entry.dismissed_at_ms = Some(stamp);
+            count += 1;
+        }
+    }
+    count
+}
+
 pub fn record_active_session_from_hook(
     state: &HubState,
     repo_key: &str,
@@ -898,6 +1201,8 @@ pub fn record_active_session_from_hook(
             terminal: inherited_terminal.clone(),
             session_state: "working".to_string(),
             last_summary: None,
+            subagent_count: 0,
+            dismissed_at_ms: None,
         });
     if entry.terminal.is_none() && inherited_terminal.is_some() {
         entry.terminal = inherited_terminal;
@@ -909,6 +1214,9 @@ pub fn record_active_session_from_hook(
         entry.session_id = Some(sid);
     }
     entry.last_event = event.to_string();
+    if entry.dismissed_at_ms.is_some_and(|d| monotonic_now > d) {
+        entry.dismissed_at_ms = None;
+    }
     entry.last_seen_ms = monotonic_now;
     if let Some(sha) = head_sha.filter(|s| !s.is_empty()) {
         entry.last_head_sha = Some(sha.to_string());
@@ -3121,6 +3429,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
 
     if antigravity_running {
         let agy_db = home.join(".gemini/antigravity/conversation_summaries.db");
+        prune_antigravity_sessions_against_db(state, &agy_db, now);
         for sess in lookup_antigravity_sessions_in_db(&agy_db, now) {
             let p = Path::new(&sess.workspace_path);
             let git = inspect_git_fast(p);
@@ -3329,6 +3638,9 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                         && entry.runtime == rt
                         && entry.last_event != "SessionEnd"
                     {
+                        if entry.dismissed_at_ms.is_some_and(|d| seen_ms > d) {
+                            entry.dismissed_at_ms = None;
+                        }
                         entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
                         refreshed_existing = true;
                         if entry.terminal.is_none() && os_pid.is_some() && needs_term_idx.is_none() {
@@ -3385,6 +3697,8 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 terminal: None,
                 session_state: initial_state,
                 last_summary: None,
+                subagent_count: 0,
+                dismissed_at_ms: None,
             });
             entry.cwd = ws_root;
             if sid.is_some() && (entry.session_id.is_none() || matches!(rt, "antigravity" | "grok-bot")) {
@@ -3420,6 +3734,9 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                 if let Some(pid) = os_pid {
                     entry.terminal = resolve_cli_terminal(pid, &mut cached_proc_table);
                 }
+            }
+            if entry.dismissed_at_ms.is_some_and(|d| seen_ms > d) {
+                entry.dismissed_at_ms = None;
             }
             entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
         }
@@ -3467,6 +3784,7 @@ pub fn list_active_sessions_json(state: &HubState) -> Vec<Value> {
             .filter(|s| {
                 now.saturating_sub(s.last_seen_ms) <= ACTIVE_SESSION_WINDOW_MS
                     && s.last_event != "SessionEnd"
+                    && !s.dismissed_at_ms.is_some_and(|d| s.last_seen_ms <= d)
             })
             .cloned()
             .collect()
@@ -3524,7 +3842,94 @@ pub fn list_active_sessions_json(state: &HubState) -> Vec<Value> {
             .then_with(|| a.runtime.cmp(&b.runtime))
             .then_with(|| a.repo_key.cmp(&b.repo_key))
     });
-    list.into_iter().map(|s| json!(s)).collect()
+
+    // Expire plain (non-question) waiting summaries sooner so finished runs clear out automatically.
+    list.retain(|s| {
+        if s.session_state != "waiting" {
+            return true;
+        }
+        let is_question = s
+            .last_summary
+            .as_deref()
+            .is_some_and(|sum| sum.contains('?'));
+        if is_question {
+            return true;
+        }
+        now.saturating_sub(s.last_seen_ms) <= WAITING_SUMMARY_WINDOW_MS
+    });
+
+    // Deduplicate redundant waiting cards within the same (repo_key, runtime) while preserving
+    // parallel sessions running in distinct terminals (e.g. Warp + Ghostty).
+    let mut kept: Vec<ActiveSessionInfo> = Vec::with_capacity(list.len());
+    for entry in list {
+        if entry.session_state == "waiting" {
+            let entry_tty = entry
+                .terminal
+                .as_ref()
+                .and_then(|t| t.tty.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let entry_url = entry
+                .terminal
+                .as_ref()
+                .and_then(|t| t.focus_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let entry_norm_summary = entry
+                .last_summary
+                .as_deref()
+                .map(|s| {
+                    s.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+
+            let duplicate = kept.iter().any(|existing| {
+                if existing.repo_key != entry.repo_key || existing.runtime != entry.runtime {
+                    return false;
+                }
+                if existing.session_state != "waiting" {
+                    let same_tty = entry_tty.is_some()
+                        && existing
+                            .terminal
+                            .as_ref()
+                            .and_then(|t| t.tty.as_deref())
+                            .map(str::trim)
+                            == entry_tty;
+                    let same_url = entry_url.is_some()
+                        && existing
+                            .terminal
+                            .as_ref()
+                            .and_then(|t| t.focus_url.as_deref())
+                            .map(str::trim)
+                            == entry_url;
+                    return same_tty || same_url;
+                }
+                if entry_norm_summary.is_empty() {
+                    return true;
+                }
+                let existing_norm_summary = existing
+                    .last_summary
+                    .as_deref()
+                    .map(|s| {
+                        s.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+                existing_norm_summary == entry_norm_summary
+            });
+            if duplicate {
+                continue;
+            }
+        }
+        kept.push(entry);
+    }
+
+    kept.into_iter().map(|s| json!(s)).collect()
 }
 
 pub fn list_pending_drains_json(state: &HubState) -> Vec<Value> {
@@ -5546,6 +5951,185 @@ mod tests {
         let cc = list4.iter().find(|s| s["sessionId"] == "cc_sess_1").unwrap();
         assert_eq!(cc["sessionState"], "working");
         assert!(cc.get("lastSummary").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn subagent_filtering_parent_rollup_db_pruning_dedup_expiry_and_dismiss() {
+        let tmp = std::env::temp_dir().join(format!("engram-subagent-dedup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [23u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: load_or_create_hub_token(&tmp).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+        let dir_s = tmp.to_string_lossy().to_string();
+        let rk = canonical_repo_key(&tmp);
+
+        // 1. Seed parent session and ensure child subagent hook folds activity into parent without creating a child card or marking waiting.
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "antigravity",
+                "event": "PreInvocation",
+                "session_id": "parent_conv",
+                "cwd": dir_s,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "antigravity",
+                "event": "PreInvocation",
+                "session_id": "child_conv",
+                "parent_conversation_id": "parent_conv",
+                "nesting_depth": 1,
+                "cwd": dir_s,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let _ = state.handle_hook(
+            json!({
+                "runtime": "antigravity",
+                "event": "Stop",
+                "session_id": "child_conv",
+                "is_subagent": true,
+                "parent_conversation_id": "parent_conv",
+                "cwd": dir_s,
+                "last_assistant_message": "Stream A implementation complete; summary reported to parent agent."
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let after_sub = list_active_sessions_json(&state);
+        assert_eq!(after_sub.len(), 1, "subagent must not spawn its own live card");
+        assert_eq!(after_sub[0]["sessionId"], "parent_conv");
+        assert_eq!(after_sub[0]["sessionState"], "working");
+        assert!(after_sub[0].get("lastSummary").is_none());
+
+        // 2. DB subagent detection & pruning (supports both conversation_summaries columns and conversation_parents table).
+        let db_path = tmp.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                parent_conversation_id text NOT NULL DEFAULT '',
+                nesting_depth integer NOT NULL DEFAULT 0,
+                agent_name text NOT NULL DEFAULT '',
+                killed numeric NOT NULL DEFAULT 0,
+                not_fully_idle numeric NOT NULL DEFAULT 0,
+                status text NOT NULL DEFAULT '',
+                last_modified_time datetime NOT NULL
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id text PRIMARY KEY,
+                parent_id text NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('db_child', 'parent_conv', 1, 'self', 0, 0, 'CASCADE_RUN_STATUS_IDLE', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('killed_conv', '', 0, '', 1, 0, 'CASCADE_RUN_STATUS_IDLE', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES ('parent_table_child', 'parent_conv')",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            detect_subagent_in_antigravity_db(&db_path, "db_child"),
+            SubagentResolution {
+                is_subagent: true,
+                parent_session_id: Some("parent_conv".into()),
+            }
+        );
+        assert_eq!(
+            detect_subagent_in_antigravity_db(&db_path, "parent_table_child"),
+            SubagentResolution {
+                is_subagent: true,
+                parent_session_id: Some("parent_conv".into()),
+            }
+        );
+        assert!(!detect_subagent_in_antigravity_db(&db_path, "parent_conv").is_subagent);
+
+        for sid in ["db_child", "killed_conv", "parent_table_child"] {
+            record_active_session_from_hook(&state, &rk, &dir_s, "antigravity", Some(sid), "LiveProcess", None, None);
+        }
+        prune_antigravity_sessions_against_db(&state, &db_path, now_ms());
+        let after_prune = list_active_sessions_json(&state);
+        assert_eq!(after_prune.len(), 1);
+        assert_eq!(after_prune[0]["sessionId"], "parent_conv");
+
+        // 3. Duplicate waiting summaries collapse to the newest one, while non-question waiting expires at 3 minutes.
+        record_active_session_from_hook(&state, &rk, &dir_s, "claude-code", Some("w1"), "Stop", None, None);
+        update_active_session_state(&state, &rk, "claude-code", Some("w1"), "waiting", Some("All tests passed cleanly.".into()), false);
+        record_active_session_from_hook(&state, &rk, &dir_s, "claude-code", Some("w2"), "Stop", None, None);
+        update_active_session_state(&state, &rk, "claude-code", Some("w2"), "waiting", Some("all tests passed cleanly.".into()), false);
+        record_active_session_from_hook(&state, &rk, &dir_s, "claude-code", Some("q1"), "Stop", None, None);
+        update_active_session_state(&state, &rk, "claude-code", Some("q1"), "waiting", Some("Should I push to main?".into()), false);
+        {
+            let mut g = state.active_sessions.lock().unwrap();
+            let old = now_ms() - WAITING_SUMMARY_WINDOW_MS - 5_000;
+            g.get_mut(&active_session_key(&rk, "claude-code", Some("w2"))).unwrap().last_seen_ms = old;
+            g.get_mut(&active_session_key(&rk, "claude-code", Some("w1"))).unwrap().last_seen_ms = old - 1_000;
+            g.get_mut(&active_session_key(&rk, "claude-code", Some("q1"))).unwrap().last_seen_ms = old;
+        }
+        let after_expiry = list_active_sessions_json(&state);
+        assert!(after_expiry.iter().any(|s| s["sessionId"] == "q1"), "question waiting session stays visible");
+        assert!(!after_expiry.iter().any(|s| s["sessionId"] == "w1" || s["sessionId"] == "w2"), "stale non-question waiting cards expire");
+
+        // Fresh duplicate waiting cards collapse to newest.
+        record_active_session_from_hook(&state, &rk, &dir_s, "claude-code", Some("dup1"), "Stop", None, None);
+        update_active_session_state(&state, &rk, "claude-code", Some("dup1"), "waiting", Some("Done.".into()), false);
+        record_active_session_from_hook(&state, &rk, &dir_s, "claude-code", Some("dup2"), "Stop", None, None);
+        update_active_session_state(&state, &rk, "claude-code", Some("dup2"), "waiting", Some("done.".into()), false);
+        let after_dup = list_active_sessions_json(&state);
+        let dup_ids: Vec<&str> = after_dup
+            .iter()
+            .filter_map(|s| s["sessionId"].as_str())
+            .filter(|id| *id == "dup1" || *id == "dup2")
+            .collect();
+        assert_eq!(dup_ids, vec!["dup2"]);
+
+        // 4. Dismiss hides waiting/single sessions until a strictly newer hook arrives.
+        let dismissed_waiting = dismiss_active_sessions(&state, Some("waiting"), None, None, None);
+        assert!(dismissed_waiting >= 2);
+        let after_dismiss = list_active_sessions_json(&state);
+        assert_eq!(after_dismiss.len(), 1);
+        assert_eq!(after_dismiss[0]["sessionId"], "parent_conv");
+
+        let dismissed_parent = dismiss_active_sessions(&state, None, Some(&rk), Some("antigravity"), Some("parent_conv"));
+        assert_eq!(dismissed_parent, 1);
+        assert!(list_active_sessions_json(&state).is_empty());
+
+        record_active_session_from_hook(&state, &rk, &dir_s, "antigravity", Some("parent_conv"), "PreInvocation", None, None);
+        let revived = list_active_sessions_json(&state);
+        assert_eq!(revived.len(), 1);
+        assert_eq!(revived[0]["sessionId"], "parent_conv");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -4,8 +4,9 @@ use crate::config_patch::refresh_existing_managed_hooks_and_skills;
 use crate::handoff::{
     attach_terminal_to_session, canonical_repo_key, check_hook_handoff_directive,
     check_mcp_handoff_notice, normalize_runtime_id, on_checkpoint_saved, parse_mcp_json_text,
-    record_active_session_from_hook, record_active_session_from_mcp, runtime_display_label,
-    sweep_expired_drains, update_active_session_state,
+    record_active_session_from_hook, record_active_session_from_mcp, resolve_hook_subagent,
+    runtime_display_label, sweep_expired_drains, touch_parent_subagent_activity,
+    update_active_session_state,
 };
 use crate::keychain::{CredentialStore, RootCredential};
 use crate::remote_control::{
@@ -139,6 +140,10 @@ fn default_session_state() -> String {
     "working".to_string()
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
@@ -158,6 +163,10 @@ pub struct ActiveSessionInfo {
     pub session_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub subagent_count: usize,
+    #[serde(skip)]
+    pub dismissed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +404,7 @@ impl HubState {
             .unwrap_or("generic");
         let norm_rt = normalize_runtime_id(raw_rt);
         let sid = payload.get("session_id").and_then(Value::as_str);
+        let subagent = resolve_hook_subagent(self, &norm_rt, sid, &payload);
 
         let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
 
@@ -409,28 +419,36 @@ impl HubState {
                     git.as_ref().and_then(|g| g.branch.as_deref()),
                 );
                 let repo_key = canonical_repo_key(Path::new(ws_root));
-                let tool_hint = payload
-                    .get("tool_name")
-                    .or_else(|| payload.get("summary"))
-                    .and_then(Value::as_str);
-                prev_head_sha = record_active_session_from_hook(
-                    self,
-                    &repo_key,
-                    ws_root,
-                    &norm_rt,
-                    sid,
-                    event,
-                    tool_hint,
-                    git.as_ref().and_then(|g| g.head_sha.as_deref()),
-                );
-                if let Some(ref term) = terminal_ctx {
-                    attach_terminal_to_session(self, &repo_key, &norm_rt, sid, term.clone());
+                if subagent.is_subagent {
+                    if let Some(ref parent_id) = subagent.parent_session_id {
+                        touch_parent_subagent_activity(self, &repo_key, &norm_rt, parent_id, event);
+                    }
+                } else {
+                    let tool_hint = payload
+                        .get("tool_name")
+                        .or_else(|| payload.get("summary"))
+                        .and_then(Value::as_str);
+                    prev_head_sha = record_active_session_from_hook(
+                        self,
+                        &repo_key,
+                        ws_root,
+                        &norm_rt,
+                        sid,
+                        event,
+                        tool_hint,
+                        git.as_ref().and_then(|g| g.head_sha.as_deref()),
+                    );
+                    if let Some(ref term) = terminal_ctx {
+                        attach_terminal_to_session(self, &repo_key, &norm_rt, sid, term.clone());
+                    }
+                    active_repo_key = Some(repo_key);
                 }
-                active_repo_key = Some(repo_key);
             }
         }
 
-        on_lifecycle_hook_settle_permissions(self, &norm_rt, sid, event);
+        if !subagent.is_subagent {
+            on_lifecycle_hook_settle_permissions(self, &norm_rt, sid, event);
+        }
 
         if let Some(ref rk) = active_repo_key {
             if matches!(
@@ -502,7 +520,8 @@ impl HubState {
 
         // Surface exact agent questions (Claude Notification hook or closing Stop question)
         // in the Mac menu bar, Web Attention inbox, and iPhone Web Push immediately.
-        if event == "Notification" {
+        // Skip child subagents so their completion summaries never spam human waiting alerts.
+        if !subagent.is_subagent && event == "Notification" {
             let notif_type = payload
                 .get("notification_type")
                 .and_then(Value::as_str)
@@ -615,7 +634,9 @@ impl HubState {
                     );
                 }
             }
-        } else if matches!(event, "Stop" | "stop" | "AfterAgent" | "post_cascade_response") {
+        } else if !subagent.is_subagent
+            && matches!(event, "Stop" | "stop" | "AfterAgent" | "post_cascade_response")
+        {
             let last_msg_opt = payload
                 .get("last_assistant_message")
                 .and_then(Value::as_str)

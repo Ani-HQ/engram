@@ -57,6 +57,75 @@ struct AdminOverview: Decodable {
         pendingDrains = try c.decodeIfPresent([PendingDrainEntry].self, forKey: .pendingDrains) ?? []
         agentUsage = try c.decodeIfPresent([AgentUsageEntry].self, forKey: .agentUsage) ?? []
     }
+
+    init(
+        ok: Bool,
+        daemon: DaemonInfo,
+        workspace: WorkspaceInfo?,
+        cloudSyncing: Bool,
+        cloudError: String?,
+        deviceAuth: DeviceFlowInfo?,
+        localAgents: [LocalAgentEntry],
+        cloudConnections: [CloudConnectionEntry],
+        spheres: [SphereEntry],
+        approvals: [ApprovalEntry],
+        activeTasks: [HandoffTaskEntry],
+        recentWorkspaces: [WorkspaceFolderEntry],
+        terminals: [TerminalAppEntry],
+        preferredTerminal: String,
+        autoCaptureCommits: Bool,
+        remoteApprovalsEnabled: Bool,
+        pairedRuntimesCount: Int,
+        activeSessions: [ActiveSessionEntry],
+        pendingDrains: [PendingDrainEntry],
+        agentUsage: [AgentUsageEntry]
+    ) {
+        self.ok = ok
+        self.daemon = daemon
+        self.workspace = workspace
+        self.cloudSyncing = cloudSyncing
+        self.cloudError = cloudError
+        self.deviceAuth = deviceAuth
+        self.localAgents = localAgents
+        self.cloudConnections = cloudConnections
+        self.spheres = spheres
+        self.approvals = approvals
+        self.activeTasks = activeTasks
+        self.recentWorkspaces = recentWorkspaces
+        self.terminals = terminals
+        self.preferredTerminal = preferredTerminal
+        self.autoCaptureCommits = autoCaptureCommits
+        self.remoteApprovalsEnabled = remoteApprovalsEnabled
+        self.pairedRuntimesCount = pairedRuntimesCount
+        self.activeSessions = activeSessions
+        self.pendingDrains = pendingDrains
+        self.agentUsage = agentUsage
+    }
+
+    func replacingActiveSessions(_ next: [ActiveSessionEntry]) -> AdminOverview {
+        AdminOverview(
+            ok: ok,
+            daemon: daemon,
+            workspace: workspace,
+            cloudSyncing: cloudSyncing,
+            cloudError: cloudError,
+            deviceAuth: deviceAuth,
+            localAgents: localAgents,
+            cloudConnections: cloudConnections,
+            spheres: spheres,
+            approvals: approvals,
+            activeTasks: activeTasks,
+            recentWorkspaces: recentWorkspaces,
+            terminals: terminals,
+            preferredTerminal: preferredTerminal,
+            autoCaptureCommits: autoCaptureCommits,
+            remoteApprovalsEnabled: remoteApprovalsEnabled,
+            pairedRuntimesCount: pairedRuntimesCount,
+            activeSessions: next,
+            pendingDrains: pendingDrains,
+            agentUsage: agentUsage
+        )
+    }
 }
 
 struct AgentQuotaWindow: Decodable, Identifiable {
@@ -319,6 +388,11 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     let terminal: TerminalFocusInfo?
     let sessionState: String?
     let lastSummary: String?
+    let subagentCount: Int?
+
+    var groupKey: String {
+        "\(runtime.lowercased())::\(repoKey)"
+    }
 
     var effectiveState: String {
         switch sessionState?.lowercased() {
@@ -993,6 +1067,7 @@ final class DaemonController: ObservableObject {
     @Published var approvalSaveRules: Set<String> = []
     @Published var dismissedApprovalIds: Set<String> = []
     @Published var expandedSteerSessionIds: Set<String> = []
+    @Published var expandedSessionGroups: Set<String> = []
     @Published var sessionSteerNotes: [String: String] = [:]
     @Published var sessionSaveRules: Set<String> = []
     @Published var busySessionSteerId: String?
@@ -1630,6 +1705,35 @@ final class DaemonController: ObservableObject {
                     self.lastMessage = "Could not queue steering note"
                 }
                 self.refreshOverview()
+            }
+        }
+    }
+
+    func dismissActiveSession(_ session: ActiveSessionEntry) {
+        if let ov = overview {
+            overview = ov.replacingActiveSessions(ov.activeSessions.filter { $0.id != session.id })
+        }
+        var payload: [String: Any] = [
+            "repoKey": session.repoKey,
+            "runtime": session.runtime,
+        ]
+        if let sid = session.sessionId, !sid.isEmpty {
+            payload["sessionId"] = sid
+        }
+        sendAdmin(method: "POST", path: "/admin/sessions/dismiss", body: payload) { [weak self] _, _, _ in
+            Task { @MainActor in
+                self?.refreshOverview()
+            }
+        }
+    }
+
+    func clearWaitingSessions() {
+        if let ov = overview {
+            overview = ov.replacingActiveSessions(ov.activeSessions.filter { $0.effectiveState != "waiting" })
+        }
+        sendAdmin(method: "POST", path: "/admin/sessions/dismiss", body: ["mode": "waiting"]) { [weak self] _, _, _ in
+            Task { @MainActor in
+                self?.refreshOverview()
             }
         }
     }
@@ -2806,8 +2910,21 @@ struct MenuBarPopoverView: View {
 
     private func activeSessionsSection(_ sessions: [ActiveSessionEntry]) -> some View {
         let hasWorking = sessions.contains { $0.effectiveState == "working" }
+        let hasWaiting = sessions.contains { $0.effectiveState == "waiting" }
         let hasNeedsAttention = sessions.contains { $0.effectiveState == "blocked" || $0.effectiveState == "waiting" }
         let dotColor = hasWorking ? Brand.accent : (hasNeedsAttention ? Brand.warning : Brand.muted)
+
+        var grouped: [(key: String, items: [ActiveSessionEntry])] = []
+        var groupIndex: [String: Int] = [:]
+        for session in sessions {
+            if let idx = groupIndex[session.groupKey] {
+                grouped[idx].items.append(session)
+            } else {
+                groupIndex[session.groupKey] = grouped.count
+                grouped.append((key: session.groupKey, items: [session]))
+            }
+        }
+
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 LivePulseDot(color: dotColor, size: 5, active: hasWorking)
@@ -2815,57 +2932,119 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Brand.muted)
                 Spacer()
+                if hasWaiting {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            controller.clearWaitingSessions()
+                        }
+                    } label: {
+                        Text("Clear waiting")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss finished waiting sessions")
+                }
             }
 
-            ForEach(sessions.prefix(8)) { session in
-                let steerOpen = controller.expandedSteerSessionIds.contains(session.id)
-                let noteText = controller.sessionSteerNotes[session.id] ?? ""
-                let saveRule = controller.sessionSaveRules.contains(session.id)
+            ForEach(grouped.prefix(8), id: \.key) { group in
+                let primary = group.items[0]
+                let siblings = Array(group.items.dropFirst())
+                let isGroupExpanded = controller.expandedSessionGroups.contains(group.key)
 
-                ActiveSessionCard(
-                    session: session,
-                    steerOpen: steerOpen,
-                    noteText: Binding(
-                        get: { controller.sessionSteerNotes[session.id] ?? "" },
-                        set: { controller.sessionSteerNotes[session.id] = $0 }
-                    ),
-                    saveRule: saveRule,
-                    isBusy: controller.busySessionSteerId == session.id,
-                    onFocus: {
-                        controller.focusAgent(
-                            harness: session.runtime,
-                            cwd: session.cwd,
-                            project: session.repoName,
-                            sessionId: session.sessionId,
-                            requestId: nil,
-                            terminal: session.terminal,
-                            label: session.label
-                        )
-                    },
-                    onToggleSteer: {
+                renderActiveSessionCard(
+                    primary,
+                    siblingCount: siblings.count,
+                    isGroupExpanded: isGroupExpanded,
+                    onToggleGroup: {
                         withAnimation(.easeOut(duration: 0.14)) {
-                            if steerOpen {
-                                controller.expandedSteerSessionIds.remove(session.id)
+                            if isGroupExpanded {
+                                controller.expandedSessionGroups.remove(group.key)
                             } else {
-                                controller.expandedSteerSessionIds.insert(session.id)
+                                controller.expandedSessionGroups.insert(group.key)
                             }
-                        }
-                    },
-                    onToggleSaveRule: {
-                        if saveRule {
-                            controller.sessionSaveRules.remove(session.id)
-                        } else {
-                            controller.sessionSaveRules.insert(session.id)
-                        }
-                    },
-                    onSendSteer: {
-                        if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            controller.steerActiveSession(session)
                         }
                     }
                 )
+
+                if isGroupExpanded && !siblings.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(siblings) { sibling in
+                            renderActiveSessionCard(
+                                sibling,
+                                siblingCount: 0,
+                                isGroupExpanded: false,
+                                onToggleGroup: {}
+                            )
+                        }
+                    }
+                    .padding(.leading, 10)
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func renderActiveSessionCard(
+        _ session: ActiveSessionEntry,
+        siblingCount: Int,
+        isGroupExpanded: Bool,
+        onToggleGroup: @escaping () -> Void
+    ) -> some View {
+        let steerOpen = controller.expandedSteerSessionIds.contains(session.id)
+        let noteText = controller.sessionSteerNotes[session.id] ?? ""
+        let saveRule = controller.sessionSaveRules.contains(session.id)
+
+        ActiveSessionCard(
+            session: session,
+            steerOpen: steerOpen,
+            noteText: Binding(
+                get: { controller.sessionSteerNotes[session.id] ?? "" },
+                set: { controller.sessionSteerNotes[session.id] = $0 }
+            ),
+            saveRule: saveRule,
+            isBusy: controller.busySessionSteerId == session.id,
+            siblingCount: siblingCount,
+            isGroupExpanded: isGroupExpanded,
+            onToggleGroup: onToggleGroup,
+            onDismiss: {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    controller.dismissActiveSession(session)
+                }
+            },
+            onFocus: {
+                controller.focusAgent(
+                    harness: session.runtime,
+                    cwd: session.cwd,
+                    project: session.repoName,
+                    sessionId: session.sessionId,
+                    requestId: nil,
+                    terminal: session.terminal,
+                    label: session.label
+                )
+            },
+            onToggleSteer: {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    if steerOpen {
+                        controller.expandedSteerSessionIds.remove(session.id)
+                    } else {
+                        controller.expandedSteerSessionIds.insert(session.id)
+                    }
+                }
+            },
+            onToggleSaveRule: {
+                if saveRule {
+                    controller.sessionSaveRules.remove(session.id)
+                } else {
+                    controller.sessionSaveRules.insert(session.id)
+                }
+            },
+            onSendSteer: {
+                if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    controller.steerActiveSession(session)
+                }
+            }
+        )
     }
 
     private func agentUsageSection(_ items: [AgentUsageEntry]) -> some View {
@@ -4455,6 +4634,10 @@ private struct ActiveSessionCard: View {
     @Binding var noteText: String
     let saveRule: Bool
     let isBusy: Bool
+    var siblingCount: Int = 0
+    var isGroupExpanded: Bool = false
+    var onToggleGroup: () -> Void = {}
+    var onDismiss: () -> Void = {}
     let onFocus: () -> Void
     let onToggleSteer: () -> Void
     let onToggleSaveRule: () -> Void
@@ -4495,6 +4678,9 @@ private struct ActiveSessionCard: View {
         var parts: [String] = [session.repoName]
         if let host = session.hostAppLabel, !host.isEmpty {
             parts.append(host)
+        }
+        if let subCount = session.subagentCount, subCount > 0 {
+            parts.append("\(subCount) subagent\(subCount == 1 ? "" : "s")")
         }
         if session.effectiveState == "working",
            let lastTool = session.recentTools.last,
@@ -4565,6 +4751,35 @@ private struct ActiveSessionCard: View {
                     .background(Brand.raised)
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Brand.muted)
+                        .frame(width: 20, height: 20)
+                        .background(Brand.raised.opacity(hovered ? 1 : 0.45))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss session")
+            }
+
+            if siblingCount > 0 {
+                Button(action: onToggleGroup) {
+                    HStack(spacing: 4) {
+                        Image(systemName: isGroupExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text(isGroupExpanded ? "Hide \(siblingCount)" : "+\(siblingCount) more in \(session.repoName)")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Brand.muted)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Brand.raised)
+                    .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

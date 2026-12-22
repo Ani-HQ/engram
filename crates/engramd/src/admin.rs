@@ -311,6 +311,7 @@ pub fn handle_admin_request(
         ("POST", "/admin/handoffs/drain/force") => handle_drain_force(state, &parsed_body),
         ("POST", "/admin/handoffs/drain/cancel") => handle_drain_cancel(state, &parsed_body),
         ("POST", "/admin/sessions/steer") => handle_session_steer(state, &parsed_body),
+        ("POST", "/admin/sessions/dismiss") => handle_session_dismiss(state, &parsed_body),
         ("POST", "/admin/focus-agent") => focus_live_agent(state, &parsed_body),
         ("POST", "/admin/preferences/terminal") => handle_set_terminal_preference(state, &parsed_body),
         ("POST", "/admin/preferences/autocapture") => handle_set_autocapture_preference(state, &parsed_body),
@@ -320,7 +321,11 @@ pub fn handle_admin_request(
         _ => (404, json!({ "error": "not_found" })),
     };
 
-    if method == "POST" && result.0 < 400 && path != "/admin/focus-agent" {
+    if method == "POST"
+        && result.0 < 400
+        && path != "/admin/focus-agent"
+        && path != "/admin/sessions/dismiss"
+    {
         if path == "/admin/auth/unlink" {
             invalidate_cloud_overview(state, true);
         } else {
@@ -1759,6 +1764,15 @@ fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {
         }
         None => (400, json!({ "error": "Steering message was empty." })),
     }
+}
+
+fn handle_session_dismiss(state: &HubState, body: &Value) -> (u16, Value) {
+    let mode = body.get("mode").and_then(Value::as_str);
+    let repo_key = body.get("repoKey").and_then(Value::as_str);
+    let runtime = body.get("runtime").and_then(Value::as_str);
+    let session_id = body.get("sessionId").and_then(Value::as_str);
+    let dismissed = crate::handoff::dismiss_active_sessions(state, mode, repo_key, runtime, session_id);
+    (200, json!({ "ok": true, "dismissed": dismissed }))
 }
 
 fn handle_set_remote_approvals_preference(state: &HubState, body: &Value) -> (u16, Value) {

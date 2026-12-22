@@ -895,6 +895,53 @@ fn main() {
         if let Some(fi) = parsed.get("fullyIdle").and_then(Value::as_bool) {
             obj.insert("fully_idle".into(), Value::Bool(fi));
         }
+        if let Some(parent_id) = parsed
+            .get("parent_conversation_id")
+            .or_else(|| parsed.get("parentConversationId"))
+            .or_else(|| parsed.get("parent_session_id"))
+            .or_else(|| parsed.get("parentSessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("parent_conversation_id".into(), Value::String(parent_id.to_string()));
+        }
+        if let Some(depth) = parsed
+            .get("nesting_depth")
+            .or_else(|| parsed.get("nestingDepth"))
+            .and_then(Value::as_u64)
+        {
+            obj.insert("nesting_depth".into(), json!(depth));
+        }
+        if let Some(is_sub) = parsed
+            .get("is_subagent")
+            .or_else(|| parsed.get("isSubagent"))
+            .and_then(Value::as_bool)
+        {
+            obj.insert("is_subagent".into(), Value::Bool(is_sub));
+        }
+        if let Some(agent_id) = parsed
+            .get("agent_id")
+            .or_else(|| parsed.get("agentId"))
+            .or_else(|| parsed.get("subagent_id"))
+            .or_else(|| parsed.get("subagentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("agent_id".into(), Value::String(agent_id.to_string()));
+        }
+        if let Some(agent_name) = parsed
+            .get("agent_name")
+            .or_else(|| parsed.get("agentName"))
+            .or_else(|| parsed.get("subagent_type"))
+            .or_else(|| parsed.get("subagentType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("agent_name".into(), Value::String(agent_name.to_string()));
+        }
     }
 
     let timeout_ms = if is_startup_event(event) {
