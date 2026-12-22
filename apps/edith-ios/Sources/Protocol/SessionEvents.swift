@@ -130,12 +130,21 @@ struct LiveSession: Identifiable {
     let epoch: UInt64
     var tier: String?
     var status: String?
+    var label: String?
+    var readOnly = false
     var lastSequence: UInt64?
     var output: [Entry] = []
     var screen = TerminalScreen()
     var gates: [SessionGate] = []
     var taint = ""
     var awaitingSnapshot = false
+
+    var displayTitle: String {
+        if let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return label
+        }
+        return id
+    }
 
     var resumeBody: WireObject {
         ["ResumeFrom": ["session_epoch": String(epoch), "last_seq": String(lastSequence ?? 0),
@@ -185,7 +194,21 @@ struct LiveSession: Identifiable {
             if status == "Exited" { gates.removeAll() }
         } else if let payload = event["Output"] as? WireObject {
             if let text = payload["Text"] as? String {
-                append(text, kind: .text, sequence: seq)
+                let prefix = "\u{1e}edith-session:"
+                if text.hasPrefix(prefix),
+                   let data = text.dropFirst(prefix.count).data(using: .utf8),
+                   let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    if let name = meta["label"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        label = name
+                    }
+                    if let ro = meta["readOnly"] as? Bool {
+                        readOnly = ro
+                    }
+                } else if text.hasPrefix("\u{1e}\u{1e}") {
+                    append(String(text.dropFirst()), kind: .text, sequence: seq)
+                } else {
+                    append(text, kind: .text, sequence: seq)
+                }
             } else if let diff = payload["Diff"] as? String {
                 append(diff, kind: .diff, sequence: seq)
             } else if let bytes = payload["PtyChunk"] as? [UInt8] {

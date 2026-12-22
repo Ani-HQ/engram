@@ -688,9 +688,10 @@ pub fn consume_pending_steer_for_hook(
             return false;
         }
         if let (Some(want_sid), Some(got_sid)) = (s.session_id.as_deref(), session_id) {
-            if want_sid == got_sid {
-                return true;
-            }
+            return want_sid == got_sid;
+        }
+        if s.session_id.is_some() {
+            return false;
         }
         if let (Some(want_rk), Some(got_rk)) = (s.repo_key.as_deref(), repo_key.as_deref()) {
             if want_rk == got_rk {
@@ -730,10 +731,17 @@ pub fn consume_pending_steer_for_mcp(
         if !rt_ok {
             return false;
         }
+        // Session-pinned steers must only be delivered to the matching session hook.
+        if s.session_id.is_some() {
+            return false;
+        }
+        if let Some(want_rk) = s.repo_key.as_deref() {
+            return arg_proj.as_deref() == Some(repo_page_slug(Some(want_rk)).as_str());
+        }
         if let (Some(want_proj), Some(got_proj)) = (s.project.as_deref(), arg_proj.as_deref()) {
             return repo_page_slug(Some(want_proj)) == *got_proj;
         }
-        true
+        s.project.is_none()
     })?;
     let matched = guard.remove(idx);
     Some(format!(

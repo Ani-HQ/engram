@@ -2409,13 +2409,30 @@ mod hub_mux {
             t.interactive_answer,
             &t.interactive_question_key,
         ))?;
+        let target_path = t
+            .raw_tool_input
+            .as_ref()
+            .and_then(|input| {
+                ["file_path", "path", "notebook_path", "url"]
+                    .iter()
+                    .find_map(|k| input.get(*k).and_then(Value::as_str))
+            })
+            .filter(|s| !s.trim().is_empty())
+            .map(redact_secrets);
+        let summary_text = if let Some(cmd) = t.command.as_deref() {
+            redact_secrets(cmd)
+        } else if let Some(ref tp) = target_path {
+            format!("{} ({tp})", t.summary)
+        } else {
+            redact_secrets(&t.summary)
+        };
         Ok(Operation::Native(OperationSpec {
             harness: t.runtime.clone(),
             tool_name: t.tool_name.clone(),
-            argv: vec![redact_secrets(t.command.as_deref().unwrap_or(&t.summary))],
+            argv: vec![summary_text],
             cwd: t.cwd.clone(),
             repo: t.repo_key.clone(),
-            target_path: None,
+            target_path,
             content_sha256: Some(Sha256::digest(scope).into()),
             env_delta: vec![],
         }))
@@ -2436,9 +2453,10 @@ mod hub_mux {
             ticket: &LocalPermissionTicket,
             action: Operation,
         ) -> LiveResult<proto::DecisionGate> {
-            let kind = if ticket.kind == "question" {
+            let kind = if ticket.kind == "question" && ticket.interactive_answer {
                 GateKind::Question
             } else {
+                // Non-interactive gates (including ExitPlanMode) are yes/no approvals.
                 GateKind::Permission
             };
             self.gates.issue(
@@ -2472,6 +2490,9 @@ mod hub_mux {
             }
             let mut answer = None;
             let choice = match &decision.decision {
+                GateDecision::Approve if ticket.kind == "question" && ticket.interactive_answer => {
+                    return Err("interactive question requires a reply".into());
+                }
                 GateDecision::Approve => "approve",
                 GateDecision::Deny => "deny",
                 GateDecision::Reply(text)
@@ -2610,7 +2631,19 @@ mod hub_mux {
             }
             match ticket.decision.as_deref()? {
                 "approve" if ticket.interactive_answer => {
-                    Some(GateDecision::Reply(ticket.custom_answer_text.clone()?))
+                    if let Some(text) = ticket.custom_answer_text.clone() {
+                        Some(GateDecision::Reply(text))
+                    } else if let Some(opt_id) = ticket.selected_option_id.as_deref() {
+                        let label = ticket
+                            .native_options
+                            .iter()
+                            .find(|o| o.id == opt_id)
+                            .map(|o| o.label.clone())
+                            .unwrap_or_else(|| opt_id.to_string());
+                        Some(GateDecision::Reply(label))
+                    } else {
+                        Some(GateDecision::Approve)
+                    }
                 }
                 "approve" => Some(GateDecision::Approve),
                 "deny" => Some(GateDecision::Deny),

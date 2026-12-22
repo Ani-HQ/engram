@@ -179,7 +179,7 @@ struct FleetView: View {
                                     Glyph("chevron-right", size: 16)
                                 }
                                 .foregroundStyle(Theme.muted)
-                                Text(session.id).font(.headline).lineLimit(2).truncationMode(.middle)
+                                Text(session.displayTitle).font(.headline).lineLimit(2).truncationMode(.middle)
                                 Text(session.statusText).font(.callout).foregroundStyle(Theme.success)
                             }
                             .panel().frame(width: 246)

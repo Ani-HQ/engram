@@ -984,6 +984,7 @@ export function createRemoteControlClient({
   let liveConn = null;
   let lastConnectedDeviceId = null;
   let gateTimer = null;
+  let reconnectTimer = null;
   let connectGen = 0;
   let disposed = false;
 
@@ -1329,11 +1330,19 @@ export function createRemoteControlClient({
 
   function disconnectLive() {
     clearTimeout(gateTimer);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     connectGen += 1;
     const conn = liveConn;
     liveConn = null;
     if (conn) {
       conn.closed = true;
+      if (conn.heartbeatTimer) {
+        clearInterval(conn.heartbeatTimer);
+        conn.heartbeatTimer = null;
+      }
       conn.snapshots.clear();
       freeSnapshotAssemblers(conn);
       try { conn.ws?.close?.(); } catch { /* ignore */ }
@@ -1678,16 +1687,17 @@ export function createRemoteControlClient({
     return diff === 0;
   }
 
-  async function connectLive({
-    deviceId,
-    relayUrl,
-    routingId,
-    hostX25519PubHex,
-    hostEd25519PubHex,
-    sessionId = '',
-    webSocketFactory = url => new WebSocket(url),
-    timeoutMs = 15_000,
-  } = {}) {
+  async function connectLive(connectOptions = {}) {
+    const {
+      deviceId,
+      relayUrl,
+      routingId,
+      hostX25519PubHex,
+      hostEd25519PubHex,
+      sessionId = '',
+      webSocketFactory = url => new WebSocket(url),
+      timeoutMs = 15_000,
+    } = connectOptions;
     disconnectLive();
     const myGen = ++connectGen;
 
@@ -1780,6 +1790,8 @@ export function createRemoteControlClient({
         snapshots: new Map(),
         wasmAssemblers: new Map(),
         closed: false,
+        lastHostMessageAt: now(),
+        heartbeatTimer: null,
         settleConnect: settle,
       };
       liveConn = conn;
@@ -1892,9 +1904,29 @@ export function createRemoteControlClient({
           const envJson = mod.decode_envelope_json(plainHex, 'RichMobile');
           const env = JSON.parse(envJson);
           if (env !== null) {
+            conn.lastHostMessageAt = now();
             if (!conn.hostConfirmed) {
               conn.hostConfirmed = true;
               lastConnectedDeviceId = cleanDeviceId;
+              // Start application-level heartbeat so host 480s token rotation is detected
+              // instead of silently blackholing the console.
+              if (conn.heartbeatTimer) clearInterval(conn.heartbeatTimer);
+              conn.heartbeatTimer = setInterval(() => {
+                if (liveConn !== conn || conn.closed || !conn.hostConfirmed) {
+                  clearInterval(conn.heartbeatTimer);
+                  conn.heartbeatTimer = null;
+                  return;
+                }
+                if (now() - conn.lastHostMessageAt > 45_000) {
+                  try { conn.ws?.close?.(); } catch { /* ignore */ }
+                  return;
+                }
+                try {
+                  sendEncryptedEnvelope(conn, targetSessionId, 'Ping', { sessionEpoch: conn.sessionEpoch });
+                } catch {
+                  try { conn.ws?.close?.(); } catch { /* ignore */ }
+                }
+              }, 20_000);
               // A fresh authenticated connection is authoritative. Session IDs
               // and gate IDs can recur on another host or a replacement holder.
               commit({
@@ -1933,6 +1965,10 @@ export function createRemoteControlClient({
         if (liveConn !== conn) return;
         const wasConfirmed = conn.hostConfirmed;
         clearTimeout(gateTimer);
+        if (conn.heartbeatTimer) {
+          clearInterval(conn.heartbeatTimer);
+          conn.heartbeatTimer = null;
+        }
         liveConn = null;
         conn.closed = true;
         conn.snapshots.clear();
@@ -1940,6 +1976,17 @@ export function createRemoteControlClient({
         try { conn.initiator?.free?.(); } catch { /* ignore */ }
         if (!disposed) {
           commit({ connectionState: 'disconnected', liveDeviceId: null });
+          // Auto-reconnect after host token rotation or transient drop.
+          if (wasConfirmed && myGen === connectGen && typeof setTimeout === 'function') {
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            const retryDelay = Math.min(15_000, 1000 * Math.max(1, conn.retryAttempt || 1));
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              if (!disposed && myGen === connectGen && !liveConn) {
+                connectLive({ ...connectOptions, timeoutMs });
+              }
+            }, retryDelay);
+          }
         }
         if (!wasConfirmed) settle({ ok: false, error: 'Relay connection closed before handshake completed.' });
       };

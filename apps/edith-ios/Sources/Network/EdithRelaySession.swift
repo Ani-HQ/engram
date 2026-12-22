@@ -14,7 +14,7 @@ private final class RelayConnection {
     private var heartbeat: Task<Void, Never>?
     private var lastReply = ContinuousClock.now
     private var confirmed = false
-    private var hostEpoch: UInt64 = 0
+    private(set) var hostEpoch: UInt64 = 0
 
     init(binding: HostBinding, url: URL, store: KeychainStore) {
         self.binding = binding
@@ -50,7 +50,7 @@ private final class RelayConnection {
                 try await Task.sleep(for: .seconds(15))
                 while !Task.isCancelled {
                     try await self?.checkHost()
-                    try await Task.sleep(for: .seconds(20))
+                    try await Task.sleep(for: .seconds(15))
                 }
             } catch {
                 if !Task.isCancelled { self?.close() }
@@ -60,7 +60,8 @@ private final class RelayConnection {
         let handshake = try initiator()
         defer { handshake.close() }
         try await packet(handshake.message1, epoch: 0)
-        let (header, message2) = try await receivePacket()
+        // Skip any stale in-flight PTY transport frames until the 48-byte Noise msg2 arrives.
+        let (header, message2) = try await receiveHandshakeMessage2()
         try Task.checkCancellation()
         transport = try handshake.finish(message2)
         // The outer epoch is only a routing hint. Confirm with a command-free
@@ -69,8 +70,17 @@ private final class RelayConnection {
         try await send("Ping", id: "hub-live", epoch: hostEpoch)
     }
 
+    private func receiveHandshakeMessage2() async throws -> (RelayWireCodec.Header, Data) {
+        while true {
+            let (header, ciphertext) = try await receivePacket()
+            if ciphertext.count == 48 {
+                return (header, ciphertext)
+            }
+        }
+    }
+
     private func checkHost() async throws {
-        guard confirmed, lastReply.duration(to: .now) < .seconds(50) else {
+        guard confirmed, lastReply.duration(to: .now) < .seconds(30) else {
             throw RelayFailure.disconnected
         }
         try await send("Ping", id: "hub-live", epoch: hostEpoch)
@@ -129,7 +139,14 @@ private final class RelayConnection {
     func receive() async throws -> SessionEnvelope {
         while let transport {
             let (_, ciphertext) = try await receivePacket()
-            let plaintext = try transport.decrypt(ciphertext)
+            let plaintext: Data
+            do {
+                plaintext = try transport.decrypt(ciphertext)
+            } catch {
+                // Ignore in-flight frames from a prior transport before host confirmation.
+                if !confirmed { continue }
+                throw error
+            }
             guard let envelope = try SessionEnvelope.decode(plaintext) else { continue }
             confirmed = true
             lastReply = .now
@@ -191,7 +208,7 @@ final class EdithRelaySession: ObservableObject {
                             self.state = .connected
                             // Old ciphertext is unusable under fresh IK keys. Ask
                             // the host for updates inside the new secure channel.
-                            for previous in resume.values {
+                            for previous in resume.values where previous.epoch == channel.hostEpoch {
                                 try await channel.send(previous.resumeBody, id: previous.id, epoch: previous.epoch)
                             }
                         }
@@ -262,10 +279,10 @@ final class EdithRelaySession: ObservableObject {
         case .decide(let gate, _):
             return live.tier == "NativeRpc" && caps & 2 != 0 && live.gates.contains(gate)
                 && !gate.submitted && gate.expiresAt > .now && !gate.summary.isEmpty
-        case .steer: return live.tier == "NativeRpc" && caps & 4 != 0
+        case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps & 4 != 0
         case .pty: return live.tier == "LivePty" && caps & 8 != 0
         case .interrupt:
-            return caps & 4 != 0 && (live.tier == "NativeRpc" || (live.tier == "LivePty" && caps & 8 != 0))
+            return live.tier == "LivePty" && caps & 8 != 0
         }
     }
 
@@ -286,7 +303,7 @@ final class EdithRelaySession: ObservableObject {
         case .interrupt:
             body = SessionEnvelope.control("Interrupt")
         case .steer(let text):
-            guard !text.isEmpty, text.utf8.count <= 32_768 else { throw RelayFailure.malformed }
+            guard !text.isEmpty, text.count <= 1000, text.utf8.count <= 32_768 else { throw RelayFailure.malformed }
             body = SessionEnvelope.control("Steer", ["text": text])
         }
         try await connection.send(body, id: session.id, epoch: session.epoch)

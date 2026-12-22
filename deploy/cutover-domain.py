@@ -41,9 +41,10 @@ def plan(args):
          if origin else "Keep the existing edith-relay WSS origin (EDITH_RELAY_WS_ORIGIN) and verify its /ws endpoint."),
         f"Before building the release image, refresh the social card with ENGRAM_PUBLIC_URL={url} bun deploy/render-social-card.ts",
         "Set BACKUP_ID to a verified backup, IMAGE to the reviewed immutable image and STATE to a fresh state path. "
-        "Carry forward the reviewed billing flags and worker settings.",
+        "Keep --jev-enable-customer-billing (and jev-billing.py prepare) if customer billing is enabled on the current deployment; omit it only if billing is intentionally disabled.",
         f"Prepare the paused mail worker with python3 deploy/mail-series.py prepare {common}",
-        f'Stage with python3 deploy/release.py stage {release} --backup-id "$BACKUP_ID"',
+        f"Prepare the Jev billing worker with python3 deploy/jev-billing.py prepare --allow-customer-billing {common}",
+        f'Stage with python3 deploy/release.py stage {release} --backup-id "$BACKUP_ID" --jev-enable-customer-billing',
         f"Run public and private smoke checks with python3 deploy/release.py smoke {release} --smoke-token-stdin",
         f"After approval, switch traffic and enable prepared mail with python3 deploy/release.py activate {release}",
         f"Check {url}/health, /hosted, OAuth discovery, MCP, email links and relay connectivity. "

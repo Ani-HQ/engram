@@ -18,13 +18,22 @@ struct SteerBar: View {
 
     private var dictating: Bool { voice.isRecording || voice.isStarting }
     private var canRecord: Bool { enabled && !sending && !voice.isFinishing }
+    private var overLimit: Bool { !terminal && draft.count > 1000 }
     private var canSend: Bool {
-        canRecord && !dictating && !(terminal ? draft : draft.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
+        canRecord && !dictating && !overLimit && !(terminal ? draft : draft.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let status {
+            if overLimit {
+                Text("Message too long (\(draft.count)/1000 characters).")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            } else if !terminal && draft.count >= 850 {
+                Text("\(draft.count)/1000 characters")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+            } else if let status {
                 Text(status)
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)

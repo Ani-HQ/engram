@@ -55,7 +55,7 @@ struct SessionDetailView: View {
             .padding(20).frame(maxWidth: 720).frame(maxWidth: .infinity)
         }
         .background(Theme.paper)
-        .navigationTitle(id).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(session?.displayTitle ?? id).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let session, relay.permits(.interrupt, in: session) {
                 Button("Interrupt", role: .destructive) {

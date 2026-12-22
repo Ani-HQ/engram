@@ -222,7 +222,10 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
       },
       'Deny',
     );
-    actions.append(approveBtn, denyBtn);
+    if (gate.kind !== 'Question') {
+      actions.append(approveBtn);
+    }
+    actions.append(denyBtn);
     card.append(actions);
 
     if (gate.kind === 'Question') {
