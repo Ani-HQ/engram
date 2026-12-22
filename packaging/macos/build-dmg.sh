@@ -5,8 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-OUT_DMG="${1:-Engram-macOS-arm64.dmg}"
-APP_NAME="Engram.app"
+OUT_DMG="${1:-Edith-macOS-arm64.dmg}"
+APP_NAME="Edith.app"
 
 echo "== Building release Rust binaries (engramd, engram-hook)"
 cargo build --release -p engramd -p engram-hook
@@ -39,7 +39,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>EngramMenuBar</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
-  <key>CFBundleIdentifier</key><string>computer.ani.engram.menubar</string>
+  <key>CFBundleIdentifier</key><string>computer.ani.edith.menubar</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Edith</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -77,7 +77,7 @@ mkdir -p "$DMG_STAGE" "$(dirname "$OUT_DMG")"
 cp -R "$APP" "$DMG_STAGE/$APP_NAME"
 ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$OUT_DMG"
-hdiutil create -volname "Engram" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT_DMG" >/dev/null
+hdiutil create -volname "Edith" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT_DMG" >/dev/null
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   echo "== Signing $OUT_DMG"

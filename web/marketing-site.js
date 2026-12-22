@@ -1,6 +1,8 @@
 // Public-page interactions: header menus, mobile navigation, card spotlight,
 // tabs, copy buttons, scroll reveal and the example handoff session.
 // Every page reads correctly without this file; it only adds motion and menus.
+import { attachGlideHighlight } from "./design-system.js";
+
 const root = document.documentElement;
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const finePointer = matchMedia("(hover: hover) and (pointer: fine)");
@@ -17,6 +19,11 @@ if (header) {
 // Header dropdown menus.
 const triggers = [...document.querySelectorAll("[data-menu-trigger]")];
 const menuFor = trigger => document.getElementById(trigger.getAttribute("aria-controls"));
+if (finePointer.matches && !reduceMotion.matches) {
+  for (const menu of document.querySelectorAll(".m-nav .ds-menu")) {
+    attachGlideHighlight(menu, "a");
+  }
+}
 function setMenu(trigger, open) {
   const menu = menuFor(trigger);
   if (!menu) return;
@@ -157,8 +164,12 @@ for (const element of revealed) if (element.dataset.revealDelay) element.style.s
 if (!reduceMotion.matches && "IntersectionObserver" in window) {
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) if (entry.isIntersecting) { entry.target.classList.add("is-visible"); observer.unobserve(entry.target); }
-  }, { rootMargin: "0px 0px -8% 0px", threshold: .08 });
-  for (const element of revealed) observer.observe(element);
+  }, { rootMargin: "0px 0px 0px 0px", threshold: 0 });
+  for (const element of revealed) {
+    const rect = element.getBoundingClientRect();
+    if (rect.top < window.innerHeight && rect.bottom > 0) element.classList.add("is-visible");
+    else observer.observe(element);
+  }
 } else {
   for (const element of revealed) element.classList.add("is-visible");
 }

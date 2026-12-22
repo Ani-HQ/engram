@@ -202,6 +202,15 @@ async function routeWeb(req: Request): Promise<Response> {
   if (url.pathname === "/hosted" && req.method === "GET") {
     return Response.redirect(`${config.publicUrl || "https://engram.ani.computer"}/pricing`, 302);
   }
+  if (url.pathname === "/download/macos" && ["GET", "HEAD"].includes(req.method)) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: config.macosDownloadUrl,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
   if (url.pathname.startsWith("/api/execution-runtime/")) return handleExecutionRuntimeApi(req);
   if (url.pathname === "/api/billing/webhook") return handleBillingWebhook(req);
   if (url.pathname === "/api/e") return handleSiteEvent(req);

@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { emptyState, formatCount, identityMark, loadingState, pill, progressBar } from "./design-system.js";
+import { emptyState, formatCount, identityMark, loadingState, pill, progressBar, valuePill } from "./design-system.js";
 import { icon } from "./icons.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 import { workTime } from "./work-board-model.js";
@@ -66,10 +66,9 @@ function renderAgentCard(item, nowMs) {
       item.host && h("span", { class: "field-hint" }, item.host),
     ),
     item.todayTokens > 0 &&
-      h(
-        "span",
-        { class: "field-hint agent-usage-today", title: `${formatCount(item.todayTokens, "exact")} tokens today (UTC)` },
-        `Today: ${formatCount(item.todayTokens, "compact")} tok`,
+      Object.assign(
+        valuePill(`Today: ${formatCount(item.todayTokens, "compact")} tok`, { tone: "neutral", mono: true, className: "agent-usage-today" }),
+        { title: `${formatCount(item.todayTokens, "exact")} tokens today (UTC)` },
       ),
   );
 

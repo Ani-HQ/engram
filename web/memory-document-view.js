@@ -3,6 +3,7 @@ import { icon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { memoryDocument, sourceExcerpt } from "./memory-document-model.js";
 import { statusLabel } from "./status-label.js";
+import { selectionActions, showToast } from "./design-system.js";
 
 const action = (label, fn, attrs = {}) => h("button", { type: "button", onclick: fn, ...attrs }, label);
 function dateLabel(value, options = { day: "numeric", month: "short", year: "numeric" }) {
@@ -45,8 +46,31 @@ export function memoryDocumentView(data, { copyControl } = {}) {
   const tabButtons = ["Read", "Source"].map((label, index) => action(label, () => selectTab(index), {
     id: index ? "memory-source-tab" : "memory-reader-tab", role: "tab", "aria-selected": index === 0 ? "true" : "false", "aria-controls": panels[index].id, tabindex: index ? "-1" : "0",
   }));
+  let dismissSelection = () => {};
+  function attachSelection() {
+    if (typeof window === "undefined") return;
+    dismissSelection = selectionActions({
+      targetContainer: read,
+      actions: [{ key: "copy", label: "Copy excerpt", icon: "copy" }],
+      onAction: (_action, text) => {
+        if (!text || !navigator?.clipboard?.writeText) return;
+        navigator.clipboard.writeText(text).then(() => {
+          showToast("Excerpt copied", { glyph: icon("circle-check", { size: 15 }) });
+        }).catch(() => {
+          showToast("Could not copy excerpt", { tone: "danger", glyph: icon("circle-alert", { size: 15 }) });
+        });
+      },
+    });
+  }
   function selectTab(index, focus = false) {
     tabButtons.forEach((tab, i) => { tab.setAttribute("aria-selected", String(i === index)); tab.tabIndex = i === index ? 0 : -1; panels[i].hidden = i !== index; });
+    if (index !== 0) {
+      dismissSelection();
+      dismissSelection = () => {};
+    } else if (typeof window !== "undefined") {
+      dismissSelection();
+      attachSelection();
+    }
     if (focus) tabButtons[index].focus();
   }
   tabs.addEventListener("keydown", event => {
@@ -67,6 +91,8 @@ export function memoryDocumentView(data, { copyControl } = {}) {
   if (contributors.length) read.append(h("details", { class: "memory-contributors" }, h("summary", {}, `${contributors.length} ${contributors.length === 1 ? "contributor" : "contributors"}`),
     h("div", { class: "memory-contributor-list" }, contributors.map(person => h("div", { class: "memory-contributor" }, h("span", {}, person.name), Number.isInteger(person.writes) && person.writes > 0 && h("small", {}, `${person.writes} ${person.writes === 1 ? "write" : "writes"}`))))));
   root.append(header, tabs, read, source);
+  attachSelection();
+  root._disposeSelection = () => { dismissSelection(); dismissSelection = () => {}; };
   return root;
 }
 

@@ -22,6 +22,26 @@
 .ds-rc .ds-rc-session-chip {
   min-inline-size: 0;
   justify-content: start;
+  border: 0;
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-hairline);
+  transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong),
+    box-shadow var(--ds-duration-fast) var(--ds-ease-out-strong),
+    transform var(--ds-duration-fast) var(--ds-ease-out-strong);
+}
+
+.ds-rc .ds-rc-session-chip[aria-pressed='true'] {
+  background: var(--ds-accent-tint);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ds-accent) 56%, transparent),
+    var(--ds-shadow-card-elevated);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ds-rc .ds-rc-session-chip:hover:not([aria-pressed='true']) {
+    background: var(--ds-hover-bg);
+    box-shadow: 0 0 0 1px var(--ds-line-strong), var(--ds-shadow-card-elevated);
+  }
 }
 
 .ds-rc .ds-rc-session-copy {
@@ -34,10 +54,124 @@
   flex-wrap: wrap;
 }
 
+.ds-rc .ds-rc-fanout,
+.ds-rc .ds-rc-controls,
+.ds-rc .ds-rc-autonomy-bar {
+  border: 0;
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card-elevated);
+}
+
+.ds-rc .ds-rc-fanout-note {
+  color: var(--ds-ink-3);
+}
+
+.ds-rc .ds-rc-card {
+  border: 0;
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card-elevated);
+  transition: box-shadow var(--ds-duration-base) var(--ds-ease-out-strong),
+    background-color var(--ds-duration-fast) var(--ds-ease-out-strong);
+}
+
+.ds-rc .ds-rc-card[data-kind='gate'] {
+  background: color-mix(in srgb, var(--ds-warning-tint) 60%, var(--ds-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-warning) 38%, var(--ds-line)),
+    var(--ds-shadow-raised);
+}
+
+.ds-rc .ds-rc-card[data-kind='gate'][data-state='approved'] {
+  background: color-mix(in srgb, var(--ds-success-tint) 55%, var(--ds-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-success) 38%, var(--ds-line)),
+    var(--ds-shadow-card-elevated);
+}
+
+.ds-rc .ds-rc-card[data-kind='gate'][data-state='denied'] {
+  background: color-mix(in srgb, var(--ds-danger-tint) 55%, var(--ds-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-danger) 38%, var(--ds-line)),
+    var(--ds-shadow-card-elevated);
+}
+
+.ds-rc .ds-rc-card-time {
+  color: var(--ds-ink-3);
+}
+
+.ds-rc .ds-rc-thinking {
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface-inset);
+  box-shadow: var(--ds-shadow-hairline);
+}
+
+.ds-rc .ds-rc-thinking > summary {
+  transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong),
+    color var(--ds-duration-fast) var(--ds-ease-out-strong);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ds-rc .ds-rc-thinking > summary:hover {
+    color: var(--ds-ink);
+    background: var(--ds-hover-bg);
+  }
+}
+
+.ds-rc .ds-rc-thinking-body {
+  border-top-color: var(--ds-line-soft);
+}
+
+.ds-rc .ds-rc-tool-row {
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface-inset);
+  box-shadow: var(--ds-shadow-hairline);
+}
+
+.ds-rc .ds-rc-gate-cmd {
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface-sunken);
+  box-shadow: var(--ds-shadow-inset-field);
+}
+
+.ds-rc :is(.ds-rc-pty-input, .ds-rc-gate-reply) > input {
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface-field);
+  box-shadow: var(--ds-shadow-inset-field);
+  transition: box-shadow var(--ds-duration-fast) var(--ds-ease-out-strong);
+}
+
+.ds-rc :is(.ds-rc-pty-input, .ds-rc-gate-reply) > input:focus-visible {
+  outline: none;
+  box-shadow: var(--ds-focus-ring);
+}
+
+.ds-rc .ds-rc-key-btn {
+  border-radius: var(--ds-radius-chip);
+  box-shadow: var(--ds-shadow-btn);
+  transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong),
+    transform var(--ds-duration-fast) var(--ds-ease-out-strong);
+}
+
 .ds-rc-session-name,
 .ds-rc-card-title,
 .ds-rc-gate-meta > *,
 .ds-rc-inline-status {
   min-inline-size: 0;
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .ds-rc .ds-rc-key-btn,
+  .ds-rc .ds-rc-session-chip {
+    min-block-size: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-rc :is(.ds-rc-session-chip, .ds-rc-card, .ds-rc-thinking > summary, .ds-rc-key-btn, input) {
+    transition: none;
+  }
 }

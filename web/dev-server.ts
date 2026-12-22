@@ -220,6 +220,18 @@ export async function devFetch(req: Request): Promise<Response> {
   if (url.pathname === "/__review" && ["GET", "HEAD"].includes(req.method)) return devReviewPage(url, req.method === "HEAD");
   if (url.pathname === "/source") return Response.redirect("https://github.com/Ani-HQ/engram", 302);
   if (url.pathname === "/hosted") return Response.redirect("https://engram.ani.computer/pricing", 302);
+  if (url.pathname === "/download/macos" && ["GET", "HEAD"].includes(req.method)) {
+    const raw = (process.env.EDITH_MACOS_DMG_URL ?? "").trim();
+    const fallback = "https://github.com/Ani-HQ/engram/releases/download/v0.1.0/Engram-macOS-arm64.dmg";
+    let target = fallback;
+    if (raw) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === "https:" && !parsed.username && !parsed.password) target = parsed.href;
+      } catch {}
+    }
+    return new Response(null, { status: 302, headers: { Location: target, "Cache-Control": "no-store" } });
+  }
   const showcase = await publicShowcase(req, url);
   if (showcase) return showcase;
   if (url.pathname.startsWith("/api/")) {

@@ -1957,3 +1957,1473 @@ export function qrPairCard({
 
   return root;
 }
+
+/* ══════════════════════════════════════════════════════════
+ * EDITH BEAUTIFUL UI SYSTEM — 12 Atoms & 28 Primitives
+ * Repurposed from beautifului.dev (MIT) with strict CSP safety,
+ * local Lucide icons, Edith emerald/mint tokens & zero external deps.
+ * ══════════════════════════════════════════════════════════ */
+
+function dsEl(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') node.setAttribute('class', String(v));
+    else if (k === 'text') node.textContent = String(v);
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+    else node.setAttribute(k, v === true ? 'true' : String(v));
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+function dsSvg(tag, attrs = {}, children = []) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    node.setAttribute(k, String(v));
+  }
+  for (const child of Array.isArray(children) ? children : [children]) {
+    if (child) node.append(child);
+  }
+  return node;
+}
+
+function dsGlyph(name, size = 14) {
+  const g = dsEl('span', { class: 'ds-icon', 'data-icon': name, 'aria-hidden': 'true' });
+  if (size && size !== 14) g.style.fontSize = `${size}px`;
+  return g;
+}
+
+function dsSafeSetStyle(node, prop, value) {
+  if (!node || !node.style) return;
+  if (typeof node.style.setProperty === 'function') node.style.setProperty(prop, value);
+  else node.style[prop] = value;
+}
+
+/* ── 12 Atoms ────────────────────────────────────────────── */
+
+export function uiButton({
+  label = '',
+  variant = 'secondary',
+  size = 'md',
+  shape = 'pill',
+  icon = '',
+  trailingIcon = '',
+  disabled = false,
+  type = 'button',
+  onClick = null,
+  ariaLabel = '',
+  className = '',
+} = {}) {
+  const btn = dsEl('button', {
+    type,
+    class: `ds-ui-btn${className ? ` ${className}` : ''}`,
+    'data-variant': variant,
+    'data-size': size,
+    'data-shape': shape,
+    'aria-label': ariaLabel || null,
+  });
+  btn.disabled = Boolean(disabled);
+  if (disabled) btn.setAttribute('aria-disabled', 'true');
+  if (icon) btn.append(typeof icon === 'string' ? dsGlyph(icon, size === 'xs' ? 12 : 14) : icon);
+  if (label) btn.append(dsEl('span', { text: label }));
+  if (trailingIcon) btn.append(typeof trailingIcon === 'string' ? dsGlyph(trailingIcon, size === 'xs' ? 12 : 14) : trailingIcon);
+  if (typeof onClick === 'function') btn.addEventListener('click', onClick);
+  return btn;
+}
+
+export function tokenChip(value, { tone = 'neutral', mono = true, className = '' } = {}) {
+  return dsEl('span', {
+    class: `ds-token-chip${className ? ` ${className}` : ''}`,
+    'data-tone': tone,
+    'data-mono': String(Boolean(mono)),
+    text: String(value ?? ''),
+  });
+}
+
+export function monogram(label, { tone = 'neutral', size = 'md', className = '' } = {}) {
+  const clean = String(label || '?').trim();
+  const initials = clean.slice(0, 1).toUpperCase();
+  return dsEl('span', {
+    class: `ds-monogram${className ? ` ${className}` : ''}`,
+    'data-tone': tone,
+    'data-size': size,
+    'aria-hidden': 'true',
+    text: initials,
+  });
+}
+
+export function entityChip({ label = '', mark = null, tone = 'neutral', subtitle = '', onClick = null, className = '' } = {}) {
+  const tag = typeof onClick === 'function' ? 'button' : 'span';
+  const node = dsEl(tag, {
+    type: tag === 'button' ? 'button' : null,
+    class: `ds-entity-chip${className ? ` ${className}` : ''}`,
+  });
+  node.append(mark || monogram(label, { tone, size: 'sm' }));
+  node.append(dsEl('span', { class: 'ds-entity-chip-label', text: label }));
+  if (subtitle) node.append(dsEl('span', { class: 'ds-entity-chip-sub', text: subtitle }));
+  if (typeof onClick === 'function') node.addEventListener('click', onClick);
+  return node;
+}
+
+export function progressRing({
+  value = 0,
+  max = 100,
+  size = 20,
+  stroke = 2.2,
+  indeterminate = false,
+  tone = 'accent',
+  center = null,
+  label = 'Progress',
+  className = '',
+} = {}) {
+  const s = Math.max(14, Number(size) || 20);
+  const sw = Math.max(1.5, Number(stroke) || 2.2);
+  const r = (s - sw) / 2;
+  const c = 2 * Math.PI * r;
+  const ratio = indeterminate ? 0.3 : Math.max(0, Math.min(1, max > 0 ? Number(value) / Number(max) : 0));
+  const wrap = dsEl('span', {
+    class: `ds-progress-ring${className ? ` ${className}` : ''}`,
+    role: 'progressbar',
+    'aria-label': label,
+    'data-tone': tone,
+    'data-indeterminate': indeterminate ? 'true' : null,
+    'aria-valuenow': indeterminate ? null : String(Math.round(ratio * 100)),
+    'aria-valuemin': '0',
+    'aria-valuemax': '100',
+  });
+  dsSafeSetStyle(wrap, 'width', `${s}px`);
+  dsSafeSetStyle(wrap, 'height', `${s}px`);
+  const svg = dsSvg('svg', { width: s, height: s, viewBox: `0 0 ${s} ${s}`, 'aria-hidden': 'true' }, [
+    dsSvg('circle', { class: 'ds-progress-ring-track', cx: s / 2, cy: s / 2, r, 'stroke-width': sw }),
+    dsSvg('circle', {
+      class: 'ds-progress-ring-arc',
+      cx: s / 2,
+      cy: s / 2,
+      r,
+      'stroke-width': sw,
+      'stroke-dasharray': c,
+      'stroke-dashoffset': c * (1 - ratio),
+    }),
+  ]);
+  wrap.append(svg);
+  if (center !== null && center !== undefined) {
+    wrap.append(dsEl('span', { class: 'ds-progress-ring-center', text: String(center) }));
+  }
+  return wrap;
+}
+
+export function segmentedControl({ items = [], value = '', onChange = null, label = 'Options', className = '' } = {}) {
+  const list = items.map((item) => (typeof item === 'string' ? { value: item, label: item } : item));
+  let current = value || (list[0]?.value ?? '');
+  const root = dsEl('div', {
+    class: `ds-seg-control${className ? ` ${className}` : ''}`,
+    role: 'tablist',
+    'aria-label': label,
+  });
+  dsSafeSetStyle(root, 'grid-template-columns', `repeat(${Math.max(1, list.length)}, minmax(0, 1fr))`);
+  const thumb = dsEl('span', { class: 'ds-seg-thumb', 'aria-hidden': 'true' });
+  const count = Math.max(1, list.length);
+  dsSafeSetStyle(thumb, 'width', `calc((100% - 4px) / ${count})`);
+  root.append(thumb);
+
+  const buttons = [];
+  const sync = () => {
+    const idx = Math.max(0, list.findIndex((item) => item.value === current));
+    dsSafeSetStyle(thumb, 'transform', `translateX(${idx * 100}%)`);
+    buttons.forEach((btn, i) => {
+      const active = list[i].value === current;
+      btn.setAttribute('aria-selected', String(active));
+      btn.setAttribute('tabindex', active ? '0' : '-1');
+    });
+  };
+  list.forEach((item, i) => {
+    const btn = dsEl('button', {
+      type: 'button',
+      class: 'ds-seg-btn',
+      role: 'tab',
+      'aria-selected': String(item.value === current),
+      text: item.label,
+    });
+    btn.addEventListener('click', () => {
+      if (current === item.value) return;
+      current = item.value;
+      sync();
+      if (typeof onChange === 'function') onChange(current);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      e.preventDefault();
+      const next = (i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
+      current = list[next].value;
+      sync();
+      buttons[next]?.focus?.();
+      if (typeof onChange === 'function') onChange(current);
+    });
+    buttons.push(btn);
+    root.append(btn);
+  });
+  sync();
+  return root;
+}
+
+export function shimmerText(text, { active = true, className = '' } = {}) {
+  return dsEl('span', {
+    class: `ds-shimmer-text${className ? ` ${className}` : ''}`,
+    'data-active': String(Boolean(active)),
+    text: String(text ?? ''),
+  });
+}
+
+export function statusPill(label, { tone = 'neutral', live = false, electric = false, dot = true, className = '' } = {}) {
+  const node = dsEl('span', {
+    class: `ds-status-pill${className ? ` ${className}` : ''}`,
+    'data-tone': tone,
+    'data-live': live ? 'true' : null,
+    'data-electric': electric ? 'true' : null,
+  });
+  if (dot) node.append(dsEl('span', { class: 'ds-status-pill-dot', 'aria-hidden': 'true' }));
+  node.append(dsEl('span', { text: String(label ?? '') }));
+  return node;
+}
+
+export function streamText({ text = '', streaming = false, speed = 18, onDone = null, className = '' } = {}) {
+  const full = String(text ?? '');
+  const root = dsEl('span', { class: `ds-stream-text${className ? ` ${className}` : ''}` });
+  const body = dsEl('span', {});
+  const tail = dsEl('span', { class: 'ds-stream-tail' });
+  const caret = dsEl('span', { class: 'ds-stream-caret', 'data-streaming': streaming ? 'true' : 'false', 'aria-hidden': 'true' });
+  root.append(body, tail, caret);
+
+  if (!streaming || prefersReducedMotion(root)) {
+    body.textContent = full;
+    caret.setAttribute('data-streaming', 'false');
+    return root;
+  }
+  let idx = 0;
+  const tailSize = 6;
+  const timer = typeof setInterval === 'function' ? setInterval(() => {
+    if (root.isConnected === false) { clearInterval(timer); return; }
+    idx += Math.max(1, Math.round(speed / 12));
+    if (idx >= full.length) {
+      body.textContent = full;
+      tail.textContent = '';
+      caret.setAttribute('data-streaming', 'false');
+      clearInterval(timer);
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+    const split = Math.max(0, idx - tailSize);
+    body.textContent = full.slice(0, split);
+    tail.textContent = full.slice(split, idx);
+  }, 24) : null;
+  if (!timer) body.textContent = full;
+  return root;
+}
+
+export function toggleSwitch({ checked = false, label = '', disabled = false, onChange = null, id = '', className = '' } = {}) {
+  let state = Boolean(checked);
+  const wrap = dsEl('label', {
+    class: `ds-toggle-wrap${className ? ` ${className}` : ''}`,
+    'data-disabled': disabled ? 'true' : null,
+  });
+  const btn = dsEl('button', {
+    type: 'button',
+    id: id || null,
+    class: 'ds-toggle-btn',
+    role: 'switch',
+    'aria-checked': String(state),
+    'aria-label': label || 'Toggle',
+  });
+  btn.disabled = Boolean(disabled);
+  btn.append(dsEl('span', { class: 'ds-toggle-thumb', 'aria-hidden': 'true' }));
+  btn.addEventListener('click', () => {
+    if (disabled) return;
+    state = !state;
+    btn.setAttribute('aria-checked', String(state));
+    if (typeof onChange === 'function') onChange(state);
+  });
+  wrap.append(btn);
+  if (label) wrap.append(dsEl('span', { text: label }));
+  return wrap;
+}
+
+export function textRow({ label = '', value = '', mono = false, muted = false, className = '' } = {}) {
+  return dsEl('div', { class: `ds-text-row${className ? ` ${className}` : ''}` }, [
+    dsEl('span', { class: 'ds-text-row-label', text: label }),
+    dsEl('span', { class: 'ds-text-row-value', 'data-mono': mono ? 'true' : null, 'data-muted': muted ? 'true' : null, text: String(value ?? '—') }),
+  ]);
+}
+
+export function toolLogo(productKey = '', { size = 20, label = '', mark = null, className = '' } = {}) {
+  const s = Math.max(16, Number(size) || 20);
+  const wrap = dsEl('span', {
+    class: `ds-tool-logo${className ? ` ${className}` : ''}`,
+    title: label || productKey || null,
+    'aria-hidden': label ? null : 'true',
+  });
+  dsSafeSetStyle(wrap, 'width', `${s}px`);
+  dsSafeSetStyle(wrap, 'height', `${s}px`);
+  if (mark) wrap.append(mark);
+  else wrap.append(monogram(label || productKey || '?', { size: 'sm' }));
+  return wrap;
+}
+
+export function valuePill(value, { tone = 'neutral', mono = true, className = '' } = {}) {
+  return dsEl('span', {
+    class: `ds-value-pill${className ? ` ${className}` : ''}`,
+    'data-tone': tone,
+    'data-mono': mono ? 'true' : null,
+    text: String(value ?? ''),
+  });
+}
+
+/* ── 28 Primitives ───────────────────────────────────────── */
+
+/* 1. GlideMenu + attachGlideHighlight */
+export function attachGlideHighlight(container, rowSelector = '[data-menu-row]') {
+  if (!container) return () => {};
+  const highlight = dsEl('span', { class: 'ds-glide-highlight', 'aria-hidden': 'true' });
+  if (typeof container.prepend === 'function') container.prepend(highlight);
+  else container.append(highlight);
+
+  const moveTo = (target) => {
+    const row = target?.closest?.(rowSelector);
+    if (!row || (typeof container.contains === 'function' && !container.contains(row))) { hide(); return; }
+    if (typeof container.getBoundingClientRect !== 'function' || typeof row.getBoundingClientRect !== 'function') return;
+    const cRect = container.getBoundingClientRect();
+    const rRect = row.getBoundingClientRect();
+    const top = rRect.top - cRect.top + (container.scrollTop || 0);
+    const left = rRect.left - cRect.left + (container.scrollLeft || 0);
+    dsSafeSetStyle(highlight, 'top', `${top}px`);
+    dsSafeSetStyle(highlight, 'left', `${left}px`);
+    dsSafeSetStyle(highlight, 'width', `${rRect.width}px`);
+    dsSafeSetStyle(highlight, 'height', `${rRect.height}px`);
+    dsSafeSetStyle(highlight, 'opacity', '1');
+  };
+  const hide = () => dsSafeSetStyle(highlight, 'opacity', '0');
+  const onOver = (e) => moveTo(e.target);
+  const onFocus = (e) => moveTo(e.target);
+  const onBlur = (e) => { if (!container.contains?.(e.relatedTarget)) hide(); };
+  container.addEventListener?.('mouseover', onOver);
+  container.addEventListener?.('mouseleave', hide);
+  container.addEventListener?.('focusin', onFocus);
+  container.addEventListener?.('focusout', onBlur);
+  return () => {
+    container.removeEventListener?.('mouseover', onOver);
+    container.removeEventListener?.('mouseleave', hide);
+    container.removeEventListener?.('focusin', onFocus);
+    container.removeEventListener?.('focusout', onBlur);
+  };
+}
+
+export function glideMenu({ items = [], orientation = 'vertical', onSelect = null, activeKey = '', className = '', label = 'Menu' } = {}) {
+  const root = dsEl('div', {
+    class: `ds-glide-menu${className ? ` ${className}` : ''}`,
+    'data-orientation': orientation,
+    role: 'menu',
+    'aria-label': label,
+  });
+  items.forEach((item) => {
+    const row = dsEl(item.href ? 'a' : 'button', {
+      type: item.href ? null : 'button',
+      href: item.href || null,
+      class: 'ds-glide-row',
+      role: 'menuitem',
+      'data-menu-row': 'true',
+      'data-key': item.key ?? item.label,
+      'data-active': activeKey && (item.key === activeKey || item.label === activeKey) ? 'true' : null,
+      'aria-current': activeKey && (item.key === activeKey || item.label === activeKey) ? 'true' : null,
+    });
+    if (item.icon) row.append(typeof item.icon === 'string' ? dsGlyph(item.icon, 14) : item.icon);
+    row.append(dsEl('span', { text: item.label || '' }));
+    if (item.meta) row.append(dsEl('span', { class: 'ds-glide-row-meta', text: item.meta }));
+    row.addEventListener('click', (e) => {
+      if (typeof onSelect === 'function') onSelect(item, e);
+    });
+    root.append(row);
+  });
+  attachGlideHighlight(root, '[data-menu-row]');
+  return root;
+}
+
+/* 2. PixelLoader */
+export function pixelLoader({ variant = 'drive', label = 'Working…', elapsedMs = null, className = '' } = {}) {
+  const root = dsEl('div', { class: `ds-pixel-loader${className ? ` ${className}` : ''}`, role: 'status', 'aria-live': 'polite', 'aria-busy': 'true' });
+  const grid = dsEl('span', { class: 'ds-pixel-grid', 'data-variant': variant, 'aria-hidden': 'true' });
+  const orbitOrder = [0, 1, 2, 5, 8, 7, 6, 3];
+  for (let i = 0; i < 9; i++) {
+    const r = Math.floor(i / 3);
+    const c = i % 3;
+    const delay = variant === 'orbit'
+      ? (orbitOrder.indexOf(i) === -1 ? null : orbitOrder.indexOf(i) * 110)
+      : (c + Math.abs(r - 1)) * 90;
+    const cell = dsEl('span', { class: 'ds-pixel-cell', 'data-off': delay === null ? 'true' : null });
+    if (delay !== null) dsSafeSetStyle(cell, 'animation-delay', `${delay}ms`);
+    grid.append(cell);
+  }
+  root.append(grid, shimmerText(label, { active: true }));
+  if (elapsedMs !== null && Number.isFinite(Number(elapsedMs))) {
+    const secs = Number(elapsedMs) / 1000;
+    const fmt = secs < 60 ? `${secs.toFixed(1)}s` : `${Math.floor(secs / 60)}m ${(secs % 60).toFixed(1)}s`;
+    root.append(dsEl('span', { class: 'ds-pixel-elapsed', text: fmt }));
+  }
+  return root;
+}
+
+/* 3. ThinkingTrace */
+export function thinkingTrace({ variant = 'steps', title = '', steps = [], summary = '', expanded = false, active = false, diffStats = null, className = '' } = {}) {
+  let open = Boolean(expanded);
+  const root = dsEl('div', {
+    class: `ds-thinking${className ? ` ${className}` : ''}`,
+    'data-variant': variant,
+    'data-expanded': String(open),
+  });
+  const toggle = dsEl('button', { type: 'button', class: 'ds-thinking-toggle', 'aria-expanded': String(open) });
+  toggle.append(dsGlyph(variant === 'search' ? 'search' : variant === 'coding' ? 'terminal' : 'sparkles', 14));
+  const heading = title || (active ? 'Thinking…' : summary || 'Thought process');
+  toggle.append(active ? shimmerText(heading, { active: true }) : dsEl('span', { text: heading }));
+  if (diffStats && (diffStats.add || diffStats.del)) {
+    toggle.append(dsEl('span', { class: 'ds-diff-add', text: `+${diffStats.add || 0}` }));
+    toggle.append(dsEl('span', { class: 'ds-diff-del', text: `−${diffStats.del || 0}` }));
+  }
+  const chev = dsGlyph('chevron-down', 14);
+  chev.setAttribute('class', 'ds-icon ds-thinking-chevron');
+  toggle.append(chev);
+  toggle.addEventListener('click', () => {
+    open = !open;
+    root.setAttribute('data-expanded', String(open));
+    toggle.setAttribute('aria-expanded', String(open));
+  });
+  const body = dsEl('div', { class: 'ds-thinking-body' });
+  steps.forEach((step) => {
+    const s = typeof step === 'string' ? { primary: step } : step;
+    const row = dsEl('div', { class: 'ds-thinking-row', 'data-mono': s.mono ? 'true' : null });
+    row.append(dsEl('span', { text: s.primary || '' }));
+    if (s.secondary) row.append(dsEl('span', { class: 'ds-thinking-row-sec', text: s.secondary }));
+    if (typeof s.add === 'number') row.append(dsEl('span', { class: 'ds-diff-add', text: `+${s.add}` }));
+    if (typeof s.del === 'number') row.append(dsEl('span', { class: 'ds-diff-del', text: `−${s.del}` }));
+    body.append(row);
+  });
+  root.append(toggle, body);
+  return root;
+}
+
+/* 4. StreamingAnswer */
+export function streamingAnswer({ text = '', streaming = false, sources = [], actions = [], followUps = [], onSourceClick = null, onFollowUp = null, className = '' } = {}) {
+  const root = dsEl('article', { class: `ds-streaming-answer${className ? ` ${className}` : ''}` });
+  const prose = dsEl('div', { class: 'ds-streaming-prose' }, [streamText({ text, streaming })]);
+  root.append(prose);
+  if (sources.length) {
+    const srcRow = dsEl('div', { class: 'ds-streaming-sources' });
+    sources.forEach((src) => {
+      const s = typeof src === 'string' ? { label: src } : src;
+      const btn = dsEl('button', { type: 'button', class: 'ds-source-pill' }, [
+        dsGlyph('file-text', 11),
+        dsEl('span', { text: s.label || s.title || '' }),
+      ]);
+      btn.addEventListener('click', () => { if (typeof onSourceClick === 'function') onSourceClick(s); });
+      srcRow.append(btn);
+    });
+    root.append(srcRow);
+  }
+  if (actions.length) {
+    const actRow = dsEl('div', { class: 'ds-streaming-actions' });
+    actions.forEach((act) => actRow.append(uiButton({ label: act.label, variant: act.variant || 'quiet', size: 'xs', icon: act.icon || '', onClick: act.onClick })));
+    root.append(actRow);
+  }
+  if (followUps.length) {
+    const fuRow = dsEl('div', { class: 'ds-streaming-followups' });
+    followUps.forEach((fu) => {
+      const label = typeof fu === 'string' ? fu : fu.label;
+      fuRow.append(uiButton({ label, variant: 'secondary', size: 'xs', trailingIcon: 'corner-down-right', onClick: () => { if (typeof onFollowUp === 'function') onFollowUp(fu); } }));
+    });
+    root.append(fuRow);
+  }
+  return root;
+}
+
+/* 5. ApprovalCard & RollingDigits */
+export function rollingDigits(value) {
+  const str = String(value ?? '0');
+  const wrap = dsEl('span', { class: 'ds-rolling-digits', 'aria-live': 'polite' });
+  for (const ch of str) {
+    const slot = dsEl('span', { class: 'ds-rolling-slot' });
+    slot.append(dsEl('span', { class: 'ds-rolling-track', text: ch }));
+    wrap.append(slot);
+  }
+  return wrap;
+}
+
+export function approvalCard({
+  questions = [],
+  currentIndex = 0,
+  agentLabel = 'Agent',
+  workspaceLabel = '',
+  onAnswer = null,
+  onSubmit = null,
+  onCancel = null,
+  className = '',
+} = {}) {
+  const list = questions.length ? questions : [{ q: 'Approve this action?', type: 'radio', options: ['Allow once', 'Always allow', 'Deny'] }];
+  let idx = Math.max(0, Math.min(list.length - 1, currentIndex));
+  const answers = new Map();
+  const root = dsEl('section', { class: `ds-approval-card${className ? ` ${className}` : ''}`, 'aria-label': 'Approval request' });
+
+  const render = () => {
+    const q = list[idx];
+    const head = dsEl('div', { class: 'ds-approval-head' }, [
+      dsEl('div', { class: 'ds-approval-meta' }, [
+        monogram(agentLabel, { tone: 'accent', size: 'sm' }),
+        dsEl('span', { text: workspaceLabel ? `${agentLabel} · ${workspaceLabel}` : agentLabel }),
+      ]),
+      dsEl('span', { class: 'ds-rolling-digits' }, [
+        rollingDigits(`${idx + 1}`),
+        dsEl('span', { text: ` / ${list.length}` }),
+      ]),
+    ]);
+    const body = dsEl('div', { class: 'ds-approval-body' }, [dsEl('p', { class: 'ds-approval-q', text: q.q || q.prompt || '' })]);
+    const menu = dsEl('div', { class: 'ds-glide-menu', role: q.type === 'check' ? 'group' : 'radiogroup' });
+    const chosen = answers.get(idx) || (q.type === 'check' ? [] : '');
+    (q.options || []).forEach((opt) => {
+      const optLabel = typeof opt === 'string' ? opt : opt.label;
+      const optVal = typeof opt === 'string' ? opt : (opt.value ?? opt.label);
+      const selected = q.type === 'check' ? chosen.includes(optVal) : chosen === optVal;
+      const btn = dsEl('button', {
+        type: 'button',
+        class: 'ds-approval-option',
+        'data-menu-row': 'true',
+        'data-kind': q.type || 'radio',
+        'data-selected': String(selected),
+        role: q.type === 'check' ? 'checkbox' : 'radio',
+        'aria-checked': String(selected),
+      }, [
+        dsEl('span', { class: 'ds-approval-marker', 'aria-hidden': 'true' }, selected ? [dsGlyph('check', 10)] : []),
+        dsEl('span', { text: optLabel }),
+      ]);
+      btn.addEventListener('click', () => {
+        if (q.type === 'check') {
+          const next = chosen.includes(optVal) ? chosen.filter((v) => v !== optVal) : [...chosen, optVal];
+          answers.set(idx, next);
+          if (typeof onAnswer === 'function') onAnswer({ index: idx, value: next });
+          render();
+        } else {
+          answers.set(idx, optVal);
+          if (typeof onAnswer === 'function') onAnswer({ index: idx, value: optVal });
+          if (idx < list.length - 1) { idx += 1; render(); }
+          else render();
+        }
+      });
+      menu.append(btn);
+    });
+    attachGlideHighlight(menu, '[data-menu-row]');
+    body.append(menu);
+    const customInput = dsEl('input', {
+      type: 'text',
+      class: 'ds-approval-custom',
+      placeholder: q.customPlaceholder || 'Steer with custom instructions…',
+      'aria-label': 'Custom instructions',
+    });
+    const commitCustomIfPresent = () => {
+      const text = String(customInput.value || '').trim();
+      if (!text) return false;
+      answers.set(idx, text);
+      if (typeof onAnswer === 'function') onAnswer({ index: idx, value: text, custom: true });
+      return true;
+    };
+    const advanceOrSubmit = () => {
+      commitCustomIfPresent();
+      if (idx < list.length - 1) { idx += 1; render(); }
+      else if (typeof onSubmit === 'function') onSubmit(Object.fromEntries(answers));
+    };
+    customInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && String(customInput.value || '').trim()) advanceOrSubmit();
+    });
+    body.append(customInput);
+    const foot = dsEl('div', { class: 'ds-approval-foot' }, [
+      uiButton({ label: idx === 0 ? 'Skip' : 'Back', variant: 'quiet', size: 'sm', onClick: () => {
+        if (idx > 0) { idx -= 1; render(); }
+        else if (typeof onCancel === 'function') onCancel();
+      } }),
+      uiButton({ label: idx === list.length - 1 ? 'Send decision' : 'Continue', variant: 'primary', size: 'sm', trailingIcon: 'corner-down-left', onClick: advanceOrSubmit }),
+    ]);
+    root.replaceChildren(head, body, foot);
+  };
+  render();
+  return root;
+}
+
+/* 6. ApprovalLapsedCard */
+export function approvalLapsedCard({
+  state = 'expired',
+  title = 'Approval expired',
+  agentLabel = 'Agent',
+  detail = 'No decision arrived before the session timeout.',
+  elapsedLabel = '',
+  recoveryLabel = 'Re-request approval',
+  onRecover = null,
+  onDismiss = null,
+  className = '',
+} = {}) {
+  const toneMap = { waiting: 'waiting', expired: 'expired', timed_out: 'warning', failed: 'failed', approved: 'approved' };
+  const labelMap = { waiting: 'Waiting', expired: 'Expired', timed_out: 'Timed out', failed: 'Failed', approved: 'Approved' };
+  const root = dsEl('article', { class: `ds-approval-lapsed${className ? ` ${className}` : ''}`, 'data-state': state });
+  root.append(
+    dsEl('div', { class: 'ds-approval-lapsed-head' }, [
+      dsEl('span', { class: 'ds-approval-lapsed-title', text: title }),
+      statusPill(labelMap[state] || state, { tone: toneMap[state] || 'neutral', live: state === 'waiting' }),
+    ]),
+    dsEl('p', { class: 'ds-approval-lapsed-detail', text: detail }),
+    dsEl('div', { class: 'ds-approval-lapsed-foot' }, [
+      dsEl('span', { class: 'ds-muted', text: elapsedLabel ? `${agentLabel} · ${elapsedLabel}` : agentLabel }),
+      dsEl('div', { class: 'ds-row' }, [
+        typeof onDismiss === 'function' ? uiButton({ label: 'Dismiss', variant: 'quiet', size: 'xs', onClick: onDismiss }) : null,
+        typeof onRecover === 'function' && state !== 'approved' ? uiButton({ label: recoveryLabel, variant: 'secondary', size: 'xs', icon: 'rotate-ccw', onClick: onRecover }) : null,
+      ]),
+    ]),
+  );
+  return root;
+}
+
+/* 7. AgentAskStack */
+export function agentAskStack({ items = [], onAction = null, onDismiss = null, className = '' } = {}) {
+  let queue = items.slice();
+  const root = dsEl('div', { class: `ds-ask-stack${className ? ` ${className}` : ''}` });
+  const render = () => {
+    root.replaceChildren();
+    if (!queue.length) {
+      root.append(dsEl('span', { class: 'ds-ask-folded' }, [dsGlyph('check', 12), dsEl('span', { text: 'All asks resolved' })]));
+      return;
+    }
+    queue.slice(0, 3).forEach((item, depth) => {
+      const card = dsEl('article', { class: 'ds-ask-card', 'data-depth': String(depth) });
+      card.append(
+        dsEl('div', { class: 'ds-ask-head' }, [
+          entityChip({ label: item.agent || 'Agent', subtitle: item.project || '' }),
+          statusPill(item.kind || 'Needs input', { tone: 'waiting', live: depth === 0 }),
+        ]),
+        dsEl('p', { class: 'ds-ask-body', text: item.prompt || item.title || '' }),
+        item.evidence ? dsEl('div', { class: 'ds-ask-evidence', text: item.evidence }) : null,
+        dsEl('div', { class: 'ds-ask-actions' }, [
+          uiButton({ label: item.primaryLabel || 'Approve', variant: 'accent', size: 'xs', onClick: () => {
+            if (typeof onAction === 'function') onAction(item, 'primary');
+            queue = queue.filter((x) => x !== item);
+            render();
+          } }),
+          uiButton({ label: 'Dismiss', variant: 'quiet', size: 'xs', onClick: () => {
+            if (typeof onDismiss === 'function') onDismiss(item);
+            queue = queue.filter((x) => x !== item);
+            render();
+          } }),
+        ]),
+      );
+      root.append(card);
+    });
+  };
+  render();
+  return root;
+}
+
+/* 8. ToolChipRun */
+export function toolChipRun({ steps = [], diffs = [], className = '' } = {}) {
+  const root = dsEl('div', { class: `ds-tool-run${className ? ` ${className}` : ''}` });
+  const row = dsEl('div', { class: 'ds-tool-chips-row' });
+  const detail = dsEl('div', { class: 'ds-tool-detail-panel', hidden: true });
+  let openIdx = -1;
+  const allChips = [
+    ...steps.map((s) => ({ kind: 'tool', label: s.tool || s.label || 'tool', meta: s.target || '', detail: s.detail || s.output || '', add: s.add, del: s.del })),
+    ...diffs.map((d) => ({ kind: 'diff', label: d.path || d.file || 'file', meta: '', detail: d.patch || '', add: d.add, del: d.del })),
+  ];
+  allChips.forEach((chip, i) => {
+    const btn = dsEl('button', { type: 'button', class: 'ds-tool-chip-btn', 'aria-expanded': 'false' }, [
+      dsGlyph(chip.kind === 'diff' ? 'file-text' : 'terminal', 12),
+      dsEl('span', { text: chip.meta ? `${chip.label} ${chip.meta}` : chip.label }),
+      typeof chip.add === 'number' ? dsEl('span', { class: 'ds-diff-add', text: `+${chip.add}` }) : null,
+      typeof chip.del === 'number' ? dsEl('span', { class: 'ds-diff-del', text: `−${chip.del}` }) : null,
+    ]);
+    btn.addEventListener('click', () => {
+      const nextOpen = openIdx === i ? -1 : i;
+      openIdx = nextOpen;
+      if (row.children) {
+        Array.from(row.children).forEach((el, ci) => el.setAttribute('aria-expanded', String(ci === openIdx)));
+      }
+      if (openIdx === -1) {
+        detail.hidden = true;
+      } else {
+        detail.textContent = chip.detail || `${chip.label}${chip.meta ? ` · ${chip.meta}` : ''}`;
+        detail.hidden = false;
+      }
+    });
+    row.append(btn);
+  });
+  root.append(row, detail);
+  return root;
+}
+
+/* 9. TaskRows */
+export function taskRows({ rows = [], variant = 'capsules', onSelect = null, className = '' } = {}) {
+  const root = dsEl('ul', { class: `ds-task-rows${className ? ` ${className}` : ''}`, 'data-variant': variant, role: 'list' });
+  rows.forEach((r) => {
+    const tone = r.state === 'failed' ? 'danger' : r.state === 'done' ? 'success' : r.state === 'waiting' ? 'warning' : 'accent';
+    const item = dsEl('button', { type: 'button', class: 'ds-task-item' }, [
+      progressRing({ value: r.progress ?? (r.state === 'done' ? 100 : 40), indeterminate: r.state === 'running' && r.progress === undefined, tone, size: 18, label: r.title || 'Task' }),
+      dsEl('span', { class: 'ds-task-item-title', text: r.title || 'Untitled task' }),
+      r.meta ? dsEl('span', { class: 'ds-task-item-meta', text: r.meta }) : null,
+      statusPill(r.state || 'running', { tone, live: r.state === 'running', dot: false }),
+    ]);
+    item.addEventListener('click', () => { if (typeof onSelect === 'function') onSelect(r); });
+    root.append(dsEl('li', {}, [item]));
+  });
+  return root;
+}
+
+/* 10. TaskPlanCard */
+export function taskPlanCard({ title = 'Execution plan', steps = [], status = 'proposed', onRun = null, onApproveStep = null, className = '' } = {}) {
+  let folded = false;
+  let planStatus = status;
+  const currentSteps = steps.map((s) => (typeof s === 'string' ? { title: s, state: 'pending' } : { ...s }));
+  const root = dsEl('section', { class: `ds-plan-card${className ? ` ${className}` : ''}`, 'data-status': planStatus, 'data-folded': 'false' });
+  const render = () => {
+    root.setAttribute('data-status', planStatus);
+    root.setAttribute('data-folded', String(folded));
+    const head = dsEl('div', { class: 'ds-plan-head' }, [
+      dsEl('span', { class: 'ds-plan-title', text: title }),
+      dsEl('div', { class: 'ds-row' }, [
+        statusPill(planStatus, { tone: planStatus === 'running' ? 'running' : planStatus === 'paused' ? 'waiting' : planStatus === 'done' ? 'done' : 'neutral', live: planStatus === 'running' }),
+        uiButton({ label: folded ? 'Expand' : 'Fold', variant: 'quiet', size: 'xs', onClick: () => { folded = !folded; render(); } }),
+      ]),
+    ]);
+    const list = dsEl('ol', { class: 'ds-plan-steps' });
+    currentSteps.forEach((step, i) => {
+      const li = dsEl('li', { class: 'ds-plan-step', 'data-state': step.state || 'pending' });
+      const handle = dsGlyph('grip-vertical', 13);
+      handle.setAttribute('class', 'ds-icon ds-plan-step-handle');
+      const input = dsEl('input', { type: 'text', class: 'ds-plan-step-input', 'aria-label': `Step ${i + 1}` });
+      input.value = step.title || '';
+      input.addEventListener('input', () => { step.title = input.value; });
+      li.append(handle, progressRing({ value: step.state === 'done' ? 100 : step.state === 'running' ? 60 : 0, tone: step.state === 'paused' ? 'warning' : step.state === 'done' ? 'success' : 'accent', size: 16 }), input);
+      if (step.state === 'paused' && typeof onApproveStep === 'function') {
+        li.append(uiButton({ label: 'Approve', variant: 'accent', size: 'xs', onClick: () => onApproveStep(step, i) }));
+      }
+      list.append(li);
+    });
+    const foot = dsEl('div', { class: 'ds-plan-foot' }, [
+      dsEl('span', { class: 'ds-muted', text: `${currentSteps.length} steps` }),
+      uiButton({ label: planStatus === 'proposed' ? 'Run plan' : 'Running…', variant: 'primary', size: 'sm', icon: 'play', disabled: planStatus === 'running', onClick: () => {
+        planStatus = 'running';
+        if (currentSteps[0]) currentSteps[0].state = 'running';
+        render();
+        if (typeof onRun === 'function') onRun(currentSteps);
+      } }),
+    ]);
+    root.replaceChildren(head, list, foot);
+  };
+  render();
+  return root;
+}
+
+/* 11. ChatPanel */
+export function chatPanel({ tabs = ['Conversation', 'Traces'], messages = [], placeholder = 'Message agent…', onSend = null, className = '' } = {}) {
+  let active = tabs[0] || 'Conversation';
+  const list = messages.slice();
+  const root = dsEl('section', { class: `ds-chat-panel${className ? ` ${className}` : ''}` });
+  const head = dsEl('div', { class: 'ds-chat-head' }, [segmentedControl({ items: tabs, value: active, onChange: (v) => { active = v; renderBody(); }, label: 'Chat view' })]);
+  const msgBox = dsEl('div', { class: 'ds-chat-messages' });
+  const renderBody = () => {
+    msgBox.replaceChildren();
+    list.forEach((m) => {
+      msgBox.append(dsEl('div', { class: 'ds-chat-msg', 'data-role': m.role || 'agent', text: m.text || '' }));
+    });
+  };
+  renderBody();
+  const input = dsEl('input', { type: 'text', class: 'ds-chat-input', placeholder, 'aria-label': placeholder });
+  const send = () => {
+    const val = input.value.trim();
+    if (!val) return;
+    list.push({ role: 'user', text: val });
+    input.value = '';
+    renderBody();
+    if (typeof onSend === 'function') onSend(val);
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+  const composer = dsEl('div', { class: 'ds-chat-composer' }, [input, uiButton({ label: 'Send', variant: 'primary', size: 'sm', icon: 'send', onClick: send })]);
+  root.append(head, msgBox, composer);
+  return root;
+}
+
+/* 12. PromptBar */
+export function promptBar({
+  variant = 'rounded',
+  placeholder = 'Steer agent, type @ for memory or / for commands…',
+  targets = [],
+  selectedTarget = '',
+  commands = [],
+  onSubmit = null,
+  onVoice = null,
+  onTargetChange = null,
+  disabled = false,
+  className = '',
+} = {}) {
+  const root = dsEl('div', { class: `ds-prompt-bar${className ? ` ${className}` : ''}`, 'data-variant': variant });
+  const input = dsEl(variant === 'pill' ? 'input' : 'textarea', {
+    class: 'ds-prompt-input',
+    placeholder,
+    rows: variant === 'pill' ? null : '2',
+    'aria-label': placeholder,
+  });
+  input.disabled = Boolean(disabled);
+  const submit = () => {
+    const val = input.value.trim();
+    if (!val || disabled) return;
+    if (typeof onSubmit === 'function') onSubmit(val);
+    input.value = '';
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+  });
+  if (variant === 'pill') {
+    root.append(input);
+    if (typeof onVoice === 'function') root.append(uiButton({ icon: 'mic', variant: 'quiet', size: 'xs', ariaLabel: 'Voice steer', onClick: onVoice }));
+    root.append(uiButton({ icon: 'arrow-up', variant: 'primary', size: 'xs', ariaLabel: 'Send prompt', disabled, onClick: submit }));
+    return root;
+  }
+  const tools = dsEl('div', { class: 'ds-prompt-tools' });
+  if (targets.length) {
+    const sel = dsEl('select', { class: 'ds-prompt-target', 'aria-label': 'Target agent' });
+    targets.forEach((t) => {
+      const optVal = typeof t === 'string' ? t : t.value;
+      const opt = dsEl('option', { value: optVal, text: typeof t === 'string' ? t : t.label });
+      if (optVal === selectedTarget) opt.selected = true;
+      sel.append(opt);
+    });
+    sel.addEventListener('change', () => { if (typeof onTargetChange === 'function') onTargetChange(sel.value); });
+    tools.append(sel);
+  }
+  if (commands.length) {
+    const hints = dsEl('div', { class: 'ds-prompt-hints' });
+    commands.slice(0, 3).forEach((c) => hints.append(tokenChip(c, { mono: true })));
+    tools.append(hints);
+  }
+  const actions = dsEl('div', { class: 'ds-row' }, [
+    typeof onVoice === 'function' ? uiButton({ icon: 'mic', label: 'Voice', variant: 'secondary', size: 'xs', onClick: onVoice }) : null,
+    uiButton({ label: 'Send', variant: 'primary', size: 'xs', icon: 'arrow-up', disabled, onClick: submit }),
+  ]);
+  root.append(input, dsEl('div', { class: 'ds-prompt-foot' }, [tools, actions]));
+  return root;
+}
+
+/* 13. RecommendationCard */
+export function recommendationCard({
+  title = 'Recommended action',
+  summary = '',
+  confidence = 0.85,
+  entities = [],
+  metrics = [],
+  primaryLabel = 'Apply',
+  alternatives = [],
+  onAccept = null,
+  onSelectAlternative = null,
+  className = '',
+} = {}) {
+  let showAlts = false;
+  const pct = Math.max(0, Math.min(100, Math.round(confidence * 100)));
+  const root = dsEl('article', { class: `ds-rec-card${className ? ` ${className}` : ''}` });
+  const meterFill = dsEl('span', { class: 'ds-rec-meter-fill' });
+  dsSafeSetStyle(meterFill, 'width', `${pct}%`);
+  const altBox = dsEl('div', { class: 'ds-rec-alts', hidden: true });
+  alternatives.forEach((alt) => {
+    const label = typeof alt === 'string' ? alt : alt.label;
+    altBox.append(uiButton({ label, variant: 'quiet', size: 'xs', onClick: () => { if (typeof onSelectAlternative === 'function') onSelectAlternative(alt); } }));
+  });
+  root.append(
+    dsEl('div', { class: 'ds-rec-head' }, [dsEl('h3', { class: 'ds-rec-title', text: title }), valuePill(`${pct}% confidence`, { tone: 'accent', mono: true })]),
+    summary ? dsEl('p', { class: 'ds-rec-summary', text: summary }) : null,
+    dsEl('div', { class: 'ds-rec-meter' }, [dsEl('span', { class: 'ds-rec-meter-track' }, [meterFill]), dsEl('span', { text: `${pct}%` })]),
+    (entities.length || metrics.length) ? dsEl('div', { class: 'ds-rec-pills' }, [
+      ...entities.map((e) => entityChip({ label: typeof e === 'string' ? e : e.label })),
+      ...metrics.map((m) => valuePill(m, { mono: true })),
+    ]) : null,
+    dsEl('div', { class: 'ds-row' }, [
+      uiButton({ label: primaryLabel, variant: 'accent', size: 'sm', onClick: () => { if (typeof onAccept === 'function') onAccept(); } }),
+      alternatives.length ? uiButton({ label: 'Alternatives', variant: 'secondary', size: 'sm', onClick: () => { showAlts = !showAlts; altBox.hidden = !showAlts; } }) : null,
+    ]),
+    altBox,
+  );
+  return root;
+}
+
+/* 14. ContextCards */
+export function contextCards({ chunks = [], title = 'Retrieved memory', onOpen = null, className = '' } = {}) {
+  const root = dsEl('section', { class: `ds-context-cards${className ? ` ${className}` : ''}` });
+  if (title) root.append(dsEl('h3', { text: title }));
+  const list = dsEl('div', { class: 'ds-context-list' });
+  chunks.forEach((chunk) => {
+    const card = dsEl('button', { type: 'button', class: 'ds-context-chunk' }, [
+      dsEl('div', { class: 'ds-row' }, [
+        tokenChip(chunk.source || chunk.sphere || 'memory', { tone: 'accent', mono: true }),
+        chunk.age ? dsEl('span', { class: 'ds-muted', text: chunk.age }) : null,
+      ]),
+      dsEl('span', { class: 'ds-context-chunk-title', text: chunk.title || 'Memory excerpt' }),
+      dsEl('span', { class: 'ds-context-chunk-excerpt', text: chunk.excerpt || chunk.body || '' }),
+    ]);
+    card.addEventListener('click', () => { if (typeof onOpen === 'function') onOpen(chunk); });
+    list.append(card);
+  });
+  root.append(list);
+  return root;
+}
+
+/* 15. DiffTable */
+export function diffTable({ title = 'Proposed changes', columns = [], rows = [], onAcceptRow = null, onRejectRow = null, onAcceptAll = null, className = '' } = {}) {
+  const root = dsEl('section', { class: `ds-diff-table-wrap${className ? ` ${className}` : ''}` });
+  const tbl = dsEl('table', { class: 'ds-diff-table' });
+  const thead = dsEl('thead', {}, [dsEl('tr', {}, [
+    ...columns.map((c) => dsEl('th', { text: typeof c === 'string' ? c : c.label })),
+    (onAcceptRow || onRejectRow) ? dsEl('th', { text: 'Action' }) : null,
+  ])]);
+  const tbody = dsEl('tbody');
+  rows.forEach((r) => {
+    const tr = dsEl('tr');
+    columns.forEach((c) => {
+      const key = typeof c === 'string' ? c : c.key;
+      const cell = r[key];
+      const td = dsEl('td');
+      if (cell && typeof cell === 'object' && ('old' in cell || 'new' in cell)) {
+        if (cell.old !== undefined) td.append(dsEl('span', { class: 'ds-diff-old', text: String(cell.old) }));
+        if (cell.new !== undefined) td.append(dsEl('span', { class: 'ds-diff-new', text: String(cell.new) }));
+      } else td.textContent = String(cell ?? '');
+      tr.append(td);
+    });
+    if (onAcceptRow || onRejectRow) {
+      tr.append(dsEl('td', {}, [dsEl('div', { class: 'ds-row' }, [
+        typeof onAcceptRow === 'function' ? uiButton({ icon: 'check', variant: 'quiet', size: 'xs', ariaLabel: 'Accept change', onClick: () => onAcceptRow(r) }) : null,
+        typeof onRejectRow === 'function' ? uiButton({ icon: 'x', variant: 'quiet', size: 'xs', ariaLabel: 'Reject change', onClick: () => onRejectRow(r) }) : null,
+      ])]));
+    }
+    tbody.append(tr);
+  });
+  tbl.append(thead, tbody);
+  if (title || onAcceptAll) {
+    root.append(dsEl('div', { class: 'ds-card-bar ds-row' }, [
+      dsEl('strong', { text: title }),
+      typeof onAcceptAll === 'function' ? uiButton({ label: 'Accept all', variant: 'accent', size: 'xs', onClick: onAcceptAll }) : null,
+    ]));
+  }
+  root.append(tbl);
+  return root;
+}
+
+/* 16. RecordsTable */
+export function recordsTable({ columns = [], rows = [], selectable = true, sortable = true, footerSummary = '', onRowSelect = null, onRowClick = null, onSort = null, className = '' } = {}) {
+  const selected = new Set();
+  const root = dsEl('div', { class: `ds-records-shell${className ? ` ${className}` : ''}` });
+  const scroll = dsEl('div', { class: 'ds-records-scroll' });
+  const table = dsEl('table', { class: 'ds-records-table' });
+  const thead = dsEl('thead', {}, [dsEl('tr', {}, [
+    selectable ? dsEl('th', { class: 'ds-records-sticky', text: '#' }) : null,
+    ...columns.map((c) => {
+      const col = typeof c === 'string' ? { key: c, label: c } : c;
+      const th = dsEl('th');
+      if (sortable) {
+        const btn = dsEl('button', { type: 'button', class: 'ds-records-sort-btn' }, [dsEl('span', { text: col.label }), dsGlyph('arrow-down-up', 11)]);
+        btn.addEventListener('click', () => { if (typeof onSort === 'function') onSort(col.key); });
+        th.append(btn);
+      } else th.textContent = col.label;
+      return th;
+    }),
+  ])]);
+  const tbody = dsEl('tbody');
+  rows.forEach((r, idx) => {
+    const id = r.id ?? idx;
+    const tr = dsEl('tr', { 'data-selected': 'false' });
+    if (selectable) {
+      const check = dsEl('input', { type: 'checkbox', class: 'ds-records-check', 'aria-label': `Select row ${idx + 1}` });
+      check.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (check.checked) selected.add(id); else selected.delete(id);
+        tr.setAttribute('data-selected', String(check.checked));
+        if (typeof onRowSelect === 'function') onRowSelect(Array.from(selected));
+      });
+      tr.append(dsEl('td', { class: 'ds-records-sticky' }, [dsEl('span', { class: 'ds-records-rownum', text: String(idx + 1) }), check]));
+    }
+    columns.forEach((c) => {
+      const col = typeof c === 'string' ? { key: c, label: c } : c;
+      const val = r[col.key];
+      const td = dsEl('td');
+      if (val && typeof val === 'object' && val.calculating) {
+        td.append(dsEl('span', { class: 'ds-row' }, [dsEl('span', { class: 'ds-records-pulse', 'aria-hidden': 'true' }), shimmerText(val.label || 'Calculating…')]));
+      } else if (typeof Node !== 'undefined' && val instanceof Node) td.append(val);
+      else td.textContent = String(val ?? '—');
+      tr.append(td);
+    });
+    tr.addEventListener('click', () => { if (typeof onRowClick === 'function') onRowClick(r, idx); });
+    tbody.append(tr);
+  });
+  table.append(thead, tbody);
+  scroll.append(table);
+  root.append(scroll, dsEl('div', { class: 'ds-records-foot' }, [
+    dsEl('span', { text: `${rows.length} record${rows.length === 1 ? '' : 's'}` }),
+    dsEl('span', { text: footerSummary }),
+  ]));
+  return root;
+}
+
+/* 17. FilterTable */
+export function filterTable({ statuses = [], activeStatus = 'all', columns = [], rows = [], onStatusChange = null, onRowClick = null, className = '' } = {}) {
+  let current = activeStatus || 'all';
+  const root = dsEl('div', { class: `ds-filter-table${className ? ` ${className}` : ''}` });
+  const bar = dsEl('div', { class: 'ds-filter-bar', role: 'toolbar', 'aria-label': 'Filter rows' });
+  const tableSlot = dsEl('div', {});
+  const allStatuses = [{ key: 'all', label: 'All' }, ...statuses.map((s) => (typeof s === 'string' ? { key: s, label: s } : s))];
+  const render = () => {
+    bar.replaceChildren(...allStatuses.map((s) => {
+      const btn = dsEl('button', { type: 'button', class: 'ds-filter-chip', 'aria-pressed': String(current === s.key), text: s.label });
+      btn.addEventListener('click', () => {
+        current = s.key;
+        if (typeof onStatusChange === 'function') onStatusChange(current);
+        render();
+      });
+      return btn;
+    }));
+    const filtered = current === 'all' ? rows : rows.filter((r) => String(r.status || '').toLowerCase() === String(current).toLowerCase());
+    tableSlot.replaceChildren(recordsTable({ columns, rows: filtered, selectable: false, onRowClick }));
+  };
+  render();
+  root.append(bar, tableSlot);
+  return root;
+}
+
+/* 18. SidebarNav */
+export function sidebarNav({ brand = null, workspaceSlot = null, groups = [], activeKey = '', collapsed = false, onNavigate = null, onToggleCollapse = null, footerSlot = null, className = '' } = {}) {
+  let isCollapsed = Boolean(collapsed);
+  const root = dsEl('nav', { class: `ds-sidebar-nav${className ? ` ${className}` : ''}`, 'data-collapsed': String(isCollapsed), 'aria-label': 'Primary navigation' });
+  const collapseBtn = uiButton({
+    icon: isCollapsed ? 'panel-left-open' : 'panel-left-close',
+    variant: 'quiet',
+    size: 'xs',
+    ariaLabel: isCollapsed ? 'Expand sidebar' : 'Collapse sidebar',
+    onClick: () => {
+      isCollapsed = !isCollapsed;
+      root.setAttribute('data-collapsed', String(isCollapsed));
+      collapseBtn.setAttribute('aria-label', isCollapsed ? 'Expand sidebar' : 'Collapse sidebar');
+      collapseBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      const glyph = collapseBtn.querySelector?.('.ds-icon');
+      if (glyph) glyph.setAttribute('data-icon', isCollapsed ? 'panel-left-open' : 'panel-left-close');
+      if (typeof onToggleCollapse === 'function') onToggleCollapse(isCollapsed);
+    },
+  });
+  collapseBtn.setAttribute('aria-expanded', String(!isCollapsed));
+  const head = dsEl('div', { class: 'ds-sidebar-nav-head' }, [brand, collapseBtn]);
+  root.append(head);
+  if (workspaceSlot) root.append(workspaceSlot);
+  groups.forEach((g) => {
+    const grp = dsEl('div', { class: 'ds-sidebar-group' });
+    if (g.title) grp.append(dsEl('div', { class: 'ds-sidebar-group-title', text: g.title }));
+    const menu = dsEl('div', { class: 'ds-glide-menu' });
+    (g.items || []).forEach((item) => {
+      const link = dsEl(item.href ? 'a' : 'button', {
+        href: item.href || null,
+        type: item.href ? null : 'button',
+        class: 'ds-glide-row',
+        'data-menu-row': 'true',
+        'data-active': item.key === activeKey ? 'true' : null,
+        'aria-current': item.key === activeKey ? 'page' : null,
+        title: item.label,
+      }, [
+        item.icon ? dsGlyph(item.icon, 16) : null,
+        dsEl('span', { class: 'ds-sidebar-label', text: item.label }),
+        item.meta ? dsEl('span', { class: 'ds-glide-row-meta ds-sidebar-meta', text: item.meta }) : null,
+      ]);
+      link.addEventListener('click', (e) => { if (typeof onNavigate === 'function') onNavigate(item, e); });
+      menu.append(link);
+    });
+    attachGlideHighlight(menu, '[data-menu-row]');
+    grp.append(menu);
+    root.append(grp);
+  });
+  if (footerSlot) root.append(dsEl('div', { class: 'ds-sidebar-nav-foot' }, [footerSlot]));
+  return root;
+}
+
+/* 19. SearchList */
+export function searchList({ items = [], placeholder = 'Search actions, agents, memory…', emptyLabel = 'No matching results.', onSelect = null, onQueryChange = null, className = '' } = {}) {
+  const root = dsEl('div', { class: `ds-search-list${className ? ` ${className}` : ''}` });
+  const input = dsEl('input', { type: 'search', class: 'ds-search-input', placeholder, 'aria-label': placeholder });
+  const clearBtn = uiButton({ icon: 'x', variant: 'quiet', size: 'xs', ariaLabel: 'Clear search', onClick: () => { input.value = ''; render(); input.focus?.(); } });
+  const results = dsEl('div', { class: 'ds-search-results ds-glide-menu', role: 'listbox' });
+  let detachGlide = () => {};
+  const render = () => {
+    detachGlide();
+    const q = String(input.value || '').trim().toLowerCase();
+    clearBtn.hidden = !q;
+    if (typeof onQueryChange === 'function') onQueryChange(q);
+    const hits = q ? items.filter((item) => `${item.label || ''} ${item.meta || ''}`.toLowerCase().includes(q)) : items;
+    results.replaceChildren();
+    if (!hits.length) {
+      results.append(dsEl('div', { class: 'ds-search-empty', text: emptyLabel }));
+      return;
+    }
+    hits.forEach((item) => {
+      const btn = dsEl('button', { type: 'button', class: 'ds-glide-row', 'data-menu-row': 'true', role: 'option' }, [
+        item.icon ? dsGlyph(item.icon, 14) : null,
+        dsEl('span', { text: item.label || '' }),
+        item.meta ? dsEl('span', { class: 'ds-glide-row-meta', text: item.meta }) : null,
+      ]);
+      btn.addEventListener('click', () => { if (typeof onSelect === 'function') onSelect(item); });
+      results.append(btn);
+    });
+    detachGlide = attachGlideHighlight(results, '[data-menu-row]');
+  };
+  input.addEventListener('input', render);
+  root.append(dsEl('div', { class: 'ds-search-head' }, [dsGlyph('search', 14), input, clearBtn]), results);
+  render();
+  return root;
+}
+
+/* 20. WorkflowFlowchart */
+export function workflowFlowchart({ nodes = [], activeNodeId = '', onSelectNode = null, className = '' } = {}) {
+  let active = activeNodeId || (nodes[0]?.id ?? '');
+  const root = dsEl('div', { class: `ds-flowchart${className ? ` ${className}` : ''}` });
+  const canvas = dsEl('div', { class: 'ds-flow-canvas' });
+  const render = () => {
+    canvas.replaceChildren();
+    nodes.forEach((n, i) => {
+      if (i > 0) canvas.append(dsEl('span', { class: 'ds-flow-connector', 'aria-hidden': 'true' }));
+      const interactive = typeof onSelectNode === 'function';
+      const card = dsEl(interactive ? 'button' : 'div', { type: interactive ? 'button' : null, class: 'ds-flow-node', 'data-active': String(n.id === active) }, [
+        dsEl('span', { class: 'ds-flow-node-kind', text: n.kind || 'step' }),
+        dsEl('span', { class: 'ds-flow-node-title', text: n.title || '' }),
+        n.detail ? dsEl('span', { class: 'ds-flow-node-detail', text: n.detail }) : null,
+      ]);
+      if (interactive) {
+        card.addEventListener('click', () => {
+          active = n.id;
+          render();
+          onSelectNode(n);
+        });
+      }
+      canvas.append(card);
+    });
+  };
+  render();
+  root.append(canvas);
+  return root;
+}
+
+/* 21. InsightCards (pure SVG scrubbable charts, zero external libs) */
+export function insightCards({ pages = [], title = 'Insights', className = '' } = {}) {
+  const list = pages.length ? pages : [{ title: 'Activity trend', series: [{ label: 'Events', values: [12, 18, 14, 24, 21, 32, 28] }] }];
+  let pageIdx = 0;
+  const root = dsEl('section', { class: `ds-insight-deck${className ? ` ${className}` : ''}` });
+  const render = () => {
+    const page = list[pageIdx];
+    const head = dsEl('div', { class: 'ds-insight-head' }, [
+      dsEl('div', { class: 'ds-insight-title-row' }, [dsGlyph('activity', 14), dsEl('span', { text: page.title || title }), valuePill(`${pageIdx + 1}/${list.length}`, { mono: true })]),
+      dsEl('div', { class: 'ds-insight-pager' }, [
+        uiButton({ icon: 'chevron-left', variant: 'quiet', size: 'xs', ariaLabel: 'Previous insight', onClick: () => { pageIdx = (pageIdx - 1 + list.length) % list.length; render(); } }),
+        uiButton({ icon: 'chevron-right', variant: 'quiet', size: 'xs', ariaLabel: 'Next insight', onClick: () => { pageIdx = (pageIdx + 1) % list.length; render(); } }),
+      ]),
+    ]);
+    const stage = dsEl('div', { class: 'ds-insight-chart-stage' });
+    const series = page.series || [];
+    const colors = ['var(--ds-accent)', 'var(--ds-activity-engram)', 'var(--ds-activity-tokens)'];
+    const allVals = series.flatMap((s) => s.values || [0]);
+    const maxV = Math.max(1, ...allVals);
+    const W = 400;
+    const H = 120;
+    const svg = dsSvg('svg', { class: 'ds-insight-svg', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    series.forEach((s, si) => {
+      const vals = s.values || [];
+      if (!vals.length) return;
+      const pts = vals.map((v, i) => `${(i / Math.max(1, vals.length - 1)) * W},${H - 12 - (v / maxV) * (H - 24)}`).join(' ');
+      svg.append(dsSvg('polyline', { points: pts, fill: 'none', stroke: colors[si % colors.length], 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+    });
+    const cursor = dsEl('span', { class: 'ds-insight-cursor', hidden: true });
+    const tooltip = dsEl('span', { class: 'ds-insight-tooltip', hidden: true });
+    stage.addEventListener('pointermove', (e) => {
+      if (typeof stage.getBoundingClientRect !== 'function') return;
+      const rect = stage.getBoundingClientRect();
+      const relX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const pct = rect.width ? relX / rect.width : 0;
+      const len = Math.max(1, (series[0]?.values || []).length - 1);
+      const dataIdx = Math.round(pct * len);
+      cursor.hidden = false;
+      tooltip.hidden = false;
+      dsSafeSetStyle(cursor, 'left', `${relX}px`);
+      dsSafeSetStyle(tooltip, 'left', `${Math.min(rect.width - 90, Math.max(8, relX - 30))}px`);
+      tooltip.textContent = series.map((s) => `${s.label}: ${s.values?.[dataIdx] ?? 0}`).join(' · ');
+    });
+    stage.addEventListener('pointerleave', () => { cursor.hidden = true; tooltip.hidden = true; });
+    stage.append(svg, cursor, tooltip);
+    const legend = dsEl('div', { class: 'ds-insight-legend' });
+    series.forEach((s, si) => {
+      const dot = dsEl('span', { class: 'ds-insight-dot' });
+      dsSafeSetStyle(dot, 'background', colors[si % colors.length]);
+      legend.append(dsEl('span', { class: 'ds-insight-legend-item' }, [dot, dsEl('span', { text: s.label || '' })]));
+    });
+    root.replaceChildren(head, stage, legend);
+  };
+  render();
+  return root;
+}
+
+/* 22. CodeBlock */
+export function codeBlock({ filename = 'snippet.ts', code = '', diffLines = null, mode = 'code', showToggle = true, className = '' } = {}) {
+  let activeMode = diffLines && mode === 'diff' ? 'diff' : 'code';
+  const root = dsEl('div', { class: `ds-code-block${className ? ` ${className}` : ''}` });
+  const render = () => {
+    let copyTimer = 0;
+    const copyBtn = uiButton({ label: 'Copy', icon: 'copy', variant: 'quiet', size: 'xs', onClick: () => {
+      const labelSpan = copyBtn.querySelector?.('span:last-child');
+      const setLabel = (t) => { if (labelSpan) labelSpan.textContent = t; else copyBtn.textContent = t; };
+      const raw = activeMode === 'diff' && diffLines ? diffLines.map((l) => `${l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '}${l.text}`).join('\n') : code;
+      if (!navigator?.clipboard?.writeText) { setLabel('Unavailable'); return; }
+      navigator.clipboard.writeText(raw).then(() => {
+        setLabel('Copied');
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => setLabel('Copy'), 1400);
+      }).catch(() => setLabel('Failed'));
+    } });
+    const head = dsEl('div', { class: 'ds-code-head' }, [
+      dsEl('span', { class: 'ds-code-file', text: filename }),
+      dsEl('div', { class: 'ds-row' }, [
+        showToggle && diffLines ? segmentedControl({ items: [{ value: 'code', label: 'Code' }, { value: 'diff', label: 'Diff' }], value: activeMode, onChange: (m) => { activeMode = m; render(); }, label: 'Code mode' }) : null,
+        copyBtn,
+      ]),
+    ]);
+    const body = dsEl('div', { class: 'ds-code-body' });
+    const lines = activeMode === 'diff' && diffLines
+      ? diffLines
+      : String(code || '').split('\n').map((text) => ({ kind: 'ctx', text }));
+    lines.forEach((l, i) => {
+      body.append(dsEl('div', { class: 'ds-code-line', 'data-kind': l.kind || 'ctx' }, [
+        dsEl('span', { class: 'ds-code-ln', text: String(l.line ?? i + 1) }),
+        dsEl('span', { text: l.kind === 'add' ? `+ ${l.text}` : l.kind === 'del' ? `− ${l.text}` : l.text }),
+      ]));
+    });
+    root.replaceChildren(head, body);
+  };
+  render();
+  return root;
+}
+
+/* 23. FineTuneCard */
+export function fineTuneCard({ title = 'Controls', controls = [], onChange = null, onReset = null, className = '' } = {}) {
+  const root = dsEl('section', { class: `ds-finetune${className ? ` ${className}` : ''}` });
+  root.append(dsEl('div', { class: 'ds-finetune-head' }, [
+    dsEl('span', { text: title }),
+    typeof onReset === 'function' ? uiButton({ label: 'Reset', variant: 'quiet', size: 'xs', onClick: onReset }) : null,
+  ]));
+  controls.forEach((c) => {
+    const row = dsEl('div', { class: 'ds-finetune-row' }, [dsEl('span', { class: 'ds-finetune-label', text: c.label || c.key })]);
+    if (c.type === 'switch') {
+      row.append(toggleSwitch({ checked: Boolean(c.value), onChange: (v) => { if (typeof onChange === 'function') onChange(c.key, v); } }));
+    } else if (c.type === 'number') {
+      const inp = dsEl('input', { type: 'number', class: 'ds-finetune-num', 'aria-label': c.label || c.key });
+      inp.value = String(c.value ?? 0);
+      inp.addEventListener('change', () => { if (typeof onChange === 'function') onChange(c.key, Number(inp.value)); });
+      row.append(inp);
+    } else {
+      row.append(valuePill(c.value ?? '', { mono: true }));
+    }
+    root.append(row);
+  });
+  return root;
+}
+
+/* 24. SelectionActions */
+export function selectionActions({ targetContainer = null, actions = [], onAction = null } = {}) {
+  if (!targetContainer || typeof window === 'undefined') return () => {};
+  let bar = null;
+  const dismiss = () => { if (bar) { bar.remove(); bar = null; } };
+  const onKeyDown = (e) => { if (e.key === 'Escape') dismiss(); };
+  const onOutside = (e) => { if (bar && !bar.contains?.(e.target)) dismiss(); };
+  const onScrollOrResize = () => dismiss();
+  const onMouseUp = () => {
+    const sel = window.getSelection?.();
+    const text = sel?.toString?.().trim() || '';
+    if (!text) { dismiss(); return; }
+    const range = sel.rangeCount ? sel.getRangeAt(0) : null;
+    if (!range || !targetContainer.contains?.(range.commonAncestorContainer)) { dismiss(); return; }
+    dismiss();
+    const rect = range.getBoundingClientRect();
+    bar = dsEl('div', { class: 'ds-selection-bar', role: 'toolbar', 'aria-label': 'Selection actions' });
+    actions.forEach((act) => {
+      bar.append(uiButton({ label: act.label, icon: act.icon || '', variant: 'quiet', size: 'xs', onClick: () => {
+        if (typeof onAction === 'function') onAction(act, text);
+        dismiss();
+      } }));
+    });
+    const mountHost = targetContainer.closest?.('dialog') || document.body;
+    mountHost.append(bar);
+    const barRect = bar.getBoundingClientRect?.() || { width: 160, height: 36 };
+    const top = rect.bottom + 8 + barRect.height > window.innerHeight ? Math.max(8, rect.top - barRect.height - 8) : Math.max(8, rect.bottom + 8);
+    const left = Math.max(8, Math.min(window.innerWidth - barRect.width - 8, rect.left));
+    dsSafeSetStyle(bar, 'top', `${top}px`);
+    dsSafeSetStyle(bar, 'left', `${left}px`);
+  };
+  targetContainer.addEventListener?.('mouseup', onMouseUp);
+  document.addEventListener?.('keydown', onKeyDown);
+  document.addEventListener?.('mousedown', onOutside);
+  window.addEventListener?.('scroll', onScrollOrResize, true);
+  window.addEventListener?.('resize', onScrollOrResize);
+  return () => {
+    dismiss();
+    targetContainer.removeEventListener?.('mouseup', onMouseUp);
+    document.removeEventListener?.('keydown', onKeyDown);
+    document.removeEventListener?.('mousedown', onOutside);
+    window.removeEventListener?.('scroll', onScrollOrResize, true);
+    window.removeEventListener?.('resize', onScrollOrResize);
+  };
+}
+
+/* 25. AgentScreenCard */
+export function agentScreenCard({ title = 'Agent screen', subtitle = '', status = 'working', previewLines = [], terminalNode = null, actions = [], onOpen = null, className = '' } = {}) {
+  const tone = status === 'working' ? 'running' : status === 'waiting' ? 'waiting' : status === 'failed' ? 'failed' : 'neutral';
+  const root = dsEl('section', { class: `ds-agent-screen${className ? ` ${className}` : ''}` });
+  const viewport = dsEl('div', { class: 'ds-agent-screen-viewport' });
+  if (terminalNode) viewport.append(terminalNode);
+  else previewLines.forEach((line) => viewport.append(dsEl('div', { text: line })));
+  root.append(
+    dsEl('div', { class: 'ds-agent-screen-bar' }, [
+      dsEl('div', { class: 'ds-row' }, [monogram(title, { tone: 'accent', size: 'sm' }), dsEl('strong', { text: title }), subtitle ? dsEl('span', { class: 'ds-muted', text: subtitle }) : null]),
+      statusPill(status, { tone, live: status === 'working' }),
+    ]),
+    viewport,
+    dsEl('div', { class: 'ds-agent-screen-foot' }, [
+      dsEl('div', { class: 'ds-row' }, actions.map((a) => uiButton({ label: a.label, variant: a.variant || 'secondary', size: 'xs', icon: a.icon || '', onClick: a.onClick }))),
+      typeof onOpen === 'function' ? uiButton({ label: 'Open screen', variant: 'primary', size: 'xs', trailingIcon: 'arrow-up-right', onClick: onOpen }) : null,
+    ]),
+  );
+  return root;
+}
+
+/* 26. AgentMarbleAvatar (deterministic procedural SVG marble, zero WebGL overhead) */
+export function agentMarbleAvatar(name = 'agent', { size = 32, state = 'idle', className = '' } = {}) {
+  let hash = 0;
+  const seed = String(name || 'agent');
+  for (let i = 0; i < seed.length; i++) hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  const palettes = [
+    ['#0f7a53', '#77d9ad', '#e3f5ed'],
+    ['#1d4ed8', '#93c5fd', '#dbeafe'],
+    ['#b45309', '#fcd34d', '#fef3c7'],
+    ['#6d28d9', '#c4b5fd', '#ede9fe'],
+    ['#0f766e', '#5eead4', '#ccfbf1'],
+  ];
+  const [c1, c2, c3] = palettes[Math.abs(hash) % palettes.length];
+  const s = Math.max(20, Number(size) || 32);
+  const cx1 = 30 + (Math.abs(hash >> 2) % 35);
+  const cy1 = 28 + (Math.abs(hash >> 5) % 35);
+  const cx2 = 68 - (Math.abs(hash >> 7) % 30);
+  const cy2 = 66 - (Math.abs(hash >> 9) % 30);
+  const wrap = dsEl('span', {
+    class: `ds-marble-avatar${className ? ` ${className}` : ''}`,
+    'data-state': state,
+    role: 'img',
+    'aria-label': `${seed} avatar`,
+  });
+  dsSafeSetStyle(wrap, 'width', `${s}px`);
+  dsSafeSetStyle(wrap, 'height', `${s}px`);
+  wrap.append(dsSvg('svg', { viewBox: '0 0 100 100', 'aria-hidden': 'true' }, [
+    dsSvg('rect', { width: '100', height: '100', fill: c1 }),
+    dsSvg('circle', { cx: cx1, cy: cy1, r: '42', fill: c2, opacity: '0.78' }),
+    dsSvg('circle', { cx: cx2, cy: cy2, r: '34', fill: c3, opacity: '0.52' }),
+    dsSvg('circle', { cx: '32', cy: '26', r: '14', fill: '#ffffff', opacity: '0.35' }),
+  ]));
+  return wrap;
+}
+
+/* 27. CredentialSetupCard (non-secret format check & CLI handoff; never stores raw provider keys) */
+export function credentialSetupCard({ title = 'Verify provider setup', description = 'Check a non-secret token prefix format before finishing setup in your local CLI.', fields = [], onDetect = null, onConnect = null, className = '' } = {}) {
+  const ready = new Set();
+  const root = dsEl('section', { class: `ds-cred-setup${className ? ` ${className}` : ''}` });
+  const input = dsEl('input', { type: 'text', class: 'ds-cred-input', autocomplete: 'off', spellcheck: 'false', placeholder: 'Enter non-secret prefix to check (e.g. sk-…)', 'aria-label': 'Token prefix format check' });
+  const statusLine = dsEl('span', { class: 'ds-muted', text: 'Configure real secrets in your local CLI or environment.' });
+  const listEl = dsEl('div', { class: 'ds-cred-rows' });
+  const renderRows = () => {
+    listEl.replaceChildren();
+    fields.forEach((f) => {
+      const matched = ready.has(f.key);
+      listEl.append(dsEl('div', { class: 'ds-cred-row' }, [
+        dsEl('span', { text: f.label || f.key }),
+        statusPill(matched ? 'Format matched' : 'Not configured', { tone: matched ? 'success' : 'neutral' }),
+      ]));
+    });
+  };
+  input.addEventListener('input', () => {
+    const raw = String(input.value || '').trim();
+    if (!raw) return;
+    let match = fields.find((f) => f.prefix && raw.startsWith(f.prefix));
+    if (!match && typeof onDetect === 'function') match = onDetect(raw);
+    if (match) {
+      ready.add(match.key);
+      statusLine.textContent = `Format matches ${match.label || match.key} (not stored in browser).`;
+      input.value = '';
+      renderRows();
+    } else {
+      statusLine.textContent = 'Prefix not recognized yet';
+    }
+  });
+  renderRows();
+  root.append(
+    dsEl('h3', { text: title }),
+    dsEl('p', { class: 'ds-muted', text: description }),
+    input,
+    statusLine,
+    listEl,
+    uiButton({ label: 'Copy CLI setup', variant: 'primary', size: 'sm', onClick: () => { if (typeof onConnect === 'function') onConnect(Array.from(ready)); } }),
+  );
+  return root;
+}
+
+/* 28. AutomationSentence */
+export function automationSentence({
+  tokens = [],
+  suggestions = [],
+  enabled = false,
+  onChange = null,
+  onToggleEnabled = null,
+  className = '',
+} = {}) {
+  let isLive = Boolean(enabled);
+  const currentTokens = tokens.map((t) => ({ ...t }));
+  const root = dsEl('section', { class: `ds-auto-sentence${className ? ` ${className}` : ''}` });
+  const render = () => {
+    const line = dsEl('div', { class: 'ds-auto-line' });
+    currentTokens.forEach((tok, idx) => {
+      if (tok.prefix) line.append(dsEl('span', { text: tok.prefix }));
+      const chip = dsEl('button', { type: 'button', class: 'ds-auto-token', 'data-kind': tok.kind || 'scope', text: tok.label });
+      chip.addEventListener('click', () => {
+        const pool = tok.options || [];
+        if (!pool.length) return;
+        const nextIdx = (pool.indexOf(tok.label) + 1) % pool.length;
+        tok.label = pool[nextIdx];
+        if (typeof onChange === 'function') onChange(currentTokens.slice(), idx, tok);
+        render();
+      });
+      line.append(chip);
+      if (tok.suffix) line.append(dsEl('span', { text: tok.suffix }));
+    });
+    const suggRow = dsEl('div', { class: 'ds-auto-suggestions' });
+    suggestions.forEach((s) => {
+      suggRow.append(uiButton({ label: s.label || s, variant: 'quiet', size: 'xs', onClick: () => {
+        currentTokens.push({ kind: s.kind || 'filter', label: s.label || s });
+        if (typeof onChange === 'function') onChange(currentTokens.slice(), currentTokens.length - 1, s);
+        render();
+      } }));
+    });
+    const foot = dsEl('div', { class: 'ds-auto-foot' }, [
+      statusPill(isLive ? 'Rule active' : 'Draft rule', { tone: isLive ? 'success' : 'neutral', live: isLive }),
+      isLive
+        ? toggleSwitch({ checked: true, label: 'Enabled', onChange: (val) => { isLive = val; if (typeof onToggleEnabled === 'function') onToggleEnabled(val); render(); } })
+        : uiButton({ label: 'Turn on', variant: 'accent', size: 'sm', onClick: () => { isLive = true; if (typeof onToggleEnabled === 'function') onToggleEnabled(true); render(); } }),
+    ]);
+    root.replaceChildren(...[line, suggestions.length ? suggRow : null, foot].filter(Boolean));
+  };
+  render();
+  return root;
+}

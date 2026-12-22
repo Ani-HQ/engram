@@ -33,7 +33,13 @@ export function onboardingGuide({ data, agentId = "", mcp, checking, error, poli
     const choice = h("select", { id: "setup-agent", "data-setup-focus": "agent", onchange: event => onChoose(event.target.value) },
       h("option", { value: "" }, "Choose your agent"), onboardingAgents.map(agent => h("option", { value: agent.id }, agent.label)));
     choice.value = agentId;
+    const macCallout = h("div", { class: "setup-mac-callout" },
+      h("div", { class: "setup-mac-callout-copy" },
+        h("strong", {}, "Using a Mac? Download the Edith Menu Bar app"),
+        h("p", { class: "ds-hint" }, "Auto-discover local agents in one click with Keychain credentials, live quotas, and remote approvals. Cloud/web agents (ChatGPT, Claude, Muse, Grok) and Linux terminals can use the picker below.")),
+      h("a", { class: "button primary small", href: "/download/macos" }, icon("download", { size: 14 }), "Download for Mac (.dmg)"));
     const content = h("div", { class: "setup-agent-content ds-stack" },
+      macCallout,
       h("p", { class: "ds-hint" }, "Choose the agent you want to connect. Each agent has its own setup instructions."),
       h("label", { class: "field", for: "setup-agent" }, "Agent", choice));
     if (!connection) {

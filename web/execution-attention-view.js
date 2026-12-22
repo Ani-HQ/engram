@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { evidenceList, identityMark, liveSignal, loadingState, mobileSheet, observeLoadingMotion, slidingIndicator, voiceSteerControl } from './design-system.js';
+import { attachGlideHighlight, evidenceList, identityMark, liveSignal, mobileSheet, observeLoadingMotion, pixelLoader, shimmerText, slidingIndicator, statusPill, voiceSteerControl } from './design-system.js';
 import { icon } from './icons.js';
 import { agentVisual, visualIcon } from './tooling.js';
 import { renderMarkdown } from './markdown.js';
@@ -218,7 +218,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     coverage.textContent = data ? `${Number.isFinite(paired) ? `${paired} paired ${paired === 1 ? 'session' : 'sessions'}. ` : ''}Pair a supported local session below to answer prompts here. Unpaired agents still ask in their own window.${data.moreReported || data.moreRequests ? ' Showing a limited set of received requests. Open Jobs or the native sessions for additional work.' : ''}` : '';
     listMessage.replaceChildren();
     if (listError) listMessage.append(workNotice(data ? `Could not refresh. Showing the last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
-    if (!data && !listError) listMessage.append(loadingState({ label: 'Loading attention requests…', lines: 3 }));
+    if (!data && !listError) listMessage.append(pixelLoader({ variant: 'drive', label: 'Loading attention requests…' }));
     if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try another filter or clear the current selection.' : state.status === 'history' ? 'Decided, cancelled and ended requests remain here with their history.' : 'Prompts from paired sessions appear here. Other sessions may still be waiting in their own window.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
     keyedWorkRows(list, filtered, requestCard, cache);
     refreshWorkTimes(list, clock());
@@ -236,7 +236,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       },
     },
       h('div', { class: 'ds-focus-content' },
-        h('div', { class: 'ds-focus-meta' }, workState(attentionKinds[item.kind] || 'Needs attention', { glyph: item.kind === 'permission' ? 'key-round' : item.kind === 'question' ? 'message-square' : 'circle-alert' }), item.project && h('span', {}, item.project)),
+        h('div', { class: 'ds-focus-meta' }, statusPill(attentionKinds[item.kind] || 'Needs attention', { tone: item.kind === 'permission' ? 'warning' : item.kind === 'question' ? 'accent' : 'neutral', live: item.status === 'pending' && item.source === 'native', dot: true }), item.project && h('span', {}, item.project)),
         h('h3', { class: 'ds-focus-title' }, item.title || 'Request details unavailable'),
         item.summary && (item.kind === 'question'
           ? markdownBlock(item.summary, 'ds-focus-description work-board-markdown work-board-markdown--compact')
@@ -285,10 +285,11 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
           buttons.append(btn);
         }
         if (isInteractiveQuestion) {
-          const customBtn = button('Send custom answer', () => decide('approve', reviewedId, reviewedDigest, 'custom'), { class: 'small', 'data-work-focus': `custom-answer-${scopeFocus}` });
+          const customBtn = button('Send custom answer', () => decide('approve', reviewedId, reviewedDigest, 'custom'), { class: 'small work-board-native-option', 'data-work-focus': `custom-answer-${scopeFocus}` });
           optionButtons.push({ btn: customBtn, opt: { id: 'custom', label: 'Send custom answer' } });
           buttons.append(customBtn);
         }
+        attachGlideHighlight(buttons, '.work-board-native-option');
       } else if (canRespond) {
         deny = button('Deny', () => decide('deny', reviewedId, reviewedDigest), { class: 'small', 'data-work-focus': `deny-request-${scopeFocus}` });
         approve = button('Approve once', () => decide('approve', reviewedId, reviewedDigest), { class: 'primary small', 'data-work-focus': `approve-request-${scopeFocus}` });
@@ -302,7 +303,15 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     }
     const { element, note, deny, approve, optionButtons, check, steerInput, steerVoice, rememberInput } = decisionControls;
     const updateText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
-    updateText(note, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason);
+    if (decisionBusy) {
+      if (note && note.dataset?.busy !== 'true') {
+        if (note.dataset) note.dataset.busy = 'true';
+        note.replaceChildren(shimmerText('Sending your decision for this exact operation.', { active: true }));
+      }
+    } else {
+      if (note?.dataset) delete note.dataset.busy;
+      updateText(note, availability.reason);
+    }
     if (canRespond) {
       const disabled = String(decisionBusy || !availability.available);
       for (const control of [deny, approve, steerInput, rememberInput, ...(optionButtons || []).map(x => x.btn)].filter(Boolean)) control.setAttribute('aria-disabled', disabled);
@@ -317,7 +326,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     if (!current() || !selectedId) { detail.hidden = true; layout.dataset.detailOpen = 'false'; return; }
     detail.hidden = false; layout.dataset.detailOpen = 'true';
     const close = button('Back to requests', () => closeDetail(), { class: 'small text', 'data-work-focus': 'close-request' });
-    if (!detailData) { preserveWorkFocus(detail, () => detail.replaceChildren(h('div', { class: 'ds-heading-label' }, close), detailError ? workNotice(detailError, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : loadingState({ label: 'Loading request details…', lines: 3 }))); return; }
+    if (!detailData) { preserveWorkFocus(detail, () => detail.replaceChildren(h('div', { class: 'ds-heading-label' }, close), detailError ? workNotice(detailError, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : pixelLoader({ variant: 'orbit', label: 'Loading request details…' }))); return; }
     const pendingDecision = decisionStates.get(selectedId);
     decisionBusy = pendingDecision?.state === 'sending'; uncertain = pendingDecision?.state === 'uncertain';
     const item = pendingDecision?.state === 'confirmed' && detailData.request.status === 'pending' ? { ...detailData.request, status: pendingDecision.status || 'decision_queued', decision: pendingDecision.choice, canDecide: false } : detailData.request;

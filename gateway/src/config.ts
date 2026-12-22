@@ -91,6 +91,20 @@ if (databaseSecurity.workerUrlTemplate && !databaseSecurity.workerUrlTemplate.in
 }
 if (databaseSecurity.workerUrlTemplate) templateUrl(databaseSecurity.workerUrlTemplate);
 
+export const DEFAULT_MACOS_DMG_URL = "https://github.com/Ani-HQ/engram/releases/download/v0.1.0/Engram-macOS-arm64.dmg";
+
+export function resolveMacosDownloadUrl(raw = process.env.EDITH_MACOS_DMG_URL): string {
+  const candidate = (raw ?? "").trim();
+  if (!candidate) return DEFAULT_MACOS_DMG_URL;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return DEFAULT_MACOS_DMG_URL;
+    return parsed.href;
+  } catch {
+    return DEFAULT_MACOS_DMG_URL;
+  }
+}
+
 export const config = {
   // A self-hosted install never contacts a billing service or requires a licence.
   deploymentMode,
@@ -100,6 +114,7 @@ export const config = {
   gbrainBin: process.env.GBRAIN_BIN ?? `${process.env.HOME}/.bun/bin/gbrain`,
   gbrainHomesDir: process.env.GBRAIN_HOMES_DIR ?? "/gbrain-homes",
   publicUrl: (process.env.ENGRAM_PUBLIC_URL ?? "").replace(/\/$/, ""),
+  macosDownloadUrl: resolveMacosDownloadUrl(),
   billing: {
     secretKey: secretValue(process.env.STRIPE_SECRET_KEY),
     webhookSecret: secretValue(process.env.STRIPE_WEBHOOK_SECRET),

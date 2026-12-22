@@ -7,11 +7,15 @@
 .setup-guide :is(h2,h3,p,summary), .setup-steps li { overflow-wrap: anywhere; }
 .setup-guide { max-width: 880px; }
 .setup-steps li { min-width: 0; }
-.setup-unavailable { margin: 0; padding: var(--ds-space-3) var(--ds-space-5); border-top: 1px solid var(--ds-hairline); }
-.setup-prompt-text { padding: var(--ds-space-4); color: var(--ds-ink); background: #0c0e0d; border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-control); font-family: var(--ds-font-mono); font-size: var(--ds-text-sm); line-height: 1.7; white-space: pre-wrap; }
+.setup-unavailable { margin: 0; padding: var(--ds-space-3) var(--ds-space-5); border-top: 1px solid var(--ds-line-soft); }
+.setup-prompt-text { padding: var(--ds-space-4); color: var(--ds-ink); background: var(--ds-surface-sunken); border: 0; border-radius: var(--ds-radius-control); box-shadow: var(--ds-shadow-inset-field); font-family: var(--ds-font-mono); font-size: var(--ds-text-sm); line-height: 1.7; white-space: pre-wrap; }
 .setup-stage, .setup-agent-content { min-width: 0; }
 .setup-stage { max-width: 76ch; }
 .setup-agent-content > .field { max-width: 420px; margin: 0; }
+.setup-mac-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); padding: var(--ds-space-4); border-radius: var(--ds-radius-card); background: color-mix(in srgb, var(--ds-accent) 6%, var(--ds-surface)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-accent) 28%, var(--ds-line)); }
+.setup-mac-callout-copy { display: grid; gap: 4px; flex: 1 1 240px; min-width: 0; }
+.setup-mac-callout-copy > strong { font-size: var(--ds-text-sm); font-weight: 600; color: var(--ds-ink); }
+.setup-mac-callout-copy > p { margin: 0; font-size: var(--ds-text-xs); line-height: 1.5; }
 .setup-stage :is(p,pre), .setup-workspace-name p { margin: 0; }
 .setup-actions { align-items: stretch; }
 .setup-actions > :is(button,a) { margin: 0; }
@@ -31,7 +35,7 @@
 .setup-name-fields { display: flex; align-items: flex-end; gap: var(--ds-space-3); }
 .setup-name-fields > .field { flex: 1; min-width: 0; margin: 0; }
 .setup-name-fields > button { align-self: flex-end; flex-shrink: 0; }
-.setup-name-fields input { min-height: 44px; }
+.setup-name-fields input { min-height: 44px; background: var(--ds-surface-field); box-shadow: var(--ds-shadow-inset-field); border-radius: var(--ds-radius-control); }
 .setup-workspace-name #setup-name-feedback:empty { display: none; }
 .connection-secret { width: 100%; min-width: 0; font: var(--ds-text-sm) var(--ds-font-mono); }
 .connection-secret-row { display: flex; align-items: center; gap: 8px; margin: 14px 0; }
@@ -66,7 +70,7 @@
 .signup-auth .auth-sent-title:focus, .signup-auth #auth-sent-title:focus { outline: none; }
 .auth-sent-actions { align-items: center; flex-wrap: wrap; gap: var(--ds-space-3); }
 .auth-sent-actions > .auth-resend { min-width: 132px; justify-content: center; font-variant-numeric: tabular-nums; }
-.signup-auth .signup-promise { display: flex; align-items: flex-start; gap: var(--ds-space-2); margin: 0; padding: var(--ds-space-3); color: var(--ds-muted); background: var(--ds-surface-raised); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); font-size: var(--ds-text-sm); line-height: 1.55; }
+.signup-auth .signup-promise { display: flex; align-items: flex-start; gap: var(--ds-space-2); margin: 0; padding: var(--ds-space-3); color: var(--ds-muted); background: var(--ds-surface-inset); border: 0; border-radius: var(--ds-radius-card); box-shadow: var(--ds-shadow-hairline); font-size: var(--ds-text-sm); line-height: 1.55; }
 .signup-auth .signup-promise > .icon { flex-shrink: 0; margin-top: 3px; color: var(--ds-accent); }
 .signup-auth .auth-switch { justify-content: center; margin: 0; color: var(--ds-muted); font-size: var(--ds-text-sm); }
 .signup-auth .auth-switch button.text { color: var(--ds-ink); font-size: var(--ds-text-sm); text-decoration: none; }
@@ -79,23 +83,23 @@
 
 /* "Connect an agent" dialog (connection-setup-view.js): client tabs in a
    .ds-window, numbered .ds-steps, and the access key as a settings card. */
-.connection-setup .connection-window { box-shadow: none; background: var(--ds-paper); }
-.connection-setup .connection-tabs { padding-inline: var(--ds-space-2); background: var(--ds-surface-raised); scroll-snap-type: x proximity; scroll-padding-inline: var(--ds-space-3); scrollbar-width: thin; scrollbar-color: var(--ds-line-strong) transparent; }
+.connection-setup .connection-window { border: 0; border-radius: var(--ds-radius-window); box-shadow: var(--ds-shadow-card-elevated); background: var(--ds-surface); overflow: hidden; }
+.connection-setup .connection-tabs { padding-inline: var(--ds-space-2); background: var(--ds-surface-inset); border-bottom: 1px solid var(--ds-line-soft); scroll-snap-type: x proximity; scroll-padding-inline: var(--ds-space-3); scrollbar-width: thin; scrollbar-color: var(--ds-line-strong) transparent; }
 .connection-setup .connection-tabs > [role='tab'] { scroll-snap-align: start; }
 .connection-setup .connection-tabs > [role='tab']:disabled { opacity: .6; }
 .connection-setup .ds-window-panel > .ds-steps { min-width: 0; }
 .connection-setup .ds-steps .ds-command { margin-top: var(--ds-space-1); }
 .connection-setup .ds-steps .connection-setup-endpoint { gap: var(--ds-space-3); margin-top: var(--ds-space-1); }
-.connection-setup .ds-steps .connection-setup-disclosure > summary, .setup-secondary > summary { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; color: var(--ds-muted); border-radius: var(--ds-radius-control); font-size: var(--ds-text-sm); cursor: pointer; }
+.connection-setup .ds-steps .connection-setup-disclosure > summary, .setup-secondary > summary { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; color: var(--ds-muted); border-radius: var(--ds-radius-control); font-size: var(--ds-text-sm); cursor: pointer; transition: color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
 @media (hover: hover) { .connection-setup .ds-steps .connection-setup-disclosure > summary:hover, .setup-secondary > summary:hover { color: var(--ds-ink); background: var(--ds-hover-bg); } }
 .connection-setup .ds-steps .connection-setup-disclosure > pre { margin-top: var(--ds-space-3); }
-.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; border-radius: var(--ds-radius-control); cursor: pointer; }
+.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; border-radius: var(--ds-radius-control); cursor: pointer; transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
 @media (hover: hover) { .connection-setup .connection-key > summary:hover { background: var(--ds-hover-bg); } }
 .connection-setup .connection-key > summary > .icon { color: var(--ds-accent); }
 .connection-setup .connection-create-form { display: block; margin: 0; }
 .connection-setup .connection-create-form .ds-settings-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .connection-setup .connection-create-form button > .icon { margin-right: var(--ds-space-2); }
-.connection-setup-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); padding-top: var(--ds-space-4); border-top: 1px solid var(--ds-hairline); }
+.connection-setup-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); padding-top: var(--ds-space-4); border-top: 1px solid var(--ds-line-soft); }
 .connection-setup-foot > button > .icon { margin-right: var(--ds-space-2); }
 @media (max-width: 600px) {
   .connection-setup .connection-create-form .ds-settings-row { grid-template-columns: minmax(0, 1fr); }

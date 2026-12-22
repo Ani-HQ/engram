@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { emptyState, loadingState, pill, showToast, staggerIn } from "./design-system.js";
+import { emptyState, pixelLoader, showToast, staggerIn, statusPill } from "./design-system.js";
 import { icon } from "./icons.js";
 
 // Approvals: teammates' agents ask for something from your personal memory.
@@ -58,7 +58,7 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
   function render() {
     if (!live()) return;
     refresh.disabled = request > 0 && !data && !error;
-    if (!data && !error) { body.replaceChildren(loadingState({ label: "Loading requests…", lines: 3 })); return; }
+    if (!data && !error) { body.replaceChildren(pixelLoader({ variant: "drive", label: "Loading requests…" })); return; }
     if (!data) { body.replaceChildren(h("div", { class: "notice", role: "alert" }, error, button("Try again", () => load(), { class: "text small" }))); return; }
     const pending = data.pending || [], grants = data.grants || [], history = data.history || [];
     const list = h("div", { class: "approvals-list" }, pending.map(pendingCard));
@@ -77,11 +77,12 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
 
   function pendingCard(item) {
     const reviewing = open?.id === item.id;
+    const remaining = timeLeft(item.expiresAt, now());
     return h("article", { class: "approvals-card", "data-open": String(reviewing), "aria-labelledby": `${prefix}-${item.id}` },
       h("header", { class: "approvals-card-head" },
         h("div", {},
           h("h3", { id: `${prefix}-${item.id}` }, `${item.requester} asked`),
-          h("p", { class: "approvals-meta" }, `From their agent in ${item.team.name} · `, h("time", { datetime: item.expiresAt }, timeLeft(item.expiresAt, now())))),
+          h("p", { class: "approvals-meta" }, `From their agent in ${item.team.name} · `, statusPill(remaining, { tone: remaining === "Lapsed" ? "neutral" : "warning", live: remaining !== "Lapsed", dot: true }))),
         !reviewing && h("div", { class: "ds-row" },
           button("Decline", () => decline(item), { class: "text small", disabled: busy.has(item.id) }),
           button([icon("eye", { size: 14 }), "Review excerpts"], () => review(item), { class: "primary small", disabled: busy.has(item.id) }))),
@@ -91,7 +92,7 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
 
   function reviewPanel(item) {
     const state = open;
-    if (state.loading) return h("div", { class: "approvals-review", "aria-busy": "true" }, loadingState({ label: "Finding excerpts in your memory…", lines: 3, compact: true }));
+    if (state.loading) return h("div", { class: "approvals-review", "aria-busy": "true" }, pixelLoader({ variant: "orbit", label: "Finding excerpts in your memory…" }));
     if (state.error) return h("div", { class: "approvals-review" }, notice(state.error, "danger", true), h("div", { class: "ds-row" }, button("Close", () => { open = null; render(); }, { class: "text small" }), button("Try again", () => review(item), { class: "small" })));
     const candidates = state.candidates;
     if (!candidates.length) return h("div", { class: "approvals-review" },
@@ -168,7 +169,7 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
           button("Stop", () => { confirmStop = rule.id; render(); element.querySelector(`[aria-label="Confirm stop: ${CSS.escape(label)}"]`)?.focus(); }, { class: "text small", disabled: working, "aria-label": `Stop: ${label}` }));
     return h("li", { class: "approvals-row approvals-rule" },
       h("div", {}, h("strong", {}, rule.targetName || "A team"), h("p", { class: "approvals-meta" }, `${rule.summary || "Matching memories"} · ${state.line}`)),
-      pill(state.label, { tone: state.tone }),
+      statusPill(state.label, { tone: state.label === "On" ? "success" : state.tone, live: state.label === "On", dot: true }),
       actions);
   }
 
@@ -189,7 +190,7 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
   function historyRow(item) {
     return h("li", { class: "approvals-row" },
       h("div", {}, h("span", {}, item.question), h("p", { class: "approvals-meta" }, `${item.requester} · ${item.team.name} · ${day(item.decidedAt || item.createdAt)}`)),
-      pill(outcomeLabel(item), { tone: item.status === "answered" ? "accent" : "neutral" }));
+      statusPill(outcomeLabel(item), { tone: item.status === "answered" ? "success" : item.status === "declined" ? "danger" : "neutral", dot: true }));
   }
 
   async function review(item) {

@@ -1,6 +1,6 @@
 import { h } from "./profile.js";
 import { icon } from "./icons.js";
-import { conflictChoiceCard, loadingState, observeLoadingMotion, pill, showToast, slidingIndicator, taskRecord } from "./design-system.js";
+import { conflictChoiceCard, observeLoadingMotion, pill, pixelLoader, showToast, slidingIndicator, statusPill, taskRecord } from "./design-system.js";
 import { workButton as button, workEmpty, workNotice, workSection, workSelect, updateOptions, preserveWorkFocus } from "./work-board-dom.js";
 import { workAgo, workTime } from "./work-board-model.js";
 
@@ -228,10 +228,10 @@ export function workboardView({
         h("h3", { class: "ds-focus-title" }, c.title),
         h("p", { class: "ds-focus-description" }, nextVal),
         h("div", { class: "ds-focus-meta" },
-          pill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : "accent" }),
+          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts > 0 ? "warning" : "accent", live: c.status === "open" && conflicts > 0, dot: true }),
           pill(c.sphere || "work", { tone: c.sphere === "personal" ? "warning" : "neutral" }),
           c.project && pill(c.project, { tone: "neutral" }),
-          conflicts > 0 && pill(`${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}`, { tone: "warning" }),
+          conflicts > 0 && statusPill(`${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}`, { tone: "warning", live: true, dot: true }),
           ...signals.slice(0, 3).map(sig => pill(sig, { tone: "success" }))),
         h("p", { class: "ds-focus-meta", title: workTime(c.updatedAt) },
           `${facetKeys.length} ${facetKeys.length === 1 ? "contribution" : "contributions"} · Updated ${workAgo(c.updatedAt)}`),
@@ -255,7 +255,7 @@ export function workboardView({
       }));
     }
     if (loading && !canvases.length && !error) {
-      messages.append(loadingState({ label: "Loading workboard…", lines: 3 }));
+      messages.append(pixelLoader({ variant: "drive", label: "Loading workboard…" }));
     } else if (!visible.length && !error) {
       messages.append(workEmpty(
         hasFilter ? "No matching canvases" : "No shared canvases yet",
@@ -282,7 +282,7 @@ export function workboardView({
     if (!c) {
       detail.replaceChildren(
         h("div", { class: "ds-heading-label" }, back),
-        detailError ? workNotice(detailError, { tone: "danger", action: button("Try again", () => loadCanvas(selectedId), { class: "small" }) }) : loadingState({ label: "Loading canvas…", lines: 3 }),
+        detailError ? workNotice(detailError, { tone: "danger", action: button("Try again", () => loadCanvas(selectedId), { class: "small" }) }) : pixelLoader({ variant: "orbit", label: "Loading canvas…" }),
       );
       return;
     }
@@ -477,7 +477,7 @@ export function workboardView({
         h("div", { class: "ds-heading-label" }, back, h("span", { class: "field-hint" }, [c.project || "Shared canvas", c.promotedFromOrg ? "Promoted from personal workspace" : null].filter(Boolean).join(" · "))),
         h("h2", { tabindex: "-1", "data-work-heading": "" }, c.title),
         h("div", { class: "ds-focus-meta" },
-          pill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : "accent" }),
+          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts.length > 0 ? "warning" : "accent", live: c.status === "open" && conflicts.length > 0, dot: true }),
           pill(c.sphere || "work", { tone: "neutral" }),
           ...signals.map(sig => pill(sig, { tone: "success" })))),
       detailError && workNotice(detailError, { tone: "danger", action: button("Try again", () => loadCanvas(c.id), { class: "small" }) }),

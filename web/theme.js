@@ -59,10 +59,25 @@
   function apply(pref, notify) {
     currentPref = VALID[pref] ? pref : "system";
     currentResolved = resolve(currentPref);
+    var switching = Boolean(notify);
+    if (switching && root.classList) {
+      root.classList.add("theme-switching");
+    }
     root.dataset.theme = currentResolved;
     root.dataset.themePreference = currentPref;
     updateMeta(currentResolved);
     syncButtons(currentResolved, currentPref);
+    if (switching && root.classList) {
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(function () {
+          window.requestAnimationFrame(function () {
+            root.classList.remove("theme-switching");
+          });
+        });
+      } else {
+        root.classList.remove("theme-switching");
+      }
+    }
     if (notify) {
       for (var i = 0; i < listeners.length; i++) {
         try { listeners[i](currentResolved, currentPref); } catch (_) {}

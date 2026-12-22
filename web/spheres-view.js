@@ -1,6 +1,6 @@
 import { h } from "./profile.js";
 import { icon } from "./icons.js";
-import { loadingState, observeLoadingMotion, pill, policyTogglePreview, showToast } from "./design-system.js";
+import { loadingState, observeLoadingMotion, pill, policyTogglePreview, showToast, workflowFlowchart } from "./design-system.js";
 import { workButton as button, workEmpty, workNotice, workIdentity } from "./work-board-dom.js";
 
 const RULE_EXAMPLES = [
@@ -107,9 +107,32 @@ export function spheresView({
       disabled: !isOwner || compiling || confirming,
     }, compiling ? "Compiling…" : "Preview rule");
 
-    const previewSlot = h("div", { class: "ds-settings-row-full" });
+    const previewSlot = h("div", { class: "ds-settings-row-full ds-stack" });
     if (compileDraft) {
-      previewSlot.append(policyTogglePreview({
+      const toggles = compileDraft.toggles || {};
+      const ir = compileDraft.ir || {};
+      const effectRaw = toggles.effect || ir.effect || "deny";
+      const actionTitle = effectRaw === "allow" ? "Allow" : effectRaw === "require_approval" ? "Require approval" : "Block";
+      const ops = [toggles.read !== false ? "Read" : null, toggles.write ? "Write" : null].filter(Boolean);
+      const triggerDetail = ops.length ? ops.join(" & ") : "Read";
+      const sphereList = Array.isArray(toggles.spheres) && toggles.spheres.length ? toggles.spheres
+        : Array.isArray(ir.spheres) && ir.spheres.length ? ir.spheres : ["personal"];
+      const topicList = Array.isArray(toggles.topicPatterns) && toggles.topicPatterns.length ? toggles.topicPatterns : [];
+      const conditionDetail = topicList.length
+        ? `${sphereList.join(", ")} · ${topicList.join(", ")}`
+        : sphereList.join(", ");
+      const subjectList = Array.isArray(toggles.subjects) && toggles.subjects.length ? toggles.subjects : ["all"];
+      const actionDetail = `${actionTitle} for ${subjectList.join(", ")}`;
+      previewSlot.append(
+        workflowFlowchart({
+          activeNodeId: "action",
+          nodes: [
+            { id: "trigger", kind: "Trigger", title: "Memory access", detail: triggerDetail },
+            { id: "condition", kind: "Condition", title: "Compartment & topic", detail: conditionDetail },
+            { id: "action", kind: "Action", title: actionTitle, detail: actionDetail },
+          ],
+        }),
+        policyTogglePreview({
         toggles: compileDraft.toggles,
         backTranslation: compileDraft.backTranslation,
         spheres: sphereNames(),

@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { barList, columnChart, dataTable, emptyState, loadingState, observeLoadingMotion } from "./design-system.js";
+import { barList, columnChart, dataTable, emptyState, loadingState, observeLoadingMotion, statusPill } from "./design-system.js";
 import { icon } from "./icons.js";
 
 // Operator-only site analytics: traffic, sources, the sign-up funnel and the
@@ -10,7 +10,7 @@ const CTA_LABELS = { "ask-invite": "Ask for an invite", "redeem-invite": "Redeem
 const number = value => new Intl.NumberFormat().format(Number(value) || 0);
 const dayLabel = iso => new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${iso}T00:00:00Z`));
 const when = iso => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(iso)) + " UTC";
-const yesNo = value => h("span", { class: value ? "analytics-yes" : "analytics-no" }, icon(value ? "circle-check" : "circle-dashed", { size: 14 }), value ? "Yes" : "Not yet");
+const yesNo = value => statusPill(value ? "Yes" : "Not yet", { tone: value ? "success" : "neutral", className: value ? "analytics-yes" : "analytics-no" });
 
 function metric(label, value, note) {
   return h("div", { class: "ds-metric" }, h("span", { class: "ds-metric-label" }, label), h("span", { class: "ds-metric-value" }, number(value)), note && h("span", { class: "ds-metric-note" }, note));

@@ -1,8 +1,8 @@
 import { h } from './profile.js';
-import { evidenceList, taskRecord, loadingState, observeLoadingMotion, slidingIndicator } from './design-system.js';
+import { evidenceList, taskRecord, observeLoadingMotion, pixelLoader, slidingIndicator, statusPill } from './design-system.js';
 import { continuePrompt } from './handoffs-view.js';
 import { attentionStatus, filterJobs, groupJobs, jobState, stableWorkOrder, workFreshness, workTime } from './work-board-model.js';
-import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workState, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, productName, refreshWorkTimes } from './work-board-dom.js';
+import { workButton as button, workNotice, workEmpty, workSection, workIdentity, workSelect, updateOptions, preserveWorkFocus, keyedWorkRows, productName, refreshWorkTimes } from './work-board-dom.js';
 
 let sequence = 0;
 
@@ -51,7 +51,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     const filtered = filterJobs(rows, state), grouped = groupJobs(filtered), hasFilters = Boolean(state.query || state.project || state.agent);
     count.textContent = data ? `${filtered.length} ${filtered.length === 1 ? 'job' : 'jobs'}${data.more ? ' loaded' : ''}${hasFilters ? filtered.length === 1 ? ' matches your filters' : ' match your filters' : ''}` : '';
     if (error) messages.append(workNotice(data ? `Could not refresh. Showing the last received jobs. ${error}` : error, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
-    if (!data && !error) messages.append(loadingState({ label: 'Loading jobs…', lines: 3 }));
+    if (!data && !error) messages.append(pixelLoader({ variant: 'drive', label: 'Loading jobs…' }));
     if (data && !filtered.length) messages.append(workEmpty(hasFilters ? 'No matching jobs' : state.status === 'attention' ? 'No jobs with received attention requests' : state.status === 'finished' ? 'No finished jobs received' : 'No open jobs received', hasFilters ? 'Try other words or clear your filters.' : 'Saved tasks and explicitly linked work appear here. Reporting coverage may vary between agents.', hasFilters ? button('Clear filters', clearFilters, { class: 'small' }) : h('a', { class: 'ds-button small', href: '#activity' }, 'View activity'), 'layers'));
     const wanted = new Set(grouped.map(group => group.project));
     for (const [name, group] of groups) if (!wanted.has(name)) { group.node.remove(); groups.delete(name); }
@@ -76,7 +76,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
       h('div', { class: 'ds-focus-content' },
         h('h3', { class: 'ds-focus-title' }, item.title),
         (item.currentStep || item.objective) && h('p', { class: 'ds-focus-description' }, item.currentStep || item.objective),
-        h('div', { class: 'ds-focus-meta' }, workState(jobState(item), { glyph: item.state === 'completed' ? 'circle-check' : 'circle-dot' }), item.attentionCount > 0 && workState(`${item.attentionCount} ${item.attentionCount === 1 ? 'request needs' : 'requests need'} attention`, { glyph: 'bell' })),
+        h('div', { class: 'ds-focus-meta' }, statusPill(jobState(item), { tone: item.state === 'completed' ? 'success' : item.attentionCount > 0 ? 'warning' : 'accent', live: (item.contributors || []).some(person => isContributorLive(item, person)), dot: true }), item.attentionCount > 0 && statusPill(`${item.attentionCount} ${item.attentionCount === 1 ? 'request needs' : 'requests need'} attention`, { tone: 'warning', live: true, dot: true })),
         h('div', { class: 'ds-focus-meta' }, (item.contributors || []).map(person => workIdentity(person, { compact: true, presence: isContributorLive(item, person) ? 'working' : '' }))),
         h('p', { class: 'ds-focus-meta', title: workTime(item.lastSignalAt), 'data-work-freshness': item.lastSignalAt || '' }, workFreshness(item.lastSignalAt, now())),
         h('div', { class: 'work-board-actions' }, item.attentionRequestId ? requestLink({ id: item.attentionRequestId, kind: 'permission' }) : null, button('View job', () => openJob(item.id), { class: 'small', 'data-work-focus': `job-${item.id}` }))));
@@ -96,7 +96,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     if (!current() || !selectedId) { detail.hidden = true; layout.dataset.detailOpen = 'false'; return; }
     detail.hidden = false; layout.dataset.detailOpen = 'true';
     const close = button('Back to jobs', () => closeDetail(), { class: 'small text', 'data-work-focus': 'close-job' });
-    if (!detailData) { preserveWorkFocus(detail, () => detail.replaceChildren(h('div', { class: 'ds-heading-label' }, close), detailError ? workNotice(detailError, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : loadingState({ label: 'Loading job details…', lines: 3 }))); return; }
+    if (!detailData) { preserveWorkFocus(detail, () => detail.replaceChildren(h('div', { class: 'ds-heading-label' }, close), detailError ? workNotice(detailError, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : pixelLoader({ variant: 'orbit', label: 'Loading job details…' }))); return; }
     const job = detailData.job, requests = detailData.requests || [], pending = requests.filter(item => item.status === 'pending'), awaiting = requests.filter(item => ['decision_queued', 'decision_returned'].includes(item.status));
     const signature = JSON.stringify({ detailData, detailError, detailBusy, tab, copyFeedback, freshness: [job.lastSignalAt, ...(job.contributors || []).map(person => person.lastSignalAt)].map(value => workFreshness(value, now())) });
     if (signature === renderedDetail) return;
@@ -104,7 +104,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     const content = tab === 'overview' ? overviewContent() : tab === 'activity' ? activityContent() : contextContent();
     preserveWorkFocus(detail, () => detail.replaceChildren(...[
       h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, h('span', { class: 'field-hint' }, job.project || 'General')), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
-        h('div', { class: 'ds-focus-meta' }, workState(jobState(job), { glyph: job.state === 'completed' ? 'circle-check' : 'circle-dot' }), h('span', { title: workTime(job.lastSignalAt) }, workFreshness(job.lastSignalAt, now())))),
+        h('div', { class: 'ds-focus-meta' }, statusPill(jobState(job), { tone: job.state === 'completed' ? 'success' : pending.length > 0 ? 'warning' : 'accent', live: (job.contributors || []).some(person => isContributorLive(job, person)), dot: true }), h('span', { title: workTime(job.lastSignalAt) }, workFreshness(job.lastSignalAt, now())))),
       detailError ? workNotice(`Could not refresh this job. Showing the last received context. ${detailError}`, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : null,
       pending.length ? workNotice(`${pending.length} ${pending.length === 1 ? 'request needs' : 'requests need'} attention. Other contributors may still be working.`, { tone: 'warning', action: requestLink(pending[0]) }) : null,
       awaiting.length ? workNotice(`${awaiting.length} ${awaiting.length === 1 ? 'decision is' : 'decisions are'} waiting for native confirmation.`, { action: requestLink(awaiting[0]) }) : null,

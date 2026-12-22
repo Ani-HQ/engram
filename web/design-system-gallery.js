@@ -1,4 +1,8 @@
-import { resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard } from './design-system.js';
+import {
+  resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard,
+  uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill,
+  glideMenu, pixelLoader, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence,
+} from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
 import { agentVisual, toolVisual, visualIcon } from './tooling.js';
@@ -866,4 +870,286 @@ if (rcPairGallery) {
     onCopyCode: () => {},
     onRefresh: () => {},
   }));
+}
+
+// ── Beautiful UI Repurposed Atoms & Primitives Gallery ──────────────────────
+const panelCard = (title, content) => {
+  const card = document.createElement('article');
+  card.className = 'ds-panel';
+  const head = document.createElement('div');
+  head.className = 'ds-panel-header';
+  const h = document.createElement('h3');
+  h.textContent = title;
+  head.append(h);
+  const body = document.createElement('div');
+  body.className = 'ds-panel-body ds-stack';
+  if (Array.isArray(content)) body.append(...content);
+  else body.append(content);
+  card.append(head, body);
+  return card;
+};
+
+const rowWrap = (...nodes) => {
+  const row = document.createElement('div');
+  row.className = 'ds-row';
+  row.append(...nodes);
+  return row;
+};
+
+const buiButtons = document.getElementById('bui-atoms-buttons');
+if (buiButtons) {
+  buiButtons.append(
+    rowWrap(
+      uiButton({ label: 'Primary', variant: 'primary', size: 'sm' }),
+      uiButton({ label: 'Accent', variant: 'accent', size: 'sm', icon: 'check' }),
+      uiButton({ label: 'Secondary', variant: 'secondary', size: 'sm' }),
+      uiButton({ label: 'Ghost', variant: 'ghost', size: 'sm' }),
+      uiButton({ label: 'Quiet', variant: 'quiet', size: 'sm' }),
+      uiButton({ label: 'Danger', variant: 'danger', size: 'sm' }),
+    ),
+    rowWrap(
+      tokenChip('personal/*'),
+      tokenChip('read:memory', { tone: 'accent' }),
+      tokenChip('guardrail', { tone: 'warning' }),
+      entityChip({ label: 'Claude Code', subtitle: 'Warp', tone: 'accent' }),
+      toolLogo('codex', { size: 22, label: 'Codex' }),
+      monogram('G', { tone: 'info' }),
+      valuePill('98.4%', { tone: 'success' }),
+    ),
+    rowWrap(
+      statusPill('Running', { tone: 'running', live: true }),
+      statusPill('Waiting', { tone: 'waiting', live: true }),
+      statusPill('Approved', { tone: 'approved' }),
+      statusPill('Expired', { tone: 'expired' }),
+      statusPill('Failed', { tone: 'failed' }),
+      statusPill('In progress', { tone: 'progress', electric: true }),
+    ),
+  );
+}
+
+const buiStates = document.getElementById('bui-atoms-states');
+if (buiStates) {
+  buiStates.append(
+    rowWrap(
+      progressRing({ value: 72, max: 100, size: 28, center: '72', label: 'Quota remaining' }),
+      progressRing({ indeterminate: true, size: 24, label: 'Loading session' }),
+      shimmerText('Indexing workspace memory…', { active: true }),
+    ),
+    segmentedControl({ items: ['All', 'Live', 'Needs input'], value: 'Live', label: 'Example filter' }),
+    toggleSwitch({ checked: true, label: 'Require approval for shell commands' }),
+    streamText({ text: 'Memory synced across Claude Code, Codex, and Antigravity (example).', streaming: false }),
+    textRow({ label: 'Relay latency', value: '38 ms', mono: true }),
+    textRow({ label: 'Observed source', value: 'Local session log', muted: true }),
+  );
+}
+
+const buiLiveGrid = document.getElementById('bui-primitives-live-grid');
+if (buiLiveGrid) {
+  buiLiveGrid.append(
+    panelCard('Pixel loader & rolling counter', [
+      pixelLoader({ variant: 'drive', label: 'Connecting session…', elapsedMs: 4200 }),
+      pixelLoader({ variant: 'dots', label: 'Checking policies…', elapsedMs: 1800 }),
+      pixelLoader({ variant: 'orbit', label: 'Watching stream…', elapsedMs: 12400 }),
+      rowWrap(document.createTextNode('Step '), rollingDigits('03'), document.createTextNode(' / 05')),
+    ]),
+    panelCard('Thinking trace & tool chips', [
+      thinkingTrace({
+        variant: 'coding',
+        title: 'Ran 3 tools (example)',
+        expanded: true,
+        diffStats: { add: 42, del: 9 },
+        steps: [
+          { primary: 'Read', secondary: 'web/design-system.css', mono: true },
+          { primary: 'Edit', secondary: 'web/theme.js', mono: true, add: 15, del: 0 },
+          { primary: 'Run', secondary: 'bun test web/design-system.test.ts', mono: true },
+        ],
+      }),
+      toolChipRun({
+        steps: [{ tool: 'search', target: 'hover-states', detail: '0 hover underlines found.' }],
+        diffs: [{ path: 'web/design-system.js', add: 120, del: 0, patch: '+ export function approvalCard(...) {}' }],
+      }),
+    ]),
+    panelCard('Streaming answer & citations', streamingAnswer({
+      text: 'All 12 atoms and 28 primitives are built with local Lucide icons and Edith tokens (example).',
+      sources: [{ label: 'docs/DESIGN-SYSTEM.md' }, { label: 'web/design-system.css' }],
+      actions: [{ label: 'Copy', icon: 'copy' }],
+      followUps: ['Open #inbox', 'Run browser QA'],
+    })),
+    panelCard('Human-in-the-loop approval card', approvalCard({
+      agentLabel: 'Claude Code',
+      workspaceLabel: 'engram',
+      questions: [
+        { q: 'Allow running database migration locally?', type: 'radio', options: ['Allow once', 'Always allow for this workspace', 'Deny'] },
+        { q: 'Include seed data?', type: 'check', options: ['Demo agents', 'Sample policies'] },
+      ],
+    })),
+    panelCard('Lapsed / expired approval recovery', [
+      approvalLapsedCard({ state: 'expired', title: 'Shell approval expired', agentLabel: 'Codex', elapsedLabel: '4m ago', detail: 'The session paused safely before running the command.' }),
+      approvalLapsedCard({ state: 'approved', title: 'File write approved', agentLabel: 'Antigravity', elapsedLabel: 'Just now', detail: 'Recorded in workspace audit log.' }),
+    ]),
+    panelCard('Proactive agent ask stack', agentAskStack({
+      items: [
+        { agent: 'Claude Code', project: 'engram', kind: 'Decision', prompt: 'Should the new theme flip freeze transitions for one frame?', evidence: 'Zero flash on dark ↔ light toggle' },
+        { agent: 'Codex', project: 'relay', kind: 'Review', prompt: 'Ready to inspect 2 diff hunks in session mux.', evidence: '+18 −4 lines' },
+      ],
+    })),
+    panelCard('Task rows & live execution plan', [
+      taskRows({
+        variant: 'capsules',
+        rows: [
+          { title: 'Vendor Lucide icons', state: 'done', progress: 100, meta: '0.8s' },
+          { title: 'Audit light & dark contrast', state: 'running', progress: 65, meta: '4.1s' },
+          { title: 'Deploy confirmation', state: 'waiting', progress: 20, meta: 'paused' },
+        ],
+      }),
+      taskPlanCard({
+        title: 'Example rollout plan',
+        steps: [
+          { title: 'Upgrade tokens & shadows', state: 'done' },
+          { title: 'Wire primitives into views', state: 'running' },
+          { title: 'Run Aside visual QA', state: 'paused' },
+        ],
+      }),
+    ]),
+    panelCard('Prompt bar & chat panel', [
+      promptBar({ variant: 'rounded', targets: ['Claude Code', 'Codex', 'Antigravity'], commands: ['@memory', '/approve', '/diff'], onVoice: () => {} }),
+      chatPanel({ messages: [{ role: 'agent', text: 'Ready for your next instruction.' }, { role: 'user', text: 'Show me pending approvals.' }] }),
+    ]),
+  );
+}
+
+const buiDataGrid = document.getElementById('bui-primitives-data-grid');
+if (buiDataGrid) {
+  buiDataGrid.append(
+    panelCard('Recommendation & retrieved memory', [
+      recommendationCard({
+        title: 'Switch Codex to Guarded mode',
+        summary: 'Recent session touched network tools and unreviewed diffs (example).',
+        confidence: 0.91,
+        entities: ['Codex'],
+        metrics: ['23% quota left'],
+        alternatives: ['Keep Manual mode', 'Pause background sync'],
+      }),
+      contextCards({
+        title: 'Retrieved sphere excerpts',
+        chunks: [
+          { source: 'work', title: 'Hover contract', excerpt: 'Never underline buttons or tabs on hover.', age: '2d ago' },
+          { source: 'projects', title: 'CSP contract', excerpt: 'Keep scripts and styles local with zero CDN links.', age: '5h ago' },
+        ],
+      }),
+    ]),
+    panelCard('Diff, records & filter tables', [
+      diffTable({
+        title: 'Proposed policy update',
+        columns: [{ key: 'field', label: 'Field' }, { key: 'change', label: 'Change' }],
+        rows: [
+          { field: 'timeout', change: { old: '30s', new: '120s' } },
+          { field: 'autonomy', change: { old: 'Autopilot', new: 'Guarded' } },
+        ],
+      }),
+      filterTable({
+        statuses: ['running', 'waiting', 'done'],
+        columns: [{ key: 'agent', label: 'Agent' }, { key: 'status', label: 'Status' }],
+        rows: [
+          { agent: 'Claude Code', status: 'running' },
+          { agent: 'Codex', status: 'waiting' },
+          { agent: 'Antigravity', status: 'done' },
+        ],
+      }),
+      recordsTable({
+        columns: [{ key: 'agent', label: 'Agent' }, { key: 'state', label: 'State' }],
+        rows: [
+          { agent: 'Claude Code', state: statusPill('Active', { tone: 'running', live: true }) },
+          { agent: 'Summary index', state: { calculating: true, label: 'Updating…' } },
+        ],
+        footerSummary: 'Example records',
+      }),
+    ]),
+    panelCard('Glide menu, sidebar nav & search list', [
+      glideMenu({
+        items: [
+          { key: 'inbox', label: 'Attention', icon: 'inbox', meta: '3' },
+          { key: 'remote', label: 'Remote Control', icon: 'terminal', meta: '⌘2' },
+          { key: 'spheres', label: 'Memory & Spheres', icon: 'layers', meta: '⌘5' },
+        ],
+        activeKey: 'inbox',
+      }),
+      sidebarNav({
+        brand: monogram('E', { tone: 'accent', size: 'lg' }),
+        groups: [{ title: 'Workspace', items: [{ key: 'inbox', label: 'Attention', icon: 'inbox' }, { key: 'remote', label: 'Remote', icon: 'terminal' }] }],
+        activeKey: 'inbox',
+      }),
+      searchList({
+        items: [
+          { label: 'Jump to Attention', icon: 'inbox', meta: '#inbox' },
+          { label: 'Open Remote Control', icon: 'terminal', meta: '#remote' },
+          { label: 'Edit Scoping Rules', icon: 'shield-check', meta: '#spheres' },
+        ],
+      }),
+    ]),
+    panelCard('Workflow flowchart & insight cards', [
+      workflowFlowchart({
+        nodes: [
+          { id: 't', kind: 'trigger', title: 'Write attempt', detail: 'Agent edits personal/*' },
+          { id: 'c', kind: 'condition', title: 'Shared workspace', detail: 'Matches rule #2' },
+          { id: 'a', kind: 'action', title: 'Require approval', detail: 'Notify phone & macOS' },
+        ],
+      }),
+      insightCards({
+        pages: [
+          { title: 'Session events (example)', series: [{ label: 'Claude', values: [12, 18, 15, 28, 22, 34] }, { label: 'Codex', values: [6, 10, 14, 12, 20, 18] }] },
+          { title: 'Approvals resolved (example)', series: [{ label: 'Approved', values: [4, 7, 6, 9, 11, 14] }] },
+        ],
+      }),
+    ]),
+    panelCard('Code block & fine-tune controls', [
+      codeBlock({
+        filename: 'policy.json',
+        code: '{\n  "action": "require_approval",\n  "sphere": "personal"\n}',
+        diffLines: [
+          { kind: 'ctx', text: '{' },
+          { kind: 'del', text: '  "action": "allow",' },
+          { kind: 'add', text: '  "action": "require_approval",' },
+          { kind: 'ctx', text: '  "sphere": "personal"' },
+          { kind: 'ctx', text: '}' },
+        ],
+      }),
+      fineTuneCard({
+        title: 'Autonomy settings',
+        controls: [
+          { key: 'confirmWrites', label: 'Confirm outside worktree', type: 'switch', value: true },
+          { key: 'timeoutSec', label: 'Gate timeout (s)', type: 'number', value: 60 },
+        ],
+      }),
+    ]),
+    panelCard('Agent screen, marble avatars & setup', [
+      agentScreenCard({
+        title: 'Claude Code',
+        subtitle: 'Warp · example',
+        status: 'working',
+        previewLines: ['$ bun test', '39 pass, 0 fail', 'Ready for review.'],
+      }),
+      rowWrap(
+        agentMarbleAvatar('claude', { size: 32, state: 'working' }),
+        agentMarbleAvatar('codex', { size: 32 }),
+        agentMarbleAvatar('grokbot', { size: 32 }),
+        agentMarbleAvatar('muse', { size: 32 }),
+      ),
+      credentialSetupCard({
+        fields: [
+          { key: 'openai', label: 'OpenAI Key', prefix: 'sk-' },
+          { key: 'anthropic', label: 'Anthropic Key', prefix: 'sk-ant-' },
+        ],
+      }),
+    ]),
+    panelCard('Plain-English scoping sentence', automationSentence({
+      tokens: [
+        { prefix: 'Always', kind: 'block', label: 'block', options: ['block', 'require approval', 'allow'] },
+        { prefix: 'writes in', kind: 'scope', label: 'personal', options: ['personal', 'work', 'clients', 'projects'] },
+        { prefix: 'for', kind: 'agent', label: 'all agents', options: ['all agents', 'Codex', 'Claude Code'] },
+      ],
+      suggestions: [{ label: 'matching acquisitions', kind: 'filter' }, { label: 'unless approved-summary', kind: 'allow' }],
+      enabled: false,
+    })),
+  );
 }

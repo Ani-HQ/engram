@@ -713,3 +713,20 @@ Shared primitives used by the Live Remote Control console (`#remote`) and demons
 Every primitive uses semantic tokens only, zero inline `style` attributes, zero hover underlines, Lucide icons only, and stops motion under `prefers-reduced-motion`. Demo/sample sessions must always be labeled as examples.
 
 
+
+## Beautiful UI Foundation Upgrade, 12 Atoms & 28 Primitives
+
+Repurposed from `beautifului.dev` (MIT license) into Edith's native vanilla-JS/CSS system with zero external runtime dependencies, zero CDN assets, zero inline HTML `style=` attributes, and Edith's emerald/mint Light & Dark palettes.
+
+### Foundation Upgrades (`web/design-system.css`, `web/theme.js`)
+- **Layered neutral surfaces & 3-step ink ramp:** `--ds-surface-inset`, `--ds-surface-field`, `--ds-surface-hover-2`, `--ds-ink-3`, `--ds-line-soft`, `--ds-accent-tint`, `--ds-success-tint`, `--ds-warning-tint`, `--ds-danger-tint`.
+- **Layered shadow stack (Light & Dark):** `--ds-shadow-hairline`, `--ds-shadow-btn`, `--ds-shadow-card-elevated`, `--ds-shadow-raised`, `--ds-shadow-overlay`, `--ds-shadow-inset-field` (using subtle light hairline rings dissolving into dark depth in dark mode).
+- **Radii & strong motion curves:** `--ds-radius-chip` (`6px`), `--ds-radius-control` (`8px`), `--ds-radius-card` (`10px`), `--ds-radius-panel` (`12px`), `--ds-radius-window` (`14px`), `--ds-radius-pill` (`999px`); `--ds-ease-out-strong`, `--ds-ease-in-out-strong`, `--ds-ease-expo`.
+- **Instant theme flip:** `web/theme.js` toggles `.theme-switching` on `document.documentElement` during theme switches to freeze transitions for a single crisp repaint.
+- **Typography & optical utilities:** `font-feature-settings: "cv11", "ss01"`, `text-wrap: balance/pretty`, `text-underline-position: from-font`, `.ds-card-pad`, `.ds-card-bar`, `.ds-card-footer`, `.ds-table-cell`, `.ds-icon-btn`, `.ds-hairline-card`, `.ds-elevated-card`. Tactile button press uses `scale(.96)` with reduced-motion and touch guards.
+
+### 12 Atoms (`/design-system#ui-atoms`)
+`uiButton`, `tokenChip`, `monogram`, `entityChip`, `progressRing`, `segmentedControl`, `shimmerText`, `statusPill`, `streamText`, `toggleSwitch`, `textRow`, `toolLogo`, `valuePill`.
+
+### 28 Primitives (`/design-system#ui-primitives-live`, `/design-system#ui-primitives-data`)
+`glideMenu` (+ `attachGlideHighlight`), `pixelLoader`, `thinkingTrace`, `streamingAnswer`, `approvalCard` (+ `rollingDigits`), `approvalLapsedCard`, `agentAskStack`, `toolChipRun`, `taskRows`, `taskPlanCard`, `chatPanel`, `promptBar`, `recommendationCard`, `contextCards`, `diffTable`, `recordsTable`, `filterTable`, `sidebarNav`, `searchList`, `workflowFlowchart`, `insightCards` (pure SVG, zero chart dependencies), `codeBlock`, `fineTuneCard`, `selectionActions`, `agentScreenCard`, `agentMarbleAvatar` (deterministic SVG), `credentialSetupCard`, `automationSentence`.

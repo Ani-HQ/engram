@@ -374,3 +374,92 @@ describe('liveSignal', () => {
     expect(icon.attrs['data-icon']).toBe('sun');
   });
 });
+
+describe('Beautiful UI atoms and primitives (repurposed for Edith)', () => {
+  const prevDoc = globalThis.document;
+  beforeEach(() => {
+    class RichElement extends Element {
+      prepend(...items: Element[]) { this.children.unshift(...items); }
+      replaceChildren(...items: Element[]) { this.children = items.filter(Boolean); this.text = ''; }
+      remove() {}
+      focus() {}
+      contains() { return false; }
+      closest() { return null; }
+      getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 32, bottom: 32, right: 100 }; }
+    }
+    Object.assign(globalThis, {
+      document: {
+        documentElement: { dataset: {} },
+        createElement: (tag: string) => new RichElement(tag),
+        createElementNS: (_: string, tag: string) => new RichElement(tag),
+        createTextNode: (text: string) => { const n = new RichElement('#text'); n.text = text; return n; },
+        body: new RichElement('body'),
+      },
+    });
+  });
+  afterEach(() => Object.assign(globalThis, { document: prevDoc }));
+
+  test('renders all 12 atoms with safe attributes and zero inline HTML style strings', async () => {
+    const ds = await import('./design-system.js');
+    const nodes = [
+      ds.uiButton({ label: 'Approve', variant: 'accent', size: 'sm', icon: 'check' }),
+      ds.tokenChip('personal/*'),
+      ds.monogram('Claude', { tone: 'accent' }),
+      ds.entityChip({ label: 'Codex', subtitle: 'Warp' }),
+      ds.progressRing({ value: 64, max: 100, center: '64', label: 'Quota' }),
+      ds.segmentedControl({ items: ['All', 'Live', 'Idle'], value: 'Live' }),
+      ds.shimmerText('Syncing memory…', { active: true }),
+      ds.statusPill('Waiting', { tone: 'waiting', live: true }),
+      ds.streamText({ text: 'Ready.', streaming: false }),
+      ds.toggleSwitch({ checked: true, label: 'Auto-approve safe reads' }),
+      ds.textRow({ label: 'Latency', value: '42 ms', mono: true }),
+      ds.toolLogo('claude', { label: 'Claude Code' }),
+      ds.valuePill('98%', { tone: 'success' }),
+    ] as unknown as Element[];
+    for (const node of nodes) {
+      expect(node.attrs.class).toBeTruthy();
+      expect(node.attrs.style).toBeUndefined();
+    }
+  });
+
+  test('renders all 28 primitives with accessible semantics and Edith defaults', async () => {
+    const ds = await import('./design-system.js');
+    const nodes = [
+      ds.glideMenu({ items: [{ key: 'a', label: 'Attention' }, { key: 'b', label: 'Remote' }], activeKey: 'a' }),
+      ds.pixelLoader({ variant: 'orbit', label: 'Checking sessions…', elapsedMs: 3200 }),
+      ds.thinkingTrace({ variant: 'coding', title: 'Ran 3 tools', steps: [{ primary: 'Edit', secondary: 'app.js', mono: true, add: 12, del: 4 }], expanded: true }),
+      ds.streamingAnswer({ text: 'Done.', sources: ['memory/architecture'], followUps: ['Run tests'] }),
+      ds.rollingDigits('12'),
+      ds.approvalCard({ agentLabel: 'Claude Code', workspaceLabel: 'engram', questions: [{ q: 'Allow shell command?', type: 'radio', options: ['Allow once', 'Always allow', 'Deny'] }] }),
+      ds.approvalLapsedCard({ state: 'expired', title: 'Timed out', agentLabel: 'Codex' }),
+      ds.agentAskStack({ items: [{ agent: 'Claude', prompt: 'Should I merge?', evidence: 'CI green' }] }),
+      ds.toolChipRun({ steps: [{ tool: 'read', target: 'web/app.js' }], diffs: [{ path: 'web/design-system.css', add: 10, del: 2 }] }),
+      ds.taskRows({ rows: [{ title: 'Index repo', state: 'running', progress: 45 }] }),
+      ds.taskPlanCard({ title: 'Release plan', steps: ['Run tests', 'Build bundle', 'Verify UI'] }),
+      ds.chatPanel({ messages: [{ role: 'agent', text: 'Ready to steer.' }] }),
+      ds.promptBar({ variant: 'rounded', targets: ['Claude Code', 'Codex'], commands: ['@memory', '/approve'] }),
+      ds.recommendationCard({ title: 'Pause background sync', confidence: 0.9, entities: ['Codex'], metrics: ['23% left'], alternatives: ['Keep running'] }),
+      ds.contextCards({ chunks: [{ source: 'work', title: 'API Contract', excerpt: 'Keep backward compatibility.' }] }),
+      ds.diffTable({ columns: [{ key: 'k', label: 'Key' }, { key: 'v', label: 'Value' }], rows: [{ k: 'timeout', v: { old: '5s', new: '15s' } }] }),
+      ds.recordsTable({ columns: [{ key: 'agent', label: 'Agent' }], rows: [{ agent: 'Claude Code' }] }),
+      ds.filterTable({ statuses: ['running', 'done'], columns: [{ key: 'title', label: 'Task' }, { key: 'status', label: 'Status' }], rows: [{ title: 'Build', status: 'running' }, { title: 'Test', status: 'done' }] }),
+      ds.sidebarNav({ groups: [{ title: 'Workspace', items: [{ key: 'inbox', label: 'Attention', icon: 'inbox' }] }], activeKey: 'inbox' }),
+      ds.searchList({ items: [{ label: 'Remote Control', meta: '#remote' }] }),
+      ds.workflowFlowchart({ nodes: [{ id: 't', kind: 'trigger', title: 'Write attempt' }, { id: 'a', kind: 'action', title: 'Require approval' }] }),
+      ds.insightCards({ pages: [{ title: 'Sessions', series: [{ label: 'Active', values: [2, 5, 4, 8] }] }] }),
+      ds.codeBlock({ filename: 'policy.json', code: '{"allow": true}', diffLines: [{ kind: 'add', text: '"allow": true' }] }),
+      ds.fineTuneCard({ title: 'Autonomy', controls: [{ key: 'confirm', label: 'Require approval', type: 'switch', value: true }, { key: 'ttl', label: 'Timeout (s)', type: 'number', value: 60 }] }),
+      ds.agentScreenCard({ title: 'Claude Code', subtitle: 'Warp', status: 'working', previewLines: ['$ bun test'] }),
+      ds.agentMarbleAvatar('grokbot', { size: 32, state: 'working' }),
+      ds.credentialSetupCard({ fields: [{ key: 'openai', label: 'OpenAI', prefix: 'sk-' }] }),
+      ds.automationSentence({ tokens: [{ prefix: 'Block', kind: 'block', label: 'write', options: ['write', 'read'] }, { prefix: 'in', kind: 'scope', label: 'personal', options: ['personal', 'work'] }] }),
+    ] as unknown as Element[];
+    for (const node of nodes) {
+      expect(node.attrs.class).toBeTruthy();
+      expect(node.attrs.style).toBeUndefined();
+    }
+    const marble = ds.agentMarbleAvatar('grokbot') as unknown as Element;
+    expect(marble.attrs.role).toBe('img');
+    expect(all(marble).some(el => el.tag === 'svg')).toBe(true);
+  });
+});

@@ -71,7 +71,7 @@ export function connectionInventory(data, { actions, onInspect, list = "current"
   };
   // Each group is a bordered panel: mono header with a count, hairline rows.
   const panel = (title, items, tone = "") => h("section", { class: "ds-panel-list connection-panel", "data-tone": tone || null, "aria-label": title },
-    h("div", { class: "ds-panel-head connection-section-title" }, h("h3", {}, title), h("span", { class: "connection-count" }, count(items.length))),
+    h("div", { class: "ds-panel-head connection-section-title" }, h("h3", {}, title), h("span", { class: "ds-value-pill connection-count", "data-tone": tone === "danger" ? "danger" : "neutral", "data-mono": "true" }, count(items.length))),
     staggerIn(h("div", { class: "connection-rows" }, items.map(row))));
   return h("div", { class: "connection-inventory" },
     list === "archived" ? all.length > 0 && panel("Archived", all) : [

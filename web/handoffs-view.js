@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { evidenceList, loadingState, taskRecord, identityMark, emptyState as dsEmpty } from "./design-system.js";
+import { evidenceList, pixelLoader, taskRecord, identityMark, statusPill, emptyState as dsEmpty } from "./design-system.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 import { icon } from "./icons.js";
 import { relativeTime } from "./activity-view.js";
@@ -67,9 +67,13 @@ export function handoffsView({ api, role, canWrite = true, copyControl, fail = (
 
   function badges(task) {
     const latest = task.latest;
-    const words = [task.status === "closed" ? latest?.trigger === "completed" ? "Completed" : "Closed" : latest?.trigger === "handoff" ? "Handoff" : "Open",
-      task.lineages > 1 && `${task.lineages} lineages`, task.project].filter(Boolean);
-    return h("p", { class: "handoff-badges" }, statusLabel(words.join(" · ")));
+    const isClosed = task.status === "closed";
+    const stateText = isClosed ? latest?.trigger === "completed" ? "Completed" : "Closed" : latest?.trigger === "handoff" ? "Handoff" : "Open";
+    const stateTone = isClosed ? (latest?.trigger === "completed" ? "success" : "neutral") : latest?.trigger === "handoff" ? "warning" : "accent";
+    const meta = [task.lineages > 1 && `${task.lineages} lineages`, task.project].filter(Boolean);
+    return h("div", { class: "handoff-badges ds-row" },
+      statusPill(stateText, { tone: stateTone, live: !isClosed && latest?.trigger === "handoff", dot: true }),
+      meta.length ? statusLabel(meta.join(" · ")) : null);
   }
 
   function card(task) {
@@ -96,7 +100,7 @@ export function handoffsView({ api, role, canWrite = true, copyControl, fail = (
     const open = toggle.getAttribute("aria-expanded") !== "true";
     toggle.setAttribute("aria-expanded", String(open)); detail.hidden = !open;
     if (!open || detail.dataset.loaded === "true") return;
-    detail.replaceChildren(loadingState({ label: "Loading task record…", compact: true }));
+    detail.replaceChildren(pixelLoader({ variant: "orbit", label: "Loading task record…" }));
     try {
       const data = await api.task(task.id);
       if (!current()) return;
@@ -191,7 +195,7 @@ export function handoffsView({ api, role, canWrite = true, copyControl, fail = (
     const request = ++version, from = append ? offset : 0;
     const restore = document.activeElement === refresh;
     loading = true; refresh.disabled = true; loadMore.disabled = true; results.setAttribute("aria-busy", "true");
-    if (!append) results.replaceChildren(loadingState({ label: "Loading saved tasks…", lines: 3 }));
+    if (!append) results.replaceChildren(pixelLoader({ variant: "drive", label: "Loading saved tasks…" }));
     try {
       const result = await api.tasks({ status, q, limit: PAGE, offset: from });
       if (!current() || request !== version) return;

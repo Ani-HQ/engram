@@ -26,6 +26,8 @@ export const ICONS = [
   "flame", "trophy",
   // Mobile voice steer & notifications
   "mic", "mic-off", "square", "send", "smartphone", "bell-ring",
+  // Beautiful UI repurposed primitives (drag handle, collapsible rail, reply, magic actions)
+  "grip-vertical", "panel-left-close", "panel-left-open", "corner-down-right", "wand-sparkles",
 ];
 
 const tagPattern = /<(path|circle|rect|line|polyline|polygon|ellipse)\b([^>]*?)\/?>/g;

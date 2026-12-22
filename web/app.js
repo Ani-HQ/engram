@@ -40,7 +40,7 @@ import { spheresView } from "./spheres-view.js";
 import { agentUsageView } from "./agent-usage-view.js";
 import { remoteControlView } from "./remote-control-view.js";
 import { createRemoteControlClient, clearStoredSigningKey } from "./remote-control-client.js";
-import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle } from "./design-system.js";
+import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, statusPill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle, attachGlideHighlight } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
 import { deviceView } from "./device-view.js";
@@ -51,6 +51,7 @@ import { applyWorkspaceName, createWorkspaceNameEditor, captureSetupFocus, resto
 const root = document.querySelector("#app");
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 const palette = commandPalette([], { placeholder: "Search pages and actions…" });
+let detachRailGlide = null;
 /** ⌘K commands for the current session. Every entry runs an existing app action. */
 function paletteGroups() {
   if (!state.session) return [];
@@ -190,6 +191,8 @@ const setupReader = createOnboardingReader(workspaceId => api.onboarding(workspa
 const dialog = el("dialog", { class: "detail", "aria-labelledby": "detail-title" });
 dialog.addEventListener("click", event => { if (event.target === dialog) closeDetail(); });
 dialog.addEventListener("close", () => {
+  dialog.querySelectorAll?.(".memory-document").forEach(node => node._disposeSelection?.());
+  document.querySelectorAll?.(".ds-selection-bar").forEach(node => node.remove());
   connectionEditor = null;
   clearDetailContents();
   clearTimeout(memoryLoadingTimer);
@@ -272,8 +275,10 @@ async function copy(value) {
   catch { toast("Could not copy. Select and copy the text instead."); return false; }
 }
 function clearDetailContents() {
-  // This dialog is reused. Erase fields before detaching its contents so neither
-  // a hidden input nor its copy/reveal listeners keep a one-time key reachable.
+  // This dialog is reused. Dispose floating selection listeners and erase fields
+  // before detaching contents so no listeners or one-time keys remain reachable.
+  dialog.querySelectorAll?.(".memory-document").forEach(node => node._disposeSelection?.());
+  document.querySelectorAll?.(".ds-selection-bar").forEach(node => node.remove());
   for (const field of dialog.querySelectorAll("input, textarea")) { field.value = ""; field.removeAttribute("value"); }
   dialog.replaceChildren();
 }
@@ -534,7 +539,17 @@ function render() {
   }
   const accessSlot = el("div", { id: "friend-access-slot" }), setupSlot = el("div", { id: "setup-slot" }, setupPanel());
   const pushSlot = globalPushPanel?.promptElement || null;
-  const mainContent = state.view === "sharing" ? [pushSlot, setupSlot, content, accessSlot].filter(Boolean) : [accessSlot, pushSlot, setupSlot, content].filter(Boolean);
+  const macNudgeSlot = macMenuBarNudgeBanner(setupSlot);
+  const mainContent = state.view === "sharing" ? [pushSlot, macNudgeSlot, setupSlot, content, accessSlot].filter(Boolean) : [accessSlot, pushSlot, macNudgeSlot, setupSlot, content].filter(Boolean);
+  const rail = el("nav", { class: "ds-rail app-rail", id: "workspace-navigation", "aria-label": "Main navigation", "data-navigation-open": String(navigationOpen) },
+    workspaceNavigation.map(navigationLink),
+    manageNavigation.length > 0 && el("div", { class: "ds-rail-sep", role: "separator" }),
+    manageNavigation.map(navigationLink),
+    el("div", { class: "ds-rail-bottom" },
+      el("a", { href: "/privacy", title: "Privacy & data" }, icon("shield-check", { size: 18 }), el("span", {}, "Privacy & data")),
+      button([icon("log-out", { size: 18 }), el("span", {}, "Sign out")], signOut, { title: "Sign out" })));
+  detachRailGlide?.();
+  detachRailGlide = attachGlideHighlight(rail, "a");
   root.replaceChildren(
     el("a", { class: "ds-button ds-skip-link", href: "#main", onclick: event => { event.preventDefault(); const main = document.querySelector("#main"); main?.focus(); main?.scrollIntoView(); } }, "Skip to content"),
     ...(state.demo ? [el("div", { class: "demo" }, "Local preview", el("span", {}, "Sample data. No connected accounts are being monitored."))] : []),
@@ -571,13 +586,7 @@ function render() {
             button([icon("log-out", { size: 14 }), "Sign out"], signOut, { role: "menuitem", class: "account-sign-out" }))))),
     el("div", { class: "app-shell", "data-shell": "rail" },
       el("div", { class: "app-rail-backdrop", "aria-hidden": "true", "data-navigation-open": String(navigationOpen), onclick: () => setNavigationOpen(false, true) }),
-      el("nav", { class: "ds-rail app-rail", id: "workspace-navigation", "aria-label": "Main navigation", "data-navigation-open": String(navigationOpen) },
-        workspaceNavigation.map(navigationLink),
-        manageNavigation.length > 0 && el("div", { class: "ds-rail-sep", role: "separator" }),
-        manageNavigation.map(navigationLink),
-        el("div", { class: "ds-rail-bottom" },
-          el("a", { href: "/privacy", title: "Privacy & data" }, icon("shield-check", { size: 18 }), el("span", {}, "Privacy & data")),
-          button([icon("log-out", { size: 18 }), el("span", {}, "Sign out")], signOut, { title: "Sign out" }))),
+      rail,
       el("div", { class: "main-column" },
         el("main", { class: "workspace ds-view-enter", id: "main", tabindex: -1 }, mainContent)),
       el("nav", { class: "ds-tabbar app-tabbar", "aria-label": "Quick navigation" }, mobileQuickTabs.map(tabbarLink), tabbarMore)));
@@ -1284,18 +1293,63 @@ async function decideDevice(action) {
     if (!deviceStale(device, workspaceId, epoch, request)) { device.busy = ""; deviceFocusPending = true; render(); }
   }
 }
+const MAC_NUDGE_KEY = "edith-menubar-nudge-dismissed";
+const isMacClient = () => typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
+const hasActiveLocalAgent = () => {
+  const list = state.connections?.connections;
+  if (!Array.isArray(list)) return false;
+  return list.some(c => !c.archivedAt && c.status === "authorized" && ["claude", "claude-code", "codex", "cursor", "gemini", "gemini-cli", "antigravity", "opencode", "openclaw", "hermesagent", "amp", "devin", "windsurf", "vscode", "github-copilot", "muse-code"].includes(String(c.harness || "").toLowerCase()));
+};
+function macMenuBarNudgeBanner(setupSlotNode) {
+  if (!["inbox", "activity"].includes(state.view)) return null;
+  if (!["owner", "member"].includes(state.session?.role)) return null;
+  if (!isMacClient()) return null;
+  if (setupSlotNode && setupSlotNode.childNodes?.length > 0) return null;
+  if (!state.connections || hasActiveLocalAgent()) return null;
+  try { if (window.localStorage.getItem(MAC_NUDGE_KEY) === "1") return null; } catch {}
+  return el("div", { class: "mac-nudge-slot" }, banner({
+    glyph: icon("sparkles", { size: 16 }),
+    title: "Using a Mac? Get the Edith Menu Bar app.",
+    description: "Auto-discover Claude Code, Codex, Cursor, and local agents in one click with Keychain credentials, live quotas, and remote approvals.",
+    action: el("a", { class: "ds-button primary small", href: "/download/macos" }, icon("download", { size: 14 }), "Download for Mac (.dmg)"),
+    onDismiss: () => {
+      try { window.localStorage.setItem(MAC_NUDGE_KEY, "1"); } catch {}
+      render();
+    },
+  }));
+}
 function connectComputerPanel() {
   const command = installCommand(location.origin);
+  const localReady = hasActiveLocalAgent();
+  const canConnect = ["owner", "member"].includes(state.session?.role);
   return el("section", { class: "connect-computer ds-panel-list", "aria-labelledby": "connect-computer-title" },
-    el("div", { class: "ds-panel-head" }, icon("terminal", { size: 13 }), el("span", {}, "Quick setup")),
+    el("div", { class: "ds-panel-head" }, icon("plug-zap", { size: 13 }), el("span", {}, "Quick setup · 3 ways to connect")),
     el("div", { class: "ds-stack connect-computer-body" },
-      markStack(["claude", "codex", "cursor", "openclaw", "hermesagent", "amp", "devin"].map(brand => identityMark(brandIcon(brand, { size: 16 }), { size: "md" })), { max: 7, label: "Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI" }),
-      el("div", { class: "ds-heading-group" }, el("h2", { id: "connect-computer-title" }, "Connect this computer"),
-        el("p", { class: "ds-hint" }, "Run this in a terminal and approve in your browser. It connects Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI on this computer in one step, desktop apps included.")),
-      el("div", { class: "ds-command" },
-        el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Setup command. Scroll horizontally to read." }, command),
-        copyButton("Copy", command, { "aria-label": "Copy setup command" })),
-      el("p", { class: "ds-hint" }, "Chat apps like Claude, ChatGPT and Grok use their own connector. Choose Connect an agent for those and other clients.")));
+      el("div", { class: "ds-heading-group" },
+        el("h2", { id: "connect-computer-title" }, "Connect this computer"),
+        el("p", { class: "ds-hint" }, "Pick the fastest lane for your setup: Mac Menu Bar app for local agents, Remote MCP for cloud/web agents, or one CLI command for Linux and headless machines.")),
+      el("div", { class: "connect-lanes" },
+        el("article", { class: "connect-lane connect-lane--primary" },
+          el("div", { class: "connect-lane-head" },
+            statusPill(localReady ? "Local agent connected" : "Recommended for Mac", { tone: localReady ? "success" : "accent" }),
+            markStack(["claude", "codex", "cursor", "openclaw"].map(brand => identityMark(brandIcon(brand, { size: 14 }), { size: "sm" })), { max: 4, label: "Claude Code, Codex, Cursor and OpenClaw" })),
+          el("h3", {}, "Mac Menu Bar app"),
+          el("p", { class: "ds-hint" }, "One click discovers Claude Code, Codex, Cursor, Antigravity, and Gemini CLI with Keychain credentials, live quotas, dark HUD notifications, and remote control."),
+          el("div", { class: "connect-lane-actions" },
+            el("a", { class: "ds-button primary small", href: "/download/macos" }, icon("download", { size: 14 }), "Download Edith for Mac (.dmg)"))),
+        el("article", { class: "connect-lane" },
+          el("div", { class: "connect-lane-head" }, statusPill("Remote MCP · OAuth / Key", { tone: "neutral" })),
+          el("h3", {}, "Cloud, web & personal agents"),
+          el("p", { class: "ds-hint" }, "ChatGPT, Claude, Grok, Muse, Instinct, and Grok Bot connect directly over HTTPS MCP using OAuth sign-in or a scoped access key — no CLI required."),
+          el("div", { class: "connect-lane-actions" },
+            canConnect && button("Connect cloud or personal agent", () => beginConnection(), { class: "small" }))),
+        el("article", { class: "connect-lane connect-lane--cli" },
+          el("div", { class: "connect-lane-head" }, statusPill("Linux · Devbox · SSH", { tone: "neutral" })),
+          el("h3", {}, "Terminal CLI"),
+          el("p", { class: "ds-hint" }, "Run this in a terminal and approve in your browser. It connects Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI in one step."),
+          el("div", { class: "ds-command" },
+            el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Setup command. Scroll horizontally to read." }, command),
+            copyButton("Copy", command, { "aria-label": "Copy setup command" }))))));
 }
 
 function connectView() {
