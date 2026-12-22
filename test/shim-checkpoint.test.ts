@@ -166,7 +166,7 @@ describe("checkpoint bridge queue", () => {
       attempted.push(JSON.parse(init.body));
       return await new Promise<Response>((_resolve, reject) => {
         if (init.signal.aborted) reject(init.signal.reason);
-        else init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+        else init.signal.addEventListener("abort", () => setTimeout(() => reject(init.signal.reason), 10), { once: true });
       });
     };
     const start = Date.now();

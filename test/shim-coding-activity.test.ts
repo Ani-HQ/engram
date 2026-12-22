@@ -209,6 +209,8 @@ describe('local coding-operation metadata', () => {
     const changed = contents.replace('"id":"mid"', '"id":"new"');
     expect(changed.length).toBe(contents.length); expect(changed.slice(0, 128)).toBe(contents.slice(0, 128)); expect(changed.slice(-128)).toBe(contents.slice(-128));
     writeFileSync(file, changed);
+    const bumped = new Date(Date.now() + 2000);
+    fs.utimesSync(file, bumped, bumped);
     const rewritten = await coding.backfill({}, request);
     expect(rewritten.newCalls).toBe(1); expect(rewritten.duplicateCalls).toBe(2);
     const replacement = file + '.replacement'; writeFileSync(replacement, claude('rep', 'Write')); fs.renameSync(replacement, file);
