@@ -294,6 +294,82 @@ export class WasmNoiseInitiator {
 if (Symbol.dispose) WasmNoiseInitiator.prototype[Symbol.dispose] = WasmNoiseInitiator.prototype.free;
 
 /**
+ * Bounded multi-chunk terminal snapshot assembler for browser consoles.
+ * Feed each decoded `SnapshotChunk` as JSON; returns `TerminalPatch` JSON once complete.
+ */
+export class WasmSnapshotAssembler {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmSnapshotAssemblerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmsnapshotassembler_free(ptr, 0);
+    }
+    clear() {
+        wasm.wasmsnapshotassembler_clear(this.__wbg_ptr);
+    }
+    /**
+     * @param {string} snapshot_id_str
+     */
+    discard(snapshot_id_str) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const ptr0 = passStringToWasm0(snapshot_id_str, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.wasmsnapshotassembler_discard(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeFromExternrefTable0(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * @param {number | null} [max_concurrent]
+     * @param {number | null} [max_bytes]
+     */
+    constructor(max_concurrent, max_bytes) {
+        const ret = wasm.wasmsnapshotassembler_new(isLikeNone(max_concurrent) ? Number.MAX_SAFE_INTEGER : (max_concurrent) >>> 0, isLikeNone(max_bytes) ? Number.MAX_SAFE_INTEGER : (max_bytes) >>> 0);
+        this.__wbg_ptr = ret;
+        WasmSnapshotAssemblerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {string} chunk_json
+     * @returns {string | undefined}
+     */
+    push_chunk_json(chunk_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const ptr0 = passStringToWasm0(chunk_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.wasmsnapshotassembler_push_chunk_json(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeFromExternrefTable0(r2);
+            }
+            let v2;
+            if (r0 !== 0) {
+                v2 = getStringFromWasm0(r0, r1);
+                wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            }
+            return v2;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+}
+if (Symbol.dispose) WasmSnapshotAssembler.prototype[Symbol.dispose] = WasmSnapshotAssembler.prototype.free;
+
+/**
  * @param {number} mean_neglect_ms
  * @param {number} mean_interaction_ms
  * @returns {string}
@@ -591,6 +667,9 @@ const WasmGateDecisionFinalization = (typeof FinalizationRegistry === 'undefined
 const WasmNoiseInitiatorFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmnoiseinitiator_free(ptr, 1));
+const WasmSnapshotAssemblerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmsnapshotassembler_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__wbindgen_export2();

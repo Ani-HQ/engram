@@ -15,7 +15,7 @@ use crate::{
     OperationSpec, PublicKey, SignatureAlgorithm, SignedGateDecision, StaticSecret, Transport,
     canonical_gate_signing_bytes, compute_fan_out, compute_operation_digest, decode_envelope,
     derive_routing_id, encode_envelope, generate_static_secret, max_frame_for_profile,
-    normalize_p256_signature,
+    normalize_p256_signature, snapshot::{SnapshotAssembler, MAX_SNAPSHOT_PARTS}, types::SnapshotChunk,
 };
 
 fn error(message: impl Display) -> JsValue {
@@ -243,5 +243,48 @@ impl WasmGateDecision {
             }
         }
         serde_json::to_string(&self.decision).map_err(error)
+    }
+}
+
+/// Bounded multi-chunk terminal snapshot assembler for browser consoles.
+/// Feed each decoded `SnapshotChunk` as JSON; returns `TerminalPatch` JSON once complete.
+#[wasm_bindgen]
+pub struct WasmSnapshotAssembler {
+    inner: SnapshotAssembler,
+}
+
+#[wasm_bindgen]
+impl WasmSnapshotAssembler {
+    #[wasm_bindgen(constructor)]
+    pub fn new(max_concurrent: Option<usize>, max_bytes: Option<usize>) -> Self {
+        let concurrent = max_concurrent.unwrap_or(4).clamp(1, 16);
+        let bytes = max_bytes.unwrap_or(2 * 1024 * 1024).clamp(1024, 8 * 1024 * 1024);
+        Self {
+            inner: SnapshotAssembler::new(concurrent, bytes),
+        }
+    }
+
+    pub fn push_chunk_json(&mut self, chunk_json: &str) -> Result<Option<String>, JsValue> {
+        let chunk: SnapshotChunk = parse(chunk_json)?;
+        if chunk.total > MAX_SNAPSHOT_PARTS {
+            return Err(error("snapshot part count exceeds protocol limit"));
+        }
+        match self.inner.push(chunk).map_err(error)? {
+            Some(patch) => Ok(Some(serde_json::to_string(&patch).map_err(error)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn discard(&mut self, snapshot_id_str: &str) -> Result<(), JsValue> {
+        let id = snapshot_id_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| error("invalid snapshot_id"))?;
+        self.inner.discard(id);
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.inner = SnapshotAssembler::new(4, 2 * 1024 * 1024);
     }
 }

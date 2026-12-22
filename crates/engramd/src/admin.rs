@@ -311,6 +311,7 @@ pub fn handle_admin_request(
         ("POST", "/admin/handoffs/drain/force") => handle_drain_force(state, &parsed_body),
         ("POST", "/admin/handoffs/drain/cancel") => handle_drain_cancel(state, &parsed_body),
         ("POST", "/admin/sessions/steer") => handle_session_steer(state, &parsed_body),
+        ("POST", "/admin/sessions/voice-steer") => handle_session_voice_steer(state, &parsed_body),
         ("POST", "/admin/sessions/dismiss") => handle_session_dismiss(state, &parsed_body),
         ("POST", "/admin/focus-agent") => focus_live_agent(state, &parsed_body),
         ("POST", "/admin/preferences/terminal") => handle_set_terminal_preference(state, &parsed_body),
@@ -1766,6 +1767,76 @@ fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {
     }
 }
 
+fn handle_session_voice_steer(state: &HubState, body: &Value) -> (u16, Value) {
+    use base64::Engine;
+    let Some(b64) = body.get("audioBase64").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return (400, json!({ "error": "missing_audio" }));
+    };
+    let ext = body
+        .get("ext")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .unwrap_or_else(|| "wav".to_string());
+    if !matches!(ext.as_str(), "wav" | "webm" | "m4a" | "ogg" | "mp3" | "caf") {
+        return (400, json!({ "error": "unsupported_audio_extension" }));
+    }
+    if b64.len() > (crate::voice::MAX_AUDIO_BYTES / 3 + 2) * 4 {
+        return (413, json!({ "error": "audio_too_large" }));
+    }
+    let Ok(audio) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return (400, json!({ "error": "invalid_base64_audio" }));
+    };
+    if audio.is_empty() || audio.len() > crate::voice::MAX_AUDIO_BYTES {
+        return (400, json!({ "error": "invalid_audio_size" }));
+    }
+    let Some(transcriber) = crate::voice::LocalBinaryTranscriber::detect() else {
+        return (
+            503,
+            json!({
+                "error": "local_whisper_unavailable",
+                "message": "Install whisper-cli or mlx_whisper and set EDITH_WHISPER_MODEL or EDITH_MLX_WHISPER_MODEL for offline voice steering."
+            }),
+        );
+    };
+    let session_id = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local-session");
+    let mut cmd_id = [0u8; 16];
+    cmd_id[..8].copy_from_slice(&(now_ms() as u64).to_le_bytes());
+    let (event, cmd) = match crate::voice::transcribe_and_build_steer(
+        session_id,
+        cmd_id,
+        &audio,
+        &ext,
+        edith_proto::DeviceCaps::STEER,
+        edith_proto::ControlTier::NativeRpc,
+        &transcriber,
+    ) {
+        Ok(res) => res,
+        Err(e) => return (422, json!({ "error": e.to_string() })),
+    };
+    let edith_proto::ControlCmd::Steer { text, .. } = cmd else {
+        return (500, json!({ "error": "unexpected_voice_command" }));
+    };
+    let runtime = body.get("runtime").and_then(Value::as_str);
+    let repo_key = body.get("repoKey").and_then(Value::as_str);
+    let project = body.get("project").and_then(Value::as_str);
+    let steer_id = enqueue_steer_note(state, runtime, Some(session_id), repo_key, project, &text, false);
+    (
+        200,
+        json!({
+            "ok": true,
+            "steerId": steer_id,
+            "transcript": event.transcript,
+            "engine": event.engine,
+            "durationMs": event.duration_ms,
+            "localOnly": true,
+        }),
+    )
+}
+
 fn handle_session_dismiss(state: &HubState, body: &Value) -> (u16, Value) {
     let mode = body.get("mode").and_then(Value::as_str);
     let repo_key = body.get("repoKey").and_then(Value::as_str);
@@ -1837,4 +1908,42 @@ fn handle_auth_unlink(state: &HubState) -> (u16, Value) {
     }
     let _ = state.store.clear_cache();
     (200, json!({ "ok": true, "unlinked": true }))
+}
+
+#[cfg(test)]
+mod voice_admin_tests {
+    use super::*;
+
+    #[test]
+    fn voice_steer_validates_audio_and_extension_before_transcribing() {
+        let dir = std::env::temp_dir().join(format!("engram-voice-admin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = HubState {
+            data_dir: dir.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.clone()),
+            store: crate::store::EncryptedLocalStore::open(&dir.join("cache.sqlite"), [3u8; 32]).unwrap(),
+            socket_path: dir.join("engramd.sock"),
+            http_port: None,
+            local_secret: "s".into(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            device_flow: std::sync::Mutex::new(None),
+            last_catalog_refresh_ms: std::sync::atomic::AtomicI64::new(0),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_steers: std::sync::Mutex::new(Vec::new()),
+            cloud_overview: std::sync::Mutex::new(Default::default()),
+        };
+        assert_eq!(handle_session_voice_steer(&state, &json!({})).0, 400);
+        assert_eq!(
+            handle_session_voice_steer(&state, &json!({ "audioBase64": "AAAA", "ext": "exe" })).0,
+            400
+        );
+        assert_eq!(
+            handle_session_voice_steer(&state, &json!({ "audioBase64": "!!!", "ext": "wav" })).0,
+            400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

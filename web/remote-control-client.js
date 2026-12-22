@@ -1265,6 +1265,14 @@ export function createRemoteControlClient({
     }
   }
 
+  function freeSnapshotAssemblers(conn) {
+    if (!conn?.wasmAssemblers) return;
+    for (const assembler of conn.wasmAssemblers.values()) {
+      try { assembler?.free?.(); } catch { /* ignore */ }
+    }
+    conn.wasmAssemblers.clear();
+  }
+
   function disconnectLive() {
     connectGen += 1;
     const conn = liveConn;
@@ -1272,6 +1280,7 @@ export function createRemoteControlClient({
     if (conn) {
       conn.closed = true;
       conn.snapshots.clear();
+      freeSnapshotAssemblers(conn);
       try { conn.ws?.close?.(); } catch { /* ignore */ }
       try { conn.initiator?.free?.(); } catch { /* ignore */ }
       if (conn.settleConnect) {
@@ -1520,13 +1529,53 @@ export function createRemoteControlClient({
           } catch { /* ignore */ }
         }
       } else if (out.SnapshotChunk && typeof out.SnapshotChunk === 'object') {
-        const res = recordSnapshotChunk(conn, sessionId, out.SnapshotChunk);
-        if (res.complete) {
-          commit(prev => ({
-            ...prev,
-            demoMode: false,
-            pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
-          }));
+        const chunk = out.SnapshotChunk;
+        if (typeof wasmMod?.WasmSnapshotAssembler === 'function') {
+          try {
+            let assembler = conn.wasmAssemblers.get(sessionId);
+            if (!assembler) {
+              assembler = new wasmMod.WasmSnapshotAssembler(4, MAX_SNAPSHOT_BYTES);
+              conn.wasmAssemblers.set(sessionId, assembler);
+            }
+            const normalizedChunk = {
+              snapshot_id: chunk.snapshot_id ?? 0,
+              rev: chunk.rev ?? 0,
+              part: chunk.part,
+              total: chunk.total,
+              data: chunk.data instanceof Uint8Array ? Array.from(chunk.data) : chunk.data,
+            };
+            const patchJson = assembler.push_chunk_json(JSON.stringify(normalizedChunk));
+            if (patchJson) {
+              const patch = JSON.parse(patchJson);
+              commit(prev => {
+                const sessions = ensureLiveSession(prev.sessions).map(s => {
+                  if (s.id !== sessionId) return s;
+                  const applied = applyTerminalPatch(s.terminal, patch);
+                  return applied.applied ? { ...s, terminal: applied.state, updatedAt: timestamp } : s;
+                });
+                return {
+                  ...prev,
+                  demoMode: false,
+                  sessions,
+                  pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
+                };
+              });
+            }
+          } catch {
+            commit(prev => ({
+              ...prev,
+              pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
+            }));
+          }
+        } else {
+          const res = recordSnapshotChunk(conn, sessionId, chunk);
+          if (res.complete) {
+            commit(prev => ({
+              ...prev,
+              demoMode: false,
+              pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
+            }));
+          }
         }
       }
       return;
@@ -1720,6 +1769,7 @@ export function createRemoteControlClient({
         sessionEpoch: 0n,
         sessionMeta: new Map(),
         snapshots: new Map(),
+        wasmAssemblers: new Map(),
         closed: false,
         settleConnect: settle,
       };
@@ -1859,6 +1909,7 @@ export function createRemoteControlClient({
         liveConn = null;
         conn.closed = true;
         conn.snapshots.clear();
+        freeSnapshotAssemblers(conn);
         try { conn.initiator?.free?.(); } catch { /* ignore */ }
         if (!disposed) {
           commit({ connectionState: 'disconnected', liveDeviceId: null });

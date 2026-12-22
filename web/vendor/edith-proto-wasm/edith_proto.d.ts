@@ -46,6 +46,19 @@ export class WasmNoiseInitiator {
     static_public_key(): Uint8Array;
 }
 
+/**
+ * Bounded multi-chunk terminal snapshot assembler for browser consoles.
+ * Feed each decoded `SnapshotChunk` as JSON; returns `TerminalPatch` JSON once complete.
+ */
+export class WasmSnapshotAssembler {
+    free(): void;
+    [Symbol.dispose](): void;
+    clear(): void;
+    discard(snapshot_id_str: string): void;
+    constructor(max_concurrent?: number | null, max_bytes?: number | null);
+    push_chunk_json(chunk_json: string): string | undefined;
+}
+
 export function compute_fan_out_json(mean_neglect_ms: number, mean_interaction_ms: number): string;
 
 export function compute_op_digest_hex(operation_json: string): string;
@@ -68,6 +81,7 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_wasmgatedecision_free: (a: number, b: number) => void;
     readonly __wbg_wasmnoiseinitiator_free: (a: number, b: number) => void;
+    readonly __wbg_wasmsnapshotassembler_free: (a: number, b: number) => void;
     readonly compute_fan_out_json: (a: number, b: number, c: number) => void;
     readonly compute_op_digest_hex: (a: number, b: number, c: number) => void;
     readonly decode_envelope_json: (a: number, b: number, c: number, d: number, e: number) => void;
@@ -83,6 +97,10 @@ export interface InitOutput {
     readonly wasmnoiseinitiator_new: (a: number) => void;
     readonly wasmnoiseinitiator_start: (a: number, b: number, c: number, d: number) => void;
     readonly wasmnoiseinitiator_static_public_key: (a: number, b: number) => void;
+    readonly wasmsnapshotassembler_clear: (a: number) => void;
+    readonly wasmsnapshotassembler_discard: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmsnapshotassembler_new: (a: number, b: number) => number;
+    readonly wasmsnapshotassembler_push_chunk_json: (a: number, b: number, c: number, d: number) => void;
     readonly __wbindgen_export: (a: number) => void;
     readonly __wbindgen_export2: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

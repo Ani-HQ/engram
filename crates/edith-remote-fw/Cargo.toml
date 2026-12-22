@@ -20,7 +20,7 @@ rand = { version = "0.8", default-features = false, features = ["std", "std_rng"
 rand_core = { version = "0.6", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"], optional = true }
-tokio-tungstenite = { version = "0.28", optional = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"], optional = true }
 
 [dev-dependencies]
 rand_chacha = { version = "0.3", default-features = false }

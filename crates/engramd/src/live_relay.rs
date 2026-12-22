@@ -1,7 +1,11 @@
 //! One pairwise relay route for a host-owned live session. The relay sees only
 //! routing headers. Enrollment, Noise confirmation and command grants stay local.
 
-use crate::live_control::{DeviceId, DeviceTrustStore, LiveResult, LiveSessionEngine, RemotePeer};
+use crate::cloud::console_request;
+use crate::hub::HubState;
+use crate::live_control::{
+    DeviceId, DeviceTrustStore, LiveResult, LiveSessionEngine, Operation, RemotePeer,
+};
 use crate::voice::{self, Transcriber, VoiceTranscriptEvent};
 use edith_proto::{self as proto, DeviceCaps, RelayClientMsg, RelayHeader};
 use hex::FromHex;
@@ -72,6 +76,131 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const PATCH_INTERVAL: Duration = Duration::from_millis(25);
 const MIN_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
+const TOKEN_ROTATE_INTERVAL: Duration = Duration::from_secs(480);
+
+/// Supplies a fresh short-lived relay token on every connect/reconnect and
+/// proactive rotation before the 600s server expiry.
+pub trait RelayTokenProvider: Send + Sync {
+    fn fetch_token(&self) -> LiveResult<String>;
+}
+
+pub struct StaticTokenProvider {
+    token: String,
+}
+
+impl StaticTokenProvider {
+    pub fn new(token: &str) -> LiveResult<Self> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid relay token".into());
+        }
+        Ok(Self {
+            token: token.to_owned(),
+        })
+    }
+}
+
+impl RelayTokenProvider for StaticTokenProvider {
+    fn fetch_token(&self) -> LiveResult<String> {
+        Ok(self.token.clone())
+    }
+}
+
+/// Fetches a host-role relay JWT from the Gateway using the paired companion session.
+pub struct GatewayTokenProvider {
+    host: String,
+    session_cookie: String,
+    workspace_id: Option<i64>,
+    device_id: String,
+    routing_id_hex: String,
+}
+
+impl GatewayTokenProvider {
+    pub fn new(
+        host: String,
+        session_cookie: String,
+        workspace_id: Option<i64>,
+        device_id: String,
+        routing_id: [u8; 32],
+    ) -> Self {
+        Self {
+            host,
+            session_cookie,
+            workspace_id,
+            device_id,
+            routing_id_hex: hex::encode(routing_id),
+        }
+    }
+}
+
+impl RelayTokenProvider for GatewayTokenProvider {
+    fn fetch_token(&self) -> LiveResult<String> {
+        let body = serde_json::json!({
+            "deviceId": self.device_id,
+            "role": "host",
+            "routingId": self.routing_id_hex,
+        });
+        let resp = console_request(
+            &self.host,
+            &self.session_cookie,
+            self.workspace_id,
+            "POST",
+            "/api/remote/relay-token",
+            Some(&body),
+        )
+        .map_err(|e| format!("relay token request failed: {e}"))?;
+        if resp.status >= 300 {
+            return Err(format!("relay token denied ({})", resp.status).into());
+        }
+        let token = resp
+            .body
+            .get("token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or("missing or invalid token in gateway response")?;
+        Ok(token.to_owned())
+    }
+}
+
+/// Pulls revoked device IDs from `GET /api/remote/revocations` and applies them
+/// monotonically to the local host trust store.
+pub fn poll_gateway_revocations(state: &HubState, store: &mut DeviceTrustStore) -> LiveResult<usize> {
+    let Some(cred) = state.credentials.load()? else {
+        return Ok(0);
+    };
+    let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let resp = console_request(
+        &cred.host,
+        session,
+        cred.workspace_id,
+        "GET",
+        "/api/remote/revocations",
+        None,
+    )
+    .map_err(|e| format!("revocation poll failed: {e}"))?;
+    if resp.status >= 300 {
+        return Err(format!("revocation poll denied ({})", resp.status).into());
+    }
+    let ids: Vec<String> = resp
+        .body
+        .get("revokedIds")
+        .or_else(|| resp.body.get("deviceIds"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.get("deviceId").and_then(serde_json::Value::as_str).map(str::to_owned))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    sync_account_revocations(store, &ids)
+}
+
+pub type OperationExecutor = Arc<dyn Fn(Operation) -> LiveResult<()> + Send + Sync>;
 
 fn is_loopback_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
@@ -139,24 +268,53 @@ fn tls_config() -> LiveResult<Arc<rustls::ClientConfig>> {
 pub struct LiveRelayBridge {
     url: ureq::RequestUrl,
     auth: Vec<u8>,
+    token_provider: Option<Arc<dyn RelayTokenProvider>>,
     routing_id: [u8; 32],
     seq: u64,
 }
 
 impl LiveRelayBridge {
     pub fn new(url: &str, token: &str, routing_id: [u8; 32]) -> LiveResult<Self> {
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid relay token".into());
-        }
+        let _ = StaticTokenProvider::new(token)?;
         Ok(Self {
             url: relay_url(url)?,
             auth: RelayClientMsg::Auth {
                 token: token.into(),
             }
             .encode()?,
+            token_provider: None,
             routing_id,
             seq: 0,
         })
+    }
+
+    pub fn with_token_provider(
+        url: &str,
+        provider: Arc<dyn RelayTokenProvider>,
+        routing_id: [u8; 32],
+    ) -> LiveResult<Self> {
+        let initial = provider.fetch_token()?;
+        if initial.is_empty() || !initial.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid relay token".into());
+        }
+        Ok(Self {
+            url: relay_url(url)?,
+            auth: RelayClientMsg::Auth { token: initial }.encode()?,
+            token_provider: Some(provider),
+            routing_id,
+            seq: 0,
+        })
+    }
+
+    fn refresh_auth(&mut self) -> LiveResult<()> {
+        if let Some(ref provider) = self.token_provider {
+            let fresh = provider.fetch_token()?;
+            if fresh.is_empty() || !fresh.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("invalid relay token".into());
+            }
+            self.auth = RelayClientMsg::Auth { token: fresh }.encode()?;
+        }
+        Ok(())
     }
 
     /// Keep the session epoch, sequence and command receipts across transient
@@ -165,6 +323,17 @@ impl LiveRelayBridge {
         self,
         store: DeviceTrustStore,
         session: LiveSessionEngine,
+        shutdown: impl Future<Output = ()>,
+    ) -> LiveResult<()> {
+        self.run_with_executor(store, session, None, shutdown).await
+    }
+
+    /// Same as `run`, but routes approved `NativeRpc` operations to `executor`.
+    pub async fn run_with_executor(
+        self,
+        store: DeviceTrustStore,
+        session: LiveSessionEngine,
+        executor: Option<OperationExecutor>,
         shutdown: impl Future<Output = ()>,
     ) -> LiveResult<()> {
         let host = self.url.host().trim_matches(['[', ']']).to_owned();
@@ -182,6 +351,7 @@ impl LiveRelayBridge {
             bridge: self,
             store,
             session,
+            executor,
         };
         let mut delay = MIN_RETRY;
         tokio::pin!(shutdown);
@@ -251,6 +421,7 @@ struct Host {
     bridge: LiveRelayBridge,
     store: DeviceTrustStore,
     session: LiveSessionEngine,
+    executor: Option<OperationExecutor>,
 }
 
 #[derive(Default)]
@@ -298,11 +469,16 @@ impl Host {
                     }
                 },
             )?;
+        let _ = self.bridge.refresh_auth();
         ws.send(Message::binary(self.bridge.auth.clone()))?;
+        let auth_started = Instant::now();
         control.set_read_timeout(Some(PATCH_INTERVAL))?;
         let mut peers = Peers::default();
         let mut tick = Instant::now();
         loop {
+            if self.bridge.token_provider.is_some() && auth_started.elapsed() >= TOKEN_ROTATE_INTERVAL {
+                return Err(WsError::ConnectionClosed.into());
+            }
             let mut frames = Vec::new();
             if tick.elapsed() >= PATCH_INTERVAL {
                 tick = Instant::now();
@@ -380,7 +556,12 @@ impl Host {
     fn packet(&mut self, peers: &mut Peers, header: RelayHeader, frame: &[u8]) -> Vec<Vec<u8>> {
         // The relay header is only a routing hint. The engine independently
         // verifies the encrypted epoch, session ID, sequence and device grants.
-        let no_executor = |_| Err("relay has no local operation executor".into());
+        let exec_fn = |op: Operation| -> LiveResult<()> {
+            match &self.executor {
+                Some(exec) => exec(op),
+                None => Err("relay has no local operation executor".into()),
+            }
+        };
         if peers.active.as_ref().is_some_and(RemotePeer::is_closed) {
             peers.active = None;
         }
@@ -390,7 +571,7 @@ impl Host {
                     &mut self.store,
                     active,
                     frame,
-                    no_executor,
+                    &exec_fn,
                 ) {
                     Ok(output) => return output,
                     Err(err) if err.is::<proto::CryptoError>() => {}
@@ -402,7 +583,7 @@ impl Host {
                     &mut self.store,
                     &mut pending,
                     frame,
-                    no_executor,
+                    &exec_fn,
                 ) {
                     Ok(output) if !output.is_empty() => {
                         peers.active = Some(pending);
@@ -760,6 +941,7 @@ mod tests {
                 },
             )
             .unwrap(),
+            executor: None,
         };
         let id = host.session.session_id().to_owned();
         let epoch = host.session.session_epoch();
@@ -964,5 +1146,68 @@ mod tests {
             .unwrap();
         assert!(!holder.is_exited());
         server.abort();
+    }
+
+    #[test]
+    fn token_provider_refreshes_auth_frame_and_rejects_empty_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingProvider(AtomicUsize);
+        impl RelayTokenProvider for CountingProvider {
+            fn fetch_token(&self) -> LiveResult<String> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("tok-{n}"))
+            }
+        }
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let mut bridge = LiveRelayBridge::with_token_provider(
+            "ws://127.0.0.1:8787/ws",
+            provider.clone(),
+            [7u8; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            RelayClientMsg::decode(&bridge.auth).unwrap(),
+            RelayClientMsg::Auth { token: "tok-1".into() }
+        );
+        bridge.refresh_auth().unwrap();
+        assert_eq!(
+            RelayClientMsg::decode(&bridge.auth).unwrap(),
+            RelayClientMsg::Auth { token: "tok-2".into() }
+        );
+        assert!(StaticTokenProvider::new("").is_err());
+        assert!(StaticTokenProvider::new("bad token").is_err());
+    }
+
+    #[test]
+    fn poll_gateway_revocations_is_noop_without_credentials() {
+        let dir = tempfile_dir("poll-rev-noop");
+        let credentials = crate::keychain::CredentialStore::new_isolated_for_test(dir.clone());
+        let store_db = crate::store::EncryptedLocalStore::open(&dir.join("cache.sqlite"), [11u8; 32]).unwrap();
+        let state = crate::hub::HubState {
+            data_dir: dir.clone(),
+            credentials,
+            store: store_db,
+            socket_path: dir.join("engramd.sock"),
+            http_port: None,
+            local_secret: "secret".into(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            device_flow: std::sync::Mutex::new(None),
+            last_catalog_refresh_ms: std::sync::atomic::AtomicI64::new(0),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_steers: std::sync::Mutex::new(Vec::new()),
+            cloud_overview: std::sync::Mutex::new(Default::default()),
+        };
+        let mut trust = DeviceTrustStore::open(&dir.join("trust")).unwrap();
+        assert_eq!(poll_gateway_revocations(&state, &mut trust).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("engram-relay-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

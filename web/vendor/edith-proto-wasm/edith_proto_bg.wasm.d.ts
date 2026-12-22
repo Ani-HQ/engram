@@ -3,6 +3,7 @@
 export const memory: WebAssembly.Memory;
 export const __wbg_wasmgatedecision_free: (a: number, b: number) => void;
 export const __wbg_wasmnoiseinitiator_free: (a: number, b: number) => void;
+export const __wbg_wasmsnapshotassembler_free: (a: number, b: number) => void;
 export const compute_fan_out_json: (a: number, b: number, c: number) => void;
 export const compute_op_digest_hex: (a: number, b: number, c: number) => void;
 export const decode_envelope_json: (a: number, b: number, c: number, d: number, e: number) => void;
@@ -18,6 +19,10 @@ export const wasmnoiseinitiator_from_static_secret: (a: number, b: number, c: nu
 export const wasmnoiseinitiator_new: (a: number) => void;
 export const wasmnoiseinitiator_start: (a: number, b: number, c: number, d: number) => void;
 export const wasmnoiseinitiator_static_public_key: (a: number, b: number) => void;
+export const wasmsnapshotassembler_clear: (a: number) => void;
+export const wasmsnapshotassembler_discard: (a: number, b: number, c: number, d: number) => void;
+export const wasmsnapshotassembler_new: (a: number, b: number) => number;
+export const wasmsnapshotassembler_push_chunk_json: (a: number, b: number, c: number, d: number) => void;
 export const __wbindgen_export: (a: number) => void;
 export const __wbindgen_export2: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;

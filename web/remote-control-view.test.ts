@@ -1152,4 +1152,20 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
       (globalThis.document as any).body = origBody;
     }
   });
+
+  test('WasmSnapshotAssembler is exported from vendored WASM and validates multi-chunk inputs', async () => {
+    const wasmMod = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    const wasmBytes = readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url));
+    wasmMod.initSync({ module: wasmBytes });
+    expect(typeof wasmMod.WasmSnapshotAssembler).toBe('function');
+    const assembler = new wasmMod.WasmSnapshotAssembler(2, 65536);
+    try {
+      expect(() => assembler.push_chunk_json('{"snapshot_id":1,"rev":1,"part":0,"total":2000,"data":[1]}')).toThrow();
+      expect(() => assembler.discard('not-a-number')).toThrow();
+      assembler.discard('1');
+      assembler.clear();
+    } finally {
+      assembler.free();
+    }
+  });
 });
