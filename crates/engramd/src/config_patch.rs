@@ -51,56 +51,44 @@ fn shell_quote_hook_path(input: &str) -> String {
     format!("'{escaped}'")
 }
 
-pub fn resolve_engram_hook_bin(home: &Path, bin_hint: Option<&str>) -> String {
-    if let Some(hint) = bin_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = Path::new(hint);
-        if p.file_name().and_then(|n| n.to_str()) == Some("engram-hook") && p.exists() {
-            return p.to_string_lossy().to_string();
-        }
-        if let Some(parent) = p.parent() {
-            let sibling = parent.join("engram-hook");
-            if sibling.exists() {
-                return sibling.to_string_lossy().to_string();
-            }
-        }
-    }
-    let candidates = [
-        home.join(".local/bin/engram-hook"),
-        home.join(".local/share/engram/dist/Engram.app/Contents/MacOS/engram-hook"),
-        PathBuf::from("/Applications/Engram.app/Contents/MacOS/engram-hook"),
+fn companion_bin_candidates(
+    home: &Path,
+    bin_hint: Option<&str>,
+    name: &str,
+) -> impl Iterator<Item = PathBuf> {
+    // Prefer the installed app even when the running daemon is an older CLI copy.
+    let dist = home.join(".local/share/engram/dist");
+    let hint_dir = bin_hint
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .and_then(|hint| Path::new(hint).parent())
+        .map(Path::to_path_buf);
+    let dirs = [
+        PathBuf::from("/Applications/Edith.app/Contents/MacOS"),
+        PathBuf::from("/Applications/Engram.app/Contents/MacOS"),
+        dist.join("Edith.app/Contents/MacOS"),
+        dist.join("Engram.app/Contents/MacOS"),
+        dist,
     ];
-    for cand in candidates {
-        if cand.exists() {
-            return cand.to_string_lossy().to_string();
-        }
-    }
-    "engram-hook".to_string()
+    dirs.into_iter()
+        .chain(hint_dir)
+        .chain([home.join(".local/bin")])
+        .map(move |dir| dir.join(name))
+}
+
+fn resolve_companion_bin(home: &Path, bin_hint: Option<&str>, name: &str) -> String {
+    companion_bin_candidates(home, bin_hint, name)
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
+}
+
+pub fn resolve_engram_hook_bin(home: &Path, bin_hint: Option<&str>) -> String {
+    resolve_companion_bin(home, bin_hint, "engram-hook")
 }
 
 pub fn resolve_engramd_bin(home: &Path, bin_hint: Option<&str>) -> String {
-    if let Some(hint) = bin_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = Path::new(hint);
-        if p.file_name().and_then(|n| n.to_str()) == Some("engramd") && p.exists() {
-            return p.to_string_lossy().to_string();
-        }
-        if let Some(parent) = p.parent() {
-            let sibling = parent.join("engramd");
-            if sibling.exists() {
-                return sibling.to_string_lossy().to_string();
-            }
-        }
-    }
-    let candidates = [
-        home.join(".local/bin/engramd"),
-        home.join(".local/share/engram/dist/Engram.app/Contents/MacOS/engramd"),
-        PathBuf::from("/Applications/Engram.app/Contents/MacOS/engramd"),
-    ];
-    for cand in candidates {
-        if cand.exists() {
-            return cand.to_string_lossy().to_string();
-        }
-    }
-    "engramd".to_string()
+    resolve_companion_bin(home, bin_hint, "engramd")
 }
 
 fn command_mentions_marker(cmd: &str, marker: &str) -> bool {
@@ -1041,6 +1029,24 @@ fn unpatch_mcp_json(existing: &str, entry: &AgentCatalogEntry) -> Result<String,
 mod tests {
     use super::*;
     use crate::catalog::discover_local_agents;
+
+    #[test]
+    fn companion_binaries_prefer_edith_then_engram_then_local_installs() {
+        let home = Path::new("/Users/test");
+        for name in ["engramd", "engram-hook"] {
+            let candidates = companion_bin_candidates(home, Some("/opt/tools/engramd"), name);
+            let expected = [
+                "/Applications/Edith.app/Contents/MacOS",
+                "/Applications/Engram.app/Contents/MacOS",
+                "/Users/test/.local/share/engram/dist/Edith.app/Contents/MacOS",
+                "/Users/test/.local/share/engram/dist/Engram.app/Contents/MacOS",
+                "/Users/test/.local/share/engram/dist",
+                "/opt/tools",
+                "/Users/test/.local/bin",
+            ];
+            assert!(candidates.eq(expected.map(|dir| Path::new(dir).join(name))));
+        }
+    }
 
     #[test]
     fn toml_patch_preserves_comments_and_unrelated_settings() {

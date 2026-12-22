@@ -10,6 +10,7 @@ import { handleInteropApi } from "./interop-api";
 import { handleSpheresApi, handleWorkboardApi } from "./spheres-api";
 import { handleLiveStreamRequest } from "./live-stream";
 import { handleAgentIdentitiesApi } from "./agent-identity";
+import { config } from "./config";
 import { authenticateSecret, revokeSessionSecret, type TokenRecord } from "./auth";
 import { brainClient, ensureBrain } from "./brain";
 import {
@@ -198,7 +199,9 @@ async function routeWeb(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/email/unsubscribe") return handleMailUnsubscribe(req);
   if (url.pathname === "/source" && req.method === "GET") return Response.redirect("https://github.com/Ani-HQ/engram", 302);
-  if (url.pathname === "/hosted" && req.method === "GET") return Response.redirect("https://engram.ani.computer/pricing", 302);
+  if (url.pathname === "/hosted" && req.method === "GET") {
+    return Response.redirect(`${config.publicUrl || "https://engram.ani.computer"}/pricing`, 302);
+  }
   if (url.pathname.startsWith("/api/execution-runtime/")) return handleExecutionRuntimeApi(req);
   if (url.pathname === "/api/billing/webhook") return handleBillingWebhook(req);
   if (url.pathname === "/api/e") return handleSiteEvent(req);

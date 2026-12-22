@@ -19,19 +19,19 @@ fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
 }
 
-/// Returns `true` if the given `.app` bundle represents Engram itself, so ancestor
-/// host-app discovery never mistakes `Engram.app/Contents/MacOS/engram-hook` for the user's terminal/IDE.
+/// Skip hook wrappers in both current and legacy bundles during host discovery.
 pub fn is_self_engram_app(app_path: &str, app_name: &str) -> bool {
-    let trimmed_name = app_name.trim();
-    if trimmed_name.eq_ignore_ascii_case("Engram") {
-        return true;
-    }
-    let trimmed_path = app_path.trim().trim_end_matches('/');
-    Path::new(trimmed_path)
+    let name = app_name.trim();
+    let bundle = Path::new(app_path.trim())
         .file_name()
         .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("Engram.app"))
-        .unwrap_or(false)
+        .unwrap_or_default();
+    ["Edith", "Engram"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+        || ["Edith.app", "Engram.app"]
+            .iter()
+            .any(|s| bundle.eq_ignore_ascii_case(s) || name.eq_ignore_ascii_case(s))
 }
 
 /// Validates and extracts `(app_path, app_name)` from a macOS `.app/Contents/...` executable path.
@@ -348,11 +348,29 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_current_and_legacy_bundle_names_and_paths() {
+        for name in ["Edith", "Engram"] {
+            assert!(is_self_engram_app("", name));
+            assert!(is_self_engram_app("", &format!("{name}.app")));
+            assert!(is_self_engram_app(&format!("/Applications/{name}.app"), ""));
+            assert!(is_self_engram_app(
+                &format!(" /Users/ani/Applications/{}.app/ ", name.to_lowercase()),
+                "Other"
+            ));
+        }
+        assert!(!is_self_engram_app(
+            "/Applications/Edith Helper.app",
+            "Edith Helper"
+        ));
+        assert!(!is_self_engram_app("/Applications/Ghostty.app", "Ghostty"));
+    }
+
+    #[test]
     fn resolve_host_app_skips_engram_app_hook_wrapper() {
         let mut table = HashMap::new();
         table.insert(
             82219,
-            (12742, "/Applications/Engram.app/Contents/MacOS/engram-hook".into()),
+            (12742, "/Applications/Edith.app/Contents/MacOS/engram-hook".into()),
         );
         table.insert(12742, (12732, "claude".into()));
         table.insert(12732, (12609, "/bin/zsh".into()));
@@ -384,9 +402,5 @@ mod tests {
                 host_pid: 718,
             })
         );
-
-        assert!(is_self_engram_app("/Applications/Engram.app", "Engram"));
-        assert!(is_self_engram_app("/Users/ani/Applications/Engram.app", "Other"));
-        assert!(!is_self_engram_app("/Applications/Ghostty.app", "Ghostty"));
     }
 }
