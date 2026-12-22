@@ -17,3 +17,6 @@ release-state*.json
 /benchmarks/.cache/
 *.mcpb
 *.dmg
+apps/edith-ios/Frameworks/EdithMobileFFI.xcframework/
+apps/edith-ios/Edith.xcodeproj/
+apps/edith-ios/.build/

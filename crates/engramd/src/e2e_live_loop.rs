@@ -58,6 +58,10 @@ async fn ws_send(ws: &mut WsStream, msg: &RelayClientMsg) {
 }
 
 async fn ws_recv_packet(ws: &mut WsStream) -> Vec<u8> {
+    ws_recv_packet_with_header(ws).await.1
+}
+
+async fn ws_recv_packet_with_header(ws: &mut WsStream) -> (RelayHeader, Vec<u8>) {
     loop {
         let frame = timeout(Duration::from_secs(5), ws.next())
             .await
@@ -69,9 +73,9 @@ async fn ws_recv_packet(ws: &mut WsStream) -> Vec<u8> {
         };
         let msg = RelayClientMsg::decode(&bytes).expect("decode relay message");
         match msg {
-            RelayClientMsg::Packet { ciphertext, .. } => return ciphertext,
+            RelayClientMsg::Packet { header, ciphertext } => return (header, ciphertext),
             RelayClientMsg::Ping => ws_send(ws, &RelayClientMsg::Pong).await,
-            other => panic!("unexpected relay message: {other:?}"),
+            _ => panic!("unexpected relay message"),
         }
     }
 }
@@ -525,4 +529,632 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
     drop(ctrl_ws);
     drop(host_ws);
     relay_task.abort();
+}
+
+const MUX_DEVICE: [u8; 16] = [0x76; 16];
+const MUX_ROUTE: [u8; 32] = [0x51; 32];
+const MUX_PROFILE: DisplayProfile = DisplayProfile::RichMobile;
+
+struct MuxController {
+    ws: WsStream,
+    epoch: u64,
+    seq: u64,
+    received: u64,
+    transport: proto::Transport,
+}
+
+impl MuxController {
+    async fn connect(
+        url: &str,
+        token: String,
+        secret: &proto::StaticSecret,
+        host_x: [u8; 32],
+    ) -> Self {
+        let (mut ws, _) = connect_async(url).await.unwrap();
+        ws_send(&mut ws, &RelayClientMsg::Auth { token }).await;
+        let (init, msg1) = proto::NoiseInitiator::start(secret, host_x, &mut OsRng).unwrap();
+        // No relay authentication ACK. Retry just the handshake until the host arrives.
+        let (header, msg2) = loop {
+            ws_send(&mut ws, &relay_packet(MUX_ROUTE, 0, 1, msg1.clone())).await;
+            if let Ok(packet) = timeout(
+                Duration::from_millis(500),
+                ws_recv_packet_with_header(&mut ws),
+            )
+            .await
+            {
+                break packet;
+            }
+        };
+        let mut client = Self {
+            ws,
+            epoch: header.session_epoch,
+            seq: 0,
+            received: 0,
+            transport: init.finish(&msg2).unwrap(),
+        };
+        client.send("control", MessageBody::Ping).await;
+        client
+    }
+
+    async fn send(&mut self, session_id: &str, body: MessageBody) {
+        self.seq += 1;
+        let bytes = encrypt_env(
+            &mut self.transport,
+            MUX_PROFILE,
+            session_id,
+            self.epoch,
+            self.seq,
+            body,
+        );
+        ws_send(
+            &mut self.ws,
+            &relay_packet(MUX_ROUTE, self.epoch, self.seq + 1, bytes),
+        )
+        .await;
+    }
+
+    async fn receive(&mut self) -> Envelope {
+        let (header, ciphertext) = ws_recv_packet_with_header(&mut self.ws).await;
+        assert_eq!(header.routing_id, MUX_ROUTE);
+        assert_eq!(header.session_epoch, self.epoch);
+        let plain = self.transport.decrypt(&ciphertext).unwrap();
+        let env = proto::decode_envelope(&plain, MUX_PROFILE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.session_epoch, self.epoch);
+        assert!(env.seq > self.received);
+        self.received = env.seq;
+        env
+    }
+}
+
+fn isolated_hub(dir: &TempDir) -> Arc<crate::hub::HubState> {
+    Arc::new(crate::hub::HubState {
+        data_dir: dir.0.clone(),
+        credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.0.clone()),
+        store: crate::store::EncryptedLocalStore::open(&dir.0.join("cache.sqlite"), rand::random())
+            .unwrap(),
+        socket_path: dir.0.join("engramd.sock"),
+        http_port: None,
+        local_secret: String::new(),
+        shutdown: Default::default(),
+        device_flow: Default::default(),
+        last_catalog_refresh_ms: Default::default(),
+        active_sessions: Default::default(),
+        pending_drains: Default::default(),
+        pending_permissions: Default::default(),
+        pending_steers: Default::default(),
+        cloud_overview: Default::default(),
+        pending_remote_offer: Default::default(),
+        connected_remote_routes: Default::default(),
+    })
+}
+
+fn paired_mux_store(
+    dir: &TempDir,
+    signer: &ed25519_dalek::SigningKey,
+    secret: &proto::StaticSecret,
+) -> DeviceTrustStore {
+    let mut store = DeviceTrustStore::open_scoped(&dir.0, "ws-mux", "owner").unwrap();
+    let code = store
+        .create_pairing_offer("host", None, None, 300_000)
+        .unwrap()
+        .offer
+        .pairing_code;
+    store
+        .enroll_device(
+            &code,
+            DeviceEnrollment {
+                device_id: MUX_DEVICE,
+                label: "Console".into(),
+                display_profile: MUX_PROFILE,
+                sig_alg: SignatureAlgorithm::Ed25519,
+                verify_key_bytes: signer.verifying_key().to_bytes().to_vec(),
+                x25519_pub: proto::PublicKey::from(secret).to_bytes(),
+                caps: DeviceCaps::VIEW
+                    | DeviceCaps::STEER
+                    | DeviceCaps::PTY_WRITE
+                    | DeviceCaps::DECIDE,
+            },
+            true,
+        )
+        .unwrap();
+
+    store
+}
+
+fn permission_hook(
+    hub: &Arc<crate::hub::HubState>,
+    repo: &str,
+    session_id: &str,
+) -> tokio::sync::oneshot::Receiver<(u16, serde_json::Value)> {
+    // Let the real waiting hook register its LocalPermissionTicket. Dropping the
+    // receiver also releases the blocking worker if a later assertion fails.
+    let (reply, verdict) = tokio::sync::oneshot::channel();
+    let waiter = hub.clone();
+    let request = serde_json::to_vec(&serde_json::json!({
+        "runtime": "claude-code", "session_id": session_id, "cwd": repo,
+        "event": "PermissionRequest", "tool_name": "Bash",
+        "tool_input": { "command": "git status" },
+    }))
+    .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let response = crate::remote_control::handle_permission_hook_with_probe(
+            &waiter,
+            &request,
+            "Mac",
+            Some(&mut || reply.is_closed()),
+        );
+        let _ = reply.send(response);
+    });
+
+    verdict
+}
+
+#[tokio::test]
+async fn hub_mux_relays_live_pty_and_resolves_a_local_permission_hook() {
+    timeout(Duration::from_secs(15), exercise_hub_mux())
+        .await
+        .expect("hub mux did not complete the encrypted round trip");
+}
+
+async fn exercise_hub_mux() {
+    use crate::handoff::{
+        canonical_repo_key, record_active_session_from_hook, update_active_session_state,
+    };
+    use crate::live_relay::LiveRelayBridge;
+    use ed25519_dalek::{Signer, SigningKey};
+    use proto::{AgentEvent::*, ControlTier, MessageBody::*, OutputPayload::*, SessionStatus};
+    use tokio::sync::oneshot;
+
+    const MAC: &str = "mac-hook-session";
+    let dir = TempDir::new("mux");
+    let hub = isolated_hub(&dir);
+    let repo = canonical_repo_key(&dir.0);
+    record_active_session_from_hook(
+        &hub,
+        &repo,
+        &repo,
+        "claude-code",
+        Some(MAC),
+        "PermissionRequest",
+        Some("Bash"),
+        None,
+    );
+    let update_summary = |text: &str| {
+        update_active_session_state(
+            &hub,
+            &repo,
+            "claude-code",
+            Some(MAC),
+            "blocked",
+            Some(text.into()),
+            false,
+        );
+    };
+    update_summary("Checking the workspace");
+
+    let verdict = permission_hook(&hub, &repo, MAC);
+    let signer = SigningKey::generate(&mut OsRng);
+    let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+    let store = paired_mux_store(&dir, &signer, &secret);
+    let (host_ed, host_x) = store.host_public_keys();
+    let relay_key = rand::random::<[u8; 32]>();
+    let token = |role| {
+        mint_routing_token(
+            &relay_key,
+            &Claims {
+                routing_id: MUX_ROUTE,
+                role,
+                host_id: "host".into(),
+                device_id: hex::encode(MUX_DEVICE),
+                org_id: "ws-mux".into(),
+                aud: "mux".into(),
+                exp_unix_s: (now_ms() / 1000) as u64 + 60,
+            },
+        )
+        .unwrap()
+    };
+    let mut config = RelayConfig::new(relay_key, "mux");
+    config.bind = ([127, 0, 0, 1], 0).into();
+    config.health_addr = None;
+    let relay = RelayServer::bind(config).await.unwrap();
+    let url = format!("ws://{}/", relay.local_addr());
+    let server = tokio::spawn(relay.run());
+    let bridge = LiveRelayBridge::new(&url, &token(Role::Host), MUX_ROUTE).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(bridge.run_hub_mux(store, hub.clone(), async move {
+        let _ = stopped.await;
+    }));
+
+    let mut client = MuxController::connect(&url, token(Role::Controller), &secret, host_x).await;
+    let (mut status, mut text, mut gate) = (false, false, None);
+    while !status || !text || gate.is_none() {
+        let env = client.receive().await;
+        if env.body == Pong {
+            continue;
+        }
+        assert_eq!(env.session_id, MAC);
+        match env.body {
+            Event(Status {
+                tier: ControlTier::NativeRpc,
+                status: SessionStatus::WaitingPermission,
+            }) => status = true,
+            Event(Output(Text(line))) if line == "Checking the workspace" => text = true,
+            Event(DecisionGate(g)) => gate = Some((g, env.session_epoch)),
+            _ => {}
+        }
+    }
+    let (gate, mac_epoch) = gate.unwrap();
+    assert!(gate.summary.contains("git status"));
+    assert_eq!(mac_epoch, client.epoch);
+
+    // A holder started AFTER the handshake must appear on the same transport.
+    let holder = LiveSessionEngine::run_wrapped_session(
+        &dir.0,
+        PtyConfig {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "read line; echo MUX_RESULT_${line}; read finish".into(),
+            ],
+            ..PtyConfig::default()
+        },
+    )
+    .unwrap();
+    let pty = holder.session_id().to_owned();
+    let (mut live, mut snapshot) = (false, None);
+    while !live || snapshot.is_none() {
+        let env = client.receive().await;
+        match env.body {
+            Event(Status {
+                tier: ControlTier::LivePty,
+                ..
+            }) => {
+                assert_eq!(env.session_id, pty);
+                live = true;
+            }
+            Event(Output(TerminalPatch(patch))) => {
+                assert_eq!(env.session_id, pty);
+                patch.validate().unwrap();
+                assert_eq!(patch.base_rev, None);
+                snapshot = Some(patch.rev);
+            }
+            Event(DecisionGate(_)) => panic!("gate repeated on unchanged poll"),
+            Event(Output(Text(line))) => assert_ne!(line, "Checking the workspace"),
+            _ => {}
+        }
+    }
+
+    let ctx = GateContext {
+        host_ed25519_pub: &host_ed,
+        boot_epoch: gate.boot_epoch,
+        session_id: MAC,
+        session_epoch: mac_epoch,
+    };
+    let sign = |mut d: proto::SignedGateDecision| {
+        d.signature.bytes = signer
+            .sign(&proto::canonical_gate_signing_bytes(&ctx, &d))
+            .to_bytes()
+            .to_vec();
+        d
+    };
+    let approve = || {
+        gate.new_decision(
+            GateDecision::Approve,
+            MUX_DEVICE,
+            SignatureAlgorithm::Ed25519,
+            &mut OsRng,
+        )
+        .unwrap()
+    };
+    let mut wrong_digest = approve();
+    wrong_digest.operation_digest[0] ^= 1;
+    let mut invalid = sign(approve());
+    invalid.signature.bytes[0] ^= 1;
+    let valid = sign(approve());
+    for (id, target, decision) in [
+        (1, MAC, sign(wrong_digest)),
+        (2, MAC, invalid),
+        (3, pty.as_str(), valid.clone()),
+    ] {
+        client
+            .send(
+                target,
+                Control(ControlCmd::Decide {
+                    command_id: [id; 16],
+                    decision,
+                }),
+            )
+            .await;
+    }
+
+    // The shell reads one line. A write to the Mac session must not reach it.
+    client
+        .send(
+            MAC,
+            Control(ControlCmd::PtyInput {
+                command_id: [4; 16],
+                data: b"WRONG_SESSION\n".to_vec(),
+            }),
+        )
+        .await;
+    // The shell response also orders the three invalid decisions before our
+    // assertion that the ticket is still pending.
+    client
+        .send(
+            &pty,
+            Control(ControlCmd::PtyInput {
+                command_id: [5; 16],
+                data: b"OK\n".to_vec(),
+            }),
+        )
+        .await;
+    loop {
+        let env = client.receive().await;
+        match env.body {
+            Event(Output(TerminalPatch(patch))) => {
+                assert_eq!(env.session_id, pty);
+                patch.validate().unwrap();
+                assert!(!patch.needs_snapshot(snapshot));
+                snapshot = Some(patch.rev);
+                assert!(
+                    !patch
+                        .dirty_rows
+                        .iter()
+                        .any(|row| row.text.contains("WRONG_SESSION"))
+                );
+                if patch
+                    .dirty_rows
+                    .iter()
+                    .any(|row| row.text.contains("MUX_RESULT_OK"))
+                {
+                    break;
+                }
+            }
+            Event(GateResolved { .. }) => panic!("invalid decision resolved a gate"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        hub.pending_permissions
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    client
+        .send(
+            MAC,
+            Control(ControlCmd::Decide {
+                command_id: [6; 16],
+                decision: valid,
+            }),
+        )
+        .await;
+    loop {
+        let env = client.receive().await;
+        if let Event(GateResolved { gate_id, decision }) = env.body {
+            assert_eq!(env.session_id, MAC);
+            assert_eq!(gate_id, gate.gate_id);
+            assert_eq!(decision, GateDecision::Approve);
+            break;
+        }
+    }
+    let (code, payload) = verdict.await.unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(payload["decision"], "approve");
+
+    client
+        .send(
+            MAC,
+            Control(ControlCmd::Steer {
+                command_id: [7; 16],
+                text: "Run the tests".into(),
+            }),
+        )
+        .await;
+    update_summary("Reviewing changes");
+    loop {
+        let env = client.receive().await;
+        if let Event(Output(Text(line))) = env.body {
+            assert_ne!(line, "Checking the workspace");
+            if line == "Reviewing changes" {
+                assert_eq!(env.session_id, MAC);
+                break;
+            }
+        }
+    }
+    // A fresh IK peer gets the current Mac summary and a full terminal,
+    // even if neither changed. Completed gates must not reappear.
+    client.ws.close(None).await.unwrap();
+    let mut client = MuxController::connect(&url, token(Role::Controller), &secret, host_x).await;
+    assert_eq!(client.epoch, mac_epoch);
+    let (mut replayed, mut full) = (false, false);
+    while !replayed || !full {
+        let env = client.receive().await;
+        match env.body {
+            Event(Output(Text(line))) if line == "Reviewing changes" => {
+                assert_eq!(env.session_id, MAC);
+                replayed = true;
+            }
+            Event(Output(TerminalPatch(patch))) => {
+                assert_eq!(env.session_id, pty);
+                assert_eq!(patch.base_rev, None);
+                assert!(
+                    patch
+                        .dirty_rows
+                        .iter()
+                        .any(|row| row.text.contains("MUX_RESULT_OK"))
+                );
+                full = true;
+            }
+            Event(DecisionGate(_)) => panic!("resolved gate replayed"),
+            _ => {}
+        }
+    }
+    // Let the child finish while the holder object still owns its socket.
+    // The mux must retire that engine without closing the whole route.
+    client
+        .send(
+            &pty,
+            Control(ControlCmd::PtyInput {
+                command_id: [8; 16],
+                data: b"finish\n".to_vec(),
+            }),
+        )
+        .await;
+    loop {
+        let env = client.receive().await;
+        match env.body {
+            Event(Status {
+                tier: ControlTier::LivePty,
+                status: SessionStatus::Exited,
+            }) => {
+                assert_eq!(env.session_id, pty);
+                break;
+            }
+            Event(Output(Text(line))) => assert_ne!(line, "Reviewing changes"),
+            _ => {}
+        }
+    }
+    drop(holder);
+    {
+        let steers = hub.pending_steers.lock().unwrap();
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].runtime.as_deref(), Some("claude-code"));
+        assert_eq!(steers[0].session_id.as_deref(), Some(MAC));
+        assert_eq!(steers[0].repo_key.as_deref(), Some(repo.as_str()));
+        assert_eq!(steers[0].note, "Run the tests");
+    }
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
+// Exercise the race between an encrypted challenge and a changed local
+// permission without relying on timing of the 500 ms snapshot loop.
+#[tokio::test]
+async fn hub_mux_rechecks_the_local_operation_and_revocation_at_dispatch() {
+    use crate::live_control::HubMux;
+    use crate::live_relay::RelaySource;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let dir = TempDir::new("mux-scope");
+    let hub = isolated_hub(&dir);
+    let repo = crate::handoff::canonical_repo_key(&dir.0);
+    let waiter = permission_hook(&hub, &repo, "hook-only");
+    timeout(Duration::from_secs(5), async {
+        while hub.pending_permissions.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let signer = SigningKey::generate(&mut OsRng);
+    let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+    let mut store = paired_mux_store(&dir, &signer, &secret);
+    let (host_ed, host_x) = store.host_public_keys();
+    let mut mux = HubMux::new(hub.clone(), Some(MUX_DEVICE));
+    let (init, msg1) = proto::NoiseInitiator::start(&secret, host_x, &mut OsRng).unwrap();
+    let (mut peer, msg2) = store.respond(&msg1).unwrap();
+    let mut transport = init.finish(&msg2).unwrap();
+    let epoch = mux.epoch();
+    let ping = encrypt_env(
+        &mut transport,
+        MUX_PROFILE,
+        "control",
+        epoch,
+        1,
+        MessageBody::Ping,
+    );
+    mux.command(&mut store, &mut peer, &ping, None).unwrap();
+    let gate = mux
+        .updates(&mut store, &mut peer)
+        .unwrap()
+        .into_iter()
+        .find_map(|bytes| {
+            let plaintext = transport.decrypt(&bytes).unwrap();
+            let env = proto::decode_envelope(&plaintext, MUX_PROFILE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(env.session_id, "hook-only");
+            match env.body {
+                MessageBody::Event(proto::AgentEvent::DecisionGate(gate)) => Some(gate),
+                _ => None,
+            }
+        })
+        .expect("a pending hook can precede its first activity report");
+    let ctx = GateContext {
+        host_ed25519_pub: &host_ed,
+        session_epoch: epoch,
+        boot_epoch: gate.boot_epoch,
+        session_id: "hook-only",
+    };
+    let mut decision = gate
+        .new_decision(
+            GateDecision::Approve,
+            MUX_DEVICE,
+            SignatureAlgorithm::Ed25519,
+            &mut OsRng,
+        )
+        .unwrap();
+    decision.signature.bytes = signer
+        .sign(&proto::canonical_gate_signing_bytes(&ctx, &decision))
+        .to_bytes()
+        .to_vec();
+    let original = hub
+        .pending_permissions
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    assert!(gate.expires_at_ms <= original.expires_at_ms);
+    for seq in 2..=5 {
+        let mut ticket = original.clone();
+        match seq {
+            2 => ticket.expires_at_ms = now_ms() - 1,
+            3 => ticket.operation["command"] = "changed".into(),
+            4 => {
+                ticket.operation["command"] = "changed".into();
+                ticket.operation_digest =
+                    crate::remote_control::compute_operation_digest(&ticket.operation);
+            }
+            _ => assert!(store.revoke_device(MUX_DEVICE).unwrap()),
+        }
+        hub.pending_permissions
+            .lock()
+            .unwrap()
+            .insert(ticket.local_id.clone(), ticket);
+        let cmd = ControlCmd::Decide {
+            command_id: [seq as u8; 16],
+            decision: decision.clone(),
+        };
+        let bytes = encrypt_env(
+            &mut transport,
+            MUX_PROFILE,
+            "hook-only",
+            epoch,
+            seq,
+            MessageBody::Control(cmd),
+        );
+        assert!(mux.command(&mut store, &mut peer, &bytes, None).is_err());
+        assert_eq!(
+            hub.pending_permissions.lock().unwrap()[&original.local_id].status,
+            "pending"
+        );
+    }
+    assert!(peer.is_closed());
+    drop(waiter);
 }

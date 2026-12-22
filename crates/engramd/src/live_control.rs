@@ -111,6 +111,13 @@ struct TrustData {
 }
 
 impl TrustData {
+    fn record_receipt(&mut self, key: (DeviceId, [u8; 16])) {
+        if self.receipts.len() == 4096 {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back(key);
+    }
+
     fn public_keys(&self) -> ([u8; 32], [u8; 32]) {
         (
             ed25519_dalek::SigningKey::from_bytes(&self.ed25519_seed)
@@ -768,6 +775,11 @@ pub enum OperationRoute {
     Pending(proto::DecisionGate),
 }
 
+enum GateSource {
+    Operation(Option<i64>),
+    LocalTicket(i64),
+}
+
 struct PendingGate {
     gate: proto::IssuedGate,
     opened: Instant,
@@ -961,7 +973,7 @@ impl GateRegistry {
         device: &DeviceEnrollment,
         action: Operation,
         kind: GateKind,
-        ttl: Option<i64>,
+        source: GateSource,
     ) -> LiveResult<proto::DecisionGate> {
         let now = now_ms();
         self.observe_clock(now)?;
@@ -977,10 +989,17 @@ impl GateRegistry {
             &session.context(host, self.boot_epoch),
             &op,
             now,
-            ttl.unwrap_or(default_ttl),
+            match source {
+                GateSource::Operation(ttl) => ttl.unwrap_or(default_ttl),
+                GateSource::LocalTicket(deadline) => deadline.saturating_sub(now).min(default_ttl),
+            },
             &mut OsRng,
         )?;
-        let summary = if kind == GateKind::ClearTaint {
+        let summary = if matches!(source, GateSource::LocalTicket(_)) {
+            // The signed content hash binds the local hook's private payload.
+            // Present its actual command or question, never the raw hook input.
+            sanitize_summary(&format!("{} · {}", op.tool_name, op.argv.join(" ")))
+        } else if kind == GateKind::ClearTaint {
             "Clear session taint".into()
         } else {
             let mut fields = serde_json::to_value(op.as_ref())?;
@@ -1094,6 +1113,57 @@ impl GateRegistry {
 }
 
 impl DeviceTrustStore {
+    /// Keep the directory lock until the caller finishes authorization and
+    /// records any durable receipt. Only the Noise identity selects a grant.
+    fn receive_request(
+        &mut self,
+        peer: &mut RemotePeer,
+        frame: &[u8],
+    ) -> LiveResult<Option<(File, DeviceEnrollment, proto::Envelope)>> {
+        if peer.host != self.host_public_keys().1 {
+            return Err("wrong Noise host".into());
+        }
+        let plaintext = peer.receive(frame)?;
+        let lock = self.refresh_locked()?;
+        let device = self.peer_device(peer)?;
+        Ok(proto::decode_envelope(&plaintext, device.display_profile)?
+            .map(|request| (lock, device, request)))
+    }
+
+    fn peer_device(&self, peer: &mut RemotePeer) -> LiveResult<DeviceEnrollment> {
+        let Connection::Active(transport) = &peer.connection else {
+            return Err("unconfirmed peer".into());
+        };
+        let Some(paired) = self
+            .data
+            .devices
+            .iter()
+            .find(|d| !d.revoked && &d.device.x25519_pub == transport.peer_static())
+        else {
+            peer.connection = Connection::Closed;
+            return Err("unknown or revoked peer".into());
+        };
+        Ok(paired.device.clone())
+    }
+
+    fn mark_seen(&mut self, id: DeviceId) -> LiveResult<bool> {
+        let now = now_ms();
+        self.gates.observe_clock(now)?;
+        let paired = self
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| d.device.device_id == id)
+            .ok_or("unknown device")?;
+        let update = paired
+            .last_seen_ms
+            .is_none_or(|last| now.saturating_sub(last) >= 30_000);
+        if update {
+            paired.last_seen_ms = Some(now);
+        }
+        Ok(update)
+    }
+
     pub fn gate_state(&mut self, id: &str) -> LiveResult<Option<GateState>> {
         let _lock = self.refresh_locked()?;
         Ok(self.gates.state(id))
@@ -1133,7 +1203,7 @@ impl DeviceTrustStore {
             device,
             action,
             kind,
-            ttl_ms,
+            GateSource::Operation(ttl_ms),
         )?))
     }
 
@@ -1153,7 +1223,7 @@ impl DeviceTrustStore {
             device,
             Operation::ClearTaint,
             GateKind::ClearTaint,
-            None,
+            GateSource::Operation(None),
         )
     }
 }
@@ -1205,6 +1275,106 @@ fn patch_body(patch: proto::TerminalPatch) -> MessageBody {
     MessageBody::Event(proto::AgentEvent::Output(
         proto::OutputPayload::TerminalPatch(patch),
     ))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePtyMeta {
+    pub session_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at_ms: i64,
+}
+
+struct PtySidecar(PathBuf);
+
+impl Drop for PtySidecar {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct PtyHolder {
+    sidecar: PtySidecar,
+    session: PtySession,
+}
+
+impl PtyHolder {
+    fn spawn(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let meta = LivePtyMeta {
+            session_id: id.into(),
+            // Arguments and environment can contain credentials.
+            command: config.program.clone(),
+            cwd: std::path::absolute(config.cwd.as_deref().unwrap_or(Path::new(".")))?
+                .to_string_lossy()
+                .into_owned(),
+            started_at_ms: now_ms(),
+        };
+        let session = PtySession::spawn(dir, id, config)?;
+        let path = session.socket_path().with_extension("meta.json");
+        let tmp = path.with_extension(format!("{}.tmp", random_id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        // The same guard cleans up partial writes and the published file.
+        let mut sidecar = PtySidecar(tmp);
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&serde_json::to_vec(&meta)?)?;
+        fs::rename(&sidecar.0, &path)?;
+        sidecar.0 = path;
+        Ok(Self { sidecar, session })
+    }
+}
+
+/// A sidecar is only a discovery hint. Bind its session ID back to the
+/// exact socket name and authenticate the live peer before returning it.
+pub fn discover_live_pty_sessions(dir: &Path) -> Vec<LivePtyMeta> {
+    let root = pty::pty_socket_dir(dir);
+    if !root.is_dir() || pty::ensure_secure_dir(&root).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let uid = pty::current_euid();
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_name().to_str()?.ends_with(".meta.json")
+                || !entry.file_type().ok()?.is_file()
+            {
+                return None;
+            }
+            let path = entry.path();
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .ok()?;
+            let stat = file.metadata().ok()?;
+            if !stat.is_file() || stat.uid() != uid || stat.mode() & 0o7777 != 0o600 {
+                return None;
+            }
+            let meta: LivePtyMeta =
+                serde_json::from_reader(io::BufReader::new(file.take(64 * 1024))).ok()?;
+            validate_pty_session_id(&meta.session_id).ok()?;
+            let socket = pty::socket_path(dir, &meta.session_id).ok()?;
+            if socket.with_extension("meta.json") != path {
+                return None;
+            }
+            let stat = socket.symlink_metadata().ok()?;
+            if !stat.file_type().is_socket() || stat.uid() != uid || stat.mode() & 0o077 != 0 {
+                return None;
+            }
+            // Do not send Attach: a probe must not consume a pending screen diff.
+            let stream = UnixStream::connect(socket).ok()?;
+            pty::verify_peer_uid(&stream, uid).ok()?;
+            Some(meta)
+        })
+        .collect()
 }
 
 /// A bridge attaches to an existing holder. Dropping it disconnects only this
@@ -1350,12 +1520,13 @@ impl Drop for AttachedPty {
 }
 
 enum Adapter {
+    Hub(ControlTier),
     Native {
         harness: Harness,
         turn_id: Option<String>,
         input: Arc<Mutex<dyn Write + Send>>,
     },
-    Pty(PtySession),
+    Pty(PtyHolder),
     Attached(AttachedPty),
     Observed(TranscriptTail),
 }
@@ -1452,7 +1623,7 @@ impl LiveSessionEngine {
 
     pub fn run_wrapped_session(dir: &Path, config: PtyConfig) -> LiveResult<Self> {
         let id = random_id();
-        let pty = PtySession::spawn(dir, &id, config)?;
+        let pty = PtyHolder::spawn(dir, &id, config)?;
         Self::new(id, Adapter::Pty(pty))
     }
 
@@ -1472,6 +1643,7 @@ impl LiveSessionEngine {
     }
     pub fn tier(&self) -> ControlTier {
         match self.adapter {
+            Adapter::Hub(tier) => tier,
             Adapter::Native { .. } => ControlTier::NativeRpc,
             Adapter::Pty(_) | Adapter::Attached(_) => ControlTier::LivePty,
             Adapter::Observed(_) => ControlTier::ObservedHook,
@@ -1530,7 +1702,7 @@ impl LiveSessionEngine {
 
     fn pty(&self) -> LiveResult<&PtySession> {
         match &self.adapter {
-            Adapter::Pty(session) => Ok(session),
+            Adapter::Pty(holder) => Ok(&holder.session),
             _ => Err("expected live PTY".into()),
         }
     }
@@ -1640,28 +1812,13 @@ impl LiveSessionEngine {
         frame: &[u8],
         execute: impl FnOnce(Operation) -> LiveResult<()>,
     ) -> LiveResult<Vec<Vec<u8>>> {
-        if peer.host != store.host_public_keys().1 {
-            return Err("wrong Noise host".into());
-        }
-        let plaintext = peer.receive(frame)?;
+        let Some((lock, device, request)) = store.receive_request(peer, frame)? else {
+            return Ok(Vec::new());
+        };
         let Connection::Active(transport) = &mut peer.connection else {
             unreachable!()
         };
-        let lock = store.refresh_locked()?;
-        let Some(paired) = store
-            .data
-            .devices
-            .iter_mut()
-            .find(|d| !d.revoked && &d.device.x25519_pub == transport.peer_static())
-        else {
-            peer.connection = Connection::Closed;
-            return Err("unknown or revoked peer".into());
-        };
-        let device = paired.device.clone();
         let profile = device.display_profile;
-        let Some(request) = proto::decode_envelope(&plaintext, profile)? else {
-            return Ok(Vec::new());
-        };
         let id = device.device_id;
         if request.session_id != self.id
             || request.session_epoch != self.epoch
@@ -1671,14 +1828,7 @@ impl LiveSessionEngine {
         }
         peer.last_received_seq = request.seq;
         peer.can_view = device.caps.contains(DeviceCaps::VIEW);
-        let now = now_ms();
-        store.gates.observe_clock(now)?;
-        let update_seen = paired
-            .last_seen_ms
-            .is_none_or(|last| now.saturating_sub(last) >= 30_000);
-        if update_seen {
-            paired.last_seen_ms = Some(now);
-        }
+        let update_seen = store.mark_seen(id)?;
         let mut effect = None;
         let mut durable = false;
         let mut body = match request.body {
@@ -1710,10 +1860,7 @@ impl LiveSessionEngine {
                 let (body, action) = self.dispatch(store, &device, cmd, request.seq)?;
                 effect = action;
                 if durable {
-                    if store.data.receipts.len() == 4096 {
-                        store.data.receipts.pop_front();
-                    }
-                    store.data.receipts.push_back(key);
+                    store.data.record_receipt(key);
                 }
                 body
             }
@@ -1815,7 +1962,7 @@ impl LiveSessionEngine {
                         device,
                         action,
                         GateKind::Exec,
-                        None,
+                        GateSource::Operation(None),
                     )?;
                     MessageBody::Event(Event::DecisionGate(gate))
                 } else {
@@ -1826,6 +1973,14 @@ impl LiveSessionEngine {
             Steer { .. } => return Err("steer requires native RPC".into()),
         };
         Ok((body, effect))
+    }
+
+    fn patch_after(&self, previous: Option<u64>) -> LiveResult<Option<proto::TerminalPatch>> {
+        match self.take_patch()? {
+            Some(patch) if !patch.needs_snapshot(previous) => Ok(Some(patch)),
+            None if previous.is_some() => Ok(None),
+            _ => Ok(Some(self.full_snapshot()?)),
+        }
     }
 
     /// Stream only after the first authenticated command. A quiet controller
@@ -1841,10 +1996,8 @@ impl LiveSessionEngine {
         if !peer.can_view || self.tier() != ControlTier::LivePty {
             return Ok(Vec::new());
         }
-        let patch = match self.take_patch()? {
-            Some(patch) if !patch.needs_snapshot(peer.last_patch_rev) => patch,
-            None if peer.last_patch_rev.is_some() => return Ok(Vec::new()),
-            _ => self.full_snapshot()?,
+        let Some(patch) = self.patch_after(peer.last_patch_rev)? else {
+            return Ok(Vec::new());
         };
         store.refresh()?;
         let Some(device) = store.devices().iter().find(|d| {
@@ -1865,17 +2018,32 @@ impl LiveSessionEngine {
         profile: DisplayProfile,
         body: MessageBody,
     ) -> LiveResult<Vec<Vec<u8>>> {
+        let mut seq = self.seq;
+        let result = self.encrypt_sequenced(transport, profile, body, &mut seq);
+        self.seq = seq;
+        result
+    }
+
+    // In multiplexed mode the entire route shares a sender sequence,
+    // including the individual chunks of a large snapshot.
+    fn encrypt_sequenced(
+        &self,
+        transport: &mut proto::Transport,
+        profile: DisplayProfile,
+        body: MessageBody,
+        seq: &mut u64,
+    ) -> LiveResult<Vec<Vec<u8>>> {
         use proto::{AgentEvent::Output, OutputPayload};
         let mut response = proto::Envelope {
             session_id: self.id.clone(),
             session_epoch: self.epoch,
-            seq: self.seq.checked_add(1).ok_or("sequence exhausted")?,
+            seq: seq.checked_add(1).ok_or("sequence exhausted")?,
             timestamp_ms: now_ms(),
             body,
         };
         match proto::encode_envelope(&response, profile) {
             Ok(plain) => {
-                self.seq = response.seq;
+                *seq = response.seq;
                 Ok(vec![transport.encrypt(&plain)?])
             }
             Err(proto::WireError::FrameTooLarge) => {
@@ -1900,8 +2068,8 @@ impl LiveSessionEngine {
                 chunks
                     .into_iter()
                     .map(|chunk| {
-                        self.seq = self.seq.checked_add(1).ok_or("sequence exhausted")?;
-                        response.seq = self.seq;
+                        *seq = seq.checked_add(1).ok_or("sequence exhausted")?;
+                        response.seq = *seq;
                         response.body =
                             MessageBody::Event(Output(OutputPayload::SnapshotChunk(chunk)));
                         Ok(transport.encrypt(&proto::encode_envelope(&response, profile)?)?)
@@ -1909,6 +2077,964 @@ impl LiveSessionEngine {
                     .collect()
             }
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+pub(crate) use hub_mux::HubMux;
+
+mod hub_mux {
+    use super::*;
+    use crate::handoff::{normalize_runtime_id, runtime_display_label};
+    use crate::hub::{ActiveSessionInfo, HubState};
+    use crate::live_relay::{OperationExecutor, RelaySource};
+    use crate::remote_control::{self, LocalPermissionTicket};
+    use engram_core::redact::redact_secrets;
+    use proto::{AgentEvent as Event, OutputPayload, SessionStatus};
+
+    const POLL: Duration = Duration::from_millis(500);
+
+    // Keep the original hub key for dispatch. A provider ID may be absent,
+    // longer than the wire limit, or in use in another repository.
+    #[derive(PartialEq, Eq)]
+    enum Source {
+        Pty(i64),
+        Mac {
+            // A permission hook may arrive before an activity record exists.
+            key: Option<String>,
+            runtime: String,
+            repo: String,
+            sid: Option<String>,
+        },
+    }
+
+    struct View {
+        source: Source,
+        tier: ControlTier,
+        status: SessionStatus,
+        descriptor: String,
+        text: Option<String>,
+    }
+
+    struct Session {
+        engine: LiveSessionEngine,
+        view: View,
+        revision: Option<u64>,
+    }
+
+    struct Binding {
+        session_id: String,
+        gate: proto::DecisionGate,
+    }
+
+    pub(crate) struct HubMux {
+        hub: Arc<HubState>,
+        expected_device: Option<DeviceId>,
+        epoch: u64,
+        sent: u64,
+        sessions: HashMap<String, Session>,
+        ids: WireIds,
+        // Local map key -> exact signed challenge. Never accept a local ID
+        // from a controller, including in a signed reply.
+        gates: HashMap<String, Binding>,
+        last_scan: Option<Instant>,
+        // A holder can keep its socket open briefly after reporting child exit.
+        exited: HashMap<String, i64>,
+    }
+
+    // Status has no display fields. A record separator distinguishes this
+    // display-only Text event from provider output without a new wire tag.
+    fn descriptor(label: &str, agent: &str, repo: &str, read_only: bool) -> String {
+        let clean = |s: &str| {
+            sanitize_summary(&redact_secrets(s))
+                .chars()
+                .take(160)
+                .collect::<String>()
+        };
+        let repo = Path::new(repo)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(repo);
+        let label = if label.trim().is_empty() {
+            clean(&runtime_display_label(agent))
+        } else {
+            clean(label)
+        };
+        let data = json!({"label": label, "agent": clean(agent), "repo": clean(repo), "readOnly": read_only});
+        format!("\u{1e}edith-session:{data}")
+    }
+
+    fn active(info: &ActiveSessionInfo, now: i64) -> bool {
+        // Same visibility window as handoff::list_active_sessions_json,
+        // without running process discovery or collapsing sibling sessions.
+        now.saturating_sub(info.last_seen_ms) <= 10 * 60_000
+            && info.last_event != "SessionEnd"
+            && !info.dismissed_at_ms.is_some_and(|t| info.last_seen_ms <= t)
+    }
+
+    // A late command or a saved console draft must never move to a sibling
+    // repository when a session disappears or the scan order changes. Keep
+    // each wire ID bound for this epoch. PTY IDs are fixed by their holders.
+    #[derive(Default)]
+    struct WireIds {
+        owners: HashMap<String, Option<[u8; 32]>>,
+    }
+
+    impl WireIds {
+        fn mac(
+            &mut self,
+            sid: &str,
+            runtime: &str,
+            repo: &str,
+            taken: &HashMap<String, View>,
+        ) -> LiveResult<String> {
+            let owner: [u8; 32] = Sha256::digest(serde_json::to_vec(&(runtime, repo, sid))?).into();
+            let available = |id: &str| {
+                !taken.contains_key(id) && self.owners.get(id).is_none_or(|v| *v == Some(owner))
+            };
+            let id = if !sid.is_empty()
+                && sid.len() <= 96
+                && sid.bytes().all(|b| b.is_ascii_graphic())
+                && available(sid)
+            {
+                sid.to_owned()
+            } else {
+                let mut id = format!("mac-{}", hex::encode(owner));
+                while !available(&id) {
+                    id = format!("mac-{}", hex::encode(Sha256::digest(id.as_bytes())));
+                }
+                id
+            };
+            self.owners.insert(id.clone(), Some(owner));
+            Ok(id)
+        }
+    }
+
+    #[test]
+    fn wire_ids_stay_bound_when_sibling_repositories_come_and_go() {
+        let mut ids = WireIds::default();
+        let views = HashMap::new();
+        let assign = |ids: &mut WireIds, repo| ids.mac("shared", "codex", repo, &views).unwrap();
+        assert_eq!(assign(&mut ids, "b"), "shared");
+        // Repository a now sorts first, then b drops out of the next scan.
+        let sibling = assign(&mut ids, "a");
+        assert_ne!(sibling, "shared");
+        assert_eq!(assign(&mut ids, "b"), "shared");
+        assert_eq!(assign(&mut ids, "a"), sibling);
+        assert_ne!(ids.mac(&sibling, "codex", "c", &views).unwrap(), sibling);
+    }
+
+    struct Snapshot {
+        views: HashMap<String, View>,
+        tickets: Vec<(String, String, LocalPermissionTicket)>,
+    }
+
+    fn snapshot(
+        hub: &HubState,
+        device: &DeviceEnrollment,
+        ids: &mut WireIds,
+    ) -> LiveResult<Snapshot> {
+        let now = now_ms();
+        let mut views = HashMap::new();
+        let mut active_sessions: Vec<_> = hub
+            .active_sessions
+            .lock()
+            .map_err(|_| "sessions unavailable")?
+            .iter()
+            .filter(|(_, s)| active(s, now))
+            .map(|(k, s)| (k.clone(), s.clone()))
+            .collect();
+        let mut tickets: Vec<_> = hub
+            .pending_permissions
+            .lock()
+            .map_err(|_| "permissions unavailable")?
+            .iter()
+            .filter(|(_, t)| t.status == "pending" && t.expires_at_ms > now)
+            .map(|(key, t)| (key.clone(), t.clone()))
+            .collect();
+
+        if device
+            .caps
+            .intersects(DeviceCaps::VIEW | DeviceCaps::PTY_WRITE)
+        {
+            for meta in discover_live_pty_sessions(&hub.data_dir) {
+                let command = Path::new(&meta.command)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Terminal");
+                ids.owners.insert(meta.session_id.clone(), None);
+                views.insert(
+                    meta.session_id,
+                    View {
+                        source: Source::Pty(meta.started_at_ms),
+                        tier: ControlTier::LivePty,
+                        status: SessionStatus::Running,
+                        descriptor: descriptor(
+                            command,
+                            "terminal",
+                            &meta.cwd,
+                            !device.caps.contains(DeviceCaps::PTY_WRITE),
+                        ),
+                        text: None,
+                    },
+                );
+            }
+        }
+        active_sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, info) in active_sessions {
+            let sid = info.session_id.as_deref().unwrap_or("");
+            let runtime = normalize_runtime_id(&info.runtime);
+            let id = ids.mac(sid, &runtime, &info.repo_key, &views)?;
+            let tier = if !sid.is_empty() && matches!(runtime.as_str(), "claude-code" | "codex") {
+                ControlTier::NativeRpc
+            } else {
+                ControlTier::ObservedHook
+            };
+            let status = match info.session_state.as_str() {
+                "blocked" => SessionStatus::WaitingPermission,
+                "waiting" | "idle" => SessionStatus::Idle,
+                "error" | "failed" => SessionStatus::Error,
+                _ => SessionStatus::Running,
+            };
+            let output = info
+                .last_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&info.last_event);
+            let mut text = redact_secrets(output);
+            if text.starts_with('\u{1e}') {
+                text.insert(0, '\u{1e}');
+            }
+            text.truncate(
+                text.floor_char_boundary(
+                    proto::max_frame_for_profile(device.display_profile) - 256,
+                ),
+            );
+            views.insert(
+                id,
+                View {
+                    tier,
+                    status,
+                    descriptor: descriptor(
+                        &info.label,
+                        &runtime,
+                        &info.repo_key,
+                        sid.is_empty() || !device.caps.contains(DeviceCaps::STEER),
+                    ),
+                    text: (!text.is_empty()).then_some(text),
+                    source: Source::Mac {
+                        key: Some(key),
+                        runtime,
+                        repo: info.repo_key,
+                        sid: info.session_id,
+                    },
+                },
+            );
+        }
+
+        // A hook can block before the first activity record arrives. It still
+        // needs a session and an independently verifiable challenge.
+        let mut pending = Vec::new();
+        tickets.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, t) in tickets {
+            let runtime = normalize_runtime_id(&t.runtime);
+            let mut matches = views
+                .iter()
+                .filter(|(_, v)| {
+                    matches!(&v.source,
+                        Source::Mac { runtime: rt, repo, sid, .. } if rt == &runtime
+                            && sid.as_deref() == Some(&t.session_id)
+                            && t.repo_key.as_ref().is_none_or(|r| repo == r)
+                    )
+                })
+                .map(|(id, _)| id.clone());
+            // An unscoped hook must never select an arbitrary sibling repository.
+            let id = match (matches.next(), matches.next()) {
+                (Some(id), None) => id,
+                _ => ids.mac(
+                    &t.session_id,
+                    &runtime,
+                    t.repo_key.as_deref().unwrap_or_default(),
+                    &views,
+                )?,
+            };
+            let status = if t.kind == "question" {
+                SessionStatus::WaitingQuestion
+            } else {
+                SessionStatus::WaitingPermission
+            };
+            let view = views.entry(id.clone()).or_insert_with(|| View {
+                source: Source::Mac {
+                    key: None,
+                    runtime: runtime.clone(),
+                    repo: t.repo_key.clone().unwrap_or_default(),
+                    sid: Some(t.session_id.clone()),
+                },
+                tier: ControlTier::NativeRpc,
+                status,
+                descriptor: descriptor(
+                    &t.agent_label,
+                    &runtime,
+                    t.repo_key.as_deref().unwrap_or(""),
+                    true,
+                ),
+                text: None,
+            });
+            view.tier = ControlTier::NativeRpc;
+            view.status = status;
+            pending.push((key, id, t));
+        }
+        Ok(Snapshot {
+            views,
+            tickets: pending,
+        })
+    }
+
+    // The hook's canonical JSON digest and Edith's typed operation digest
+    // cover different representations. Bind both, plus the particular wait
+    // and its deadline. Rebuild this from the locked ticket at dispatch.
+    fn operation(t: &LocalPermissionTicket) -> LiveResult<Operation> {
+        if remote_control::compute_operation_digest(&t.operation) != t.operation_digest {
+            return Err("stale or changed local permission".into());
+        }
+        let scope = serde_json::to_vec(&(
+            &t.local_id,
+            &t.native_request_id,
+            &t.session_id,
+            &t.kind,
+            t.created_at_ms,
+            t.expires_at_ms,
+            &t.operation_digest,
+            &t.raw_tool_input,
+            t.interactive_answer,
+            &t.interactive_question_key,
+        ))?;
+        let target_path = t
+            .raw_tool_input
+            .as_ref()
+            .and_then(|input| {
+                ["file_path", "path", "notebook_path", "url"]
+                    .iter()
+                    .find_map(|k| input.get(*k).and_then(Value::as_str))
+            })
+            .filter(|s| !s.trim().is_empty())
+            .map(redact_secrets);
+        let summary_text = if let Some(cmd) = t.command.as_deref() {
+            redact_secrets(cmd)
+        } else if let Some(ref tp) = target_path {
+            format!("{} ({tp})", t.summary)
+        } else {
+            redact_secrets(&t.summary)
+        };
+        Ok(Operation::Native(OperationSpec {
+            harness: t.runtime.clone(),
+            tool_name: t.tool_name.clone(),
+            argv: vec![summary_text],
+            cwd: t.cwd.clone(),
+            repo: t.repo_key.clone(),
+            target_path,
+            content_sha256: Some(Sha256::digest(scope).into()),
+            env_delta: vec![],
+        }))
+    }
+
+    impl DeviceTrustStore {
+        fn expire_ticket(&mut self, binding: &Binding) {
+            let id = &binding.gate.gate_id;
+            if self.gates.pending.contains_key(id) {
+                self.gates.finish(id, GateState::Expired);
+            }
+        }
+
+        fn issue_ticket(
+            &mut self,
+            engine: &LiveSessionEngine,
+            device: &DeviceEnrollment,
+            ticket: &LocalPermissionTicket,
+            action: Operation,
+        ) -> LiveResult<proto::DecisionGate> {
+            let kind = if ticket.kind == "question" && ticket.interactive_answer {
+                GateKind::Question
+            } else {
+                // Non-interactive gates (including ExitPlanMode) are yes/no approvals.
+                GateKind::Permission
+            };
+            self.gates.issue(
+                engine,
+                &self.public_keys.0,
+                device,
+                action,
+                kind,
+                GateSource::LocalTicket(ticket.expires_at_ms),
+            )
+        }
+
+        fn resolve_ticket(
+            &mut self,
+            engine: &mut LiveSessionEngine,
+            device: &DeviceEnrollment,
+            command_id: [u8; 16],
+            decision: &proto::SignedGateDecision,
+            ticket: &mut LocalPermissionTicket,
+        ) -> LiveResult<()> {
+            if ticket.status != "pending" || ticket.expires_at_ms <= now_ms() {
+                return Err(proto::GateError::NotPending.into());
+            }
+            let pending = self
+                .gates
+                .pending
+                .get(&decision.gate_id)
+                .ok_or(proto::GateError::NotPending)?;
+            if pending.device_id != device.device_id || pending.action != operation(ticket)? {
+                return Err(proto::GateError::OperationMismatch.into());
+            }
+            let mut answer = None;
+            let choice = match &decision.decision {
+                GateDecision::Approve if ticket.kind == "question" && ticket.interactive_answer => {
+                    return Err("interactive question requires a reply".into());
+                }
+                GateDecision::Approve => "approve",
+                GateDecision::Deny => "deny",
+                GateDecision::Reply(text)
+                    if ticket.kind == "question" && ticket.interactive_answer =>
+                {
+                    let value = remote_control::sanitize_question_text(text, 1000);
+                    if value.trim().is_empty() {
+                        return Err("empty answer".into());
+                    }
+                    answer = Some(value);
+                    "approve"
+                }
+                GateDecision::Reply(text)
+                    if ticket.kind == "question"
+                        && device.caps.contains(DeviceCaps::STEER)
+                        && !text.trim().is_empty() =>
+                {
+                    "reply"
+                }
+                GateDecision::Reply(_) => return Err("reply not permitted".into()),
+            };
+            // Verification consumes the nonce only on a valid signed decision
+            // for this exact gate, context, device and retained operation.
+            self.gates
+                .resolve(engine, &self.public_keys.0, device, decision, false)?;
+            self.data.record_receipt((device.device_id, command_id));
+            self.data.save(&self.dir)?;
+            let now = now_ms();
+            if now >= ticket.expires_at_ms || now >= decision.gate_expires_at_ms {
+                return Err(proto::GateError::Expired.into());
+            }
+            // The waiting hook reads this state while holding the same mutex.
+            // Never fall through to a cloud request if a local wait disappeared.
+            ticket.selected_option_id = answer.as_ref().map(|_| "custom".into());
+            ticket.custom_answer_text = answer;
+            ticket.steering_note = None;
+            ticket.remember_rule = false;
+            ticket.decision = Some(choice.into());
+            ticket.decided_at_ms = Some(now);
+            ticket.status = if choice == "reply" {
+                "answered_elsewhere"
+            } else {
+                "decided"
+            }
+            .into();
+            Ok(())
+        }
+    }
+
+    impl Session {
+        fn steer(&self, hub: &HubState, text: &str) -> LiveResult<()> {
+            let Source::Mac {
+                key: Some(key),
+                runtime,
+                repo,
+                sid: Some(sid),
+            } = &self.view.source
+            else {
+                return Err("no active steering target".into());
+            };
+            // Revalidate against live state, then release the lock before
+            // enqueue_steer_note (which may itself look up the Codex thread).
+            if !hub
+                .active_sessions
+                .lock()
+                .map_err(|_| "sessions unavailable")?
+                .get(key)
+                .is_some_and(|info| {
+                    active(info, now_ms())
+                        && info.session_id.as_ref() == Some(sid)
+                        && &info.repo_key == repo
+                        && normalize_runtime_id(&info.runtime) == *runtime
+                })
+            {
+                return Err("steering target changed".into());
+            }
+            remote_control::enqueue_steer_note(
+                hub,
+                Some(runtime),
+                Some(sid),
+                Some(repo),
+                None,
+                text,
+                false,
+            )
+            .ok_or("empty steering note")?;
+            Ok(())
+        }
+    }
+
+    // A single transport encrypts the batch in send order. Each PTY keeps its
+    // own base revision and snapshot/chunk handling in its session engine.
+    struct Output<'a> {
+        transport: &'a mut proto::Transport,
+        device: &'a DeviceEnrollment,
+        frames: Vec<Vec<u8>>,
+        sent: u64,
+    }
+
+    impl Output<'_> {
+        fn event(&mut self, engine: &LiveSessionEngine, event: Event) -> LiveResult<()> {
+            let frames = engine.encrypt_sequenced(
+                self.transport,
+                self.device.display_profile,
+                MessageBody::Event(event),
+                &mut self.sent,
+            )?;
+            self.frames.extend(frames);
+            Ok(())
+        }
+    }
+
+    impl HubMux {
+        pub(crate) fn new(hub: Arc<HubState>, expected_device: Option<DeviceId>) -> Self {
+            Self {
+                hub,
+                expected_device,
+                epoch: OsRng.next_u64(),
+                sent: 0,
+                sessions: HashMap::new(),
+                ids: WireIds::default(),
+                gates: HashMap::new(),
+                last_scan: None,
+                exited: HashMap::new(),
+            }
+        }
+
+        fn external_decision(&self, key: &str, binding: &Binding) -> Option<GateDecision> {
+            let tickets = self.hub.pending_permissions.lock().ok()?;
+            let ticket = tickets.get(key)?;
+            if !matches!(ticket.status.as_str(), "decided" | "returned")
+                || proto::compute_operation_digest(&operation(ticket).ok()?.spec())
+                    != binding.gate.operation_digest
+            {
+                return None;
+            }
+            match ticket.decision.as_deref()? {
+                "approve" if ticket.interactive_answer => {
+                    if let Some(text) = ticket.custom_answer_text.clone() {
+                        Some(GateDecision::Reply(text))
+                    } else if let Some(opt_id) = ticket.selected_option_id.as_deref() {
+                        let label = ticket
+                            .native_options
+                            .iter()
+                            .find(|o| o.id == opt_id)
+                            .map(|o| o.label.clone())
+                            .unwrap_or_else(|| opt_id.to_string());
+                        Some(GateDecision::Reply(label))
+                    } else {
+                        Some(GateDecision::Approve)
+                    }
+                }
+                "approve" => Some(GateDecision::Approve),
+                "deny" => Some(GateDecision::Deny),
+                _ => None,
+            }
+        }
+
+        fn scan(
+            &mut self,
+            store: &mut DeviceTrustStore,
+            output: &mut Output<'_>,
+            mut snapshot: Snapshot,
+        ) -> LiveResult<()> {
+            self.exited.retain(|id, started| {
+                if snapshot
+                    .views
+                    .get(id)
+                    .is_some_and(|v| v.source == Source::Pty(*started))
+                {
+                    snapshot.views.remove(id);
+                    true
+                } else {
+                    false
+                }
+            });
+            let fresh = self.last_scan.is_none();
+            let can_view = output.device.caps.contains(DeviceCaps::VIEW);
+            let mut old = std::mem::take(&mut self.sessions);
+            for (id, view) in snapshot.views {
+                let existing = old.remove(&id);
+                let (engine, previous, revision) = match existing {
+                    Some(s) if s.view.source == view.source && s.view.tier == view.tier => {
+                        if fresh {
+                            (s.engine, None, None)
+                        } else {
+                            (s.engine, Some(s.view), s.revision)
+                        }
+                    }
+                    other => {
+                        if let Some(s) = other
+                            && can_view
+                            && !fresh
+                            && s.view.tier == ControlTier::LivePty
+                        {
+                            output.event(&s.engine, s.engine.status(SessionStatus::Exited))?;
+                        }
+                        let mut engine = if view.tier == ControlTier::LivePty {
+                            let Ok(engine) =
+                                LiveSessionEngine::bridge_session(&self.hub.data_dir, &id)
+                            else {
+                                continue;
+                            };
+                            engine
+                        } else {
+                            LiveSessionEngine::new(id.clone(), Adapter::Hub(view.tier))?
+                        };
+                        engine.epoch = self.epoch;
+                        (engine, None, None)
+                    }
+                };
+                if can_view {
+                    if previous.as_ref().is_none_or(|v| v.status != view.status) {
+                        output.event(&engine, engine.status(view.status))?;
+                    }
+                    if previous
+                        .as_ref()
+                        .is_none_or(|v| v.descriptor != view.descriptor)
+                    {
+                        output.event(
+                            &engine,
+                            Event::Output(OutputPayload::Text(view.descriptor.clone())),
+                        )?;
+                    }
+                    if previous.as_ref().is_none_or(|v| v.text != view.text)
+                        && let Some(text) = &view.text
+                    {
+                        output.event(&engine, Event::Output(OutputPayload::Text(text.clone())))?;
+                    }
+                }
+                self.sessions.insert(
+                    id,
+                    Session {
+                        engine,
+                        view,
+                        revision,
+                    },
+                );
+            }
+            if !fresh && can_view {
+                for s in old.values() {
+                    output.event(&s.engine, s.engine.status(SessionStatus::Exited))?;
+                }
+            }
+
+            let mut old_gates = std::mem::take(&mut self.gates);
+            if output.device.caps.contains(DeviceCaps::DECIDE) {
+                for (key, id, ticket) in snapshot.tickets {
+                    let Some(session) = self.sessions.get(&id) else {
+                        continue;
+                    };
+                    let Ok(action) = operation(&ticket) else {
+                        continue;
+                    };
+                    if let Some(binding) = old_gates.remove(&key) {
+                        let current =
+                            binding.session_id == id
+                                && binding.gate.expires_at_ms > now_ms()
+                                && store.gates.pending.get(&binding.gate.gate_id).is_some_and(
+                                    |p| {
+                                        p.device_id == output.device.device_id && p.action == action
+                                    },
+                                );
+                        if current {
+                            if fresh {
+                                output.event(
+                                    &session.engine,
+                                    Event::DecisionGate(binding.gate.clone()),
+                                )?;
+                            }
+                            self.gates.insert(key, binding);
+                            continue;
+                        }
+                        store.expire_ticket(&binding);
+                    }
+                    if let Ok(gate) =
+                        store.issue_ticket(&session.engine, output.device, &ticket, action)
+                    {
+                        output.event(&session.engine, Event::DecisionGate(gate.clone()))?;
+                        self.gates.insert(
+                            key,
+                            Binding {
+                                session_id: id,
+                                gate,
+                            },
+                        );
+                    }
+                }
+            }
+            for (key, binding) in old_gates {
+                // Another route or the local UI may have answered first.
+                // Never manufacture a verdict for an expired or removed wait.
+                if !fresh
+                    && output.device.caps.contains(DeviceCaps::DECIDE)
+                    && let Some(s) = self
+                        .sessions
+                        .get(&binding.session_id)
+                        .or_else(|| old.get(&binding.session_id))
+                    && let Some(decision) = self.external_decision(&key, &binding)
+                {
+                    output.event(
+                        &s.engine,
+                        Event::GateResolved {
+                            gate_id: binding.gate.gate_id.clone(),
+                            decision,
+                        },
+                    )?;
+                }
+                store.expire_ticket(&binding);
+            }
+            self.last_scan = Some(Instant::now());
+            Ok(())
+        }
+    }
+
+    impl RelaySource for HubMux {
+        fn epoch(&self) -> u64 {
+            self.epoch
+        }
+
+        fn updates(
+            &mut self,
+            store: &mut DeviceTrustStore,
+            peer: &mut RemotePeer,
+        ) -> LiveResult<Vec<Vec<u8>>> {
+            let mut due = self.last_scan.is_none_or(|t| t.elapsed() >= POLL);
+            let mut patches = Vec::new();
+            if peer.can_view && self.last_scan.is_some() {
+                for (id, s) in &self.sessions {
+                    let Source::Pty(started) = s.view.source else {
+                        continue;
+                    };
+                    match s.engine.patch_after(s.revision) {
+                        Ok(Some(patch)) => patches.push((id.clone(), started, patch)),
+                        Err(err)
+                            if matches!(err.downcast_ref(), Some(pty::PtyError::SessionClosed)) =>
+                        {
+                            self.exited.insert(id.clone(), started);
+                            due = true;
+                        }
+                        // A slow or closed holder must never stop its peers.
+                        _ => {}
+                    }
+                }
+            }
+            if !due && patches.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Refresh once for the entire batch, after all blocking PTY I/O.
+            store.refresh()?;
+            let device = store.peer_device(peer)?;
+            let Connection::Active(transport) = &mut peer.connection else {
+                unreachable!()
+            };
+            let mut output = Output {
+                transport,
+                device: &device,
+                frames: Vec::new(),
+                sent: self.sent,
+            };
+            if due {
+                store.gates.observe_clock(now_ms())?;
+                let state = snapshot(&self.hub, &device, &mut self.ids)?;
+                self.scan(store, &mut output, state)?;
+            }
+            if device.caps.contains(DeviceCaps::VIEW) {
+                for (id, started, patch) in patches {
+                    let Some(s) = self.sessions.get_mut(&id) else {
+                        continue;
+                    };
+                    if s.view.source != Source::Pty(started) || patch.needs_snapshot(s.revision) {
+                        continue;
+                    }
+                    let rev = patch.rev;
+                    if output
+                        .event(
+                            &s.engine,
+                            Event::Output(OutputPayload::TerminalPatch(patch)),
+                        )
+                        .is_ok()
+                    {
+                        s.revision = Some(rev);
+                    } else {
+                        s.revision = None;
+                    }
+                }
+            }
+            self.sent = output.sent;
+            Ok(output.frames)
+        }
+
+        fn command(
+            &mut self,
+            store: &mut DeviceTrustStore,
+            peer: &mut RemotePeer,
+            frame: &[u8],
+            _executor: Option<&OperationExecutor>,
+        ) -> LiveResult<Vec<Vec<u8>>> {
+            let Some((lock, device, env)) = store.receive_request(peer, frame)? else {
+                return Ok(Vec::new());
+            };
+            if self
+                .expected_device
+                .is_some_and(|id| id != device.device_id)
+            {
+                peer.connection = Connection::Closed;
+                return Err("wrong device for hub route".into());
+            }
+            if env.session_epoch != self.epoch || env.seq <= peer.last_received_seq {
+                return Err("stale hub envelope".into());
+            }
+            let Connection::Active(transport) = &mut peer.connection else {
+                unreachable!()
+            };
+            let profile = device.display_profile;
+            let seen = store.mark_seen(device.device_id)?;
+            if seen {
+                store.data.save(&store.dir)?;
+            }
+            // Controllers confirm IK with Ping or ResumeFrom, before they know
+            // which sessions exist. Only a confirmed peer resets the snapshot.
+            if matches!(env.body, MessageBody::Ping | MessageBody::ResumeFrom { .. }) {
+                self.sent = self.sent.checked_add(1).ok_or("sequence exhausted")?;
+                let resume = matches!(env.body, MessageBody::ResumeFrom { .. });
+                let body = if resume {
+                    MessageBody::Ack { seq: env.seq }
+                } else {
+                    MessageBody::Pong
+                };
+                let plain = proto::encode_envelope(
+                    &proto::Envelope {
+                        seq: self.sent,
+                        timestamp_ms: now_ms(),
+                        body,
+                        ..env
+                    },
+                    profile,
+                )?;
+                let response = transport.encrypt(&plain)?;
+                if peer.last_received_seq == 0 || resume {
+                    self.last_scan = None;
+                }
+                peer.last_received_seq = env.seq;
+                peer.can_view = device.caps.contains(DeviceCaps::VIEW);
+                return Ok(vec![response]);
+            }
+            let MessageBody::Control(cmd) = env.body else {
+                return Err("expected a controller command".into());
+            };
+            if peer.last_received_seq == 0 || self.last_scan.is_none() {
+                return Err("hub session list not confirmed".into());
+            }
+            let session = self
+                .sessions
+                .get_mut(&env.session_id)
+                .ok_or("unknown hub session")?;
+            peer.last_received_seq = env.seq;
+            authorize_command(device.caps, session.engine.tier(), &cmd)?;
+            let command_id = cmd.command_id();
+            if store
+                .data
+                .receipts
+                .contains(&(device.device_id, command_id))
+                || !session
+                    .engine
+                    .record_command(Some(device.device_id), command_id)
+            {
+                return Err("duplicate hub command".into());
+            }
+            let ack = MessageBody::Ack { seq: env.seq };
+            let response = match cmd {
+                ControlCmd::Decide { decision, .. } => {
+                    let key = self
+                        .gates
+                        .iter()
+                        .find(|(_, b)| {
+                            b.session_id == env.session_id && b.gate.gate_id == decision.gate_id
+                        })
+                        .map(|(k, _)| k.clone())
+                        .ok_or(proto::GateError::NotPending)?;
+                    let mut tickets = self
+                        .hub
+                        .pending_permissions
+                        .lock()
+                        .map_err(|_| "permissions unavailable")?;
+                    let ticket = tickets.get_mut(&key).ok_or(proto::GateError::NotPending)?;
+                    store.resolve_ticket(
+                        &mut session.engine,
+                        &device,
+                        command_id,
+                        &decision,
+                        ticket,
+                    )?;
+                    self.gates.remove(&key);
+                    // An alert without a waiting native input accepts a steering
+                    // reply only. It cannot turn a Reply into a tool approval.
+                    if let GateDecision::Reply(text) = &decision.decision
+                        && !ticket.interactive_answer
+                    {
+                        let target = ticket.clone();
+                        drop(tickets);
+                        drop(lock);
+                        remote_control::enqueue_steer_note(
+                            &self.hub,
+                            Some(&target.runtime),
+                            Some(&target.session_id),
+                            target.repo_key.as_deref(),
+                            target.project.as_deref(),
+                            text,
+                            false,
+                        );
+                    }
+                    MessageBody::Event(Event::GateResolved {
+                        gate_id: decision.gate_id,
+                        decision: decision.decision,
+                    })
+                }
+                ControlCmd::Steer { text, .. } => {
+                    drop(lock);
+                    session.steer(&self.hub, &text)?;
+                    ack
+                }
+                ControlCmd::RequestSnapshot { .. } => {
+                    drop(lock);
+                    let patch = session.engine.full_snapshot()?;
+                    session.revision = Some(patch.rev);
+                    patch_body(patch)
+                }
+                ControlCmd::PtyInput { .. }
+                | ControlCmd::Resize { .. }
+                | ControlCmd::Interrupt { .. }
+                    if session.engine.tier() == ControlTier::LivePty =>
+                {
+                    drop(lock);
+                    session.engine.write_pty(device.device_id, &cmd)?;
+                    ack
+                }
+                _ => return Err("unsupported hub command".into()),
+            };
+            session
+                .engine
+                .encrypt_sequenced(transport, profile, response, &mut self.sent)
         }
     }
 }
@@ -2186,18 +3312,22 @@ fn run_pty_holder(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<()> {
         .block_on(async {
             let mut terminate = signal(SignalKind::terminate())?;
             let mut interrupt = signal(SignalKind::interrupt())?;
-            let mut session = PtySession::spawn(dir, id, config)?;
+            let mut holder = PtyHolder::spawn(dir, id, config)?;
             // edith-pty binds with 0600 before spawning the command. Publish
             // the detached socket as 0700 only after startup succeeds.
-            fs::set_permissions(session.socket_path(), fs::Permissions::from_mode(0o700))?;
-            while !session.is_exited() {
+            fs::set_permissions(
+                holder.session.socket_path(),
+                fs::Permissions::from_mode(0o700),
+            )?;
+            while !holder.session.is_exited() {
                 tokio::select! {
                     _ = terminate.recv() => break,
                     _ = interrupt.recv() => break,
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
-            session.shutdown()?;
+            drop(holder.sidecar);
+            holder.session.shutdown()?;
             Ok(())
         })
 }
@@ -2276,6 +3406,7 @@ fn spawn_detached_holder(
             && UnixStream::connect(&path)
                 .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
         {
+            let _ = fs::remove_file(path.with_extension("meta.json"));
             let _ = fs::remove_file(&path);
         }
         return Err(err);
@@ -2393,7 +3524,7 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
                     ..PtyConfig::default()
                 },
             )?;
-            let Adapter::Pty(session) = engine.adapter else {
+            let Adapter::Pty(PtyHolder { session, sidecar }) = engine.adapter else {
                 unreachable!()
             };
             println!(
@@ -2401,7 +3532,10 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
                 json!({"session_id": session.session_id(), "socket_path":session.socket_path()})
             );
             io::stdout().flush()?;
-            if let Some(code) = session.run_holder_until_exit()?
+            let code = session.run_holder_until_exit()?;
+            // process::exit skips destructors.
+            drop(sidecar);
+            if let Some(code) = code
                 && code != 0
             {
                 std::process::exit(code);
@@ -2518,6 +3652,12 @@ mod tests {
         let (mut child, path) = spawn_detached_holder(&dir.0, &id, holder).unwrap();
         let pid = child.id() as libc::pid_t;
         assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o700);
+        let sidecar = path.with_extension("meta.json");
+        assert_eq!(sidecar.symlink_metadata().unwrap().mode() & 0o777, 0o600);
+        let sessions = discover_live_pty_sessions(&dir.0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, id);
+        assert_eq!(sessions[0].command, "/bin/sleep");
         let peer = UnixStream::connect(&path).unwrap();
         pty::verify_peer_uid(&peer, pty::current_euid()).unwrap();
         drop(peer);
@@ -2531,6 +3671,58 @@ mod tests {
         }
         assert!(child.wait().unwrap().success());
         assert!(!path.exists());
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn wrapped_pty_discovery_requires_private_matching_metadata_and_live_socket() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TestDir::new();
+        let holder = LiveSessionEngine::run_wrapped_session(
+            &dir.0,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "read line".into()],
+                cwd: Some(dir.0.clone()),
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let socket = pty::socket_path(&dir.0, holder.session_id()).unwrap();
+        let path = socket.with_extension("meta.json");
+        let stat = path.symlink_metadata().unwrap();
+        assert!(stat.is_file());
+        assert_eq!(stat.uid(), pty::current_euid());
+        assert_eq!(stat.mode() & 0o7777, 0o600);
+        let entries = discover_live_pty_sessions(&dir.0);
+        assert_eq!(entries.len(), 1);
+        let meta = &entries[0];
+        assert_eq!(meta.session_id, holder.session_id());
+        assert_eq!(meta.command, "/bin/sh");
+        assert_eq!(meta.cwd, dir.0.to_string_lossy());
+        assert!(meta.started_at_ms > 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            json!(meta)
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(discover_live_pty_sessions(&dir.0).is_empty());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = socket.with_file_name("0000000000000000.meta.json");
+        fs::rename(&path, &other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(discover_live_pty_sessions(&dir.0).is_empty());
+        fs::rename(&other, &path).unwrap();
+        drop(holder);
+        assert!(!path.exists() && !socket.exists());
+
+        // A crashed holder can leave both files behind.
+        drop(pty::bind_secure_listener(&socket).unwrap());
+        fs::write(&path, serde_json::to_vec(meta).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(discover_live_pty_sessions(&dir.0).is_empty());
     }
 
     #[test]

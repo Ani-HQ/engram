@@ -1,31 +1,34 @@
 #!/usr/bin/env bun
 /**
  * Generate a macOS squircle AppIcon.icns (and optional Tahoe Assets.car)
- * from web/brand/engram-mark.svg for Engram.app (Dock, Finder, Notification Center).
- * Usage: bun scripts/build-macos-icon.ts [outIcns] [--assets-dir <ResourcesDir>] [--preview-png <PreviewPath>]
+ * from web/brand/engram-mark.svg for the menu bar app.
+ * Usage: bun scripts/build-macos-icon.ts [--app-path <App> | outIcns] [--assets-dir <ResourcesDir>] [--preview-png <PreviewPath>]
  */
 import { Resvg } from "@resvg/resvg-js";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { parseArgs } from "node:util";
 
 const repoRoot = resolve(import.meta.dir, "..");
-const args = process.argv.slice(2);
-let outIcnsArg = "";
-let assetsDirArg = "";
-let previewPngArg = "";
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--assets-dir" && args[i + 1]) {
-    assetsDirArg = args[++i];
-  } else if (args[i] === "--preview-png" && args[i + 1]) {
-    previewPngArg = args[++i];
-  } else if (!outIcnsArg) {
-    outIcnsArg = args[i];
-  }
+const { values, positionals } = parseArgs({
+  args: process.argv.slice(2),
+  options: {
+    "app-path": { type: "string" },
+    "assets-dir": { type: "string" },
+    "preview-png": { type: "string" },
+  },
+  allowPositionals: true,
+});
+if (positionals.length > 1 || (positionals.length && values["app-path"] !== undefined)) {
+  throw new Error("Specify either --app-path <App> or an icon output path.");
 }
-const outIcns = resolve(outIcnsArg || join(repoRoot, "apps/engram-menubar/.build/AppIcon.icns"));
-const assetsDir = assetsDirArg ? resolve(assetsDirArg) : "";
-const previewPng = previewPngArg ? resolve(previewPngArg) : "";
+const output = resolve(positionals[0] ?? values["app-path"] ?? "/Applications/Edith.app");
+const outIcns = positionals.length && !output.endsWith(".app")
+  ? output
+  : join(output, "Contents/Resources/AppIcon.icns");
+const assetsDir = values["assets-dir"] ? resolve(values["assets-dir"]) : "";
+const previewPng = values["preview-png"] ? resolve(values["preview-png"]) : "";
 const sourceSvg = readFileSync(join(repoRoot, "web/brand/engram-mark.svg"), "utf8");
 const pathMatch = sourceSvg.match(/\bd="([^"]+)"/i);
 if (!pathMatch) {

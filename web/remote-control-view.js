@@ -12,7 +12,6 @@ import {
   pill,
   qrPairCard,
   showToast,
-  slidingIndicator,
   taintBanner,
   terminalGrid,
 } from './design-system.js';
@@ -70,14 +69,20 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
   const strip = h('section', { class: 'ds-rc-strip', 'aria-label': 'Connected agent sessions' });
   const list = h('div', { class: 'ds-rc-sessions', role: 'group', 'aria-label': 'Select session' });
 
+  const counts = new Map();
+  const titleFor = s => s.repo ? (s.label + ' · ' + s.repo) : s.label;
+  for (const s of sessions) counts.set(titleFor(s), (counts.get(titleFor(s)) || 0) + 1);
+
   for (const session of sessions) {
+    const title = titleFor(session);
+    const identify = counts.get(title) > 1;
     const tier = tierMeta(session.tier);
     const st = statusMeta(session.status);
     const visual = agentVisual(session.agent);
     const mark = identityMark(visualIcon(visual, { size: 18 }), {
       size: 'md',
       presence: st.presence,
-      label: `${session.label} (${st.label})`,
+      label: session.agent && session.agent !== 'other' ? visual.label : session.label,
     });
     const pendingCount = (session.gates || []).filter(g => g.state === 'pending').length;
     const chip = h(
@@ -87,6 +92,8 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
         class: 'ds-rc-session-chip',
         'data-session-id': session.id,
         'data-tier': tier.id,
+        'data-focus-key': `session:${session.id}`,
+        title: session.repo ? `${session.label} · ${session.repo}` : session.label,
         'aria-pressed': String(session.id === activeId),
         onclick: () => onSelect?.(session.id),
       },
@@ -97,23 +104,27 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
         h(
           'span',
           { class: 'ds-rc-session-title' },
-          session.label,
+          h('span', { class: 'ds-rc-session-name' }, session.label),
+          identify ? h('code', {}, session.id.slice(-8)) : null,
           pendingCount > 0 ? pill(`${pendingCount} gate${pendingCount === 1 ? '' : 's'}`, { tone: 'warning' }) : null,
           session.example ? pill('Example', { tone: 'neutral' }) : null,
         ),
+        session.repo && !session.example ? h('span', { class: 'ds-rc-session-meta' }, session.repo) : null,
         h(
           'span',
           { class: 'ds-rc-session-meta' },
           icon(st.glyph, { size: 12, class: st.state === 'running' ? 'ds-spin' : '' }),
           st.label,
-          ' · ',
-          tier.label,
+          pill(tier.label, { tone: tier.tone }),
         ),
       ),
     );
     list.append(chip);
   }
 
+  strip.append(list);
+  // The hub does not send fan-out measurements. Keep sample metrics in the preview.
+  if (!metrics) return strip;
   const fanOut = h(
     'aside',
     { class: 'ds-rc-fanout', 'aria-label': 'Parallel agent capacity' },
@@ -122,11 +133,11 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
     h('span', { class: 'ds-rc-fanout-note' }, formatReplyMs(metrics?.meanInteractionMs)),
   );
 
-  strip.append(list, fanOut);
+  strip.append(fanOut);
   return strip;
 }
 
-export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled = false } = {}) {
+export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled = false, sessionId = '' } = {}) {
   const digestPrefix = formatDigestPrefix(gate.operation_digest, 12);
   const state = gate.state || 'pending';
   const taintBits = Number(gate.taint) || 0;
@@ -192,6 +203,7 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
         type: 'button',
         class: 'ds-button primary',
         'data-action': 'approve',
+        'data-focus-key': `approve:${sessionId}:${gate.gate_id}`,
         disabled,
         onclick: () => onDecide?.(gate.gate_id, 'Approve'),
       },
@@ -204,12 +216,16 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
         class: 'ds-button',
         'data-variant': 'danger',
         'data-action': 'deny',
+        'data-focus-key': `deny:${sessionId}:${gate.gate_id}`,
         disabled,
         onclick: () => onDecide?.(gate.gate_id, 'Deny'),
       },
       'Deny',
     );
-    actions.append(approveBtn, denyBtn);
+    if (gate.kind !== 'Question') {
+      actions.append(approveBtn);
+    }
+    actions.append(denyBtn);
     card.append(actions);
 
     if (gate.kind === 'Question') {
@@ -217,7 +233,7 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
         type: 'text',
         placeholder: 'Write an answer or constraint…',
         'aria-label': `Answer for gate ${gate.gate_id}`,
-        'data-draft-key': `gate-reply:${gate.gate_id}`,
+        'data-draft-key': `gate-reply:${sessionId}:${gate.gate_id}`,
         disabled,
       });
       const replyForm = h(
@@ -228,8 +244,8 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
             event.preventDefault();
             const text = String(replyInput.value || '').trim();
             if (!text) return;
-            onDecide?.(gate.gate_id, 'Reply', text);
             replyInput.value = '';
+            onDecide?.(gate.gate_id, 'Reply', text);
           },
         },
         replyInput,
@@ -253,10 +269,14 @@ const QUICK_KEYS = Object.freeze([
   Object.freeze({ label: 'Ctrl-C', name: 'Interrupt (Ctrl-C)', seq: '\x03' }),
 ]);
 
+function sessionGrid(session) {
+  const term = session.terminal || { cols: 72, rows: 10, lines: [], cursorRow: 0, cursorCol: 0, rev: 0 };
+  return terminalGrid({ ...term, label: `Terminal output for ${session.label}` });
+}
+
 export function renderTerminalPanel(session, { onSendInput } = {}) {
   const tier = tierMeta(session.tier);
-  const canWrite = tier.canPtyWrite && !session.readOnly;
-  const term = session.terminal || { cols: 72, rows: 10, lines: [], cursorRow: 0, cursorCol: 0, rev: 0 };
+  const canWrite = tier.canPtyWrite && !session.readOnly && session.status !== 'Exited';
 
   const wrap = h('section', { class: 'ds-rc-terminal-wrap', 'aria-label': 'Live terminal view' });
   if (!canWrite) {
@@ -265,24 +285,16 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
         tone: 'warning',
         glyph: icon('eye', { size: 16 }),
         title: `${tier.label} is read-only`,
-        description: session.readOnly
+        description: session.status === 'Exited'
+          ? 'This session has ended.'
+          : session.readOnly
           ? 'Direct PTY input is disabled for this read-only session.'
           : 'Direct PTY input and quick keys are available only on writable Live PTY sessions.',
       }),
     );
   }
 
-  wrap.append(
-    terminalGrid({
-      cols: term.cols,
-      rows: term.rows,
-      lines: term.lines,
-      cursorRow: term.cursorRow,
-      cursorCol: term.cursorCol,
-      rev: term.rev,
-      label: `Terminal output for ${session.label}`,
-    }),
-  );
+  wrap.append(sessionGrid(session));
 
   const keyRow = h('div', { class: 'ds-rc-quick-keys', role: 'group', 'aria-label': 'Terminal quick keys' });
   for (const key of QUICK_KEYS) {
@@ -308,6 +320,7 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
     type: 'text',
     placeholder: canWrite ? 'Send text to terminal…' : `Terminal input disabled (${tier.label})`,
     'aria-label': 'Terminal input',
+    'data-draft-key': `pty:${session.id}`,
     disabled: !canWrite,
   });
   const form = h(
@@ -319,8 +332,8 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
         if (!canWrite) return;
         const text = String(cmdInput.value || '');
         if (!text) return;
-        onSendInput?.(session.id, `${text}\r`);
         cmdInput.value = '';
+        if (onSendInput?.(session.id, `${text}\r`)?.ok === false) cmdInput.value = text;
       },
     },
     cmdInput,
@@ -332,10 +345,13 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
 
 export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } = {}) {
   const tier = tierMeta(session.tier);
+  const canSteer = tier.canSteer && !session.readOnly && session.status !== 'Exited';
   const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
 
   for (const gate of session.gates || []) {
-    stream.append(renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled: !tier.canDecide }));
+    stream.append(renderDecisionGateCard(gate, {
+      onDecide, onClearTaint, disabled: !tier.canDecide || session.status === 'Exited', sessionId: session.id,
+    }));
   }
 
   for (const item of session.items || []) {
@@ -385,9 +401,10 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
 
   const steerInput = h('input', {
     type: 'text',
-    placeholder: tier.canSteer ? `Steer ${session.label}…` : `Steering unavailable on ${tier.label}`,
+    placeholder: canSteer ? `Steer ${session.label}…` : `Steering unavailable on ${tier.label}`,
     'aria-label': `Steer ${session.label}`,
-    disabled: !tier.canSteer,
+    'data-draft-key': `steer:${session.id}`,
+    disabled: !canSteer,
   });
   stream.append(
     h(
@@ -396,15 +413,15 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
         class: 'ds-rc-pty-input',
         onsubmit: event => {
           event.preventDefault();
-          if (!tier.canSteer) return;
+          if (!canSteer) return;
           const text = String(steerInput.value || '').trim();
           if (!text) return;
-          onSteer?.(session.id, text);
           steerInput.value = '';
+          if (onSteer?.(session.id, text)?.ok === false) steerInput.value = text;
         },
       },
       steerInput,
-      h('button', { type: 'submit', class: 'ds-button', disabled: !tier.canSteer }, 'Send note'),
+      h('button', { type: 'submit', class: 'ds-button', disabled: !canSteer }, 'Send note'),
     ),
   );
 
@@ -412,6 +429,9 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
 }
 
 export function remoteControlView({ client: externalClient, ownsClient = !externalClient, onError } = {}) {
+  if (document.head && !document.head.querySelector('link[href="/remote-control.css"]')) {
+    document.head.append(h('link', { rel: 'stylesheet', href: '/remote-control.css' }));
+  }
   const client = externalClient || createRemoteControlClient();
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
@@ -816,18 +836,24 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           glyph: icon('circle-alert', { size: 16 }),
           title: 'Remote control error',
           description: state.error,
-          action: h('button', { type: 'button', class: 'ds-button', onclick: () => client.loadDemoSessions() }, 'Retry'),
+          action: state.liveDeviceId
+            ? h('button', { type: 'button', class: 'ds-button', onclick: openPairingDialog }, 'Manage connection')
+            : h('button', { type: 'button', class: 'ds-button', onclick: () => client.loadDemoSessions() }, 'Retry'),
         }),
       );
     }
 
     if (!active) {
+      draftValues.clear();
       nodes.push(
         emptyState({
           glyph: icon('radio', { size: 22 }),
           title: 'No remote sessions yet',
-          description: 'Pair a computer or start a remote session to monitor agents and approve gated actions.',
-          action: h('button', { type: 'button', class: 'ds-button primary', onclick: openPairingDialog }, 'Pair a device'),
+          description: state.liveDeviceId
+            ? 'Connected to the host. Sessions will appear here when they start.'
+            : 'Pair a computer or start a remote session to monitor agents and approve gated actions.',
+          action: h('button', { type: 'button', class: 'ds-button primary', onclick: openPairingDialog },
+            state.liveDeviceId ? 'Manage connection' : 'Pair a device'),
         }),
       );
       root.replaceChildren(...nodes);
@@ -835,8 +861,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     }
 
     const activeTier = tierMeta(active.tier);
+    const isSelected = () => !disposed && client.getState().activeSessionId === active.id;
     nodes.push(
-      renderSessionStrip(state.sessions, active.id, state.metrics, {
+      renderSessionStrip(state.sessions, active.id, state.demoMode ? state.metrics : null, {
         onSelect: id => client.selectSession(id),
       }),
     );
@@ -850,6 +877,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           type: 'button',
           'aria-pressed': String(state.viewMode === 'cards'),
           'data-view-mode': 'cards',
+          'data-focus-key': 'mode:cards',
           onclick: () => client.setViewMode('cards'),
         },
         'Cards',
@@ -860,12 +888,12 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           type: 'button',
           'aria-pressed': String(state.viewMode === 'terminal'),
           'data-view-mode': 'terminal',
+          'data-focus-key': 'mode:terminal',
           onclick: () => client.setViewMode('terminal'),
         },
         'Terminal',
       ),
     );
-    slidingIndicator(viewSwitch, { variant: 'pill', key: 'rc-view-mode' });
 
     const controlsBar = h(
       'div',
@@ -892,7 +920,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           icon(voiceState === 'recording' ? 'mic-off' : 'mic', { size: 14 }),
           voiceState === 'recording' ? 'Stop voice' : 'Push to talk',
         ),
-        h(
+        !active.hubSession && h(
           'button',
           {
             type: 'button',
@@ -923,7 +951,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       ),
     );
 
-    const autonomyBar = h(
+    if (!active.hubSession) nodes.push(h(
       'section',
       { class: 'ds-rc-autonomy-bar', 'aria-label': 'Autonomy policy' },
       h(
@@ -953,13 +981,13 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           );
         },
       }),
-    );
-    nodes.push(autonomyBar);
+    ));
 
     if (state.viewMode === 'terminal') {
       nodes.push(
         renderTerminalPanel(active, {
           onSendInput: (sessionId, data) => {
+            if (!isSelected()) return { ok: false };
             const res = client.sendPtyInput(sessionId, data);
             if (!res.ok && res.reason === 'tier_read_only') {
               safeToast('Direct terminal input is unavailable for this session tier.', 'warning');
@@ -968,6 +996,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
             } else if (!res.ok && res.reason === 'no_live_transport') {
               safeToast('Connect a paired host to send live terminal input.', 'warning');
             }
+            return res;
           },
         }),
       );
@@ -975,6 +1004,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       nodes.push(
         renderCardsStream(active, {
           onDecide: async (gateId, decision, replyText) => {
+            if (!isSelected()) return;
             const res = await client.decideGate(active.id, gateId, decision, replyText);
             if (res.ok) {
               const prefix = res.exampleOnly ? 'Example: ' : '';
@@ -987,11 +1017,13 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
             }
           },
           onClearTaint: async gateId => {
+            if (!isSelected()) return;
             const res = await client.clearTaint(active.id, gateId);
             if (res.ok) safeToast(res.pendingHostConfirmation ? 'Sent signed taint clear — waiting for host confirmation' : res.exampleOnly ? 'Example: taint cleared locally' : 'Taint clear recorded');
             else safeToast('Connect a paired host to clear session taint.', 'warning');
           },
           onSteer: (sessionId, text) => {
+            if (!isSelected()) return { ok: false };
             const res = client.sendSteer(sessionId, text);
             if (!res.ok) {
               safeToast(
@@ -1001,27 +1033,48 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                 'warning',
               );
             }
+            return res;
           },
         }),
       );
     }
 
-    root.querySelectorAll?.('input[data-draft-key], textarea[data-draft-key]')?.forEach?.(el => {
-      draftValues.set(el.getAttribute('data-draft-key'), el.value);
-    });
+    for (const el of root.querySelectorAll('[data-draft-key]')) {
+      const key = el.getAttribute('data-draft-key');
+      if (el.value) draftValues.set(key, el.value);
+      else draftValues.delete(key);
+    }
     const activeEl = globalThis.document?.activeElement;
-    const focusedKey = activeEl?.getAttribute?.('data-draft-key') || null;
+    const keyOf = el => el?.getAttribute?.('data-draft-key') || el?.getAttribute?.('data-focus-key');
+    const focusedKey = keyOf(activeEl);
+    const scrollTop = root.querySelector('.ds-rc-sessions')?.scrollTop;
     root.replaceChildren(...nodes);
-    if (draftValues.size > 0) {
-      root.querySelectorAll?.('input[data-draft-key], textarea[data-draft-key]')?.forEach?.(el => {
-        const key = el.getAttribute('data-draft-key');
-        if (draftValues.has(key)) el.value = draftValues.get(key);
-        if (focusedKey && key === focusedKey) el.focus?.();
-      });
+    if (scrollTop) root.querySelector('.ds-rc-sessions').scrollTop = scrollTop;
+    for (const el of root.querySelectorAll('[data-draft-key], [data-focus-key]')) {
+      const key = keyOf(el);
+      if (draftValues.has(key)) el.value = draftValues.get(key);
+      if (key === focusedKey) {
+        el.focus({ preventScroll: true });
+        if (activeEl.selectionStart != null) el.setSelectionRange(activeEl.selectionStart, activeEl.selectionEnd);
+      }
     }
   }
 
-  const unsubscribe = client.subscribe(render);
+  // A busy background PTY must not interrupt typing in another session. Even
+  // on the selected PTY, update only the screen and keep the input mounted.
+  const unsubscribe = client.subscribe((state, terminalUpdateId) => {
+    if (!terminalUpdateId) return render();
+    if (state.activeSessionId !== terminalUpdateId || state.viewMode !== 'terminal') return;
+    const grid = root.querySelector('.ds-terminal-grid');
+    if (!grid) return render();
+    const next = sessionGrid(state.sessions.find(s => s.id === terminalUpdateId));
+    const focused = document.activeElement === grid;
+    const { scrollLeft, scrollTop } = grid;
+    grid.replaceWith(next);
+    next.scrollLeft = scrollLeft;
+    next.scrollTop = scrollTop;
+    if (focused) next.focus({ preventScroll: true });
+  });
   render();
   client.init().catch(err => onError?.(err));
 
@@ -1031,6 +1084,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     refreshQuietly: () => client.loadDevices(),
     dispose() {
       disposed = true;
+      draftValues.clear();
       lastPairedBinding = null;
       stopRecording();
       unsubscribe();
