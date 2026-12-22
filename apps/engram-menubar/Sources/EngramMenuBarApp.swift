@@ -1168,7 +1168,7 @@ final class DaemonController: ObservableObject {
             onJump: { [weak self] item in
                 guard let self else { return }
                 if item.isQuestion {
-                    self.openAgentAndResolve(item)
+                    self.openAgentAndResolve(item, fromNotification: true)
                 } else {
                     self.focusAgent(
                         harness: item.harness,
@@ -1177,7 +1177,8 @@ final class DaemonController: ObservableObject {
                         sessionId: item.sessionId,
                         requestId: item.rawId,
                         terminal: item.terminal,
-                        label: item.agentLabel
+                        label: item.agentLabel,
+                        fromNotification: true
                     )
                 }
             },
@@ -1658,7 +1659,7 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    func openAgentAndResolve(_ item: ApprovalEntry) {
+    func openAgentAndResolve(_ item: ApprovalEntry, fromNotification: Bool = false) {
         if item.isQuestion {
             resolveApproval(item, decision: "dismiss", openedAgent: true)
         }
@@ -1669,7 +1670,8 @@ final class DaemonController: ObservableObject {
             sessionId: item.sessionId,
             requestId: item.rawId,
             terminal: item.terminal,
-            label: item.agentLabel
+            label: item.agentLabel,
+            fromNotification: fromNotification
         )
         if NSApp.keyWindow != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1738,6 +1740,96 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func activateLocalTargetApp(
+        appPath: String?,
+        appName: String?,
+        hostPid: Int?,
+        focusUrl: String?,
+        harness: String?
+    ) -> Bool {
+        if let rawUrl = focusUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawUrl.isEmpty,
+           rawUrl.lowercased().hasPrefix("warp://"),
+           let url = URL(string: rawUrl) {
+            if NSWorkspace.shared.open(url) {
+                return true
+            }
+        }
+
+        if let pid = hostPid, pid > 1,
+           let running = NSRunningApplication(processIdentifier: pid_t(pid)),
+           !running.isTerminated {
+            let bundlePath = running.bundleURL?.path ?? ""
+            if !isSelfEngramHost(appPath: bundlePath, appName: running.localizedName) {
+                return running.activate(options: [.activateAllWindows])
+            }
+        }
+
+        var candidatePath: String?
+        if let p = appPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           p.hasPrefix("/"), p.hasSuffix(".app"),
+           FileManager.default.fileExists(atPath: p),
+           !isSelfEngramHost(appPath: p, appName: appName) {
+            candidatePath = p
+        }
+
+        if candidatePath == nil {
+            let nameKey = (appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch nameKey {
+            case "warp", "warpterminal": candidatePath = "/Applications/Warp.app"
+            case "ghostty", "xterm-ghostty": candidatePath = "/Applications/Ghostty.app"
+            case "iterm", "iterm2", "iterm.app": candidatePath = "/Applications/iTerm.app"
+            case "terminal", "apple_terminal": candidatePath = "/System/Applications/Utilities/Terminal.app"
+            case "wezterm": candidatePath = "/Applications/WezTerm.app"
+            case "kitty": candidatePath = "/Applications/kitty.app"
+            case "cursor": candidatePath = "/Applications/Cursor.app"
+            case "visual studio code", "vs code", "vscode", "code": candidatePath = "/Applications/Visual Studio Code.app"
+            case "windsurf": candidatePath = "/Applications/Windsurf.app"
+            case "zed": candidatePath = "/Applications/Zed.app"
+            case "antigravity": candidatePath = "/Applications/Antigravity.app"
+            case "grok bot", "grokbot": candidatePath = "/Applications/Grok Bot.app"
+            case "claude", "claude desktop": candidatePath = "/Applications/Claude.app"
+            case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
+            default: break
+            }
+        }
+
+        if candidatePath == nil {
+            let hKey = (harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch hKey {
+            case "antigravity", "agy": candidatePath = "/Applications/Antigravity.app"
+            case "cursor": candidatePath = "/Applications/Cursor.app"
+            case "vscode", "copilot": candidatePath = "/Applications/Visual Studio Code.app"
+            case "windsurf": candidatePath = "/Applications/Windsurf.app"
+            case "zed": candidatePath = "/Applications/Zed.app"
+            case "grok-bot", "grokbot", "grok": candidatePath = "/Applications/Grok Bot.app"
+            case "claude-desktop": candidatePath = "/Applications/Claude.app"
+            case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
+            default: break
+            }
+        }
+
+        guard let resolvedPath = candidatePath,
+              FileManager.default.fileExists(atPath: resolvedPath),
+              !isSelfEngramHost(appPath: resolvedPath, appName: appName) else {
+            return false
+        }
+
+        let appURL = URL(fileURLWithPath: resolvedPath)
+        if let bundleId = Bundle(url: appURL)?.bundleIdentifier,
+           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) {
+            if running.activate(options: [.activateAllWindows]) {
+                return true
+            }
+        }
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
+        return true
+    }
+
     func focusAgent(
         harness: String?,
         cwd: String?,
@@ -1745,8 +1837,16 @@ final class DaemonController: ObservableObject {
         sessionId: String?,
         requestId: String?,
         terminal: TerminalFocusInfo?,
-        label: String? = nil
+        label: String? = nil,
+        fromNotification: Bool = false
     ) {
+        let immediateActivated = activateLocalTargetApp(
+            appPath: terminal?.hostAppPath,
+            appName: terminal?.hostAppName ?? terminal?.termProgram,
+            hostPid: terminal?.hostPid,
+            focusUrl: terminal?.focusUrl,
+            harness: harness
+        )
         var payload: [String: Any] = [:]
         if let h = harness, !h.isEmpty { payload["harness"] = h }
         if let c = cwd, !c.isEmpty { payload["cwd"] = c }
@@ -1757,13 +1857,42 @@ final class DaemonController: ObservableObject {
             let dict = term.asDictionary
             if !dict.isEmpty { payload["terminal"] = dict }
         }
-        sendAdmin(method: "POST", path: "/admin/focus-agent", body: payload) { [weak self] code, _, _ in
+        sendAdmin(method: "POST", path: "/admin/focus-agent", body: payload) { [weak self] code, data, _ in
+            var respFocusUrl: String?
+            var respAppPath: String?
+            var respTarget: String?
+            if let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                respFocusUrl = json["focusUrl"] as? String
+                respAppPath = json["appPath"] as? String
+                respTarget = json["target"] as? String
+            }
             Task { @MainActor in
                 guard let self else { return }
+                if !immediateActivated || respFocusUrl != nil || respAppPath != nil || respTarget != nil {
+                    self.activateLocalTargetApp(
+                        appPath: respAppPath ?? terminal?.hostAppPath,
+                        appName: respTarget ?? terminal?.hostAppName ?? terminal?.termProgram,
+                        hostPid: terminal?.hostPid,
+                        focusUrl: respFocusUrl ?? terminal?.focusUrl,
+                        harness: harness
+                    )
+                }
+                if fromNotification {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        self?.activateLocalTargetApp(
+                            appPath: respAppPath ?? terminal?.hostAppPath,
+                            appName: respTarget ?? terminal?.hostAppName ?? terminal?.termProgram,
+                            hostPid: terminal?.hostPid,
+                            focusUrl: respFocusUrl ?? terminal?.focusUrl,
+                            harness: harness
+                        )
+                    }
+                }
                 if code < 300 {
-                    let who = label ?? harness ?? "agent"
+                    let who = respTarget ?? label ?? harness ?? "agent"
                     self.lastMessage = "Focused \(who)"
-                } else {
+                } else if !immediateActivated {
                     self.lastMessage = "Could not focus window"
                 }
             }
@@ -1843,7 +1972,7 @@ final class DaemonController: ObservableObject {
         if let item = overview?.approvals.first(where: { $0.stableAlertKey == payload.alertKey })
             ?? recentRemoteAlertsByKey[payload.alertKey] {
             if item.isQuestion {
-                openAgentAndResolve(item)
+                openAgentAndResolve(item, fromNotification: true)
             } else {
                 focusAgent(
                     harness: item.harness,
@@ -1852,7 +1981,8 @@ final class DaemonController: ObservableObject {
                     sessionId: item.sessionId,
                     requestId: item.rawId,
                     terminal: item.terminal,
-                    label: item.agentLabel
+                    label: item.agentLabel,
+                    fromNotification: true
                 )
                 if NSApp.keyWindow != nil {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1883,7 +2013,8 @@ final class DaemonController: ObservableObject {
             sessionId: payload.sessionId,
             requestId: payload.rawId.isEmpty ? nil : payload.rawId,
             terminal: payload.terminalFocusInfo,
-            label: payload.hostAppName ?? payload.agentLabel
+            label: payload.hostAppName ?? payload.agentLabel,
+            fromNotification: true
         )
     }
 
@@ -5840,6 +5971,10 @@ private func shortProjectLabel(_ raw: String?) -> String? {
     return parts.last ?? trimmed
 }
 
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class AlertHUDPanel: NSPanel {
     var allowsKeyFocus: Bool = false
 
@@ -5889,7 +6024,7 @@ private final class AlertHUDController: ObservableObject {
     let onDismiss: (ApprovalEntry) -> Void
 
     private var panel: AlertHUDPanel?
-    private var hostingView: NSHostingView<AlertHUDStackView>?
+    private var hostingView: FirstMouseHostingView<AlertHUDStackView>?
     private var autoHideTimers: [String: Timer] = [:]
     private let panelWidth: CGFloat = 432
 
@@ -6017,7 +6152,7 @@ private final class AlertHUDController: ObservableObject {
         p.hasShadow = false
         p.hidesOnDeactivate = false
         let root = AlertHUDStackView(hud: self)
-        let host = NSHostingView(rootView: root)
+        let host = FirstMouseHostingView(rootView: root)
         host.frame = NSRect(x: 0, y: 0, width: panelWidth, height: 140)
         p.contentView = host
         self.panel = p
@@ -6146,6 +6281,12 @@ private struct AlertHUDCardView: View {
                         .foregroundStyle(Brand.muted)
                         .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    hud.dismiss(alertKey: alertKey)
+                    hud.onJump(item)
+                }
                 Spacer(minLength: 4)
                 Button {
                     hud.dismiss(alertKey: alertKey)
@@ -6170,6 +6311,12 @@ private struct AlertHUDCardView: View {
                         .lineSpacing(3)
                         .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            hud.dismiss(alertKey: alertKey)
+                            hud.onJump(item)
+                        }
                 }
                 if !item.options.isEmpty {
                     HStack(spacing: 6) {
@@ -6215,6 +6362,12 @@ private struct AlertHUDCardView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(Brand.muted)
                         .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            hud.dismiss(alertKey: alertKey)
+                            hud.onJump(item)
+                        }
                 }
             }
 

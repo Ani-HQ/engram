@@ -1759,7 +1759,7 @@ fn focus_macos_host_app(
     if !app_path.starts_with('/') || !app_path.ends_with(".app") || !Path::new(app_path).is_dir() {
         return false;
     }
-    let launched = Command::new("open")
+    let launched = Command::new("/usr/bin/open")
         .args(["-a", app_path])
         .status()
         .map(|s| s.success())
@@ -1809,7 +1809,7 @@ end tell"#
             String::new()
         };
         if !script.is_empty() {
-            let _ = Command::new("osascript").args(["-e", &script]).status();
+            let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).status();
         }
     }
     launched
@@ -1913,7 +1913,7 @@ pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
     // 3. Live OS PID fallback for CLI agents only when host app is unknown or additive tab info is missing.
     let is_cli_agent = matches!(
         norm_rt.as_str(),
-        "claude-code" | "codex" | "gemini-cli" | "aider" | "goose" | "opencode" | "devin"
+        "claude-code" | "codex" | "gemini-cli" | "aider" | "goose" | "opencode" | "devin" | "muse-code"
     );
     if is_cli_agent && should_run_live_pid_fallback(term.as_ref()) {
         let pref_tty = term.as_ref().and_then(|t| t.tty.as_deref());
@@ -1957,8 +1957,17 @@ pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
             || (t.host_app_path.is_none() && t.term_program.is_none());
         if allow_warp {
             if let Some(ref url) = t.focus_url {
-                if Command::new("open").arg(url).status().map(|s| s.success()).unwrap_or(false) {
-                    return (200, json!({ "ok": true, "method": "warp_session_url", "target": "Warp" }));
+                if Command::new("/usr/bin/open").arg(url).status().map(|s| s.success()).unwrap_or(false) {
+                    return (
+                        200,
+                        json!({
+                            "ok": true,
+                            "method": "warp_session_url",
+                            "target": "Warp",
+                            "focusUrl": url,
+                            "appPath": "/Applications/Warp.app",
+                        }),
+                    );
                 }
             }
         }
@@ -1986,8 +1995,16 @@ pub fn focus_live_agent(state: &HubState, body: &Value) -> (u16, Value) {
   end repeat
 end tell"#
         );
-        let _ = Command::new("osascript").args(["-e", &script]).status();
-        return (200, json!({ "ok": true, "method": "iterm_session", "target": "iTerm2" }));
+        let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).status();
+        return (
+            200,
+            json!({
+                "ok": true,
+                "method": "iterm_session",
+                "target": "iTerm2",
+                "appPath": "/Applications/iTerm.app",
+            }),
+        );
     }
 
     if matches_host_app(term.as_ref(), &["Apple_Terminal", "Terminal"]) {
@@ -2007,8 +2024,16 @@ end tell"#
   end repeat
 end tell"#
         );
-        let _ = Command::new("osascript").args(["-e", &script]).status();
-        return (200, json!({ "ok": true, "method": "terminal_tty", "target": "Terminal" }));
+        let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).status();
+        return (
+            200,
+            json!({
+                "ok": true,
+                "method": "terminal_tty",
+                "target": "Terminal",
+                "appPath": "/System/Applications/Utilities/Terminal.app",
+            }),
+        );
     }
 
     if matches_host_app(term.as_ref(), &["WezTerm"]) {
@@ -2018,8 +2043,16 @@ end tell"#
                 .status();
         }
         if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
-            let _ = Command::new("open").args(["-a", "WezTerm"]).status();
-            return (200, json!({ "ok": true, "method": "wezterm_pane", "target": "WezTerm" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "WezTerm"]).status();
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "method": "wezterm_pane",
+                    "target": "WezTerm",
+                    "appPath": "/Applications/WezTerm.app",
+                }),
+            );
         }
     }
 
@@ -2030,8 +2063,16 @@ end tell"#
                 .status();
         }
         if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
-            let _ = Command::new("open").args(["-a", "kitty"]).status();
-            return (200, json!({ "ok": true, "method": "kitty_window", "target": "kitty" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "kitty"]).status();
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "method": "kitty_window",
+                    "target": "kitty",
+                    "appPath": "/Applications/kitty.app",
+                }),
+            );
         }
     }
 
@@ -2071,15 +2112,31 @@ end tell"#
   end if
 end tell"#
             );
-            if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
+            if let Ok(out) = Command::new("/usr/bin/osascript").args(["-e", &script]).output() {
                 if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "matched" {
-                    return (200, json!({ "ok": true, "method": "ghostty_terminal", "target": "Ghostty" }));
+                    return (
+                        200,
+                        json!({
+                            "ok": true,
+                            "method": "ghostty_terminal",
+                            "target": "Ghostty",
+                            "appPath": "/Applications/Ghostty.app",
+                        }),
+                    );
                 }
             }
         }
         if term.as_ref().and_then(|t| t.host_app_path.as_ref()).is_none() {
-            let _ = Command::new("open").args(["-a", "Ghostty"]).status();
-            return (200, json!({ "ok": true, "method": "ghostty_app", "target": "Ghostty" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Ghostty"]).status();
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "method": "ghostty_app",
+                    "target": "Ghostty",
+                    "appPath": "/Applications/Ghostty.app",
+                }),
+            );
         }
     }
 
@@ -2109,45 +2166,45 @@ end tell"#
         "cursor" => {
             if let Some(ref dir) = cwd {
                 if Path::new(dir).is_dir() {
-                    let _ = Command::new("open").args(["-a", "Cursor", dir]).status();
-                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Cursor" }));
+                    let _ = Command::new("/usr/bin/open").args(["-a", "Cursor", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Cursor", "appPath": "/Applications/Cursor.app" }));
                 }
             }
-            let _ = Command::new("open").args(["-a", "Cursor"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Cursor" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Cursor"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Cursor", "appPath": "/Applications/Cursor.app" }));
         }
         "vscode" | "copilot" => {
             if let Some(ref dir) = cwd {
                 if Path::new(dir).is_dir() {
-                    let _ = Command::new("open").args(["-a", "Visual Studio Code", dir]).status();
-                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "VS Code" }));
+                    let _ = Command::new("/usr/bin/open").args(["-a", "Visual Studio Code", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "VS Code", "appPath": "/Applications/Visual Studio Code.app" }));
                 }
             }
-            let _ = Command::new("open").args(["-a", "Visual Studio Code"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "VS Code" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Visual Studio Code"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "VS Code", "appPath": "/Applications/Visual Studio Code.app" }));
         }
         "windsurf" => {
             if let Some(ref dir) = cwd {
                 if Path::new(dir).is_dir() {
-                    let _ = Command::new("open").args(["-a", "Windsurf", dir]).status();
-                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Windsurf" }));
+                    let _ = Command::new("/usr/bin/open").args(["-a", "Windsurf", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Windsurf", "appPath": "/Applications/Windsurf.app" }));
                 }
             }
-            let _ = Command::new("open").args(["-a", "Windsurf"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Windsurf" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Windsurf"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Windsurf", "appPath": "/Applications/Windsurf.app" }));
         }
         "zed" => {
             if let Some(ref dir) = cwd {
                 if Path::new(dir).is_dir() {
-                    let _ = Command::new("open").args(["-a", "Zed", dir]).status();
-                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Zed" }));
+                    let _ = Command::new("/usr/bin/open").args(["-a", "Zed", dir]).status();
+                    return (200, json!({ "ok": true, "method": "ide_workspace", "target": "Zed", "appPath": "/Applications/Zed.app" }));
                 }
             }
-            let _ = Command::new("open").args(["-a", "Zed"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Zed" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Zed"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Zed", "appPath": "/Applications/Zed.app" }));
         }
         "antigravity" => {
-            let _ = Command::new("open").args(["-a", "Antigravity"]).status();
+            let _ = Command::new("/usr/bin/open").args(["-a", "Antigravity"]).status();
             if !repo_hint.is_empty() {
                 let esc = applescript_escape(repo_hint);
                 let script = format!(
@@ -2164,21 +2221,21 @@ end tell"#
   end if
 end tell"#
                 );
-                let _ = Command::new("osascript").args(["-e", &script]).status();
+                let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).status();
             }
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Antigravity" }));
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Antigravity", "appPath": "/Applications/Antigravity.app" }));
         }
         "grok-bot" => {
-            let _ = Command::new("open").args(["-a", "Grok Bot"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Grok Bot" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Grok Bot"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Grok Bot", "appPath": "/Applications/Grok Bot.app" }));
         }
         "claude-desktop" => {
-            let _ = Command::new("open").args(["-a", "Claude"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Claude Desktop" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "Claude"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "Claude Desktop", "appPath": "/Applications/Claude.app" }));
         }
         "chatgpt" => {
-            let _ = Command::new("open").args(["-a", "ChatGPT"]).status();
-            return (200, json!({ "ok": true, "method": "desktop_app", "target": "ChatGPT" }));
+            let _ = Command::new("/usr/bin/open").args(["-a", "ChatGPT"]).status();
+            return (200, json!({ "ok": true, "method": "desktop_app", "target": "ChatGPT", "appPath": "/Applications/ChatGPT.app" }));
         }
         _ => {}
     }
@@ -2188,25 +2245,25 @@ end tell"#
         .store
         .get_preference("preferred_terminal")
         .unwrap_or_else(|| "auto".to_string());
-    let app_name = match pref.as_str() {
-        "warp" => "Warp",
-        "ghostty" => "Ghostty",
-        "iterm" => "iTerm",
-        "terminal" => "Terminal",
+    let (app_name, fallback_path) = match pref.as_str() {
+        "warp" => ("Warp", "/Applications/Warp.app"),
+        "ghostty" => ("Ghostty", "/Applications/Ghostty.app"),
+        "iterm" => ("iTerm", "/Applications/iTerm.app"),
+        "terminal" => ("Terminal", "/System/Applications/Utilities/Terminal.app"),
         _ => {
             if term_prog.eq_ignore_ascii_case("WarpTerminal") || Path::new("/Applications/Warp.app").exists() {
-                "Warp"
+                ("Warp", "/Applications/Warp.app")
             } else if Path::new("/Applications/Ghostty.app").exists() {
-                "Ghostty"
+                ("Ghostty", "/Applications/Ghostty.app")
             } else if Path::new("/Applications/iTerm.app").exists() {
-                "iTerm"
+                ("iTerm", "/Applications/iTerm.app")
             } else {
-                "Terminal"
+                ("Terminal", "/System/Applications/Utilities/Terminal.app")
             }
         }
     };
-    let _ = Command::new("open").args(["-a", app_name]).status();
-    (200, json!({ "ok": true, "method": "terminal_app", "target": app_name }))
+    let _ = Command::new("/usr/bin/open").args(["-a", app_name]).status();
+    (200, json!({ "ok": true, "method": "terminal_app", "target": app_name, "appPath": fallback_path }))
 }
 
 pub fn record_active_session_from_mcp(
