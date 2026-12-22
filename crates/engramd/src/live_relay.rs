@@ -1,10 +1,10 @@
-//! One pairwise relay route for a host-owned live session. The relay sees only
+//! One pairwise relay route for one session or the whole hub. The relay sees only
 //! routing headers. Enrollment, Noise confirmation and command grants stay local.
 
 use crate::cloud::{bearer_request, console_request};
 use crate::hub::HubState;
 use crate::live_control::{
-    DeviceId, DeviceTrustStore, Harness, LiveResult, LiveSessionEngine, Operation, RemotePeer,
+    DeviceId, DeviceTrustStore, HubMux, LiveResult, LiveSessionEngine, Operation, RemotePeer,
 };
 use crate::voice::{self, Transcriber, VoiceTranscriptEvent};
 use edith_proto::{self as proto, DeviceCaps, RelayClientMsg, RelayHeader};
@@ -421,7 +421,8 @@ pub fn spawn_hub_relay_manager(state: Arc<HubState>) {
                             .unwrap_or("");
                         let mut to_stop = Vec::new();
                         for (id, entry) in &active {
-                            if !active_device_ids.contains(id)
+                            if entry.stop.is_closed()
+                                || !active_device_ids.contains(id)
                                 || entry.cred_key != cred_key_now
                                 || desired_routes
                                     .as_ref()
@@ -478,37 +479,12 @@ pub fn spawn_hub_relay_manager(state: Arc<HubState>) {
                                 let Ok(store) = DeviceTrustStore::open(&state.data_dir) else {
                                     continue;
                                 };
-                                let Ok(session) = LiveSessionEngine::native(
-                                    "hub-live",
-                                    Harness::ClaudeCode,
-                                    io::sink(),
-                                ) else {
-                                    continue;
-                                };
                                 let (stop_tx, mut stop_rx) = watch::channel(false);
                                 let dev_id = route.device_id.clone();
                                 let dev_id_presence = dev_id.clone();
                                 let presence_state = Arc::clone(&state);
                                 bridge.presence = Some((presence_state, dev_id_presence));
-                                let st_exec = Arc::clone(&state);
-                                let executor: OperationExecutor = Arc::new(move |op| {
-                                    if let Operation::Native(spec) = op {
-                                        if spec.tool_name == "steer" {
-                                            if let Some(note) = spec.argv.first() {
-                                                let _ = crate::remote_control::enqueue_steer_note(
-                                                    &st_exec,
-                                                    Some(spec.harness.as_str()),
-                                                    None,
-                                                    spec.repo.as_deref(),
-                                                    spec.repo.as_deref(),
-                                                    note,
-                                                    false,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Ok(())
-                                });
+                                let hub = Arc::clone(&state);
                                 active.insert(
                                     dev_id.clone(),
                                     ActiveRoute {
@@ -520,7 +496,7 @@ pub fn spawn_hub_relay_manager(state: Arc<HubState>) {
                                 );
                                 tokio::spawn(async move {
                                     let _ = bridge
-                                        .run_with_executor(store, session, Some(executor), async move {
+                                        .run_hub_mux(store, hub, async move {
                                             while !*stop_rx.borrow() {
                                                 if stop_rx.changed().await.is_err() {
                                                     break;
@@ -682,6 +658,38 @@ impl LiveRelayBridge {
         executor: Option<OperationExecutor>,
         shutdown: impl Future<Output = ()>,
     ) -> LiveResult<()> {
+        self.run_route(store, session, executor, shutdown).await
+    }
+
+    /// Every session on this pairwise route shares a confirmed Noise transport.
+    /// Session identifiers and commands are only read from authenticated envelopes.
+    pub async fn run_hub_mux(
+        self,
+        store: DeviceTrustStore,
+        hub_state: Arc<HubState>,
+        shutdown: impl Future<Output = ()>,
+    ) -> LiveResult<()> {
+        let expected_device = self
+            .presence
+            .as_ref()
+            .map(|(_, id)| DeviceId::from_hex(id))
+            .transpose()?;
+        self.run_route(
+            store,
+            HubMux::new(hub_state, expected_device),
+            None,
+            shutdown,
+        )
+        .await
+    }
+
+    async fn run_route(
+        self,
+        store: DeviceTrustStore,
+        session: impl RelaySource,
+        executor: Option<OperationExecutor>,
+        shutdown: impl Future<Output = ()>,
+    ) -> LiveResult<()> {
         let host = self.url.host().trim_matches(['[', ']']).to_owned();
         let port = self
             .url
@@ -763,10 +771,54 @@ impl Drop for CancelSocket {
     }
 }
 
-struct Host {
+/// Share reconnects, Noise confirmation and transport framing with the CLI.
+pub(crate) trait RelaySource: Send + 'static {
+    fn epoch(&self) -> u64;
+    fn updates(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+    ) -> LiveResult<Vec<Vec<u8>>>;
+    fn command(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+        frame: &[u8],
+        executor: Option<&OperationExecutor>,
+    ) -> LiveResult<Vec<Vec<u8>>>;
+}
+
+impl RelaySource for LiveSessionEngine {
+    fn epoch(&self) -> u64 {
+        self.session_epoch()
+    }
+
+    fn updates(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+    ) -> LiveResult<Vec<Vec<u8>>> {
+        self.encrypted_patch(store, peer)
+    }
+
+    fn command(
+        &mut self,
+        store: &mut DeviceTrustStore,
+        peer: &mut RemotePeer,
+        frame: &[u8],
+        executor: Option<&OperationExecutor>,
+    ) -> LiveResult<Vec<Vec<u8>>> {
+        self.handle_encrypted_command(store, peer, frame, |op| match executor {
+            Some(exec) => exec(op),
+            None => Err("relay has no local operation executor".into()),
+        })
+    }
+}
+
+struct Host<S = LiveSessionEngine> {
     bridge: LiveRelayBridge,
     store: DeviceTrustStore,
-    session: LiveSessionEngine,
+    session: S,
     executor: Option<OperationExecutor>,
 }
 
@@ -776,7 +828,7 @@ struct Peers {
     active: Option<RemotePeer>,
 }
 
-impl Host {
+impl<S: RelaySource> Host<S> {
     fn exchange(
         &mut self,
         tcp: TcpStream,
@@ -830,7 +882,7 @@ impl Host {
             if tick.elapsed() >= PATCH_INTERVAL {
                 tick = Instant::now();
                 if let Some(peer) = &mut peers.active {
-                    match self.session.encrypted_patch(&mut self.store, peer) {
+                    match self.session.updates(&mut self.store, peer) {
                         Ok(output) => frames = output,
                         Err(err)
                             if matches!(
@@ -849,24 +901,21 @@ impl Host {
             // so continuous PTY output can never starve them.
             match ws.read() {
                 Ok(Message::Binary(bytes)) => {
-                    let decoded = match RelayClientMsg::decode(&bytes) {
-                        Ok(msg) => msg,
-                        Err(edith_proto::RelayWireError::UnknownTag) => continue,
-                        Err(err) => return Err(err.into()),
-                    };
-                    match decoded {
-                        RelayClientMsg::Ping => {
+                    match RelayClientMsg::decode(&bytes) {
+                        Ok(RelayClientMsg::Ping) => {
                             ws.send(Message::binary(RelayClientMsg::Pong.encode()?))?;
                         }
-                        RelayClientMsg::Packet { header, ciphertext }
+                        Ok(RelayClientMsg::Packet { header, ciphertext })
                             if header.routing_id == self.bridge.routing_id =>
                         {
                             frames.extend(self.packet(&mut peers, header, &ciphertext));
                         }
-                        RelayClientMsg::Error { .. } => {
+                        Ok(RelayClientMsg::Error { .. }) => {
                             return Err("relay authentication or routing denied".into());
                         }
-                        _ => {}
+                        // An unknown tag must not discard already-encrypted updates.
+                        Ok(_) | Err(edith_proto::RelayWireError::UnknownTag) => {}
+                        Err(err) => return Err(err.into()),
                     }
                 }
                 Ok(Message::Ping(_)) => {
@@ -889,7 +938,7 @@ impl Host {
                     .ok_or("relay sequence exhausted")?;
                 let header = RelayHeader {
                     routing_id: self.bridge.routing_id,
-                    session_epoch: self.session.session_epoch(),
+                    session_epoch: self.session.epoch(),
                     seq: self.bridge.seq,
                     flags: 0,
                 };
@@ -903,34 +952,26 @@ impl Host {
     fn packet(&mut self, peers: &mut Peers, header: RelayHeader, frame: &[u8]) -> Vec<Vec<u8>> {
         // The relay header is only a routing hint. The engine independently
         // verifies the encrypted epoch, session ID, sequence and device grants.
-        let exec_fn = |op: Operation| -> LiveResult<()> {
-            match &self.executor {
-                Some(exec) => exec(op),
-                None => Err("relay has no local operation executor".into()),
-            }
-        };
         if peers.active.as_ref().is_some_and(RemotePeer::is_closed) {
             peers.active = None;
         }
-        if header.session_epoch == self.session.session_epoch() {
+        if header.session_epoch == self.session.epoch() {
             if let Some(active) = &mut peers.active {
-                match self.session.handle_encrypted_command(
-                    &mut self.store,
-                    active,
-                    frame,
-                    &exec_fn,
-                ) {
+                match self
+                    .session
+                    .command(&mut self.store, active, frame, self.executor.as_ref())
+                {
                     Ok(output) => return output,
                     Err(err) if err.is::<proto::CryptoError>() => {}
                     Err(_) => return Vec::new(),
                 }
             }
             if let Some(mut pending) = peers.pending.take() {
-                match self.session.handle_encrypted_command(
+                match self.session.command(
                     &mut self.store,
                     &mut pending,
                     frame,
-                    &exec_fn,
+                    self.executor.as_ref(),
                 ) {
                     Ok(output) if !output.is_empty() => {
                         peers.active = Some(pending);

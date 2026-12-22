@@ -93,7 +93,11 @@ class MockElement {
   dispatch(type: string, event: Record<string, unknown> = {}) {
     for (const fn of this.listeners[type] || []) fn({ preventDefault() {}, ...event });
   }
-  querySelectorAll() { return []; }
+  querySelectorAll(selector: string): MockElement[] {
+    if (!selector.startsWith('[data-draft-key]')) return [];
+    return walk(this).filter(node => node.hasAttribute('data-draft-key')
+      || (selector.includes('[data-focus-key]') && node.hasAttribute('data-focus-key')));
+  }
   querySelector() { return null; }
   remove() {}
   showModal() { this.open = true; }
@@ -132,6 +136,43 @@ afterEach(() => {
 });
 
 describe('remote control tier truthfulness', () => {
+  test('switching restores the per-session view, drafts and pending gates, and ignores stale controls', async () => {
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    await client.loadDemoSessions();
+    const view = remoteControlView({ client: { ...client, init: async () => {} } });
+    const root = view.element as unknown as MockElement;
+    const find = (name: string, value: string) => walk(root).find(el => el.getAttribute(name) === value)!;
+    const select = (id: string) => find('data-session-id', id).dispatch('click');
+    const [agent, pty, observed] = client.getState().sessions;
+    const oldApprove = find('data-action', 'approve');
+    const draft = find('data-draft-key', `steer:${agent.id}`);
+    draft.value = 'Keep the staging configuration';
+
+    select(pty.id);
+    expect(client.getState().viewMode).toBe('terminal');
+    const input = find('data-draft-key', `pty:${pty.id}`);
+    expect(input.value).toBe('');
+    input.value = 'pwd';
+    oldApprove.dispatch('click');
+    find('data-view-mode', 'cards').dispatch('click');
+    select(observed.id);
+    expect(find('data-session-id', observed.id).textContent).toContain('Observed + Hook');
+    expect(find('data-draft-key', `steer:${observed.id}`).disabled).toBe(true);
+    select(pty.id);
+    expect(client.getState().viewMode).toBe('cards');
+    find('data-view-mode', 'terminal').dispatch('click');
+    expect(find('data-draft-key', `pty:${pty.id}`).value).toBe('pwd');
+    select(agent.id);
+    expect(find('data-session-id', agent.id).getAttribute('aria-pressed')).toBe('true');
+    expect(find('data-draft-key', `steer:${agent.id}`).value).toBe(draft.value);
+    expect(find('data-gate-id', agent.gates[0].gate_id).getAttribute('data-state')).toBe('pending');
+    find('class', 'ds-rc-pty-input').dispatch('submit');
+    expect(find('data-draft-key', `steer:${agent.id}`).value).toBe('');
+    expect(client.getState().sessions[0].items.at(-1)?.text).toBe(draft.value);
+    view.dispose();
+    client.dispose();
+  });
+
   test('ObservedHook disables PTY input, quick keys, and send button with an honest read-only notice', () => {
     const obsSession = buildDemoSessions().find(s => s.tier === 'ObservedHook')!;
     expect(tierMeta(obsSession.tier).canPtyWrite).toBe(false);
@@ -724,6 +765,168 @@ describe('edith-proto relay_wire binary codec', () => {
 });
 
 describe('real vendored WASM Noise IK transport and signed DecisionGate flow', () => {
+  test('multiplexes interleaved PTY and Mac events over one Noise connection while switching sessions', async () => {
+    const wasm = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    wasm.initSync({ module: readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url)) });
+    const host = x25519Keypair();
+    const responder = createNoiseResponder(host);
+    const routingId = '44'.repeat(32);
+    const client = createRemoteControlClient({
+      keyScope: 'test-live-mux',
+      wasmLoader: async () => wasm,
+      apiFetch: async (url: string) => ({
+        ok: url === '/api/remote/relay-token',
+        json: async () => ({ token: 'test-token' }),
+      }),
+    });
+    await client.loadDemoSessions();
+    const socket = new FakeWebSocket('ws://localhost:9191/ws');
+    let created!: () => void;
+    const ready = new Promise<void>(resolve => { created = resolve; });
+    const connecting = client.connectLive({
+      deviceId: '33'.repeat(16),
+      relayUrl: socket.url,
+      routingId,
+      hostX25519PubHex: bytesToHex(host.pubRaw),
+      hostEd25519PubHex: '22'.repeat(32),
+      webSocketFactory: () => { created(); return socket as unknown as WebSocket; },
+    });
+    await ready;
+    socket.emit('open', {});
+    const incoming = (index: number) => {
+      const frame = decodeRelayMsg(socket.sent[index]);
+      if (frame.type !== 'Packet') throw new Error('expected relay packet');
+      return frame.ciphertext;
+    };
+    let seq = 0n;
+    const deliver = (ciphertext: Uint8Array) => {
+      const packet = encodeRelayMsg({
+        type: 'Packet',
+        header: { routing_id: hexToBytes(routingId), session_epoch: 42n, seq: ++seq, flags: 0 },
+        ciphertext,
+      });
+      socket.emit('message', { data: packet });
+    };
+    const send = (sessionId: string, event: object) => {
+      const hex = wasm.encode_envelope_hex(JSON.stringify({
+        session_id: sessionId, session_epoch: '42', seq: String(seq), timestamp_ms: String(Date.now()),
+        body: { Event: event },
+      }), 'RichMobile');
+      deliver(responder.encrypt(hexToBytes(hex)));
+    };
+    let nextCommand = 2;
+    const read = () => {
+      const env = JSON.parse(wasm.decode_envelope_json(
+        bytesToHex(responder.decrypt(incoming(nextCommand++))), 'RichMobile',
+      ));
+      expect(BigInt(env.seq)).toBe(BigInt(nextCommand - 2));
+      return env;
+    };
+    // Frames from a prior transport can still be in flight on reconnect.
+    deliver(new Uint8Array(120));
+    deliver(responder.respond(incoming(1)).msg2);
+    expect(read().body).toBe('Ping');
+    deliver(new Uint8Array(96));
+
+    const mac = 'mac-1', pty = 'pty-1', other = 'pty-2';
+    const badge = (id: string, tier: string, status = 'Running') => send(id, { Status: { tier, status } });
+    const text = (id: string, value: string) => send(id, { Output: { Text: value } });
+    const patch = (id: string, value: string, rev = 1, base: number | null = null) => send(id, {
+      Output: { TerminalPatch: {
+        rev: String(rev), base_rev: base === null ? null : String(base), cols: 60, rows: 4,
+        cursor_row: 0, cursor_col: 0, dirty_rows: [{ row: 0, text: value }],
+      } },
+    });
+    badge(mac, 'NativeRpc');
+    expect((await connecting).ok).toBe(true);
+    text(mac, '\x1eedith-session:' + JSON.stringify({
+      label: '  Restore\n dashboard  ', agent: 'codex', repo: 'team/site', tier: 'LivePty', id: 'ignored',
+    }));
+    text(mac, 'Ready to test.');
+    badge(pty, 'LivePty');
+    text(pty, '\x1eedith-session:{"label":"Shell","agent":"sh","repo":"team/site"}');
+    patch(pty, '$ first');
+    badge(other, 'LivePty');
+    text(other, '\x1eedith-session:{"label":"Shell","agent":"sh","repo":"team/site","readOnly":true}');
+    patch(other, '$ second');
+    const gateId = 'aa'.repeat(16);
+    send(mac, { DecisionGate: {
+      boot_epoch: '7', gate_id: gateId, operation_digest: Array(32).fill(11),
+      expires_at_ms: String(Date.now() + 60_000), kind: 'Permission', repo: 'team/site',
+      summary: 'bun test', taint: '',
+    } });
+    const session = (id: string) => client.getState().sessions.find(s => s.id === id)!;
+    expect(client.getState().sessions.map(s => s.id)).toEqual([mac, pty, other]);
+    expect(client.getState().activeSessionId).toBe(mac);
+    expect(session(mac)).toMatchObject({ label: 'Restore dashboard', agent: 'codex', tier: 'NativeRpc', repo: 'team/site' });
+    expect(session(mac).items.map(item => item.text)).toEqual(['Ready to test.']);
+    expect(session(pty)).toMatchObject({ label: 'Shell', agent: 'sh', tier: 'LivePty' });
+
+    const view = remoteControlView({ client: { ...client, init: async () => {} } });
+    const root = view.element as unknown as MockElement;
+    const select = (id: string) => walk(root).find(n => n.getAttribute('data-session-id') === id)!.dispatch('click');
+    const submit = (value: string) => {
+      const form = walk(root).find(n => n.attrs.class === 'ds-rc-pty-input')!;
+      walk(form).find(n => n.tag === 'input')!.value = value;
+      form.dispatch('submit');
+      return read();
+    };
+    select(pty);
+    patch(other, 'Update in background', 2, 1);
+    expect(root.textContent).toContain('$ first');
+    expect(root.textContent).not.toContain('Update in background');
+    expect(root.textContent).toContain('1 gate');
+    expect(client.sendSteer(mac, 'wrong target')).toMatchObject({ ok: false, reason: 'inactive_session' });
+    expect(await client.decideGate(mac, gateId, 'Approve')).toMatchObject({ ok: false, reason: 'inactive_session' });
+    expect(submit('pwd')).toMatchObject({
+      session_id: pty, body: { Control: { PtyInput: { data: [112, 119, 100, 13] } } },
+    });
+    select(other);
+    expect(root.textContent).toContain('Update in background');
+    expect(walk(root).find(n => n.getAttribute('data-draft-key') === 'pty:' + other)!.disabled).toBe(true);
+    expect(client.sendPtyInput(other, 'pwd')).toMatchObject({ ok: false, reason: 'tier_read_only' });
+    expect(walk(root).find(n => n.getAttribute('data-session-id') === other)!.textContent).toContain(other);
+    patch(pty, 'Unusable delta', 4, 3);
+    expect(read()).toMatchObject({ session_id: pty, body: { Control: { RequestSnapshot: {} } } });
+    expect(client.getState().pendingSnapshotSessions).toEqual([pty]);
+    patch(pty, '/work', 5);
+    select(mac);
+    expect(root.textContent).toContain('bun test');
+    expect(submit('Review first')).toMatchObject({ session_id: mac, body: { Control: { Steer: { text: 'Review first' } } } });
+    const decision = client.decideGate(mac, gateId, 'Approve');
+    select(pty);
+    expect(root.textContent).toContain('/work');
+    expect((await decision).signed).toBe(true);
+    expect(read()).toMatchObject({ session_id: mac, body: { Control: { Decide: { decision: {
+      gate_id: gateId, operation_digest: Array(32).fill(11), signature: { alg: 'EcdsaP256' },
+    } } } } });
+    send(mac, { GateResolved: { gate_id: gateId, decision: 'Approve' } });
+    expect(session(mac).gates[0].state).toBe('approved');
+    expect(client.getState().activeSessionId).toBe(pty);
+    expect(client.getState().pendingSnapshotSessions).toEqual([]);
+    badge(pty, 'LivePty', 'Exited');
+    expect(client.sendPtyInput(pty, 'pwd')).toMatchObject({ ok: false });
+    badge(pty, 'LivePty');
+    patch(pty, 'New shell');
+    expect(session(pty).terminal.lines[0]).toBe('New shell');
+    expect(session(other).terminal.lines[0]).toBe('Update in background');
+
+    const expired = 'bb'.repeat(16);
+    send(mac, { DecisionGate: {
+      boot_epoch: '7', gate_id: expired, operation_digest: Array(32).fill(12),
+      expires_at_ms: String(Date.now() - 1000), kind: 'Permission', repo: 'team/site',
+      summary: 'Expired request', taint: '',
+    } });
+    select(mac);
+    expect((await client.decideGate(mac, expired, 'Approve')).ok).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(session(mac).gates[1].state).toBe('expired');
+    expect(session(mac).gates[0].state).toBe('approved');
+    expect(socket.sent).toHaveLength(nextCommand);
+    view.dispose();
+    client.dispose();
+  });
+
   test('completes pairing, Noise IK handshake, gate receipt with rawFrameHex, submits without optimistic approval, resolves on host GateResolved, and cleans up', async () => {
     const wasmMod = await import('./vendor/edith-proto-wasm/edith_proto.js');
     const wasmBytes = readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url));

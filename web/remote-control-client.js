@@ -911,8 +911,25 @@ export function buildDemoSessions(nowMs = Date.now()) {
   ];
 }
 
+// The hub sends display hints in a reserved Text record. Never use this record
+// to change a session ID, tier or gate. A read-only hint may disable input.
+// Device grants are enforced independently by the host.
+const SESSION_RECORD = '\x1eedith-session:';
+
+function sessionDisplay(raw) {
+  const clean = value => typeof value === 'string' ? value.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim() : '';
+  const label = clean(raw?.label) || clean(raw?.title);
+  const agent = clean(raw?.agent) || clean(raw?.harness);
+  return {
+    ...(label && { label }),
+    ...(agent && { agent }),
+    ...(typeof raw?.repo === 'string' && { repo: clean(raw.repo) }),
+  };
+}
+
 function normalizeRemoteSession(raw, idx = 0) {
   const tier = tierMeta(raw?.tier).id;
+  const display = sessionDisplay(raw);
   const terminal = raw?.terminal && Array.isArray(raw.terminal.lines)
     ? {
         rev: Number(raw.terminal.rev) || 0,
@@ -925,9 +942,9 @@ function normalizeRemoteSession(raw, idx = 0) {
     : createEmptyTerminalState(72, 12);
   return {
     id: String(raw?.id || raw?.session_id || `session-${idx + 1}`),
-    label: String(raw?.label || raw?.agent || 'Agent session'),
-    agent: String(raw?.agent || raw?.harness || 'other'),
-    repo: String(raw?.repo || ''),
+    label: display.label || display.agent || 'Agent session',
+    agent: display.agent || 'other',
+    repo: display.repo || '',
     branch: String(raw?.branch || ''),
     tier,
     readOnly: Boolean(raw?.readOnly),
@@ -965,6 +982,8 @@ export function createRemoteControlClient({
   let wasmMod = null;
   let cachedX25519Secret = null;
   let liveConn = null;
+  let lastConnectedDeviceId = null;
+  let gateTimer = null;
   let connectGen = 0;
   let disposed = false;
 
@@ -1007,12 +1026,12 @@ export function createRemoteControlClient({
     };
   }
 
-  function commit(updater) {
+  function commit(updater, terminalUpdateId = null) {
     if (disposed) return state;
     const updated = typeof updater === 'function' ? updater(state) : { ...state, ...updater };
     state = recomputeMetrics(updated);
     for (const listener of listeners) {
-      try { listener(state); } catch { /* listener error isolated */ }
+      try { listener(state, terminalUpdateId); } catch { /* listener error isolated */ }
     }
     return state;
   }
@@ -1099,9 +1118,11 @@ export function createRemoteControlClient({
   }
 
   async function loadDemoSessions() {
+    if (liveConn) return { ok: false, reason: 'live_connection' };
     commit({ connectionState: 'loading', error: '' });
     try {
       const data = await requestJson('/api/remote/demo-sessions');
+      if (liveConn || disposed) return { ok: false, reason: 'superseded' };
       const rawSessions = Array.isArray(data?.sessions) ? data.sessions : Array.isArray(data) ? data : [];
       if (rawSessions.length > 0) {
         const sessions = rawSessions.map(normalizeRemoteSession);
@@ -1123,6 +1144,7 @@ export function createRemoteControlClient({
     } catch {
       // Offline or route unavailable: use labeled local example sessions cleanly.
     }
+    if (liveConn || disposed) return { ok: false, reason: 'superseded' };
     const fallback = buildDemoSessions(now());
     commit({
       sessions: fallback,
@@ -1277,7 +1299,36 @@ export function createRemoteControlClient({
     conn.wasmAssemblers.clear();
   }
 
+  // The host enforces the signed deadline. Stop offering an expired action
+  // even when the session is in the background and has no new output.
+  function scheduleGateExpiry() {
+    clearTimeout(gateTimer);
+    let deadline = Infinity;
+    for (const session of state.sessions) {
+      for (const gate of session.gates) {
+        if (!gate.example && (gate.state === 'pending' || gate.state === 'submitting')) {
+          deadline = Math.min(deadline, gate.expires_at_ms);
+        }
+      }
+    }
+    if (!Number.isFinite(deadline)) return;
+    gateTimer = setTimeout(() => {
+      const time = now();
+      commit(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => ({
+          ...s,
+          gates: s.gates.map(g =>
+            (g.state === 'pending' || g.state === 'submitting') && g.expires_at_ms <= time
+              ? { ...g, state: 'expired' } : g),
+        })),
+      }));
+      scheduleGateExpiry();
+    }, Math.max(0, Math.min(deadline - now(), 300_000)));
+  }
+
   function disconnectLive() {
+    clearTimeout(gateTimer);
     connectGen += 1;
     const conn = liveConn;
     liveConn = null;
@@ -1368,9 +1419,10 @@ export function createRemoteControlClient({
     }
     const meta = conn.sessionMeta.get(sessionId) || { sessionEpoch: 0n, lastSeq: 0n };
     const epoch = sessionEpoch !== null ? toU64BigInt(sessionEpoch, 'session_epoch') : meta.sessionEpoch;
-    const seq = meta.lastSeq + 1n;
+    // IK's first packet uses header sequence one. Each subsequent envelope
+    // advances the same sender sequence across all sessions on this route.
+    const seq = conn.outboundSeq;
     meta.sessionEpoch = epoch;
-    meta.lastSeq = seq;
     conn.sessionMeta.set(sessionId, meta);
 
     const envelope = {
@@ -1438,100 +1490,83 @@ export function createRemoteControlClient({
     const event = body.Event;
     const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
 
-    const ensureLiveSession = list => {
-      const nonDemo = list.filter(s => !s.example);
-      if (nonDemo.some(s => s.id === sessionId)) return nonDemo;
-      return [
-        ...nonDemo,
-        normalizeRemoteSession({
-          id: sessionId,
-          label: sessionId,
-          agent: 'other',
-          tier: 'NativeRpc',
-          status: 'Idle',
-          example: false,
-          updatedAt: timestamp,
-          items: [],
-          gates: [],
-          terminal: createEmptyTerminalState(80, 24),
-        }),
-      ];
-    };
+    function updateSession(update, { terminalPatch = false, needsSnapshot = false } = {}) {
+      const current = state.sessions.find(s => s.id === sessionId);
+      const session = current || normalizeRemoteSession({
+        id: sessionId,
+        label: sessionId,
+        tier: event.DecisionGate ? 'NativeRpc' : 'ObservedHook',
+        terminal: createEmptyTerminalState(),
+      });
+      const next = update(session);
+      if (next === session && !terminalPatch) return;
+      const sessions = current
+        ? state.sessions.map(s => s.id === sessionId ? next : s)
+        : [...state.sessions, next];
+      const activeSessionId = state.activeSessionId || sessionId;
+      const changes = { sessions, activeSessionId };
+      if (activeSessionId === sessionId) changes.viewMode = sessionViewMode(next);
+      if (terminalPatch) {
+        const pending = new Set(state.pendingSnapshotSessions);
+        if (needsSnapshot) pending.add(sessionId);
+        else pending.delete(sessionId);
+        changes.pendingSnapshotSessions = [...pending];
+      }
+      commit(changes, terminalPatch && current ? sessionId : null);
+    }
+
+    function applyLivePatch(patch) {
+      const session = state.sessions.find(s => s.id === sessionId);
+      const result = applyTerminalPatch(session?.terminal, patch);
+      if (!result.applied && !result.needsSnapshot) return;
+      const alreadyRequested = state.pendingSnapshotSessions.includes(sessionId);
+      updateSession(s => ({ ...s, terminal: result.state, updatedAt: timestamp }),
+        { terminalPatch: true, needsSnapshot: result.needsSnapshot });
+      if (result.needsSnapshot && !alreadyRequested) {
+        sendEncryptedEnvelope(conn, sessionId, {
+          Control: { RequestSnapshot: { command_id: Array.from(randomBytes(16, cryptoImpl)) } },
+        });
+      }
+    }
 
     if (event.Status && typeof event.Status === 'object') {
       const { tier, status } = event.Status;
-      commit(prev => {
-        const sessions = ensureLiveSession(prev.sessions).map(s => (
-          s.id === sessionId
-            ? {
-                ...s,
-                tier: tierMeta(tier).id,
-                status: STATUS_META[status] ? status : s.status,
-                updatedAt: timestamp,
-              }
-            : s
-        ));
-        return {
-          ...prev,
-          demoMode: false,
-          sessions,
-          activeSessionId: sessions.some(s => s.id === prev.activeSessionId) ? prev.activeSessionId : sessions[0]?.id || null,
-        };
-      });
+      updateSession(s => ({
+        ...s,
+        // A replacement holder can start at revision one under the same ID.
+        ...(s.status === 'Exited' && status !== 'Exited' && tier === 'LivePty'
+          ? { terminal: createEmptyTerminalState() } : {}),
+        tier: tierMeta(tier).id,
+        status: STATUS_META[status] ? status : s.status,
+        updatedAt: timestamp,
+      }));
       return;
     }
 
     if (event.Output && typeof event.Output === 'object') {
       const out = event.Output;
-      if (typeof out.Text === 'string') {
-        commit(prev => ({
-          ...prev,
-          demoMode: false,
-          sessions: ensureLiveSession(prev.sessions).map(s => (
-            s.id === sessionId
-              ? {
-                  ...s,
-                  updatedAt: timestamp,
-                  items: [...s.items, { id: `txt-${envSeq.toString()}-${now()}`, kind: 'text', role: 'assistant', text: out.Text, timestamp }],
-                }
-              : s
-          )),
-        }));
-      } else if (typeof out.Diff === 'string') {
-        commit(prev => ({
-          ...prev,
-          demoMode: false,
-          sessions: ensureLiveSession(prev.sessions).map(s => (
-            s.id === sessionId
-              ? {
-                  ...s,
-                  updatedAt: timestamp,
-                  items: [...s.items, { id: `diff-${envSeq.toString()}-${now()}`, kind: 'diff', filePath: 'patch.diff', patch: out.Diff, timestamp }],
-                }
-              : s
-          )),
+      if (typeof out.Text === 'string' || typeof out.Diff === 'string') {
+        const diff = typeof out.Diff === 'string';
+        if (!diff && out.Text.startsWith(SESSION_RECORD)) {
+          let display;
+          try {
+            const record = JSON.parse(out.Text.slice(SESSION_RECORD.length));
+            display = { ...sessionDisplay(record), readOnly: record?.readOnly === true };
+          }
+          catch { return; }
+          updateSession(s => ({ ...s, ...display, hubSession: true, updatedAt: timestamp }));
+          return;
+        }
+        const item = diff
+          ? { kind: 'diff', filePath: 'patch.diff', patch: out.Diff }
+          : { kind: 'text', role: 'assistant', text: out.Text.replace(/^\x1e\x1e/, '\x1e') };
+        updateSession(s => ({
+          ...s,
+          updatedAt: timestamp,
+          items: [...s.items, { ...item, id: `${item.kind}-${envSeq}-${now()}`, timestamp }],
         }));
       } else if (out.TerminalPatch && typeof out.TerminalPatch === 'object') {
-        let needsSnapshot = false;
-        commit(prev => {
-          const sessions = ensureLiveSession(prev.sessions).map(s => {
-            if (s.id !== sessionId) return s;
-            const res = applyTerminalPatch(s.terminal, out.TerminalPatch);
-            needsSnapshot = res.needsSnapshot;
-            return res.applied ? { ...s, terminal: res.state, updatedAt: timestamp } : s;
-          });
-          const pending = new Set(prev.pendingSnapshotSessions);
-          if (needsSnapshot) pending.add(sessionId);
-          else pending.delete(sessionId);
-          return { ...prev, demoMode: false, sessions, pendingSnapshotSessions: [...pending] };
-        });
-        if (needsSnapshot) {
-          try {
-            sendEncryptedEnvelope(conn, sessionId, {
-              Control: { RequestSnapshot: { command_id: Array.from(randomBytes(16, cryptoImpl)) } },
-            });
-          } catch { /* ignore */ }
-        }
+        applyLivePatch(out.TerminalPatch);
       } else if (out.SnapshotChunk && typeof out.SnapshotChunk === 'object') {
         const chunk = out.SnapshotChunk;
         if (typeof wasmMod?.WasmSnapshotAssembler === 'function') {
@@ -1549,22 +1584,7 @@ export function createRemoteControlClient({
               data: chunk.data instanceof Uint8Array ? Array.from(chunk.data) : chunk.data,
             };
             const patchJson = assembler.push_chunk_json(JSON.stringify(normalizedChunk));
-            if (patchJson) {
-              const patch = JSON.parse(patchJson);
-              commit(prev => {
-                const sessions = ensureLiveSession(prev.sessions).map(s => {
-                  if (s.id !== sessionId) return s;
-                  const applied = applyTerminalPatch(s.terminal, patch);
-                  return applied.applied ? { ...s, terminal: applied.state, updatedAt: timestamp } : s;
-                });
-                return {
-                  ...prev,
-                  demoMode: false,
-                  sessions,
-                  pendingSnapshotSessions: prev.pendingSnapshotSessions.filter(id => id !== sessionId),
-                };
-              });
-            }
+            if (patchJson) applyLivePatch(JSON.parse(patchJson));
           } catch {
             commit(prev => ({
               ...prev,
@@ -1600,52 +1620,43 @@ export function createRemoteControlClient({
         example: false,
         rawFrameHex,
       };
-      commit(prev => {
-        let changed = false;
-        const sessions = ensureLiveSession(prev.sessions).map(s => {
-          if (s.id !== sessionId) return s;
-          const existing = s.gates.find(g => g.gate_id === gateObj.gate_id);
-          if (existing && existing.state !== 'pending') return s;
-          changed = true;
-          const nextGates = existing
-            ? s.gates.map(g => (g.gate_id === gateObj.gate_id ? { ...g, ...gateObj } : g))
-            : [...s.gates, gateObj];
-          return {
-            ...s,
-            status: gateObj.kind === 'Question' ? 'WaitingQuestion' : 'WaitingPermission',
-            gates: nextGates,
-            updatedAt: timestamp,
-          };
-        });
-        if (!changed) return prev;
+      updateSession(s => {
+        const existing = s.gates.find(g => g.gate_id === gateObj.gate_id);
+        if (existing && existing.state !== 'pending') return s;
         return {
-          ...prev,
-          demoMode: false,
-          sessions,
-          activeSessionId: sessions.some(s => s.id === prev.activeSessionId) ? prev.activeSessionId : sessions[0]?.id || null,
+          ...s,
+          repo: s.repo || gateObj.repo || '',
+          status: gateObj.kind === 'Question' ? 'WaitingQuestion' : 'WaitingPermission',
+          gates: existing
+            ? s.gates.map(g => g.gate_id === gateObj.gate_id ? gateObj : g)
+            : [...s.gates, gateObj],
+          updatedAt: timestamp,
         };
       });
+      scheduleGateExpiry();
       return;
     }
 
     if (event.GateResolved && typeof event.GateResolved === 'object') {
       const { gate_id, decision } = event.GateResolved;
       const { type, replyText } = normalizeIncomingGateDecision(decision);
-      commit(prev => ({
-        ...prev,
-        demoMode: false,
-        sessions: ensureLiveSession(prev.sessions).map(s => {
-          if (s.id !== sessionId) return s;
-          const gates = transitionDecisionGate(s.gates, gate_id, type, { replyText, nowMs: now() });
-          const stillPending = gates.some(g => g.state === 'pending' || g.state === 'submitting');
-          return {
-            ...s,
-            gates,
-            status: stillPending ? s.status : 'Running',
-            updatedAt: timestamp,
-          };
-        }),
-      }));
+      updateSession(s => {
+        const gate = s.gates.find(g => g.gate_id === gate_id);
+        if (!gate) return s;
+        // The authenticated verdict wins if it crosses the local timer.
+        const pending = gate.state === 'expired'
+          ? s.gates.map(g => g === gate ? { ...g, state: 'pending' } : g)
+          : s.gates;
+        const gates = transitionDecisionGate(pending, gate_id, type, { replyText, nowMs: now(), signed: gate.signed });
+        const stillPending = gates.some(g => g.state === 'pending' || g.state === 'submitting');
+        return {
+          ...s,
+          gates,
+          status: stillPending || s.status === 'Exited' ? s.status : 'Running',
+          updatedAt: timestamp,
+        };
+      });
+      scheduleGateExpiry();
       return;
     }
 
@@ -1656,13 +1667,7 @@ export function createRemoteControlClient({
 
     if (event.TaintChanged !== undefined) {
       const bits = normalizeTaintFlags(event.TaintChanged);
-      commit(prev => ({
-        ...prev,
-        demoMode: false,
-        sessions: ensureLiveSession(prev.sessions).map(s => (
-          s.id === sessionId ? { ...s, taint: bits, updatedAt: timestamp } : s
-        )),
-      }));
+      updateSession(s => ({ ...s, taint: bits, updatedAt: timestamp }));
     }
   }
 
@@ -1846,14 +1851,18 @@ export function createRemoteControlClient({
             }
             return;
           }
-          if (frame.type !== 'Packet') return;
+          if (frame.type !== 'Packet' || !bytesEqual(frame.header.routing_id, conn.routingIdBytes)) return;
 
           if (!conn.handshakeDone) {
-            if (!bytesEqual(frame.header.routing_id, conn.routingIdBytes)) return;
+            // While reconnecting, the relay may still deliver old PTY frames.
+            // Only the fixed-length Noise IK response can finish this handshake.
+            if (frame.ciphertext.byteLength !== 48) return;
             conn.initiator.finish(frame.ciphertext);
             conn.handshakeDone = true;
             conn.sessionEpoch = frame.header.session_epoch;
-            const resumeTarget = state.sessions.find(s => !s.example && s.id === state.activeSessionId);
+            const resumeTarget = lastConnectedDeviceId === cleanDeviceId
+              ? state.sessions.find(s => !s.example && s.id === state.activeSessionId)
+              : null;
             const targetSessionId = cleanSessionId || resumeTarget?.id || 'control';
             if (resumeTarget && (!cleanSessionId || resumeTarget.id === cleanSessionId)) {
               const meta = conn.sessionMeta.get(resumeTarget.id) || { sessionEpoch: conn.sessionEpoch, lastSeq: 0n };
@@ -1871,14 +1880,27 @@ export function createRemoteControlClient({
             return;
           }
 
-          const plaintext = conn.initiator.decrypt(frame.ciphertext);
+          let plaintext;
+          try {
+            plaintext = conn.initiator.decrypt(frame.ciphertext);
+          } catch (error) {
+            // Never accept output from the old transport as confirmation.
+            if (!conn.hostConfirmed) return;
+            throw error;
+          }
           const plainHex = bytesToHex(plaintext);
           const envJson = mod.decode_envelope_json(plainHex, 'RichMobile');
           const env = JSON.parse(envJson);
           if (env !== null) {
             if (!conn.hostConfirmed) {
               conn.hostConfirmed = true;
-              commit({ connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '' });
+              lastConnectedDeviceId = cleanDeviceId;
+              // A fresh authenticated connection is authoritative. Session IDs
+              // and gate IDs can recur on another host or a replacement holder.
+              commit({
+                connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '',
+                sessions: [], activeSessionId: null, pendingSnapshotSessions: [], viewMode: 'cards',
+              });
               settle({ ok: true, deviceId: cleanDeviceId });
             }
             handleIncomingEnvelope(conn, env, plainHex);
@@ -1910,6 +1932,7 @@ export function createRemoteControlClient({
       const handleClose = () => {
         if (liveConn !== conn) return;
         const wasConfirmed = conn.hostConfirmed;
+        clearTimeout(gateTimer);
         liveConn = null;
         conn.closed = true;
         conn.snapshots.clear();
@@ -1961,14 +1984,22 @@ export function createRemoteControlClient({
     }
   }
 
+  function sessionViewMode(session) {
+    return session.viewMode || (session.tier === 'LivePty' ? 'terminal' : 'cards');
+  }
+
   function selectSession(sessionId) {
-    if (!state.sessions.some(s => s.id === sessionId)) return;
-    commit({ activeSessionId: sessionId });
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session || sessionId === state.activeSessionId) return;
+    commit({ activeSessionId: sessionId, viewMode: sessionViewMode(session) });
   }
 
   function setViewMode(mode) {
     if (mode !== 'cards' && mode !== 'terminal') return;
-    commit({ viewMode: mode });
+    commit({
+      viewMode: mode,
+      sessions: state.sessions.map(s => s.id === state.activeSessionId ? { ...s, viewMode: mode } : s),
+    });
   }
 
   function setAutonomy(level) {
@@ -2029,7 +2060,7 @@ export function createRemoteControlClient({
   async function submitSignedGateControl(session, gate, controlVariant, decisionVariant) {
     const conn = liveConn;
     if (!conn?.hostConfirmed) return { ok: false, signed: false, reason: 'no_live_transport' };
-    if (gate?.state !== 'pending') return { ok: false, signed: false, reason: 'gate_not_pending' };
+    if (gate?.state !== 'pending' || gate.expires_at_ms <= now()) return { ok: false, signed: false, reason: 'gate_not_pending' };
     if (!gate?.rawFrameHex) return { ok: false, signed: false, reason: 'missing_gate_frame' };
     if (!wasmMod?.WasmGateDecision) return { ok: false, signed: false, reason: 'missing_wasm' };
     if (!(conn.hostEdBytes instanceof Uint8Array) || conn.hostEdBytes.byteLength !== 32) {
@@ -2079,6 +2110,10 @@ export function createRemoteControlClient({
         rollbackSubmittingGate(session.id, gate.gate_id);
         return { ok: false, signed: false, reason: sigResult.reason || 'sign_failed' };
       }
+      if (gate.expires_at_ms <= now()) {
+        challenge.free?.();
+        return { ok: false, signed: false, reason: 'gate_not_pending' };
+      }
       const signedJson = challenge.finish(sigResult.signature);
       challenge = null; // consumed by finish()
       const signedDecision = JSON.parse(signedJson);
@@ -2120,7 +2155,8 @@ export function createRemoteControlClient({
   async function decideGate(sessionId, gateId, decision, replyText = '') {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
-    if (!tierMeta(session.tier).canDecide) return { ok: false, reason: 'tier_read_only' };
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!tierMeta(session.tier).canDecide || session.status === 'Exited') return { ok: false, reason: 'tier_read_only' };
     if (!session.example && liveConn?.hostConfirmed) {
       const gate = session.gates.find(g => g.gate_id === gateId);
       if (!gate) return { ok: false, signed: false, reason: 'gate_not_found' };
@@ -2189,7 +2225,8 @@ export function createRemoteControlClient({
   function sendPtyInput(sessionId, data) {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
-    if (!tierMeta(session.tier).canPtyWrite || session.readOnly) {
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!tierMeta(session.tier).canPtyWrite || session.readOnly || session.status === 'Exited') {
       return { ok: false, reason: 'tier_read_only' };
     }
     const text = String(data ?? '');
@@ -2241,7 +2278,8 @@ export function createRemoteControlClient({
   function sendSteer(sessionId, text) {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
-    if (!tierMeta(session.tier).canSteer) {
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!tierMeta(session.tier).canSteer || session.readOnly || session.status === 'Exited') {
       return { ok: false, reason: 'tier_read_only' };
     }
     const clean = String(text || '').trim();
