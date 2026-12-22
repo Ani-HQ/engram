@@ -41,7 +41,7 @@ function fixture(fetchImpl?: typeof fetch) {
       (7, 'brain_org_7', 'brain_org_7', 'org-7'), (8, 'brain_org_8', 'brain_org_8', 'org-8');
     CREATE TABLE remote_pairing_sessions (
       id PRIMARY KEY, org_id, host_id, pairing_code_hash UNIQUE, host_ed25519_pub_hex, host_x25519_pub_hex,
-      relay_url, lan_url, created_by_email, expires_at, redeemed_at, created_at DEFAULT CURRENT_TIMESTAMP
+      relay_url, lan_url, created_by_email, expires_at, redeemed_at, redeemed_device_id, created_at DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE remote_paired_devices (
       id PRIMARY KEY, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex,
@@ -351,6 +351,47 @@ describe("remote device mirror", () => {
 
     expect((await f.call("revocations", undefined, unrelatedNoEmailToken, { authorization: "Bearer agent", "x-engram-console": "" })).status).toBe(403);
     expect((await f.call("revocations", undefined, oauthActor, { authorization: "Bearer oauth", "x-engram-console": "" })).status).toBe(403);
+  });
+
+  test("exposes pairing offer status only to the creating owner and reveals redeemed public keys", async () => {
+    using f = fixture();
+    const offered = await f.call("pairing/offer", host, member);
+    expect(offered.status).toBe(201);
+    const { id: offerId, pairingCode } = offered.data;
+    const daemonAda = normalizeToken({ name: "mac", orgId: 7, kind: "token", canWrite: true, issuedByEmail: "ada@example.test" });
+    const daemonBob = normalizeToken({ name: "bob-mac", orgId: 7, kind: "token", canWrite: true, issuedByEmail: "bob@example.test" });
+    const bob = { ...member, email: "bob@example.test" };
+
+    const pending = await f.call(`pairing/offer/${offerId}`, undefined, daemonAda, { authorization: "Bearer host", "x-engram-console": "" });
+    expect(pending.status).toBe(200);
+    expect(pending.data).toMatchObject({ id: offerId, hostId: host.hostId, relayUrl: host.relayUrl, status: "pending", device: null });
+
+    expect((await f.call(`pairing/offer/${offerId}`, undefined, bob)).status).toBe(403);
+    expect((await f.call(`pairing/offer/${offerId}`, undefined, daemonBob, { authorization: "Bearer host", "x-engram-console": "" })).status).toBe(403);
+    expect((await f.call(`pairing/offer/${offerId}`, undefined, other)).status).toBe(404);
+    expect((await f.call("pairing/offer/not-an-offer-id", undefined, member)).status).toBe(404);
+
+    const completed = await f.call("pairing/complete", { ...controller, pairingCode, routingId }, member);
+    expect(completed.status).toBe(201);
+
+    const redeemed = await f.call(`pairing/offer/${offerId}`, undefined, daemonAda, { authorization: "Bearer host", "x-engram-console": "" });
+    expect(redeemed.status).toBe(200);
+    expect(redeemed.data.status).toBe("redeemed");
+    expect(redeemed.data.device).toMatchObject({
+      id: completed.data.device.id,
+      label: controller.label,
+      kind: controller.kind,
+      sigAlg: controller.sigAlg,
+      verifyKeyHex: controller.verifyKeyHex,
+      x25519PubHex: controller.x25519PubHex,
+      hostId: host.hostId,
+    });
+
+    const expiredOffer = await f.call("pairing/offer", host, member);
+    f.db.exec(`UPDATE remote_pairing_sessions SET expires_at = datetime('now', '-1 minute') WHERE id = '${expiredOffer.data.id}'`);
+    const expired = await f.call(`pairing/offer/${expiredOffer.data.id}`, undefined, member);
+    expect(expired.status).toBe(200);
+    expect(expired.data).toMatchObject({ status: "expired", device: null });
   });
 });
 

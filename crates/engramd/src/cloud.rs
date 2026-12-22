@@ -171,6 +171,47 @@ pub fn console_request(
     }
 }
 
+pub fn bearer_request(
+    host: &str,
+    token: &str,
+    workspace_id: Option<i64>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<HttpJsonResponse, String> {
+    let url = format!("{}{}", host.trim_end_matches('/'), path);
+    let mut req = match method {
+        "POST" => agent().post(&url),
+        "PATCH" => agent().request("PATCH", &url),
+        "PUT" => agent().put(&url),
+        "DELETE" => agent().delete(&url),
+        _ => agent().get(&url),
+    };
+    req = req
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json");
+    if let Some(ws) = workspace_id {
+        req = req.set("X-Engram-Workspace", &ws.to_string());
+    }
+    let res = if let Some(payload) = body {
+        req.set("Content-Type", "application/json")
+            .send_json(payload.clone())
+    } else {
+        req.call()
+    };
+    match res {
+        Ok(ok) => Ok(HttpJsonResponse {
+            status: ok.status(),
+            body: ok.into_json::<Value>().unwrap_or_else(|_| json!({})),
+        }),
+        Err(ureq::Error::Status(status, err_res)) => Ok(HttpJsonResponse {
+            status,
+            body: err_res.into_json::<Value>().unwrap_or_else(|_| json!({})),
+        }),
+        Err(err) => Err(format!("cloud_unreachable: {err}")),
+    }
+}
+
 pub fn runtime_request(
     host: &str,
     secret: &str,

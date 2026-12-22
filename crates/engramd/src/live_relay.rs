@@ -1,18 +1,26 @@
 //! One pairwise relay route for a host-owned live session. The relay sees only
 //! routing headers. Enrollment, Noise confirmation and command grants stay local.
 
-use crate::cloud::console_request;
+use crate::cloud::{bearer_request, console_request};
 use crate::hub::HubState;
 use crate::live_control::{
-    DeviceId, DeviceTrustStore, LiveResult, LiveSessionEngine, Operation, RemotePeer,
+    DeviceId, DeviceTrustStore, Harness, LiveResult, LiveSessionEngine, Operation, RemotePeer,
 };
 use crate::voice::{self, Transcriber, VoiceTranscriptEvent};
 use edith_proto::{self as proto, DeviceCaps, RelayClientMsg, RelayHeader};
 use hex::FromHex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, client::client_with_config, protocol::WebSocketConfig,
@@ -105,10 +113,10 @@ impl RelayTokenProvider for StaticTokenProvider {
     }
 }
 
-/// Fetches a host-role relay JWT from the Gateway using the paired companion session.
+/// Fetches a host-role relay JWT from the Gateway using the paired host bearer token.
 pub struct GatewayTokenProvider {
     host: String,
-    session_cookie: String,
+    bearer_token: String,
     workspace_id: Option<i64>,
     device_id: String,
     routing_id_hex: String,
@@ -117,14 +125,14 @@ pub struct GatewayTokenProvider {
 impl GatewayTokenProvider {
     pub fn new(
         host: String,
-        session_cookie: String,
+        bearer_token: String,
         workspace_id: Option<i64>,
         device_id: String,
         routing_id: [u8; 32],
     ) -> Self {
         Self {
             host,
-            session_cookie,
+            bearer_token,
             workspace_id,
             device_id,
             routing_id_hex: hex::encode(routing_id),
@@ -139,9 +147,9 @@ impl RelayTokenProvider for GatewayTokenProvider {
             "role": "host",
             "routingId": self.routing_id_hex,
         });
-        let resp = console_request(
+        let resp = bearer_request(
             &self.host,
-            &self.session_cookie,
+            &self.bearer_token,
             self.workspace_id,
             "POST",
             "/api/remote/relay-token",
@@ -161,43 +169,378 @@ impl RelayTokenProvider for GatewayTokenProvider {
     }
 }
 
+/// Deterministic routing ID derived locally from the pairing code.
+/// Matches `web/remote-control-client.js` (`SHA-256("edith-route-v1:" + code)`).
+pub fn derive_pairing_routing_id(code: &str) -> [u8; 32] {
+    Sha256::digest(format!("edith-route-v1:{code}").as_bytes()).into()
+}
+
+/// Resolves the relay WebSocket URL from env or known deployment host.
+pub fn default_relay_url(host: &str) -> String {
+    if let Ok(raw) = std::env::var("ENGRAMD_RELAY_URL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && relay_url(trimmed).is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    if host.trim().trim_end_matches('/').eq_ignore_ascii_case("https://engram.ani.computer") {
+        return "wss://edith-relay-l4ewh6u7va-uc.a.run.app/ws".to_string();
+    }
+    String::new()
+}
+
+const ROUTES_FILE: &str = "remote-routes.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRouteEntry {
+    pub device_id: String,
+    pub relay_url: String,
+    pub routing_id_hex: String,
+    pub host_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+pub fn load_remote_routes(dir: &Path) -> Vec<RemoteRouteEntry> {
+    let path = dir.join(ROUTES_FILE);
+    let Ok(meta) = path.symlink_metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.uid() != edith_pty::current_euid() || meta.mode() & 0o777 != 0o600 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    serde_json::from_reader(io::BufReader::new(file)).unwrap_or_default()
+}
+
+pub fn save_remote_routes(dir: &Path, routes: &[RemoteRouteEntry]) -> LiveResult<()> {
+    let mut nonce = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let tmp = dir.join(format!(".routes-{}.tmp", hex::encode(nonce)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> LiveResult<()> {
+        file.write_all(&serde_json::to_vec(routes)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dir.join(ROUTES_FILE))?;
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn upsert_remote_route(dir: &Path, entry: RemoteRouteEntry) -> LiveResult<()> {
+    let mut routes = load_remote_routes(dir);
+    routes.retain(|r| r.device_id != entry.device_id);
+    routes.push(entry);
+    save_remote_routes(dir, &routes)
+}
+
+pub fn remove_remote_route(dir: &Path, device_id: &str) -> LiveResult<()> {
+    let mut routes = load_remote_routes(dir);
+    let before = routes.len();
+    routes.retain(|r| r.device_id != device_id);
+    if routes.len() != before {
+        save_remote_routes(dir, &routes)?;
+    }
+    Ok(())
+}
+
+pub fn parse_revoked_device_ids(body: &serde_json::Value) -> Vec<String> {
+    body.get("revokedDeviceIds")
+        .or_else(|| body.get("revokedIds"))
+        .or_else(|| body.get("deviceIds"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str().map(str::to_owned).or_else(|| {
+                        v.get("deviceId")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Pulls revoked device IDs from `GET /api/remote/revocations` and applies them
 /// monotonically to the local host trust store.
 pub fn poll_gateway_revocations(state: &HubState, store: &mut DeviceTrustStore) -> LiveResult<usize> {
     let Some(cred) = state.credentials.load()? else {
         return Ok(0);
     };
-    let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) else {
+    let resp = if let Some(tok) = cred.token_for_harness(None) {
+        bearer_request(
+            &cred.host,
+            tok,
+            cred.workspace_id,
+            "GET",
+            "/api/remote/revocations",
+            None,
+        )
+    } else if let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) {
+        console_request(
+            &cred.host,
+            session,
+            cred.workspace_id,
+            "GET",
+            "/api/remote/revocations",
+            None,
+        )
+    } else {
         return Ok(0);
-    };
-    let resp = console_request(
-        &cred.host,
-        session,
-        cred.workspace_id,
-        "GET",
-        "/api/remote/revocations",
-        None,
-    )
+    }
     .map_err(|e| format!("revocation poll failed: {e}"))?;
     if resp.status >= 300 {
         return Err(format!("revocation poll denied ({})", resp.status).into());
     }
-    let ids: Vec<String> = resp
-        .body
-        .get("revokedIds")
-        .or_else(|| resp.body.get("deviceIds"))
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.get("deviceId").and_then(serde_json::Value::as_str).map(str::to_owned))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids = parse_revoked_device_ids(&resp.body);
     sync_account_revocations(store, &ids)
+}
+
+struct HubPresenceGuard(Option<(Arc<HubState>, String)>);
+
+impl HubPresenceGuard {
+    fn new(presence: Option<&(Arc<HubState>, String)>) -> Self {
+        let cloned = presence.cloned();
+        if let Some((ref st, ref dev_id)) = cloned {
+            if let Ok(mut guard) = st.connected_remote_routes.lock() {
+                guard.insert(dev_id.clone());
+            }
+        }
+        Self(cloned)
+    }
+}
+
+impl Drop for HubPresenceGuard {
+    fn drop(&mut self) {
+        if let Some((ref st, ref dev_id)) = self.0 {
+            if let Ok(mut guard) = st.connected_remote_routes.lock() {
+                guard.remove(dev_id);
+            }
+        }
+    }
+}
+
+/// Manages background `edith-relay` WebSocket bridges for all active paired routes
+/// saved in `<data_dir>/remote-routes.json`, and polls account revocations every 30s.
+pub fn spawn_hub_relay_manager(state: Arc<HubState>) {
+    let _ = std::thread::Builder::new()
+        .name("edith-relay-mgr".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                struct ActiveRoute {
+                    stop: watch::Sender<bool>,
+                    relay_url: String,
+                    routing_id_hex: String,
+                    cred_key: String,
+                }
+                let mut active: HashMap<String, ActiveRoute> = HashMap::new();
+                let mut last_revocation_poll: Option<Instant> = None;
+                let mut ticks: u64 = 0;
+
+                while !state.shutdown.load(Ordering::Relaxed) {
+                    if ticks % 5 == 0 {
+                        let cred = state.credentials.load().ok().flatten();
+                        let bearer = cred
+                            .as_ref()
+                            .and_then(|c| c.token_for_harness(None).map(str::to_owned));
+
+                        if let Some(ref c) = cred {
+                            let should_poll = last_revocation_poll
+                                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                                .unwrap_or(true);
+                            if should_poll && (bearer.is_some() || c.companion_session.is_some()) {
+                                last_revocation_poll = Some(Instant::now());
+                                let st_poll = Arc::clone(&state);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(Some(mut store)) =
+                                        DeviceTrustStore::open_readonly(&st_poll.data_dir)
+                                    {
+                                        let _ = poll_gateway_revocations(&st_poll, &mut store);
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+
+                        let (desired_routes, active_device_ids) =
+                            if let (Some(c), Some(tok)) = (cred.as_ref(), bearer.as_deref()) {
+                                let routes = load_remote_routes(&state.data_dir);
+                                let trust_active: HashSet<String> =
+                                    DeviceTrustStore::open_readonly(&state.data_dir)
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| {
+                                            s.devices()
+                                                .iter()
+                                                .filter(|d| !d.revoked)
+                                                .map(|d| hex::encode(d.device.device_id))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                let cred_key = format!(
+                                    "{}:{}:{}",
+                                    c.host,
+                                    c.workspace_id.unwrap_or_default(),
+                                    &tok.len()
+                                );
+                                let filtered: Vec<RemoteRouteEntry> = routes
+                                    .into_iter()
+                                    .filter(|r| trust_active.contains(&r.device_id))
+                                    .collect();
+                                let ids: HashSet<String> =
+                                    filtered.iter().map(|r| r.device_id.clone()).collect();
+                                (Some((c.clone(), tok.to_owned(), cred_key, filtered)), ids)
+                            } else {
+                                (None, HashSet::new())
+                            };
+
+                        let cred_key_now = desired_routes
+                            .as_ref()
+                            .map(|(_, _, k, _)| k.as_str())
+                            .unwrap_or("");
+                        let mut to_stop = Vec::new();
+                        for (id, entry) in &active {
+                            if !active_device_ids.contains(id)
+                                || entry.cred_key != cred_key_now
+                                || desired_routes
+                                    .as_ref()
+                                    .and_then(|(_, _, _, list)| {
+                                        list.iter().find(|r| &r.device_id == id)
+                                    })
+                                    .map(|r| {
+                                        r.relay_url != entry.relay_url
+                                            || r.routing_id_hex != entry.routing_id_hex
+                                    })
+                                    .unwrap_or(true)
+                            {
+                                to_stop.push(id.clone());
+                            }
+                        }
+                        for id in to_stop {
+                            if let Some(entry) = active.remove(&id) {
+                                let _ = entry.stop.send(true);
+                            }
+                            if let Ok(mut guard) = state.connected_remote_routes.lock() {
+                                guard.remove(&id);
+                            }
+                        }
+
+                        if let Some((c, tok, cred_key, list)) = desired_routes {
+                            for route in list {
+                                if active.contains_key(&route.device_id) {
+                                    continue;
+                                }
+                                let Ok(routing_id) =
+                                    <[u8; 32]>::from_hex(&route.routing_id_hex)
+                                else {
+                                    continue;
+                                };
+                                let provider = Arc::new(GatewayTokenProvider::new(
+                                    c.host.clone(),
+                                    tok.clone(),
+                                    c.workspace_id,
+                                    route.device_id.clone(),
+                                    routing_id,
+                                ));
+                                let relay_url_str = route.relay_url.clone();
+                                let bridge_res = tokio::task::spawn_blocking(move || {
+                                    LiveRelayBridge::with_token_provider(
+                                        &relay_url_str,
+                                        provider,
+                                        routing_id,
+                                    )
+                                })
+                                .await;
+                                let Ok(Ok(mut bridge)) = bridge_res else {
+                                    continue;
+                                };
+                                let Ok(store) = DeviceTrustStore::open(&state.data_dir) else {
+                                    continue;
+                                };
+                                let Ok(session) = LiveSessionEngine::native(
+                                    "hub-live",
+                                    Harness::ClaudeCode,
+                                    io::sink(),
+                                ) else {
+                                    continue;
+                                };
+                                let (stop_tx, mut stop_rx) = watch::channel(false);
+                                let dev_id = route.device_id.clone();
+                                let dev_id_presence = dev_id.clone();
+                                let presence_state = Arc::clone(&state);
+                                bridge.presence = Some((presence_state, dev_id_presence));
+                                let st_exec = Arc::clone(&state);
+                                let executor: OperationExecutor = Arc::new(move |op| {
+                                    if let Operation::Native(spec) = op {
+                                        if spec.tool_name == "steer" {
+                                            if let Some(note) = spec.argv.first() {
+                                                let _ = crate::remote_control::enqueue_steer_note(
+                                                    &st_exec,
+                                                    Some(spec.harness.as_str()),
+                                                    None,
+                                                    spec.repo.as_deref(),
+                                                    spec.repo.as_deref(),
+                                                    note,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                });
+                                active.insert(
+                                    dev_id.clone(),
+                                    ActiveRoute {
+                                        stop: stop_tx,
+                                        relay_url: route.relay_url,
+                                        routing_id_hex: route.routing_id_hex,
+                                        cred_key: cred_key.clone(),
+                                    },
+                                );
+                                tokio::spawn(async move {
+                                    let _ = bridge
+                                        .run_with_executor(store, session, Some(executor), async move {
+                                            while !*stop_rx.borrow() {
+                                                if stop_rx.changed().await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        })
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                    sleep(Duration::from_secs(1)).await;
+                    ticks = ticks.wrapping_add(1);
+                }
+
+                for (_, entry) in active.drain() {
+                    let _ = entry.stop.send(true);
+                }
+            });
+        });
 }
 
 pub type OperationExecutor = Arc<dyn Fn(Operation) -> LiveResult<()> + Send + Sync>;
@@ -271,6 +614,7 @@ pub struct LiveRelayBridge {
     token_provider: Option<Arc<dyn RelayTokenProvider>>,
     routing_id: [u8; 32],
     seq: u64,
+    presence: Option<(Arc<HubState>, String)>,
 }
 
 impl LiveRelayBridge {
@@ -285,6 +629,7 @@ impl LiveRelayBridge {
             token_provider: None,
             routing_id,
             seq: 0,
+            presence: None,
         })
     }
 
@@ -303,6 +648,7 @@ impl LiveRelayBridge {
             token_provider: Some(provider),
             routing_id,
             seq: 0,
+            presence: None,
         })
     }
 
@@ -471,6 +817,7 @@ impl Host {
             )?;
         let _ = self.bridge.refresh_auth();
         ws.send(Message::binary(self.bridge.auth.clone()))?;
+        let _hub_guard = HubPresenceGuard::new(self.bridge.presence.as_ref());
         let auth_started = Instant::now();
         control.set_read_timeout(Some(PATCH_INTERVAL))?;
         let mut peers = Peers::default();
@@ -1198,9 +1545,50 @@ mod tests {
             pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_steers: std::sync::Mutex::new(Vec::new()),
             cloud_overview: std::sync::Mutex::new(Default::default()),
+            pending_remote_offer: std::sync::Mutex::new(None),
+            connected_remote_routes: std::sync::Mutex::new(std::collections::HashSet::new()),
         };
         let mut trust = DeviceTrustStore::open(&dir.join("trust")).unwrap();
         assert_eq!(poll_gateway_revocations(&state, &mut trust).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_pairing_routing_id_matches_sha256_vector() {
+        let code = "test-pair-code-42";
+        let expected: [u8; 32] = Sha256::digest(format!("edith-route-v1:{code}").as_bytes()).into();
+        assert_eq!(derive_pairing_routing_id(code), expected);
+        assert_ne!(derive_pairing_routing_id("other"), expected);
+    }
+
+    #[test]
+    fn parse_revoked_device_ids_prefers_revoked_device_ids_field() {
+        let body = serde_json::json!({
+            "revokedDeviceIds": ["aa", "bb"],
+            "revokedIds": ["wrong"]
+        });
+        assert_eq!(parse_revoked_device_ids(&body), vec!["aa", "bb"]);
+        let fallback = serde_json::json!({ "revokedIds": ["cc"] });
+        assert_eq!(parse_revoked_device_ids(&fallback), vec!["cc"]);
+    }
+
+    #[test]
+    fn remote_routes_persist_with_0600_mode_and_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile_dir("routes-0600");
+        let entry = RemoteRouteEntry {
+            device_id: "aa".repeat(16),
+            relay_url: "wss://edith-relay-l4ewh6u7va-uc.a.run.app/ws".into(),
+            routing_id_hex: "bb".repeat(32),
+            host_id: "mac-1".into(),
+            label: "iPhone".into(),
+        };
+        upsert_remote_route(&dir, entry.clone()).unwrap();
+        let mode = std::fs::metadata(dir.join(ROUTES_FILE)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(load_remote_routes(&dir), vec![entry]);
+        remove_remote_route(&dir, &"aa".repeat(16)).unwrap();
+        assert!(load_remote_routes(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

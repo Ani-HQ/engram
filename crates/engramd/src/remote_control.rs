@@ -1902,6 +1902,7 @@ pub fn extract_ask_user_question_rich(
     (title, summary, options, exact_question_text, single_select_interactive)
 }
 
+#[allow(dead_code)]
 pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Vec<String>) {
     let (title, summary, rich_opts, _, _) = extract_ask_user_question_rich(tool_input);
     (title, summary, rich_opts.into_iter().map(|(l, _)| l).collect())
@@ -3623,6 +3624,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let waiter_state = Arc::clone(&state);
@@ -3716,6 +3719,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -3823,6 +3828,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         };
 
         let now = now_ms();
@@ -3979,6 +3986,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let (code, resp) = handle_permission_hook(
@@ -4106,6 +4115,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let qid = publish_native_question_alert(
@@ -4167,6 +4178,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let qid = publish_native_question_alert(
@@ -4253,6 +4266,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let waiter = Arc::clone(&state);

@@ -191,6 +191,8 @@ async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body)
       ) VALUES (
         ${id}, ${actor.orgId}, ${email}, ${label}, ${kind}, ${displayProfile}, ${sigAlg}, ${verifyKey}, ${x25519}, ${offer.host_id}, ${DEFAULT_CAPS}, ${routingIdHash}, ${offer.created_by_email}
       ) RETURNING *`;
+    await tx`UPDATE remote_pairing_sessions SET redeemed_device_id = ${id}
+      WHERE org_id = ${actor.orgId} AND id = ${offer.id}`;
     return {
       device: displayDevice(device), hostEd25519PubHex: offer.host_ed25519_pub_hex,
       hostX25519PubHex: offer.host_x25519_pub_hex, relayUrl: offer.relay_url, lanUrl: offer.lan_url,
@@ -282,8 +284,9 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (actor.kind === "oauth") return reply({ error: "forbidden" }, 403);
     const db = deps.db ?? sql;
     const path = new URL(req.url).pathname;
+    const offerId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})$/)?.[1];
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
-    const method = id ? "DELETE" : METHODS.get(path);
+    const method = offerId ? "GET" : id ? "DELETE" : METHODS.get(path);
     if (!method) return reply({ error: "not found" }, 404);
     if (req.method !== method) return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: method } });
 
@@ -292,6 +295,44 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const org = await getOrg(actor.orgId, db);
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
     if (method === "GET") {
+      if (offerId) {
+        const email = actorEmail(actor);
+        if (!email) return reply({ error: "forbidden" }, 403);
+        const [offer] = await db`SELECT id, host_id, relay_url, created_by_email, expires_at, redeemed_at, redeemed_device_id,
+            CASE WHEN expires_at <= now() THEN 1 ELSE 0 END AS is_expired
+          FROM remote_pairing_sessions WHERE org_id = ${actor.orgId} AND id = ${offerId}`;
+        if (!offer) return reply({ error: "Pairing offer not found" }, 404);
+        if (!offer.created_by_email || offer.created_by_email !== email) {
+          return reply({ error: "forbidden" }, 403);
+        }
+        let status: "pending" | "redeemed" | "expired" = "pending";
+        let device: Record<string, unknown> | null = null;
+        if (offer.redeemed_at) {
+          status = "redeemed";
+          if (offer.redeemed_device_id) {
+            const [row] = await db`SELECT id, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex,
+                host_id, caps_mask, created_at, revoked_at, last_seen_at
+              FROM remote_paired_devices WHERE org_id = ${actor.orgId} AND id = ${offer.redeemed_device_id}`;
+            if (row) {
+              device = {
+                ...displayDevice(row),
+                verifyKeyHex: row.verify_key_hex,
+                x25519PubHex: row.x25519_pub_hex,
+              };
+            }
+          }
+        } else if (Number(offer.is_expired) === 1) {
+          status = "expired";
+        }
+        return reply({
+          id: offer.id,
+          hostId: offer.host_id,
+          relayUrl: offer.relay_url,
+          expiresAt: offer.expires_at,
+          status,
+          device,
+        });
+      }
       if (path === "/api/remote/revocations") {
         let rows: postgres.Row[];
         if (isHuman(actor)) {

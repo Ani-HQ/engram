@@ -319,6 +319,10 @@ pub fn handle_admin_request(
         ("POST", "/admin/preferences/remote-approvals") => handle_set_remote_approvals_preference(state, &parsed_body),
         ("POST", "/admin/wal/dismiss-failed") => handle_wal_dismiss_failed(state),
         ("POST", "/admin/auth/unlink") => handle_auth_unlink(state),
+        ("GET", "/admin/remote/status") => handle_remote_status(state),
+        ("POST", "/admin/remote/pair") => handle_remote_pair(state, &parsed_body),
+        ("POST", "/admin/remote/confirm") => handle_remote_confirm(state),
+        ("POST", "/admin/remote/revoke") => handle_remote_revoke(state, &parsed_body),
         _ => (404, json!({ "error": "not_found" })),
     };
 
@@ -326,6 +330,7 @@ pub fn handle_admin_request(
         && result.0 < 400
         && path != "/admin/focus-agent"
         && path != "/admin/sessions/dismiss"
+        && !path.starts_with("/admin/remote/")
     {
         if path == "/admin/auth/unlink" {
             invalidate_cloud_overview(state, true);
@@ -1949,6 +1954,381 @@ fn handle_auth_unlink(state: &HubState) -> (u16, Value) {
     (200, json!({ "ok": true, "unlinked": true }))
 }
 
+fn remote_gateway_request(
+    cred: &RootCredential,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<crate::cloud::HttpJsonResponse, String> {
+    if let Some(tok) = cred.token_for_harness(None) {
+        crate::cloud::bearer_request(&cred.host, tok, cred.workspace_id, method, path, body)
+    } else if let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) {
+        console_request(&cred.host, session, cred.workspace_id, method, path, body)
+    } else {
+        Err("not_linked".into())
+    }
+}
+
+fn handle_remote_status(state: &HubState) -> (u16, Value) {
+    let cred = state.credentials.load().ok().flatten();
+    let has_credentials = cred
+        .as_ref()
+        .map(|c| c.token_for_harness(None).is_some() || c.companion_session.is_some())
+        .unwrap_or(false);
+    let relay_url = cred
+        .as_ref()
+        .map(|c| crate::live_relay::default_relay_url(&c.host))
+        .unwrap_or_default();
+
+    let (host_ed_hex, host_x_hex, trust_devices) =
+        match crate::live_control::DeviceTrustStore::open_readonly(&state.data_dir) {
+            Ok(Some(store)) => {
+                let (ed, x) = store.host_public_keys();
+                let list: Vec<(String, String, bool)> = store
+                    .devices()
+                    .iter()
+                    .filter(|d| !d.revoked)
+                    .map(|d| (hex::encode(d.device.device_id), d.device.label.clone(), d.revoked))
+                    .collect();
+                (Some(hex::encode(ed)), Some(hex::encode(x)), list)
+            }
+            _ => (None, None, Vec::new()),
+        };
+
+    let connected_ids: HashSet<String> = state
+        .connected_remote_routes
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let stored_routes = crate::live_relay::load_remote_routes(&state.data_dir);
+    let devices: Vec<Value> = trust_devices
+        .into_iter()
+        .map(|(id, label, _)| {
+            let route = stored_routes.iter().find(|r| r.device_id == id);
+            json!({
+                "id": id,
+                "label": label,
+                "connected": connected_ids.contains(&id),
+                "hasRoute": route.is_some(),
+                "relayUrl": route.map(|r| r.relay_url.as_str()).unwrap_or(""),
+            })
+        })
+        .collect();
+
+    let offer_snapshot = state
+        .pending_remote_offer
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let mut active_offer_json = Value::Null;
+    let mut pending_device_json = Value::Null;
+    let mut poll_error = Value::Null;
+
+    if let Some(offer) = offer_snapshot {
+        let mut keep_offer = true;
+        if let Some(ref c) = cred {
+            let path = format!("/api/remote/pairing/offer/{}", offer.offer_id);
+            match remote_gateway_request(c, "GET", &path, None) {
+                Ok(resp) if resp.status == 200 => {
+                    let status = resp
+                        .body
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending");
+                    if status == "expired" {
+                        keep_offer = false;
+                    } else if status == "redeemed" {
+                        if let Some(dev) = resp.body.get("device").filter(|v| v.is_object()) {
+                            pending_device_json = dev.clone();
+                        }
+                    }
+                }
+                Ok(resp) if resp.status == 404 => {
+                    keep_offer = false;
+                }
+                Ok(resp) => {
+                    poll_error = json!(format!("Pairing check failed (HTTP {})", resp.status));
+                }
+                Err(err) => {
+                    poll_error = json!(err);
+                }
+            }
+        }
+        if keep_offer {
+            active_offer_json = json!({
+                "offerId": offer.offer_id,
+                "pairingCode": offer.pairing_code,
+                "relayUrl": offer.relay_url,
+                "hostId": offer.host_id,
+                "expiresAt": offer.expires_at,
+            });
+        } else if let Ok(mut g) = state.pending_remote_offer.lock() {
+            *g = None;
+        }
+    }
+
+    (
+        200,
+        json!({
+            "relayUrl": relay_url,
+            "hasCredentials": has_credentials,
+            "hostEd25519PubHex": host_ed_hex,
+            "hostX25519PubHex": host_x_hex,
+            "activeOffer": active_offer_json,
+            "pendingDevice": pending_device_json,
+            "devices": devices,
+            "error": poll_error,
+        }),
+    )
+}
+
+fn handle_remote_pair(state: &HubState, body: &Value) -> (u16, Value) {
+    let Some(cred) = state.credentials.load().ok().flatten() else {
+        return (401, json!({ "error": "Link this Mac to your Edith account first." }));
+    };
+    let explicit_relay = body
+        .get("relayUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let relay_url = explicit_relay
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::live_relay::default_relay_url(&cred.host));
+    if relay_url.is_empty() {
+        return (
+            400,
+            json!({ "error": "No relay URL configured. Set ENGRAMD_RELAY_URL or specify relayUrl." }),
+        );
+    }
+    let host_id = computer_name();
+    let mut store = match crate::live_control::DeviceTrustStore::open(&state.data_dir) {
+        Ok(s) => s,
+        Err(e) => return (500, json!({ "error": format!("Trust store unavailable: {e}") })),
+    };
+    let invitation = match store.create_pairing_offer(&host_id, Some(relay_url.clone()), None, 300_000) {
+        Ok(i) => i,
+        Err(e) => return (500, json!({ "error": format!("Could not create pairing offer: {e}") })),
+    };
+    let pairing_code = invitation.offer.pairing_code.clone();
+    let host_ed_hex = hex::encode(invitation.offer.host_ed25519_pub);
+    let host_x_hex = hex::encode(invitation.offer.host_x25519_pub);
+    use sha2::{Digest, Sha256};
+    let code_hash_hex = hex::encode(Sha256::digest(pairing_code.as_bytes()));
+    let routing_id = crate::live_relay::derive_pairing_routing_id(&pairing_code);
+
+    let payload = json!({
+        "hostId": host_id,
+        "hostEd25519PubHex": host_ed_hex,
+        "hostX25519PubHex": host_x_hex,
+        "relayUrl": relay_url,
+        "pairingCodeHash": code_hash_hex,
+    });
+    let resp = match remote_gateway_request(&cred, "POST", "/api/remote/pairing/offer", Some(&payload)) {
+        Ok(r) => r,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+    if resp.status >= 300 {
+        let msg = resp
+            .body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Gateway rejected pairing offer");
+        return (resp.status, json!({ "error": msg }));
+    }
+    let Some(offer_id) = resp.body.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return (502, json!({ "error": "Gateway response missing offer id" }));
+    };
+    let expires_at = resp
+        .body
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if let Ok(mut guard) = state.pending_remote_offer.lock() {
+        *guard = Some(crate::hub::PendingRemoteOffer {
+            offer_id: offer_id.clone(),
+            pairing_code: pairing_code.clone(),
+            routing_id,
+            relay_url: relay_url.clone(),
+            host_id: host_id.clone(),
+            expires_at: expires_at.clone(),
+        });
+    }
+
+    (
+        201,
+        json!({
+            "ok": true,
+            "offerId": offer_id,
+            "pairingCode": pairing_code,
+            "relayUrl": relay_url,
+            "hostId": host_id,
+            "expiresAt": expires_at,
+        }),
+    )
+}
+
+fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
+    let Some(cred) = state.credentials.load().ok().flatten() else {
+        return (401, json!({ "error": "Link this Mac to your Edith account first." }));
+    };
+    let Some(offer) = state
+        .pending_remote_offer
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    else {
+        return (400, json!({ "error": "No active pairing offer to confirm." }));
+    };
+    let path = format!("/api/remote/pairing/offer/{}", offer.offer_id);
+    let resp = match remote_gateway_request(&cred, "GET", &path, None) {
+        Ok(r) => r,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+    if resp.status >= 300 {
+        let msg = resp
+            .body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not verify pairing offer");
+        return (resp.status, json!({ "error": msg }));
+    }
+    let status = resp.body.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "redeemed" {
+        return (
+            409,
+            json!({ "error": "Waiting for your phone or browser to enter the pairing code first." }),
+        );
+    }
+    let Some(dev) = resp.body.get("device").and_then(Value::as_object) else {
+        return (502, json!({ "error": "Redeemed pairing offer is missing device details." }));
+    };
+    let Some(device_id_hex) = dev.get("id").and_then(Value::as_str) else {
+        return (502, json!({ "error": "Missing device id" }));
+    };
+    let Ok(device_id_bytes) = hex::decode(device_id_hex) else {
+        return (502, json!({ "error": "Invalid device id hex" }));
+    };
+    let Ok(device_id) = <[u8; 16]>::try_from(device_id_bytes.as_slice()) else {
+        return (502, json!({ "error": "Invalid device id length" }));
+    };
+    let label = dev
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("Remote device")
+        .to_string();
+    let display_profile = match dev.get("displayProfile").and_then(Value::as_str) {
+        Some("Epaper296x128") => edith_proto::DisplayProfile::Epaper296x128,
+        _ => edith_proto::DisplayProfile::RichMobile,
+    };
+    let sig_alg = match dev.get("sigAlg").and_then(Value::as_str) {
+        Some("EcdsaP256") => edith_proto::SignatureAlgorithm::EcdsaP256,
+        _ => edith_proto::SignatureAlgorithm::Ed25519,
+    };
+    let Some(verify_key_hex) = dev.get("verifyKeyHex").and_then(Value::as_str) else {
+        return (502, json!({ "error": "Missing verifyKeyHex" }));
+    };
+    let Ok(verify_key_bytes) = hex::decode(verify_key_hex) else {
+        return (502, json!({ "error": "Invalid verifyKeyHex" }));
+    };
+    let Some(x25519_hex) = dev.get("x25519PubHex").and_then(Value::as_str) else {
+        return (502, json!({ "error": "Missing x25519PubHex" }));
+    };
+    let Ok(x25519_vec) = hex::decode(x25519_hex) else {
+        return (502, json!({ "error": "Invalid x25519PubHex" }));
+    };
+    let Ok(x25519_pub) = <[u8; 32]>::try_from(x25519_vec.as_slice()) else {
+        return (502, json!({ "error": "Invalid x25519PubHex length" }));
+    };
+
+    let enrollment = crate::live_control::DeviceEnrollment {
+        device_id,
+        label: label.clone(),
+        display_profile,
+        sig_alg,
+        verify_key_bytes,
+        x25519_pub,
+        caps: edith_proto::DeviceCaps::VIEW
+            | edith_proto::DeviceCaps::DECIDE
+            | edith_proto::DeviceCaps::STEER,
+    };
+    let mut store = match crate::live_control::DeviceTrustStore::open(&state.data_dir) {
+        Ok(s) => s,
+        Err(e) => return (500, json!({ "error": format!("Trust store unavailable: {e}") })),
+    };
+    if let Err(e) = store.enroll_device(&offer.pairing_code, enrollment, true) {
+        return (409, json!({ "error": format!("Enrollment failed: {e}") }));
+    }
+    let route = crate::live_relay::RemoteRouteEntry {
+        device_id: device_id_hex.to_string(),
+        relay_url: offer.relay_url,
+        routing_id_hex: hex::encode(offer.routing_id),
+        host_id: offer.host_id,
+        label: label.clone(),
+    };
+    if let Err(e) = crate::live_relay::upsert_remote_route(&state.data_dir, route) {
+        return (500, json!({ "error": format!("Failed to save relay route: {e}") }));
+    }
+    if let Ok(mut guard) = state.pending_remote_offer.lock() {
+        *guard = None;
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "deviceId": device_id_hex,
+            "label": label,
+        }),
+    )
+}
+
+fn handle_remote_revoke(state: &HubState, body: &Value) -> (u16, Value) {
+    let Some(device_id_hex) = body
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (400, json!({ "error": "missing_device_id" }));
+    };
+    let Ok(bytes) = hex::decode(device_id_hex) else {
+        return (400, json!({ "error": "invalid_device_id" }));
+    };
+    let Ok(device_id) = <[u8; 16]>::try_from(bytes.as_slice()) else {
+        return (400, json!({ "error": "invalid_device_id" }));
+    };
+    if let Ok(Some(mut store)) = crate::live_control::DeviceTrustStore::open_readonly(&state.data_dir)
+    {
+        let _ = store.revoke_device(device_id);
+    }
+    let _ = crate::live_relay::remove_remote_route(&state.data_dir, device_id_hex);
+    if let Ok(mut guard) = state.connected_remote_routes.lock() {
+        guard.remove(device_id_hex);
+    }
+    let mut cloud_revoked = false;
+    if let Some(cred) = state.credentials.load().ok().flatten() {
+        if let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) {
+            let path = format!("/api/remote/devices/{device_id_hex}");
+            if let Ok(resp) =
+                console_request(&cred.host, session, cred.workspace_id, "DELETE", &path, None)
+            {
+                cloud_revoked = resp.status < 300;
+            }
+        }
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "deviceId": device_id_hex,
+            "cloudRevoked": cloud_revoked,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod voice_admin_tests {
     use super::*;
@@ -1973,6 +2353,8 @@ mod voice_admin_tests {
             pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_steers: std::sync::Mutex::new(Vec::new()),
             cloud_overview: std::sync::Mutex::new(Default::default()),
+            pending_remote_offer: std::sync::Mutex::new(None),
+            connected_remote_routes: std::sync::Mutex::new(std::collections::HashSet::new()),
         };
         assert_eq!(handle_session_voice_steer(&state, &json!({})).0, 400);
         assert_eq!(

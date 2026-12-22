@@ -193,6 +193,16 @@ pub struct PendingHandoffDrain {
     pub result_prompt: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingRemoteOffer {
+    pub offer_id: String,
+    pub pairing_code: String,
+    pub routing_id: [u8; 32],
+    pub relay_url: String,
+    pub host_id: String,
+    pub expires_at: String,
+}
+
 pub struct HubState {
     pub data_dir: PathBuf,
     pub credentials: CredentialStore,
@@ -208,6 +218,8 @@ pub struct HubState {
     pub pending_permissions: Mutex<HashMap<String, LocalPermissionTicket>>,
     pub pending_steers: Mutex<Vec<QueuedSteer>>,
     pub cloud_overview: Mutex<crate::admin::CloudOverviewCache>,
+    pub pending_remote_offer: Mutex<Option<PendingRemoteOffer>>,
+    pub connected_remote_routes: Mutex<std::collections::HashSet<String>>,
 }
 
 impl HubState {
@@ -1669,6 +1681,9 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
 
     // Warm cloud overview snapshot immediately on boot in the background
     crate::admin::trigger_cloud_overview_refresh(&state);
+
+    // Keep paired remote phone/browser routes connected to edith-relay automatically
+    crate::live_relay::spawn_hub_relay_manager(Arc::clone(&state));
 
     // Optional loopback-only TCP HTTP listener (requires local bearer except /health)
     if let Some(port) = state.http_port {

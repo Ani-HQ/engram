@@ -5053,6 +5053,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let (code, body) = handle_handoff_launch(
@@ -5124,6 +5126,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         // 1. Hook registers active Claude Code session in this repo.
@@ -5277,6 +5281,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         // 1. Format Turn-1 Project Brief cleanly (human-readable, bounded, never raw JSON-RPC).
@@ -5432,6 +5438,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let rk = canonical_repo_key(&tmp);
@@ -5721,6 +5729,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
 
         let rk = canonical_repo_key(&tmp);
@@ -5899,6 +5909,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
         let dir_s = tmp.to_string_lossy().to_string();
         let rk = canonical_repo_key(&tmp);
@@ -6055,6 +6067,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         });
         let dir_s = tmp.to_string_lossy().to_string();
         let rk = canonical_repo_key(&tmp);
@@ -6240,6 +6254,8 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
         }), None);
         assert!(cat.harnesses.iter().any(|h| h.harness == "muse-code"));
         let _ = fs::remove_file(std::env::temp_dir().join(format!("engram-muse-cat-{}.sqlite", std::process::id())));

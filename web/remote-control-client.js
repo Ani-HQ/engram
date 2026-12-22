@@ -1201,6 +1201,10 @@ export function createRemoteControlClient({
       if (!isValidHex32(resolvedRoutingId)) {
         return { ok: false, error: 'Invalid routingId (expected 64 hex characters).' };
       }
+    } else if (cryptoImpl?.subtle?.digest) {
+      const encoded = new TextEncoder().encode(`edith-route-v1:${code}`);
+      const digest = await cryptoImpl.subtle.digest('SHA-256', encoded);
+      resolvedRoutingId = bytesToHex(new Uint8Array(digest));
     } else {
       resolvedRoutingId = bytesToHex(randomBytes(32, cryptoImpl));
     }

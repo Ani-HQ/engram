@@ -1112,6 +1112,41 @@ private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterD
     }
 }
 
+struct ActiveRemoteOffer: Decodable, Equatable {
+    let offerId: String
+    let pairingCode: String
+    let relayUrl: String
+    let hostId: String
+    let expiresAt: String
+}
+
+struct PendingRemoteDevice: Decodable, Equatable {
+    let id: String
+    let label: String
+    let kind: String?
+    let sigAlg: String?
+    let hostId: String?
+}
+
+struct PairedRemoteDevice: Decodable, Identifiable, Equatable {
+    let id: String
+    let label: String
+    let connected: Bool
+    let hasRoute: Bool
+    let relayUrl: String
+}
+
+struct RemoteStatusResponse: Decodable, Equatable {
+    let relayUrl: String
+    let hasCredentials: Bool
+    let hostEd25519PubHex: String?
+    let hostX25519PubHex: String?
+    let activeOffer: ActiveRemoteOffer?
+    let pendingDevice: PendingRemoteDevice?
+    let devices: [PairedRemoteDevice]
+    let error: String?
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     @Published var overview: AdminOverview?
@@ -1143,10 +1178,15 @@ final class DaemonController: ObservableObject {
     @Published var sessionSaveRules: Set<String> = []
     @Published var busySessionSteerId: String?
     @Published var hubBootPhase: HubBootPhase = .idle
+    @Published var showRemotePairingCard: Bool = false
+    @Published var remoteStatus: RemoteStatusResponse?
+    @Published var isRemoteBusy: Bool = false
+    @Published var remoteError: String?
 
     private var daemonProcess: Process?
     private var spawnedDaemon: Bool = false
     private var pollTimer: Timer?
+    private var remotePollTimer: Timer?
     private var tickCount: Int = 0
     private var isRefreshingOverview: Bool = false
     private var consecutiveOverviewFailures: Int = 0
@@ -2604,8 +2644,140 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    func toggleRemotePairingCard() {
+        showRemotePairingCard.toggle()
+        if showRemotePairingCard {
+            remoteError = nil
+            refreshRemoteStatus()
+        }
+        updateRemotePolling()
+    }
+
+    private func updateRemotePolling() {
+        remotePollTimer?.invalidate()
+        remotePollTimer = nil
+        guard showRemotePairingCard else { return }
+        remotePollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.showRemotePairingCard else { return }
+                if self.remoteStatus?.activeOffer != nil || !(self.remoteStatus?.devices.isEmpty ?? true) {
+                    self.refreshRemoteStatus()
+                }
+            }
+        }
+    }
+
+    func refreshRemoteStatus() {
+        sendAdmin(method: "GET", path: "/admin/remote/status") { [weak self] code, data, err in
+            Task { @MainActor in
+                guard let self else { return }
+                if let err {
+                    self.remoteError = err.localizedDescription
+                    return
+                }
+                guard let data else { return }
+                if code == 200, let decoded = try? JSONDecoder().decode(RemoteStatusResponse.self, from: data) {
+                    self.remoteStatus = decoded
+                    if let pollErr = decoded.error, !pollErr.isEmpty {
+                        self.remoteError = pollErr
+                    } else if self.isRemoteBusy == false {
+                        self.remoteError = nil
+                    }
+                    self.updateRemotePolling()
+                } else if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let msg = obj["error"] as? String {
+                    self.remoteError = msg
+                }
+            }
+        }
+    }
+
+    func startRemotePairing() {
+        guard !isRemoteBusy else { return }
+        isRemoteBusy = true
+        remoteError = nil
+        sendAdmin(method: "POST", path: "/admin/remote/pair", body: [:]) { [weak self] code, data, err in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRemoteBusy = false
+                if let err {
+                    self.remoteError = err.localizedDescription
+                    return
+                }
+                if code < 300 {
+                    if let data,
+                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                       let pairingCode = obj["pairingCode"] as? String {
+                        self.copyToPasteboard(pairingCode)
+                        self.lastMessage = "Pairing code copied"
+                    }
+                    self.refreshRemoteStatus()
+                } else if let data,
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let msg = obj["error"] as? String {
+                    self.remoteError = msg
+                } else {
+                    self.remoteError = "Could not create pairing offer (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func confirmRemotePairing() {
+        guard !isRemoteBusy else { return }
+        isRemoteBusy = true
+        remoteError = nil
+        sendAdmin(method: "POST", path: "/admin/remote/confirm", body: [:]) { [weak self] code, data, err in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRemoteBusy = false
+                if let err {
+                    self.remoteError = err.localizedDescription
+                    return
+                }
+                if code == 200 {
+                    self.lastMessage = "Device paired — connecting relay"
+                    self.refreshRemoteStatus()
+                } else if let data,
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let msg = obj["error"] as? String {
+                    self.remoteError = msg
+                } else {
+                    self.remoteError = "Could not confirm device (HTTP \(code))"
+                }
+            }
+        }
+    }
+
+    func revokeRemoteDevice(_ id: String) {
+        guard !isRemoteBusy else { return }
+        isRemoteBusy = true
+        remoteError = nil
+        sendAdmin(method: "POST", path: "/admin/remote/revoke", body: ["deviceId": id]) { [weak self] code, data, err in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRemoteBusy = false
+                if let err {
+                    self.remoteError = err.localizedDescription
+                    return
+                }
+                if code == 200 {
+                    self.lastMessage = "Device revoked"
+                    self.refreshRemoteStatus()
+                } else if let data,
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let msg = obj["error"] as? String {
+                    self.remoteError = msg
+                } else {
+                    self.remoteError = "Could not revoke device (HTTP \(code))"
+                }
+            }
+        }
+    }
+
     func shutdownForQuit() {
         pollTimer?.invalidate()
+        remotePollTimer?.invalidate()
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
             proc.terminate()
         }
@@ -2671,6 +2843,9 @@ struct MenuBarPopoverView: View {
                         let reviewItems = visibleApprovals.filter { $0.isReview }
                         if !ov.daemon.companionLinked {
                             linkMacCard(ov)
+                        }
+                        if controller.showRemotePairingCard {
+                            remotePairingCard
                         }
                         if !remoteItems.isEmpty {
                             approvalsSection(remoteItems)
@@ -2760,6 +2935,27 @@ struct MenuBarPopoverView: View {
             Spacer()
 
             Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    controller.toggleRemotePairingCard()
+                }
+            } label: {
+                let anyConnected = controller.remoteStatus?.devices.contains(where: { $0.connected }) == true
+                Image(systemName: "iphone.and.arrow.forward")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(controller.showRemotePairingCard || anyConnected ? Brand.accent : Brand.muted)
+                    .frame(width: 26, height: 26)
+                    .background(controller.showRemotePairingCard ? Brand.accent.opacity(0.14) : Brand.raised)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(controller.showRemotePairingCard ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Pair phone or browser for remote control")
+            .accessibilityLabel("Pair phone or browser")
+
+            Button {
                 let next = notificationStyle == "hud" ? "system" : "hud"
                 notificationStyle = next
             } label: {
@@ -2807,6 +3003,161 @@ struct MenuBarPopoverView: View {
             .overlay(Capsule().strokeBorder(statusColor.opacity(0.28), lineWidth: 1))
             .clipShape(Capsule())
         }
+    }
+
+    private var remotePairingCard: some View {
+        let status = controller.remoteStatus
+        let devices = status?.devices ?? []
+        let connectedCount = devices.filter { $0.connected }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                LivePulseDot(color: connectedCount > 0 ? Brand.accent : Brand.muted, size: 5, active: connectedCount > 0)
+                Text("REMOTE PHONE & BROWSER")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Brand.muted)
+                Spacer()
+                if connectedCount > 0 {
+                    Text("\(connectedCount) live")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Brand.accent)
+                }
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        controller.toggleRemotePairingCard()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Brand.muted)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let pending = status?.pendingDevice {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(pending.label) wants to pair")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Brand.ink)
+                    Text("Confirm on this Mac to grant encrypted remote access.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.muted)
+                    Button {
+                        controller.confirmRemotePairing()
+                    } label: {
+                        Text(controller.isRemoteBusy ? "Confirming..." : "Confirm & Connect")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(Brand.accent)
+                            .foregroundStyle(Brand.accentInk)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isRemoteBusy)
+                }
+            } else if let offer = status?.activeOffer {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Enter this code in Edith web or mobile:")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.muted)
+                    HStack(spacing: 6) {
+                        Text(offer.pairingCode)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            controller.copyToPasteboard(offer.pairingCode)
+                            controller.lastMessage = "Pairing code copied"
+                        } label: {
+                            Text("Copy")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Brand.raised)
+                                .foregroundStyle(Brand.ink)
+                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(7)
+                    .background(Brand.canvas)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    HStack {
+                        Text("Waiting for phone or browser...")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Brand.muted)
+                        Spacer()
+                        Button("Open Web") {
+                            controller.openConsole(hash: "remote")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Brand.accent)
+                    }
+                }
+            } else {
+                Button {
+                    controller.startRemotePairing()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "qrcode")
+                        Text(controller.isRemoteBusy ? "Generating code..." : "Pair Phone")
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(Brand.accent)
+                    .foregroundStyle(Brand.accentInk)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
+            }
+
+            if !devices.isEmpty {
+                Rectangle().fill(Brand.hairline).frame(height: 1)
+                ForEach(devices) { dev in
+                    HStack(spacing: 6) {
+                        LivePulseDot(color: dev.connected ? Brand.accent : Brand.warning, size: 5, active: dev.connected)
+                        Text(dev.label)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(dev.connected ? "Live" : (dev.hasRoute ? "Connecting" : "Paired"))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(dev.connected ? Brand.accent : Brand.muted)
+                        Button("Revoke") {
+                            controller.revokeRemoteDevice(dev.id)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Brand.warning)
+                        .disabled(controller.isRemoteBusy)
+                    }
+                }
+            }
+
+            if let err = controller.remoteError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Brand.warning)
+                    .lineLimit(2)
+            }
+        }
+        .padding(10)
+        .background(Brand.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Brand.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func linkMacCard(_ ov: AdminOverview) -> some View {

@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122103;
+export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122201;
 
 // Postgres is a display and revocation mirror only. The host daemon (engramd)
 // owns trust enrollment and capability grants. Live streams, pairing secrets
@@ -45,8 +45,10 @@ export async function ensureRemoteDevicesSchema(db: postgres.Sql): Promise<void>
     created_by_email text,
     expires_at timestamptz NOT NULL,
     redeemed_at timestamptz,
+    redeemed_device_id text,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (org_id, pairing_code_hash)
   )`;
+  await db`ALTER TABLE remote_pairing_sessions ADD COLUMN IF NOT EXISTS redeemed_device_id text`;
   await db`CREATE INDEX IF NOT EXISTS remote_pairing_sessions_expiry_idx ON remote_pairing_sessions (org_id, expires_at)`;
 }

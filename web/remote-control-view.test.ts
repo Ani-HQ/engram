@@ -1168,4 +1168,39 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
       assembler.free();
     }
   });
+
+  test('completePairing derives deterministic routingId from SHA-256("edith-route-v1:" + code)', async () => {
+    const code = 'test-pair-code-42';
+    const expectedRoutingId = createHash('sha256').update(`edith-route-v1:${code}`).digest('hex');
+    let sentBody: Record<string, unknown> | null = null;
+    const wasmMod = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    const wasmBytes = readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url));
+    wasmMod.initSync({ module: wasmBytes });
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      if (url === '/api/remote/pairing/complete') {
+        sentBody = JSON.parse(String(init?.body || '{}'));
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            device: { id: 'a'.repeat(32), hostId: 'mac-1', label: 'iPhone', revokedAt: null },
+            hostEd25519PubHex: '11'.repeat(32),
+            hostX25519PubHex: '22'.repeat(32),
+            relayUrl: 'wss://relay.example.test/ws',
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ devices: [] }) };
+    };
+    const client = createRemoteControlClient({
+      keyScope: 'test-deterministic-route',
+      wasmLoader: async () => wasmMod,
+      apiFetch: mockFetch,
+    });
+    const res = await client.completePairing({ pairingCode: code, label: 'iPhone' });
+    expect(res.ok).toBe(true);
+    expect(sentBody?.routingId).toBe(expectedRoutingId);
+    expect(res.binding?.routingId).toBe(expectedRoutingId);
+    client.dispose();
+  });
 });
