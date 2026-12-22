@@ -22,7 +22,8 @@ export function attentionStatus(item = {}) {
 export function attentionAvailability(item, { now = Date.now(), stale = false } = {}) {
   if (stale) return { available: false, reason: 'Refresh this request before making a decision.' };
   if (!item || item.status !== 'pending') return { available: false, reason: attentionStatus(item) };
-  if (item.kind !== 'permission') return { available: false, reason: 'Respond in the agent’s native session.' };
+  const hasInteractive = Array.isArray(item.nativeOptions) && item.nativeOptions.some(o => o && o.interactive === true);
+  if (item.kind !== 'permission' && !(item.kind === 'question' && hasInteractive)) return { available: false, reason: 'Respond in the agent’s native session.' };
   if (item.scopeRedacted) return { available: false, reason: 'Review this request in the native agent.' };
   if (!supportedProducts.has(item.product) || item.source !== 'native' || item.canDecide !== true || !item.operationDigest) {
     return { available: false, reason: item.decisionUnavailableReason || 'Remote decisions are not available for this session. Use the native agent.' };

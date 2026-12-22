@@ -43,6 +43,11 @@
 .work-board-detail .ds-action-bar { flex-wrap: wrap; }
 .work-board-detail .ds-action-bar > p { flex: 1 1 200px; }
 .work-board-detail .ds-action-bar-actions { flex-wrap: wrap; }
+.work-board-native-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-2); width: 100%; }
+.work-board-native-option { justify-content: flex-start; text-align: left; white-space: normal; height: auto; min-height: 40px; padding-block: var(--ds-space-2); }
+.work-board-native-option-copy { display: grid; gap: 2px; min-width: 0; text-align: left; }
+.work-board-native-option-copy > strong { font-weight: inherit; overflow-wrap: anywhere; }
+.work-board-native-option-copy > small { font-size: var(--ds-text-xs); font-weight: 400; opacity: 0.78; overflow-wrap: anywhere; }
 .work-board-detail .ds-code-scroll { max-width: 100%; margin: 0; }
 .work-board-question-body { margin: 0; padding: var(--ds-space-4) var(--ds-space-5); background: color-mix(in srgb, var(--ds-accent) 4%, var(--ds-surface)); border-left: 2px solid color-mix(in srgb, var(--ds-accent) 65%, transparent); border-radius: 0 var(--ds-radius-control) var(--ds-radius-control) 0; font-size: var(--ds-text-sm); line-height: 1.65; color: var(--ds-ink); overflow-wrap: anywhere; }
 .work-board-markdown { display: grid; gap: var(--ds-space-2); min-width: 0; overflow-wrap: anywhere; }

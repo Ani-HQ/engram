@@ -242,6 +242,37 @@ describe('stable native decision controls', () => {
     expect(submits).toBe(0); expect(find(root, 'Approve once').attrs['aria-disabled']).toBe('true');
     expect(root.textContent).toContain('The Edith response window has ended');
   });
+  test('renders exact nativeOptions and submits optionId when selected', async () => {
+    const nativeOptions = [
+      { id: 'approve', label: 'Allow', description: 'Once', decision: 'approve', tone: 'primary', interactive: true },
+      { id: 'suggestion:0', label: 'Always allow Bash(bun test)', description: 'In this project', decision: 'approve', tone: 'secondary', interactive: true },
+      { id: 'deny', label: 'Deny', decision: 'deny', tone: 'danger', interactive: true },
+    ];
+    const item = { ...request, nativeOptions };
+    const calls: any[] = [];
+    const view = executionAttentionView({
+      api: {
+        attention: async () => ({ requests: [item], runtimes: [], coverage: { paired: 1, online: 1 } }),
+        attentionRequest: async () => payload(item),
+        decideAttention: async (id: string, body: any) => {
+          calls.push({ id, body });
+          return payload({ ...item, status: 'decision_queued', canDecide: false, decision: body.choice, decisionOptionId: body.optionId } as any);
+        },
+      },
+      requestId: item.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(root.textContent).toContain('Always allow Bash(bun test)');
+    expect(root.textContent).toContain('In this project');
+    expect(find(root, 'Approve once')).toBeUndefined();
+    const alwaysBtn = nodes(root).find(n => n.tag === 'button' && n.textContent.includes('Always allow Bash(bun test)'))!;
+    await alwaysBtn.fire('click');
+    expect(calls).toEqual([{ id: item.id, body: { choice: 'approve', operationDigest: item.operationDigest, optionId: 'suggestion:0' } }]);
+  });
 });
 
 describe('jobs detail and retained view state', () => {

@@ -506,6 +506,45 @@ struct SphereEntry: Decodable, Identifiable, Equatable {
     let sensitivity: String?
 }
 
+struct NativeOptionEntry: Identifiable, Decodable, Equatable {
+    let id: String
+    let label: String
+    let description: String?
+    let decision: String
+    let tone: String?
+    let interactive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, description, decision, tone, interactive
+    }
+
+    init(
+        id: String,
+        label: String,
+        description: String? = nil,
+        decision: String = "approve",
+        tone: String? = "secondary",
+        interactive: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.decision = decision
+        self.tone = tone
+        self.interactive = interactive
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        decision = try c.decodeIfPresent(String.self, forKey: .decision) ?? "approve"
+        tone = try c.decodeIfPresent(String.self, forKey: .tone)
+        interactive = try c.decodeIfPresent(Bool.self, forKey: .interactive) ?? false
+    }
+}
+
 struct ApprovalEntry: Decodable, Identifiable, Equatable {
     var id: String { "\(kind):\(rawId)" }
     var stableAlertKey: String { "\(kind):\(localId ?? rawId)" }
@@ -521,6 +560,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
     let branch: String?
     let recentTools: [String]
     let options: [String]
+    let nativeOptions: [NativeOptionEntry]
     let sessionId: String?
     let repoKey: String?
     let tool: String?
@@ -545,6 +585,35 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
 
     var isRemoteControl: Bool {
         isPermission || isQuestion
+    }
+
+    var displayNativeOptions: [NativeOptionEntry] {
+        if !nativeOptions.isEmpty {
+            return nativeOptions
+        }
+        if isQuestion && !options.isEmpty {
+            return options.enumerated().map { idx, opt in
+                NativeOptionEntry(
+                    id: "answer:\(idx)",
+                    label: opt,
+                    description: nil,
+                    decision: "approve",
+                    tone: "secondary",
+                    interactive: false
+                )
+            }
+        }
+        if isPermission {
+            return [
+                NativeOptionEntry(id: "approve", label: "Allow", description: "Once", decision: "approve", tone: "primary", interactive: true),
+                NativeOptionEntry(id: "deny", label: "Deny", description: nil, decision: "deny", tone: "danger", interactive: true),
+            ]
+        }
+        return []
+    }
+
+    var hasInteractiveQuestionOptions: Bool {
+        isQuestion && nativeOptions.contains(where: { $0.interactive })
     }
 
     var hostAppLabel: String? {
@@ -625,6 +694,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         case branch
         case recentTools
         case options
+        case nativeOptions
         case sessionId
         case repoKey
         case tool
@@ -650,6 +720,7 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         branch = try c.decodeIfPresent(String.self, forKey: .branch)
         recentTools = try c.decodeIfPresent([String].self, forKey: .recentTools) ?? []
         options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+        nativeOptions = try c.decodeIfPresent([NativeOptionEntry].self, forKey: .nativeOptions) ?? []
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         repoKey = try c.decodeIfPresent(String.self, forKey: .repoKey)
         tool = try c.decodeIfPresent(String.self, forKey: .tool)
@@ -1160,10 +1231,18 @@ final class DaemonController: ObservableObject {
                 }
                 self.resolveApproval(item, decision: "deny")
             },
+            onSelectOption: { [weak self] item, opt in
+                guard let self else { return }
+                self.resolveApproval(item, decision: opt.decision, openedAgent: false, optionId: opt.id)
+            },
             onReply: { [weak self] item, note in
                 guard let self else { return }
-                self.approvalSteerNotes[item.id] = note
-                self.resolveApproval(item, decision: "dismiss", openedAgent: false)
+                if item.hasInteractiveQuestionOptions {
+                    self.resolveApproval(item, decision: "approve", openedAgent: false, optionId: "custom", answerText: note)
+                } else {
+                    self.approvalSteerNotes[item.id] = note
+                    self.resolveApproval(item, decision: "dismiss", openedAgent: false)
+                }
             },
             onJump: { [weak self] item in
                 guard let self else { return }
@@ -1606,7 +1685,13 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    func resolveApproval(_ item: ApprovalEntry, decision: String, openedAgent: Bool = false) {
+    func resolveApproval(
+        _ item: ApprovalEntry,
+        decision: String,
+        openedAgent: Bool = false,
+        optionId: String? = nil,
+        answerText: String? = nil
+    ) {
         if item.isQuestion && decision == "dismiss" {
             dismissedApprovalIds.insert(item.id)
         }
@@ -1623,6 +1708,12 @@ final class DaemonController: ObservableObject {
             "id": item.rawId,
             "decision": decision,
         ]
+        if let optionId, !optionId.isEmpty {
+            payload["optionId"] = optionId
+        }
+        if let answerText, !answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["answerText"] = answerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if openedAgent {
             payload["openedAgent"] = true
         }
@@ -2859,6 +2950,9 @@ struct MenuBarPopoverView: View {
                             _ = controller.expandedSteerApprovalIds.insert(item.id)
                         }
                     },
+                    onSelectNativeOption: { opt in
+                        controller.resolveApproval(item, decision: opt.decision, openedAgent: false, optionId: opt.id)
+                    },
                     onToggleSaveRule: {
                         if saveRule {
                             controller.approvalSaveRules.remove(item.id)
@@ -2867,7 +2961,12 @@ struct MenuBarPopoverView: View {
                         }
                     },
                     onResolve: { decision in
-                        controller.resolveApproval(item, decision: decision)
+                        if item.hasInteractiveQuestionOptions && decision == "steer" {
+                            let ans = (controller.approvalSteerNotes[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            controller.resolveApproval(item, decision: "approve", openedAgent: false, optionId: "custom", answerText: ans)
+                        } else {
+                            controller.resolveApproval(item, decision: decision)
+                        }
                     }
                 )
             }
@@ -5195,6 +5294,99 @@ private struct QuietActionButton: View {
     }
 }
 
+private struct NativeOptionRowButton: View {
+    let option: NativeOptionEntry
+    let index: Int
+    let action: () -> Void
+    @State private var hovered = false
+
+    private var tone: String { option.tone ?? "secondary" }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("\(index + 1)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(
+                        tone == "primary"
+                            ? Brand.accentInk.opacity(0.75)
+                            : tone == "danger"
+                                ? Brand.danger.opacity(0.8)
+                                : Brand.muted
+                    )
+                    .frame(width: 14, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(option.label)
+                        .font(.system(size: 11.5, weight: tone == "primary" ? .semibold : .medium))
+                        .foregroundStyle(
+                            tone == "primary"
+                                ? Brand.accentInk
+                                : tone == "danger"
+                                    ? Brand.danger
+                                    : Brand.ink
+                        )
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+
+                    if let desc = option.description, !desc.isEmpty, tone == "secondary" {
+                        Text(desc)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Brand.muted)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if let desc = option.description, !desc.isEmpty, tone == "primary" {
+                    Text(desc)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Brand.accentInk.opacity(0.78))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(backgroundFill)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+
+    private var backgroundFill: Color {
+        switch tone {
+        case "primary":
+            return hovered ? Brand.accent.opacity(0.88) : Brand.accent
+        case "danger":
+            return hovered ? Brand.danger.opacity(0.18) : Brand.danger.opacity(0.10)
+        default:
+            return hovered ? Brand.surface : Brand.raised
+        }
+    }
+
+    private var borderColor: Color {
+        switch tone {
+        case "primary":
+            return Brand.accent
+        case "danger":
+            return hovered ? Brand.danger.opacity(0.55) : Brand.danger.opacity(0.32)
+        default:
+            return hovered ? Brand.accent.opacity(0.42) : Brand.hairline
+        }
+    }
+}
+
 private struct RemoteAlertCard: View {
     let item: ApprovalEntry
     let steerOpen: Bool
@@ -5206,6 +5398,7 @@ private struct RemoteAlertCard: View {
     let onOpenDetails: () -> Void
     let onToggleSteer: () -> Void
     let onSelectOption: (String) -> Void
+    let onSelectNativeOption: (NativeOptionEntry) -> Void
     let onToggleSaveRule: () -> Void
     let onResolve: (String) -> Void
     @State private var dismissHover = false
@@ -5324,29 +5517,19 @@ private struct RemoteAlertCard: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                        if !item.options.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 5) {
-                                    ForEach(item.options.prefix(4), id: \.self) { opt in
-                                        Button {
-                                            onSelectOption(opt)
-                                        } label: {
-                                            Text(opt)
-                                                .font(.system(size: 10, weight: .medium))
-                                                .foregroundStyle(Brand.ink)
-                                                .padding(.horizontal, 8)
-                                                .padding(.vertical, 3.5)
-                                                .background(Brand.raised)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .strokeBorder(Brand.hairline, lineWidth: 1)
-                                                )
-                                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        if !item.displayNativeOptions.isEmpty {
+                            VStack(spacing: 5) {
+                                ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                                    NativeOptionRowButton(option: opt, index: idx) {
+                                        if opt.interactive {
+                                            onSelectNativeOption(opt)
+                                        } else {
+                                            onSelectOption(opt.label)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
+                            .disabled(isBusy)
                         }
 
                         if let note = item.cleanedContextNote, !note.isEmpty {
@@ -5415,90 +5598,124 @@ private struct RemoteAlertCard: View {
                 }
             }
 
-            // Footer: One strong primary action + quiet secondary text actions
-            HStack(spacing: 6) {
+            // Footer: Exact native options stack for permissions, single primary action for questions
+            Group {
                 if item.isQuestion {
-                    if hasSteer {
-                        Button {
-                            onResolve("steer")
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 9.5))
-                                Text("Send steer")
+                    HStack(spacing: 6) {
+                        if hasSteer {
+                            Button {
+                                onResolve("steer")
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.system(size: 9.5))
+                                    Text("Send steer")
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Brand.accent)
+                                .foregroundStyle(Brand.accentInk)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button(action: onGoToAgent) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.up.forward.app")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("Go to \(item.hostAppLabel ?? item.agentLabel ?? "Agent")")
+                            .buttonStyle(.plain)
+                        } else {
+                            Button(action: onGoToAgent) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.up.forward.app")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("Go to \(item.hostAppLabel ?? item.agentLabel ?? "Agent")")
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Brand.accent)
+                                .foregroundStyle(Brand.accentInk)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .buttonStyle(.plain)
+                            .help("Jump straight to this agent’s tab and resolve this alert")
                         }
-                        .buttonStyle(.plain)
-                        .help("Jump straight to this agent’s tab and resolve this alert")
-                    }
 
-                    Spacer(minLength: 4)
+                        Spacer(minLength: 4)
 
-                    QuietActionButton(
-                        title: steerOpen ? "Hide" : "Steer",
-                        systemImage: "arrow.triangle.turn.up.right.diamond",
-                        active: steerOpen,
-                        action: onToggleSteer
-                    )
-                    QuietActionButton(
-                        title: "Details",
-                        action: onOpenDetails
-                    )
-                    .help("Open full question details in Edith web app")
-                } else {
-                    Button(hasSteer ? "Approve + Note" : "Approve") {
-                        onResolve("approve")
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Brand.accent)
-                    .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                    Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
-                        onResolve(item.isPermission ? "deny" : "reject")
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Brand.ink)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                    Spacer(minLength: 4)
-
-                    if item.isPermission {
                         QuietActionButton(
                             title: steerOpen ? "Hide" : "Steer",
                             systemImage: "arrow.triangle.turn.up.right.diamond",
                             active: steerOpen,
                             action: onToggleSteer
                         )
+                        QuietActionButton(
+                            title: "Details",
+                            action: onOpenDetails
+                        )
+                        .help("Open full question details in Edith web app")
+                    }
+                } else if item.isPermission && !hasSteer {
+                    VStack(spacing: 6) {
+                        VStack(spacing: 5) {
+                            ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                                NativeOptionRowButton(option: opt, index: idx) {
+                                    onSelectNativeOption(opt)
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Button(action: onFocusOnly) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up.forward.app")
+                                        .font(.system(size: 9.5))
+                                    Text("Jump to \(item.hostAppLabel ?? "Agent")")
+                                }
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Brand.muted)
+                            }
+                            .buttonStyle(.plain)
+                            Spacer(minLength: 4)
+                            QuietActionButton(
+                                title: steerOpen ? "Hide" : "Steer",
+                                systemImage: "arrow.triangle.turn.up.right.diamond",
+                                active: steerOpen,
+                                action: onToggleSteer
+                            )
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Button(hasSteer ? "Approve + Note" : "Approve") {
+                            onResolve("approve")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                        Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
+                            onResolve(item.isPermission ? "deny" : "reject")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Brand.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Brand.raised)
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                        Spacer(minLength: 4)
+
+                        if item.isPermission {
+                            QuietActionButton(
+                                title: steerOpen ? "Hide" : "Steer",
+                                systemImage: "arrow.triangle.turn.up.right.diamond",
+                                active: steerOpen,
+                                action: onToggleSteer
+                            )
+                        }
                     }
                 }
             }
@@ -6019,6 +6236,7 @@ private final class AlertHUDController: ObservableObject {
 
     let onApprove: (ApprovalEntry, String?) -> Void
     let onDeny: (ApprovalEntry, String?) -> Void
+    let onSelectOption: (ApprovalEntry, NativeOptionEntry) -> Void
     let onReply: (ApprovalEntry, String) -> Void
     let onJump: (ApprovalEntry) -> Void
     let onDismiss: (ApprovalEntry) -> Void
@@ -6031,12 +6249,14 @@ private final class AlertHUDController: ObservableObject {
     init(
         onApprove: @escaping (ApprovalEntry, String?) -> Void,
         onDeny: @escaping (ApprovalEntry, String?) -> Void,
+        onSelectOption: @escaping (ApprovalEntry, NativeOptionEntry) -> Void,
         onReply: @escaping (ApprovalEntry, String) -> Void,
         onJump: @escaping (ApprovalEntry) -> Void,
         onDismiss: @escaping (ApprovalEntry) -> Void
     ) {
         self.onApprove = onApprove
         self.onDeny = onDeny
+        self.onSelectOption = onSelectOption
         self.onReply = onReply
         self.onJump = onJump
         self.onDismiss = onDismiss
@@ -6109,6 +6329,12 @@ private final class AlertHUDController: ObservableObject {
             panel?.makeKey()
         }
         relayout()
+    }
+
+    func selectNativeOption(for item: ApprovalEntry, option: NativeOptionEntry) {
+        let key = item.stableAlertKey
+        dismiss(alertKey: key)
+        onSelectOption(item, option)
     }
 
     func submitSteer(for item: ApprovalEntry, decision: String) {
@@ -6318,26 +6544,18 @@ private struct AlertHUDCardView: View {
                             hud.onJump(item)
                         }
                 }
-                if !item.options.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(Array(item.options.prefix(3)), id: \.self) { opt in
-                            let selected = hud.selectedOptions[alertKey] == opt
-                            Button {
-                                hud.selectedOptions[alertKey] = opt
-                                hud.draftNotes[alertKey] = opt
-                                if !inputOpen { hud.toggleInput(for: alertKey) }
-                            } label: {
-                                Text(opt)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(selected ? Brand.accent : Brand.raised)
-                                    .foregroundStyle(selected ? Brand.accentInk : Brand.ink)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Brand.accent : Brand.hairline, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if !item.displayNativeOptions.isEmpty {
+                    VStack(spacing: 5) {
+                        ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                            NativeOptionRowButton(option: opt, index: idx) {
+                                if opt.interactive {
+                                    hud.selectNativeOption(for: item, option: opt)
+                                } else {
+                                    hud.selectedOptions[alertKey] = opt.label
+                                    hud.draftNotes[alertKey] = opt.label
+                                    if !inputOpen { hud.toggleInput(for: alertKey) }
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -6371,8 +6589,8 @@ private struct AlertHUDCardView: View {
                 }
             }
 
-            HStack(spacing: 7) {
-                if item.isQuestion {
+            if item.isQuestion {
+                HStack(spacing: 7) {
                     Button {
                         hud.dismiss(alertKey: alertKey)
                         hud.onJump(item)
@@ -6414,61 +6632,43 @@ private struct AlertHUDCardView: View {
                             .padding(.vertical, 5)
                     }
                     .buttonStyle(.plain)
-                } else {
-                    Button {
-                        hud.submitSteer(for: item, decision: "approve")
-                    } label: {
-                        Text("Approve")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+            } else {
+                VStack(spacing: 6) {
+                    VStack(spacing: 5) {
+                        ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                            NativeOptionRowButton(option: opt, index: idx) {
+                                hud.selectNativeOption(for: item, option: opt)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
 
-                    Button {
-                        hud.submitSteer(for: item, decision: "deny")
-                    } label: {
-                        Text("Deny")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Brand.danger.opacity(0.12))
-                            .foregroundStyle(Brand.danger)
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.danger.opacity(0.35), lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    HStack(spacing: 7) {
+                        Button {
+                            hud.dismiss(alertKey: alertKey)
+                            hud.onJump(item)
+                        } label: {
+                            Text(item.hostAppLabel.map { "Jump to \($0)" } ?? "Jump")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Brand.muted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            hud.toggleInput(for: alertKey)
+                        } label: {
+                            Text("Steer…")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Brand.muted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        hud.dismiss(alertKey: alertKey)
-                        hud.onJump(item)
-                    } label: {
-                        Text("Jump")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Brand.raised)
-                            .foregroundStyle(Brand.ink)
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Button {
-                        hud.toggleInput(for: alertKey)
-                    } label: {
-                        Text("Steer…")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
                 }
             }
 

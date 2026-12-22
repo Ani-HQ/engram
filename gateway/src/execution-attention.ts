@@ -9,7 +9,7 @@ import { normalizeToken } from "./policies";
 import { getReportedAttention, listReportedAttention } from "./execution-reported";
 import type { TokenRecord } from "./policies";
 import {
-  ExecutionAttentionError, MODES, canonicalOperation, digest, effectiveRequestStatus, hashSecret, iso, object, only, opaque,
+  ExecutionAttentionError, MODES, canonicalOperation, digest, effectiveRequestStatus, hasInteractiveNativeOptions, hashSecret, iso, object, only, opaque,
   parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, text, transitionNative,
 } from "./execution-attention-model";
 import {
@@ -82,9 +82,11 @@ export function publicAttentionRequest(row: any, runtime: any, actor: TokenRecor
     operation: row.operation, operationDigest: row.operation_digest, scopeRedacted: !!row.scope_redacted,
     status: effectiveRequestStatus(row, now), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), expiresAt: iso(row.expires_at),
     decidedAt: iso(row.decided_at), decision: row.decision ?? null, decidedBy: row.decided_by_email ?? null,
+    decisionOptionId: row.decision_option_id ?? null,
+    nativeOptions: Array.isArray(row.native_options) ? row.native_options : [],
     steeringNote: row.steering_note ?? null, rememberRule: !!row.remember_rule,
     canDecide: !unavailable, decisionUnavailableReason: unavailable,
-    source: row.kind === "permission" ? "native" : "reported", lastConfirmedAt: iso(runtime.last_seen_at),
+    source: row.kind === "permission" || (row.kind === "question" && hasInteractiveNativeOptions(row)) ? "native" : "reported", lastConfirmedAt: iso(runtime.last_seen_at),
   };
 }
 async function event(db: postgres.Sql, row: any, type: string, detail: string, actor: string) {
@@ -160,10 +162,12 @@ export async function getExecutionRequest(token: TokenRecord, value: string, db:
 }
 export async function decideExecutionRequest(token: TokenRecord, value: string, raw: unknown, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor); requestId(value);
-  const input = object(raw); only(input, ["choice", "operationDigest", "steeringNote", "rememberRule"]);
+  const input = object(raw); only(input, ["choice", "operationDigest", "steeringNote", "rememberRule", "optionId"]);
   if (!["approve", "deny"].includes(input.choice)) throw new ExecutionAttentionError("choice must be approve or deny");
   const boundDigest = digest(input.operationDigest);
   const steeringNote = text(input.steeringNote, "steeringNote", 1000);
+  const optionId = input.optionId === undefined || input.optionId === null || input.optionId === "" ? null : opaque(input.optionId, "optionId");
+  if (optionId && optionId.length > 64) throw new ExecutionAttentionError("optionId is too long");
   if (input.rememberRule !== undefined && typeof input.rememberRule !== "boolean") throw new ExecutionAttentionError("rememberRule must be a boolean");
   const rememberRule = Boolean(input.rememberRule && steeringNote);
   await db.begin(async tx => {
@@ -173,16 +177,33 @@ export async function decideExecutionRequest(token: TokenRecord, value: string, 
     const runtime = (await tx`SELECT * FROM execution_runtimes WHERE org_id = ${actor.orgId} AND id = ${row.runtime_id} FOR UPDATE`)[0];
     if (!runtime || runtime.reviewer_email !== actor.email || String(runtime.reviewer_member_id) !== String(member.id)) throw new ExecutionAttentionError("Only the paired native reviewer can decide", 403, "reviewer_required");
     if (boundDigest !== row.operation_digest) throw new ExecutionAttentionError("The action scope changed. Review the current request.", 409, "scope_mismatch");
+    let matchedOptionLabel: string | null = null;
+    if (optionId) {
+      const opts = Array.isArray(row.native_options) ? row.native_options : [];
+      if (optionId === "custom") {
+        if (row.kind !== "question" || !hasInteractiveNativeOptions(row) || !steeringNote || input.choice !== "approve") {
+          throw new ExecutionAttentionError("Invalid custom answer option", 400, "invalid_option");
+        }
+        matchedOptionLabel = "Custom answer";
+      } else {
+        const matchedOpt = opts.find((o: any) => o && o.id === optionId && o.interactive === true);
+        if (!matchedOpt || matchedOpt.decision !== input.choice) {
+          throw new ExecutionAttentionError("Requested option is not available for this request", 400, "invalid_option");
+        }
+        matchedOptionLabel = typeof matchedOpt.label === "string" ? matchedOpt.label : null;
+      }
+    }
     if (row.decision) {
-      if (row.decision === input.choice && row.decided_by_email === actor.email && (row.steering_note ?? null) === steeringNote) return;
+      if (row.decision === input.choice && row.decided_by_email === actor.email && (row.steering_note ?? null) === steeringNote && (row.decision_option_id ?? null) === optionId) return;
       throw new ExecutionAttentionError("This request was already decided", 409, "already_decided");
     }
     const unavailable = reviewUnavailable(row, runtime, actor);
     if (unavailable) throw new ExecutionAttentionError(unavailable, 409, "decision_unavailable");
-    await tx`UPDATE execution_requests SET decision = ${input.choice}, decision_id = ${id("edc")}, steering_note = ${steeringNote}, remember_rule = ${rememberRule}, decided_by_email = ${actor.email!}, decided_at = clock_timestamp(), status = 'decision_queued', updated_at = clock_timestamp() WHERE id = ${value} AND org_id = ${actor.orgId}`;
+    await tx`UPDATE execution_requests SET decision = ${input.choice}, decision_id = ${id("edc")}, decision_option_id = ${optionId}, steering_note = ${steeringNote}, remember_rule = ${rememberRule}, decided_by_email = ${actor.email!}, decided_at = clock_timestamp(), status = 'decision_queued', updated_at = clock_timestamp() WHERE id = ${value} AND org_id = ${actor.orgId}`;
+    const labelSuffix = matchedOptionLabel ? ` (${matchedOptionLabel})` : "";
     const detail = input.choice === "approve"
-      ? (steeringNote ? `Approval saved with steering note: ${steeringNote}` : "Approval saved; waiting for the native agent.")
-      : (steeringNote ? `Denial saved with steering instruction: ${steeringNote}` : "Denial saved; waiting for the native agent.");
+      ? (steeringNote ? `Approval saved${labelSuffix} with steering note: ${steeringNote}` : `Approval saved${labelSuffix}; waiting for the native agent.`)
+      : (steeringNote ? `Denial saved${labelSuffix} with steering instruction: ${steeringNote}` : `Denial saved${labelSuffix}; waiting for the native agent.`);
     await event(tx as unknown as postgres.Sql, row, "decision_queued", detail, actor.email!);
   });
   publishWorkspaceEvent(actor.orgId, "attention", { requestId: value, status: "decision_queued" });
@@ -351,8 +372,8 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
     }
     const defaultWindowMs = input.kind === "question" ? 30 * 60_000 : 120_000;
     const effectiveExpiresAt = input.expiresAt ?? (runtime.mode !== "gateway-approval" ? new Date(Date.now() + defaultWindowMs).toISOString() : null);
-    const request = (await tx`INSERT INTO execution_requests (id, org_id, runtime_id, native_request_id, session_id, fingerprint, kind, title, summary, reason, project, task_id, run_id, operation, operation_digest, scope_redacted, expires_at)
-      VALUES (${id("ear")}, ${runtime.org_id}, ${runtime.id}, ${input.nativeRequestId}, ${input.sessionId}, ${input.fingerprint}, ${input.kind}, ${input.title}, ${input.summary}, ${input.reason}, ${input.project}, ${input.taskId}, ${input.runId}, ${tx.json(input.operation as unknown as postgres.JSONValue)}, ${input.operationDigest}, ${input.scopeRedacted}, ${effectiveExpiresAt}) RETURNING *`)[0];
+    const request = (await tx`INSERT INTO execution_requests (id, org_id, runtime_id, native_request_id, session_id, fingerprint, kind, title, summary, reason, project, task_id, run_id, operation, operation_digest, scope_redacted, expires_at, native_options)
+      VALUES (${id("ear")}, ${runtime.org_id}, ${runtime.id}, ${input.nativeRequestId}, ${input.sessionId}, ${input.fingerprint}, ${input.kind}, ${input.title}, ${input.summary}, ${input.reason}, ${input.project}, ${input.taskId}, ${input.runId}, ${tx.json(input.operation as unknown as postgres.JSONValue)}, ${input.operationDigest}, ${input.scopeRedacted}, ${effectiveExpiresAt}, ${input.nativeOptions.length ? tx.json(input.nativeOptions as unknown as postgres.JSONValue) : null}) RETURNING *`)[0];
     const receivedDetail = input.kind === "question" ? "Agent question received." : "Native permission request received.";
     await event(tx as unknown as postgres.Sql, request, "request_received", receivedDetail, `${runtime.product} on ${runtime.host}`);
     await tx`UPDATE execution_runtimes SET last_seen_at = clock_timestamp() WHERE id = ${runtime.id} AND org_id = ${runtime.org_id}`;
@@ -442,6 +463,7 @@ async function pollNativeDecision(runtime: any, native: string, params: URLSearc
             sessionId: row.session_id,
             nativeRequestId: row.native_request_id,
             ...(row.steering_note ? { steeringNote: row.steering_note } : {}),
+            ...(row.decision_option_id ? { optionId: row.decision_option_id } : {}),
             ...(row.remember_rule ? { rememberRule: true } : {}),
           }
         : null,

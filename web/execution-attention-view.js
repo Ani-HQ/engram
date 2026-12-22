@@ -248,38 +248,66 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   function jobLink(id) { return h('a', { class: 'ds-button small', href: `#jobs?job=${encodeURIComponent(id)}`, onclick: onOpenJob ? event => { event.preventDefault(); onOpenJob(id); } : undefined }, 'View job'); }
 
   function decisionActions(item, availability) {
-    const canRespond = item.status === 'pending' && item.kind === 'permission' && !uncertain;
+    const nativeOpts = Array.isArray(item.nativeOptions) ? item.nativeOptions.filter(o => o && o.interactive === true) : [];
+    const hasCustomOptions = nativeOpts.length > 0;
+    const isInteractiveQuestion = item.kind === 'question' && hasCustomOptions;
+    const canRespond = item.status === 'pending' && (item.kind === 'permission' || isInteractiveQuestion) && !uncertain;
     const canCheck = uncertain || detailStale || ['decision_queued', 'decision_returned', 'acknowledged'].includes(item.status);
     const showNative = !availability.available && !decisionBusy && item.status === 'pending';
-    const key = JSON.stringify([item.id, item.operationDigest, item.operation, item.kind, item.status, canRespond, canCheck, showNative]);
+    const key = JSON.stringify([item.id, item.operationDigest, item.operation, item.kind, item.status, canRespond, canCheck, showNative, nativeOpts]);
     if (decisionControls?.key !== key) {
       const note = h('p', { class: 'field-hint' });
-      const buttons = h('div', { class: 'ds-action-bar-actions' });
+      const buttons = h('div', { class: canRespond && hasCustomOptions ? 'ds-action-bar-actions work-board-native-options' : 'ds-action-bar-actions' });
       const reviewedId = item.id, reviewedDigest = item.operationDigest;
       const scopeFocus = `${reviewedId}:${reviewedDigest}`;
-      const steerInput = canRespond && h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: 'Optional note or speak…', 'aria-label': 'Optional steering note', 'data-work-focus': `steer-request-${scopeFocus}` });
-      const steerVoice = canRespond ? voiceSteerControl({ input: steerInput, label: 'Speak steering note' }) : null;
+      const steerInput = canRespond && h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: isInteractiveQuestion ? 'Or type/speak a custom answer…' : 'Optional note or speak…', 'aria-label': isInteractiveQuestion ? 'Custom answer or steering note' : 'Optional steering note', 'data-work-focus': `steer-request-${scopeFocus}` });
+      const steerVoice = canRespond ? voiceSteerControl({ input: steerInput, label: isInteractiveQuestion ? 'Speak custom answer' : 'Speak steering note' }) : null;
       const rememberInput = canRespond && h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory', 'data-work-focus': `remember-request-${scopeFocus}` });
       const steerBox = canRespond && h('div', { class: 'work-board-steer' },
-        h('label', { class: 'ds-field' }, h('span', {}, 'Optional steering note'), steerVoice.element),
+        h('label', { class: 'ds-field' }, h('span', {}, isInteractiveQuestion ? 'Custom answer (optional)' : 'Optional steering note'), steerVoice.element),
         h('label', { class: 'ds-option' }, rememberInput, h('span', {}, h('strong', {}, 'Save steering note to memory'), h('small', {}, 'Records this instruction in workspace memory when your decision is saved.'))));
       const element = h('div', { class: 'ds-action-bar work-board-decision' }, steerBox, note, buttons);
-      const deny = canRespond && button('Deny', () => decide('deny', reviewedId, reviewedDigest), { class: 'small', 'data-work-focus': `deny-request-${scopeFocus}` });
-      const approve = canRespond && button('Approve once', () => decide('approve', reviewedId, reviewedDigest), { class: 'primary small', 'data-work-focus': `approve-request-${scopeFocus}` });
+      const optionButtons = [];
+      let deny = null, approve = null;
+      if (canRespond && hasCustomOptions) {
+        for (const opt of nativeOpts) {
+          const variant = opt.tone === 'primary' ? 'primary' : opt.tone === 'danger' ? 'danger' : '';
+          const labelContent = opt.description
+            ? h('span', { class: 'work-board-native-option-copy' }, h('strong', {}, opt.label), h('small', {}, opt.description))
+            : opt.label;
+          const btn = h('button', {
+            type: 'button',
+            class: ['ds-button', 'small', 'work-board-native-option', variant].filter(Boolean).join(' '),
+            'data-work-focus': `option-${opt.id}-${scopeFocus}`,
+            onclick: () => decide(opt.decision, reviewedId, reviewedDigest, opt.id),
+          }, labelContent);
+          optionButtons.push({ btn, opt });
+          buttons.append(btn);
+        }
+        if (isInteractiveQuestion) {
+          const customBtn = button('Send custom answer', () => decide('approve', reviewedId, reviewedDigest, 'custom'), { class: 'small', 'data-work-focus': `custom-answer-${scopeFocus}` });
+          optionButtons.push({ btn: customBtn, opt: { id: 'custom', label: 'Send custom answer' } });
+          buttons.append(customBtn);
+        }
+      } else if (canRespond) {
+        deny = button('Deny', () => decide('deny', reviewedId, reviewedDigest), { class: 'small', 'data-work-focus': `deny-request-${scopeFocus}` });
+        approve = button('Approve once', () => decide('approve', reviewedId, reviewedDigest), { class: 'primary small', 'data-work-focus': `approve-request-${scopeFocus}` });
+        buttons.append(deny, approve);
+      }
       const check = canCheck && button('Check status', () => loadDetail({ reconcile: true }), { class: 'small', 'data-work-focus': 'check-request' });
-      if (canRespond) buttons.append(deny, approve);
       if (canCheck) buttons.append(check);
       if (showNative) buttons.append(button('Show native session', () => { detail.querySelector('[data-native-session]')?.focus({ preventScroll: true }); }, { class: 'small text', 'data-work-focus': 'show-session' }));
       decisionControls?.steerVoice?.dispose?.();
-      decisionControls = { key, element, note, deny, approve, check, steerInput, steerVoice, rememberInput };
+      decisionControls = { key, element, note, deny, approve, optionButtons, check, steerInput, steerVoice, rememberInput };
     }
-    const { element, note, deny, approve, check, steerInput, steerVoice, rememberInput } = decisionControls;
-    const updateText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    const { element, note, deny, approve, optionButtons, check, steerInput, steerVoice, rememberInput } = decisionControls;
+    const updateText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
     updateText(note, decisionBusy ? 'Sending your decision for this exact operation.' : availability.reason);
     if (canRespond) {
-      for (const control of [deny, approve, steerInput, rememberInput].filter(Boolean)) control.setAttribute('aria-disabled', String(decisionBusy || !availability.available));
+      const disabled = String(decisionBusy || !availability.available);
+      for (const control of [deny, approve, steerInput, rememberInput, ...(optionButtons || []).map(x => x.btn)].filter(Boolean)) control.setAttribute('aria-disabled', disabled);
       steerVoice?.setDisabled(decisionBusy || !availability.available);
-      updateText(approve, decisionBusy ? 'Sending decision…' : 'Approve once');
+      if (approve) updateText(approve, decisionBusy ? 'Sending decision…' : 'Approve once');
     }
     if (canCheck) { check.setAttribute('aria-disabled', String(detailBusy)); updateText(check, detailBusy ? 'Checking status…' : 'Check status'); }
     return element;
@@ -318,7 +346,9 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       if (operation.cwd) questionMeta.push({ label: 'Working directory', value: operation.cwd });
       if (operation.tool) questionMeta.push({ label: 'Source hook', value: operation.tool });
     }
+    const hasInteractiveOpts = Array.isArray(item.nativeOptions) && item.nativeOptions.some(o => o && o.interactive === true);
     const canSteerQuestion = isQuestionItem
+      && !hasInteractiveOpts
       && item.status === 'pending'
       && detailData.runtime?.canReview === true
       && detailData.runtime?.status === 'online'
@@ -477,7 +507,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     } catch (error) { if (current() && id === selectedId && version === detailVersion) { fail(error); detailError = error.message || 'Request status could not be checked.'; detailStale = true; } }
     finally { if (current() && id === selectedId && version === detailVersion) { detailBusy = false; renderDetail(); renderList(); } }
   }
-  async function decide(choice, reviewedId, reviewedDigest) {
+  async function decide(choice, reviewedId, reviewedDigest, optionId = null) {
     if (!current() || decisionStates.has(selectedId) || decisionBusy || uncertain || !detailData?.request) return;
     if (reviewedId !== selectedId || reviewedDigest !== detailData.request.operationDigest || !attentionAvailability(detailData.request, { now: clock(), stale: detailStale }).available) { renderDetail(); return; }
     // A pending status read predates this decision. It must never restore the
@@ -485,8 +515,14 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const id = selectedId, digest = selectedDigest, version = ++detailVersion;
     if (decisionControls?.steerVoice?.isListening?.()) decisionControls.steerVoice.stop();
     const rawSteer = String(decisionControls?.steerInput?.value || '').trim();
+    if (optionId === 'custom' && !rawSteer) { decisionControls?.steerInput?.focus?.(); return; }
     const rememberRule = Boolean(rawSteer && decisionControls?.rememberInput?.checked);
-    const decisionBody = rawSteer ? { choice, operationDigest: digest, steeringNote: rawSteer, ...(rememberRule ? { rememberRule: true } : {}) } : { choice, operationDigest: digest };
+    const decisionBody = {
+      choice,
+      operationDigest: digest,
+      ...(optionId ? { optionId } : {}),
+      ...(rawSteer ? { steeringNote: rawSteer, ...(rememberRule ? { rememberRule: true } : {}) } : {}),
+    };
     const projectHint = detailData.request.project || '';
     const pendingDecision = { state: 'sending', choice };
     decisionStates.set(id, pendingDecision);

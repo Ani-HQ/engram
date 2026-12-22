@@ -55,6 +55,22 @@ describe("native approval scope and authentication", () => {
     expect(() => parseNativeRequest({ ...request, expiresAt: new Date(now - 1).toISOString() }, now)).toThrow("next 24");
     expect(() => parseNativeRequest({ ...request, taskId: "task-from-another-format" }, now)).toThrow("saved task");
   });
+  test("validates bounded nativeOptions without altering operationDigest and enables interactive questions", () => {
+    const nativeOptions = [
+      { id: "approve", label: "Allow", description: "Once", decision: "approve", tone: "primary", interactive: true },
+      { id: "suggestion:0", label: "Always allow Bash(bun test)", description: "In this project", decision: "approve", tone: "secondary", interactive: true },
+      { id: "deny", label: "Deny", decision: "deny", tone: "danger", interactive: true },
+    ];
+    const parsed = parseNativeRequest({ ...request, nativeOptions }, now);
+    expect(parsed.operationDigest).toBe(request.operationDigest);
+    expect(parsed.nativeOptions).toEqual(nativeOptions);
+    expect(() => parseNativeRequest({ ...request, nativeOptions: [{ id: "bad id!", label: "Nope", decision: "approve" }] }, now)).toThrow("opaque");
+    expect(() => parseNativeRequest({ ...request, nativeOptions: [{ id: "x", label: "Nope", decision: "always" }] }, now)).toThrow("approve or deny");
+    expect(() => parseNativeRequest({ ...request, nativeOptions: Array.from({ length: 9 }, (_, i) => ({ id: `opt_${i}`, label: "Option", decision: "approve" })) }, now)).toThrow("at most 8");
+    const interactiveQ = { ...row, kind: "question", native_options: [{ id: "answer:0", label: "Canary", decision: "approve", interactive: true }] };
+    expect(reviewUnavailable(interactiveQ, runtime, person, now)).toBeNull();
+    expect(reviewUnavailable({ ...row, kind: "question", native_options: [{ id: "answer:0", label: "Canary", decision: "approve", interactive: false }] }, runtime, person, now)).toContain("native agent");
+  });
 });
 
 describe("decision delivery and execution are different states", () => {

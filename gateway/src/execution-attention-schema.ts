@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026121302;
+export const EXECUTION_ATTENTION_SCHEMA_VERSION = 2026122201;
 
 // Execution permission tickets are central private control metadata. They never
 // become memory-sharing approvals or public-profile receipts.
@@ -47,6 +47,8 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','decision_queued','decision_returned','acknowledged','started','completed','denied','expired','cancelled','answered_elsewhere','response_window_ended')),
     decision text CHECK (decision IN ('approve','deny')),
     decision_id text,
+    decision_option_id text,
+    native_options jsonb,
     steering_note text,
     remember_rule boolean NOT NULL DEFAULT false,
     decided_by_email text,
@@ -58,6 +60,8 @@ export async function ensureExecutionAttentionSchema(db: postgres.Sql) {
   )`;
   await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS steering_note text`;
   await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS remember_rule boolean NOT NULL DEFAULT false`;
+  await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS native_options jsonb`;
+  await db`ALTER TABLE execution_requests ADD COLUMN IF NOT EXISTS decision_option_id text`;
   await db`CREATE INDEX IF NOT EXISTS execution_requests_org_idx ON execution_requests(org_id, updated_at DESC)`;
   await db`CREATE INDEX IF NOT EXISTS execution_requests_task_idx ON execution_requests(org_id, task_id)`;
   await db`CREATE TABLE IF NOT EXISTS execution_request_events (

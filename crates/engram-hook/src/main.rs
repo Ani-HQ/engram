@@ -199,15 +199,34 @@ fn format_permission_output(runtime: &str, event: &str, daemon_resp: Option<&Val
     }
 
     // Claude Code & Codex CLI `PermissionRequest` wire contract:
-    // On `allow`, emit no extra fields (Codex fails closed on extra fields; any steering note is
-    // queued in `engramd` for the immediately following `PostToolUse`).
+    // On `allow`, emit no extra fields for Codex (Codex fails closed on extra fields; any steering
+    // note is queued in `engramd` for the immediately following `PostToolUse`). For Claude Code,
+    // pass through server-validated `updatedPermissions` / `updatedInput` when requested.
     if decision == "approve" {
+        let mut decision_obj = json!({
+            "behavior": "allow"
+        });
+        if matches!(runtime, "claude-code" | "claude") {
+            if let Some(obj) = decision_obj.as_object_mut() {
+                if let Some(perms) = daemon_resp
+                    .and_then(|r| r.get("updatedPermissions"))
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                {
+                    obj.insert("updatedPermissions".into(), Value::Array(perms.clone()));
+                }
+                if let Some(updated_input) = daemon_resp
+                    .and_then(|r| r.get("updatedInput"))
+                    .filter(|v| v.is_object())
+                {
+                    obj.insert("updatedInput".into(), updated_input.clone());
+                }
+            }
+        }
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
-                "decision": {
-                    "behavior": "allow"
-                }
+                "decision": decision_obj,
             }
         })
     } else {
@@ -737,8 +756,17 @@ fn main() {
         if let (Some(obj), Some(term)) = (perm_payload.as_object_mut(), terminal) {
             obj.insert("terminal".into(), term);
         }
+        if let Some(obj) = perm_payload.as_object_mut() {
+            if let Some(sugg) = parsed.get("permission_suggestions").filter(|v| v.is_array()) {
+                obj.insert("permission_suggestions".into(), sugg.clone());
+            }
+            if let Some(mode) = parsed.get("permission_mode").and_then(Value::as_str) {
+                obj.insert("permission_mode".into(), Value::String(mode.to_string()));
+            }
+        }
         let tool_name = tool_name_val.unwrap_or("");
-        let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ask_question" | "ExitPlanMode");
+        let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ask_question" | "ExitPlanMode")
+            && !(event == "PermissionRequest" && matches!(runtime, "claude-code" | "claude"));
         let timeout_ms = if is_fast_question_tool {
             SOCKET_TIMEOUT_STARTUP_MS
         } else {
@@ -1090,6 +1118,55 @@ mod tests {
                 Some(&json!({ "decision": "passthrough" }))
             ),
             json!({})
+        );
+
+        // Claude Code PermissionRequest forwards updatedPermissions & updatedInput
+        let sugg = json!([{
+            "type": "addRules",
+            "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }]
+        }]);
+        let upd_input = json!({
+            "questions": [{ "question": "Deploy?", "options": [{ "label": "Yes" }] }],
+            "answers": { "Deploy?": "Yes" }
+        });
+        let claude_allow = format_permission_output(
+            "claude-code",
+            "PermissionRequest",
+            Some(&json!({
+                "decision": "approve",
+                "updatedPermissions": sugg,
+                "updatedInput": upd_input,
+            })),
+        );
+        assert_eq!(
+            claude_allow["hookSpecificOutput"]["decision"]["updatedPermissions"],
+            sugg
+        );
+        assert_eq!(
+            claude_allow["hookSpecificOutput"]["decision"]["updatedInput"],
+            upd_input
+        );
+
+        // Codex PermissionRequest must strip updatedPermissions & updatedInput (fails closed otherwise)
+        let codex_stripped = format_permission_output(
+            "codex",
+            "PermissionRequest",
+            Some(&json!({
+                "decision": "approve",
+                "updatedPermissions": sugg,
+                "updatedInput": upd_input,
+            })),
+        );
+        assert_eq!(
+            codex_stripped,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow" }
+                }
+            })
         );
     }
 

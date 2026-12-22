@@ -56,9 +56,36 @@ export function parseRuntimeInput(raw: unknown) {
   if (typeof input.product !== "string" || typeof input.mode !== "string" || !Object.hasOwn(MODES, input.product) || MODES[input.product as keyof typeof MODES] !== input.mode) throw new ExecutionAttentionError("This agent and permission mode do not support remote approvals", 400, "unsupported_runtime");
   return { product: input.product as keyof typeof MODES, mode: input.mode as string, host: text(input.host, "host", 120, true)!, profile: text(input.profile, "profile", 120, true)! };
 }
+export function parseNativeOptions(raw: unknown) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 8) throw new ExecutionAttentionError("nativeOptions must be a list of at most 8 options");
+  return raw.map(entry => {
+    const obj = object(entry);
+    only(obj, ["id", "label", "description", "decision", "tone", "interactive"]);
+    const optId = opaque(obj.id, "nativeOption.id");
+    if (optId.length > 64) throw new ExecutionAttentionError("nativeOption.id is too long");
+    const label = text(obj.label, "nativeOption.label", 160, true)!;
+    const description = text(obj.description, "nativeOption.description", 240);
+    if (obj.decision !== "approve" && obj.decision !== "deny") throw new ExecutionAttentionError("nativeOption.decision must be approve or deny");
+    const tone = obj.tone == null ? null : obj.tone;
+    if (tone !== null && !["primary", "secondary", "danger"].includes(tone)) throw new ExecutionAttentionError("nativeOption.tone is invalid");
+    if (obj.interactive !== undefined && typeof obj.interactive !== "boolean") throw new ExecutionAttentionError("nativeOption.interactive must be a boolean");
+    return {
+      id: optId,
+      label,
+      ...(description ? { description } : {}),
+      decision: obj.decision as "approve" | "deny",
+      ...(tone ? { tone: tone as "primary" | "secondary" | "danger" } : {}),
+      interactive: Boolean(obj.interactive),
+    };
+  });
+}
+export function hasInteractiveNativeOptions(row: any): boolean {
+  return Array.isArray(row?.native_options) && row.native_options.some((o: any) => o && o.interactive === true);
+}
 export function parseNativeRequest(raw: unknown, now = Date.now()) {
   const input = object(raw);
-  only(input, ["nativeRequestId", "sessionId", "kind", "title", "summary", "reason", "project", "taskId", "runId", "operation", "operationDigest", "expiresAt"]);
+  only(input, ["nativeRequestId", "sessionId", "kind", "title", "summary", "reason", "project", "taskId", "runId", "operation", "operationDigest", "expiresAt", "nativeOptions"]);
   const operation = object(input.operation);
   only(operation, ["tool", "command", "arguments", "cwd", "resources"]);
   if (typeof operation.tool !== "string" || !operation.tool.trim() || operation.tool.length > 160) throw new ExecutionAttentionError("operation.tool is required");
@@ -92,11 +119,12 @@ export function parseNativeRequest(raw: unknown, now = Date.now()) {
   }
   const taskId = input.taskId == null ? null : text(input.taskId, "taskId", 80, true);
   if (taskId && !/^task_[a-f0-9]{32}$/.test(taskId)) throw new ExecutionAttentionError("taskId must be a saved task ID");
+  const nativeOptions = parseNativeOptions(input.nativeOptions);
   const parsed = { nativeRequestId: opaque(input.nativeRequestId, "nativeRequestId"), sessionId: opaque(input.sessionId, "sessionId"), kind,
     title: text(input.title, "title", 300, true)!, summary: text(input.summary, "summary", 1000, true)!, reason: text(input.reason, "reason", 3000),
     project: text(input.project, "project", 160), taskId, runId: input.runId == null ? null : opaque(input.runId, "runId"),
     operation: safeOperation, operationDigest: actualDigest, scopeRedacted: rawOperation !== sanitized, expiresAt };
-  return { ...parsed, fingerprint: hashSecret(canonicalOperation(parsed)) };
+  return { ...parsed, nativeOptions, fingerprint: hashSecret(canonicalOperation(parsed)) };
 }
 export function runtimeLive(row: any, now = Date.now()) {
   return !row.revoked_at && !!row.secret_hash && row.capable === true && !!row.last_seen_at && now - new Date(row.last_seen_at).getTime() <= LIVE_RUNTIME_MS;
@@ -112,7 +140,8 @@ export function completeOperationScope(operation: any) {
 }
 export function reviewUnavailable(row: any, runtime: any, actor: TokenRecord, now = Date.now()): string | null {
   if (effectiveRequestStatus(row, now) !== "pending") return "This request is no longer awaiting a decision.";
-  if (row.kind !== "permission") return "This item must be handled in the native agent.";
+  const isInteractiveQuestion = row.kind === "question" && hasInteractiveNativeOptions(row);
+  if (row.kind !== "permission" && !isInteractiveQuestion) return "This item must be handled in the native agent.";
   if (row.scope_redacted) return "The complete scope cannot be shown safely. Review it in the native agent.";
   if (!completeOperationScope(row.operation)) return "The complete operation scope was not supplied. Review it in the native agent.";
   if (!isHuman(actor) || actor.kind !== "session" || actor.email !== runtime.reviewer_email) return "Only this runtime’s paired reviewer can decide.";

@@ -1010,6 +1010,7 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
                 "branch": op_args.and_then(|a| a.get("branch")).and_then(Value::as_str),
                 "recentTools": op_args.and_then(|a| a.get("recentTools")).cloned(),
                 "options": op_args.and_then(|a| a.get("options")).cloned(),
+                "nativeOptions": req_item.get("nativeOptions").cloned(),
                 "sessionId": req_sid,
                 "tool": op.and_then(|o| o.get("tool")).and_then(Value::as_str),
                 "command": op.and_then(|o| o.get("command")).and_then(Value::as_str),
@@ -1655,6 +1656,40 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
     }
 
     if kind == "question" {
+        let option_id = body.get("optionId").and_then(Value::as_str);
+        let answer_text = body.get("answerText").and_then(Value::as_str);
+        let is_interactive_local = decision != "dismiss"
+            && state
+                .pending_permissions
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.values().any(|t| {
+                        t.status == "pending"
+                            && t.kind == "question"
+                            && (t.interactive_answer || t.native_options.iter().any(|o| o.interactive))
+                            && (t.local_id == id || t.cloud_request_id.as_deref() == Some(id))
+                    })
+                })
+                .unwrap_or(false);
+        if is_interactive_local || (decision != "dismiss" && option_id.is_some()) {
+            let digest = body.get("operationDigest").and_then(Value::as_str);
+            let steering_note = body.get("steeringNote").and_then(Value::as_str);
+            let remember_rule = body
+                .get("rememberRule")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return resolve_local_or_cloud_permission(
+                state,
+                id,
+                decision,
+                digest,
+                steering_note,
+                remember_rule,
+                option_id,
+                answer_text,
+            );
+        }
         let steering_note = body.get("steeringNote").and_then(Value::as_str);
         let remember_rule = body
             .get("rememberRule")
@@ -1674,6 +1709,8 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
             .get("rememberRule")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let option_id = body.get("optionId").and_then(Value::as_str);
+        let answer_text = body.get("answerText").and_then(Value::as_str);
         return resolve_local_or_cloud_permission(
             state,
             id,
@@ -1681,6 +1718,8 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
             digest,
             steering_note,
             remember_rule,
+            option_id,
+            answer_text,
         );
     }
 

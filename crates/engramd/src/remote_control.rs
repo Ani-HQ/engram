@@ -34,6 +34,20 @@ fn default_ticket_kind() -> String {
     "permission".into()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub interactive: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPermissionTicket {
@@ -68,6 +82,20 @@ pub struct LocalPermissionTicket {
     pub reason: Option<String>,
     #[serde(default)]
     pub terminal: Option<TerminalFocusContext>,
+    #[serde(default)]
+    pub native_options: Vec<NativeOption>,
+    #[serde(skip)]
+    pub permission_suggestions: Vec<Value>,
+    #[serde(skip)]
+    pub raw_tool_input: Option<Value>,
+    #[serde(skip)]
+    pub interactive_question_key: Option<String>,
+    #[serde(skip)]
+    pub selected_option_id: Option<String>,
+    #[serde(skip)]
+    pub custom_answer_text: Option<String>,
+    #[serde(default)]
+    pub interactive_answer: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1051,6 +1079,7 @@ pub fn list_local_pending_approvals_json(state: &HubState) -> (Vec<Value>, Vec<S
             "targetSphere": Value::Null,
             "reason": t.reason,
             "terminal": t.terminal,
+            "nativeOptions": t.native_options,
             "createdAt": format_utc_iso_ms(t.created_at_ms),
         }));
     }
@@ -1134,6 +1163,289 @@ pub fn reconcile_or_keep_cloud_attention_item(
     true
 }
 
+fn destination_desc(dest: Option<&str>) -> Option<String> {
+    match dest.unwrap_or("") {
+        "session" => Some("For this session".into()),
+        "localSettings" | "projectSettings" => Some("In this project".into()),
+        "userSettings" => Some("Globally".into()),
+        _ => None,
+    }
+}
+
+fn clip_label(s: &str, max_chars: usize) -> String {
+    let clean = sanitize_question_text(s, max_chars + 16);
+    if clean.chars().count() > max_chars {
+        let head: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        clean
+    }
+}
+
+fn format_suggestion_option(
+    idx: usize,
+    entry: &Value,
+    is_plan_mode: bool,
+) -> Option<(NativeOption, Value)> {
+    let obj = entry.as_object()?;
+    if value_has_control_chars(entry, 0) {
+        return None;
+    }
+    let canon = serde_json::to_string(entry).ok()?;
+    if scope_contains_secrets(&canon) {
+        return None;
+    }
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let dest = obj.get("destination").and_then(Value::as_str);
+    let desc = destination_desc(dest);
+    let label = match kind {
+        "addRules" => {
+            if obj.get("behavior").and_then(Value::as_str) != Some("allow") {
+                return None;
+            }
+            let first_rule = obj.get("rules").and_then(Value::as_array)?.first()?;
+            let tool_name = first_rule
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let content = first_rule
+                .get("ruleContent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target = match content {
+                Some(c) => format!("{tool_name}({})", clip_label(c, 44)),
+                None => clip_label(tool_name, 44),
+            };
+            if dest == Some("session") {
+                format!("Allow {target}")
+            } else {
+                format!("Always allow {target}")
+            }
+        }
+        "setMode" => {
+            let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("");
+            match mode {
+                "acceptEdits" if is_plan_mode => "Approve & allow all edits".into(),
+                "acceptEdits" => "Allow all edits".into(),
+                "auto" => "Switch to Auto mode".into(),
+                "dontAsk" => "Don't ask again".into(),
+                "plan" => "Stay in Plan mode".into(),
+                other if !other.is_empty() => format!("Set mode: {}", clip_label(other, 32)),
+                _ => return None,
+            }
+        }
+        "addDirectories" => {
+            let dir = obj
+                .get("directories")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let base = Path::new(dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(dir);
+            format!("Allow access to {}", clip_label(base, 36))
+        }
+        other if obj.get("behavior").and_then(Value::as_str) == Some("allow") && !other.is_empty() => {
+            format!("Always allow ({})", clip_label(other, 28))
+        }
+        _ => return None,
+    };
+    Some((
+        NativeOption {
+            id: format!("suggestion:{idx}"),
+            label,
+            description: desc,
+            decision: "approve".into(),
+            tone: Some("secondary".into()),
+            interactive: true,
+        },
+        entry.clone(),
+    ))
+}
+
+pub fn build_permission_native_options(
+    norm_rt: &str,
+    event: &str,
+    raw_suggestions: Option<&Value>,
+) -> (Vec<NativeOption>, Vec<Value>) {
+    let mut options = vec![NativeOption {
+        id: "approve".into(),
+        label: "Allow".into(),
+        description: Some("Once".into()),
+        decision: "approve".into(),
+        tone: Some("primary".into()),
+        interactive: true,
+    }];
+    let mut kept_suggestions = Vec::new();
+    if norm_rt == "claude-code" && event == "PermissionRequest" {
+        if let Some(arr) = raw_suggestions.and_then(Value::as_array) {
+            for entry in arr.iter().take(6) {
+                if kept_suggestions.len() >= 4 {
+                    break;
+                }
+                let next_idx = kept_suggestions.len();
+                if let Some((opt, kept)) = format_suggestion_option(next_idx, entry, false) {
+                    options.push(opt);
+                    kept_suggestions.push(kept);
+                }
+            }
+        }
+    }
+    options.push(NativeOption {
+        id: "deny".into(),
+        label: "Deny".into(),
+        description: None,
+        decision: "deny".into(),
+        tone: Some("danger".into()),
+        interactive: true,
+    });
+    (options, kept_suggestions)
+}
+
+pub fn build_plan_native_options(
+    norm_rt: &str,
+    event: &str,
+    raw_suggestions: Option<&Value>,
+    interactive: bool,
+) -> (Vec<NativeOption>, Vec<Value>) {
+    let mut options = vec![NativeOption {
+        id: "approve".into(),
+        label: "Approve plan".into(),
+        description: Some("Once".into()),
+        decision: "approve".into(),
+        tone: Some("primary".into()),
+        interactive,
+    }];
+    let mut kept_suggestions = Vec::new();
+    if interactive && norm_rt == "claude-code" && event == "PermissionRequest" {
+        if let Some(arr) = raw_suggestions.and_then(Value::as_array) {
+            for entry in arr.iter().take(6) {
+                if kept_suggestions.len() >= 4 {
+                    break;
+                }
+                let next_idx = kept_suggestions.len();
+                if let Some((opt, kept)) = format_suggestion_option(next_idx, entry, true) {
+                    options.push(opt);
+                    kept_suggestions.push(kept);
+                }
+            }
+        }
+    }
+    options.push(NativeOption {
+        id: "deny".into(),
+        label: "Revise plan".into(),
+        description: None,
+        decision: "deny".into(),
+        tone: Some("danger".into()),
+        interactive,
+    });
+    (options, kept_suggestions)
+}
+
+fn build_hook_decision_payload(
+    ticket: &LocalPermissionTicket,
+    choice: &str,
+    steer: Option<&str>,
+) -> Value {
+    let mut resp = json!({
+        "decision": choice,
+        "steeringNote": steer,
+    });
+    if choice != "approve" {
+        return resp;
+    }
+    let Some(obj) = resp.as_object_mut() else {
+        return resp;
+    };
+    if let Some(ref opt_id) = ticket.selected_option_id {
+        if let Some(idx_str) = opt_id.strip_prefix("suggestion:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(rule) = ticket.permission_suggestions.get(idx) {
+                    obj.insert("updatedPermissions".into(), Value::Array(vec![rule.clone()]));
+                }
+            }
+        }
+    }
+    if ticket.interactive_answer {
+        if let (Some(q_key), Some(raw_input)) = (
+            ticket.interactive_question_key.as_ref(),
+            ticket.raw_tool_input.as_ref(),
+        ) {
+            let chosen_answer = match ticket.selected_option_id.as_deref() {
+                Some("custom") => ticket
+                    .custom_answer_text
+                    .clone()
+                    .or_else(|| steer.map(str::to_string)),
+                Some(id) if id.starts_with("answer:") => ticket
+                    .native_options
+                    .iter()
+                    .find(|o| o.id == id)
+                    .map(|o| o.label.clone()),
+                _ => ticket
+                    .custom_answer_text
+                    .clone()
+                    .or_else(|| steer.map(str::to_string)),
+            };
+            if let Some(ans) = chosen_answer.filter(|s| !s.trim().is_empty()) {
+                let mut updated = raw_input.clone();
+                if let Some(uobj) = updated.as_object_mut() {
+                    let mut answers = uobj
+                        .get("answers")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    answers.insert(q_key.clone(), Value::String(ans));
+                    uobj.insert("answers".into(), Value::Object(answers));
+                }
+                obj.insert("updatedInput".into(), updated);
+            }
+        }
+    } else if ticket.tool_name == "ExitPlanMode" {
+        if let Some(ref raw_input) = ticket.raw_tool_input {
+            if raw_input.is_object() {
+                obj.insert("updatedInput".into(), raw_input.clone());
+            }
+        }
+    }
+    resp
+}
+
+fn post_runtime_request_with_fallback(
+    host: &str,
+    secret: &str,
+    pub_body: &Value,
+    timeout_ms: u64,
+) -> Result<crate::cloud::HttpJsonResponse, String> {
+    let first = runtime_request(
+        host,
+        secret,
+        "POST",
+        "/api/execution-runtime/requests",
+        Some(pub_body),
+        timeout_ms,
+    );
+    if matches!(&first, Ok(r) if r.status == 400) && pub_body.get("nativeOptions").is_some() {
+        let mut stripped = pub_body.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("nativeOptions");
+        }
+        return runtime_request(
+            host,
+            secret,
+            "POST",
+            "/api/execution-runtime/requests",
+            Some(&stripped),
+            timeout_ms,
+        );
+    }
+    first
+}
+
 fn sync_local_verdict_to_cloud(
     cred: &RootCredential,
     cloud_id: &str,
@@ -1144,6 +1456,7 @@ fn sync_local_verdict_to_cloud(
     choice: &str,
     steer: Option<&str>,
     remember_rule: bool,
+    option_id: Option<&str>,
 ) -> Option<String> {
     let session = cred.companion_session.as_deref()?;
     let enc_cloud = encode_uri_component(cloud_id);
@@ -1157,7 +1470,10 @@ fn sync_local_verdict_to_cloud(
             obj.insert("rememberRule".into(), Value::Bool(true));
         }
     }
-    let _ = console_request(
+    if let (Some(obj), Some(oid)) = (payload.as_object_mut(), option_id.filter(|o| !o.is_empty())) {
+        obj.insert("optionId".into(), Value::String(oid.to_string()));
+    }
+    let dec_resp = console_request(
         &cred.host,
         session,
         cred.workspace_id,
@@ -1165,6 +1481,19 @@ fn sync_local_verdict_to_cloud(
         &format!("/api/attention/{enc_cloud}/decision"),
         Some(&payload),
     );
+    if matches!(&dec_resp, Ok(r) if r.status == 400) && payload.get("optionId").is_some() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("optionId");
+        }
+        let _ = console_request(
+            &cred.host,
+            session,
+            cred.workspace_id,
+            "POST",
+            &format!("/api/attention/{enc_cloud}/decision"),
+            Some(&payload),
+        );
+    }
 
     let prod = runtime_product?;
     let rtc = cred.runtime_approvals.get(prod)?;
@@ -1222,13 +1551,24 @@ pub fn resolve_local_or_cloud_permission(
     operation_digest_hint: Option<&str>,
     steering_note: Option<&str>,
     remember_rule: bool,
+    option_id: Option<&str>,
+    answer_text: Option<&str>,
 ) -> (u16, Value) {
-    let choice = if decision == "approve" { "approve" } else { "deny" };
     let clean_steer = steering_note
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| redact_secrets(s).chars().take(1000).collect::<String>());
+    let clean_answer = answer_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_question_text(s, 1000))
+        .filter(|s| !s.is_empty());
+    let clean_option_id = option_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
+    let mut choice = if decision == "approve" { "approve" } else { "deny" };
     let mut matched_local: Option<LocalPermissionTicket> = None;
     if let Ok(mut guard) = state.pending_permissions.lock() {
         let found_key = guard
@@ -1248,10 +1588,48 @@ pub fn resolve_local_or_cloud_permission(
                         );
                     }
                 }
+                let mut resolved_option_id: Option<String> = clean_option_id.clone();
+                if let Some(ref oid) = resolved_option_id {
+                    if let Some(idx_str) = oid.strip_prefix("suggestion:") {
+                        let Ok(idx) = idx_str.parse::<usize>() else {
+                            return (400, json!({ "error": "Invalid permission suggestion ID." }));
+                        };
+                        if idx >= ticket.permission_suggestions.len() {
+                            return (400, json!({ "error": "Requested permission option is not available." }));
+                        }
+                        choice = "approve";
+                    } else if oid.starts_with("answer:") {
+                        if !ticket.interactive_answer
+                            || !ticket.native_options.iter().any(|o| o.id == *oid)
+                        {
+                            return (400, json!({ "error": "Requested question option is not available." }));
+                        }
+                        choice = "approve";
+                    } else if oid == "custom" {
+                        if !ticket.interactive_answer {
+                            return (400, json!({ "error": "Custom answers are only valid for interactive questions." }));
+                        }
+                        if clean_answer.is_none() && clean_steer.is_none() {
+                            return (400, json!({ "error": "Provide an answer text." }));
+                        }
+                        choice = "approve";
+                    } else if oid == "approve" {
+                        choice = "approve";
+                    } else if oid == "deny" {
+                        choice = "deny";
+                    } else {
+                        return (400, json!({ "error": "Unknown option ID." }));
+                    }
+                } else if ticket.interactive_answer && choice == "approve" && (clean_answer.is_some() || clean_steer.is_some()) {
+                    resolved_option_id = Some("custom".into());
+                }
+
                 ticket.status = "decided".into();
                 ticket.decision = Some(choice.to_string());
                 ticket.steering_note = clean_steer.clone();
                 ticket.remember_rule = remember_rule;
+                ticket.selected_option_id = resolved_option_id;
+                ticket.custom_answer_text = clean_answer.clone();
                 ticket.decided_at_ms = Some(now_ms());
                 matched_local = Some(ticket.clone());
             }
@@ -1259,7 +1637,7 @@ pub fn resolve_local_or_cloud_permission(
     }
 
     if let Some(ref ticket) = matched_local {
-        if choice == "approve" {
+        if choice == "approve" && !ticket.interactive_answer {
             if let Some(ref note) = clean_steer {
                 enqueue_steer_note(
                     state,
@@ -1270,10 +1648,8 @@ pub fn resolve_local_or_cloud_permission(
                     note,
                     remember_rule,
                 );
-            } else if remember_rule {
-                // Nothing to save without a note.
             }
-        } else if remember_rule {
+        } else if remember_rule && choice == "deny" {
             if let Some(ref note) = clean_steer {
                 save_steering_rule_to_memory(
                     state,
@@ -1288,12 +1664,19 @@ pub fn resolve_local_or_cloud_permission(
         // so Mobile / Web Attention immediately moves it out of Pending!
         if let Some(cloud_id) = ticket.cloud_request_id.clone() {
             let digest = ticket.operation_digest.clone();
-            let steer_copy = clean_steer.clone();
+            let steer_copy = clean_steer.clone().or_else(|| {
+                if ticket.interactive_answer {
+                    clean_answer.clone()
+                } else {
+                    None
+                }
+            });
             let choice_copy = choice.to_string();
             let prod_copy = ticket.cloud_runtime_product.clone();
             let native_copy = ticket.native_request_id.clone();
             let sess_copy = ticket.session_id.clone();
             let lid_copy = ticket.local_id.clone();
+            let opt_copy = ticket.selected_option_id.clone();
             if let Ok(Some(cred)) = state.credentials.load() {
                 if let Some(dec_id) = sync_local_verdict_to_cloud(
                     &cred,
@@ -1305,6 +1688,7 @@ pub fn resolve_local_or_cloud_permission(
                     &choice_copy,
                     steer_copy.as_deref(),
                     remember_rule,
+                    opt_copy.as_deref(),
                 ) {
                     if let Ok(mut guard) = state.pending_permissions.lock() {
                         if let Some(stored) = guard.get_mut(&lid_copy) {
@@ -1322,6 +1706,7 @@ pub fn resolve_local_or_cloud_permission(
                 "resolvedLocally": true,
                 "id": id,
                 "choice": choice,
+                "optionId": ticket.selected_option_id,
                 "steeringNote": clean_steer,
             }),
         );
@@ -1370,11 +1755,14 @@ pub fn resolve_local_or_cloud_permission(
         "choice": choice,
         "operationDigest": resolved_digest,
     });
-    if let (Some(obj), Some(s)) = (payload.as_object_mut(), &clean_steer) {
+    if let (Some(obj), Some(s)) = (payload.as_object_mut(), clean_steer.as_ref().or(clean_answer.as_ref())) {
         obj.insert("steeringNote".into(), Value::String(s.clone()));
         if remember_rule {
             obj.insert("rememberRule".into(), Value::Bool(true));
         }
+    }
+    if let (Some(obj), Some(oid)) = (payload.as_object_mut(), &clean_option_id) {
+        obj.insert("optionId".into(), Value::String(oid.clone()));
     }
     if remember_rule {
         if let Some(ref s) = clean_steer {
@@ -1424,10 +1812,14 @@ pub fn sanitize_question_text(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_string()
 }
 
-pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Vec<String>) {
+pub fn extract_ask_user_question_rich(
+    tool_input: &Value,
+) -> (String, String, Vec<(String, Option<String>)>, Option<String>, bool) {
     let mut title = "Agent question".to_string();
     let mut question_lines: Vec<String> = Vec::new();
-    let mut options: Vec<String> = Vec::new();
+    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    let mut exact_question_text: Option<String> = None;
+    let mut single_select_interactive = false;
 
     if let Some(questions) = tool_input.get("questions").and_then(Value::as_array) {
         if let Some(first) = questions.first() {
@@ -1445,6 +1837,7 @@ pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Ve
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                exact_question_text = Some(q.to_string());
                 question_lines.push(sanitize_question_text(q, 520));
             }
             if let Some(opts) = first.get("options").and_then(Value::as_array) {
@@ -1456,10 +1849,26 @@ pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Ve
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        options.push(sanitize_question_text(lbl, 80));
+                        let clean_lbl = sanitize_question_text(lbl, 80);
+                        let clean_desc = opt
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !scope_contains_secrets(s))
+                            .map(|d| sanitize_question_text(d, 180))
+                            .filter(|d| !d.is_empty());
+                        options.push((clean_lbl, clean_desc));
                     }
                 }
             }
+            let multi_select = first
+                .get("multiSelect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            single_select_interactive = questions.len() == 1
+                && !multi_select
+                && !options.is_empty()
+                && exact_question_text.is_some();
             if questions.len() > 1 {
                 question_lines.push(format!("(+{} more questions)", questions.len() - 1));
             }
@@ -1481,7 +1890,8 @@ pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Ve
     }
 
     if !options.is_empty() {
-        question_lines.push(format!("Options: {}", options.join(" · ")));
+        let labels: Vec<&str> = options.iter().map(|(l, _)| l.as_str()).collect();
+        question_lines.push(format!("Options: {}", labels.join(" · ")));
     }
 
     let summary = if question_lines.is_empty() {
@@ -1489,7 +1899,12 @@ pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Ve
     } else {
         sanitize_question_text(&question_lines.join("\n"), 700)
     };
-    (title, summary, options)
+    (title, summary, options, exact_question_text, single_select_interactive)
+}
+
+pub fn extract_ask_user_question_text(tool_input: &Value) -> (String, String, Vec<String>) {
+    let (title, summary, rich_opts, _, _) = extract_ask_user_question_rich(tool_input);
+    (title, summary, rich_opts.into_iter().map(|(l, _)| l).collect())
 }
 
 fn line_has_real_question_mark(line: &str) -> bool {
@@ -1689,6 +2104,55 @@ pub fn publish_native_question_alert(
     extra: QuestionAlertContext,
     device_name: &str,
 ) -> Option<String> {
+    let native_options: Vec<NativeOption> = options
+        .iter()
+        .enumerate()
+        .take(6)
+        .filter(|(_, o)| !scope_contains_secrets(o))
+        .map(|(i, o)| NativeOption {
+            id: format!("answer:{i}"),
+            label: sanitize_question_text(o, 100),
+            description: None,
+            decision: "approve".into(),
+            tone: Some("secondary".into()),
+            interactive: false,
+        })
+        .filter(|o| !o.label.is_empty())
+        .collect();
+    publish_native_question_alert_with_options(
+        state,
+        state_ref,
+        norm_rt,
+        event,
+        session_id,
+        cwd,
+        project_hint,
+        tool_name,
+        raw_title,
+        raw_question,
+        options,
+        native_options,
+        extra,
+        device_name,
+    )
+}
+
+pub fn publish_native_question_alert_with_options(
+    state: Option<&Arc<HubState>>,
+    state_ref: &HubState,
+    norm_rt: &str,
+    event: &str,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+    project_hint: Option<&str>,
+    tool_name: &str,
+    raw_title: &str,
+    raw_question: &str,
+    options: Vec<String>,
+    native_options: Vec<NativeOption>,
+    extra: QuestionAlertContext,
+    device_name: &str,
+) -> Option<String> {
     let raw_trimmed = raw_question.trim();
     if raw_trimmed.is_empty() {
         return None;
@@ -1815,6 +2279,15 @@ pub fn publish_native_question_alert(
             .to_ascii_lowercase()
             .contains("waiting for your input");
 
+    let safe_native_options: Vec<NativeOption> = if contains_secret {
+        Vec::new()
+    } else {
+        native_options
+            .into_iter()
+            .filter(|o| !scope_contains_secrets(&o.label))
+            .take(6)
+            .collect()
+    };
     let mut superseded_acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
         Vec::new();
     if let Ok(mut guard) = state_ref.pending_permissions.lock() {
@@ -1887,6 +2360,13 @@ pub fn publish_native_question_alert(
             decided_at_ms: None,
             reason: safe_reason.clone(),
             terminal: extra.terminal.clone(),
+            native_options: safe_native_options.clone(),
+            permission_suggestions: Vec::new(),
+            raw_tool_input: None,
+            interactive_question_key: None,
+            selected_option_id: None,
+            custom_answer_text: None,
+            interactive_answer: false,
         };
         guard.insert(local_id.clone(), ticket);
     }
@@ -1983,12 +2463,15 @@ pub fn publish_native_question_alert(
             if let (Some(obj), Some(r)) = (pub_body.as_object_mut(), &reason_owned) {
                 obj.insert("reason".into(), Value::String(r.clone()));
             }
-            if let Ok(pub_resp) = runtime_request(
+            if !safe_native_options.is_empty() {
+                if let (Some(obj), Ok(nval)) = (pub_body.as_object_mut(), serde_json::to_value(&safe_native_options)) {
+                    obj.insert("nativeOptions".into(), nval);
+                }
+            }
+            if let Ok(pub_resp) = post_runtime_request_with_fallback(
                 &cred.host,
                 &rtc.secret,
-                "POST",
-                "/api/execution-runtime/requests",
-                Some(&pub_body),
+                &pub_body,
                 3_000,
             ) {
                 if pub_resp.status == 200 || pub_resp.status == 201 {
@@ -2227,11 +2710,26 @@ pub fn handle_permission_hook_with_probe(
 
     let terminal_ctx = parse_terminal_focus(payload.get("terminal"));
 
+    let mut interactive_override: Option<(
+        String,             // kind ("question" | "permission")
+        String,             // title
+        String,             // summary
+        Value,              // operation
+        Vec<NativeOption>,  // native_options
+        Vec<Value>,         // permission_suggestions
+        Option<Value>,      // raw_tool_input
+        Option<String>,     // interactive_question_key
+        bool,               // interactive_answer
+        Option<String>,     // reason
+    )> = None;
+
     if tool_name == "AskUserQuestion" || tool_name == "ask_question" {
         let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let sid = payload.get("session_id").and_then(Value::as_str);
-        let (q_title, q_summary, q_opts) = extract_ask_user_question_text(&tool_input);
+        let (q_title, q_summary, q_rich_opts, exact_q_text, single_select_interactive) =
+            extract_ask_user_question_rich(&tool_input);
+        let q_opts: Vec<String> = q_rich_opts.iter().map(|(l, _)| l.clone()).collect();
         let git_snap = cwd.and_then(|d| inspect_git_fast(Path::new(d)));
         let git_branch = git_snap.as_ref().and_then(|g| g.branch.clone());
         if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
@@ -2263,29 +2761,83 @@ pub fn handle_permission_hook_with_probe(
         let reason = git_branch
             .as_ref()
             .map(|b| format!("Asked via AskUserQuestion on branch {b}"));
-        publish_native_question_alert(
-            Some(state),
-            state,
-            &norm_rt,
-            event,
-            sid,
-            cwd,
-            None,
-            tool_name,
-            &q_title,
-            &q_summary,
-            q_opts,
-            QuestionAlertContext {
+        let raw_json_str = serde_json::to_string(&tool_input).unwrap_or_default();
+        let can_answer_live = norm_rt == "claude-code"
+            && event == "PermissionRequest"
+            && single_select_interactive
+            && !value_has_control_chars(&tool_input, 0)
+            && !scope_contains_secrets(&raw_json_str);
+        let native_opts: Vec<NativeOption> = q_rich_opts
+            .iter()
+            .enumerate()
+            .filter(|(_, (lbl, _))| !scope_contains_secrets(lbl))
+            .map(|(i, (lbl, desc))| NativeOption {
+                id: format!("answer:{i}"),
+                label: lbl.clone(),
+                description: desc.clone(),
+                decision: "approve".into(),
+                tone: Some("secondary".into()),
+                interactive: can_answer_live,
+            })
+            .collect();
+
+        if can_answer_live && !native_opts.is_empty() {
+            let mut op_map = serde_json::Map::new();
+            op_map.insert("tool".into(), Value::String(tool_name.chars().take(160).collect()));
+            if let Some(dir) = cwd {
+                if !scope_contains_secrets(dir) && !has_control_chars(dir) {
+                    op_map.insert("cwd".into(), Value::String(dir.chars().take(2000).collect()));
+                }
+            }
+            let mut arg_obj = serde_json::Map::new();
+            arg_obj.insert("question".into(), Value::String(q_summary.clone()));
+            if !q_opts.is_empty() {
+                arg_obj.insert(
+                    "options".into(),
+                    Value::Array(q_opts.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(ref br) = git_branch {
+                arg_obj.insert("branch".into(), Value::String(br.clone()));
+            }
+            op_map.insert("arguments".into(), Value::Object(arg_obj));
+            interactive_override = Some((
+                "question".into(),
+                q_title,
+                q_summary,
+                Value::Object(op_map),
+                native_opts,
+                Vec::new(),
+                Some(tool_input),
+                exact_q_text,
+                true,
                 reason,
-                branch: git_branch,
-                recent_tools: Vec::new(),
-                terminal: terminal_ctx,
-            },
-            device_name,
-        );
-        return (200, json!({ "decision": "passthrough" }));
-    }
-    if tool_name == "ExitPlanMode" {
+            ));
+        } else {
+            publish_native_question_alert_with_options(
+                Some(state),
+                state,
+                &norm_rt,
+                event,
+                sid,
+                cwd,
+                None,
+                tool_name,
+                &q_title,
+                &q_summary,
+                q_opts,
+                native_opts,
+                QuestionAlertContext {
+                    reason,
+                    branch: git_branch,
+                    recent_tools: Vec::new(),
+                    terminal: terminal_ctx,
+                },
+                device_name,
+            );
+            return (200, json!({ "decision": "passthrough" }));
+        }
+    } else if tool_name == "ExitPlanMode" {
         let tool_input = payload.get("tool_input").cloned().unwrap_or_else(|| json!({}));
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let sid = payload.get("session_id").and_then(Value::as_str);
@@ -2325,29 +2877,75 @@ pub fn handle_permission_hook_with_probe(
                 false,
             );
         }
-        publish_native_question_alert(
-            Some(state),
-            state,
-            &norm_rt,
-            event,
-            sid,
-            cwd,
-            None,
-            tool_name,
-            "Plan ready for review",
-            &plan_summary,
-            vec!["Approve plan".into(), "Revise plan".into()],
-            QuestionAlertContext {
-                reason: git_branch
-                    .as_ref()
-                    .map(|b| format!("Plan review requested on branch {b}")),
-                branch: git_branch,
-                recent_tools: Vec::new(),
-                terminal: terminal_ctx,
-            },
-            device_name,
-        );
-        return (200, json!({ "decision": "passthrough" }));
+        let reason = git_branch
+            .as_ref()
+            .map(|b| format!("Plan review requested on branch {b}"));
+        let raw_json_str = serde_json::to_string(&tool_input).unwrap_or_default();
+        let can_approve_live = norm_rt == "claude-code"
+            && event == "PermissionRequest"
+            && !value_has_control_chars(&tool_input, 0)
+            && !scope_contains_secrets(&raw_json_str);
+        if can_approve_live {
+            let (plan_opts, plan_sugg) = build_plan_native_options(
+                &norm_rt,
+                event,
+                payload.get("permission_suggestions"),
+                true,
+            );
+            let mut op_map = serde_json::Map::new();
+            op_map.insert("tool".into(), Value::String(tool_name.chars().take(160).collect()));
+            if let Some(dir) = cwd {
+                if !scope_contains_secrets(dir) && !has_control_chars(dir) {
+                    op_map.insert("cwd".into(), Value::String(dir.chars().take(2000).collect()));
+                }
+            }
+            let mut arg_obj = serde_json::Map::new();
+            arg_obj.insert("question".into(), Value::String(plan_summary.clone()));
+            arg_obj.insert(
+                "options".into(),
+                Value::Array(plan_opts.iter().map(|o| Value::String(o.label.clone())).collect()),
+            );
+            if let Some(ref br) = git_branch {
+                arg_obj.insert("branch".into(), Value::String(br.clone()));
+            }
+            op_map.insert("arguments".into(), Value::Object(arg_obj));
+            interactive_override = Some((
+                "question".into(),
+                "Plan ready for review".into(),
+                plan_summary,
+                Value::Object(op_map),
+                plan_opts,
+                plan_sugg,
+                Some(tool_input),
+                None,
+                false,
+                reason,
+            ));
+        } else {
+            let (plan_opts, _) = build_plan_native_options(&norm_rt, event, None, false);
+            publish_native_question_alert_with_options(
+                Some(state),
+                state,
+                &norm_rt,
+                event,
+                sid,
+                cwd,
+                None,
+                tool_name,
+                "Plan ready for review",
+                &plan_summary,
+                vec!["Approve plan".into(), "Revise plan".into()],
+                plan_opts,
+                QuestionAlertContext {
+                    reason,
+                    branch: git_branch,
+                    recent_tools: Vec::new(),
+                    terminal: terminal_ctx,
+                },
+                device_name,
+            );
+            return (200, json!({ "decision": "passthrough" }));
+        }
     }
     if tool_name == "EnterPlanMode" {
         return (200, json!({ "decision": "passthrough" }));
@@ -2367,7 +2965,7 @@ pub fn handle_permission_hook_with_probe(
         .map(str::to_string);
 
     let is_pretool = matches!(event, "beforeShellExecution" | "BeforeTool" | "PreToolUse");
-    if is_pretool && !is_high_impact_pretool(tool_name, command_str.as_deref()) {
+    if interactive_override.is_none() && is_pretool && !is_high_impact_pretool(tool_name, command_str.as_deref()) {
         return (200, json!({ "decision": "passthrough" }));
     }
 
@@ -2408,23 +3006,77 @@ pub fn handle_permission_hook_with_probe(
         safe_session_id
     };
 
-    let mut op_map = serde_json::Map::new();
-    op_map.insert("tool".into(), Value::String(tool_name.chars().take(160).collect()));
-    if let Some(ref cmd) = command_str {
-        op_map.insert("command".into(), Value::String(cmd.clone()));
-    }
-    if let Some(ref dir) = cwd {
-        op_map.insert("cwd".into(), Value::String(dir.clone()));
-    }
-    let args_obj = if tool_input.is_object() && !tool_input.as_object().unwrap().is_empty() {
-        tool_input
-    } else if let Some(ref cmd) = command_str {
-        json!({ "command": cmd })
+    let (
+        ticket_kind,
+        title,
+        summary,
+        operation,
+        native_options,
+        permission_suggestions,
+        raw_tool_input,
+        interactive_question_key,
+        interactive_answer,
+        ticket_reason,
+    ) = if let Some(ov) = interactive_override {
+        ov
     } else {
-        json!({ "tool": tool_name })
+        let mut op_map = serde_json::Map::new();
+        op_map.insert("tool".into(), Value::String(tool_name.chars().take(160).collect()));
+        if let Some(ref cmd) = command_str {
+            op_map.insert("command".into(), Value::String(cmd.clone()));
+        }
+        if let Some(ref dir) = cwd {
+            op_map.insert("cwd".into(), Value::String(dir.clone()));
+        }
+        let args_obj = if tool_input.is_object() && !tool_input.as_object().unwrap().is_empty() {
+            tool_input
+        } else if let Some(ref cmd) = command_str {
+            json!({ "command": cmd })
+        } else {
+            json!({ "tool": tool_name })
+        };
+        op_map.insert("arguments".into(), args_obj);
+        let operation = Value::Object(op_map);
+        let title = if command_str.is_some() {
+            "Run command".to_string()
+        } else {
+            format!("Use {tool_name}")
+        };
+        let summary = if let Some(desc) = operation
+            .get("arguments")
+            .and_then(|a| a.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ref cmd) = command_str {
+                format!("{desc} — {cmd}").chars().take(800).collect()
+            } else {
+                desc.chars().take(800).collect()
+            }
+        } else if let Some(ref cmd) = command_str {
+            cmd.chars().take(800).collect()
+        } else {
+            format!("Permission to run {tool_name}")
+        };
+        let (opts, suggs) = build_permission_native_options(
+            &norm_rt,
+            event,
+            payload.get("permission_suggestions"),
+        );
+        (
+            "permission".into(),
+            title,
+            summary,
+            operation,
+            opts,
+            suggs,
+            None,
+            None,
+            false,
+            None,
+        )
     };
-    op_map.insert("arguments".into(), args_obj);
-    let operation = Value::Object(op_map);
 
     if value_has_control_chars(&operation, 0) {
         return (200, json!({ "decision": "passthrough" }));
@@ -2435,38 +3087,16 @@ pub fn handle_permission_hook_with_probe(
     }
     let operation_digest = compute_operation_digest(&operation);
 
-    let title = if command_str.is_some() {
-        "Run command".to_string()
-    } else {
-        format!("Use {tool_name}")
-    };
-    let summary = if let Some(desc) = operation
-        .get("arguments")
-        .and_then(|a| a.get("description"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(ref cmd) = command_str {
-            format!("{desc} — {cmd}").chars().take(800).collect()
-        } else {
-            desc.chars().take(800).collect()
-        }
-    } else if let Some(ref cmd) = command_str {
-        cmd.chars().take(800).collect()
-    } else {
-        format!("Permission to run {tool_name}")
-    };
-
     let now = now_ms();
-    let local_id = random_hex_id("lpr");
+    let local_id = random_hex_id(if ticket_kind == "question" { "lqn" } else { "lpr" });
     let native_request_id = random_hex_id("hook");
     let agent_label = runtime_display_label(&norm_rt).to_string();
+    let is_interactive_question = ticket_kind == "question";
 
     let mut ticket = LocalPermissionTicket {
         local_id: local_id.clone(),
         native_request_id: native_request_id.clone(),
-        kind: "permission".into(),
+        kind: ticket_kind.clone(),
         runtime: norm_rt.clone(),
         agent_label,
         event: event.to_string(),
@@ -2477,7 +3107,7 @@ pub fn handle_permission_hook_with_probe(
         title: title.clone(),
         summary: summary.clone(),
         tool_name: tool_name.to_string(),
-        command: command_str.clone(),
+        command: if is_interactive_question { None } else { command_str.clone() },
         operation: operation.clone(),
         operation_digest: operation_digest.clone(),
         cloud_request_id: None,
@@ -2490,8 +3120,15 @@ pub fn handle_permission_hook_with_probe(
         created_at_ms: now,
         expires_at_ms: now + PERMISSION_WAIT_MS,
         decided_at_ms: None,
-        reason: None,
+        reason: ticket_reason.clone(),
         terminal: terminal_ctx,
+        native_options: native_options.clone(),
+        permission_suggestions,
+        raw_tool_input,
+        interactive_question_key,
+        selected_option_id: None,
+        custom_answer_text: None,
+        interactive_answer,
     };
 
     // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!),
@@ -2592,7 +3229,7 @@ pub fn handle_permission_hook_with_probe(
             let mut pub_body = json!({
                 "nativeRequestId": native_request_id,
                 "sessionId": session_id,
-                "kind": "permission",
+                "kind": ticket_kind,
                 "title": title,
                 "summary": summary,
                 "operation": operation,
@@ -2602,12 +3239,18 @@ pub fn handle_permission_hook_with_probe(
             if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
                 obj.insert("project".into(), Value::String(p.clone()));
             }
-            if let Ok(pub_resp) = runtime_request(
+            if let (Some(obj), Some(r)) = (pub_body.as_object_mut(), &ticket_reason) {
+                obj.insert("reason".into(), Value::String(r.clone()));
+            }
+            if !native_options.is_empty() {
+                if let (Some(obj), Ok(nval)) = (pub_body.as_object_mut(), serde_json::to_value(&native_options)) {
+                    obj.insert("nativeOptions".into(), nval);
+                }
+            }
+            if let Ok(pub_resp) = post_runtime_request_with_fallback(
                 &cred.host,
                 &rtc.secret,
-                "POST",
-                "/api/execution-runtime/requests",
-                Some(&pub_body),
+                &pub_body,
                 2_500,
             ) {
                 if pub_resp.status == 200 || pub_resp.status == 201 {
@@ -2675,14 +3318,9 @@ pub fn handle_permission_hook_with_probe(
                 if cur.status == "decided" {
                     let choice = cur.decision.clone().unwrap_or_else(|| "deny".into());
                     let steer = cur.steering_note.clone();
+                    let resp_payload = build_hook_decision_payload(cur, &choice, steer.as_deref());
                     cur.status = "returned".into();
-                    return (
-                        200,
-                        json!({
-                            "decision": choice,
-                            "steeringNote": steer,
-                        }),
-                    );
+                    return (200, resp_payload);
                 }
                 if matches!(cur.status.as_str(), "answered_elsewhere" | "cancelled") {
                     guard.remove(&local_id);
@@ -2765,11 +3403,22 @@ pub fn handle_permission_hook_with_probe(
                                 .get("rememberRule")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                            let dec_option_id = dec
+                                .get("optionId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
 
                             if dec_digest == operation_digest
                                 && dec_sess == session_id
                                 && matches!(choice, "approve" | "deny")
                             {
+                                let mut resp_payload = json!({
+                                    "decision": choice,
+                                    "steeringNote": steer,
+                                });
+                                let mut is_interactive_q = false;
                                 if let Ok(mut guard) = state.pending_permissions.lock() {
                                     if let Some(cur) = guard.get_mut(&local_id) {
                                         cur.status = "returned".into();
@@ -2777,9 +3426,15 @@ pub fn handle_permission_hook_with_probe(
                                         cur.steering_note = steer.clone();
                                         cur.remember_rule = remember;
                                         cur.cloud_decision_id = dec_id.clone();
+                                        cur.selected_option_id = dec_option_id.clone();
+                                        if cur.interactive_answer && dec_option_id.as_deref() == Some("custom") {
+                                            cur.custom_answer_text = steer.clone();
+                                        }
+                                        is_interactive_q = cur.interactive_answer;
+                                        resp_payload = build_hook_decision_payload(cur, choice, steer.as_deref());
                                     }
                                 }
-                                if choice == "approve" {
+                                if choice == "approve" && !is_interactive_q {
                                     if let Some(ref note) = steer {
                                         enqueue_steer_note(
                                             state,
@@ -2791,7 +3446,7 @@ pub fn handle_permission_hook_with_probe(
                                             remember,
                                         );
                                     }
-                                } else if remember {
+                                } else if remember && choice == "deny" {
                                     if let Some(ref note) = steer {
                                         save_steering_rule_to_memory(
                                             state,
@@ -2837,13 +3492,7 @@ pub fn handle_permission_hook_with_probe(
                                         }
                                     });
                                 }
-                                return (
-                                    200,
-                                    json!({
-                                        "decision": choice,
-                                        "steeringNote": steer,
-                                    }),
-                                );
+                                return (200, resp_payload);
                             }
                         }
                         let st = poll_res
@@ -2865,30 +3514,40 @@ pub fn handle_permission_hook_with_probe(
         thread::sleep(Duration::from_millis(LOCAL_POLL_INTERVAL_MS));
     }
 
-    // Response window ended without a remote or menu-bar verdict -> fail open to native prompt,
-    // while retaining the ticket as `response_window_ended` so any subsequent terminal resolution
-    // (`PostToolUse`, `PostToolUseFailure`, `Stop`, `UserPromptSubmit`, or MCP call) updates Engram!
+    // Response window ended without a remote or menu-bar verdict -> fail open to native prompt.
+    // For interactive questions/plan reviews, degrade to a non-interactive pending question alert
+    // so it stays visible until the terminal settles it.
     if let Ok(mut guard) = state.pending_permissions.lock() {
         if let Some(cur) = guard.get_mut(&local_id) {
-            cur.status = "response_window_ended".into();
+            if is_interactive_question {
+                cur.interactive_answer = false;
+                for opt in &mut cur.native_options {
+                    opt.interactive = false;
+                }
+                cur.expires_at_ms = now_ms() + QUESTION_TTL_MS;
+            } else {
+                cur.status = "response_window_ended".into();
+            }
         }
     }
-    if let Some((host, rtc)) = cloud_rt {
-        let enc_native = encode_uri_component(&native_request_id);
-        thread::spawn(move || {
-            let _ = runtime_request(
-                &host,
-                &rtc.secret,
-                "POST",
-                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
-                Some(&json!({
-                    "sessionId": session_id,
-                    "operationDigest": operation_digest,
-                    "status": "response_window_ended",
-                })),
-                1_500,
-            );
-        });
+    if !is_interactive_question {
+        if let Some((host, rtc)) = cloud_rt {
+            let enc_native = encode_uri_component(&native_request_id);
+            thread::spawn(move || {
+                let _ = runtime_request(
+                    &host,
+                    &rtc.secret,
+                    "POST",
+                    &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                    Some(&json!({
+                        "sessionId": session_id,
+                        "operationDigest": operation_digest,
+                        "status": "response_window_ended",
+                    })),
+                    1_500,
+                );
+            });
+        }
     }
 
     (200, json!({ "decision": "passthrough" }))
@@ -3011,6 +3670,8 @@ mod tests {
             Some(&ticket_digest),
             Some("Run cargo test before pushing"),
             true,
+            None,
+            None,
         );
         assert_eq!(rcode, 200);
         assert_eq!(rbody.get("resolvedLocally").and_then(Value::as_bool), Some(true));
@@ -3194,6 +3855,13 @@ mod tests {
             decided_at_ms: None,
             reason: None,
             terminal: None,
+            native_options: Vec::new(),
+            permission_suggestions: Vec::new(),
+            raw_tool_input: None,
+            interactive_question_key: None,
+            selected_option_id: None,
+            custom_answer_text: None,
+            interactive_answer: false,
         };
 
         // 1. Post-window ticket transitions to answered_elsewhere when user resolves in terminal (`PostToolUse` / `PostToolUseFailure` / `Stop`).
@@ -3317,7 +3985,7 @@ mod tests {
             &state,
             &serde_json::to_vec(&json!({
                 "runtime": "claude-code",
-                "event": "PermissionRequest",
+                "event": "PreToolUse",
                 "session_id": "sess_q_1",
                 "tool_name": "AskUserQuestion",
                 "tool_input": {
@@ -3521,6 +4189,155 @@ mod tests {
 
         on_lifecycle_hook_settle_permissions(&state, "antigravity", Some("conv_agy_1"), "PreInvocation");
         assert!(list_local_pending_approvals_json(&state).0.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_resolves_and_filters_exact_claude_native_options() {
+        let sugg = json!([
+            {
+                "type": "addRules",
+                "behavior": "allow",
+                "destination": "localSettings",
+                "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }]
+            },
+            {
+                "type": "setMode",
+                "mode": "acceptEdits",
+                "destination": "session"
+            },
+            {
+                "type": "addRules",
+                "behavior": "allow",
+                "destination": "localSettings",
+                "rules": [{ "toolName": "Bash", "ruleContent": "export API_KEY=sk-1234567890abcdef1234567890abcdef" }]
+            }
+        ]);
+        let (opts, kept) = build_permission_native_options("claude-code", "PermissionRequest", Some(&sugg));
+        assert_eq!(opts.len(), 4); // Allow, Always allow Bash(npm test), Allow all edits, Deny (secret dropped)
+        assert_eq!(opts[0].id, "approve");
+        assert_eq!(opts[0].label, "Allow");
+        assert_eq!(opts[1].id, "suggestion:0");
+        assert_eq!(opts[1].label, "Always allow Bash(npm test)");
+        assert_eq!(opts[1].description.as_deref(), Some("In this project"));
+        assert_eq!(opts[2].id, "suggestion:1");
+        assert_eq!(opts[2].label, "Allow all edits");
+        assert_eq!(opts[2].description.as_deref(), Some("For this session"));
+        assert_eq!(opts[3].id, "deny");
+        assert_eq!(kept.len(), 2);
+
+        // Codex must never fabricate extra options even if suggestions are passed.
+        let (codex_opts, codex_kept) = build_permission_native_options("codex", "PermissionRequest", Some(&sugg));
+        assert_eq!(codex_opts.len(), 2);
+        assert!(codex_kept.is_empty());
+
+        // End-to-end suggestion:0 resolution returns exact updatedPermissions JSON.
+        let tmp = std::env::temp_dir().join(format!("engramd-native-opts-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [11u8; 32]).unwrap();
+        let creds = CredentialStore::new_isolated_for_test(tmp.clone());
+        let state = Arc::new(HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+        });
+
+        let waiter = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            handle_permission_hook(
+                &waiter,
+                &serde_json::to_vec(&json!({
+                    "runtime": "claude-code",
+                    "event": "PermissionRequest",
+                    "session_id": "sess_cc_opts",
+                    "cwd": "/tmp/engram",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "npm test" },
+                    "permission_suggestions": sugg,
+                }))
+                .unwrap(),
+                "Test Mac",
+            )
+        });
+        let mut tid = String::new();
+        for _ in 0..40 {
+            let (items, _) = list_local_pending_approvals_json(&state);
+            if let Some(first) = items.first() {
+                tid = first["id"].as_str().unwrap().to_string();
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!tid.is_empty());
+
+        // Out-of-range suggestion index rejected with 400.
+        let (bad_code, _) = resolve_local_or_cloud_permission(&state, &tid, "approve", None, None, false, Some("suggestion:9"), None);
+        assert_eq!(bad_code, 400);
+
+        let (ok_code, _) = resolve_local_or_cloud_permission(&state, &tid, "approve", None, None, false, Some("suggestion:0"), None);
+        assert_eq!(ok_code, 200);
+        let (hcode, hresp) = handle.join().unwrap();
+        assert_eq!(hcode, 200);
+        assert_eq!(hresp["decision"].as_str(), Some("approve"));
+        assert_eq!(hresp["updatedPermissions"][0]["rules"][0]["ruleContent"].as_str(), Some("npm test"));
+
+        // Interactive AskUserQuestion on Claude PermissionRequest resolves updatedInput.answers.
+        let waiter_q = Arc::clone(&state);
+        let handle_q = thread::spawn(move || {
+            handle_permission_hook(
+                &waiter_q,
+                &serde_json::to_vec(&json!({
+                    "runtime": "claude-code",
+                    "event": "PermissionRequest",
+                    "session_id": "sess_cc_ask",
+                    "cwd": "/tmp/engram",
+                    "tool_name": "AskUserQuestion",
+                    "tool_input": {
+                        "questions": [{
+                            "header": "Mode",
+                            "question": "Which deploy mode?",
+                            "options": [
+                                { "label": "Canary", "description": "Roll out to 10% first" },
+                                { "label": "Full", "description": "Roll out to 100%" }
+                            ],
+                            "multiSelect": false
+                        }]
+                    }
+                }))
+                .unwrap(),
+                "Test Mac",
+            )
+        });
+        let mut qid = String::new();
+        for _ in 0..40 {
+            let (items, _) = list_local_pending_approvals_json(&state);
+            if let Some(first) = items.first() {
+                qid = first["id"].as_str().unwrap().to_string();
+                assert_eq!(first["nativeOptions"][0]["interactive"].as_bool(), Some(true));
+                assert_eq!(first["nativeOptions"][0]["description"].as_str(), Some("Roll out to 10% first"));
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!qid.is_empty());
+        let (qcode, _) = resolve_local_or_cloud_permission(&state, &qid, "approve", None, None, false, Some("answer:1"), None);
+        assert_eq!(qcode, 200);
+        let (qhcode, qhresp) = handle_q.join().unwrap();
+        assert_eq!(qhcode, 200);
+        assert_eq!(qhresp["updatedInput"]["answers"]["Which deploy mode?"].as_str(), Some("Full"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
