@@ -30,6 +30,7 @@ RUNTIME_SECRETS = {
     "RESEND_API_KEY": "resend-api-key",
     "ENGRAM_OAUTH_PRIVATE_KEY": "engram-oauth-private-key",
     "JEV_API_KEY": "engram-jev-api-key",
+    "EDITH_RELAY_SECRET": "edith-relay-secret",
 }
 PROVISIONER_SECRETS = {key: RUNTIME_SECRETS[key] for key in ("ENGRAM_DB_URL_TEMPLATE", "ENGRAM_TENANT_CREDENTIAL_KEY")}
 PROVISIONER_SECRETS["ENGRAM_PROVISIONER_DB_URL_TEMPLATE"] = "engram-provisioner-db-url-template"
@@ -97,6 +98,8 @@ def runtime_environment(args):
     values = {"ENGRAM_DEPLOYMENT_MODE": "hosted", "ENGRAM_SIGNUP_MODE": "open", "ENGRAM_ONBOARDING_EMAILS": "1", "ENGRAM_MAIL_FROM": "Edith <edith@updates.ani.computer>", "ENGRAM_GATEWAY_DB_MAX_CONNS": "8", "ENGRAM_TENANT_DB_MAX_CONNS": "2", "ENGRAM_MAX_TENANT_DB_POOLS": "4", "ENGRAM_TENANT_DB_POOL_IDLE_MS": "60000", "ENGRAM_DATABASE_AUTHORITY": "runtime", "ENGRAM_WORKER_ISOLATION": "cloudrun", "GBRAIN_HOMES_DIR": "/tmp/gbrain-homes", "ENGRAM_CLOUDSQL_INSTANCE": f"{args.project}:{args.region}:engram-pg", "ENGRAM_WORKER_CONNECTOR_SERVICE_ACCOUNT": f"engram-db-connector@{args.project}.iam.gserviceaccount.com", "ENGRAM_PROVISION_JOB": f"projects/{args.project}/locations/{args.region}/jobs/engram-provision", "ENGRAM_PUBLIC_URL": args.public_url, "ENGRAM_OAUTH_AUDIENCE": args.public_url + "/mcp", "ENGRAM_DEV_LOGIN_LINKS": "0", "ENGRAM_INSECURE_COOKIE": "0", "REFLEX_MODEL": "jev-latest", "ENGRAM_JEV_BILLING_ENABLED": "1" if getattr(args, "jev_enable_customer_billing", False) else "0"}
     if getattr(args, "jev_markup_bps", None) is not None:
         values["ENGRAM_JEV_MARKUP_BPS"] = args.jev_markup_bps
+    if getattr(args, "edith_relay_ws_origin", ""):
+        values["EDITH_RELAY_WS_ORIGIN"] = args.edith_relay_ws_origin
     return values
 
 
@@ -365,6 +368,7 @@ def main():
     parser.add_argument("--jev-operator-budget-usd", default="1")
     parser.add_argument("--jev-enable-customer-billing", action="store_true")
     parser.add_argument("--jev-markup-bps", type=int)
+    parser.add_argument("--edith-relay-ws-origin", default="")
     token_source = parser.add_mutually_exclusive_group()
     token_source.add_argument("--smoke-token-secret", default="")
     token_source.add_argument("--smoke-token-stdin", action="store_true")
@@ -385,6 +389,8 @@ def main():
         raise RuntimeError("Jev markup must be between 0 and 10000 basis points")
     if args.jev_enable_customer_billing and args.jev_markup_bps is None:
         raise RuntimeError("Customer Jev billing requires an explicitly approved markup; zero means provider price")
+    if args.edith_relay_ws_origin and not re.fullmatch(r"wss://[a-zA-Z0-9.-]+(?::\d+)?", args.edith_relay_ws_origin):
+        raise RuntimeError("Use a canonical WSS origin for the relay")
     if args.command == "plan":
         print(json.dumps({"service": args.service, "image": args.image, "runtimeSecrets": sorted(RUNTIME_SECRETS.values()), "provisionerOnlySecret": "engram-provisioner-db-url-template", "mailPreparation": "deploy/mail-series.py prepare using this image before staging; delivery stays disabled", "jevCustomerBilling": args.jev_enable_customer_billing, "jevMarkupBps": args.jev_markup_bps, "jevOwnerBootstrapRequested": bool(args.jev_owner_email), "activation": "separate explicit command after private smoke; enable prepared mail worker after traffic activation", "maxInstances": 1, "minInstances": 0, "cpuAlwaysAllocated": True}))
         return

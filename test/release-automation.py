@@ -334,5 +334,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(json.loads(state_file.read_text())["jevBillingWorkerEnabled"])
 
 
+    def test_edith_relay_secret_is_runtime_only_and_ws_origin_is_validated(self):
+        self.assertEqual(release.RUNTIME_SECRETS["EDITH_RELAY_SECRET"], "edith-relay-secret")
+        self.assertNotIn("EDITH_RELAY_SECRET", release.PROVISIONER_SECRETS)
+        body = release.service_body(self.service, self.args, "engram-candidate")
+        env = {entry["name"]: entry for entry in body["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["EDITH_RELAY_SECRET"]["valueFrom"]["secretKeyRef"]["name"], "edith-relay-secret")
+        self.assertNotIn("EDITH_RELAY_WS_ORIGIN", env)
+        self.args.edith_relay_ws_origin = "wss://edith-relay.example.run.app"
+        self.assertEqual(release.runtime_environment(self.args)["EDITH_RELAY_WS_ORIGIN"], "wss://edith-relay.example.run.app")
+        base = ["release.py", "plan", "--project", "ani-hq", "--image", self.args.image]
+        with patch("sys.argv", [*base, "--edith-relay-ws-origin", "wss://edith-relay.example.run.app"]), contextlib.redirect_stdout(io.StringIO()):
+            release.main()
+        for bad in ("ws://edith-relay.example.run.app", "wss://edith-relay.example.run.app/ws", "wss://edith-relay.example.run.app bad", "https://edith-relay.example.run.app"):
+            with patch("sys.argv", [*base, "--edith-relay-ws-origin", bad]), self.assertRaisesRegex(RuntimeError, "canonical WSS origin"):
+                release.main()
+
+
 if __name__ == "__main__":
     unittest.main()

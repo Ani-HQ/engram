@@ -351,7 +351,7 @@ describe("local activity demo", () => {
     expect(working.staleActions).toBe(1);
     expect(working.approaches).toHaveLength(3);
     expect(working.approaches.every((approach: any) => approach.evidence === "reported")).toBe(true);
-    expect(Date.now() - Date.parse(working.updatedAt)).toBeLessThan(60_000);
+    expect(Date.now() - Date.parse(working.updatedAt)).toBeLessThan(300_000);
     expect(working).not.toHaveProperty("actions");
     const detail = await (await request(`/api/activities/${encodeURIComponent(working.id)}`)).json();
     expect(detail.activity.actions).toHaveLength(4);

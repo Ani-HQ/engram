@@ -89,7 +89,7 @@ test("homepage tabs, marquee and demo stay accessible", () => {
 test("the homepage keeps every agent logo as a plain list item", () => {
   const html = read("home.html");
   const items = [...html.matchAll(/<li data-agent-product="([^"]+)"><img class="ds-product-logo"[^>]*alt=""[^>]*><span>([^<]+)<\/span><\/li>/g)];
-  expect(items.length).toBe(22);
+  expect(items.length).toBe(23);
 });
 
 test("public pages share a standardized header nav and footer", () => {

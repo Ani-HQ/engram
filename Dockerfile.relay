@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.88-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /src
 
 # Copy only workspace metadata and crates required to build edith-relay.
@@ -27,8 +27,8 @@ WORKDIR /home/edith
 COPY --from=builder /src/target/release/edith-relay /usr/local/bin/edith-relay
 
 # Public WebSocket relay listener (8787) and private admin/health listener (8788).
-ENV EDITH_RELAY_LISTEN=0.0.0.0:8787 \
-    EDITH_RELAY_HEALTH_LISTEN=127.0.0.1:8788
+ENV EDITH_RELAY_BIND=0.0.0.0:8787 \
+    EDITH_RELAY_HEALTH_BIND=127.0.0.1:8788
 EXPOSE 8787 8788
 
 ENTRYPOINT ["/usr/local/bin/edith-relay"]
