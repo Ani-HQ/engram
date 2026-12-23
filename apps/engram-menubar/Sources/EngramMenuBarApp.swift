@@ -1162,6 +1162,13 @@ enum HostPreset: String {
     }
 }
 
+func approvalDeliveryFailure(status: Int, error: Error?) -> String? {
+    if error != nil || status == 0 {
+        return "Decision unconfirmed. Check the request before retrying."
+    }
+    return (200..<300).contains(status) ? nil : "Could not apply decision (HTTP \(status))"
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     @Published var overview: AdminOverview?
@@ -1205,6 +1212,7 @@ final class DaemonController: ObservableObject {
     private var pollTimer: Timer?
     private var remotePollTimer: Timer?
     private var tickCount: Int = 0
+    private var approvalFailure: (id: String, message: String)?
     private var isRefreshingOverview: Bool = false
     private var consecutiveOverviewFailures: Int = 0
     private var bootGeneration: Int = 0
@@ -1571,7 +1579,12 @@ final class DaemonController: ObservableObject {
                             }
                         }
                     }
-                    if decoded.cloudSyncing {
+                    if let failure = self.approvalFailure, !currentIds.contains(failure.id) {
+                        self.approvalFailure = nil
+                    }
+                    if let failure = self.approvalFailure {
+                        self.lastMessage = failure.message
+                    } else if decoded.cloudSyncing {
                         let wsName = decoded.workspace?.name ?? "Edith"
                         self.lastMessage = "\(wsName) · Syncing…"
                     } else if decoded.daemon.companionLinked {
@@ -1789,20 +1802,26 @@ final class DaemonController: ObservableObject {
                 payload["rememberRule"] = true
             }
         }
-        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] code, _, _ in
+        let successMessage = openedAgent ? nil : (steer.isEmpty ? "Decision saved" : "Decision + steering sent")
+        sendApprovalDecision(id: item.id, body: payload, successMessage: successMessage, draft: answerText)
+    }
+
+    private func sendApprovalDecision(id: String, body: [String: Any], successMessage: String?, draft: String?) {
+        if let draft, !draft.isEmpty { approvalSteerNotes[id] = draft }
+        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, error in
             Task { @MainActor in
                 guard let self else { return }
-                self.busyApprovalId = nil
-                if code < 300 {
-                    self.approvalSteerNotes.removeValue(forKey: item.id)
-                    self.approvalSaveRules.remove(item.id)
-                    self.expandedSteerApprovalIds.remove(item.id)
-                    if !openedAgent {
-                        self.lastMessage = !steer.isEmpty ? "Decision + steering sent" : "Decision saved"
-                    }
+                if self.busyApprovalId == id { self.busyApprovalId = nil }
+                if let failure = approvalDeliveryFailure(status: code, error: error) {
+                    self.dismissedApprovalIds.remove(id)
+                    self.approvalFailure = (id, failure)
+                    self.lastMessage = failure
                 } else {
-                    self.dismissedApprovalIds.remove(item.id)
-                    self.lastMessage = "Could not apply decision"
+                    if self.approvalFailure?.id == id { self.approvalFailure = nil }
+                    self.approvalSteerNotes.removeValue(forKey: id)
+                    self.approvalSaveRules.remove(id)
+                    self.expandedSteerApprovalIds.remove(id)
+                    if let successMessage { self.lastMessage = successMessage }
                 }
                 self.refreshOverview()
             }
@@ -2099,15 +2118,9 @@ final class DaemonController: ObservableObject {
             if let note = steeringNote, !note.isEmpty {
                 body["steeringNote"] = note
             }
-            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if code < 300 {
-                        self.lastMessage = steeringNote != nil ? "Steering sent" : "Decision saved"
-                    }
-                    self.refreshOverview()
-                }
-            }
+            sendApprovalDecision(id: "\(payload.kind):\(payload.rawId)", body: body,
+                                 successMessage: steeringNote == nil ? "Decision saved" : "Steering sent",
+                                 draft: steeringNote)
         }
         if Self.isRunningInsideAppBundle {
             let center = UNUserNotificationCenter.current()
@@ -2150,11 +2163,8 @@ final class DaemonController: ObservableObject {
                 "decision": "dismiss",
                 "openedAgent": true,
             ]
-            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: resolvePayload) { [weak self] _, _, _ in
-                Task { @MainActor in
-                    self?.refreshOverview()
-                }
-            }
+            sendApprovalDecision(id: "\(payload.kind):\(payload.rawId)", body: resolvePayload,
+                                 successMessage: nil, draft: nil)
         }
         focusAgent(
             harness: payload.harness,
