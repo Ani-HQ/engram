@@ -457,4 +457,122 @@ describe("app assets and offline preview", () => {
     expect((await demo("devices/" + deviceId, "DELETE")).status).toBe(200);
     expect((await demo("relay-token", "POST", { deviceId, routingId })).status).toBe(404);
   });
+
+  test("1-step QR claim + host approve + exchange issues a session once and never before confirmation", async () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE orgs (id PRIMARY KEY, name, slug, kind, brain_db, data_db, home_dir, policies, provisioning_status, provisioning_error_code, created_at DEFAULT CURRENT_TIMESTAMP);
+        INSERT INTO orgs (id, name, slug, kind, brain_db, data_db, home_dir, policies, provisioning_status) VALUES
+          (7, 'Personal', 'me-ada', 'personal', 'brain_org_7', 'brain_org_7', 'org-7', '{}', 'ready');
+        CREATE TABLE org_members (id PRIMARY KEY, org_id, email, role);
+        INSERT INTO org_members (id, org_id, email, role) VALUES (1, 7, 'ada@example.test', 'owner');
+        CREATE TABLE remote_pairing_sessions (
+          id PRIMARY KEY, org_id, host_id, pairing_code_hash UNIQUE, host_ed25519_pub_hex, host_x25519_pub_hex,
+          relay_url, lan_url, created_by_email, expires_at, redeemed_at, redeemed_device_id,
+          claim_secret_hash, host_approved_at, session_exchanged_at, created_at DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE remote_paired_devices (
+          id PRIMARY KEY, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex,
+          host_id, caps_mask, routing_id_hash, host_bound_email, created_at DEFAULT CURRENT_TIMESTAMP, revoked_at, last_seen_at
+        );
+      `);
+      const query = (strings: TemplateStringsArray, ...values: (string | number | null)[]) => {
+        const sqlText = strings.join("?")
+          .replace(" FOR UPDATE", "")
+          .replace(" FOR SHARE", "")
+          .replace("now() + interval '5 minutes'", "datetime('now', '+5 minutes')")
+          .replaceAll("clock_timestamp()", "CURRENT_TIMESTAMP")
+          .replaceAll("now()", "CURRENT_TIMESTAMP");
+        return db.query(sqlText).all(...values);
+      };
+      const sql = Object.assign(query, {
+        async begin(fn: (tx: typeof query) => Promise<unknown>) {
+          db.exec("BEGIN");
+          try {
+            const out = await fn(query);
+            db.exec("COMMIT");
+            return out;
+          } catch (err) {
+            db.exec("ROLLBACK");
+            throw err;
+          }
+        },
+      }) as unknown as postgres.Sql;
+
+      const owner = normalizeToken({ name: "Ada", orgId: 7, kind: "session", email: "ada@example.test", role: "owner", canWrite: true });
+      const stranger = normalizeToken({ name: "Bob", orgId: 7, kind: "session", email: "bob@example.test", role: "member", canWrite: true });
+
+      const offeredRes = await handleRemoteDevicesApi(request("/api/remote/pairing/offer", "POST", host), { db: sql, authenticate: async () => owner });
+      expect(offeredRes.status).toBe(201);
+      const offered = await offeredRes.json();
+
+      // Missing CSRF header rejected on public claim.
+      const noCsrf = await handleRemoteDevicesApi(new Request("https://edith.example.test/api/remote/pairing/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...controller, pairingCode: offered.pairingCode }),
+      }), { db: sql });
+      expect(noCsrf.status).toBe(403);
+
+      // Valid claim returns claimSecret + device, with NO session cookie.
+      const claimRes = await handleRemoteDevicesApi(request("/api/remote/pairing/claim", "POST", {
+        ...controller, pairingCode: offered.pairingCode,
+      }), { db: sql });
+      expect(claimRes.status).toBe(201);
+      expect(claimRes.headers.get("Set-Cookie")).toBeNull();
+      const claimed = await claimRes.json();
+      expect(claimed.offerId).toBe(offered.id);
+      expect(typeof claimed.claimSecret).toBe("string");
+
+      // Wrong claimSecret rejected.
+      const badSecret = await handleRemoteDevicesApi(request("/api/remote/pairing/exchange", "POST", {
+        offerId: claimed.offerId, claimSecret: "wrong-secret",
+      }), { db: sql, createSession: async () => "ens_" + "x".repeat(32) });
+      expect(badSecret.status).toBe(401);
+
+      // Before host approval: 202 awaiting_confirmation, NO cookie.
+      const waitingRes = await handleRemoteDevicesApi(request("/api/remote/pairing/exchange", "POST", {
+        offerId: claimed.offerId, claimSecret: claimed.claimSecret,
+      }), { db: sql, createSession: async () => "ens_" + "x".repeat(32) });
+      expect(waitingRes.status).toBe(202);
+      expect(waitingRes.headers.get("Set-Cookie")).toBeNull();
+      expect((await waitingRes.json()).status).toBe("awaiting_confirmation");
+
+      // Non-owner cannot approve the offer.
+      const deniedApprove = await handleRemoteDevicesApi(request(`/api/remote/pairing/offer/${offered.id}/approve`, "POST", {}), {
+        db: sql, authenticate: async () => stranger,
+      });
+      expect(deniedApprove.status).toBe(409);
+
+      // Offer owner approves on the Mac.
+      const approveRes = await handleRemoteDevicesApi(request(`/api/remote/pairing/offer/${offered.id}/approve`, "POST", {}), {
+        db: sql, authenticate: async () => owner,
+      });
+      expect(approveRes.status).toBe(200);
+      expect((await approveRes.json()).ok).toBe(true);
+
+      // Exchange succeeds once with session cookie.
+      const minted = "ens_" + "a".repeat(32);
+      const exchangeRes = await handleRemoteDevicesApi(request("/api/remote/pairing/exchange", "POST", {
+        offerId: claimed.offerId, claimSecret: claimed.claimSecret,
+      }), { db: sql, createSession: async () => minted });
+      expect(exchangeRes.status).toBe(200);
+      expect(exchangeRes.headers.get("Set-Cookie")).toContain(`engram_session=${minted}`);
+      expect(await exchangeRes.json()).toMatchObject({
+        status: "confirmed",
+        email: "ada@example.test",
+        role: "owner",
+        org: { id: 7, name: "Personal" },
+      });
+
+      // Replay rejected.
+      const replayRes = await handleRemoteDevicesApi(request("/api/remote/pairing/exchange", "POST", {
+        offerId: claimed.offerId, claimSecret: claimed.claimSecret,
+      }), { db: sql, createSession: async () => "ens_" + "b".repeat(32) });
+      expect(replayRes.status).toBe(409);
+    } finally {
+      db.close();
+    }
+  });
 });

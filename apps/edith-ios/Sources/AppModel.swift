@@ -93,6 +93,24 @@ final class AppModel: ObservableObject {
         try activate(gateway)
     }
 
+    func claimPairing(_ code: String) async throws -> PendingPairingClaim {
+        guard let gateway else { throw GatewayError.signInRequired }
+        return try await gateway.claimPairing(code: code)
+    }
+
+    func completePairingExchange(_ claim: PendingPairingClaim) async throws -> Bool {
+        guard let gateway else { throw GatewayError.signInRequired }
+        let confirmed = try await gateway.exchangePairingSession(claim)
+        guard confirmed else { return false }
+        guard self.gateway === gateway else { throw CancellationError() }
+        try activate(gateway)
+        if activeHost?.id != claim.binding.id, hosts.contains(claim.binding) {
+            select(claim.binding)
+        }
+        await syncAPNsRegistration()
+        return true
+    }
+
     func pair(_ code: String) async throws {
         guard let gateway else { throw GatewayError.signInRequired }
         let host = try await gateway.pair(code: code)

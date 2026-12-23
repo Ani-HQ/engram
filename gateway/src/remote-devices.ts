@@ -1,9 +1,10 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type postgres from "postgres";
-import { authenticateRequest } from "./auth";
+import { authenticateRequest, createSession } from "./auth";
+import { serializeSessionCookie } from "./cookies";
 import { sql } from "./db";
 import { sha256 } from "./hash";
-import { getOrg } from "./orgs";
+import { ensurePersonalOrg, getOrg, memberInOrg } from "./orgs";
 import { canDelete, canWrite, isHuman, type TokenRecord } from "./policies";
 import { authenticateCookie, hasConsoleHeader } from "./web";
 
@@ -17,6 +18,8 @@ const METHODS = new Map([
   ["/api/remote/revocations", "GET"],
   ["/api/remote/pairing/offer", "POST"],
   ["/api/remote/pairing/complete", "POST"],
+  ["/api/remote/pairing/claim", "POST"],
+  ["/api/remote/pairing/exchange", "POST"],
   ["/api/remote/relay-token", "POST"],
   ["/api/remote/wakeup", "POST"],
 ]);
@@ -155,10 +158,7 @@ async function offerPairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
   }, 201);
 }
 
-async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
-  if (!isHuman(actor)) throw new RemoteError("Human session required to pair a controller device", 403);
-  const email = actor.email;
-  if (!email) throw new RemoteError("Account email required to pair a controller device", 403);
+function parseControllerRegistration(body: Body) {
   const hash = sha256(field(body.pairingCode, "pairingCode", 128));
   const label = field(body.label, "label", 160);
   const kind = field(body.kind ?? "browser", "kind", 40);
@@ -171,6 +171,148 @@ async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body)
   if (!keyPattern.test(verifyKey)) throw new RemoteError("Invalid verifyKeyHex");
   const x25519 = hex32(body.x25519PubHex, "x25519PubHex");
   const routingIdHash = body.routingId !== undefined ? sha256(hex32(body.routingId, "routingId")) : null;
+  return { hash, label, kind, displayProfile, sigAlg, verifyKey, x25519, routingIdHash };
+}
+
+async function claimPairing(db: postgres.Sql, body: Body) {
+  const reg = parseControllerRegistration(body);
+  const id = randomBytes(16).toString("hex");
+  const claimSecret = randomBytes(32).toString("base64url");
+  const claimSecretHash = sha256(claimSecret);
+
+  const result = await db.begin(async tx => {
+    const [offer] = await tx`SELECT * FROM remote_pairing_sessions
+      WHERE pairing_code_hash = ${reg.hash} AND redeemed_at IS NULL AND expires_at > now()
+      ORDER BY created_at DESC LIMIT 1 FOR UPDATE`;
+    if (!offer || !offer.created_by_email) {
+      throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
+    }
+    const orgId = Number(offer.org_id);
+    const ownerEmail = String(offer.created_by_email);
+    const org = await getOrg(orgId, tx as unknown as postgres.Sql);
+    if (!org || org.provisioningStatus !== "ready") {
+      throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
+    }
+    const member = await memberInOrg(orgId, ownerEmail, tx as unknown as postgres.Sql);
+    if (!member) {
+      throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
+    }
+    const [activeCount] = await tx`SELECT count(*) AS count FROM remote_paired_devices
+      WHERE org_id = ${orgId} AND revoked_at IS NULL`;
+    if (Number(activeCount?.count ?? 0) >= MAX_ACTIVE_DEVICES_PER_ORG) {
+      throw new RemoteError("Paired device limit reached for this workspace", 429);
+    }
+    const [device] = await tx`INSERT INTO remote_paired_devices (
+        id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask, routing_id_hash, host_bound_email
+      ) VALUES (
+        ${id}, ${orgId}, ${ownerEmail}, ${reg.label}, ${reg.kind}, ${reg.displayProfile}, ${reg.sigAlg}, ${reg.verifyKey}, ${reg.x25519}, ${offer.host_id}, ${DEFAULT_CAPS}, ${reg.routingIdHash}, ${ownerEmail}
+      ) RETURNING *`;
+    const [claimed] = await tx`UPDATE remote_pairing_sessions
+      SET redeemed_at = clock_timestamp(), redeemed_device_id = ${id}, claim_secret_hash = ${claimSecretHash}
+      WHERE id = ${offer.id} AND redeemed_at IS NULL RETURNING id`;
+    if (!claimed) throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
+    return {
+      offerId: String(offer.id),
+      claimSecret,
+      device: displayDevice(device),
+      hostEd25519PubHex: offer.host_ed25519_pub_hex,
+      hostX25519PubHex: offer.host_x25519_pub_hex,
+      relayUrl: offer.relay_url,
+      lanUrl: offer.lan_url,
+    };
+  });
+  return reply(result, 201);
+}
+
+async function exchangePairingSession(
+  db: postgres.Sql,
+  body: Body,
+  sessionFactory: typeof createSession = createSession,
+) {
+  const offerId = field(body.offerId, "offerId", 64).toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(offerId)) throw new RemoteError("Invalid offerId");
+  const claimSecret = field(body.claimSecret, "claimSecret", 128);
+  const claimHash = sha256(claimSecret);
+
+  const outcome = await db.begin(async tx => {
+    const [offer] = await tx`SELECT * FROM remote_pairing_sessions WHERE id = ${offerId} FOR UPDATE`;
+    if (!offer || !offer.claim_secret_hash || offer.session_exchanged_at) {
+      throw new RemoteError("Pairing session is invalid or already completed", 409);
+    }
+    const expected = Buffer.from(String(offer.claim_secret_hash), "hex");
+    const actual = Buffer.from(claimHash, "hex");
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+      throw new RemoteError("Invalid pairing claim", 401);
+    }
+    if (new Date(offer.expires_at).getTime() <= Date.now()) {
+      await tx`UPDATE remote_pairing_sessions SET claim_secret_hash = NULL WHERE id = ${offer.id}`;
+      throw new RemoteError("Pairing offer expired", 409);
+    }
+    if (!offer.host_approved_at) {
+      return { waiting: true as const };
+    }
+    const [device] = await tx`SELECT id, revoked_at FROM remote_paired_devices
+      WHERE org_id = ${Number(offer.org_id)} AND id = ${offer.redeemed_device_id}`;
+    if (!device || device.revoked_at) {
+      await tx`UPDATE remote_pairing_sessions SET claim_secret_hash = NULL WHERE id = ${offer.id}`;
+      throw new RemoteError("Device was revoked", 409);
+    }
+    const [burned] = await tx`UPDATE remote_pairing_sessions
+      SET session_exchanged_at = clock_timestamp(), claim_secret_hash = NULL
+      WHERE id = ${offer.id} AND session_exchanged_at IS NULL RETURNING id`;
+    if (!burned) {
+      throw new RemoteError("Pairing session is invalid or already completed", 409);
+    }
+    const org = await getOrg(Number(offer.org_id), tx as unknown as postgres.Sql);
+    if (!org || org.provisioningStatus !== "ready") {
+      throw new RemoteError("Workspace unavailable", 503);
+    }
+    const member = await memberInOrg(org.id, String(offer.created_by_email), tx as unknown as postgres.Sql);
+    if (!member) {
+      throw new RemoteError("forbidden", 403);
+    }
+    return { waiting: false as const, org, member };
+  });
+
+  if (outcome.waiting) {
+    return reply({ status: "awaiting_confirmation" }, 202);
+  }
+  if (outcome.org.kind !== "personal") {
+    await ensurePersonalOrg(outcome.member.email, db).catch(() => {});
+  }
+  const session = await sessionFactory({
+    orgId: outcome.org.id,
+    name: outcome.member.email,
+    role: outcome.member.role,
+    email: outcome.member.email,
+  });
+  return Response.json(
+    {
+      status: "confirmed",
+      email: outcome.member.email,
+      role: outcome.member.role,
+      org: {
+        id: outcome.org.id,
+        name: outcome.org.name,
+        slug: outcome.org.slug,
+        kind: outcome.org.kind,
+      },
+    },
+    {
+      status: 200,
+      headers: {
+        ...HEADERS,
+        "Set-Cookie": serializeSessionCookie(session),
+      },
+    },
+  );
+}
+
+async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body) {
+  if (!isHuman(actor)) throw new RemoteError("Human session required to pair a controller device", 403);
+  const email = actor.email;
+  if (!email) throw new RemoteError("Account email required to pair a controller device", 403);
+  const reg = parseControllerRegistration(body);
   const id = randomBytes(16).toString("hex");
 
   // Serialize concurrent redemptions and roll back the claim if insertion fails.
@@ -182,14 +324,14 @@ async function completePairing(db: postgres.Sql, actor: TokenRecord, body: Body)
       throw new RemoteError("Paired device limit reached for this workspace", 429);
     }
     const [offer] = await tx`UPDATE remote_pairing_sessions SET redeemed_at = clock_timestamp()
-      WHERE org_id = ${actor.orgId} AND pairing_code_hash = ${hash}
+      WHERE org_id = ${actor.orgId} AND pairing_code_hash = ${reg.hash}
         AND created_by_email = ${email}
         AND redeemed_at IS NULL AND expires_at > now() RETURNING *`;
     if (!offer) throw new RemoteError("Pairing offer is invalid, expired or already used", 409);
     const [device] = await tx`INSERT INTO remote_paired_devices (
         id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask, routing_id_hash, host_bound_email
       ) VALUES (
-        ${id}, ${actor.orgId}, ${email}, ${label}, ${kind}, ${displayProfile}, ${sigAlg}, ${verifyKey}, ${x25519}, ${offer.host_id}, ${DEFAULT_CAPS}, ${routingIdHash}, ${offer.created_by_email}
+        ${id}, ${actor.orgId}, ${email}, ${reg.label}, ${reg.kind}, ${reg.displayProfile}, ${reg.sigAlg}, ${reg.verifyKey}, ${reg.x25519}, ${offer.host_id}, ${DEFAULT_CAPS}, ${reg.routingIdHash}, ${offer.created_by_email}
       ) RETURNING *`;
     await tx`UPDATE remote_pairing_sessions SET redeemed_device_id = ${id}
       WHERE org_id = ${actor.orgId} AND id = ${offer.id}`;
@@ -269,10 +411,25 @@ interface RemoteDependencies {
   db?: postgres.Sql;
   authenticate?: (req: Request) => Promise<TokenRecord | null>;
   fetchImpl?: typeof fetch;
+  createSession?: typeof createSession;
 }
 
 export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependencies = {}): Promise<Response> {
   try {
+    const db = deps.db ?? sql;
+    const path = new URL(req.url).pathname;
+
+    // Public 1-step pairing endpoints (require X-Engram-Console CSRF header).
+    // Possession of the QR code alone cannot mint a session until the authenticated
+    // Mac host explicitly calls POST /api/remote/pairing/offer/:id/approve.
+    if (path === "/api/remote/pairing/claim" || path === "/api/remote/pairing/exchange") {
+      if (req.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: "POST" } });
+      if (!hasConsoleHeader(req.headers)) return reply({ error: "forbidden" }, 403);
+      const body = await readBody(req);
+      if (path === "/api/remote/pairing/claim") return await claimPairing(db, body);
+      return await exchangePairingSession(db, body, deps.createSession ?? createSession);
+    }
+
     const bearer = req.headers.has("authorization");
     const authenticate = deps.authenticate ?? (bearer ? authenticateRequest : authenticateCookie);
     const actor = await authenticate(req);
@@ -282,11 +439,10 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (expected && expected !== String(actor.orgId)) return reply({ error: "The selected workspace changed." }, 409);
     // Memory connector OAuth scopes do not confer device management authority.
     if (actor.kind === "oauth") return reply({ error: "forbidden" }, 403);
-    const db = deps.db ?? sql;
-    const path = new URL(req.url).pathname;
+    const approveOfferId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})\/approve$/)?.[1];
     const offerId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})$/)?.[1];
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
-    const method = offerId ? "GET" : id ? "DELETE" : METHODS.get(path);
+    const method = approveOfferId ? "POST" : offerId ? "GET" : id ? "DELETE" : METHODS.get(path);
     if (!method) return reply({ error: "not found" }, 404);
     if (req.method !== method) return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: method } });
 
@@ -359,6 +515,17 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
       return reply({ devices: rows.map(displayDevice) });
     }
     if (!canWrite(actor, org.policies)) return reply({ error: "forbidden" }, 403);
+    if (approveOfferId) {
+      const email = actorEmail(actor);
+      if (!email) return reply({ error: "forbidden" }, 403);
+      const [approved] = await db`UPDATE remote_pairing_sessions
+        SET host_approved_at = COALESCE(host_approved_at, clock_timestamp())
+        WHERE org_id = ${actor.orgId} AND id = ${approveOfferId}
+          AND created_by_email = ${email} AND redeemed_at IS NOT NULL AND expires_at > now()
+        RETURNING id, host_approved_at`;
+      if (!approved) return reply({ error: "Pairing offer cannot be approved" }, 409);
+      return reply({ ok: true, id: approved.id, approvedAt: approved.host_approved_at });
+    }
     if (id) {
       if (!isHuman(actor) || !canDelete(actor, org.policies)) return reply({ error: "forbidden" }, 403);
       const [row] = actor.role === "owner"

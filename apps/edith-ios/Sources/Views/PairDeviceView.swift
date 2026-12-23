@@ -1,19 +1,37 @@
 import SwiftUI
 
 struct PairDeviceView: View {
+    var startWithScanner: Bool = false
+
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var scanningQR = false
+    @State private var didAutoOpenScanner = false
+    @State private var signingIn = false
     @State private var busy = false
     @State private var problem: String?
     @State private var paired: HostBinding?
+    @State private var pendingClaim: PendingPairingClaim?
     @FocusState private var codeFocused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                if let paired {
+                if let claim = pendingClaim {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Theme.accent)
+                            Text("Confirm on your Mac").font(.headline)
+                        }
+                        Text("On \(claim.binding.hostID), open Edith in the menu bar and choose “Confirm & Connect”.")
+                        Text("You’ll be signed in and connected automatically.")
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .listRowBackground(Theme.surface)
+                } else if let paired {
                     Section {
                         Label {
                             Text("Confirm on your Mac").font(.headline)
@@ -28,15 +46,15 @@ struct PairDeviceView: View {
                     }
                     .listRowBackground(Theme.surface)
                 } else {
-                    if let workspace = model.gateway?.workspaceName {
-                        codeSection(workspace)
-                    } else {
-                        SignInSection(
-                            problem: $problem,
-                            footerText: "After signing in, scan the QR code or enter the one-time code from your Mac."
-                        ) {
-                            codeFocused = true
+                    codeSection
+                    if model.gateway?.workspaceName == nil {
+                        Section("Away from your Mac?") {
+                            Button { signingIn = true } label: {
+                                Label("Sign in with email", systemImage: "envelope")
+                                    .foregroundStyle(Theme.accent)
+                            }
                         }
+                        .listRowBackground(Theme.surface)
                     }
                     if let problem {
                         Notice(text: problem).listRowBackground(Theme.paper).listRowInsets(EdgeInsets())
@@ -48,14 +66,17 @@ struct PairDeviceView: View {
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(Theme.paper)
-            .navigationTitle(paired == nil ? "Pair a Mac" : "Code accepted")
+            .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if paired != nil {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 } else {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { dismiss() }.disabled(busy)
+                        Button("Cancel") {
+                            pendingClaim = nil
+                            dismiss()
+                        }.disabled(busy)
                     }
                 }
             }
@@ -69,6 +90,19 @@ struct PairDeviceView: View {
                     }
                 }
             }
+            .sheet(isPresented: $signingIn) {
+                SignInSheetView()
+            }
+            .task(id: pendingClaim?.offerId) {
+                guard let claim = pendingClaim else { return }
+                await pollClaim(claim)
+            }
+            .onAppear {
+                if startWithScanner, !didAutoOpenScanner, paired == nil, pendingClaim == nil {
+                    didAutoOpenScanner = true
+                    scanningQR = true
+                }
+            }
         }
         .tint(Theme.accent)
         .interactiveDismissDisabled(busy)
@@ -76,14 +110,23 @@ struct PairDeviceView: View {
         .onDisappear { clearFields() }
     }
 
-    private func codeSection(_ workspace: String) -> some View {
+    private var navigationTitle: String {
+        if pendingClaim != nil || paired != nil { return "Code accepted" }
+        return model.gateway?.workspaceName == nil ? "Scan QR from Mac" : "Pair a Mac"
+    }
+
+    private var codeSection: some View {
         Section {
             Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then scan the QR code or enter it below.")
                 .foregroundStyle(Theme.muted)
             Button { scanningQR = true } label: {
-                Label("Scan QR code", systemImage: "qrcode.viewfinder")
+                HStack(spacing: 10) {
+                    Image(systemName: "qrcode.viewfinder")
+                    Text("Scan QR code")
+                }
             }
-            SecureField("One-time code", text: $code)
+            .buttonStyle(PrimaryAction())
+            SecureField("Or enter one-time code", text: $code)
                 .font(.body.monospaced())
                 .textContentType(.oneTimeCode)
                 .textInputAutocapitalization(.never)
@@ -91,24 +134,28 @@ struct PairDeviceView: View {
                 .privacySensitive()
                 .focused($codeFocused)
                 .onSubmit { submitPair() }
-            Button { submitPair() } label: {
-                HStack(spacing: 10) {
-                    if busy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(Theme.accentInk)
-                        Text("Pairing…")
-                    } else {
-                        Text("Pair Mac")
+            if !blank(code) || busy {
+                Button { submitPair() } label: {
+                    HStack(spacing: 10) {
+                        if busy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Theme.accentInk)
+                            Text("Pairing…")
+                        } else {
+                            Text("Pair Mac")
+                        }
                     }
                 }
+                .buttonStyle(PrimaryAction())
+                .disabled(blank(code))
             }
-            .buttonStyle(PrimaryAction())
-            .disabled(blank(code))
         } header: {
-            Text(workspace).textCase(nil)
+            Text(model.gateway?.workspaceName ?? "Pair from your Mac").textCase(nil)
         } footer: {
-            Text("You’ll confirm this device on your Mac before connecting.")
+            Text(model.gateway?.workspaceName == nil
+                 ? "Confirming on your Mac signs this iPhone in and connects automatically."
+                 : "You’ll confirm this device on your Mac before connecting.")
         }
         .listRowBackground(Theme.surface)
     }
@@ -119,6 +166,7 @@ struct PairDeviceView: View {
 
     private func clearFields() {
         code = ""
+        pendingClaim = nil
         problem = nil
     }
 
@@ -130,18 +178,46 @@ struct PairDeviceView: View {
         Task {
             defer { busy = false }
             do {
-                try await model.pair(code)
-                clearFields()
-                paired = model.activeHost
+                if model.gateway?.workspaceName != nil {
+                    try await model.pair(code)
+                    code = ""
+                    paired = model.activeHost
+                } else {
+                    let claim = try await model.claimPairing(code)
+                    code = ""
+                    pendingClaim = claim
+                }
             } catch GatewayError.status(401) {
                 try? model.signOut()
                 clearFields()
-                problem = "Your session expired. Sign in again to pair your Mac."
+                problem = "Your session expired. Scan a fresh QR code from your Mac or sign in with email."
             } catch GatewayError.status(409) {
-                problem = "Check the workspace and use a fresh pairing code from your Mac."
+                problem = "Use a fresh pairing QR code from your Mac."
             } catch {
                 problem = gatewayProblem(error)
             }
+        }
+    }
+
+    private func pollClaim(_ claim: PendingPairingClaim) async {
+        while !Task.isCancelled, pendingClaim?.offerId == claim.offerId {
+            do {
+                let confirmed = try await model.completePairingExchange(claim)
+                if confirmed {
+                    pendingClaim = nil
+                    dismiss()
+                    return
+                }
+            } catch GatewayError.status(409), GatewayError.status(401) {
+                if pendingClaim?.offerId == claim.offerId {
+                    pendingClaim = nil
+                    problem = "This pairing code expired. Open Pair Phone on your Mac and scan a fresh QR code."
+                }
+                return
+            } catch {
+                // Retry transient network errors while the pairing window stays open.
+            }
+            try? await Task.sleep(for: .milliseconds(1500))
         }
     }
 }

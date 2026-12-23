@@ -93,6 +93,32 @@ final class GatewayClientTests: XCTestCase {
     }
 
     @MainActor
+    func testOneStepQRClaimAndExchangeSignsInAndPairs() async throws {
+        let service = "computer.ani.edith.ios.tests." + UUID().uuidString
+        defer {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        GatewayFixture.exchangeAttempts = 0
+        let store = KeychainStore(service: service)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatewayFixture.self]
+        let baseURL = try GatewayClient.baseURL("https://example.invalid")
+        let gateway = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        let claim = try await gateway.claimPairing(code: "one-step-code")
+        XCTAssertNil(gateway.workspaceID)
+        XCTAssertTrue(try gateway.bindings().isEmpty)
+        let first = try await gateway.exchangePairingSession(claim)
+        XCTAssertFalse(first)
+        XCTAssertNil(gateway.workspaceID)
+        XCTAssertTrue(try gateway.bindings().isEmpty)
+        let second = try await gateway.exchangePairingSession(claim)
+        XCTAssertTrue(second)
+        XCTAssertEqual(gateway.workspaceID, 42)
+        XCTAssertEqual(try gateway.bindings(), [claim.binding])
+        XCTAssertEqual(try store.session(for: baseURL)?.email, "member@example.invalid")
+    }
+
+    @MainActor
     func testAccountPinningPairingAttentionAndRevocation() async throws {
         let service = "computer.ani.edith.ios.tests." + UUID().uuidString
         defer {
@@ -173,6 +199,7 @@ private enum InboxFixture {
 
 /// Entirely local. Return an error for any unrecognized path or authorization.
 private final class GatewayFixture: URLProtocol {
+    static var exchangeAttempts = 0
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -183,7 +210,9 @@ private final class GatewayFixture: URLProtocol {
         let cookie = "engram_session=ens_" + String(repeating: "b", count: 32)
         let device = String(repeating: "c", count: 32)
         let key = String(repeating: "d", count: 64)
-        let signIn = path == "/api/invites/accept" || path == "/api/login/email" || path == "/api/login/code"
+        let offer = String(repeating: "e", count: 32)
+        let signIn = path == "/api/invites/accept" || path == "/api/login/email" || path == "/api/login/code" ||
+            path == "/api/remote/pairing/claim" || path == "/api/remote/pairing/exchange"
         let authorized = request.value(forHTTPHeaderField: "Cookie") == cookie &&
             request.value(forHTTPHeaderField: "X-Engram-Workspace") == "42"
         guard url.host == "example.invalid", request.value(forHTTPHeaderField: "X-Engram-Console") == "1",
@@ -195,6 +224,22 @@ private final class GatewayFixture: URLProtocol {
         var headers = ["Content-Type": "application/json"]
         let json: [String: Any]
         switch (request.httpMethod, path) {
+        case ("POST", "/api/remote/pairing/claim"):
+            status = 201
+            json = ["offerId": offer, "claimSecret": "claim-secret-test",
+                    "device": ["id": device, "label": "iPhone", "hostId": "Test Mac", "kind": "ios",
+                               "sigAlg": "EcdsaP256", "displayProfile": "RichMobile", "capsMask": 7],
+                    "hostEd25519PubHex": key, "hostX25519PubHex": key, "relayUrl": "wss://relay.invalid/ws"]
+        case ("POST", "/api/remote/pairing/exchange"):
+            Self.exchangeAttempts += 1
+            if Self.exchangeAttempts == 1 {
+                status = 202
+                json = ["status": "awaiting_confirmation"]
+            } else {
+                headers["Set-Cookie"] = cookie + "; HttpOnly; Secure; Path=/; SameSite=Strict"
+                json = ["status": "confirmed", "email": "member@example.invalid", "role": "member",
+                        "org": ["id": 42, "name": "Test"]]
+            }
         case ("POST", "/api/login/email"):
             json = ["sent": true]
         case ("POST", "/api/login/code"):

@@ -5,6 +5,8 @@ struct FleetView: View {
     @EnvironmentObject private var relay: EdithRelaySession
     @EnvironmentObject private var notifications: NotificationManager
     @State private var pairing = false
+    @State private var signingIn = false
+    @State private var autoScanPairing = false
     @State private var settings = false
     @State private var selectedID: String?
 
@@ -43,7 +45,8 @@ struct FleetView: View {
                 case .example: ExampleView()
                 }
             }
-            .sheet(isPresented: $pairing) { PairDeviceView() }
+            .sheet(isPresented: $pairing) { PairDeviceView(startWithScanner: autoScanPairing) }
+            .sheet(isPresented: $signingIn) { SignInSheetView() }
             .sheet(isPresented: $settings) { SettingsView() }
         }
         .onChange(of: notifications.authorizationStatus) { model.syncNotifications() }
@@ -77,13 +80,29 @@ struct FleetView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text("Follow live sessions, review requests and send instructions from your phone.")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-            Button { pairing = true } label: {
-                HStack { Glyph("link"); Text("Pair a Mac") }
+            Button {
+                autoScanPairing = model.gateway?.workspaceName == nil
+                pairing = true
+            } label: {
+                if model.gateway?.workspaceName == nil {
+                    HStack {
+                        Image(systemName: "qrcode.viewfinder")
+                        Text("Scan QR from Mac")
+                    }
+                } else {
+                    HStack { Glyph("link"); Text("Pair a Mac") }
+                }
             }
             .buttonStyle(PrimaryAction()).padding(.top, 8)
+            if model.gateway?.workspaceName == nil {
+                Button("Or sign in with email") { signingIn = true }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
             HStack(alignment: .top, spacing: 8) {
                 Glyph("lock", size: 16)
-                Text("Get a one-time code from Pair Phone in the Edith menu bar on your Mac.")
+                Text("Open Edith in your Mac menu bar and choose Pair Phone to show a QR code.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             .font(.footnote).foregroundStyle(Theme.muted)

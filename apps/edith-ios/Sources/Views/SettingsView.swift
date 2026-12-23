@@ -97,13 +97,13 @@ struct SettingsView: View {
     private var account: some View {
         Section {
             Button { signingIn = true } label: {
-                Label("Sign in", systemImage: "arrow.right.circle.fill")
+                Label("Sign in with email", systemImage: "arrow.right.circle.fill")
                     .foregroundStyle(Theme.accent)
             }
         } header: {
             Text("Account")
         } footer: {
-            Text("Sign in with a 4-digit email code to pair Macs and receive push alerts.")
+            Text("Sign in with a 4-digit email code when away from your Mac, or tap Pair a Mac below to scan your Mac’s QR code and sign in in one step.")
         }
         .listRowBackground(Theme.surface)
     }

@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 
-export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122201;
+export const REMOTE_DEVICES_SCHEMA_VERSION = 2026122301;
 
 // Postgres is a display and revocation mirror only. The host daemon (engramd)
 // owns trust enrollment and capability grants. Live streams, pairing secrets
@@ -46,9 +46,16 @@ export async function ensureRemoteDevicesSchema(db: postgres.Sql): Promise<void>
     expires_at timestamptz NOT NULL,
     redeemed_at timestamptz,
     redeemed_device_id text,
+    claim_secret_hash text CHECK (claim_secret_hash ~ '^[0-9a-f]{64}$'),
+    host_approved_at timestamptz,
+    session_exchanged_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (org_id, pairing_code_hash)
   )`;
   await db`ALTER TABLE remote_pairing_sessions ADD COLUMN IF NOT EXISTS redeemed_device_id text`;
+  await db`ALTER TABLE remote_pairing_sessions ADD COLUMN IF NOT EXISTS claim_secret_hash text CHECK (claim_secret_hash ~ '^[0-9a-f]{64}$')`;
+  await db`ALTER TABLE remote_pairing_sessions ADD COLUMN IF NOT EXISTS host_approved_at timestamptz`;
+  await db`ALTER TABLE remote_pairing_sessions ADD COLUMN IF NOT EXISTS session_exchanged_at timestamptz`;
   await db`CREATE INDEX IF NOT EXISTS remote_pairing_sessions_expiry_idx ON remote_pairing_sessions (org_id, expires_at)`;
+  await db`CREATE INDEX IF NOT EXISTS remote_pairing_sessions_code_hash_idx ON remote_pairing_sessions (pairing_code_hash) WHERE redeemed_at IS NULL`;
 }

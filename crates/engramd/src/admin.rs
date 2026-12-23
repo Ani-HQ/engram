@@ -2271,6 +2271,27 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
     if let Err(e) = crate::live_relay::upsert_remote_route(&state.data_dir, route) {
         return (500, json!({ "error": format!("Failed to save relay route: {e}") }));
     }
+    let approve_path = format!("/api/remote/pairing/offer/{}/approve", offer.offer_id);
+    let mut gateway_approved = false;
+    for attempt in 0..2 {
+        match remote_gateway_request(&cred, "POST", &approve_path, Some(&json!({}))) {
+            Ok(r) if r.status < 300 => {
+                gateway_approved = true;
+                break;
+            }
+            Ok(r) => {
+                if attempt == 1 || r.status < 500 {
+                    eprintln!("[engramd] pairing offer approve returned HTTP {}", r.status);
+                    break;
+                }
+            }
+            Err(e) => {
+                if attempt == 1 {
+                    eprintln!("[engramd] pairing offer approve failed: {e}");
+                }
+            }
+        }
+    }
     if let Ok(mut guard) = state.pending_remote_offer.lock() {
         *guard = None;
     }
@@ -2281,6 +2302,7 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
             "ok": true,
             "deviceId": device_id_hex,
             "label": label,
+            "gatewayApproved": gateway_approved,
         }),
     )
 }

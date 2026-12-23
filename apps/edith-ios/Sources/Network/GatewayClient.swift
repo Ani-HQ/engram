@@ -12,6 +12,14 @@ struct Revocation: Decodable {
     let revocationScope: String
 }
 
+struct PendingPairingClaim {
+    let offerId: String
+    let claimSecret: String
+    let binding: HostBinding
+    let signing: P256.Signing.PrivateKey
+    let agreement: Curve25519.KeyAgreement.PrivateKey
+}
+
 enum GatewayError: LocalizedError, Equatable {
     case invalidURL, invalidLink, invalidSignInCode, invalidCode, signInRequired, invalidResponse, unavailable, status(Int)
 
@@ -218,34 +226,111 @@ final class GatewayClient {
         return try store.bindings(for: baseURL, session: session)
     }
 
-    func pair(code: String, label: String = "iPhone") async throws -> HostBinding {
-        struct Completion: Decodable {
-            let device: RemoteDevice
-            let hostEd25519PubHex, hostX25519PubHex: String
-            let relayUrl, lanUrl: String?
-        }
-        guard let session else { throw GatewayError.signInRequired }
+    private struct PairingCompletionPayload: Decodable {
+        let device: RemoteDevice
+        let hostEd25519PubHex, hostX25519PubHex: String
+        let relayUrl, lanUrl: String?
+    }
+
+    private struct PairingClaimPayload: Decodable {
+        let offerId, claimSecret: String
+        let device: RemoteDevice
+        let hostEd25519PubHex, hostX25519PubHex: String
+        let relayUrl, lanUrl: String?
+    }
+
+    private func buildHostBinding(
+        device: RemoteDevice,
+        hostEd25519PubHex: String,
+        hostX25519PubHex: String,
+        relayUrl: String?,
+        lanUrl: String?,
+        routing: Data
+    ) throws -> HostBinding {
+        guard let id = Data(gatewayHex: device.id, count: 16), device.revokedAt == nil,
+              device.displayProfile == "RichMobile", device.sigAlg == "EcdsaP256", !device.hostId.isEmpty,
+              let ed = Data(gatewayHex: hostEd25519PubHex, count: 32),
+              let x = Data(gatewayHex: hostX25519PubHex, count: 32) else { throw GatewayError.invalidResponse }
+        return HostBinding(
+            deviceBytes: id, hostID: device.hostId, label: device.label, routingID: routing,
+            hostEd25519: ed, hostX25519: x,
+            relayURL: try relayUrl.map { try Self.checkedURL($0, socket: true) },
+            lanURL: try lanUrl.map { try Self.checkedURL($0, socket: true) },
+            capsMask: device.capsMask
+        )
+    }
+
+    func claimPairing(code: String, label: String = "iPhone") async throws -> PendingPairingClaim {
         guard let code = Self.parsePairingCode(code) else { throw GatewayError.invalidCode }
         let routing = Self.routingID(for: code)
         let signing = P256.Signing.PrivateKey()
         let agreement = Curve25519.KeyAgreement.PrivateKey()
-        let response: Completion = try await request("/api/remote/pairing/complete", method: "POST", body: [
+        let (data, _) = try await send("/api/remote/pairing/claim", method: "POST", body: [
             "pairingCode": code, "label": label, "kind": "ios", "displayProfile": "RichMobile",
             "sigAlg": "EcdsaP256", "routingId": routing.gatewayHex,
             "verifyKeyHex": signing.publicKey.x963Representation.gatewayHex,
             "x25519PubHex": agreement.publicKey.rawRepresentation.gatewayHex
         ])
-        let device = response.device
-        guard let id = Data(gatewayHex: device.id, count: 16), device.revokedAt == nil,
-              device.displayProfile == "RichMobile", device.sigAlg == "EcdsaP256", !device.hostId.isEmpty,
-              let ed = Data(gatewayHex: response.hostEd25519PubHex, count: 32),
-              let x = Data(gatewayHex: response.hostX25519PubHex, count: 32) else { throw GatewayError.invalidResponse }
-        let binding = HostBinding(
-            deviceBytes: id, hostID: device.hostId, label: device.label, routingID: routing,
-            hostEd25519: ed, hostX25519: x,
-            relayURL: try response.relayUrl.map { try Self.checkedURL($0, socket: true) },
-            lanURL: try response.lanUrl.map { try Self.checkedURL($0, socket: true) },
-            capsMask: device.capsMask
+        let response = try JSONDecoder().decode(PairingClaimPayload.self, from: data)
+        guard !response.offerId.isEmpty, !response.claimSecret.isEmpty else { throw GatewayError.invalidResponse }
+        let binding = try buildHostBinding(
+            device: response.device,
+            hostEd25519PubHex: response.hostEd25519PubHex,
+            hostX25519PubHex: response.hostX25519PubHex,
+            relayUrl: response.relayUrl,
+            lanUrl: response.lanUrl,
+            routing: routing
+        )
+        return PendingPairingClaim(
+            offerId: response.offerId,
+            claimSecret: response.claimSecret,
+            binding: binding,
+            signing: signing,
+            agreement: agreement
+        )
+    }
+
+    func exchangePairingSession(_ claim: PendingPairingClaim) async throws -> Bool {
+        let (data, response) = try await send("/api/remote/pairing/exchange", method: "POST", body: [
+            "offerId": claim.offerId,
+            "claimSecret": claim.claimSecret
+        ])
+        if response.statusCode == 202 { return false }
+        let secret = try extractSessionCookie(from: response)
+        try finishSignIn(secret: secret, data: data)
+        guard let session else { throw GatewayError.invalidResponse }
+        var hosts = try bindings()
+        guard !hosts.contains(where: { $0.id == claim.binding.id }) else { return true }
+        hosts.append(claim.binding)
+        try store.saveIdentity(signing: claim.signing, agreement: claim.agreement, for: claim.binding)
+        do {
+            try store.setBindings(hosts, for: baseURL, session: session)
+        } catch {
+            try? store.removeIdentity(for: claim.binding)
+            throw error
+        }
+        return true
+    }
+
+    func pair(code: String, label: String = "iPhone") async throws -> HostBinding {
+        guard let session else { throw GatewayError.signInRequired }
+        guard let code = Self.parsePairingCode(code) else { throw GatewayError.invalidCode }
+        let routing = Self.routingID(for: code)
+        let signing = P256.Signing.PrivateKey()
+        let agreement = Curve25519.KeyAgreement.PrivateKey()
+        let response: PairingCompletionPayload = try await request("/api/remote/pairing/complete", method: "POST", body: [
+            "pairingCode": code, "label": label, "kind": "ios", "displayProfile": "RichMobile",
+            "sigAlg": "EcdsaP256", "routingId": routing.gatewayHex,
+            "verifyKeyHex": signing.publicKey.x963Representation.gatewayHex,
+            "x25519PubHex": agreement.publicKey.rawRepresentation.gatewayHex
+        ])
+        let binding = try buildHostBinding(
+            device: response.device,
+            hostEd25519PubHex: response.hostEd25519PubHex,
+            hostX25519PubHex: response.hostX25519PubHex,
+            relayUrl: response.relayUrl,
+            lanUrl: response.lanUrl,
+            routing: routing
         )
         var hosts = try bindings()
         guard !hosts.contains(where: { $0.id == binding.id }) else { throw GatewayError.invalidResponse }
