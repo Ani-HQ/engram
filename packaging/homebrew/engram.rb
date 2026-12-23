@@ -1,6 +1,6 @@
 cask "engram" do
-  version "0.2.0"
-  sha256 "24f823f436a8ff7e4f8cbfa66ff0943c9636473eaa150781389d8ae9467e4b97"
+  version "0.2.1"
+  sha256 "d8e87224372f76c4cb18532d4f240075ace5b7abc98d9f1a2696f0ad99b8dd0a"
 
   url "https://github.com/Ani-HQ/engram/releases/download/v#{version}/Edith-macOS-arm64.dmg"
   name "Edith"

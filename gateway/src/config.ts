@@ -91,7 +91,7 @@ if (databaseSecurity.workerUrlTemplate && !databaseSecurity.workerUrlTemplate.in
 }
 if (databaseSecurity.workerUrlTemplate) templateUrl(databaseSecurity.workerUrlTemplate);
 
-export const DEFAULT_MACOS_DMG_URL = "https://github.com/Ani-HQ/engram/releases/download/v0.2.0/Edith-macOS-arm64.dmg";
+export const DEFAULT_MACOS_DMG_URL = "https://github.com/Ani-HQ/engram/releases/download/v0.2.1/Edith-macOS-arm64.dmg";
 
 export function resolveMacosDownloadUrl(raw = process.env.EDITH_MACOS_DMG_URL): string {
   const candidate = (raw ?? "").trim();
