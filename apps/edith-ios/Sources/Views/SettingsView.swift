@@ -103,7 +103,7 @@ struct SettingsView: View {
         } header: {
             Text("Account")
         } footer: {
-            Text("Sign in with a 6-digit email code to pair Macs and receive push alerts.")
+            Text("Sign in with a 4-digit email code to pair Macs and receive push alerts.")
         }
         .listRowBackground(Theme.surface)
     }

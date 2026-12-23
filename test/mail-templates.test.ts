@@ -66,19 +66,20 @@ describe("shared email renderer", () => {
     expect(() => renderEmail({ template: "login", url: action, expiresAt: "not-a-date" })).toThrow("valid timestamp");
   });
 
-  test("renders optional 6-digit login code cleanly alongside the magic link", () => {
-    const message = renderEmail({ template: "login", url: action, code: "482910" });
+  test("renders optional 4-digit login code cleanly alongside the magic link", () => {
+    const message = renderEmail({ template: "login", url: action, code: "4829" });
     expect(message.subject).toBe("Your Edith sign-in code");
-    expect(message.text).toContain("482910");
+    expect(message.text).toContain("4829");
     expect(message.text).toContain(action);
-    expect(message.html).toContain(">482910<");
+    expect(message.html).toContain(">4829<");
     expect(message.html).toContain(`href="${action}"`);
     expect((message.html.match(/<a\s/g) || []).length).toBe(1);
     expect(message.html).not.toMatch(/<(script|svg|img|style|iframe|link)\b/i);
     expect(message.html).not.toContain("var(--");
     expect(message.text.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
     expect(message.html.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
-    expect(() => renderEmail({ template: "login", url: action, code: "12ab56" })).toThrow("Login code must be 6 digits.");
+    expect(() => renderEmail({ template: "login", url: action, code: "12ab" })).toThrow("Login code must be 4 digits.");
+    expect(() => renderEmail({ template: "login", url: action, code: "482910" })).toThrow("Login code must be 4 digits.");
   });
 
   test("derives email-safe inline values from the canonical design system", () => {

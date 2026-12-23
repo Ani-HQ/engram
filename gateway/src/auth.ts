@@ -244,7 +244,7 @@ export const LOGIN_CODE_TTL_MINUTES = 10;
 
 export function normalizeLoginCode(value: string): string | null {
   const stripped = value.replace(/[\s-]+/g, "");
-  return /^\d{6}$/.test(stripped) ? stripped : null;
+  return /^\d{4}$/.test(stripped) ? stripped : null;
 }
 
 function loginCodeDigest(email: string, code: string): string {
@@ -255,7 +255,7 @@ export async function createLoginInvite(email: string, publicUrl: string, oauthR
   const member = await findMemberByEmail(email);
   if (!member) return null;
   const raw = `inv_${randomBytes(24).toString("base64url")}`;
-  const code = oauthRequestId === null ? String(randomInt(0, 1_000_000)).padStart(6, "0") : undefined;
+  const code = oauthRequestId === null ? String(randomInt(0, 10_000)).padStart(4, "0") : undefined;
   if (code) {
     await sql`
       UPDATE invites

@@ -51,18 +51,18 @@ function content(input: EmailTemplateInput): Content {
   const org = name(input.orgName, "your workspace");
   switch (input.template) {
     case "login": {
-      if (input.code !== undefined && !/^\d{6}$/.test(input.code)) throw new Error("Login code must be 6 digits.");
+      if (input.code !== undefined && !/^\d{4}$/.test(input.code)) throw new Error("Login code must be 4 digits.");
       if (input.code) {
         return {
           subject: "Your Edith sign-in code",
-          preheader: "Use your 6-digit code to sign in to Edith, or open the one-time link below.",
+          preheader: "Use your 4-digit code to sign in to Edith, or open the one-time link below.",
           eyebrow: "SIGN IN",
           title: "Pick up the thread.",
-          paragraphs: ["Enter this 6-digit code in Edith to sign in with the email address you just entered, or use the one-time link below."],
+          paragraphs: ["Enter this 4-digit code in Edith to sign in with the email address you just entered, or use the one-time link below."],
           code: input.code,
           cta: "Sign in to Edith",
           url: link(input.url),
-          note: `This 6-digit code expires in 10 minutes. ${expiry(input.expiresAt, "The sign-in link expires in 24 hours and can be used once.")}`,
+          note: `This 4-digit code expires in 10 minutes. ${expiry(input.expiresAt, "The sign-in link expires in 24 hours and can be used once.")}`,
         };
       }
       return {

@@ -57,11 +57,12 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testSignInAndPairingCodeParsing() {
-        XCTAssertEqual(GatewayClient.normalizeSignInCode("482910"), "482910")
-        XCTAssertEqual(GatewayClient.normalizeSignInCode("482 910"), "482910")
-        XCTAssertEqual(GatewayClient.normalizeSignInCode("482-910"), "482910")
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("4829"), "4829")
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("48 29"), "4829")
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("48-29"), "4829")
+        XCTAssertNil(GatewayClient.normalizeSignInCode("123"))
         XCTAssertNil(GatewayClient.normalizeSignInCode("12345"))
-        XCTAssertNil(GatewayClient.normalizeSignInCode("12ab56"))
+        XCTAssertNil(GatewayClient.normalizeSignInCode("12ab"))
 
         XCTAssertEqual(GatewayClient.parsePairingCode("ABC-123-XYZ"), "ABC-123-XYZ")
         XCTAssertEqual(GatewayClient.parsePairingCode("edith://pair?code=ABC-123-XYZ"), "ABC-123-XYZ")
@@ -86,7 +87,7 @@ final class GatewayClientTests: XCTestCase {
             XCTFail("Short code must be rejected before hitting the network")
         } catch GatewayError.invalidSignInCode {}
         try await gateway.requestSignInLink(email: "member@example.invalid")
-        try await gateway.signIn(email: "member@example.invalid", code: "482 910")
+        try await gateway.signIn(email: "member@example.invalid", code: "48 29")
         XCTAssertEqual(gateway.workspaceID, 42)
         XCTAssertEqual(try store.session(for: baseURL)?.email, "member@example.invalid")
     }
@@ -208,7 +209,7 @@ private final class GatewayFixture: URLProtocol {
             }),
                   let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: String],
                   parsed["email"] == "member@example.invalid",
-                  parsed["code"] == "482910" else {
+                  parsed["code"] == "4829" else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
                 return
             }

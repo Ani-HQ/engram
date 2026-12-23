@@ -98,52 +98,52 @@ function makeInvite(email: string, code: string, overrides: Partial<InviteRow> =
 }
 
 describe("login codes", () => {
-  test("normalizes 6-digit codes and rejects malformed inputs", () => {
-    expect(normalizeLoginCode("482910")).toBe("482910");
-    expect(normalizeLoginCode("482 910")).toBe("482910");
-    expect(normalizeLoginCode("482-910")).toBe("482910");
+  test("normalizes 4-digit codes and rejects malformed inputs", () => {
+    expect(normalizeLoginCode("4829")).toBe("4829");
+    expect(normalizeLoginCode("48 29")).toBe("4829");
+    expect(normalizeLoginCode("48-29")).toBe("4829");
+    expect(normalizeLoginCode("123")).toBeNull();
     expect(normalizeLoginCode("12345")).toBeNull();
-    expect(normalizeLoginCode("1234567")).toBeNull();
-    expect(normalizeLoginCode("12ab56")).toBeNull();
+    expect(normalizeLoginCode("12ab")).toBeNull();
     expect(normalizeLoginCode("")).toBeNull();
   });
 
   test("accepts a valid code once and clears the hash", async () => {
     const email = "person@example.com";
-    const { db, state } = makeFakeDb({ invite: makeInvite(email, "482910") });
-    const accepted = await acceptLoginCode(email, "482 910", db);
+    const { db, state } = makeFakeDb({ invite: makeInvite(email, "4829") });
+    const accepted = await acceptLoginCode(email, "48 29", db);
     expect(accepted?.member.email).toBe(email);
     expect(accepted?.org.id).toBe(2);
     expect(state.invite?.accepted_at).not.toBeNull();
     expect(state.invite?.login_code_hash).toBeNull();
-    expect(await acceptLoginCode(email, "482910", db)).toBeNull();
+    expect(await acceptLoginCode(email, "4829", db)).toBeNull();
   });
 
   test("increments attempts on mismatch and burns the code after max attempts", async () => {
     const email = "person@example.com";
-    const { db, state } = makeFakeDb({ invite: makeInvite(email, "482910") });
+    const { db, state } = makeFakeDb({ invite: makeInvite(email, "4829") });
     for (let i = 1; i < LOGIN_CODE_MAX_ATTEMPTS; i++) {
-      expect(await acceptLoginCode(email, "000000", db)).toBeNull();
+      expect(await acceptLoginCode(email, "0000", db)).toBeNull();
       expect(state.invite?.login_code_attempts).toBe(i);
       expect(state.invite?.login_code_hash).not.toBeNull();
     }
-    expect(await acceptLoginCode(email, "000000", db)).toBeNull();
+    expect(await acceptLoginCode(email, "0000", db)).toBeNull();
     expect(state.invite?.login_code_attempts).toBe(LOGIN_CODE_MAX_ATTEMPTS);
     expect(state.invite?.login_code_hash).toBeNull();
-    expect(await acceptLoginCode(email, "482910", db)).toBeNull();
+    expect(await acceptLoginCode(email, "4829", db)).toBeNull();
   });
 
   test("rejects expired codes, unknown emails, and removed members", async () => {
     const email = "person@example.com";
     const expired = makeFakeDb({
-      invite: makeInvite(email, "482910", { login_code_expires_at: new Date(Date.now() - 1_000) }),
+      invite: makeInvite(email, "4829", { login_code_expires_at: new Date(Date.now() - 1_000) }),
     });
-    expect(await acceptLoginCode(email, "482910", expired.db)).toBeNull();
+    expect(await acceptLoginCode(email, "4829", expired.db)).toBeNull();
 
     const missing = makeFakeDb({ invite: null });
-    expect(await acceptLoginCode(email, "482910", missing.db)).toBeNull();
+    expect(await acceptLoginCode(email, "4829", missing.db)).toBeNull();
 
-    const removed = makeFakeDb({ invite: makeInvite(email, "482910"), hasMember: false });
-    expect(await acceptLoginCode(email, "482910", removed.db)).toBeNull();
+    const removed = makeFakeDb({ invite: makeInvite(email, "4829"), hasMember: false });
+    expect(await acceptLoginCode(email, "4829", removed.db)).toBeNull();
   });
 });

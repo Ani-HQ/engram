@@ -1,5 +1,57 @@
 import SwiftUI
 
+struct FourDigitCodeField: View {
+    @Binding var code: String
+    @FocusState.Binding var isFocused: Bool
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 12) {
+                ForEach(0..<4, id: \.self) { index in
+                    let digit = digitAt(index)
+                    let isActive = isFocused && (index == code.count || (index == 3 && code.count == 4))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.sunken)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(isActive ? Theme.accent : Theme.line, lineWidth: isActive ? 1.5 : 1)
+                        }
+                        .overlay {
+                            if let digit {
+                                Text(digit)
+                                    .font(.title2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Theme.ink)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 56)
+                }
+            }
+            TextField("", text: $code)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .focused($isFocused)
+                .tint(.clear)
+                .foregroundStyle(.clear)
+                .accentColor(.clear)
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .contentShape(Rectangle())
+                .accessibilityLabel("4-digit verification code")
+                .accessibilityValue(code.isEmpty ? "Empty" : code)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isFocused = true
+        }
+    }
+
+    private func digitAt(_ index: Int) -> String? {
+        guard index < code.count else { return nil }
+        let charIndex = code.index(code.startIndex, offsetBy: index)
+        return String(code[charIndex])
+    }
+}
+
 struct SignInSection: View {
     @EnvironmentObject private var model: AppModel
     @Binding var problem: String?
@@ -11,9 +63,14 @@ struct SignInSection: View {
     @State private var codeSent = false
     @State private var busy: Step?
     @State private var lastAutoSubmittedCode: String?
-    @FocusState private var focused: Step?
+    @FocusState private var emailFocused: Bool
+    @FocusState private var codeFocused: Bool
 
     private enum Step { case email, code }
+
+    private var buttonDisabled: Bool {
+        busy != nil || blank(email) || (!code.isEmpty && code.count < 4)
+    }
 
     var body: some View {
         Section {
@@ -22,25 +79,33 @@ struct SignInSection: View {
             TextField("Email address", text: $email)
                 .textContentType(.emailAddress)
                 .keyboardType(.emailAddress)
-                .focused($focused, equals: .email)
-                .onSubmit { sendCode() }
-            Button { sendCode() } label: {
-                if busy == .email { ProgressView("Sending…") }
-                else { Text(codeSent ? "Code sent — Resend" : "Send sign-in code") }
-            }
-            .disabled(blank(email) || busy != nil)
-            TextField("6-digit code", text: $code)
-                .font(.body.monospacedDigit())
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-                .focused($focused, equals: .code)
-                .onSubmit { verifyCode() }
-            Button { verifyCode() } label: {
-                if busy == .code { ProgressView("Signing in…") }
-                else { Text("Sign in") }
+                .focused($emailFocused)
+                .onSubmit { handlePrimaryAction() }
+            FourDigitCodeField(code: $code, isFocused: $codeFocused)
+                .padding(.vertical, 6)
+            Button { handlePrimaryAction() } label: {
+                HStack(spacing: 10) {
+                    if busy == .email {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Theme.accentInk)
+                        Text("Sending code…")
+                    } else if busy == .code {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Theme.accentInk)
+                        Text("Signing in…")
+                    } else if !code.isEmpty {
+                        Text("Sign in")
+                    } else if codeSent {
+                        Text("Resend code")
+                    } else {
+                        Text("Send code")
+                    }
+                }
             }
             .buttonStyle(PrimaryAction())
-            .disabled(blank(email) || GatewayClient.normalizeSignInCode(code) == nil || busy != nil)
+            .disabled(buttonDisabled)
         } header: {
             Text("Workspace account")
         } footer: {
@@ -54,18 +119,26 @@ struct SignInSection: View {
             lastAutoSubmittedCode = nil
         }
         .onChange(of: code) {
-            let digits = String(code.filter { $0.isASCII && $0.isNumber }.prefix(6))
+            let digits = String(code.filter { $0.isASCII && $0.isNumber }.prefix(4))
             if digits != code {
                 code = digits
                 return
             }
-            if codeSent, digits.count == 6, busy == nil, problem == nil, lastAutoSubmittedCode != digits {
+            if codeSent, digits.count == 4, busy == nil, problem == nil, lastAutoSubmittedCode != digits {
                 lastAutoSubmittedCode = digits
                 verifyCode()
             }
         }
         .onChange(of: model.gatewayURL) {
             clearFields()
+        }
+    }
+
+    private func handlePrimaryAction() {
+        if code.isEmpty {
+            sendCode()
+        } else {
+            verifyCode()
         }
     }
 
@@ -86,7 +159,8 @@ struct SignInSection: View {
         guard busy == nil, !trimmedEmail.isEmpty else { return }
         busy = .email
         problem = nil
-        focused = nil
+        emailFocused = false
+        codeFocused = false
         Task {
             defer { busy = nil }
             do {
@@ -97,7 +171,7 @@ struct SignInSection: View {
                 try await gateway.requestSignInLink(email: trimmedEmail)
                 codeSent = true
                 lastAutoSubmittedCode = nil
-                focused = .code
+                codeFocused = true
             } catch GatewayError.status(404) {
                 problem = "No Edith account found for this email."
             } catch {
@@ -112,7 +186,8 @@ struct SignInSection: View {
               let cleanCode = GatewayClient.normalizeSignInCode(code) else { return }
         busy = .code
         problem = nil
-        focused = nil
+        emailFocused = false
+        codeFocused = false
         Task {
             defer { busy = nil }
             do {
@@ -120,7 +195,7 @@ struct SignInSection: View {
                 clearFields()
                 onSignedIn()
             } catch GatewayError.status(401) {
-                problem = "That code is invalid or expired. Tap Resend for a new code."
+                problem = "That code is invalid or expired. Clear the code and tap Resend code for a new one."
             } catch {
                 problem = gatewayProblem(error)
             }

@@ -92,8 +92,16 @@ struct PairDeviceView: View {
                 .focused($codeFocused)
                 .onSubmit { submitPair() }
             Button { submitPair() } label: {
-                if busy { ProgressView("Pairing…") }
-                else { Text("Pair Mac") }
+                HStack(spacing: 10) {
+                    if busy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Theme.accentInk)
+                        Text("Pairing…")
+                    } else {
+                        Text("Pair Mac")
+                    }
+                }
             }
             .buttonStyle(PrimaryAction())
             .disabled(blank(code))

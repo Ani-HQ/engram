@@ -19,7 +19,7 @@ enum GatewayError: LocalizedError, Equatable {
         switch self {
         case .invalidURL: "Enter an HTTPS gateway address without credentials, a path or a query."
         case .invalidLink: "Paste a sign-in link from this gateway or a valid session token."
-        case .invalidSignInCode: "Enter the 6-digit code from your email."
+        case .invalidSignInCode: "Enter the 4-digit code from your email."
         case .invalidCode: "Enter the one-time code shown on your Mac."
         case .signInRequired, .status(401): "Sign in to the gateway to continue."
         case .invalidResponse: "The gateway returned an unexpected response. Refresh to check the current status."
@@ -118,7 +118,7 @@ final class GatewayClient {
 
     nonisolated static func normalizeSignInCode(_ raw: String) -> String? {
         let stripped = raw.filter { !$0.isWhitespace && $0 != "-" }
-        guard stripped.count == 6, stripped.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        guard stripped.count == 4, stripped.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return stripped
     }
 
