@@ -5,7 +5,8 @@ export type EmailTemplateId = typeof EMAIL_TEMPLATE_IDS[number];
 export type OnboardingEmailId = Extract<EmailTemplateId, "welcome" | "connect-agent" | "first-memory" | "second-agent">;
 type LinkInput = { url: string; orgName?: string; expiresAt?: string };
 export type EmailTemplateInput =
-  | ({ template: "login" | "verify-signup" } & LinkInput)
+  | ({ template: "login"; code?: string } & LinkInput)
+  | ({ template: "verify-signup" } & LinkInput)
   | ({ template: "signup-invite"; invitedBy?: string; accessDurationDays?: number } & LinkInput)
   | ({ template: "team-invite"; orgName: string; invitedBy: string } & LinkInput)
   | ({ template: "agent-authorize"; clientName?: string; expiresInMinutes?: number } & LinkInput)
@@ -43,17 +44,33 @@ function expiry(expiresAt: string | undefined, fallback: string) {
 
 type Content = {
   subject: string; preheader: string; eyebrow: string; title: string; paragraphs: string[];
-  cta: string; url: string; note?: string; steps?: string[]; unsubscribeUrl?: string;
+  code?: string; cta: string; url: string; note?: string; steps?: string[]; unsubscribeUrl?: string;
 };
 
 function content(input: EmailTemplateInput): Content {
   const org = name(input.orgName, "your workspace");
   switch (input.template) {
-    case "login": return {
-      subject: "Your Edith sign-in link", preheader: input.expiresAt ? "A one-time link to your workspace. Use it before the expiry shown below." : "A one-time link to your workspace. It expires in 24 hours.", eyebrow: "SIGN IN", title: "Pick up the thread.",
-      paragraphs: ["Use this one-time link to sign in to Edith with the email address you just entered."],
-      cta: "Sign in to Edith", url: link(input.url), note: expiry(input.expiresAt, "This sign-in link expires in 24 hours and can be used once."),
-    };
+    case "login": {
+      if (input.code !== undefined && !/^\d{6}$/.test(input.code)) throw new Error("Login code must be 6 digits.");
+      if (input.code) {
+        return {
+          subject: "Your Edith sign-in code",
+          preheader: "Use your 6-digit code to sign in to Edith, or open the one-time link below.",
+          eyebrow: "SIGN IN",
+          title: "Pick up the thread.",
+          paragraphs: ["Enter this 6-digit code in Edith to sign in with the email address you just entered, or use the one-time link below."],
+          code: input.code,
+          cta: "Sign in to Edith",
+          url: link(input.url),
+          note: `This 6-digit code expires in 10 minutes. ${expiry(input.expiresAt, "The sign-in link expires in 24 hours and can be used once.")}`,
+        };
+      }
+      return {
+        subject: "Your Edith sign-in link", preheader: input.expiresAt ? "A one-time link to your workspace. Use it before the expiry shown below." : "A one-time link to your workspace. It expires in 24 hours.", eyebrow: "SIGN IN", title: "Pick up the thread.",
+        paragraphs: ["Use this one-time link to sign in to Edith with the email address you just entered."],
+        cta: "Sign in to Edith", url: link(input.url), note: expiry(input.expiresAt, "This sign-in link expires in 24 hours and can be used once."),
+      };
+    }
     case "verify-signup": return {
       subject: "Verify your email for Edith", preheader: "Confirm this address to continue setting up your shared drive for agent context.", eyebrow: "VERIFY YOUR EMAIL", title: "A quick email check.",
       paragraphs: ["Confirm this email address to continue to Edith. Your agents will have a shared place for useful context, decisions, and memory pages.", "You can choose a workspace name and connect your first agent after signing in."],
@@ -129,9 +146,10 @@ export function renderEmail(input: EmailTemplateInput): RenderedEmail {
   const footer = onboarding
     ? "You're receiving a few getting-started tips because you created an Edith workspace. You can stop these tips below; essential account emails are separate."
     : "If you didn't request this, you can ignore this email. This private link is intended for this inbox only; do not forward it.";
-  const text = [message.title, "", ...message.paragraphs.flatMap(paragraph => [paragraph, ""]), ...(message.steps ? message.steps.map((step, index) => `${index + 1}. ${step}`) : []), ...(message.steps ? [""] : []), `${message.cta}:`, message.url, "", message.note || "", "", "— Edith", "Questions? Reply to this email or contact ani@odstdio.com.", "", footer,
+  const text = [message.title, "", ...message.paragraphs.flatMap(paragraph => [paragraph, ""]), ...(message.code ? ["Your sign-in code:", message.code, ""] : []), ...(message.steps ? message.steps.map((step, index) => `${index + 1}. ${step}`) : []), ...(message.steps ? [""] : []), `${message.cta}:`, message.url, "", message.note || "", "", "— Edith", "Questions? Reply to this email or contact ani@odstdio.com.", "", footer,
     ...(message.unsubscribeUrl ? ["", `Stop getting-started emails: ${message.unsubscribeUrl}`] : []), "", "Edith · Outcome Driven Holdings LLC"].join("\n");
   const paragraph = (value: string) => `<p style="margin:0 0 18px;color:${ds.ink};font-family:${escape(ds.font)};font-size:${ds.bodySize}px;line-height:1.75;">${escape(value)}</p>`;
+  const codeBlock = message.code ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 20px;border-collapse:separate;"><tr><td align="center" style="padding:18px 16px;background-color:${ds.paper};border:1px solid ${ds.line};border-radius:${ds.controlRadius}px;font-family:${ds.mono};font-size:28px;font-weight:700;letter-spacing:6px;color:${ds.ink};">${escape(message.code)}</td></tr></table>` : "";
   const steps = message.steps ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0 24px;border-collapse:collapse;">${message.steps.map((step, index) => `<tr><td width="30" valign="top" style="padding:0 10px 12px 0;color:${ds.ink};font-family:${ds.mono};font-size:13px;line-height:1.8;">${index + 1}.</td><td valign="top" style="padding:0 0 12px;color:${ds.ink};font-family:${ds.font};font-size:15px;line-height:1.7;">${escape(step)}</td></tr>`).join("")}</table>` : "";
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${escape(message.subject)}</title></head><body style="margin:0;padding:0;background-color:${ds.paper};color:${ds.ink};font-family:${ds.font};-webkit-text-size-adjust:100%;">
 <div style="display:none;font-size:1px;line-height:1px;color:${ds.paper};max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">${escape(message.preheader)}</div>
@@ -140,7 +158,7 @@ export function renderEmail(input: EmailTemplateInput): RenderedEmail {
 <tr><td style="padding:${ds.padding}px;background-color:${ds.surface};border:1px solid ${ds.line};border-radius:${ds.radius}px;">
 <table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:separate;"><tr><td style="padding:5px 9px;background-color:${ds.accentMuted};border:1px solid ${ds.line};border-radius:${ds.controlRadius}px;font-family:${ds.mono};font-size:10px;font-weight:500;letter-spacing:1px;color:${ds.accent};">${escape(message.eyebrow)}</td></tr></table>
 <h1 style="margin:${ds.labelTitleGap}px 0 ${ds.titleBodyGap}px;font-family:${escape(ds.font)};font-size:${ds.headingSize}px;font-weight:550;letter-spacing:-.6px;line-height:1.2;color:${ds.ink};">${escape(message.title)}</h1>
-${message.paragraphs.map(paragraph).join("")}${steps}
+${message.paragraphs.map(paragraph).join("")}${codeBlock}${steps}
 <table role="presentation" cellpadding="0" cellspacing="0" style="margin:${ds.actionGap}px 0;border-collapse:separate;"><tr><td align="center" bgcolor="${ds.accent}" style="border-radius:${ds.controlRadius}px;background-color:${ds.accent};mso-padding-alt:12px 18px;"><a href="${escape(message.url)}" style="display:inline-block;padding:12px 18px;border:1px solid ${ds.accent};border-radius:${ds.controlRadius}px;color:${ds.accentInk};background-color:${ds.accent};font-family:${ds.font};font-size:14px;font-weight:600;line-height:1.4;text-decoration:none;">${escape(message.cta)}</a></td></tr></table>
 ${message.note ? `<p style="margin:0;padding:16px;background-color:${ds.paper};border:1px solid ${ds.line};border-radius:${ds.controlRadius}px;font-family:${ds.font};font-size:13px;line-height:1.75;color:${ds.muted};">${escape(message.note)}</p>` : ""}
 <p style="margin:24px 0 0;font-family:${ds.font};font-size:14px;line-height:1.8;color:${ds.ink};">A little less catching up.<br>— Edith</p>

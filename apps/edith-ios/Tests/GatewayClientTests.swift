@@ -56,6 +56,41 @@ final class GatewayClientTests: XCTestCase {
         try JSONDecoder().decode(AttentionRequest.self, from: JSONSerialization.data(withJSONObject: fields))
     }
 
+    func testSignInAndPairingCodeParsing() {
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("482910"), "482910")
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("482 910"), "482910")
+        XCTAssertEqual(GatewayClient.normalizeSignInCode("482-910"), "482910")
+        XCTAssertNil(GatewayClient.normalizeSignInCode("12345"))
+        XCTAssertNil(GatewayClient.normalizeSignInCode("12ab56"))
+
+        XCTAssertEqual(GatewayClient.parsePairingCode("ABC-123-XYZ"), "ABC-123-XYZ")
+        XCTAssertEqual(GatewayClient.parsePairingCode("edith://pair?code=ABC-123-XYZ"), "ABC-123-XYZ")
+        XCTAssertEqual(GatewayClient.parsePairingCode("https://engram.ani.computer/app?code=XYZ-789"), "XYZ-789")
+        XCTAssertNil(GatewayClient.parsePairingCode("https://example.com/no-code"))
+        XCTAssertNil(GatewayClient.parsePairingCode("   "))
+    }
+
+    @MainActor
+    func testEmailCodeSignInPersistsSession() async throws {
+        let service = "computer.ani.edith.ios.tests." + UUID().uuidString
+        defer {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        let store = KeychainStore(service: service)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatewayFixture.self]
+        let baseURL = try GatewayClient.baseURL("https://example.invalid")
+        let gateway = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        do {
+            try await gateway.signIn(email: "member@example.invalid", code: "123")
+            XCTFail("Short code must be rejected before hitting the network")
+        } catch GatewayError.invalidSignInCode {}
+        try await gateway.requestSignInLink(email: "member@example.invalid")
+        try await gateway.signIn(email: "member@example.invalid", code: "482 910")
+        XCTAssertEqual(gateway.workspaceID, 42)
+        XCTAssertEqual(try store.session(for: baseURL)?.email, "member@example.invalid")
+    }
+
     @MainActor
     func testAccountPinningPairingAttentionAndRevocation() async throws {
         let service = "computer.ani.edith.ios.tests." + UUID().uuidString
@@ -147,7 +182,7 @@ private final class GatewayFixture: URLProtocol {
         let cookie = "engram_session=ens_" + String(repeating: "b", count: 32)
         let device = String(repeating: "c", count: 32)
         let key = String(repeating: "d", count: 64)
-        let signIn = path == "/api/invites/accept"
+        let signIn = path == "/api/invites/accept" || path == "/api/login/email" || path == "/api/login/code"
         let authorized = request.value(forHTTPHeaderField: "Cookie") == cookie &&
             request.value(forHTTPHeaderField: "X-Engram-Workspace") == "42"
         guard url.host == "example.invalid", request.value(forHTTPHeaderField: "X-Engram-Console") == "1",
@@ -159,6 +194,26 @@ private final class GatewayFixture: URLProtocol {
         var headers = ["Content-Type": "application/json"]
         let json: [String: Any]
         switch (request.httpMethod, path) {
+        case ("POST", "/api/login/email"):
+            json = ["sent": true]
+        case ("POST", "/api/login/code"):
+            guard let body = request.httpBody ?? request.httpBodyStream.map({ stream in
+                stream.open(); defer { stream.close() }
+                var data = Data(); var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count > 0 { data.append(buffer, count: count) } else { break }
+                }
+                return data
+            }),
+                  let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: String],
+                  parsed["email"] == "member@example.invalid",
+                  parsed["code"] == "482910" else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            headers["Set-Cookie"] = cookie + "; HttpOnly; Secure; Path=/; SameSite=Strict"
+            json = ["email": "member@example.invalid", "role": "member", "org": ["id": 42, "name": "Test"]]
         case ("POST", "/api/invites/accept"):
             headers["Set-Cookie"] = cookie + "; HttpOnly; Secure; Path=/; SameSite=Strict"
             json = ["email": "member@example.invalid", "role": "member", "org": ["id": 42, "name": "Test"]]

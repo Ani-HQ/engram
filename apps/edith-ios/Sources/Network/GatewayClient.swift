@@ -13,12 +13,13 @@ struct Revocation: Decodable {
 }
 
 enum GatewayError: LocalizedError, Equatable {
-    case invalidURL, invalidLink, invalidCode, signInRequired, invalidResponse, unavailable, status(Int)
+    case invalidURL, invalidLink, invalidSignInCode, invalidCode, signInRequired, invalidResponse, unavailable, status(Int)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: "Enter an HTTPS gateway address without credentials, a path or a query."
         case .invalidLink: "Paste a sign-in link from this gateway or a valid session token."
+        case .invalidSignInCode: "Enter the 6-digit code from your email."
         case .invalidCode: "Enter the one-time code shown on your Mac."
         case .signInRequired, .status(401): "Sign in to the gateway to continue."
         case .invalidResponse: "The gateway returned an unexpected response. Refresh to check the current status."
@@ -115,20 +116,48 @@ final class GatewayClient {
         return result
     }
 
+    nonisolated static func normalizeSignInCode(_ raw: String) -> String? {
+        let stripped = raw.filter { !$0.isWhitespace && $0 != "-" }
+        guard stripped.count == 6, stripped.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return stripped
+    }
+
+    nonisolated static func parsePairingCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let components = URLComponents(string: trimmed),
+           let scheme = components.scheme?.lowercased(),
+           ["edith", "https", "http"].contains(scheme) {
+            guard let code = components.queryItems?.first(where: { $0.name == "code" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !code.isEmpty, code.utf16.count <= 128 else { return nil }
+            return code
+        }
+        guard trimmed.utf16.count <= 128 else { return nil }
+        return trimmed
+    }
+
     func requestSignInLink(email: String) async throws {
         struct Delivery: Decodable { let sent: Bool }
         let (data, _) = try await send("/api/login/email", method: "POST", body: ["email": email])
         guard try JSONDecoder().decode(Delivery.self, from: data).sent else { throw GatewayError.invalidResponse }
     }
 
+    func signIn(email: String, code: String) async throws {
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanEmail.isEmpty, cleanEmail.contains("@"),
+              let cleanCode = Self.normalizeSignInCode(code) else {
+            throw GatewayError.invalidSignInCode
+        }
+        let (data, response) = try await send("/api/login/code", method: "POST",
+                                              body: ["email": cleanEmail, "code": cleanCode])
+        let secret = try extractSessionCookie(from: response)
+        try finishSignIn(secret: secret, data: data)
+    }
+
     /// Only send the one-use fragment to its issuing gateway. The authenticated
     /// human session from this exchange also authorizes the console endpoints.
     func signIn(token: String) async throws {
-        struct Account: Decodable {
-            struct Org: Decodable { let id: Int; let name: String }
-            let email, role: String
-            let org: Org
-        }
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret: String
         let data: Data
@@ -145,11 +174,24 @@ final class GatewayClient {
             let response: HTTPURLResponse
             (data, response) = try await send("/api/invites/accept", method: "POST",
                                               body: ["token": String(fragment.dropFirst(5))])
-            guard let header = response.value(forHTTPHeaderField: "Set-Cookie"),
-                  let sessionCookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: baseURL)
-                    .first(where: { $0.name == "engram_session" }),
-                  Self.validSession(sessionCookie.value) else { throw GatewayError.invalidResponse }
-            secret = sessionCookie.value
+            secret = try extractSessionCookie(from: response)
+        }
+        try finishSignIn(secret: secret, data: data)
+    }
+
+    private func extractSessionCookie(from response: HTTPURLResponse) throws -> String {
+        guard let header = response.value(forHTTPHeaderField: "Set-Cookie"),
+              let sessionCookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: baseURL)
+                .first(where: { $0.name == "engram_session" }),
+              Self.validSession(sessionCookie.value) else { throw GatewayError.invalidResponse }
+        return sessionCookie.value
+    }
+
+    private func finishSignIn(secret: String, data: Data) throws {
+        struct Account: Decodable {
+            struct Org: Decodable { let id: Int; let name: String }
+            let email, role: String
+            let org: Org
         }
         let actor = try JSONDecoder().decode(Account.self, from: data)
         guard ["owner", "member"].contains(actor.role), !actor.email.isEmpty, actor.org.id > 0 else {
@@ -183,8 +225,7 @@ final class GatewayClient {
             let relayUrl, lanUrl: String?
         }
         guard let session else { throw GatewayError.signInRequired }
-        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty, code.utf16.count <= 128 else { throw GatewayError.invalidCode }
+        guard let code = Self.parsePairingCode(code) else { throw GatewayError.invalidCode }
         let routing = Self.routingID(for: code)
         let signing = P256.Signing.PrivateKey()
         let agreement = Curve25519.KeyAgreement.PrivateKey()

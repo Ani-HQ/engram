@@ -79,6 +79,14 @@ final class AppModel: ObservableObject {
         await syncAPNsRegistration()
     }
 
+    func signIn(email: String, code: String) async throws {
+        guard let gateway else { throw GatewayError.signInRequired }
+        try await gateway.signIn(email: email, code: code)
+        guard self.gateway === gateway else { throw CancellationError() }
+        try activate(gateway)
+        await syncAPNsRegistration()
+    }
+
     func signOut() throws {
         guard let gateway else { return }
         try gateway.signOut()

@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = "system"
+    @State private var signingIn = false
     @State private var pairing = false
     @State private var devices: [RemoteDevice] = []
     @State private var selected: RemoteDevice?
@@ -26,6 +27,9 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if model.gateway?.workspaceName == nil {
+                    account
+                }
                 macs
                 if model.gateway?.workspaceID != nil { deviceList }
                 alerts
@@ -69,6 +73,9 @@ struct SettingsView: View {
             .onChange(of: scenePhase) {
                 if scenePhase == .active { Task { await notifications.refresh() } }
             }
+            .sheet(isPresented: $signingIn, onDismiss: { Task { await reload() } }) {
+                SignInSheetView()
+            }
             .sheet(isPresented: $pairing, onDismiss: { Task { await reload() } }) {
                 PairDeviceView()
             }
@@ -85,6 +92,20 @@ struct SettingsView: View {
         }
         .interactiveDismissDisabled(revoking)
         .tint(Theme.accent)
+    }
+
+    private var account: some View {
+        Section {
+            Button { signingIn = true } label: {
+                Label("Sign in", systemImage: "arrow.right.circle.fill")
+                    .foregroundStyle(Theme.accent)
+            }
+        } header: {
+            Text("Account")
+        } footer: {
+            Text("Sign in with a 6-digit email code to pair Macs and receive push alerts.")
+        }
+        .listRowBackground(Theme.surface)
     }
 
     private var macs: some View {

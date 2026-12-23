@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -3076,9 +3078,15 @@ struct MenuBarPopoverView: View {
                 }
             } else if let offer = status?.activeOffer {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Enter this code in Edith web or mobile:")
+                    Text("Scan on iPhone or enter this code:")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.muted)
+                    HStack {
+                        Spacer()
+                        PairingQRCodeView(payload: offer.pairingCode)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
                     HStack(spacing: 6) {
                         Text(offer.pairingCode)
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -7114,6 +7122,42 @@ private struct AlertHUDCardView: View {
         .onHover { hovering in
             hud.setHovered(alertKey, hovered: hovering)
         }
+    }
+}
+
+private struct PairingQRCodeView: View {
+    let payload: String
+    private static let context = CIContext()
+
+    private var image: NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(payload.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImage = Self.context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: "qrcode")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.black.opacity(0.6))
+            }
+        }
+        .frame(width: 120, height: 120)
+        .padding(8)
+        .background(Color.white)
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityLabel("Pairing QR code")
     }
 }
 

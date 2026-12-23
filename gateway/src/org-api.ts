@@ -12,12 +12,14 @@ import { handleAgentIdentitiesApi } from "./agent-identity";
 import { parseReportedSource } from "./agent-source";
 import { sql } from "./db";
 import {
+  acceptLoginCode,
   authenticateSecret,
   createLoginInvite,
   createSession,
   createSignupInvite,
   issueToken,
   listTokens,
+  normalizeLoginCode,
   revokeToken,
   setTokenWrite,
   setTokenSource,
@@ -45,6 +47,7 @@ import {
   renameWorkspace,
   updatePolicies,
   type Org,
+  type OrgMember,
 } from "./orgs";
 import {
   canManageOrg,
@@ -159,6 +162,7 @@ function text(body: Record<string, unknown> | null, key: string): string | null 
 export async function handlePublicOrgApi(req: Request, url: URL): Promise<Response | null> {
   if (req.method === "POST" && url.pathname === "/api/orgs") return postOrg(req);
   if (req.method === "POST" && url.pathname === "/api/login/email") return postLoginEmail(req);
+  if (req.method === "POST" && url.pathname === "/api/login/code") return postLoginCode(req);
   if (req.method === "POST" && url.pathname === "/api/invites/accept") return postAcceptInvite(req);
   return null;
 }
@@ -396,23 +400,13 @@ async function postLoginEmail(req: Request): Promise<Response> {
   if (!invite) return Response.json({ error: "not found" }, { status: 404 });
   const delivery = await sendMail({
     to: email,
-    ...renderEmail({ template: "login", url: invite.url }),
+    ...renderEmail({ template: "login", url: invite.url, code: invite.code }),
   });
   const result = loginLinkResponse(delivery, invite.url);
   return Response.json(result.body, { status: result.status });
 }
 
-async function postAcceptInvite(req: Request): Promise<Response> {
-  const body = await jsonObject(req);
-  const raw = text(body, "token");
-  if (!raw) return Response.json({ error: "bad request" }, { status: 400 });
-  let accepted;
-  try { accepted = await acceptInvite(raw); }
-  catch (error) {
-    if (error instanceof SignupInviteError) return Response.json({ error: error.message, code: error.code }, { status: error.status });
-    throw error;
-  }
-  if (!accepted) return Response.json({ error: "unauthorized" }, { status: 401 });
+async function respondWithAcceptedSession(accepted: { org: Org; member: OrgMember }): Promise<Response> {
   const payload = await sessionActor(normalizeToken({
     name: accepted.member.email,
     orgId: accepted.org.id,
@@ -430,6 +424,30 @@ async function postAcceptInvite(req: Request): Promise<Response> {
     status: accepted.org.provisioningStatus === "ready" ? 200 : 202,
     headers: { "Set-Cookie": serializeSessionCookie(session) },
   });
+}
+
+async function postLoginCode(req: Request): Promise<Response> {
+  const body = await jsonObject(req);
+  const email = normalizeEmail(text(body, "email") ?? "");
+  const code = normalizeLoginCode(text(body, "code") ?? "");
+  if (!email || !code) return Response.json({ error: "bad request" }, { status: 400 });
+  const accepted = await acceptLoginCode(email, code);
+  if (!accepted) return Response.json({ error: "unauthorized" }, { status: 401 });
+  return respondWithAcceptedSession(accepted);
+}
+
+async function postAcceptInvite(req: Request): Promise<Response> {
+  const body = await jsonObject(req);
+  const raw = text(body, "token");
+  if (!raw) return Response.json({ error: "bad request" }, { status: 400 });
+  let accepted;
+  try { accepted = await acceptInvite(raw); }
+  catch (error) {
+    if (error instanceof SignupInviteError) return Response.json({ error: error.message, code: error.code }, { status: error.status });
+    throw error;
+  }
+  if (!accepted) return Response.json({ error: "unauthorized" }, { status: 401 });
+  return respondWithAcceptedSession(accepted);
 }
 
 async function postToken(req: Request, token: TokenRecord, org: Org): Promise<Response> {

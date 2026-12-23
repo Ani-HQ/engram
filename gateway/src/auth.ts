@@ -1,12 +1,12 @@
 import { failureCode } from "./diagnostics";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type postgres from "postgres";
 import { sql } from "./db";
 import { sha256 } from "./hash";
 import { parseReportedSource } from "./agent-source";
 import { loadConnectionScope } from "./connection-scopes";
 import { authenticateJwt, canonicalResource, isJwt, resourceHost } from "./oauth";
-import { findMemberByEmail, normalizeEmail } from "./orgs";
+import { ensurePersonalOrg, findMemberByEmail, getOrg, memberInOrg, normalizeEmail, type Org, type OrgMember } from "./orgs";
 import { normalizeToken, type ActorRole, type TokenRecord } from "./policies";
 
 export type { TokenRecord, ActorRole } from "./policies";
@@ -239,12 +239,34 @@ export async function revokeSessionSecret(raw: string | null, db: postgres.Sql =
   return result.count > 0;
 }
 
-export async function createLoginInvite(email: string, publicUrl: string, oauthRequestId: string | null = null): Promise<{ raw: string; url: string } | null> {
+export const LOGIN_CODE_MAX_ATTEMPTS = 5;
+export const LOGIN_CODE_TTL_MINUTES = 10;
+
+export function normalizeLoginCode(value: string): string | null {
+  const stripped = value.replace(/[\s-]+/g, "");
+  return /^\d{6}$/.test(stripped) ? stripped : null;
+}
+
+function loginCodeDigest(email: string, code: string): string {
+  return sha256(`login-code:v1:${email}:${code}`);
+}
+
+export async function createLoginInvite(email: string, publicUrl: string, oauthRequestId: string | null = null): Promise<{ raw: string; url: string; code?: string } | null> {
   const member = await findMemberByEmail(email);
   if (!member) return null;
   const raw = `inv_${randomBytes(24).toString("base64url")}`;
+  const code = oauthRequestId === null ? String(randomInt(0, 1_000_000)).padStart(6, "0") : undefined;
+  if (code) {
+    await sql`
+      UPDATE invites
+      SET login_code_hash = NULL, login_code_expires_at = NULL
+      WHERE email = ${member.email}
+        AND created_by = 'login'
+        AND accepted_at IS NULL
+        AND login_code_hash IS NOT NULL`;
+  }
   await sql`
-    INSERT INTO invites (org_id, email, role, sha256_hash, created_by, expires_at, oauth_request_id)
+    INSERT INTO invites (org_id, email, role, sha256_hash, created_by, expires_at, oauth_request_id, login_code_hash, login_code_expires_at, login_code_attempts)
     VALUES (
       ${member.orgId},
       ${member.email},
@@ -252,9 +274,69 @@ export async function createLoginInvite(email: string, publicUrl: string, oauthR
       ${sha256(raw)},
       'login',
       now() + interval '1 day',
-      ${oauthRequestId}
+      ${oauthRequestId},
+      ${code ? loginCodeDigest(member.email, code) : null},
+      ${code ? sql`now() + interval '10 minutes'` : null},
+      0
     )`;
-  return { raw, url: `${publicUrl.replace(/\/$/, "")}/app#join=${raw}` };
+  return { raw, url: `${publicUrl.replace(/\/$/, "")}/app#join=${raw}`, ...(code ? { code } : {}) };
+}
+
+export async function acceptLoginCode(email: string, rawCode: string, db: postgres.Sql = sql): Promise<{ org: Org; member: OrgMember } | null> {
+  const normalized = normalizeEmail(email);
+  const code = normalizeLoginCode(rawCode);
+  if (!normalized || !code) return null;
+  const result = await db.begin(async tx => {
+    const rows = await tx`
+      SELECT * FROM invites
+      WHERE email = ${normalized}
+        AND created_by = 'login'
+        AND accepted_at IS NULL
+        AND signup_invite_id IS NULL
+        AND oauth_request_id IS NULL
+        AND login_code_hash IS NOT NULL
+        AND login_code_expires_at > now()
+        AND expires_at > now()
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+      FOR UPDATE`;
+    if (!rows.length) return null;
+    const row = rows[0];
+    const expected = Buffer.from(String(row.login_code_hash), "hex");
+    const actual = Buffer.from(loginCodeDigest(normalized, code), "hex");
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+      const attempts = Number(row.login_code_attempts ?? 0) + 1;
+      if (attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
+        await tx`
+          UPDATE invites
+          SET login_code_attempts = ${attempts}, login_code_hash = NULL, login_code_expires_at = NULL
+          WHERE id = ${row.id}`;
+      } else {
+        await tx`
+          UPDATE invites
+          SET login_code_attempts = ${attempts}
+          WHERE id = ${row.id}`;
+      }
+      return null;
+    }
+    const claimed = await tx`
+      UPDATE invites
+      SET accepted_at = now(), login_code_hash = NULL, login_code_expires_at = NULL
+      WHERE id = ${row.id} AND accepted_at IS NULL
+      RETURNING *`;
+    if (!claimed.length) return null;
+    const invite = claimed[0];
+    const org = await getOrg(Number(invite.org_id), tx as unknown as postgres.Sql);
+    const member = org ? await memberInOrg(org.id, normalized, tx as unknown as postgres.Sql) : null;
+    if (!org || !member) return null;
+    return { org, member };
+  });
+  if (result && result.org.kind !== "personal") {
+    await ensurePersonalOrg(result.member.email, db).catch(e => {
+      console.error("[org] personal org failed:", failureCode(e));
+    });
+  }
+  return result;
 }
 
 export async function createSignupInvite(

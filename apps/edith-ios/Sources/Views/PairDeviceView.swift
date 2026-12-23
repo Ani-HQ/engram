@@ -4,15 +4,11 @@ struct PairDeviceView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
-    @State private var email = ""
-    @State private var credential = ""
-    @State private var sentLink = false
-    @State private var busy: Step?
+    @State private var scanningQR = false
+    @State private var busy = false
     @State private var problem: String?
     @State private var paired: HostBinding?
-    @FocusState private var focused: Step?
-
-    private enum Step { case email, signIn, pair }
+    @FocusState private var codeFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -35,7 +31,12 @@ struct PairDeviceView: View {
                     if let workspace = model.gateway?.workspaceName {
                         codeSection(workspace)
                     } else {
-                        signInSection
+                        SignInSection(
+                            problem: $problem,
+                            footerText: "After signing in, scan the QR code or enter the one-time code from your Mac."
+                        ) {
+                            codeFocused = true
+                        }
                     }
                     if let problem {
                         Notice(text: problem).listRowBackground(Theme.paper).listRowInsets(EdgeInsets())
@@ -43,7 +44,7 @@ struct PairDeviceView: View {
                     GatewaySection()
                 }
             }
-            .disabled(busy != nil)
+            .disabled(busy)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(Theme.paper)
@@ -54,74 +55,44 @@ struct PairDeviceView: View {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 } else {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { dismiss() }.disabled(busy != nil)
+                        Button("Cancel") { dismiss() }.disabled(busy)
+                    }
+                }
+            }
+            .sheet(isPresented: $scanningQR) {
+                QRScannerSheet { scanned in
+                    if let parsed = GatewayClient.parsePairingCode(scanned) {
+                        code = parsed
+                        submitPair()
+                    } else {
+                        problem = "That QR code isn’t an Edith pairing code."
                     }
                 }
             }
         }
         .tint(Theme.accent)
-        .interactiveDismissDisabled(busy != nil)
+        .interactiveDismissDisabled(busy)
         .onChange(of: model.gatewayURL) { clearFields() }
         .onDisappear { clearFields() }
     }
 
-    private var signInSection: some View {
-        Section {
-            Text("Sign in with the account you use in the Edith menu bar on your Mac.")
-                .foregroundStyle(Theme.muted)
-            TextField("Email address", text: $email)
-                .textContentType(.emailAddress)
-                .keyboardType(.emailAddress)
-                .focused($focused, equals: .email)
-                .onSubmit { submit(.email) }
-            Button { submit(.email) } label: {
-                if busy == .email { ProgressView("Sending…") }
-                else { Text(sentLink ? "Send another link" : "Email a sign-in link") }
-            }
-            .disabled(blank(email))
-            if sentLink {
-                Label {
-                    Text("Link sent. Copy the link from your email without opening it, then paste it below.")
-                        .font(.callout)
-                } icon: {
-                    Glyph("check", size: 20).foregroundStyle(Theme.accent)
-                }
-            }
-            SecureField("Sign-in link or session token", text: $credential)
-                .textContentType(.oneTimeCode)
-                .privacySensitive()
-                .focused($focused, equals: .signIn)
-                .onSubmit { submit(.signIn) }
-            Button { submit(.signIn) } label: {
-                if busy == .signIn { ProgressView("Signing in…") }
-                else { Text("Sign in") }
-            }
-            .buttonStyle(PrimaryAction())
-            .disabled(blank(credential))
-        } header: {
-            Text("Workspace account")
-        } footer: {
-            Text("After signing in, enter the one-time code from your Mac.")
-        }
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .listRowBackground(Theme.surface)
-    }
-
     private func codeSection(_ workspace: String) -> some View {
         Section {
-            Text("Open Edith in the Mac menu bar and choose “Pair Phone”. Enter the code within five minutes.")
+            Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then scan the QR code or enter it below.")
                 .foregroundStyle(Theme.muted)
+            Button { scanningQR = true } label: {
+                Label("Scan QR code", systemImage: "qrcode.viewfinder")
+            }
             SecureField("One-time code", text: $code)
                 .font(.body.monospaced())
                 .textContentType(.oneTimeCode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .privacySensitive()
-                .focused($focused, equals: .pair)
-                .onSubmit { submit(.pair) }
-            Button { submit(.pair) } label: {
-                if busy == .pair { ProgressView("Pairing…") }
+                .focused($codeFocused)
+                .onSubmit { submitPair() }
+            Button { submitPair() } label: {
+                if busy { ProgressView("Pairing…") }
                 else { Text("Pair Mac") }
             }
             .buttonStyle(PrimaryAction())
@@ -140,46 +111,25 @@ struct PairDeviceView: View {
 
     private func clearFields() {
         code = ""
-        credential = ""
-        email = ""
-        sentLink = false
         problem = nil
     }
 
-    private func submit(_ step: Step) {
-        let input = step == .pair ? code : step == .email ? email : credential
-        guard busy == nil, !blank(input) else { return }
-        busy = step
+    private func submitPair() {
+        guard !busy, !blank(code) else { return }
+        busy = true
         problem = nil
-        focused = nil
+        codeFocused = false
         Task {
-            defer { busy = nil }
+            defer { busy = false }
             do {
-                guard let gateway = model.gateway else {
-                    problem = "Unlock your device and try opening the gateway again."
-                    return
-                }
-                switch step {
-                case .email:
-                    try await gateway.requestSignInLink(email: input.trimmingCharacters(in: .whitespacesAndNewlines))
-                    sentLink = true
-                    focused = .signIn
-                case .signIn:
-                    try await model.signIn(input)
-                    clearFields()
-                    focused = .pair
-                case .pair:
-                    try await model.pair(input)
-                    clearFields()
-                    paired = model.activeHost
-                }
-            } catch GatewayError.status(401) where step == .signIn {
-                problem = "This link or session has expired or was already used. Request a new link."
-            } catch GatewayError.status(401) where step == .pair {
+                try await model.pair(code)
+                clearFields()
+                paired = model.activeHost
+            } catch GatewayError.status(401) {
                 try? model.signOut()
                 clearFields()
                 problem = "Your session expired. Sign in again to pair your Mac."
-            } catch GatewayError.status(409) where step == .pair {
+            } catch GatewayError.status(409) {
                 problem = "Check the workspace and use a fresh pairing code from your Mac."
             } catch {
                 problem = gatewayProblem(error)

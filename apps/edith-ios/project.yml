@@ -25,6 +25,7 @@ targets:
     info:
       path: .build/Info.plist
       properties:
+        NSCameraUsageDescription: Scan the pairing QR code shown in Edith on your Mac.
         UIBackgroundModes:
           - remote-notification
     settings:

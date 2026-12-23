@@ -523,6 +523,10 @@ export async function migrate(options: { force?: boolean } = {}) {
     )`;
   await sql`ALTER TABLE invites ALTER COLUMN org_id DROP NOT NULL`;
   await sql`ALTER TABLE invites ADD COLUMN IF NOT EXISTS pending_name text`;
+  await sql`ALTER TABLE invites ADD COLUMN IF NOT EXISTS login_code_hash text`;
+  await sql`ALTER TABLE invites ADD COLUMN IF NOT EXISTS login_code_expires_at timestamptz`;
+  await sql`ALTER TABLE invites ADD COLUMN IF NOT EXISTS login_code_attempts int NOT NULL DEFAULT 0`;
+  await sql`CREATE INDEX IF NOT EXISTS invites_active_login_code_idx ON invites (email, created_at DESC) WHERE created_by = 'login' AND accepted_at IS NULL AND login_code_hash IS NOT NULL`;
 
   await sql`
     CREATE TABLE IF NOT EXISTS share_rules (

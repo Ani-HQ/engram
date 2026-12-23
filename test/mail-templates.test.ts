@@ -66,6 +66,21 @@ describe("shared email renderer", () => {
     expect(() => renderEmail({ template: "login", url: action, expiresAt: "not-a-date" })).toThrow("valid timestamp");
   });
 
+  test("renders optional 6-digit login code cleanly alongside the magic link", () => {
+    const message = renderEmail({ template: "login", url: action, code: "482910" });
+    expect(message.subject).toBe("Your Edith sign-in code");
+    expect(message.text).toContain("482910");
+    expect(message.text).toContain(action);
+    expect(message.html).toContain(">482910<");
+    expect(message.html).toContain(`href="${action}"`);
+    expect((message.html.match(/<a\s/g) || []).length).toBe(1);
+    expect(message.html).not.toMatch(/<(script|svg|img|style|iframe|link)\b/i);
+    expect(message.html).not.toContain("var(--");
+    expect(message.text.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
+    expect(message.html.replaceAll("engram.example", "example.test").toLowerCase()).not.toContain("engram");
+    expect(() => renderEmail({ template: "login", url: action, code: "12ab56" })).toThrow("Login code must be 6 digits.");
+  });
+
   test("derives email-safe inline values from the canonical design system", () => {
     const css = readFileSync(new URL("../web/design-system.css", import.meta.url), "utf8"), message = renderEmail(sample("welcome"));
     for (const token of ["paper", "ink", "lime", "lilac", "apricot"] as const) expect(css).toContain(`--ds-${token}: ${EMAIL_DESIGN_TOKENS[token]};`);
