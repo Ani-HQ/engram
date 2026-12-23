@@ -222,8 +222,32 @@ pub struct HubState {
     pub connected_remote_routes: Mutex<std::collections::HashSet<String>>,
 }
 
+// Use a fresh file handle per drain so threads and processes sharing the queue
+// exclude each other. Closing the handle releases the lock, including on exit.
+fn try_lock_wal_drain(data_dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("wal-drain.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 impl HubState {
     pub fn drain_wal(&self, limit: i64) -> (usize, usize) {
+        let _drain_lock = match try_lock_wal_drain(&self.data_dir) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return (0, 0),
+            Err(error) => {
+                eprintln!("Failed to lock offline queue for sync: {error}");
+                return (0, 1);
+            }
+        };
         let Ok(Some(cred)) = self.credentials.load() else {
             return (0, 0);
         };
@@ -1748,5 +1772,21 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
             thread::sleep(Duration::from_secs(1));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wal_drain_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_drains_skip_until_the_active_drain_finishes() {
+        let dir = std::env::temp_dir().join(format!("engramd-drain-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let active = try_lock_wal_drain(&dir).unwrap().unwrap();
+        assert!(try_lock_wal_drain(&dir).unwrap().is_none());
+        drop(active);
+        assert!(try_lock_wal_drain(&dir).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
