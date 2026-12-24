@@ -435,11 +435,15 @@ final class GatewayClient {
             moreReported: inbox.moreReported ?? false
         )
         let inboxIDs = Set(result.requests.map(\.id))
-        if !result.isPartial {
-            fetchedRequests = fetchedRequests.filter { key, _ in
-                inboxIDs.contains(key) || (requestSeq[key] ?? 0) > gen
-            }
+        let nextFetched = fetchedRequests.filter { key, _ in
+            if inboxIDs.contains(key) { return true }
+            if (requestSeq[key] ?? 0) > gen { return true }
+            let truncatedForKind = key.hasPrefix("erp_") ? result.moreReported : result.moreRequests
+            if truncatedForKind { return true }
+            requestSeq[key] = gen
+            return false
         }
+        fetchedRequests = nextFetched
         var merged: [AttentionRequest] = []
         merged.reserveCapacity(result.requests.count)
         for req in result.requests {
@@ -451,14 +455,8 @@ final class GatewayClient {
                 requestSeq[req.id] = gen
             }
         }
-        if result.isPartial {
-            for (id, req) in fetchedRequests where !inboxIDs.contains(id) {
-                merged.append(req)
-            }
-        } else {
-            for (id, req) in fetchedRequests where !inboxIDs.contains(id) && (requestSeq[id] ?? 0) > gen {
-                merged.append(req)
-            }
+        for (id, req) in fetchedRequests where !inboxIDs.contains(id) {
+            merged.append(req)
         }
         requests = merged
         return result
@@ -500,6 +498,8 @@ final class GatewayClient {
         guard requests.contains(request) else { throw GatewayError.unavailable }
         let body = try request.decisionBody(choice: choice, optionID: optionID, steeringNote: steeringNote)
         // A timed-out decision has unknown delivery. Require a refresh before retrying.
+        attentionSeq &+= 1
+        requestSeq[request.id] = attentionSeq
         requests.removeAll { $0.id == request.id }
         fetchedRequests.removeValue(forKey: request.id)
         let result: Result = try await self.request("\(attentionPath)/\(request.id)/decision", method: "POST", body: body)

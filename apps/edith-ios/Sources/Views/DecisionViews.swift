@@ -302,7 +302,7 @@ struct AttentionDetailView: View {
     private func loadDetail() async {
         lookupError = nil
         await model.refresh()
-        if model.requests.first(where: { $0.id == id }) == nil && model.refreshError == nil {
+        if (model.requests.first(where: { $0.id == id }) == nil || model.uncertain.contains(id)) && model.refreshError == nil {
             await fetchByID()
         }
     }
@@ -469,7 +469,14 @@ struct NativeReview: View {
                 }
 
                 if uncertain || model.refreshError != nil {
-                    Button("Check status") { Task { await model.refresh() } }
+                    Button("Check status") {
+                        Task {
+                            await model.refresh()
+                            if model.uncertain.contains(request.id) && model.refreshError == nil {
+                                _ = await model.fetchRequest(id: request.id)
+                            }
+                        }
+                    }
                         .buttonStyle(SecondaryAction())
                         .disabled(resolvingAny)
                 } else if request.status == "pending" && request.canDecide {
@@ -946,7 +953,7 @@ struct GateReview: View {
             defer { checkingHost = false }
             do {
                 try await relay.refreshHostCatalog()
-                checkHostMessage = "Requested a live session refresh. If this prompt stays unconfirmed, check the session on your Mac."
+                checkHostMessage = "Checked host connection. Confirm status on your Mac if this request stays open."
             } catch {
                 checkHostIsError = true
                 checkHostMessage = "Couldn’t reach your Mac to refresh session state. Check the session on your Mac."

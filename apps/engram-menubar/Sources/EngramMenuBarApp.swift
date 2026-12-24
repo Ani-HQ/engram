@@ -1143,6 +1143,7 @@ final class DaemonController: ObservableObject {
     @Published var scopeHints: [String: String] = [:]
     @Published var scopeSaveErrors: [String: ScopeSaveError] = [:]
     @Published var savingScopeConnectionIds: Set<String> = []
+    @Published var pendingScopeOverrides: [String: (accessMode: String, spheres: [String])] = [:]
     @Published var delegatePrompt: String = ""
     @Published var delegateSphere: String = "work"
     @Published var delegateCwd: String = ""
@@ -1592,7 +1593,14 @@ final class DaemonController: ObservableObject {
                         self.selectedHostPreset = HostPreset(rawValue: host) ?? .custom
                         if self.selectedHostPreset == .custom { self.customHost = host }
                     }
+                    let previousWorkspaceId = self.overview?.workspace?.id
+                    if !decoded.daemon.companionLinked || (previousWorkspaceId != nil && decoded.workspace?.id != previousWorkspaceId) {
+                        self.pendingScopeOverrides.removeAll()
+                    }
                     self.overview = decoded
+                    if !self.pendingScopeOverrides.isEmpty {
+                        self.reconcilePendingScopeOverrides(with: decoded)
+                    }
                     if bootGen == nil || bootGen == self.bootGeneration {
                         self.hubBootPhase = .idle
                     }
@@ -1716,6 +1724,35 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    private static func normalizedSpheres(_ spheres: [String]) -> Set<String> {
+        if spheres.isEmpty || spheres.contains("all") {
+            return ["all"]
+        }
+        return Set(spheres)
+    }
+
+    func effectiveScope(connectionId: String?, accessMode: String, spheres: [String]) -> (accessMode: String, spheres: [String]) {
+        if let connectionId, let override = pendingScopeOverrides[connectionId] {
+            return override
+        }
+        return (accessMode: accessMode, spheres: spheres)
+    }
+
+    private func reconcilePendingScopeOverrides(with overview: AdminOverview) {
+        for (connectionId, override) in pendingScopeOverrides {
+            let expectedSpheres = Self.normalizedSpheres(override.spheres)
+            if let agent = overview.localAgents.first(where: { $0.connectionId == connectionId }) {
+                if agent.accessMode == override.accessMode && Self.normalizedSpheres(agent.spheres) == expectedSpheres {
+                    pendingScopeOverrides.removeValue(forKey: connectionId)
+                }
+            } else if let conn = overview.cloudConnections.first(where: { $0.id == connectionId }) {
+                if conn.accessMode == override.accessMode && Self.normalizedSpheres(conn.spheres) == expectedSpheres {
+                    pendingScopeOverrides.removeValue(forKey: connectionId)
+                }
+            }
+        }
+    }
+
     func toggleCompartmentScope(
         connectionId: String,
         tokenName: String?,
@@ -1724,24 +1761,27 @@ final class DaemonController: ObservableObject {
         toggling slug: String
     ) {
         guard !savingScopeConnectionIds.contains(connectionId) else { return }
-        let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
+        let effective = effectiveScope(connectionId: connectionId, accessMode: accessMode, spheres: currentSpheres)
+        let activeMode = effective.accessMode
+        let activeSpheres = effective.spheres
+        let allSelected = activeSpheres.contains("all") || activeSpheres.isEmpty
         if allSelected {
             scopeHints.removeValue(forKey: connectionId)
-            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: [slug])
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: activeMode, spheres: [slug])
             return
         }
-        if currentSpheres.contains(slug) {
-            let remaining = currentSpheres.filter { $0 != slug }
+        if activeSpheres.contains(slug) {
+            let remaining = activeSpheres.filter { $0 != slug }
             guard !remaining.isEmpty else {
                 scopeHints[connectionId] = "Choose another compartment or select All."
                 return
             }
             scopeHints.removeValue(forKey: connectionId)
-            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: remaining)
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: activeMode, spheres: remaining)
         } else {
             scopeHints.removeValue(forKey: connectionId)
-            let next = currentSpheres.filter { $0 != "all" } + [slug]
-            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: next)
+            let next = activeSpheres.filter { $0 != "all" } + [slug]
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: activeMode, spheres: next)
         }
     }
 
@@ -1760,6 +1800,7 @@ final class DaemonController: ObservableObject {
         remoteAdmin("POST", "/admin/permissions/scope", payload) { [weak self] code, _, error in
             guard let self else { return }
             if Self.isHTTPSuccess(code, error: error) {
+                self.pendingScopeOverrides[connectionId] = (accessMode: accessMode, spheres: spheres)
                 self.setActionFeedback("Permissions updated", tone: .accent, ttl: 4)
                 self.refreshOverview(force: true) { [weak self] in
                     self?.savingScopeConnectionIds.remove(connectionId)
@@ -2490,6 +2531,7 @@ final class DaemonController: ObservableObject {
             guard let self else { return }
             if Self.isHTTPSuccess(code, error: error) {
                 self.compiledRule = nil
+                self.pendingScopeOverrides.removeAll()
                 self.setActionFeedback("Mac unlinked", tone: .neutral, ttl: 4)
             } else {
                 self.setActionFeedback("Could not unlink Mac (HTTP \(code))", tone: .danger)
@@ -3070,6 +3112,7 @@ final class DaemonController: ObservableObject {
         draft.error = nil
         hudController?.setPendingPairBusy(true)
         remoteError = nil
+        remoteActionError = nil
         remoteAdmin("POST", "/admin/remote/confirm", ["capsMask": Int(mask)]) { [weak self] code, data, err in
             guard let self else { return }
             self.isRemoteBusy = false
@@ -4867,8 +4910,9 @@ struct MenuBarPopoverView: View {
                             expandedId = isExpanded ? nil : "local:\(agent.harness)"
                         }
                     } label: {
+                        let scope = controller.effectiveScope(connectionId: agent.connectionId, accessMode: agent.accessMode, spheres: agent.spheres)
                         HStack(spacing: EdithTokens.Space.xs) {
-                            Text(agent.accessMode == "read" ? "Read-only" : "Permissions")
+                            Text(scope.accessMode == "read" ? "Read-only" : "Permissions")
                             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 8.5, weight: .semibold))
                         }
@@ -4891,11 +4935,12 @@ struct MenuBarPopoverView: View {
                 EdithHairline()
                 VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
                     if companionLinked, let connId = agent.connectionId {
+                        let scope = controller.effectiveScope(connectionId: connId, accessMode: agent.accessMode, spheres: agent.spheres)
                         scopeEditor(
                             connectionId: connId,
                             tokenName: agent.tokenName,
-                            currentMode: agent.accessMode,
-                            currentSpheres: agent.spheres,
+                            currentMode: scope.accessMode,
+                            currentSpheres: scope.spheres,
                             availableSpheres: spheres
                         )
                     } else if companionLinked {
@@ -4963,11 +5008,12 @@ struct MenuBarPopoverView: View {
                                     fallbackSymbol: conn.kind == "oauth" ? "globe" : "key.fill"
                                 )
                                 VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                                    let scope = controller.effectiveScope(connectionId: conn.id, accessMode: conn.accessMode, spheres: conn.spheres)
                                     Text(conn.displayName)
                                         .font(EdithTokens.Typography.bodyMedium)
                                         .foregroundStyle(EdithBrand.ink)
                                         .lineLimit(1)
-                                    Text("\(conn.accessMode == "read" ? "Read-only" : "Read and write") · \(sphereSummary(conn.spheres))")
+                                    Text("\(scope.accessMode == "read" ? "Read-only" : "Read and write") · \(sphereSummary(scope.spheres))")
                                         .font(EdithTokens.Typography.metadata)
                                         .foregroundStyle(EdithBrand.muted)
                                         .lineLimit(2)
@@ -4988,12 +5034,13 @@ struct MenuBarPopoverView: View {
                         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
                         if isExpanded {
+                            let scope = controller.effectiveScope(connectionId: conn.id, accessMode: conn.accessMode, spheres: conn.spheres)
                             EdithHairline()
                             scopeEditor(
                                 connectionId: conn.id,
                                 tokenName: conn.kind == "token" ? conn.name : nil,
-                                currentMode: conn.accessMode,
-                                currentSpheres: conn.spheres,
+                                currentMode: scope.accessMode,
+                                currentSpheres: scope.spheres,
                                 availableSpheres: ov.spheres
                             )
                             .padding(EdithTokens.Space.md)
@@ -5245,8 +5292,9 @@ struct MenuBarPopoverView: View {
         if agent.connectionMode != "hub" {
             return "Direct configuration"
         }
-        let modeLabel = agent.accessMode == "read" ? "Read-only" : "Read and write"
-        return "\(modeLabel) · \(sphereSummary(agent.spheres))"
+        let scope = controller.effectiveScope(connectionId: agent.connectionId, accessMode: agent.accessMode, spheres: agent.spheres)
+        let modeLabel = scope.accessMode == "read" ? "Read-only" : "Read and write"
+        return "\(modeLabel) · \(sphereSummary(scope.spheres))"
     }
 
     private func sphereSummary(_ spheres: [String]) -> String {

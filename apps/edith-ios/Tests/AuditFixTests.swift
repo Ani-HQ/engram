@@ -254,4 +254,251 @@ final class AuditFixTests: XCTestCase {
         XCTAssertEqual(history.scrollbackResponseCount, 1)
         XCTAssertTrue(history.exhausted)
     }
+
+    func testNativeCanDecideAndQueuedRespect24HourExpiry() throws {
+        let oldCreated = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-86_400 - 300))
+        let staleNative = try decodeRequest(baseJSON(
+            source: "native",
+            status: "pending",
+            canDecide: true,
+            expiresAt: NSNull(),
+            createdAt: oldCreated
+        ))
+        XCTAssertTrue(staleNative.isExpired)
+        XCTAssertFalse(staleNative.canDecide, "cached native permissions older than 24h without expiresAt must not remain actionable")
+        XCTAssertFalse(staleNative.isPendingReadOnly)
+
+        let staleQueued = try decodeRequest(baseJSON(
+            source: "native",
+            status: "decision_queued",
+            canDecide: false,
+            expiresAt: NSNull(),
+            createdAt: oldCreated
+        ))
+        XCTAssertTrue(staleQueued.isExpired)
+        XCTAssertFalse(staleQueued.isAwaitingConfirmation, "24h-expired queued native requests must leave awaiting confirmation")
+
+        let freshReport = try decodeRequest(baseJSON(
+            id: "erp_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210_b_0",
+            source: "reported",
+            status: "pending",
+            canDecide: false,
+            expiresAt: NSNull(),
+            createdAt: oldCreated
+        ))
+        XCTAssertFalse(freshReport.isExpired, "open checkpoint reports remain exempt from 24h expiry")
+    }
+
+    private func makeMockGateway(handler: @escaping @Sendable (URLRequest) throws -> (Int, Data)) throws -> (GatewayClient, String) {
+        let service = "computer.ani.edith.ios.audit." + UUID().uuidString
+        let store = KeychainStore(service: service)
+        let baseURL = try GatewayClient.baseURL("https://audit.invalid")
+        try store.setSession(GatewaySession(token: "engram_session=ens_test", email: "test@example.invalid", workspaceID: 7, workspaceName: "Audit"), for: baseURL)
+        AuditURLProtocol.handler = handler
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AuditURLProtocol.self]
+        let client = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        return (client, service)
+    }
+
+    func testPartialPollingIsolatesKindsAndCompletePollBumpsGeneration() async throws {
+        let earID = "ear_" + String(repeating: "11", count: 16)
+        let erpID = "erp_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210_b_0"
+        let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let earJSON = baseJSON(id: earID, expiresAt: future)
+        let erpJSON = baseJSON(id: erpID, source: "reported", status: "pending", canDecide: false, expiresAt: NSNull())
+
+        let state = AuditRequestState(responses: [
+            "GET /api/attention": [
+                (200, try JSONSerialization.data(withJSONObject: ["requests": [earJSON, erpJSON], "moreRequests": false, "moreReported": false])),
+                // Only moreReported is true: omitted ear_ must be dropped, omitted erp_ must be preserved.
+                (200, try JSONSerialization.data(withJSONObject: ["requests": [], "moreRequests": false, "moreReported": true]))
+            ]
+        ])
+        let (gateway, service) = try makeMockGateway { req in try state.respond(req) }
+        defer {
+            AuditURLProtocol.handler = nil
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        let model = AppModel()
+        model.installForTesting(gateway: gateway)
+
+        await model.refresh()
+        XCTAssertEqual(Set(model.requests.map(\.id)), [earID, erpID])
+
+        await model.refresh()
+        XCTAssertEqual(Set(model.requests.map(\.id)), [erpID], "moreReported=true must keep erp_ while dropping omitted ear_")
+
+        // Now verify an older in-flight individual lookup started BEFORE a complete poll cannot restore ear_.
+        let lookupStarted = expectation(description: "lookup started")
+        let releaseLookup = DispatchSemaphore(value: 0)
+        let pollCounter = AuditCounter()
+        AuditURLProtocol.handler = { req in
+            if req.url?.path() == "/api/attention/\(earID)" {
+                lookupStarted.fulfill()
+                releaseLookup.wait()
+                return (200, try JSONSerialization.data(withJSONObject: ["request": earJSON]))
+            }
+            if req.url?.path() == "/api/attention" {
+                let count = pollCounter.next()
+                let body: [String: Any] = count == 1
+                    ? ["requests": [earJSON], "moreRequests": false, "moreReported": false]
+                    : ["requests": [], "moreRequests": false, "moreReported": false]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            return (404, Data(#"{"error":"not_found"}"#.utf8))
+        }
+        await model.refresh()
+        XCTAssertTrue(model.requests.contains(where: { $0.id == earID }))
+
+        let staleLookup = Task { await model.fetchRequest(id: earID) }
+        await fulfillment(of: [lookupStarted], timeout: 2)
+        await model.refresh() // complete poll omitting ear_ bumps generation
+        XCTAssertFalse(model.requests.contains(where: { $0.id == earID }))
+
+        releaseLookup.signal()
+        _ = await staleLookup.value
+        XCTAssertFalse(model.requests.contains(where: { $0.id == earID }), "stale lookup must not resurrect request removed by complete poll")
+    }
+
+    func testFailedPostBumpsGenerationSoStaleGetCannotClearUncertain() async throws {
+        let earID = "ear_" + String(repeating: "22", count: 16)
+        let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let earJSON = baseJSON(id: earID, expiresAt: future)
+
+        let getStarted = expectation(description: "pre-submission GET started")
+        let releaseGet = DispatchSemaphore(value: 0)
+        let (gateway, service) = try makeMockGateway { req in
+            let path = req.url?.path() ?? ""
+            if req.httpMethod == "GET", path == "/api/attention" {
+                return (200, try JSONSerialization.data(withJSONObject: ["requests": [earJSON], "moreRequests": false, "moreReported": false]))
+            }
+            if req.httpMethod == "GET", path == "/api/attention/\(earID)" {
+                getStarted.fulfill()
+                releaseGet.wait()
+                return (200, try JSONSerialization.data(withJSONObject: ["request": earJSON]))
+            }
+            if req.httpMethod == "POST", path == "/api/attention/\(earID)/decision" {
+                throw URLError(.timedOut)
+            }
+            return (404, Data(#"{"error":"not_found"}"#.utf8))
+        }
+        defer {
+            AuditURLProtocol.handler = nil
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+
+        let model = AppModel()
+        model.installForTesting(gateway: gateway)
+        await model.refresh()
+        let req = try XCTUnwrap(model.requests.first)
+
+        let staleGet = Task { await model.fetchRequest(id: earID) }
+        await fulfillment(of: [getStarted], timeout: 2)
+
+        let ok = await model.resolve(req, choice: "approve")
+        XCTAssertFalse(ok)
+        XCTAssertTrue(model.uncertain.contains(earID))
+
+        releaseGet.signal()
+        _ = await staleGet.value
+        XCTAssertTrue(model.uncertain.contains(earID), "pre-submission GET must not clear uncertain state after failed POST")
+    }
+
+    func testConfirmationErrorIsIsolatedPerAttempt() async throws {
+        let idA = "ear_" + String(repeating: "33", count: 16)
+        let idB = "ear_" + String(repeating: "44", count: 16)
+        let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let jsonA = baseJSON(id: idA, expiresAt: future)
+        let jsonB = baseJSON(id: idB, expiresAt: future)
+        let resolvedB = baseJSON(id: idB, status: "decision_queued", canDecide: false, expiresAt: future)
+
+        let (gateway, service) = try makeMockGateway { req in
+            let path = req.url?.path() ?? ""
+            if req.httpMethod == "GET", path == "/api/attention" {
+                return (200, try JSONSerialization.data(withJSONObject: ["requests": [jsonA, jsonB], "moreRequests": false, "moreReported": false]))
+            }
+            if req.httpMethod == "POST", path == "/api/attention/\(idB)/decision" {
+                var body = resolvedB
+                body["decision"] = "approve"
+                return (200, try JSONSerialization.data(withJSONObject: ["request": body]))
+            }
+            return (404, Data(#"{"error":"not_found"}"#.utf8))
+        }
+        defer {
+            AuditURLProtocol.handler = nil
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+
+        let model = AppModel()
+        model.installForTesting(gateway: gateway)
+        model.problem = "Stale error from approval A"
+
+        await model.notifications.onRemoteAction?(idB, .permission, .approve)
+        let approvalB = try XCTUnwrap(model.approval)
+        XCTAssertEqual(approvalB.id, idB)
+
+        let confirmError = await approvalB.confirm()
+        XCTAssertNil(confirmError, "successful confirmation for B must not leak stale model.problem from A")
+    }
+}
+
+private final class AuditCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+private final class AuditRequestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var responses: [String: [(Int, Data)]]
+
+    init(responses: [String: [(Int, Data)]]) {
+        self.responses = responses
+    }
+
+    func respond(_ request: URLRequest) throws -> (Int, Data) {
+        let key = "\(request.httpMethod ?? "GET") \(request.url?.path() ?? "")"
+        lock.lock()
+        defer { lock.unlock() }
+        guard var list = responses[key], !list.isEmpty else {
+            return (404, Data(#"{"error":"not_found"}"#.utf8))
+        }
+        let next = list.removeFirst()
+        responses[key] = list
+        return next
+    }
+}
+
+private final class AuditURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (Int, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let req = request
+        let protocolInstance = self
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let (status, data) = try handler(req)
+                guard let client = protocolInstance.client else { return }
+                let response = HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client.urlProtocol(protocolInstance, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocol(protocolInstance, didLoad: data)
+                client.urlProtocolDidFinishLoading(protocolInstance)
+            } catch {
+                protocolInstance.client?.urlProtocol(protocolInstance, didFailWithError: error)
+            }
+        }
+    }
 }

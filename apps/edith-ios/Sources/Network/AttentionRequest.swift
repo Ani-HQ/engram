@@ -104,7 +104,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     var isActionable: Bool { canDecide }
 
     var isAwaitingConfirmation: Bool {
-        ["decision_queued", "decision_returned", "acknowledged"].contains(status)
+        ["decision_queued", "decision_returned", "acknowledged"].contains(status) && !isExpired
     }
 
     var isPendingReadOnly: Bool {
@@ -171,7 +171,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     }
 
     var canDecide: Bool {
-        guard authorized, source == "native", status == "pending", !scopeRedacted,
+        guard authorized, source == "native", status == "pending", !scopeRedacted, !isExpired,
               kind == "permission" || (kind == "question" && !interactiveOptions.isEmpty),
               ["claude-code", "codex", "openclaw", "cursor", "gemini-cli", "devin", "antigravity"].contains(product),
               id.hasPrefix("ear_"), Data(gatewayHex: String(id.dropFirst(4)), count: 16) != nil,

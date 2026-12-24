@@ -35,7 +35,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     @Published private(set) var deviceToken: String?
     @Published private(set) var pushRegistered = false
     @Published private(set) var pushStatusNote: String?
-    var onAction: (@MainActor @Sendable (String, Action) async -> Void)?
+    var onAction: (@MainActor @Sendable (String, String?, Action) async -> Void)?
     var onDeviceToken: (@MainActor @Sendable (String, String) async -> Void)?
     var onRemoteAction: (@MainActor @Sendable (String, Kind, Action) async -> Void)?
 
@@ -119,7 +119,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     }
 
     /// Use an opaque request ID. Keep operations, session output and keys off the lock screen.
-    func schedule(id: String, kind: Kind) async {
+    func schedule(id: String, kind: Kind, requestID: String? = nil) async {
         guard !id.isEmpty, scheduling[id] == nil else { return }
         let ticket = UUID()
         scheduling[id] = ticket
@@ -138,6 +138,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         content.body = "Open Edith to review the request."
         content.categoryIdentifier = kind.rawValue
         content.sound = .default
+        if let requestID, !requestID.isEmpty {
+            content.userInfo = ["requestID": requestID]
+        }
         let identifier = Identifier.prefix + id
         do {
             try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
@@ -181,8 +184,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         guard request.trigger == nil, request.identifier.hasPrefix(Identifier.prefix),
               let kind = Kind(rawValue: request.content.categoryIdentifier) else { return }
         let id = String(request.identifier.dropFirst(Identifier.prefix.count))
+        let requestID = (request.content.userInfo["requestID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         guard !id.isEmpty, let action = Self.mapAction(kind: kind, response: response) else { return }
-        await onAction?(id, action)
+        await onAction?(id, requestID, action)
     }
 
     private nonisolated static func mapAction(kind: Kind, response: UNNotificationResponse) -> Action? {

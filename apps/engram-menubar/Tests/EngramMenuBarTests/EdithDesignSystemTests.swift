@@ -770,6 +770,99 @@ final class EdithDesignSystemTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingScopeOverrideSurvivesStaleOverviewAndClearsOnMatch() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        // Save removing "work" from ["work", "projects"] -> ["projects"] with mode "read".
+        controller.toggleCompartmentScope(
+            connectionId: "conn_ov",
+            tokenName: nil,
+            accessMode: "read",
+            currentSpheres: ["work", "projects"],
+            toggling: "work"
+        )
+        try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_ov",
+            "accessMode": "read",
+            "spheres": ["projects"],
+        ])(200, Data(#"{"ok":true}"#.utf8), nil)
+
+        // Override is recorded immediately before forced overview returns.
+        XCTAssertEqual(controller.effectiveScope(connectionId: "conn_ov", accessMode: "read_write", spheres: ["work", "projects"]).accessMode, "read")
+        XCTAssertEqual(controller.effectiveScope(connectionId: "conn_ov", accessMode: "read_write", spheres: ["work", "projects"]).spheres, ["projects"])
+
+        // Forced overview returns stale cached pre-save scope from engramd.
+        let staleJSON = Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Edith"},
+          "localAgents": [{
+            "harness": "cursor", "label": "Cursor", "category": "ide", "iconSymbol": "cpu", "configPath": "/tmp/c",
+            "installed": true, "connected": true, "connectionMode": "hub",
+            "connectionId": "conn_ov", "accessMode": "read_write", "spheres": ["work", "projects"],
+            "canManageScope": true, "launchMode": "direct", "promptAutoInjected": false
+          }]
+        }
+        """.utf8)
+        try admin.take("GET", "/admin/overview")(200, staleJSON, nil)
+        try await Task.sleep(nanoseconds: 25_000_000)
+
+        // Override must stay active so a follow-up toggle uses the confirmed scope instead of re-granting "work".
+        XCTAssertEqual(controller.overview?.localAgents.count, 1)
+        XCTAssertNotNil(controller.pendingScopeOverrides["conn_ov"])
+        let effAfterStale = controller.effectiveScope(connectionId: "conn_ov", accessMode: "read_write", spheres: ["work", "projects"])
+        XCTAssertEqual(effAfterStale.accessMode, "read")
+        XCTAssertEqual(effAfterStale.spheres, ["projects"])
+
+        // Failed forced refresh keeps the override intact.
+        controller.toggleCompartmentScope(
+            connectionId: "conn_ov",
+            tokenName: nil,
+            accessMode: "read_write",
+            currentSpheres: ["work", "projects"],
+            toggling: "personal"
+        )
+        try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_ov",
+            "accessMode": "read",
+            "spheres": ["projects", "personal"],
+        ])(200, Data(#"{"ok":true}"#.utf8), nil)
+        try admin.take("GET", "/admin/overview")(0, nil, nil)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(controller.pendingScopeOverrides["conn_ov"]?.spheres, ["projects", "personal"])
+
+        // Matching overview clears the override.
+        controller.refreshOverview(force: true)
+        let matchingJSON = Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Edith"},
+          "localAgents": [{
+            "harness": "cursor", "label": "Cursor", "category": "ide", "iconSymbol": "cpu", "configPath": "/tmp/c",
+            "installed": true, "connected": true, "connectionMode": "hub",
+            "connectionId": "conn_ov", "accessMode": "read", "spheres": ["personal", "projects"],
+            "canManageScope": true, "launchMode": "direct", "promptAutoInjected": false
+          }]
+        }
+        """.utf8)
+        try admin.take("GET", "/admin/overview")(200, matchingJSON, nil)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(controller.overview?.localAgents.first?.spheres, ["personal", "projects"])
+        XCTAssertNil(controller.pendingScopeOverrides["conn_ov"])
+    }
+
+    @MainActor
     func testNotificationAddFailureStillMarksPresentedHUDAlertSeen() {
         let admin = RemoteAdminStub()
         let controller = DaemonController(remoteAdmin: admin.send)
