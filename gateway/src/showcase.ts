@@ -167,7 +167,7 @@ function streams(db: postgres.Sql) {
         return sourcePublicationKey(published, sources);
       },
       snapshot: (slug, expected) => publishedSnapshot(slug, db, undefined, expected),
-    }, { pollMs: 15_000 });
+    }, { pollMs: 10_000, heartbeatMs: 30_000 });
     streamManagers.set(db, manager);
     activeStreamManagers.add(manager);
   }
