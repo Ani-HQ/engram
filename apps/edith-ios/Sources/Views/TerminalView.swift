@@ -29,6 +29,7 @@ struct TerminalView: View {
     var cursor: TerminalCursorStyle = .writable
     var sizeLocked = false
     var resizeUnconfirmed = false
+    var resizeSendFailed = false
     var scrollbackState: TerminalScrollbackState = .idle
     /// Reports the usable text viewport (inside padding) for auto-resize.
     var onViewport: ((CGSize) -> Void)?
@@ -100,6 +101,15 @@ struct TerminalView: View {
                     StatusPill(label: "Resize unconfirmed", tone: .warning, icon: "triangle-alert", dot: false, compact: true)
                         .accessibilityHint("The Mac has not confirmed the new terminal dimensions yet.")
                 }
+            } else if resizeSendFailed {
+                if dynamicTypeSize.isAccessibilitySize {
+                    StatusPill(label: "Resize failed", tone: .danger, icon: "circle-alert", dot: false, compact: true)
+                        .accessibilityLabel("Couldn’t send resize")
+                        .accessibilityHint("The new terminal dimensions could not be sent to your Mac.")
+                } else {
+                    StatusPill(label: "Couldn’t send resize", tone: .danger, icon: "circle-alert", dot: false, compact: true)
+                        .accessibilityHint("The new terminal dimensions could not be sent to your Mac.")
+                }
             } else {
                 Glyph("terminal", size: DS.iconSM)
                     .foregroundStyle(Theme.muted)
@@ -114,7 +124,7 @@ struct TerminalView: View {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
                         .accessibilityHidden(false)
                         .accessibilityLabel("Refreshing terminal")
-                } else if !sizeLocked && !resizeUnconfirmed {
+                } else if !sizeLocked && !resizeUnconfirmed && !resizeSendFailed {
                     Text("\(screen.cols)×\(screen.rows)")
                         .font(Theme.monoSmall)
                         .foregroundStyle(Theme.muted)

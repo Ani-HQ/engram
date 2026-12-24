@@ -44,8 +44,8 @@ struct SpawnSessionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(spawner.isBusy || spawner.hasPendingPrompt ? "Close" : "Cancel") {
-                        if spawner.isBusy || spawner.hasPendingPrompt {
+                    Button(spawner.isBusy || spawner.hasCurrentPendingPrompt ? "Close" : "Cancel") {
+                        if spawner.isBusy || spawner.hasCurrentPendingPrompt {
                             confirmDismiss = true
                         } else {
                             dismiss()
@@ -60,9 +60,9 @@ struct SpawnSessionSheet: View {
                 titleVisibility: .visible
             ) {
                 Button("Keep running in background") { dismiss() }
-                if spawner.hasPendingPrompt {
+                if spawner.hasCurrentPendingPrompt {
                     Button("Cancel first instruction & close", role: .destructive) {
-                        spawner.cancelPendingPrompts()
+                        spawner.cancelCurrentPendingPrompt()
                         dismiss()
                     }
                 }
@@ -71,6 +71,7 @@ struct SpawnSessionSheet: View {
                 Text("Closing this sheet does not stop a session that has already started.")
             }
         }
+        .interactiveDismissDisabled(spawner.isBusy || spawner.hasCurrentPendingPrompt)
         .onAppear {
             spawner.reset()
             if relay.hostCatalog == nil { refreshCatalog() }
@@ -87,10 +88,16 @@ struct SpawnSessionSheet: View {
                 catalogTimedOut = true
             }
         }
-        .onChange(of: relay.hostCatalog) { _, next in
+        .onChange(of: relay.hostCatalog) { previous, next in
             if next != nil {
                 catalogTimedOut = false
                 catalogError = nil
+            } else if previous != nil {
+                // Losing an existing catalog must restart the attempt timer so
+                // the sheet never stalls on a permanent loader.
+                catalogTimedOut = false
+                catalogError = nil
+                catalogAttemptID = UUID()
             }
         }
         .onChange(of: spawner.phase) { _, phase in
@@ -191,6 +198,15 @@ struct SpawnSessionForm: View {
                     Notice(text: SpawnFailure.notPermitted.message, icon: "lock", tone: .warning)
                 }
                 if let catalog {
+                    if let catalogError {
+                        Notice(
+                            text: catalogError,
+                            icon: "circle-alert",
+                            tone: .danger,
+                            actionTitle: "Refresh",
+                            action: onRefresh
+                        )
+                    }
                     agents(catalog)
                     directories(catalog)
                     firstInstruction

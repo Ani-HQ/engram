@@ -128,9 +128,9 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
         for deadline in [expiresAt, responseWindowEndsAt].compactMap({ $0 }) {
             if let date = Self.parseISO8601(deadline), date <= now { return true }
         }
-        // Only legacy execution requests without an explicit expiry time out after 24h.
-        // Open checkpoint reports (source == "reported" / id prefix "erp_") stay current until superseded.
-        if source == "native", !id.hasPrefix("erp_"),
+        // Execution requests without an explicit expiry time out after 24h regardless of source.
+        // Open checkpoint reports (id prefix "erp_") stay current until superseded.
+        if !id.hasPrefix("erp_"),
            ["pending", "decision_queued"].contains(status),
            expiresAt == nil, let createdDate,
            now.timeIntervalSince(createdDate) >= 86_400 {

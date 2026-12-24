@@ -47,7 +47,7 @@ struct FleetView: View {
                             .padding(.horizontal, DS.s5)
                     }
 
-                    if !model.passiveRequests.isEmpty {
+                    if !model.passiveRequests.isEmpty || !model.awaitingConfirmationRequests.isEmpty || model.isPartialInbox {
                         otherRequests
                             .padding(.horizontal, DS.s5)
                     }
@@ -109,13 +109,17 @@ struct FleetView: View {
                                     approveTitle: "Approve once",
                                     approveDisabled: false,
                                     loadingSide: confirmingApproval ? .approve : nil,
-                                    onDeny: { model.approval = nil },
+                                    onDeny: {
+                                        if model.approval?.id == approval.id { model.approval = nil }
+                                    },
                                     onApprove: {
                                         guard !confirmingApproval else { return }
+                                        let approvalID = approval.id
                                         confirmingApproval = true
                                         Task {
                                             let error = await approval.confirm()
                                             confirmingApproval = false
+                                            guard model.approval?.id == approvalID else { return }
                                             if let error {
                                                 model.approval?.error = error
                                             } else {
@@ -137,8 +141,10 @@ struct FleetView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { model.approval = nil }
-                            .disabled(confirmingApproval)
+                        Button("Cancel") {
+                            if model.approval?.id == approval.id { model.approval = nil }
+                        }
+                        .disabled(confirmingApproval)
                     }
                 }
             }
@@ -292,7 +298,7 @@ struct FleetView: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: DS.s2)
                 StatusPill(
-                    label: "\(model.actionableCount)\(model.isPartialInbox ? "+" : "") to review",
+                    label: "\(model.actionableCount)\(model.moreRequests ? "+" : "") to review",
                     tone: .accent,
                     pulsing: false,
                     compact: true
@@ -337,11 +343,11 @@ struct FleetView: View {
                 }
             }
 
-            if model.actionableCount > 3 {
+            if model.actionableCount > 3 || model.moreRequests || model.moreReported {
                 InsetDivider(color: Theme.lineSoft)
                 NavigationLink(value: Destination.inbox(.actionable)) {
                     HStack(spacing: DS.s2) {
-                        Text("View all \(model.actionableCount) requests")
+                        Text("View all \(model.actionableCount)\(model.moreRequests ? "+" : "") requests")
                             .font(Theme.secondary.weight(.semibold))
                             .foregroundStyle(Theme.accent)
                         Spacer(minLength: DS.s2)
@@ -360,7 +366,22 @@ struct FleetView: View {
     // MARK: - Other Requests
 
     private var otherRequests: some View {
-        GroupedListCard(
+        let otherCount = model.passiveRequests.count + model.awaitingConfirmationRequests.count
+        let title = otherCount > 0 ? "Other requests" : "All requests"
+        let subtitle: String = {
+            if otherCount == 0 && model.moreRequests { return "Showing latest 200 requests" }
+            if otherCount == 0 && model.moreReported { return "Older open tasks were not checked." }
+            if !model.awaitingConfirmationRequests.isEmpty && model.passiveRequests.isEmpty {
+                return "Awaiting confirmation"
+            }
+            if !model.awaitingConfirmationRequests.isEmpty {
+                return "Read-only, awaiting or agent-reported"
+            }
+            return "Read-only or agent-reported"
+        }()
+        let pillLabel = otherCount > 0 ? "\(otherCount)\(model.moreRequests ? "+" : "")" : "View"
+
+        return GroupedListCard(
             background: Theme.surface,
             borderColor: Theme.line,
             cornerRadius: DS.rPanel
@@ -370,10 +391,10 @@ struct FleetView: View {
                     IconTile("inbox", size: 36, tone: .neutral, iconSize: DS.iconMD)
 
                     VStack(alignment: .leading, spacing: DS.s0_5) {
-                        Text("Other requests")
+                        Text(title)
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.ink)
-                        Text("Read-only or agent-reported")
+                        Text(subtitle)
                             .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
@@ -382,7 +403,7 @@ struct FleetView: View {
                     Spacer(minLength: DS.s2)
 
                     StatusPill(
-                        label: "\(model.passiveRequests.count)",
+                        label: pillLabel,
                         tone: .neutral,
                         dot: false,
                         compact: true

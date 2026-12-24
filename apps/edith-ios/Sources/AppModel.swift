@@ -46,8 +46,13 @@ final class AppModel: ObservableObject {
     private var lastRegisteredAPNsKey: String?
     private var scope = UUID()
     private var refreshTask: Task<Void, Never>?
+    private var capsTask: Task<String?, Never>?
+    private var resolveTask: Task<Bool, Never>?
     private var capsGeneration: UInt64 = 0
-    private var composerDrafts: [String: String] = [:]
+    private var requestsGeneration: UInt64 = 0
+    private var fetchedRequestsByID: [String: AttentionRequest] = [:]
+    private var requestGenerations: [String: UInt64] = [:]
+    @Published private var composerDrafts: [String: String] = [:]
     var pollingID: UUID { scope }
 
     var isPartialInbox: Bool { moreRequests || moreReported }
@@ -78,8 +83,13 @@ final class AppModel: ObservableObject {
     }
 
     func setComposerDraft(_ text: String, for key: String) {
-        if text.isEmpty { composerDrafts.removeValue(forKey: key) }
-        else { composerDrafts[key] = text }
+        if text.isEmpty {
+            guard composerDrafts[key] != nil else { return }
+            composerDrafts.removeValue(forKey: key)
+        } else {
+            guard composerDrafts[key] != text else { return }
+            composerDrafts[key] = text
+        }
     }
 
     init() {
@@ -104,7 +114,14 @@ final class AppModel: ObservableObject {
         scope = UUID()
         refreshTask?.cancel()
         refreshTask = nil
+        capsTask?.cancel()
+        capsTask = nil
+        resolveTask?.cancel()
+        resolveTask = nil
         capsGeneration &+= 1
+        requestsGeneration &+= 1
+        fetchedRequestsByID.removeAll()
+        requestGenerations.removeAll()
         path = []
         approval = nil
         requests = []
@@ -208,27 +225,40 @@ final class AppModel: ObservableObject {
     }
 
     /// Pulls the gateway's mirrored grants (e.g. after the Mac changed them).
-    /// Coalesces overlapping requests by generation and returns an error description on failure.
+    /// Coalesces overlapping requests onto a shared task so racing callers all
+    /// observe the same result or error description.
     @discardableResult
     func refreshCapabilities() async -> String? {
         guard let gateway, gateway.workspaceID != nil else { return nil }
+        if let existing = capsTask {
+            return await existing.value
+        }
         let original = scope
         capsGeneration &+= 1
         let gen = capsGeneration
-        do {
-            let devices = try await gateway.devices()
-            guard original == scope, gen == capsGeneration, !Task.isCancelled else { return nil }
-            capsRefreshError = nil
-            for updated in CapabilityReconciler.changes(for: hosts, devices: devices) {
-                applyCaps(updated.capsMask, for: updated, source: .gateway)
+        let task = Task<String?, Never> { @MainActor [weak self] in
+            defer {
+                if let self, original == self.scope, gen == self.capsGeneration {
+                    self.capsTask = nil
+                }
             }
-            return nil
-        } catch {
-            guard original == scope, gen == capsGeneration, !Task.isCancelled else { return nil }
-            let message = gatewayProblem(error)
-            capsRefreshError = message
-            return message
+            do {
+                let devices = try await gateway.devices()
+                guard let self, original == self.scope, gen == self.capsGeneration, !Task.isCancelled else { return nil }
+                self.capsRefreshError = nil
+                for updated in CapabilityReconciler.changes(for: self.hosts, devices: devices) {
+                    self.applyCaps(updated.capsMask, for: updated, source: .gateway)
+                }
+                return nil
+            } catch {
+                guard let self, original == self.scope, gen == self.capsGeneration, !Task.isCancelled else { return nil }
+                let message = gatewayProblem(error)
+                self.capsRefreshError = message
+                return message
+            }
         }
+        capsTask = task
+        return await task.value
     }
 
     private func configureSpawner() {
@@ -271,12 +301,22 @@ final class AppModel: ObservableObject {
     }
 
     func refresh() async {
-        guard let gateway, gateway.workspaceID != nil, resolving == nil else { return }
+        guard let gateway, gateway.workspaceID != nil else { return }
+        if resolving != nil {
+            if let existingResolve = resolveTask {
+                _ = await existingResolve.value
+            } else {
+                return
+            }
+        }
+        guard self.gateway === gateway, resolving == nil else { return }
         if let existing = refreshTask {
             await existing.value
             return
         }
         let original = scope
+        requestsGeneration &+= 1
+        let gen = requestsGeneration
         refreshing = true
         let task = Task { @MainActor [weak self] in
             defer {
@@ -288,12 +328,41 @@ final class AppModel: ObservableObject {
             do {
                 let inbox = try await gateway.attention()
                 guard let self, original == self.scope, !Task.isCancelled else { return }
-                self.requests = inbox.requests
+                let inboxIDs = Set(inbox.requests.map(\.id))
+                if !inbox.isPartial {
+                    self.fetchedRequestsByID = self.fetchedRequestsByID.filter { id, _ in
+                        inboxIDs.contains(id) || (self.requestGenerations[id] ?? 0) > gen
+                    }
+                }
+                var merged: [AttentionRequest] = []
+                merged.reserveCapacity(inbox.requests.count)
+                var refreshedIDs = Set<String>()
+                for req in inbox.requests {
+                    if let existingGen = self.requestGenerations[req.id],
+                       existingGen > gen,
+                       let newer = self.fetchedRequestsByID[req.id] {
+                        merged.append(newer)
+                    } else {
+                        merged.append(req)
+                        self.fetchedRequestsByID[req.id] = req
+                        self.requestGenerations[req.id] = gen
+                        refreshedIDs.insert(req.id)
+                    }
+                }
+                for (id, req) in self.fetchedRequestsByID where !inboxIDs.contains(id) {
+                    if inbox.isPartial || (self.requestGenerations[id] ?? 0) > gen {
+                        merged.append(req)
+                    }
+                }
+                self.requests = merged
                 self.moreRequests = inbox.moreRequests
                 self.moreReported = inbox.moreReported
                 self.hasLoadedRequests = true
                 self.refreshError = nil
-                self.uncertain.removeAll()
+                self.uncertain.subtract(refreshedIDs)
+                if !inbox.isPartial {
+                    self.uncertain = self.uncertain.filter { (self.requestGenerations[$0] ?? 0) > gen }
+                }
                 self.syncNotifications()
             } catch {
                 if let self, original == self.scope && !Task.isCancelled {
@@ -310,17 +379,32 @@ final class AppModel: ObservableObject {
             return (nil, GatewayError.signInRequired.localizedDescription)
         }
         let original = scope
+        requestsGeneration &+= 1
+        let gen = requestsGeneration
         do {
             let fetched = try await gateway.attentionRequest(id: id)
             guard original == scope, !Task.isCancelled else { return (nil, nil) }
-            if let index = requests.firstIndex(where: { $0.id == fetched.id }) {
-                requests[index] = fetched
-            } else {
-                requests.append(fetched)
+            if (requestGenerations[fetched.id] ?? 0) <= gen {
+                requestGenerations[fetched.id] = gen
+                fetchedRequestsByID[fetched.id] = fetched
+                if let index = requests.firstIndex(where: { $0.id == fetched.id }) {
+                    requests[index] = fetched
+                } else {
+                    requests.append(fetched)
+                }
+                uncertain.remove(fetched.id)
+                syncNotifications()
             }
-            syncNotifications()
-            return (fetched, nil)
+            return (fetchedRequestsByID[fetched.id] ?? fetched, nil)
         } catch GatewayError.status(404) {
+            guard original == scope, !Task.isCancelled else { return (nil, nil) }
+            if (requestGenerations[id] ?? 0) <= gen {
+                requestGenerations[id] = gen
+                fetchedRequestsByID.removeValue(forKey: id)
+                requests.removeAll { $0.id == id }
+                uncertain.remove(id)
+                syncNotifications()
+            }
             return (nil, nil)
         } catch {
             guard original == scope, !Task.isCancelled else { return (nil, nil) }
@@ -338,25 +422,44 @@ final class AppModel: ObservableObject {
             problem = "This request changed. Review it again before responding."
             return false
         }
-        let original = scope
-        resolving = request.id
-        defer {
-            if scope == original {
-                resolving = nil
-                syncNotifications()
-            }
-        }
-        do {
-            let result = try await gateway.resolve(request, choice: choice, optionID: option, steeringNote: note)
-            guard original == scope, let i = requests.firstIndex(of: request) else { return false }
-            requests[i] = result
-            return true
-        } catch {
-            guard original == scope else { return false }
-            uncertain.insert(request.id)
-            problem = "Delivery is uncertain. Check the request status before trying again."
+        // Validate locally before sending so unsupported choices never mark delivery uncertain.
+        guard (try? request.decisionBody(choice: choice, optionID: option, steeringNote: note)) != nil else {
+            problem = "This action requires reviewing the full request."
             return false
         }
+        let original = scope
+        resolving = request.id
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            defer {
+                if self.scope == original {
+                    self.resolving = nil
+                    self.resolveTask = nil
+                    self.syncNotifications()
+                }
+            }
+            do {
+                let result = try await gateway.resolve(request, choice: choice, optionID: option, steeringNote: note)
+                guard original == self.scope else { return false }
+                self.requestsGeneration &+= 1
+                let gen = self.requestsGeneration
+                self.requestGenerations[result.id] = gen
+                self.fetchedRequestsByID[result.id] = result
+                if let i = self.requests.firstIndex(where: { $0.id == result.id }) {
+                    self.requests[i] = result
+                } else {
+                    self.requests.append(result)
+                }
+                return true
+            } catch {
+                guard original == self.scope else { return false }
+                self.uncertain.insert(request.id)
+                self.problem = "Delivery is uncertain. Check the request status before trying again."
+                return false
+            }
+        }
+        resolveTask = task
+        return await task.value
     }
 
     @discardableResult
@@ -384,17 +487,18 @@ final class AppModel: ObservableObject {
         let respond: (GateChoice) async -> Void
     }
 
-    private var alerts: [String: AlertItem] {
+    private func alertIdentifier(_ fields: [String], workspace: Int) -> String {
+        let values = [gatewayURL, String(workspace)] + fields
+        return Data(SHA256.hash(data: Data(values.joined(separator: "\u{0}").utf8))).gatewayHex
+    }
+
+    private var gatewayAlerts: [String: AlertItem] {
         guard let workspace = gateway?.workspaceID else { return [:] }
         var items = [String: AlertItem]()
-        func identifier(_ fields: [String]) -> String {
-            let values = [gatewayURL, String(workspace)] + fields
-            return Data(SHA256.hash(data: Data(values.joined(separator: "\u{0}").utf8))).gatewayHex
-        }
         for request in pending where refreshError == nil && request.canDecide && !uncertain.contains(request.id) {
             let kind: NotificationManager.Kind = request.kind == "question" ? .question :
                 (request.interactiveOptions.isEmpty ? .permission : .review)
-            let id = identifier([request.id, request.operationDigest ?? "", kind.rawValue])
+            let id = alertIdentifier([request.id, request.operationDigest ?? "", kind.rawValue], workspace: workspace)
             items[id] = AlertItem(kind: kind, destination: .request(request.id), detail: request.operationText) {
                 [weak self] choice in
                 switch choice {
@@ -404,11 +508,16 @@ final class AppModel: ObservableObject {
                 }
             }
         }
-        guard let activeHost else { return items }
+        return items
+    }
+
+    private var relayAlerts: [String: AlertItem] {
+        guard let workspace = gateway?.workspaceID, let activeHost else { return [:] }
+        var items = [String: AlertItem]()
         for session in relay.sessions {
             for gate in session.gates where relay.permits(.decide(gate, .deny), in: session) {
-                let id = identifier([activeHost.id, session.id, String(session.epoch), gate.id,
-                                     String(gate.bootEpoch), Data(gate.digest).gatewayHex])
+                let id = alertIdentifier([activeHost.id, session.id, String(session.epoch), gate.id,
+                                          String(gate.bootEpoch), Data(gate.digest).gatewayHex], workspace: workspace)
                 let kind: NotificationManager.Kind = gate.kind == "Question" ? .question :
                     (gate.kind == "Permission" && gate.taint.isEmpty ? .permission : .review)
                 items[id] = AlertItem(kind: kind, destination: .session(session.id, session.epoch),
@@ -418,6 +527,10 @@ final class AppModel: ObservableObject {
             }
         }
         return items
+    }
+
+    private var alerts: [String: AlertItem] {
+        gatewayAlerts.merging(relayAlerts) { _, relay in relay }
     }
 
     func syncNotifications() {
@@ -460,6 +573,7 @@ final class AppModel: ObservableObject {
 
     private func handleRemote(_ requestID: String, _ kind: NotificationManager.Kind,
                               _ action: NotificationManager.Action) async {
+        if let pendingResolve = resolveTask { _ = await pendingResolve.value }
         await refresh()
         if let error = refreshError {
             path = [.request(requestID)]
@@ -483,6 +597,10 @@ final class AppModel: ObservableObject {
         path = [.request(requestID)]
         switch (kind, action) {
         case (.permission, .deny):
+            // Interactive permissions must be reviewed in full; never attempt a generic deny POST.
+            guard request.canDecide, request.kind == "permission", request.interactiveOptions.isEmpty else {
+                return
+            }
             await resolve(request, choice: "deny")
         case (.permission, .approve):
             guard request.canDecide, request.kind == "permission", request.interactiveOptions.isEmpty else {
@@ -490,6 +608,7 @@ final class AppModel: ObservableObject {
             }
             approval = Approval(id: requestID, detail: request.operationText) { [weak self] in
                 guard let self else { return "This request is no longer available." }
+                if let pendingResolve = self.resolveTask { _ = await pendingResolve.value }
                 if let existing = self.refreshTask { await existing.value }
                 if let error = self.refreshError { return error }
                 guard let current = self.requests.first(where: { $0.id == requestID }),
@@ -507,14 +626,35 @@ final class AppModel: ObservableObject {
     }
 
     private func handle(_ id: String, _ action: NotificationManager.Action) async {
-        // On cold launch, resolve opaque notification identifiers against
+        // Check live relay gates first so a gateway attention GET failure
+        // never blocks responding to an independently live relay notification.
+        if let relayItem = relayAlerts[id] {
+            path = [relayItem.destination]
+            switch (relayItem.kind, action) {
+            case (.permission, .deny): await relayItem.respond(.deny)
+            case (.permission, .approve):
+                approval = Approval(id: id, detail: relayItem.detail) { [weak self] in
+                    guard let self else { return "This request is no longer available." }
+                    guard let current = self.relayAlerts[id], current.kind == .permission else {
+                        return "This request changed. Review it again before responding."
+                    }
+                    await current.respond(.approve)
+                    return self.problem
+                }
+            case let (.question, .reply(text)): await relayItem.respond(.reply(text))
+            default: break
+            }
+            return
+        }
+        // On cold launch, resolve opaque gateway notification identifiers against
         // freshly authorized data. Never sign anything from a push payload.
+        if let pendingResolve = resolveTask { _ = await pendingResolve.value }
         await refresh()
         if let error = refreshError {
             problem = error
             return
         }
-        guard let item = alerts[id] else {
+        guard let item = gatewayAlerts[id] else {
             problem = "This request is no longer available. Check the latest session on your Mac."
             return
         }
@@ -525,8 +665,9 @@ final class AppModel: ObservableObject {
             // The lock screen never includes the operation. Show it before consent.
             approval = Approval(id: id, detail: item.detail) { [weak self] in
                 guard let self else { return "This request is no longer available." }
+                if let pendingResolve = self.resolveTask { _ = await pendingResolve.value }
                 if let existing = self.refreshTask { await existing.value }
-                guard let current = self.alerts[id], current.kind == .permission else {
+                guard let current = self.gatewayAlerts[id], current.kind == .permission else {
                     return "This request changed. Review it again before responding."
                 }
                 await current.respond(.approve)
@@ -551,7 +692,14 @@ final class AppModel: ObservableObject {
         scope = UUID()
         refreshTask?.cancel()
         refreshTask = nil
+        capsTask?.cancel()
+        capsTask = nil
+        resolveTask?.cancel()
+        resolveTask = nil
         capsGeneration &+= 1
+        requestsGeneration &+= 1
+        fetchedRequestsByID.removeAll()
+        requestGenerations.removeAll()
         relay.disconnect()
         spawner.forceReset()
         path = []

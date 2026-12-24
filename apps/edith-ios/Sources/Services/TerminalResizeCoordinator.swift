@@ -98,19 +98,23 @@ final class TerminalResizeCoordinator: ObservableObject {
     func update(viewport: CGSize, metrics: TerminalFontMetrics, key: String, enabled: Bool) {
         pending?.cancel()
         pending = nil
-        generation &+= 1
-        let targetGen = generation
         if !enabled {
+            generation &+= 1
             confirm?.cancel()
             confirm = nil
             return
         }
         guard let grid = Self.grid(for: viewport, metrics: metrics) else {
+            generation &+= 1
             confirm?.cancel()
             confirm = nil
             return
         }
+        // Deduplicate identical grid before bumping generation so same-grid
+        // viewport nudges never cancel an active confirmation timer.
         if let lastSent, lastSent.key == key, lastSent.grid == grid { return }
+        generation &+= 1
+        let targetGen = generation
         if hostGrid == grid {
             confirm?.cancel()
             confirm = nil
