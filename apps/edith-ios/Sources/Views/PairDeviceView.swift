@@ -13,62 +13,59 @@ struct PairDeviceView: View {
     @State private var paired: HostBinding?
     @State private var pendingClaim: PendingPairingClaim?
     @FocusState private var codeFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
-            Form {
+            Group {
                 if let claim = pendingClaim {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.accent)
-                            Text("Confirm on your Mac").font(.headline)
-                        }
-                        Text("On \(claim.binding.hostID), open Edith in the menu bar and choose “Confirm & Connect”.")
-                        Text("You’ll be signed in and connected automatically.")
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .listRowBackground(Theme.surface)
+                    PairingStatusCard(
+                        title: "Confirm on your Mac",
+                        subtitle: "On \(claim.binding.hostID), open Edith in the menu bar and choose “Confirm & Connect”.",
+                        detail: "You’ll be signed in and connected automatically.",
+                        icon: "link",
+                        tone: .accent,
+                        showSpinner: true,
+                        loaderText: "Waiting for Mac confirmation…",
+                        footnote: "You can cancel anytime using Cancel above."
+                    )
                 } else if let paired {
-                    Section {
-                        Label {
-                            Text("Confirm on your Mac").font(.headline)
-                        } icon: {
-                            Glyph("link", size: 20).foregroundStyle(Theme.accent)
-                        }
-                        Text("On \(paired.hostID), open Edith in the menu bar. Check that the request is for \(paired.label), then choose “Confirm & Connect”.")
-                        if paired.relayURL == nil {
-                            Text("This Mac didn’t provide a relay address. Check its relay settings.")
-                                .foregroundStyle(Theme.muted)
-                        }
-                    }
-                    .listRowBackground(Theme.surface)
+                    PairingStatusCard(
+                        title: "Confirm on your Mac",
+                        subtitle: "On \(paired.hostID), open Edith in the menu bar. Check that the request is for \(paired.label), then choose “Confirm & Connect”.",
+                        detail: paired.relayURL == nil
+                            ? "This Mac didn’t provide a relay address. Check its relay settings."
+                            : nil,
+                        statusLabel: "Code accepted",
+                        icon: "link",
+                        tone: .success,
+                        footnote: "Tap Done once you’ve confirmed on your Mac."
+                    )
                 } else if initialCode != nil, problem == nil {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.accent)
-                            Text("Connecting to your Mac…")
-                                .foregroundStyle(Theme.ink)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 12)
-                    }
-                    .listRowBackground(Theme.surface)
+                    PairingStatusCard(
+                        title: "Connecting to your Mac…",
+                        subtitle: "Exchanging secure pairing keys.",
+                        showSpinner: true,
+                        loaderText: "Securing connection…"
+                    )
                 } else {
-                    codeSection
-                    if let problem {
-                        Notice(text: problem).listRowBackground(Theme.paper).listRowInsets(EdgeInsets())
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DS.s5) {
+                            codeSection
+                            if let problem {
+                                Notice(text: problem, icon: "circle-alert", tone: .danger)
+                            }
+                            GatewaySection()
+                        }
+                        .padding(.horizontal, DS.s5)
+                        .padding(.vertical, DS.s4)
+                        .edithContentWidth()
                     }
-                    GatewaySection()
+                    .scrollDismissesKeyboard(.interactively)
+                    .background(Theme.paper.ignoresSafeArea())
                 }
             }
             .disabled(busy)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollContentBackground(.hidden)
-            .background(Theme.paper)
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -84,14 +81,19 @@ struct PairDeviceView: View {
                 }
             }
             .sheet(isPresented: $scanningQR) {
-                QRScannerSheet { scanned in
-                    if let parsed = GatewayClient.parsePairingCode(scanned) {
-                        code = parsed
-                        submitPair(with: parsed)
-                    } else {
-                        problem = "That QR code isn’t an Edith pairing code."
+                QRScannerSheet(
+                    onCode: { scanned in
+                        if let parsed = GatewayClient.parsePairingCode(scanned) {
+                            code = parsed
+                            submitPair(with: parsed)
+                        } else {
+                            problem = "That QR code isn’t an Edith pairing code."
+                        }
+                    },
+                    onManualEntry: {
+                        codeFocused = true
                     }
-                }
+                )
             }
             .task {
                 guard let initialCode, !didSubmitInitial else { return }
@@ -121,9 +123,19 @@ struct PairDeviceView: View {
     }
 
     private var codeSection: some View {
-        Section {
-            Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then scan the QR code or enter it below.")
-                .foregroundStyle(Theme.muted)
+        VStack(alignment: .leading, spacing: DS.s4) {
+            VStack(alignment: .leading, spacing: DS.s1 + 2) {
+                Text(model.gateway?.workspaceName ?? "Pair from your Mac")
+                    .font(Theme.screenTitle)
+                    .foregroundStyle(Theme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then scan the QR code or enter it below.")
+                    .font(Theme.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button { scanningQR = true } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "qrcode.viewfinder")
@@ -131,14 +143,63 @@ struct PairDeviceView: View {
                 }
             }
             .buttonStyle(PrimaryAction())
-            SecureField("Or enter one-time code", text: $code)
-                .font(.body.monospaced())
-                .textContentType(.oneTimeCode)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .privacySensitive()
-                .focused($codeFocused)
-                .onSubmit { submitPair(with: code) }
+
+            HStack(spacing: DS.s3) {
+                InsetDivider(color: Theme.line)
+                Text("OR")
+                    .font(Theme.monoSmall)
+                    .tracking(0.6)
+                    .foregroundStyle(Theme.muted)
+                InsetDivider(color: Theme.line)
+            }
+            .accessibilityHidden(true)
+
+            SurfaceCard(padding: DS.s4) {
+                VStack(alignment: .leading, spacing: DS.s2) {
+                    Text("One-time pairing code")
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                    HStack(spacing: DS.s2) {
+                        SecureField("Or enter one-time code", text: $code)
+                            .font(Theme.mono)
+                            .foregroundStyle(Theme.ink)
+                            .textContentType(.oneTimeCode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
+                            .focused($codeFocused)
+                            .onSubmit { submitPair(with: code) }
+                        if !code.isEmpty {
+                            Button {
+                                code = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(width: DS.minTap, height: DS.minTap)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear code")
+                        }
+                    }
+                    .padding(.leading, DS.s3)
+                    .padding(.trailing, code.isEmpty ? DS.s3 : 0)
+                    .frame(minHeight: DS.minTap + 4)
+                    .background(
+                        codeFocused ? Theme.surface : Theme.surfaceField,
+                        in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                            .strokeBorder(
+                                codeFocused ? Theme.accent : Theme.line,
+                                lineWidth: codeFocused ? DS.focusWidth : DS.hairline
+                            )
+                    }
+                    .animation(reduceMotion ? nil : DS.fast, value: codeFocused)
+                }
+            }
+
             if !blank(code) || busy {
                 Button { submitPair(with: code) } label: {
                     HStack(spacing: 10) {
@@ -155,14 +216,16 @@ struct PairDeviceView: View {
                 .buttonStyle(PrimaryAction())
                 .disabled(blank(code))
             }
-        } header: {
-            Text(model.gateway?.workspaceName ?? "Pair from your Mac").textCase(nil)
-        } footer: {
+
             Text(model.gateway?.workspaceName == nil
                  ? "Confirming on your Mac signs this iPhone in and connects automatically."
                  : "You’ll confirm this device on your Mac before connecting.")
+                .font(Theme.meta)
+                .foregroundStyle(Theme.muted)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, DS.s1)
         }
-        .listRowBackground(Theme.surface)
     }
 
     private func blank(_ value: String) -> Bool {
@@ -234,40 +297,118 @@ struct GatewaySection: View {
     @State private var draft = ""
     @State private var editing = false
     @State private var problem: String?
+    @FocusState private var hostFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Section("Gateway") {
-            Button {
-                draft = model.gatewayURL
-                problem = nil
-                editing = true
-            } label: {
-                HStack {
-                    Text(model.gatewayURL).foregroundStyle(.primary).multilineTextAlignment(.leading)
-                    Spacer()
-                    Text("Edit")
+        VStack(alignment: .leading, spacing: DS.s2) {
+            SectionHeader("Gateway", uppercase: true)
+                .padding(.horizontal, DS.s1)
+            GroupedListCard {
+                Button {
+                    draft = model.gatewayURL
+                    problem = nil
+                    editing = true
+                } label: {
+                    HStack(spacing: DS.s3) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                                .fill(Theme.sunken)
+                                .frame(width: 32, height: 32)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                                        .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                                }
+                            Glyph("link", size: DS.iconMD)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .accessibilityHidden(true)
+
+                        Text(model.gatewayURL)
+                            .font(Theme.secondary)
+                            .foregroundStyle(Theme.ink)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+
+                        Spacer(minLength: DS.s2)
+
+                        HStack(spacing: DS.s1) {
+                            Text("Edit")
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                            Glyph("chevron-right", size: DS.iconSM)
+                                .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.vertical, DS.s3)
+                    .frame(minHeight: DS.minTap + 8)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
             }
         }
-        .listRowBackground(Theme.surface)
         .sheet(isPresented: $editing) {
             NavigationStack {
-                Form {
-                    Section {
-                        TextField("Host URL", text: $draft)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onSubmit(save)
-                        Button("Use default gateway") { draft = GatewayClient.defaultBaseURL.absoluteString }
-                    } footer: {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.s4) {
+                        SurfaceCard(padding: DS.s4) {
+                            VStack(alignment: .leading, spacing: DS.s3) {
+                                VStack(alignment: .leading, spacing: DS.s2) {
+                                    Text("Host URL")
+                                        .font(Theme.micro)
+                                        .foregroundStyle(Theme.muted)
+                                    TextField("https://...", text: $draft)
+                                        .font(Theme.mono)
+                                        .foregroundStyle(Theme.ink)
+                                        .keyboardType(.URL)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .focused($hostFocused)
+                                        .onSubmit(save)
+                                        .padding(.horizontal, DS.s3)
+                                        .frame(minHeight: DS.minTap + 4)
+                                        .background(
+                                            hostFocused ? Theme.surface : Theme.surfaceField,
+                                            in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                                                .strokeBorder(
+                                                    hostFocused ? Theme.accent : Theme.line,
+                                                    lineWidth: hostFocused ? DS.focusWidth : DS.hairline
+                                                )
+                                        }
+                                        .animation(reduceMotion ? nil : DS.fast, value: hostFocused)
+                                }
+
+                                InsetDivider()
+
+                                Button("Use default gateway") {
+                                    draft = GatewayClient.defaultBaseURL.absoluteString
+                                }
+                                .buttonStyle(QuietAction())
+                                .padding(.horizontal, -DS.s3)
+                            }
+                        }
+
                         Text("Only use a gateway you trust. Each gateway has its own account and paired Macs.")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, DS.s1)
+
+                        if let problem {
+                            Notice(text: problem, icon: "circle-alert", tone: .danger)
+                        }
                     }
-                    .listRowBackground(Theme.surface)
-                    if let problem { Text(problem).listRowBackground(Theme.surface) }
+                    .padding(.horizontal, DS.s5)
+                    .padding(.vertical, DS.s4)
+                    .edithContentWidth()
                 }
-                .scrollContentBackground(.hidden)
-                .background(Theme.paper)
+                .scrollDismissesKeyboard(.interactively)
+                .background(Theme.paper.ignoresSafeArea())
                 .navigationTitle("Gateway")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
