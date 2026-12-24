@@ -1213,6 +1213,7 @@ final class DaemonController: ObservableObject {
     private var seenLaunchedDrainIds = Set<String>()
     private var notificationBridge: AlertNotificationBridge?
     private var hudController: AlertHUDController?
+    private var notifiedPendingDeviceId: String?
     private var seenRemoteAlertKeys = Set<String>()
     private var activeNotifiedKeys = Set<String>()
     private var recentRemoteAlertsByKey: [String: ApprovalEntry] = [:]
@@ -1326,6 +1327,12 @@ final class DaemonController: ObservableObject {
                 if item.isQuestion {
                     self.resolveApproval(item, decision: "dismiss")
                 }
+            },
+            onConfirmPair: { [weak self] in
+                self?.confirmRemotePairing()
+            },
+            onCancelPair: { [weak self] in
+                self?.cancelRemotePairing()
             }
         )
         self.hudController = hud
@@ -2677,11 +2684,12 @@ final class DaemonController: ObservableObject {
     private func updateRemotePolling() {
         remotePollTimer?.invalidate()
         remotePollTimer = nil
-        guard showRemotePairingCard else { return }
-        remotePollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let hasActiveOffer = remoteStatus?.activeOffer != nil
+        guard showRemotePairingCard || hasActiveOffer else { return }
+        remotePollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.showRemotePairingCard else { return }
-                if self.remoteStatus?.activeOffer != nil || !(self.remoteStatus?.devices.isEmpty ?? true) {
+                guard let self else { return }
+                if self.remoteStatus?.activeOffer != nil || self.showRemotePairingCard {
                     self.refreshRemoteStatus()
                 }
             }
@@ -2699,6 +2707,17 @@ final class DaemonController: ObservableObject {
                 guard let data else { return }
                 if code == 200, let decoded = try? JSONDecoder().decode(RemoteStatusResponse.self, from: data) {
                     self.remoteStatus = decoded
+                    if let pending = decoded.pendingDevice {
+                        self.hudController?.presentPendingPair(pending)
+                        if self.notifiedPendingDeviceId != pending.id {
+                            self.notifiedPendingDeviceId = pending.id
+                            self.showRemotePairingCard = true
+                            NSSound(named: NSSound.Name("Glass"))?.play()
+                        }
+                    } else {
+                        self.notifiedPendingDeviceId = nil
+                        self.hudController?.clearPendingPair()
+                    }
                     if let pollErr = decoded.error, !pollErr.isEmpty {
                         self.remoteError = pollErr
                     } else if self.isRemoteBusy == false {
@@ -2747,23 +2766,29 @@ final class DaemonController: ObservableObject {
     func confirmRemotePairing() {
         guard !isRemoteBusy else { return }
         isRemoteBusy = true
+        hudController?.setPendingPairBusy(true)
         remoteError = nil
         sendAdmin(method: "POST", path: "/admin/remote/confirm", body: [:]) { [weak self] code, data, err in
             Task { @MainActor in
                 guard let self else { return }
                 self.isRemoteBusy = false
+                self.hudController?.setPendingPairBusy(false)
                 if let err {
                     self.remoteError = err.localizedDescription
                     return
                 }
                 if code == 200 {
                     self.lastMessage = "Device paired — connecting relay"
+                    self.notifiedPendingDeviceId = nil
+                    self.hudController?.clearPendingPair()
                     self.refreshRemoteStatus()
                 } else if let data,
                           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                           let msg = obj["error"] as? String {
                     self.remoteError = msg
                     if code == 409 {
+                        self.notifiedPendingDeviceId = nil
+                        self.hudController?.clearPendingPair()
                         self.refreshRemoteStatus()
                     }
                 } else {
@@ -2776,11 +2801,14 @@ final class DaemonController: ObservableObject {
     func cancelRemotePairing() {
         guard !isRemoteBusy else { return }
         isRemoteBusy = true
+        hudController?.setPendingPairBusy(true)
         remoteError = nil
         sendAdmin(method: "POST", path: "/admin/remote/cancel", body: [:]) { [weak self] _, _, _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.isRemoteBusy = false
+                self.notifiedPendingDeviceId = nil
+                self.hudController?.clearPendingPair()
                 self.refreshRemoteStatus()
             }
         }
@@ -6661,6 +6689,8 @@ private struct VisualEffectBlur: NSViewRepresentable {
 @MainActor
 private final class AlertHUDController: ObservableObject {
     @Published var items: [ApprovalEntry] = []
+    @Published var pendingPair: PendingRemoteDevice?
+    @Published var pendingPairBusy: Bool = false
     @Published var expandedInputKey: String?
     @Published var draftNotes: [String: String] = [:]
     @Published var hoveredKeys: Set<String> = []
@@ -6672,6 +6702,8 @@ private final class AlertHUDController: ObservableObject {
     let onReply: (ApprovalEntry, String) -> Void
     let onJump: (ApprovalEntry) -> Void
     let onDismiss: (ApprovalEntry) -> Void
+    let onConfirmPair: () -> Void
+    let onCancelPair: () -> Void
 
     private var panel: AlertHUDPanel?
     private var hostingView: FirstMouseHostingView<AlertHUDStackView>?
@@ -6684,7 +6716,9 @@ private final class AlertHUDController: ObservableObject {
         onSelectOption: @escaping (ApprovalEntry, NativeOptionEntry) -> Void,
         onReply: @escaping (ApprovalEntry, String) -> Void,
         onJump: @escaping (ApprovalEntry) -> Void,
-        onDismiss: @escaping (ApprovalEntry) -> Void
+        onDismiss: @escaping (ApprovalEntry) -> Void,
+        onConfirmPair: @escaping () -> Void = {},
+        onCancelPair: @escaping () -> Void = {}
     ) {
         self.onApprove = onApprove
         self.onDeny = onDeny
@@ -6692,6 +6726,27 @@ private final class AlertHUDController: ObservableObject {
         self.onReply = onReply
         self.onJump = onJump
         self.onDismiss = onDismiss
+        self.onConfirmPair = onConfirmPair
+        self.onCancelPair = onCancelPair
+    }
+
+    func presentPendingPair(_ device: PendingRemoteDevice) {
+        pendingPair = device
+        pendingPairBusy = false
+        ensurePanel()
+        relayout()
+    }
+
+    func setPendingPairBusy(_ busy: Bool) {
+        pendingPairBusy = busy
+        relayout()
+    }
+
+    func clearPendingPair() {
+        guard pendingPair != nil || pendingPairBusy else { return }
+        pendingPair = nil
+        pendingPairBusy = false
+        relayout()
     }
 
     func present(_ item: ApprovalEntry) {
@@ -6819,7 +6874,7 @@ private final class AlertHUDController: ObservableObject {
 
     private func relayout() {
         guard let panel, let host = hostingView else { return }
-        if items.isEmpty {
+        if items.isEmpty && pendingPair == nil {
             panel.allowsKeyFocus = false
             panel.orderOut(nil)
             return
@@ -6864,6 +6919,9 @@ private struct AlertHUDStackView: View {
         let extraCount = max(0, hud.items.count - visibleItems.count)
 
         VStack(alignment: .trailing, spacing: 10) {
+            if let pair = hud.pendingPair {
+                PairingHUDCardView(hud: hud, device: pair)
+            }
             ForEach(visibleItems, id: \.stableAlertKey) { item in
                 AlertHUDCardView(hud: hud, item: item)
             }
@@ -6888,6 +6946,96 @@ private struct AlertHUDStackView: View {
         .padding(.bottom, 28)
         .frame(width: 432, alignment: .trailing)
         .preferredColorScheme(appearance.colorScheme)
+    }
+}
+
+private struct PairingHUDCardView: View {
+    @ObservedObject var hud: AlertHUDController
+    let device: PendingRemoteDevice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(nsImage: EdithBrandIcon.menuBarTemplate(online: true))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 22, height: 22)
+                    .padding(7)
+                    .background(Brand.accent.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(device.label) wants to pair")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Brand.ink)
+                        .lineLimit(1)
+                    Text("Pairing request")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Brand.muted)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    hud.onCancelPair()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Brand.muted)
+                        .frame(width: 22, height: 22)
+                        .background(Brand.raised.opacity(0.85))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(hud.pendingPairBusy)
+            }
+
+            Text("Confirm on this Mac to sign in and grant encrypted remote access.")
+                .font(.system(size: 12))
+                .foregroundStyle(Brand.ink.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    hud.onConfirmPair()
+                } label: {
+                    Text(hud.pendingPairBusy ? "Confirming..." : "Confirm & Connect")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Brand.accent)
+                        .foregroundStyle(Brand.accentInk)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(hud.pendingPairBusy)
+                Button {
+                    hud.onCancelPair()
+                } label: {
+                    Text("Cancel")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Brand.raised.opacity(0.9))
+                        .foregroundStyle(Brand.ink)
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(hud.pendingPairBusy)
+            }
+        }
+        .padding(14)
+        .frame(width: 384, alignment: .leading)
+        .background(
+            ZStack {
+                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 18)
+                Brand.surface.opacity(0.86)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Brand.hairline, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.28), radius: 18, x: 0, y: 10)
     }
 }
 
@@ -7208,9 +7356,9 @@ struct EngramMenuBarApp: App {
         MenuBarExtra {
             MenuBarPopoverView(controller: controller)
         } label: {
-            let pendingCount = controller.overview?.approvals.filter {
+            let pendingCount = (controller.overview?.approvals.filter {
                 $0.isRemoteControl && !controller.dismissedApprovalIds.contains($0.id)
-            }.count ?? 0
+            }.count ?? 0) + (controller.remoteStatus?.pendingDevice != nil ? 1 : 0)
             HStack(spacing: 3) {
                 Image(nsImage: EdithBrandIcon.menuBarTemplate(online: controller.overview?.ok == true))
                     .accessibilityLabel("Edith")
