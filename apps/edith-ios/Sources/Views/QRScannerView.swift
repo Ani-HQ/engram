@@ -6,6 +6,7 @@ struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     let onCode: (String) -> Void
+    var onManualEntry: (() -> Void)? = nil
 
     @State private var authorization = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var cameraUnavailable = false
@@ -44,7 +45,19 @@ struct QRScannerSheet: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 10)
                                 .background(Color.black.opacity(0.65), in: Capsule())
-                                .padding(.bottom, 36)
+                            if let onManualEntry {
+                                Button("Enter code manually") {
+                                    onManualEntry()
+                                    dismiss()
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.45), in: Capsule())
+                                .padding(.top, 10)
+                            }
+                            Spacer().frame(height: 36)
                         }
                     }
                 case .notDetermined:
@@ -92,6 +105,15 @@ struct QRScannerSheet: View {
                 Button("Open Settings") { openURL(url) }
                     .buttonStyle(PrimaryAction())
                     .padding(.horizontal, 32)
+            }
+            if let onManualEntry {
+                Button("Enter code manually") {
+                    onManualEntry()
+                    dismiss()
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.accent)
+                .frame(minHeight: 44)
             }
         }
     }

@@ -1,14 +1,13 @@
 import SwiftUI
 
 struct PairDeviceView: View {
-    var startWithScanner: Bool = false
+    var initialCode: String? = nil
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var scanningQR = false
-    @State private var didAutoOpenScanner = false
-    @State private var signingIn = false
+    @State private var didSubmitInitial = false
     @State private var busy = false
     @State private var problem: String?
     @State private var paired: HostBinding?
@@ -45,17 +44,21 @@ struct PairDeviceView: View {
                         }
                     }
                     .listRowBackground(Theme.surface)
+                } else if initialCode != nil, problem == nil {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Theme.accent)
+                            Text("Connecting to your Mac…")
+                                .foregroundStyle(Theme.ink)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 12)
+                    }
+                    .listRowBackground(Theme.surface)
                 } else {
                     codeSection
-                    if model.gateway?.workspaceName == nil {
-                        Section("Away from your Mac?") {
-                            Button { signingIn = true } label: {
-                                Label("Sign in with email", systemImage: "envelope")
-                                    .foregroundStyle(Theme.accent)
-                            }
-                        }
-                        .listRowBackground(Theme.surface)
-                    }
                     if let problem {
                         Notice(text: problem).listRowBackground(Theme.paper).listRowInsets(EdgeInsets())
                     }
@@ -84,24 +87,25 @@ struct PairDeviceView: View {
                 QRScannerSheet { scanned in
                     if let parsed = GatewayClient.parsePairingCode(scanned) {
                         code = parsed
-                        submitPair()
+                        submitPair(with: parsed)
                     } else {
                         problem = "That QR code isn’t an Edith pairing code."
                     }
                 }
             }
-            .sheet(isPresented: $signingIn) {
-                SignInSheetView()
+            .task {
+                guard let initialCode, !didSubmitInitial else { return }
+                didSubmitInitial = true
+                if let parsed = GatewayClient.parsePairingCode(initialCode) {
+                    code = parsed
+                    submitPair(with: parsed)
+                } else {
+                    problem = "That QR code isn’t an Edith pairing code."
+                }
             }
             .task(id: pendingClaim?.offerId) {
                 guard let claim = pendingClaim else { return }
                 await pollClaim(claim)
-            }
-            .onAppear {
-                if startWithScanner, !didAutoOpenScanner, paired == nil, pendingClaim == nil {
-                    didAutoOpenScanner = true
-                    scanningQR = true
-                }
             }
         }
         .tint(Theme.accent)
@@ -112,7 +116,8 @@ struct PairDeviceView: View {
 
     private var navigationTitle: String {
         if pendingClaim != nil || paired != nil { return "Code accepted" }
-        return model.gateway?.workspaceName == nil ? "Scan QR from Mac" : "Pair a Mac"
+        if initialCode != nil, problem == nil { return "Connecting…" }
+        return model.gateway?.workspaceName == nil ? "Pair from your Mac" : "Pair a Mac"
     }
 
     private var codeSection: some View {
@@ -133,9 +138,9 @@ struct PairDeviceView: View {
                 .autocorrectionDisabled()
                 .privacySensitive()
                 .focused($codeFocused)
-                .onSubmit { submitPair() }
+                .onSubmit { submitPair(with: code) }
             if !blank(code) || busy {
-                Button { submitPair() } label: {
+                Button { submitPair(with: code) } label: {
                     HStack(spacing: 10) {
                         if busy {
                             ProgressView()
@@ -170,8 +175,8 @@ struct PairDeviceView: View {
         problem = nil
     }
 
-    private func submitPair() {
-        guard !busy, !blank(code) else { return }
+    private func submitPair(with rawCode: String) {
+        guard !busy, !blank(rawCode) else { return }
         busy = true
         problem = nil
         codeFocused = false
@@ -179,11 +184,11 @@ struct PairDeviceView: View {
             defer { busy = false }
             do {
                 if model.gateway?.workspaceName != nil {
-                    try await model.pair(code)
+                    try await model.pair(rawCode)
                     code = ""
                     paired = model.activeHost
                 } else {
-                    let claim = try await model.claimPairing(code)
+                    let claim = try await model.claimPairing(rawCode)
                     code = ""
                     pendingClaim = claim
                 }

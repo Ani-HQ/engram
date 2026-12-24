@@ -5,8 +5,11 @@ struct FleetView: View {
     @EnvironmentObject private var relay: EdithRelaySession
     @EnvironmentObject private var notifications: NotificationManager
     @State private var pairing = false
+    @State private var scanningQR = false
+    @State private var pendingScannedCode: String?
+    @State private var pendingManualEntry = false
+    @State private var activeInitialCode: String?
     @State private var signingIn = false
-    @State private var autoScanPairing = false
     @State private var settings = false
     @State private var selectedID: String?
 
@@ -45,7 +48,15 @@ struct FleetView: View {
                 case .example: ExampleView()
                 }
             }
-            .sheet(isPresented: $pairing) { PairDeviceView(startWithScanner: autoScanPairing) }
+            .sheet(isPresented: $scanningQR, onDismiss: handleScannerDismiss) {
+                QRScannerSheet(
+                    onCode: { value in pendingScannedCode = value },
+                    onManualEntry: { pendingManualEntry = true }
+                )
+            }
+            .sheet(isPresented: $pairing, onDismiss: { activeInitialCode = nil }) {
+                PairDeviceView(initialCode: activeInitialCode)
+            }
             .sheet(isPresented: $signingIn) { SignInSheetView() }
             .sheet(isPresented: $settings) { SettingsView() }
         }
@@ -58,6 +69,18 @@ struct FleetView: View {
             Alert(title: Text("Approve this request?"), message: Text(approval.detail),
                   primaryButton: .default(Text("Approve once")) { Task { await approval.confirm() } },
                   secondaryButton: .cancel())
+        }
+    }
+
+    private func handleScannerDismiss() {
+        if let code = pendingScannedCode {
+            pendingScannedCode = nil
+            activeInitialCode = code
+            pairing = true
+        } else if pendingManualEntry {
+            pendingManualEntry = false
+            activeInitialCode = nil
+            pairing = true
         }
     }
 
@@ -81,8 +104,7 @@ struct FleetView: View {
             Text("Follow live sessions, review requests and send instructions from your phone.")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             Button {
-                autoScanPairing = model.gateway?.workspaceName == nil
-                pairing = true
+                scanningQR = true
             } label: {
                 if model.gateway?.workspaceName == nil {
                     HStack {
