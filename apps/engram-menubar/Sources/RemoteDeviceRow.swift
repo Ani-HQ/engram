@@ -8,6 +8,9 @@ struct RemoteDeviceRow: View {
     let onUpdate: (UInt16) -> Void
     let onRevoke: () -> Void
 
+    @Environment(\.displayScale) private var scale
+    @Environment(\.edithRenderContext) private var renderContext
+
     private var iconName: String {
         if device.isEpaper { return "display" }
         let lower = device.label.lowercased()
@@ -25,9 +28,8 @@ struct RemoteDeviceRow: View {
         device.connected ? "Connected" : (device.hasRoute ? "Connecting" : "Paired")
     }
 
-    private func subtitle(mask: UInt16?) -> String {
-        guard let mask else { return statusText }
-        return "\(statusText) · \(RemotePermissionControls.baselineLabel(for: mask))"
+    private var statusTone: EdithPill.Tone {
+        device.connected ? .success : .neutral
     }
 
     private func permission(_ bit: UInt16, mask: UInt16) -> Binding<Bool> {
@@ -40,71 +42,76 @@ struct RemoteDeviceRow: View {
     var body: some View {
         let saving = store.isSaving(deviceId: device.id)
         let mask = store.effectiveMask(for: device)
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 9) {
+        let hairline = 1 / max(1, scale)
+
+        EdithCard(fill: .raised, tone: .neutral, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Brand.raised)
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                        .fill(EdithBrand.surface)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(Brand.hairline, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
                         )
                     Image(systemName: iconName)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(device.connected ? Brand.accent : Brand.muted)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(device.connected ? EdithBrand.accent : EdithBrand.muted)
                 }
-                .frame(width: 28, height: 28)
+                .frame(width: EdithTokens.Size.mark, height: EdithTokens.Size.mark)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.label)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Brand.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(device.label)
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                    HStack(alignment: .center, spacing: EdithTokens.Space.xs) {
+                        Text(device.label)
+                            .font(EdithTokens.Typography.bodyMedium)
+                            .foregroundStyle(EdithBrand.ink)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(device.label)
+                        Spacer(minLength: EdithTokens.Space.xs)
+                        EdithPill(statusText, tone: statusTone, shape: .capsule, showDot: true)
+                    }
 
-                    HStack(spacing: 5) {
-                        LivePulseDot(
-                            color: device.connected ? Brand.accent : Brand.muted,
-                            size: 5,
-                            active: device.connected
-                        )
-                        Text(subtitle(mask: supportsDeviceCaps ? mask : nil))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(device.connected ? Brand.accent : Brand.muted)
-                            .lineLimit(1)
+                    if supportsDeviceCaps, let mask {
+                        Text(RemotePermissionControls.baselineLabel(for: mask))
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 4)
+                let menuIcon = Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(EdithBrand.muted)
+                    .frame(width: EdithTokens.Size.control, height: EdithTokens.Size.control)
+                    .background(EdithBrand.surface, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
+                    .contentShape(Rectangle())
 
-                Menu {
-                    Button(role: .destructive, action: onRevoke) {
-                        Label(isRevoking ? "Revoking…" : "Revoke access", systemImage: "trash")
+                if renderContext.frozen {
+                    menuIcon
+                        .accessibilityLabel("Device options for \(device.label)")
+                } else {
+                    Menu {
+                        Button(role: .destructive, action: onRevoke) {
+                            Label(isRevoking ? "Revoking…" : "Revoke access", systemImage: "trash")
+                        }
+                        .disabled(saving || isRevoking)
+                    } label: {
+                        menuIcon
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                     .disabled(saving || isRevoking)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 24, height: 24)
-                        .background(Brand.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Brand.hairline, lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
+                    .accessibilityLabel("Device options for \(device.label)")
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .disabled(saving || isRevoking)
-                .accessibilityLabel("Device options for \(device.label)")
             }
 
-            Rectangle()
-                .fill(Brand.hairline)
-                .frame(height: 1)
+            EdithHairline()
 
             if supportsDeviceCaps, let mask {
                 RemotePermissionControls(
@@ -117,35 +124,30 @@ struct RemoteDeviceRow: View {
                     isEpaper: device.isEpaper
                 )
             } else {
-                Text("Update the local daemon to see and change permissions.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.muted)
+                Text("Update the local daemon to manage permissions.")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if saving {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Saving…").foregroundStyle(Brand.muted)
+                HStack(spacing: EdithTokens.Space.sm) {
+                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Saving permissions", accessible: false)
+                    Text("Saving…")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
                 }
-                .font(.system(size: 10.5))
             } else if let error = store.error(for: device.id) {
-                Text(error)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.danger)
+                EdithNotice(tone: .danger, title: error)
             }
 
             if store.mirrored(for: device.id) == false {
-                Text("Saved on this Mac. Account sync is pending.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.warning)
+                EdithNotice(
+                    tone: .warning,
+                    title: "Saved on this Mac · Account sync pending."
+                )
             }
         }
-        .padding(10)
-        .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Brand.hairline, lineWidth: 1)
-        )
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
     }

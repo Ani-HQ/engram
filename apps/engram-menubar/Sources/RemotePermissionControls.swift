@@ -24,58 +24,59 @@ struct RemotePermissionControls: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
             if showBaselineCaption {
                 Text(caption)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.muted)
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             permission(
                 "Terminal keyboard",
                 icon: "terminal",
                 value: $terminalKeyboard,
-                help: "Type directly into live terminals"
+                help: "Type in live terminals"
             )
             permission(
                 "Start sessions",
                 icon: "plus.app",
                 value: $startSessions,
-                help: "Launch new agent sessions on this Mac"
+                help: "Launch agents on this Mac"
             )
             if isEpaper {
-                Text("These additional permissions aren’t available on e-paper displays.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.muted)
+                Text("Extra permissions unavailable on e-paper.")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, EdithTokens.Space.xxs)
             }
         }
-        .font(.system(size: 11))
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private func permission(_ title: String, icon: String, value: Binding<Bool>, help: String) -> some View {
         Toggle(isOn: isEpaper ? .constant(false) : value) {
-            HStack(spacing: 7) {
+            HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
                 Image(systemName: icon)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Brand.muted)
-                    .frame(width: 14, alignment: .center)
-                VStack(alignment: .leading, spacing: 1) {
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(EdithBrand.muted)
+                    .frame(width: EdithTokens.Size.icon, alignment: .center)
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
                     Text(title)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Brand.ink)
+                        .font(EdithTokens.Typography.bodyMedium)
+                        .foregroundStyle(EdithBrand.ink)
+                        .fixedSize(horizontal: false, vertical: true)
                     if showHelperText && !isEpaper {
                         Text(help)
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.muted)
-                            .lineLimit(1)
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .tint(Brand.accent)
+        .toggleStyle(EdithToggleStyle())
         .disabled(isDisabled || isEpaper)
         .help(help)
     }
@@ -86,7 +87,7 @@ struct PendingPairControls: View {
     let isDisabled: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
             if permissions.supportsDeviceCaps {
                 RemotePermissionControls(
                     terminalKeyboard: $permissions.terminalKeyboard,
@@ -97,14 +98,15 @@ struct PendingPairControls: View {
                     isEpaper: permissions.isEpaper
                 )
             } else {
-                Text("Update the local daemon to choose additional permissions.")
-                    .foregroundStyle(Brand.muted)
+                Text("Update the local daemon for extra permissions.")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let error = permissions.error {
-                Text(error).foregroundStyle(Brand.danger)
+                EdithNotice(tone: .danger, title: error)
             }
         }
-        .font(.system(size: 11))
         .fixedSize(horizontal: false, vertical: true)
     }
 }
