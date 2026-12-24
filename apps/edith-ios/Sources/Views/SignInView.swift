@@ -3,28 +3,46 @@ import SwiftUI
 struct FourDigitCodeField: View {
     @Binding var code: String
     @FocusState.Binding var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cursorVisible = true
 
     var body: some View {
         ZStack {
-            HStack(spacing: 12) {
+            HStack(spacing: DS.s3) {
                 ForEach(0..<4, id: \.self) { index in
                     let digit = digitAt(index)
                     let isActive = isFocused && (index == code.count || (index == 3 && code.count == 4))
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Theme.sunken)
+                    let hasDigit = digit != nil
+
+                    RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                        .fill(isActive ? Theme.surface : Theme.surfaceField)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(isActive ? Theme.accent : Theme.line, lineWidth: isActive ? 1.5 : 1)
+                            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                .strokeBorder(
+                                    isActive
+                                        ? Theme.accent
+                                        : (hasDigit ? Theme.hairlineStrong : Theme.line),
+                                    lineWidth: isActive ? DS.focusWidth : DS.hairline
+                                )
                         }
                         .overlay {
                             if let digit {
                                 Text(digit)
-                                    .font(.title2.weight(.semibold).monospacedDigit())
+                                    .font(Theme.codeDisplay.monospacedDigit())
                                     .foregroundStyle(Theme.ink)
+                                    .transition(reduceMotion ? .identity : .scale(scale: 0.85).combined(with: .opacity))
+                            } else if isActive {
+                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                    .fill(Theme.accent)
+                                    .frame(width: 18, height: 2.5)
+                                    .offset(y: 12)
+                                    .opacity(reduceMotion ? 1 : (cursorVisible ? 1 : 0.25))
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 56)
+                        .frame(height: 64)
+                        .animation(reduceMotion ? nil : DS.fast, value: isActive)
+                        .animation(reduceMotion ? nil : DS.springPress, value: digit)
                 }
             }
             TextField("", text: $code)
@@ -33,8 +51,7 @@ struct FourDigitCodeField: View {
                 .focused($isFocused)
                 .tint(.clear)
                 .foregroundStyle(.clear)
-                .accentColor(.clear)
-                .frame(maxWidth: .infinity, minHeight: 56)
+                .frame(maxWidth: .infinity, minHeight: 64)
                 .contentShape(Rectangle())
                 .accessibilityLabel("4-digit verification code")
                 .accessibilityValue(code.isEmpty ? "Empty" : code)
@@ -43,12 +60,26 @@ struct FourDigitCodeField: View {
         .onTapGesture {
             isFocused = true
         }
+        .onAppear { updateCursorBlink() }
+        .onChange(of: isFocused) { updateCursorBlink() }
+        .onChange(of: reduceMotion) { updateCursorBlink() }
     }
 
     private func digitAt(_ index: Int) -> String? {
         guard index < code.count else { return nil }
         let charIndex = code.index(code.startIndex, offsetBy: index)
         return String(code[charIndex])
+    }
+
+    private func updateCursorBlink() {
+        if isFocused && !reduceMotion {
+            cursorVisible = true
+            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                cursorVisible = false
+            }
+        } else {
+            cursorVisible = true
+        }
     }
 }
 
@@ -65,6 +96,7 @@ struct SignInSection: View {
     @State private var lastAutoSubmittedCode: String?
     @FocusState private var emailFocused: Bool
     @FocusState private var codeFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Step { case email, code }
 
@@ -73,16 +105,74 @@ struct SignInSection: View {
     }
 
     var body: some View {
-        Section {
-            Text("Sign in with the account you use in the Edith menu bar on your Mac.")
-                .foregroundStyle(Theme.muted)
-            TextField("Email address", text: $email)
-                .textContentType(.emailAddress)
-                .keyboardType(.emailAddress)
-                .focused($emailFocused)
-                .onSubmit { handlePrimaryAction() }
-            FourDigitCodeField(code: $code, isFocused: $codeFocused)
-                .padding(.vertical, 6)
+        VStack(alignment: .leading, spacing: DS.s4) {
+            VStack(alignment: .leading, spacing: DS.s1 + 2) {
+                Text("Workspace account")
+                    .font(Theme.screenTitle)
+                    .foregroundStyle(Theme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Sign in with the account you use in the Edith menu bar on your Mac.")
+                    .font(Theme.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            SurfaceCard(padding: DS.s4) {
+                VStack(alignment: .leading, spacing: DS.s4) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        Text("Email address")
+                            .font(Theme.micro)
+                            .foregroundStyle(Theme.muted)
+                        TextField("name@company.com", text: $email)
+                            .font(Theme.body)
+                            .foregroundStyle(Theme.ink)
+                            .textContentType(.emailAddress)
+                            .keyboardType(.emailAddress)
+                            .submitLabel(code.isEmpty ? .send : .go)
+                            .focused($emailFocused)
+                            .onSubmit { handlePrimaryAction() }
+                            .padding(.horizontal, DS.s3)
+                            .frame(minHeight: DS.minTap + 4)
+                            .background(
+                                emailFocused ? Theme.surface : Theme.surfaceField,
+                                in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                                    .strokeBorder(
+                                        emailFocused ? Theme.accent : Theme.line,
+                                        lineWidth: emailFocused ? DS.focusWidth : DS.hairline
+                                    )
+                            }
+                            .animation(reduceMotion ? nil : DS.fast, value: emailFocused)
+                    }
+
+                    InsetDivider()
+
+                    VStack(alignment: .leading, spacing: DS.s2 + 2) {
+                        HStack(spacing: DS.s2) {
+                            Text("Verification code")
+                                .font(Theme.micro)
+                                .foregroundStyle(Theme.muted)
+                            Spacer(minLength: DS.s2)
+                            if codeSent {
+                                StatusPill(label: "Code sent", tone: .success, compact: true)
+                                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.94)))
+                            }
+                        }
+                        FourDigitCodeField(code: $code, isFocused: $codeFocused)
+                        if codeSent && code.isEmpty {
+                            Text("Check your inbox for the 4-digit code, or tap Resend code below.")
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : DS.springContent, value: codeSent)
+                }
+            }
+
             Button { handlePrimaryAction() } label: {
                 HStack(spacing: 10) {
                     if busy == .email {
@@ -106,14 +196,16 @@ struct SignInSection: View {
             }
             .buttonStyle(PrimaryAction())
             .disabled(buttonDisabled)
-        } header: {
-            Text("Workspace account")
-        } footer: {
+
             Text(footerText)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.muted)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, DS.s1)
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-        .listRowBackground(Theme.surface)
         .onChange(of: email) {
             codeSent = false
             lastAutoSubmittedCode = nil
@@ -209,20 +301,22 @@ struct SignInSheetView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                SignInSection(problem: $problem) {
-                    dismiss()
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.s5) {
+                    SignInSection(problem: $problem) {
+                        dismiss()
+                    }
+                    if let problem {
+                        Notice(text: problem, icon: "circle-alert", tone: .danger)
+                    }
+                    GatewaySection()
                 }
-                if let problem {
-                    Notice(text: problem)
-                        .listRowBackground(Theme.paper)
-                        .listRowInsets(EdgeInsets())
-                }
-                GatewaySection()
+                .padding(.horizontal, DS.s5)
+                .padding(.vertical, DS.s4)
+                .edithContentWidth()
             }
             .scrollDismissesKeyboard(.interactively)
-            .scrollContentBackground(.hidden)
-            .background(Theme.paper)
+            .background(Theme.paper.ignoresSafeArea())
             .navigationTitle("Sign in")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
