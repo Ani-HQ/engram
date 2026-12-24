@@ -418,6 +418,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
             : h('span', { class: 'ds-pill' }, opt)))
       : null;
     const timeline = h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Request history' }, (detailData.events || []).map(event => h('li', {}, h('strong', {}, EVENT_LABELS[event.type] || 'Request update'), event.detail && h('p', {}, event.detail), h('p', { class: 'field-hint' }, h('time', { datetime: event.at }, workTime(event.at)), event.actor ? ` · ${event.actor}` : ''))));
+    const opFields = operationFields(operation);
+    const hasOperation = Boolean(operation.tool || operation.command || argumentText || opFields.length);
     const primaryScopeSection = isQuestionItem
       ? workSection(
           'What the agent asked',
@@ -425,7 +427,9 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
           optionChips,
           questionMeta.length ? evidenceList(questionMeta, { label: 'Question context' }) : null,
         )
-      : workSection('Exact operation', evidenceList(operationFields(operation), { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null);
+      : hasOperation || item.kind === 'permission'
+        ? workSection('Exact operation', evidenceList(opFields, { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null)
+        : null;
     const cleanedQuestionReason = isQuestionItem && item.reason ? stripLegacyReasonMeta(item.reason) : '';
     const content = [
       h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, status), h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item, { presence: item.status === 'pending' ? 'working' : '', liveLabel: item.status === 'pending' && item.source === 'native' ? 'Live' : '' })),

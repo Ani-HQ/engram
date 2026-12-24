@@ -3171,17 +3171,43 @@ struct MenuBarPopoverView: View {
         let status = controller.remoteStatus
         let devices = status?.devices ?? []
         let connectedCount = devices.filter { $0.connected }.count
-        return VStack(alignment: .leading, spacing: 8) {
+        let showingFlow = status?.pendingDevice != nil || status?.activeOffer != nil
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                LivePulseDot(color: connectedCount > 0 ? Brand.accent : Brand.muted, size: 5, active: connectedCount > 0)
-                Text("REMOTE PHONE & BROWSER")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
+                LivePulseDot(color: connectedCount > 0 ? Brand.accent : Brand.muted, size: 6, active: connectedCount > 0)
+                Text("Remote devices")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Brand.ink)
                 if connectedCount > 0 {
-                    Text("\(connectedCount) on relay")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    Text("\(connectedCount) live")
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Brand.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Brand.accent.opacity(0.12), in: Capsule())
+                }
+                Spacer()
+                if !devices.isEmpty && !showingFlow {
+                    Button {
+                        controller.startRemotePairing()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(controller.isRemoteBusy ? "Pairing…" : "Pair")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(Brand.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Brand.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Brand.hairline, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
                 }
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
@@ -3191,8 +3217,11 @@ struct MenuBarPopoverView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Brand.muted)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close remote devices")
             }
 
             if let notice = controller.remoteSyncNotice {
@@ -3210,32 +3239,35 @@ struct MenuBarPopoverView: View {
                     .accessibilityLabel("Dismiss sync notice")
                 }
                 .foregroundStyle(Brand.warning)
-                .padding(7)
-                .background(Brand.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(8)
+                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1))
             }
 
             if let pending = status?.pendingDevice {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(pending.label) wants to pair")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Brand.ink)
-                        .lineLimit(1)
-                        .help(pending.label)
-                    Text("Confirm on this Mac to grant encrypted remote access.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.muted)
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(pending.label) wants to pair")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Brand.ink)
+                            .lineLimit(1)
+                            .help(pending.label)
+                        Text("Confirm on this Mac to grant encrypted remote access.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.muted)
+                    }
                     PendingPairControls(permissions: controller.pendingPairPermissions, isDisabled: controller.isRemoteBusy)
                     HStack(spacing: 6) {
                         Button {
                             controller.confirmRemotePairing()
                         } label: {
-                            Text(controller.isRemoteBusy ? "Confirming..." : "Confirm & Connect")
+                            Text(controller.isRemoteBusy ? "Confirming…" : "Confirm & Connect")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
                                 .background(Brand.accent)
                                 .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(controller.isRemoteBusy)
@@ -3248,15 +3280,18 @@ struct MenuBarPopoverView: View {
                                 .padding(.vertical, 6)
                                 .background(Brand.raised)
                                 .foregroundStyle(Brand.ink)
-                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(controller.isRemoteBusy)
                     }
                 }
+                .padding(10)
+                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Brand.accent.opacity(0.45), lineWidth: 1))
             } else if let offer = status?.activeOffer {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Scan on iPhone or enter this code:")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.muted)
@@ -3290,12 +3325,12 @@ struct MenuBarPopoverView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(7)
-                    .background(Brand.canvas)
+                    .background(Brand.surface)
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                     HStack {
-                        Text("Waiting for phone or browser...")
+                        Text("Waiting for phone or browser…")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Brand.muted)
                         Spacer()
@@ -3315,27 +3350,29 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(Brand.accent)
                     }
                 }
-            } else {
+                .padding(10)
+                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+            } else if devices.isEmpty {
                 Button {
                     controller.startRemotePairing()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "qrcode")
-                        Text(controller.isRemoteBusy ? "Generating code..." : "Pair Phone")
+                        Text(controller.isRemoteBusy ? "Generating code…" : "Pair Phone")
                     }
                     .font(.system(size: 11.5, weight: .semibold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 7)
                     .background(Brand.accent)
                     .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
             }
 
             ForEach(devices) { device in
-                Rectangle().fill(Brand.hairline).frame(height: 1)
                 RemoteDeviceRow(
                     device: device,
                     store: controller.remoteCapsStore,
@@ -3353,7 +3390,6 @@ struct MenuBarPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Rectangle().fill(Brand.hairline).frame(height: 1)
             RemoteWrapCard(
                 status: controller.remoteWrapStatus,
                 isBusy: controller.isWrapBusy,
@@ -3362,13 +3398,13 @@ struct MenuBarPopoverView: View {
                 onRetry: controller.retryWrap
             )
         }
-        .padding(10)
+        .padding(12)
         .background(Brand.surface)
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Brand.hairline, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func linkMacCard(_ ov: AdminOverview) -> some View {

@@ -9,6 +9,7 @@ let sequence = 0;
 export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jobId = null, initialState = {}, onSelectJob = () => {}, onCloseJob = () => {}, onOpenRequest = null, allowCopy = true, pollMs = 5000, now = () => Date.now() }) {
   const prefix = `jobs-board-${++sequence}`;
   let disposed = false, loading = false, listVersion = 0, detailVersion = 0, data = null, rows = [], error = '', detailError = '', detailData = null, detailBusy = false;
+  let quietFailures = 0, detailQuietFailures = 0;
   let selectedId = jobId || initialState.selectedId || null, tab = ['overview', 'activity', 'context'].includes(initialState.tab) ? initialState.tab : 'overview', copyFeedback = '', pageCount = Math.max(1, Math.min(20, Number(initialState.pageCount) || 1)), renderedDetail = '';
   const state = { status: ['all', 'open', 'finished', 'attention'].includes(initialState.status) ? initialState.status : 'open', query: initialState.query || '', project: initialState.project || '', agent: initialState.agent || '' };
   const current = () => !disposed && isCurrent();
@@ -163,21 +164,41 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
       const pages = await Promise.all(Array.from({ length: requestedPages }, (_, page) => api.jobs({ status: 'all', limit: 50, offset: page * 50 })));
       if (!current() || version !== listVersion) return;
       if (pages.some(result => !Array.isArray(result?.jobs))) throw new Error('The job list was unavailable.');
-      data = pages[pages.length - 1]; pageCount = requestedPages; rows = stableWorkOrder(rows, pages.flatMap(result => result.jobs)); error = '';
+      data = pages[pages.length - 1]; pageCount = requestedPages; rows = stableWorkOrder(rows, pages.flatMap(result => result.jobs)); error = ''; quietFailures = 0;
       if (!quiet) announce.textContent = `${rows.length} jobs received.`;
-    } catch (err) { if (current() && version === listVersion) { fail(err); error = err.message || 'Jobs could not be loaded.'; } }
+    } catch (err) {
+      if (current() && version === listVersion) {
+        fail(err);
+        if (quiet && data) {
+          quietFailures++;
+          if (quietFailures >= 2) error = err.message || 'Jobs could not be loaded.';
+        } else {
+          error = err.message || 'Jobs could not be loaded.';
+        }
+      }
+    }
     finally { if (current() && version === listVersion) { loading = false; renderList(); } }
   }
-  async function loadDetail() {
+  async function loadDetail({ quiet = false } = {}) {
     if (!current() || !selectedId || detailBusy) return;
     const id = selectedId, version = ++detailVersion; detailBusy = true; if (!detailData) renderDetail();
     try {
       const result = await api.job(id);
       if (!current() || id !== selectedId || version !== detailVersion) return;
       if (!result?.job || result.job.id !== id) throw new Error('This job is unavailable.');
-      detailData = result; detailError = '';
+      detailData = result; detailError = ''; detailQuietFailures = 0;
       const index = rows.findIndex(item => item.id === id); if (index >= 0) rows[index] = result.job;
-    } catch (err) { if (current() && id === selectedId && version === detailVersion) { fail(err); detailError = err.message || 'Job details could not be loaded.'; } }
+    } catch (err) {
+      if (current() && id === selectedId && version === detailVersion) {
+        fail(err);
+        if (quiet && detailData) {
+          detailQuietFailures++;
+          if (detailQuietFailures >= 2) detailError = err.message || 'Job details could not be loaded.';
+        } else {
+          detailError = err.message || 'Job details could not be loaded.';
+        }
+      }
+    }
     finally { if (current() && id === selectedId && version === detailVersion) { detailBusy = false; renderDetail(); renderList(); } }
   }
   function openJob(id, { notify = true } = {}) {
@@ -191,7 +212,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     [...list.querySelectorAll('[data-work-focus]')].find(node => node.getAttribute('data-work-focus') === `job-${previous}`)?.focus({ preventScroll: true });
   }
   detail.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); closeDetail(); } });
-  const timer = pollMs > 0 ? setInterval(() => { if (!current() || document.hidden) return; load({ quiet: true }); if (selectedId) loadDetail(); }, Math.max(1000, pollMs)) : null;
+  const timer = pollMs > 0 ? setInterval(() => { if (!current() || document.hidden) return; load({ quiet: true }); if (selectedId) loadDetail({ quiet: true }); }, Math.max(1000, pollMs)) : null;
   renderList(); load(); if (selectedId) loadDetail();
-  return { element, openJob, closeDetail, refresh: () => { load(); if (selectedId) loadDetail(); }, refreshQuietly: () => { load({ quiet: true }); if (selectedId) loadDetail(); }, snapshot: () => ({ ...state, selectedId, tab, pageCount }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
+  return { element, openJob, closeDetail, refresh: () => { load(); if (selectedId) loadDetail(); }, refreshQuietly: () => { load({ quiet: true }); if (selectedId) loadDetail({ quiet: true }); }, snapshot: () => ({ ...state, selectedId, tab, pageCount }), dispose() { disposed = true; listVersion++; detailVersion++; if (timer) clearInterval(timer); motion(); } };
 }

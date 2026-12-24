@@ -309,4 +309,41 @@ describe('live fleet quick-steer strip and pending badge callback', () => {
     expect(root.textContent).toContain('Codex');
     expect(root.textContent).toContain('MacBook Pro');
   });
+
+  test('omits empty Exact operation section for non-permission blockers while keeping it for permissions', async () => {
+    const blocker = { ...request, id: 'blk_1', kind: 'blocker', title: 'Work is blocked', summary: 'ffmpeg decision pending', operation: {} };
+    const blockerView = executionAttentionView({
+      api: { attention: async () => ({ requests: [blocker], runtimes: [], coverage: { paired: 1, online: 1 } }), attentionRequest: async () => payload(blocker as any) },
+      requestId: blocker.id, now: () => now, pollMs: 0,
+    });
+    mounted.push(blockerView);
+    const bRoot = blockerView.element as unknown as Element; await tick();
+    expect(bRoot.textContent).not.toContain('No operation details were supplied');
+    expect(bRoot.textContent).not.toContain('Exact operation');
+
+    const emptyPerm = { ...request, id: 'prm_1', kind: 'permission', title: 'Permission needed', operation: {} };
+    const permView = executionAttentionView({
+      api: { attention: async () => ({ requests: [emptyPerm], runtimes: [], coverage: { paired: 1, online: 1 } }), attentionRequest: async () => payload(emptyPerm as any) },
+      requestId: emptyPerm.id, now: () => now, pollMs: 0,
+    });
+    mounted.push(permView);
+    const pRoot = permView.element as unknown as Element; await tick();
+    expect(pRoot.textContent).toContain('No operation details were supplied');
+  });
+
+  test('suppresses single transient quiet poll failure on jobs board', async () => {
+    let failJobs = false;
+    const view = jobsBoardView({
+      api: { jobs: async () => { if (failJobs) throw new Error('Request timed out. Please try again.'); return { jobs: [job], more: false }; } },
+      now: () => now, pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element; await tick();
+    expect(root.textContent).not.toContain('Could not refresh');
+    failJobs = true;
+    view.refreshQuietly(); await tick();
+    expect(root.textContent).not.toContain('Could not refresh');
+    view.refreshQuietly(); await tick();
+    expect(root.textContent).toContain('Could not refresh');
+  });
 });

@@ -8,7 +8,17 @@ async function request(path, options = {}) {
   const headers = new Headers(options.headers);
   headers.set(HEADER, "1");
   if (options.body) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, { ...options, headers, credentials: "same-origin" });
+  let response;
+  try {
+    response = await fetch(path, { ...options, headers, credentials: "same-origin" });
+  } catch (err) {
+    if (err?.name === "TimeoutError" || /signal timed out/i.test(String(err?.message || ""))) {
+      const error = new Error("Request timed out. Please try again.");
+      error.name = "TimeoutError";
+      throw error;
+    }
+    throw err;
+  }
   if (response.status === 401) throw new AuthError();
   if (response.status === 204) return null;
   const data = await response.json().catch(() => ({}));
@@ -29,8 +39,8 @@ const patch = (path, body, workspaceId) => request(path, { ...scoped(workspaceId
 const del = (path, workspaceId) => request(path, { ...scoped(workspaceId), method: "DELETE" });
 
 export const api = {
-  attention: (params, workspaceId) => request(query("/api/attention", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
-  attentionRequest: (id, workspaceId) => request(`/api/attention/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  attention: (params, workspaceId) => request(query("/api/attention", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(20000) }),
+  attentionRequest: (id, workspaceId) => request(`/api/attention/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(20000) }),
   decideAttention: (id, payload, workspaceId) => post(`/api/attention/${encodeURIComponent(id)}/decision`, payload, workspaceId),
   attentionPush: workspaceId => request("/api/attention/push", { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   subscribeAttentionPush: (payload, workspaceId) => post("/api/attention/push", payload, workspaceId),
@@ -40,8 +50,8 @@ export const api = {
   pairExecutionRuntime: (payload, workspaceId) => post("/api/attention/runtimes", payload, workspaceId),
   revokeExecutionRuntime: (id, workspaceId) => post(`/api/attention/runtimes/${encodeURIComponent(id)}/revoke`, {}, workspaceId),
   steerExecutionRuntime: (id, payload, workspaceId) => post(`/api/attention/runtimes/${encodeURIComponent(id)}/steer`, payload, workspaceId),
-  jobs: (params, workspaceId) => request(query("/api/jobs", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
-  job: (id, workspaceId) => request(`/api/jobs/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
+  jobs: (params, workspaceId) => request(query("/api/jobs", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(20000) }),
+  job: (id, workspaceId) => request(`/api/jobs/${encodeURIComponent(id)}`, { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(20000) }),
   sharing: workspaceId => request("/api/sharing", { ...scoped(workspaceId), cache: "no-store" }),
   receivedSharing: (params, workspaceId) => request(query("/api/sharing", params), { ...scoped(workspaceId), cache: "no-store", signal: AbortSignal.timeout(10000) }),
   sharingPreview: (payload, workspaceId) => post("/api/sharing/preview", payload, workspaceId),

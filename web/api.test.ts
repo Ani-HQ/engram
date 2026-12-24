@@ -170,4 +170,13 @@ describe("private workspace API requests", () => {
     }
     expect(calls[3].options.method).toBe("PATCH");
   });
+
+  test("normalizes raw timeout aborts to user-friendly copy", async () => {
+    globalThis.fetch = (async () => {
+      const err = new Error("signal timed out");
+      err.name = "TimeoutError";
+      throw err;
+    }) as typeof fetch;
+    await expect(workspaceApi(7).jobs({ status: "open" })).rejects.toThrow("Request timed out. Please try again.");
+  });
 });

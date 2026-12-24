@@ -74,8 +74,29 @@ function resourceControl(resource, activity, onResource, { action = null, primar
 }
 function contributorChips(activity, onFilter, filters = {}, limit = 3, onOpen) {
   const agents = activity.agents || [];
-  return agents.length ? h("div", { class: "activity-contributors", "aria-label": "Contributors" }, agents.slice(0, limit).map(agent => agentChip(agent, onFilter, filters.agent, { avatar: true })),
-    agents.length > limit && (onOpen ? button(`+${agents.length - limit}`, () => onOpen(activity), { class: "activity-more-agents", "aria-label": `View all ${agents.length} contributors` }) : h("span", { class: "activity-more-agents" }, `+${agents.length - limit}`))) : null;
+  if (!agents.length) return null;
+  const grouped = [];
+  const byLabel = new Map();
+  for (const agent of agents) {
+    const label = contributorName(agent);
+    let entry = byLabel.get(label);
+    if (!entry) {
+      entry = { label, primary: agent, names: [agent.name], working: agent.workingActions > 0 };
+      byLabel.set(label, entry);
+      grouped.push(entry);
+    } else {
+      entry.names.push(agent.name);
+      if (agent.workingActions > 0) entry.working = true;
+    }
+  }
+  return h("div", { class: "activity-contributors", "aria-label": "Contributors" }, grouped.slice(0, limit).map(entry => {
+    if (entry.names.length === 1) return agentChip(entry.primary, onFilter, filters.agent, { avatar: true });
+    const active = entry.names.includes(filters.agent);
+    return button([agentAvatar(entry.primary.name, { ...entry.primary, working: entry.working }), h("span", {}, entry.label), h("span", { class: "filter-count" }, `×${entry.names.length}`)],
+      () => onFilter?.("agent", active ? "" : entry.primary.name),
+      { class: "activity-agent-chip", title: `${entry.label} (${entry.names.length}): ${entry.names.join(", ")}`, "aria-label": `Filter activity by ${entry.label} (${entry.names.length} contributors)`, "aria-pressed": String(active), "data-focus-key": `agent:${entry.primary.name}` });
+  }),
+    grouped.length > limit && (onOpen ? button(`+${grouped.length - limit}`, () => onOpen(activity), { class: "activity-more-agents", "aria-label": `View all ${grouped.length} contributors` }) : h("span", { class: "activity-more-agents" }, `+${grouped.length - limit}`)));
 }
 function reportLead(lead, className = "") {
   return lead && h("div", { class: `activity-report ${className}` }, h("span", { class: "activity-report-label" }, lead.label), h("p", {}, lead.text));
@@ -191,7 +212,7 @@ export function activityDetailHeader(activity, { onFilter } = {}) {
     h("div", { class: "activity-detail-heading" }, h("h2", { id: "detail-title" }, presentation.title), contributorChips(activity, onFilter, {}, Number.MAX_SAFE_INTEGER)),
     h("div", { class: "activity-detail-meta" }, h("span", {}, icon("clock", { size: 13 }), "Updated ", h("time", { datetime: activity.updatedAt, "data-relative-time": activity.updatedAt, "data-lowercase": "true" }, relativeTime(activity.updatedAt).toLowerCase())),
       activity.actionCount > 1 && h("span", {}, plural(activity.actionCount, "step"))),
-    activity.staleActions > 0 && h("p", { class: "activity-stale-note" }, icon("clock", { size: 13 }), "A running report has not been updated in 15 minutes. Its current state is unknown."));
+    activity.status === "running" && !activity.workingActions && activity.staleActions > 0 && h("p", { class: "activity-stale-note" }, icon("clock", { size: 13 }), "A running report has not been updated in 15 minutes. Its current state is unknown."));
 }
 export function refreshActivityTimes(scope = document) {
   for (const node of scope.querySelectorAll("[data-relative-time]")) {

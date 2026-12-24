@@ -281,4 +281,27 @@ describe("recorded activity presentation", () => {
     expect(header.textContent).toContain("Review policy");
     expect(header.textContent).toContain("reviewer");
   });
+
+  test("hides stale warning when task has active working actions and collapses duplicate contributor labels", () => {
+    const activity = {
+      ...operation,
+      kind: "task",
+      status: "running",
+      taskTitle: "Active Antigravity task",
+      workingActions: 1,
+      staleActions: 2,
+      agents: [
+        { name: "ag-1", displayName: "Antigravity", harness: "antigravity", status: "running", actionCount: 3, lastActiveAt: "2026-10-23T09:05:00Z", workingActions: 1, staleActions: 0 },
+        { name: "ag-2", displayName: "Antigravity", harness: "antigravity", status: "running", actionCount: 2, lastActiveAt: "2026-10-23T09:04:00Z", workingActions: 0, staleActions: 1 },
+        { name: "ag-3", displayName: "Antigravity", harness: "antigravity", status: "completed", actionCount: 1, lastActiveAt: "2026-10-23T09:03:00Z", workingActions: 0, staleActions: 0 },
+      ],
+    };
+    const header = render(() => activityDetailHeader(activity) as Element);
+    expect(header.textContent).not.toContain("not been updated in 15 minutes");
+    expect(header.textContent).toContain("Antigravity");
+    expect(header.textContent).toContain("×3");
+    const chip = nodes(header).find(node => node.attrs["data-focus-key"] === "agent:ag-1")!;
+    expect(chip.attrs.title).toContain("ag-1");
+    expect(chip.attrs.title).toContain("ag-3");
+  });
 });
