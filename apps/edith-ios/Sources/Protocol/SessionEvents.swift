@@ -73,6 +73,47 @@ struct SessionGate: Identifiable, Equatable {
 
     var expiresAt: Date { Date(timeIntervalSince1970: TimeInterval(expiryMS) / 1000) }
 
+    var parsedSummary: (prefix: String?, body: String) {
+        guard let range = summary.range(of: " · ") else { return (nil, summary) }
+        let rawPrefix = summary[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBody = summary[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPrefix.isEmpty, rawPrefix.count <= 32, !rawPrefix.contains("\n"), !rawBody.isEmpty else {
+            return (nil, summary)
+        }
+        return (rawPrefix, rawBody)
+    }
+
+    var displayKindTitle: String {
+        if kind == "ClearTaint" { return "Clear untrusted input" }
+        if kind == "Question" { return "Question" }
+        if parsedSummary.prefix?.caseInsensitiveCompare("Stop") == .orderedSame {
+            return "Agent response"
+        }
+        return "Permission request"
+    }
+
+    var toolBadge: String? {
+        guard let prefix = parsedSummary.prefix,
+              prefix.caseInsensitiveCompare("Stop") != .orderedSame else { return nil }
+        return prefix
+    }
+
+    var bodyIsCode: Bool {
+        let codePrefixes: Set<String> = ["bash", "shell", "terminal", "exec", "command", "run_command"]
+        if let prefix = parsedSummary.prefix?.lowercased(), codePrefixes.contains(prefix) {
+            return true
+        }
+        return parsedSummary.body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("$ ")
+    }
+
+    var shortRepoName: String? {
+        guard let repo = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty else {
+            return nil
+        }
+        let last = URL(fileURLWithPath: repo).lastPathComponent
+        return (!last.isEmpty && last != "/") ? last : repo
+    }
+
     init(_ object: WireObject) throws {
         guard let gateID = object["gate_id"] as? String,
               let bytes = object["operation_digest"] as? [UInt8], bytes.count == 32,
@@ -153,7 +194,7 @@ struct LiveSession: Identifiable {
 
     var tierName: String {
         switch tier {
-        case "NativeRpc": "Native RPC"
+        case "NativeRpc": "Live control"
         case "LivePty": "Live terminal"
         case "ObservedHook": "Observed + hook"
         default: "Session"

@@ -203,7 +203,7 @@ struct NativeReview: View {
                 .font(.subheadline).foregroundStyle(Theme.muted)
             Text(request.title).font(.title3.bold())
             if let host = request.host { Text(host).font(Theme.mono).foregroundStyle(Theme.muted) }
-            if request.summary != request.title { Text(request.summary).textSelection(.enabled) }
+            if request.summary != request.title { RichInlineText(request.summary) }
             if let reason = request.reason { Text(reason).foregroundStyle(Theme.muted) }
             if let cmd = request.commandPreview {
                 Text(cmd).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
@@ -212,7 +212,7 @@ struct NativeReview: View {
                         Text(request.operationText).font(Theme.mono).textSelection(.enabled)
                             .padding(.top, 6)
                     }
-                    .font(.footnote)
+                    .font(.caption).foregroundStyle(Theme.muted).tint(Theme.muted)
                 }
             } else if !request.operationText.isEmpty {
                 Text(request.operationText).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
@@ -220,7 +220,9 @@ struct NativeReview: View {
             if let digest = request.operationDigest {
                 DisclosureGroup("Operation digest") {
                     Text(digest).font(Theme.mono).textSelection(.enabled)
-                }.font(.footnote)
+                        .padding(.top, 6)
+                }
+                .font(.caption).foregroundStyle(Theme.muted).tint(Theme.muted)
             }
             if uncertain || model.refreshError != nil {
                 Button("Check status") { Task { await model.refresh() } }.disabled(busy)
@@ -261,8 +263,10 @@ struct NativeReview: View {
                         .buttonStyle(PrimaryAction())
                         .disabled(busy || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf16.count > 1000)
                 } else if request.interactiveOptions.isEmpty {
-                    HStack {
-                        Button("Deny", role: .destructive) { submit("deny") }.frame(minWidth: 88, minHeight: 48)
+                    HStack(spacing: 12) {
+                        Button("Deny") { submit("deny") }
+                            .buttonStyle(DestructiveAction())
+                            .frame(maxWidth: 112)
                         Button("Approve once") { submit("approve") }.buttonStyle(PrimaryAction())
                     }
                     .disabled(busy || note.utf16.count > 1000)
@@ -287,42 +291,114 @@ struct GateReview: View {
     @State private var reply = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(gate.kind == "ClearTaint" ? "Clear untrusted input flags" : gate.kind).font(.headline)
-            if let repo = gate.repo { Text(repo).font(.callout).foregroundStyle(Theme.muted) }
-            if !gate.taint.isEmpty { Notice(text: "Untrusted input · \(gate.taint)", icon: "triangle-alert") }
-            Text(gate.summary).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
-            DisclosureGroup("Operation digest") {
-                Text(Data(gate.digest).gatewayHex).font(Theme.mono).textSelection(.enabled)
-            }.font(.footnote)
-            if gate.submitted {
-                Text("Decision sent. Waiting for host confirmation.").foregroundStyle(Theme.muted)
-            } else {
-                TimelineView(.periodic(from: .now, by: 1)) { time in
-                    if time.date >= gate.expiresAt {
-                        Text("The response window ended.")
-                    } else if relay.permits(.decide(gate, .deny), in: session) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Time remaining · \(gate.expiresAt, style: .timer)").font(.caption.monospacedDigit())
+        TimelineView(.periodic(from: .now, by: 1)) { time in
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(gate.kind == "Question" ? Theme.accent : Theme.warning)
+                            .frame(width: 8, height: 8)
+                        Text(gate.displayKindTitle)
+                            .font(.headline)
+                            .foregroundStyle(Theme.ink)
+                        if let badge = gate.toolBadge {
+                            Text(badge)
+                                .font(.caption.monospaced().weight(.medium))
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Theme.sunken, in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        if !gate.submitted && time.date < gate.expiresAt {
+                            Text(gate.expiresAt, style: .timer)
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(gate.expiresAt.timeIntervalSince(time.date) < 60 ? Theme.warning : Theme.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Theme.sunken, in: Capsule())
+                        }
+                    }
+                    if let repoName = gate.shortRepoName {
+                        HStack(spacing: 5) {
+                            Glyph("terminal", size: 13)
+                            Text(repoName)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                    }
+                }
+
+                if !gate.taint.isEmpty {
+                    Notice(text: "Untrusted input · \(gate.taint)", icon: "triangle-alert")
+                }
+
+                if gate.bodyIsCode {
+                    Text(gate.parsedSummary.body)
+                        .font(Theme.mono)
+                        .textSelection(.enabled)
+                        .panel(Theme.sunken, padding: 14)
+                } else {
+                    RichInlineText(gate.parsedSummary.body)
+                }
+
+                if gate.submitted {
+                    InlineLoader("Waiting for confirmation on your Mac…")
+                } else if time.date >= gate.expiresAt {
+                    Text("The response window ended.")
+                        .font(.callout)
+                        .foregroundStyle(Theme.muted)
+                } else if relay.permits(.decide(gate, .deny), in: session) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if gate.kind == "Question" {
+                            TextField("Write your reply…", text: $reply, axis: .vertical)
+                                .lineLimit(1...5)
+                                .padding(12)
+                                .background(Theme.sunken, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        HStack(spacing: 12) {
+                            Button("Deny") { submit(.deny) }
+                                .buttonStyle(DestructiveAction())
+                                .frame(maxWidth: 112)
                             if gate.kind == "Question" {
-                                TextField("Your answer", text: $reply, axis: .vertical)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            HStack {
-                                Button("Deny", role: .destructive) { submit(.deny) }.frame(minWidth: 88, minHeight: 48)
-                                if gate.kind == "Question" {
-                                    Button("Reply") { submit(.reply(reply)) }.buttonStyle(PrimaryAction())
-                                        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                } else {
-                                    Button("Approve once") { submit(.approve) }.buttonStyle(PrimaryAction())
-                                }
+                                Button("Reply") { submit(.reply(reply)) }
+                                    .buttonStyle(PrimaryAction())
+                                    .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            } else {
+                                Button("Approve once") { submit(.approve) }
+                                    .buttonStyle(PrimaryAction())
                             }
                         }
-                    } else { Text("Review this request on your Mac.") }
+                    }
+                } else {
+                    Text("Review this request on your Mac.")
+                        .font(.callout)
+                        .foregroundStyle(Theme.muted)
                 }
+
+                Divider().overlay(Theme.line)
+
+                DisclosureGroup("Verification details") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let repo = gate.repo, !repo.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Path").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
+                                Text(repo).font(Theme.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Operation digest").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
+                            Text(Data(gate.digest).gatewayHex).font(Theme.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+                .tint(Theme.muted)
             }
+            .panel()
         }
-        .panel()
     }
 
     private func submit(_ choice: GateChoice) {

@@ -90,4 +90,39 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertTrue(session.gates.isEmpty)
         XCTAssertEqual(session.output.last?.kind, .resolution)
     }
+
+    func testGatePresentationParsesPrefixRepoAndCodeHeuristic() throws {
+        let stopGate = try SessionGate([
+            "gate_id": gateID,
+            "kind": "Permission",
+            "summary": "Stop · The iOS fix is live on `main`.",
+            "repo": "/Users/anirudhmadhavan/repos/os/engram",
+            "taint": "",
+            "expires_at_ms": Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            "operation_digest": [UInt8](repeating: 21, count: 32),
+            "boot_epoch": "1"
+        ])
+        XCTAssertEqual(stopGate.parsedSummary.prefix, "Stop")
+        XCTAssertEqual(stopGate.parsedSummary.body, "The iOS fix is live on `main`.")
+        XCTAssertEqual(stopGate.displayKindTitle, "Agent response")
+        XCTAssertNil(stopGate.toolBadge)
+        XCTAssertFalse(stopGate.bodyIsCode)
+        XCTAssertEqual(stopGate.shortRepoName, "engram")
+
+        let bashGate = try SessionGate([
+            "gate_id": gateID,
+            "kind": "Permission",
+            "summary": "Bash · bun test",
+            "repo": "/Users/anirudhmadhavan/repos/os/engram",
+            "taint": "",
+            "expires_at_ms": Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            "operation_digest": [UInt8](repeating: 21, count: 32),
+            "boot_epoch": "1"
+        ])
+        XCTAssertEqual(bashGate.parsedSummary.prefix, "Bash")
+        XCTAssertEqual(bashGate.parsedSummary.body, "bun test")
+        XCTAssertEqual(bashGate.displayKindTitle, "Permission request")
+        XCTAssertEqual(bashGate.toolBadge, "Bash")
+        XCTAssertTrue(bashGate.bodyIsCode)
+    }
 }

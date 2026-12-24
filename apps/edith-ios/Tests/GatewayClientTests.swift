@@ -69,7 +69,7 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(stale.productDisplayName, "Codex")
         XCTAssertTrue(stale.isExpired)
 
-        json["createdAt"] = formatter.string(from: Date().addingTimeInterval(-300))
+        json["createdAt"] = formatter.string(from: Date().addingTimeInterval(-305))
         let fresh = try decode(json)
         XCTAssertFalse(fresh.isExpired)
         XCTAssertEqual(fresh.relativeAgeText(), "5m ago")

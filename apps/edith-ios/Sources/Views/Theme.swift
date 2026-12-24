@@ -54,6 +54,53 @@ struct PrimaryAction: ButtonStyle {
     }
 }
 
+struct DestructiveAction: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .foregroundStyle(enabled ? Theme.danger : Theme.muted)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(enabled ? Theme.danger.opacity(0.09) : Theme.sunken, in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(enabled ? Theme.danger.opacity(0.28) : Theme.line)
+            }
+            .brightness(configuration.isPressed ? -0.04 : 0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+    }
+}
+
+struct RichInlineText: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    private var rendered: Text {
+        if let attributed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            return Text(attributed)
+        }
+        return Text(text)
+    }
+
+    var body: some View {
+        rendered
+            .font(.body)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+
 struct ConnectionPill: View {
     let state: EdithRelaySession.State
     let paired: Bool
