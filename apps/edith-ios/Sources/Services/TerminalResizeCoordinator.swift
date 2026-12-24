@@ -55,13 +55,26 @@ final class TerminalResizeCoordinator: ObservableObject {
     nonisolated static let columns = 40...160
     nonisolated static let rows = 5...100
 
+    enum ResizeStatus: Equatable {
+        case idle
+        case pending
+        case unconfirmed
+        case hostLocked
+        case sendFailed
+    }
+
+    @Published private(set) var resizeStatus: ResizeStatus = .idle
+    /// True only when the host explicitly locks the PTY size.
     @Published private(set) var sizeLocked = false
+    /// True when a resize was sent and the host did not report matching dimensions in time.
+    var resizeUnconfirmed: Bool { resizeStatus == .unconfirmed }
     var send: (Grid) async -> Bool = { _ in false }
 
     private let debounce: Duration
     private let confirmWindow: Duration
     private var pending: Task<Void, Never>?
     private var confirm: Task<Void, Never>?
+    private var generation: UInt64 = 0
     private var lastSent: (key: String, grid: Grid)?
     private var hostGrid: Grid?
     private(set) var sentGrids: [Grid] = []
@@ -85,21 +98,46 @@ final class TerminalResizeCoordinator: ObservableObject {
     func update(viewport: CGSize, metrics: TerminalFontMetrics, key: String, enabled: Bool) {
         pending?.cancel()
         pending = nil
-        guard enabled, let grid = Self.grid(for: viewport, metrics: metrics) else { return }
-        if let lastSent, lastSent.key == key, lastSent.grid == grid { return }
-        if hostGrid == grid {
-            lastSent = (key, grid)
-            sizeLocked = false
+        if !enabled {
+            generation &+= 1
+            confirm?.cancel()
+            confirm = nil
             return
         }
+        guard let grid = Self.grid(for: viewport, metrics: metrics) else {
+            generation &+= 1
+            confirm?.cancel()
+            confirm = nil
+            return
+        }
+        // Deduplicate identical grid before bumping generation so same-grid
+        // viewport nudges never cancel an active confirmation timer.
+        if let lastSent, lastSent.key == key, lastSent.grid == grid { return }
+        generation &+= 1
+        let targetGen = generation
+        if hostGrid == grid {
+            confirm?.cancel()
+            confirm = nil
+            lastSent = (key, grid)
+            sizeLocked = false
+            resizeStatus = .idle
+            return
+        }
+        confirm?.cancel()
+        confirm = nil
         pending = Task { [weak self, debounce] in
-            try? await Task.sleep(for: debounce)
-            guard !Task.isCancelled, let self else { return }
+            do { try await Task.sleep(for: debounce) } catch { return }
+            guard !Task.isCancelled, let self, self.generation == targetGen else { return }
             self.sizeLocked = false
-            if await self.send(grid) {
+            self.resizeStatus = .pending
+            let sent = await self.send(grid)
+            guard !Task.isCancelled, self.generation == targetGen else { return }
+            if sent {
                 self.lastSent = (key, grid)
                 self.sentGrids.append(grid)
-                self.armConfirmation(for: grid)
+                self.armConfirmation(for: grid, key: key, generation: targetGen)
+            } else {
+                self.resizeStatus = .sendFailed
             }
         }
     }
@@ -112,22 +150,35 @@ final class TerminalResizeCoordinator: ObservableObject {
             confirm?.cancel()
             confirm = nil
             sizeLocked = false
+            resizeStatus = .idle
         }
     }
 
+    /// Call when the host explicitly reports that a local Mac terminal controls the PTY size.
+    func markHostLocked() {
+        confirm?.cancel()
+        confirm = nil
+        sizeLocked = true
+        resizeStatus = .hostLocked
+    }
+
     func cancel() {
+        generation &+= 1
         pending?.cancel()
         confirm?.cancel()
         pending = nil
         confirm = nil
     }
 
-    private func armConfirmation(for grid: Grid) {
+    private func armConfirmation(for grid: Grid, key: String, generation targetGen: UInt64) {
         confirm?.cancel()
         confirm = Task { [weak self, confirmWindow] in
-            try? await Task.sleep(for: confirmWindow)
-            guard !Task.isCancelled, let self else { return }
-            if self.hostGrid != grid { self.sizeLocked = true }
+            do { try await Task.sleep(for: confirmWindow) } catch { return }
+            guard !Task.isCancelled, let self, self.generation == targetGen,
+                  let lastSent = self.lastSent, lastSent.key == key, lastSent.grid == grid else { return }
+            if self.hostGrid != grid {
+                self.resizeStatus = .unconfirmed
+            }
         }
     }
 }

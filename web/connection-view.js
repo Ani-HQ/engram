@@ -3,7 +3,7 @@ import { relativeTime } from "./activity-view.js";
 import { connectionClient, connectionState, connectionSummary, currentConnections, lastConnectionContact } from "./connection-model.js";
 import { taskReportingStatus } from "./task-reporting-model.js";
 import { agentIdentity, agentVisual, visualIcon } from "./tooling.js";
-import { identityMark, pill, staggerIn } from "./design-system.js";
+import { identityMark, pill, pixelLoader, staggerIn } from "./design-system.js";
 
 const presenceFor = state => ({ recent: "recent", ready: "quiet", quiet: "quiet", reconnect: "reconnect" })[state] || "";
 /** The connected product's mark with its connection presence. A display hint, never proof of setup. */
@@ -19,15 +19,15 @@ const name = connection => agentIdentity(connection.agent)?.name || connection.d
 export function identityNote(connection) {
   const custom = agentIdentity(connection?.agent);
   if (!custom?.source) return null;
-  const note = pill(custom.source === "owner" ? "Set by owner" : "Self-described", { className: "connection-identity" });
-  note.title = custom.source === "owner" ? "Name or logo chosen by a workspace owner" : "Name or logo reported by the agent itself. Not verified.";
+  const note = pill(custom.source === "owner" ? "Set by owner" : "Self-described · Unverified", { className: "connection-identity" });
+  note.title = custom.source === "owner" ? "Name or logo chosen by a workspace owner" : "Self-described by the agent. Unverified.";
   return note;
 }
 const time = value => h("time", { datetime: value, "data-relative-time": value, title: new Date(value).toLocaleString() }, relativeTime(value));
 
 export function agentOverview(data, { onManage, onFilter, selectedAgent = "", error = "", now = Date.now() } = {}) {
   if (!data) return error ? h("aside", { class: "agent-overview unavailable" }, h("span", {}, "Connection status is unavailable."), button("View connections", onManage, { class: "text small" }))
-    : h("aside", { class: "agent-overview is-loading", "aria-label": "Loading agent connections" }, h("span", { class: "ds-spinner", "aria-hidden": "true" }), h("span", { class: "muted" }, "Checking agent connections…"));
+    : h("aside", { class: "agent-overview is-loading", "aria-label": "Loading agent connections" }, pixelLoader({ variant: "dots", size: "sm", label: "Checking agent connections…" }));
   const connections = currentConnections(data.connections || []), summary = connectionSummary(connections, now, data.recentWindowSeconds);
   const visible = [...connections].sort((a, b) => Number(b.status === "authorized") - Number(a.status === "authorized") || (Date.parse(lastConnectionContact(b, now) || b.createdAt) || 0) - (Date.parse(lastConnectionContact(a, now) || a.createdAt) || 0)).slice(0, 5);
   return h("aside", { class: "agent-overview", "aria-label": "Agent connections" },
@@ -40,9 +40,9 @@ export function agentOverview(data, { onManage, onFilter, selectedAgent = "", er
         { class: `agent-presence ${state.state}`, title: `${name(connection)} · ${state.explanation}`, "aria-pressed": String(connection.agent === selectedAgent), "data-connection-id": connection.id });
     }))),
     summary.reconnect > 0 && h("div", { class: "agent-overview-note" }, h("span", {}, `${summary.reconnect} ${summary.reconnect === 1 ? "connection needs" : "connections need"} a fresh sign-in or key.`), button("Review", onManage, { class: "text small" })),
-    !connections.length && h("p", { class: "agent-overview-note" }, "Connect an agent to start a shared history. Memory calls appear automatically."),
-    error && h("p", { class: "agent-overview-note" }, "Connection status could not refresh. Showing the last checked state."),
-    data.more && h("p", { class: "agent-overview-note" }, `Showing the first ${count(data.limit || connections.length)} connections.`));
+    !connections.length && h("p", { class: "agent-overview-note" }, "Connect an agent to see its memory calls."),
+    error && h("p", { class: "agent-overview-note" }, "Refresh failed · Last checked status."),
+    data.more && h("p", { class: "agent-overview-note" }, `First ${count(data.limit || connections.length)} connections · Older entries omitted.`));
 }
 
 export function connectionInventory(data, { actions, onInspect, list = "current", now = Date.now() } = {}) {
@@ -77,7 +77,8 @@ export function connectionInventory(data, { actions, onInspect, list = "current"
     list === "archived" ? all.length > 0 && panel("Archived", all) : [
       authorized.length > 0 && panel("Authorized", authorized),
       attention.length > 0 && panel("Needs attention", attention, "danger")],
-    !all.length && h("p", { class: "connection-empty" }, list === "archived" ? "No archived connections. Archived connections stay here until you restore or delete them." : "No current connections. Choose Connect an agent to add one, or restore an archived connection."),
-    data.more && h("p", { class: "detail-note" }, `Showing the first ${count(data.limit || all.length)} connections. Older connections are omitted from this view.`),
-    h("p", { class: "connection-explainer" }, "Authorization confirms access. Last contact records a request received by Edith; it does not mean an agent is currently working. Work outside Edith appears when the agent reports it."));
+    !all.length && h("p", { class: "connection-empty" }, list === "archived" ? "No archived connections. Archived connections stay until restored or deleted." : "No current connections. Connect an agent or restore an archived connection."),
+    data.more && h("p", { class: "detail-note" }, `First ${count(data.limit || all.length)} connections · Older entries omitted.`),
+    h("p", { class: "connection-explainer" }, "Last contact means a request reached Edith. Current work remains unconfirmed."),
+    h("details", { class: "ds-disclosure-inline" }, h("summary", {}, "How activity appears"), h("p", { class: "field-hint" }, "Authorization grants access. External work is Agent-reported.")));
 }

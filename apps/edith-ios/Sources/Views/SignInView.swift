@@ -1,119 +1,69 @@
 import SwiftUI
 
-struct FourDigitCodeField: View {
+/// Pure presentation of the two-step email OTP sign-in form.
+struct SignInForm: View {
+    enum Step: Equatable {
+        case email
+        case code
+    }
+
+    enum BusyState: Equatable {
+        case sendingCode
+        case signingIn
+    }
+
+    let step: Step
+    let sentToEmail: String?
+    @Binding var email: String
     @Binding var code: String
-    @FocusState.Binding var isFocused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var cursorVisible = true
+    let busy: BusyState?
+    let problem: String?
+    var onSendCode: () -> Void = {}
+    var onHaveCode: () -> Void = {}
+    var onVerifyCode: () -> Void = {}
+    var onChangeEmail: () -> Void = {}
 
-    var body: some View {
-        ZStack {
-            HStack(spacing: DS.s3) {
-                ForEach(0..<4, id: \.self) { index in
-                    let digit = digitAt(index)
-                    let isActive = isFocused && (index == code.count || (index == 3 && code.count == 4))
-                    let hasDigit = digit != nil
-
-                    Text(digit ?? " ")
-                        .font(Theme.codeDisplay.monospacedDigit())
-                        .foregroundStyle(Theme.ink)
-                        .opacity(hasDigit ? 1 : 0)
-                        .transition(reduceMotion ? .identity : .scale(scale: 0.85).combined(with: .opacity))
-                        .padding(.vertical, DS.s2)
-                        .frame(maxWidth: .infinity, minHeight: 64)
-                        .background(
-                            isActive ? Theme.surface : Theme.surfaceField,
-                            in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                .strokeBorder(
-                                    isActive
-                                        ? Theme.accent
-                                        : (hasDigit ? Theme.hairlineStrong : Theme.inputBorder),
-                                    lineWidth: isActive ? DS.focusWidth : DS.hairline
-                                )
-                        }
-                        .overlay {
-                            if !hasDigit && isActive {
-                                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                                    .fill(Theme.accent)
-                                    .frame(width: 18, height: 2.5)
-                                    .offset(y: 12)
-                                    .opacity(reduceMotion ? 1 : (cursorVisible ? 1 : 0.25))
-                            }
-                        }
-                        .animation(reduceMotion ? nil : DS.fast, value: isActive)
-                        .animation(reduceMotion ? nil : DS.springPress, value: digit)
-                }
-            }
-            TextField("", text: $code)
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-                .focused($isFocused)
-                .tint(.clear)
-                .foregroundStyle(.clear)
-                .frame(maxWidth: .infinity, minHeight: 64)
-                .contentShape(Rectangle())
-                .accessibilityLabel("4-digit verification code")
-                .accessibilityValue(code.isEmpty ? "Empty" : code)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            isFocused = true
-        }
-        .onAppear { updateCursorBlink() }
-        .onChange(of: isFocused) { updateCursorBlink() }
-        .onChange(of: reduceMotion) { updateCursorBlink() }
-    }
-
-    private func digitAt(_ index: Int) -> String? {
-        guard index < code.count else { return nil }
-        let charIndex = code.index(code.startIndex, offsetBy: index)
-        return String(code[charIndex])
-    }
-
-    private func updateCursorBlink() {
-        if isFocused && !reduceMotion {
-            cursorVisible = true
-            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
-                cursorVisible = false
-            }
-        } else {
-            cursorVisible = true
-        }
-    }
-}
-
-struct SignInSection: View {
-    @EnvironmentObject private var model: AppModel
-    @Binding var problem: String?
-    var footerText = "After signing in, you can pair Macs and receive push alerts."
-    var onSignedIn: () -> Void
-
-    @State private var email = ""
-    @State private var code = ""
-    @State private var codeSent = false
-    @State private var busy: Step?
-    @State private var lastAutoSubmittedCode: String?
     @FocusState private var emailFocused: Bool
     @FocusState private var codeFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Step { case email, code }
-
-    private var buttonDisabled: Bool {
-        busy != nil || blank(email) || (!code.isEmpty && code.count < 4)
+    private var trimmedEmail: String {
+        email.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s4) {
-            VStack(alignment: .leading, spacing: DS.s1 + 2) {
+            switch step {
+            case .email:
+                emailStep
+            case .code:
+                codeStep
+            }
+
+            if let problem {
+                Notice(text: problem, icon: "circle-alert", tone: .danger)
+            }
+        }
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .onChange(of: step) { _, next in
+            if next == .code {
+                emailFocused = false
+                codeFocused = true
+            } else {
+                codeFocused = false
+            }
+        }
+    }
+
+    private var emailStep: some View {
+        VStack(alignment: .leading, spacing: DS.s4) {
+            VStack(alignment: .leading, spacing: DS.s1) {
                 Text("Workspace account")
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("Sign in with the account you use in the Edith menu bar on your Mac.")
+                Text("Use the same account as on your Mac.")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -121,96 +71,146 @@ struct SignInSection: View {
             }
 
             SurfaceCard(padding: DS.s4) {
-                VStack(alignment: .leading, spacing: DS.s4) {
-                    VStack(alignment: .leading, spacing: DS.s2) {
-                        Text("Email address")
+                VStack(alignment: .leading, spacing: DS.s2) {
+                    Text("Email address")
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                    TextField("name@company.com", text: $email)
+                        .font(Theme.body)
+                        .foregroundStyle(Theme.ink)
+                        .textContentType(.emailAddress)
+                        .keyboardType(.emailAddress)
+                        .submitLabel(.send)
+                        .focused($emailFocused)
+                        .disabled(busy != nil)
+                        .onSubmit(onSendCode)
+                        .accessibilityLabel("Email address")
+                        .recessedField(focused: emailFocused)
+                        .onTapGesture { if busy == nil { emailFocused = true } }
+                }
+            }
+
+            VStack(spacing: DS.s2) {
+                Button(action: onSendCode) {
+                    LoadingLabel(
+                        title: "Send code",
+                        loadingTitle: "Sending code…",
+                        isLoading: busy == .sendingCode
+                    )
+                }
+                .buttonStyle(PrimaryAction(isLoading: busy == .sendingCode))
+                .disabled(busy != nil || trimmedEmail.isEmpty)
+
+                Button("I have a code", action: onHaveCode)
+                    .buttonStyle(QuietAction())
+                    .frame(maxWidth: .infinity)
+                    .disabled(busy != nil || trimmedEmail.isEmpty)
+            }
+        }
+    }
+
+    private var codeStep: some View {
+        VStack(alignment: .leading, spacing: DS.s4) {
+            VStack(alignment: .leading, spacing: DS.s1) {
+                Text("Enter verification code")
+                    .font(Theme.screenTitle)
+                    .foregroundStyle(Theme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(sentToEmail.map { "Code sent to \($0)" } ?? "Enter the 4-digit code from your email.")
+                    .font(Theme.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            SurfaceCard(padding: DS.s4) {
+                VStack(alignment: .leading, spacing: DS.s3) {
+                    HStack(spacing: DS.s2) {
+                        Text("Verification code")
                             .font(Theme.micro)
                             .foregroundStyle(Theme.muted)
-                        TextField("name@company.com", text: $email)
-                            .font(Theme.body)
-                            .foregroundStyle(Theme.ink)
-                            .textContentType(.emailAddress)
-                            .keyboardType(.emailAddress)
-                            .submitLabel(code.isEmpty ? .send : .go)
-                            .focused($emailFocused)
-                            .onSubmit { handlePrimaryAction() }
-                            .accessibilityLabel("Email address")
-                            .padding(.horizontal, DS.s3)
-                            .frame(minHeight: DS.minTap + 4)
-                            .background(
-                                emailFocused ? Theme.surface : Theme.surfaceField,
-                                in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                    .strokeBorder(
-                                        emailFocused ? Theme.accent : Theme.inputBorder,
-                                        lineWidth: emailFocused ? DS.focusWidth : DS.hairline
-                                    )
-                            }
-                            .animation(reduceMotion ? nil : DS.fast, value: emailFocused)
+                        Spacer(minLength: DS.s2)
+                        Button("Change email", action: onChangeEmail)
+                            .font(Theme.meta.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(minHeight: DS.minTap, alignment: .trailing)
+                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .padding(.vertical, -DS.s2)
+                            .disabled(busy != nil)
                     }
-
-                    InsetDivider()
-
-                    VStack(alignment: .leading, spacing: DS.s2 + 2) {
-                        HStack(spacing: DS.s2) {
-                            Text("Verification code")
-                                .font(Theme.micro)
-                                .foregroundStyle(Theme.muted)
-                            Spacer(minLength: DS.s2)
-                            if codeSent {
-                                StatusPill(label: "Code sent", tone: .success, compact: true)
-                                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.94)))
-                            }
-                        }
-                        FourDigitCodeField(code: $code, isFocused: $codeFocused)
-                        if codeSent && code.isEmpty {
-                            Text("Check your inbox for the 4-digit code, or tap Resend code below.")
-                                .font(Theme.meta)
-                                .foregroundStyle(Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : DS.springContent, value: codeSent)
+                    FourDigitCodeField(code: $code, isFocused: $codeFocused)
+                        .disabled(busy != nil)
                 }
             }
 
-            Button { handlePrimaryAction() } label: {
-                HStack(spacing: 10) {
-                    if busy == .email {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(Theme.muted)
-                        Text("Sending code…")
-                    } else if busy == .code {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(Theme.muted)
-                        Text("Signing in…")
-                    } else if !code.isEmpty {
-                        Text("Sign in")
-                    } else if codeSent {
-                        Text("Resend code")
-                    } else {
-                        Text("Send code")
-                    }
+            VStack(spacing: DS.s2) {
+                Button(action: onVerifyCode) {
+                    LoadingLabel(
+                        title: "Sign in",
+                        loadingTitle: "Signing in…",
+                        isLoading: busy == .signingIn
+                    )
                 }
-            }
-            .buttonStyle(PrimaryAction())
-            .disabled(buttonDisabled)
+                .buttonStyle(PrimaryAction(isLoading: busy == .signingIn))
+                .disabled(busy != nil || code.count < 4)
 
-            Text(footerText)
-                .font(Theme.meta)
-                .foregroundStyle(Theme.muted)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, DS.s1)
+                Button(action: onSendCode) {
+                    LoadingLabel(
+                        title: "Resend code",
+                        loadingTitle: "Sending code…",
+                        isLoading: busy == .sendingCode,
+                        tint: Theme.accent
+                    )
+                }
+                .buttonStyle(QuietAction())
+                .frame(maxWidth: .infinity)
+                .disabled(busy != nil)
+            }
         }
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
+    }
+}
+
+struct SignInSection: View {
+    @EnvironmentObject private var model: AppModel
+    @Binding var problem: String?
+    var onSignedIn: () -> Void
+
+    @State private var step: SignInForm.Step = .email
+    @State private var email = ""
+    @State private var sentToEmail: String?
+    @State private var code = ""
+    @State private var busy: SignInForm.BusyState?
+    @State private var lastAutoSubmittedCode: String?
+    @State private var sendTask: Task<Void, Never>?
+    @State private var verifyTask: Task<Void, Never>?
+    @State private var attemptID: UUID?
+
+    var body: some View {
+        SignInForm(
+            step: step,
+            sentToEmail: sentToEmail,
+            email: $email,
+            code: $code,
+            busy: busy,
+            problem: problem,
+            onSendCode: sendCode,
+            onHaveCode: {
+                problem = nil
+                sentToEmail = nil
+                step = .code
+            },
+            onVerifyCode: verifyCode,
+            onChangeEmail: {
+                cancelTasks()
+                problem = nil
+                sentToEmail = nil
+                code = ""
+                lastAutoSubmittedCode = nil
+                step = .email
+            }
+        )
         .onChange(of: email) {
-            codeSent = false
             lastAutoSubmittedCode = nil
         }
         .onChange(of: code) {
@@ -219,7 +219,7 @@ struct SignInSection: View {
                 code = digits
                 return
             }
-            if codeSent, digits.count == 4, busy == nil, problem == nil, lastAutoSubmittedCode != digits {
+            if step == .code, digits.count == 4, busy == nil, problem == nil, lastAutoSubmittedCode != digits {
                 lastAutoSubmittedCode = digits
                 verifyCode()
             }
@@ -227,24 +227,26 @@ struct SignInSection: View {
         .onChange(of: model.gatewayURL) {
             clearFields()
         }
-    }
-
-    private func handlePrimaryAction() {
-        if code.isEmpty {
-            sendCode()
-        } else {
-            verifyCode()
+        .onDisappear {
+            cancelTasks()
         }
     }
 
-    private func blank(_ value: String) -> Bool {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func cancelTasks() {
+        sendTask?.cancel()
+        sendTask = nil
+        verifyTask?.cancel()
+        verifyTask = nil
+        attemptID = nil
+        busy = nil
     }
 
     private func clearFields() {
+        cancelTasks()
+        step = .email
         email = ""
+        sentToEmail = nil
         code = ""
-        codeSent = false
         lastAutoSubmittedCode = nil
         problem = nil
     }
@@ -252,24 +254,39 @@ struct SignInSection: View {
     private func sendCode() {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard busy == nil, !trimmedEmail.isEmpty else { return }
-        busy = .email
+        let id = UUID()
+        let wasOnCodeStep = step == .code
+        let gatewaySnapshot = model.gateway
+        attemptID = id
+        busy = .sendingCode
         problem = nil
-        emailFocused = false
-        codeFocused = false
-        Task {
-            defer { busy = nil }
+        sendTask = Task {
+            defer {
+                if attemptID == id {
+                    busy = nil
+                    sendTask = nil
+                }
+            }
             do {
-                guard let gateway = model.gateway else {
-                    problem = "Unlock your device and try opening the gateway again."
+                guard let gateway = gatewaySnapshot else {
+                    if attemptID == id { problem = "Unlock your iPhone and try again." }
                     return
                 }
                 try await gateway.requestSignInLink(email: trimmedEmail)
-                codeSent = true
+                guard !Task.isCancelled, attemptID == id, model.gateway === gateway else { return }
+                sentToEmail = trimmedEmail
+                step = .code
                 lastAutoSubmittedCode = nil
-                codeFocused = true
+                if wasOnCodeStep {
+                    code = ""
+                }
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(404) {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = "No Edith account found for this email."
             } catch {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = gatewayProblem(error)
             }
         }
@@ -279,19 +296,32 @@ struct SignInSection: View {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard busy == nil, !trimmedEmail.isEmpty,
               let cleanCode = GatewayClient.normalizeSignInCode(code) else { return }
-        busy = .code
+        let id = UUID()
+        let gatewaySnapshot = model.gateway
+        attemptID = id
+        busy = .signingIn
         problem = nil
-        emailFocused = false
-        codeFocused = false
-        Task {
-            defer { busy = nil }
+        verifyTask = Task {
+            defer {
+                if attemptID == id {
+                    busy = nil
+                    verifyTask = nil
+                }
+            }
             do {
                 try await model.signIn(email: trimmedEmail, code: cleanCode)
+                guard !Task.isCancelled, attemptID == id, model.gateway === gatewaySnapshot else { return }
                 clearFields()
                 onSignedIn()
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(401) {
-                problem = "That code is invalid or expired. Clear the code and tap Resend code for a new one."
+                guard !Task.isCancelled, attemptID == id else { return }
+                code = ""
+                lastAutoSubmittedCode = nil
+                problem = "Code invalid or expired. Resend for a new one."
             } catch {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = gatewayProblem(error)
             }
         }
@@ -308,9 +338,6 @@ struct SignInSheetView: View {
                 VStack(alignment: .leading, spacing: DS.s5) {
                     SignInSection(problem: $problem) {
                         dismiss()
-                    }
-                    if let problem {
-                        Notice(text: problem, icon: "circle-alert", tone: .danger)
                     }
                     GatewaySection()
                 }

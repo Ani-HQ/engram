@@ -2360,6 +2360,7 @@ export function createRemoteControlClient({
   }
 
   function startSession({ harness = 'claude-code', repo = '', prompt = '' } = {}) {
+    if (!state.demoMode) return { ok: false, reason: 'example_only' };
     const id = `local-${now()}`;
     const newSession = normalizeRemoteSession({
       id,
@@ -2370,7 +2371,7 @@ export function createRemoteControlClient({
       tier: harness === 'gemini-cli' ? 'ObservedHook' : 'NativeRpc',
       status: 'Idle',
       taint: 0,
-      example: state.demoMode,
+      example: true,
       updatedAt: new Date(now()).toISOString(),
       items: prompt ? [{ id: `prompt-${now()}`, kind: 'text', role: 'user', text: prompt, timestamp: new Date(now()).toISOString() }] : [],
       gates: [],
@@ -2381,17 +2382,19 @@ export function createRemoteControlClient({
       sessions: [newSession, ...prev.sessions],
       activeSessionId: newSession.id,
     }));
-    return { ok: true, session: newSession };
+    return { ok: true, exampleOnly: true, session: newSession };
   }
 
   function handoffSession({ fromSessionId, targetHarness = 'codex', note = '' } = {}) {
+    if (!state.demoMode) return { ok: false, reason: 'example_only' };
     const source = state.sessions.find(s => s.id === fromSessionId);
     const created = startSession({
       harness: targetHarness,
       repo: source?.repo || 'workspace',
       prompt: note || `Continued from ${source?.label || 'previous session'}.`,
     });
-    return { ok: true, fromSessionId, session: created.session };
+    if (!created.ok) return created;
+    return { ok: true, exampleOnly: true, fromSessionId, session: created.session };
   }
 
   return {

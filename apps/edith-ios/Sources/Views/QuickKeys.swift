@@ -9,12 +9,12 @@ struct QuickKeyPad: View {
 
     private static let regular: [[QuickKey]] = [
         [.escape, .up, .down, .yes, .no, .enter],
-        [.tab, .shiftTab, .left, .right, .controlC]
+        [.controlC, .tab, .shiftTab, .left, .right]
     ]
     private static let compact: [[QuickKey]] = [
         [.escape, .up, .down, .enter],
         [.tab, .shiftTab, .left, .right],
-        [.yes, .no, .controlC]
+        [.controlC, .yes, .no]
     ]
 
     var body: some View {
@@ -37,7 +37,7 @@ struct QuickKeyPad: View {
                         } label: {
                             Text(key.label)
                                 .font(Theme.mono.weight(.medium))
-                                .foregroundStyle(enabled ? Theme.ink : Theme.muted)
+                                .foregroundStyle(enabled ? (key == .controlC ? Theme.danger : Theme.ink) : Theme.muted)
                                 .lineLimit(1)
                                 .fixedSize()
                                 .padding(.horizontal, DS.s3)
@@ -81,26 +81,38 @@ struct KeycapButtonStyle: ButtonStyle {
 /// granted Terminal keyboard (PTY_WRITE) to this iPhone.
 struct TerminalLockStrip: View {
     var refreshing = false
+    var errorMessage: String? = nil
     let onRefresh: () -> Void
 
     var body: some View {
-        HStack(spacing: DS.s2) {
-            Glyph("lock", size: DS.iconSM)
-                .foregroundStyle(Theme.muted)
-            Text("Enable Terminal keyboard on your Mac")
-                .font(Theme.meta)
-                .foregroundStyle(Theme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: DS.s2)
-            if refreshing {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Theme.accent)
-                    .frame(minWidth: DS.minTap, minHeight: DS.minTap)
-            } else {
-                Button("Refresh", action: onRefresh)
-                    .buttonStyle(QuietAction())
-                    .accessibilityHint("Checks your Mac for updated permissions.")
+        VStack(alignment: .leading, spacing: DS.s1) {
+            HStack(spacing: DS.s2) {
+                Glyph("lock", size: DS.iconSM)
+                    .foregroundStyle(Theme.muted)
+                Text("Enable Terminal keyboard on your Mac")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: DS.s2)
+                Button(action: onRefresh) {
+                    ZStack {
+                        Text("Refresh")
+                            .opacity(refreshing ? 0 : 1)
+                            .accessibilityHidden(refreshing)
+                        EdithPixelLoader(variant: .dots, size: .md, tint: Theme.accent, pose: refreshing ? .live : .still)
+                            .opacity(refreshing ? 1 : 0)
+                    }
+                }
+                .buttonStyle(QuietAction())
+                .disabled(refreshing)
+                .accessibilityLabel(refreshing ? "Refreshing permissions" : "Refresh")
+                .accessibilityHint("Checks the gateway for updated permission status.")
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(Theme.micro)
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, DS.s4)
@@ -118,7 +130,7 @@ struct TerminalStatusStrip: View {
     var body: some View {
         HStack(spacing: DS.s2) {
             if loading {
-                ProgressView().controlSize(.small).tint(Theme.accent)
+                EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
             } else if let glyph {
                 Glyph(glyph, size: DS.iconSM).foregroundStyle(Theme.muted)
             }
@@ -141,12 +153,14 @@ struct TerminalControls: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @State private var refreshing = false
+    @State private var refreshError: String?
 
     private var writable: Bool { relay.permits(.pty(Data()), in: session) }
+    private var draftKey: String { model.composerDraftKey(sessionID: session.id, epoch: session.epoch) }
 
     var body: some View {
         if session.status == "Exited" {
-            TerminalStatusStrip(text: "This session ended on your Mac.", glyph: "square")
+            TerminalStatusStrip(text: "Session ended on your Mac.", glyph: "square")
         } else if relay.state != .connected {
             TerminalStatusStrip(text: "Reconnecting to your Mac…", loading: true)
         } else if writable {
@@ -154,18 +168,27 @@ struct TerminalControls: View {
                 QuickKeyPad(enabled: true) { key in
                     Task { await model.send(.pty(key.bytes), to: session) }
                 }
-                SteerBar(title: "Type in terminal", enabled: true, terminal: true,
-                         initialDraft: model.spawner.draft(for: session.id),
-                         onConsumeInitialDraft: { model.spawner.clearDraft(for: session.id) }) { text in
+                SteerBar(
+                    title: "Type in terminal",
+                    enabled: true,
+                    terminal: true,
+                    initialDraft: model.spawner.draft(for: session.id),
+                    onConsumeInitialDraft: { model.spawner.clearDraft(for: session.id) },
+                    externalDraft: Binding(
+                        get: { model.composerDraft(for: draftKey) },
+                        set: { model.setComposerDraft($0, for: draftKey) }
+                    )
+                ) { text in
                     guard let bytes = try? PTYInputEncoder.submission(text) else { return false }
                     return await model.send(.pty(bytes), to: session)
                 }
             }
         } else {
-            TerminalLockStrip(refreshing: refreshing) {
+            TerminalLockStrip(refreshing: refreshing, errorMessage: refreshError) {
                 refreshing = true
+                refreshError = nil
                 Task {
-                    await model.refreshCapabilities()
+                    refreshError = await model.refreshCapabilities()
                     refreshing = false
                 }
             }

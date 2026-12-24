@@ -306,7 +306,21 @@ export function observeLoadingMotion(root = document) {
   });
   const scan = () => {
     queued = false; if (disposed) return;
-    const selector = '.ds-spinner, .ds-skeleton, .ds-orbit-loader, .ds-placeholder-surface, .ds-progress[data-indeterminate="true"], .ds-status-text[data-active="true"], .ds-live-signal[data-active="true"]';
+    const selector = [
+      '.ds-spinner',
+      '.ds-spin',
+      '.ds-skeleton',
+      '.ds-skeleton-row',
+      '.ds-pixel-loader',
+      '.ds-orbit-loader',
+      '.ds-placeholder-surface',
+      '.ds-progress[data-indeterminate="true"]',
+      '.ds-progress-ring[data-indeterminate="true"]',
+      '.ds-status-text[data-active="true"]',
+      '.ds-live-signal[data-active="true"]',
+      '.ds-shimmer-text[data-active="true"]',
+      '.ds-status-pill[data-live="true"]',
+    ].join(', ');
     const found = new Set(root.querySelectorAll(selector));
     if (root.matches?.(selector)) found.add(root);
     for (const target of targets.keys()) if (!found.has(target)) { observer.unobserve(target); targets.delete(target); target.removeAttribute('data-motion-paused'); }
@@ -314,7 +328,7 @@ export function observeLoadingMotion(root = document) {
   };
   const changed = () => { if (!queued) { queued = true; queueMicrotask(scan); } };
   const mutation = typeof MutationObserver === 'function' ? new MutationObserver(changed) : null;
-  mutation?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-indeterminate', 'data-active'] });
+  mutation?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-indeterminate', 'data-active', 'data-live', 'aria-busy'] });
   const visibility = () => { for (const [target, visible] of targets) pause(target, visible); };
   document.addEventListener('visibilitychange', visibility); scan();
   return () => { disposed = true; observer.disconnect(); mutation?.disconnect(); document.removeEventListener('visibilitychange', visibility); for (const target of targets.keys()) target.removeAttribute('data-motion-paused'); targets.clear(); };
@@ -415,8 +429,9 @@ export function markStack(marks = [], { max = 3, label = '' } = {}) {
 }
 
 /** An empty state with a quiet graphic: one icon in a glowing tile with orbit dots. */
-export function emptyState({ glyph, title, description = '', action = null, className = '' } = {}) {
+export function emptyState({ glyph, title, description = '', action = null, variant = '', className = '' } = {}) {
   const wrapper = document.createElement('div'); wrapper.setAttribute('class', ['ds-empty', className].filter(Boolean).join(' '));
+  if (variant) wrapper.setAttribute('data-variant', String(variant));
   const art = document.createElement('div'); art.setAttribute('class', 'ds-empty-art'); art.setAttribute('aria-hidden', 'true');
   for (let index = 0; index < 3; index++) { const dot = document.createElement('span'); dot.setAttribute('class', 'ds-empty-orbit'); art.append(dot); }
   const tile = document.createElement('span'); tile.setAttribute('class', 'ds-empty-tile'); if (glyph instanceof Node) tile.append(glyph); art.append(tile);
@@ -2225,29 +2240,42 @@ export function streamText({ text = '', streaming = false, speed = 18, onDone = 
   return root;
 }
 
-export function toggleSwitch({ checked = false, label = '', disabled = false, onChange = null, id = '', className = '' } = {}) {
-  let state = Boolean(checked);
+export function busyButtonContent({ idleLabel = '', busyLabel = '', busy = false, glyph = null } = {}) {
+  const slot = dsEl('span', { class: 'ds-button-icon-slot', 'aria-hidden': 'true' });
+  if (busy) {
+    slot.append(dsEl('span', { class: 'ds-spinner', 'aria-hidden': 'true', 'data-motion-paused': 'true' }));
+  } else if (glyph) {
+    slot.append(glyph);
+  }
+  const idle = String(idleLabel || '');
+  const active = String(busyLabel || idle);
+  const labels = dsEl('span', {
+    class: 'ds-button-label-slot',
+    'data-idle-label': idle,
+    'data-busy-label': active,
+  }, [dsEl('span', { text: busy ? active : idle })]);
+  return dsEl('span', { class: 'ds-button-content' }, [slot, labels]);
+}
+
+export function toggleSwitch({ checked = false, label = '', disabled = false, onChange = null, id = '', className = '', ariaLabel = '' } = {}) {
   const wrap = dsEl('label', {
-    class: `ds-toggle-wrap${className ? ` ${className}` : ''}`,
+    class: ['ds-toggle-wrap', className].filter(Boolean).join(' '),
     'data-disabled': disabled ? 'true' : null,
   });
-  const btn = dsEl('button', {
-    type: 'button',
-    id: id || null,
-    class: 'ds-toggle-btn',
+  const input = dsEl('input', {
+    type: 'checkbox',
+    class: 'ds-switch',
     role: 'switch',
-    'aria-checked': String(state),
-    'aria-label': label || 'Toggle',
+    id: id || null,
+    'aria-label': ariaLabel || label || 'Toggle',
   });
-  btn.disabled = Boolean(disabled);
-  btn.append(dsEl('span', { class: 'ds-toggle-thumb', 'aria-hidden': 'true' }));
-  btn.addEventListener('click', () => {
-    if (disabled) return;
-    state = !state;
-    btn.setAttribute('aria-checked', String(state));
-    if (typeof onChange === 'function') onChange(state);
+  input.checked = Boolean(checked);
+  input.disabled = Boolean(disabled);
+  input.addEventListener('change', () => {
+    if (input.disabled) return;
+    if (typeof onChange === 'function') onChange(input.checked);
   });
-  wrap.append(btn);
+  wrap.append(input);
   if (label) wrap.append(dsEl('span', { text: label }));
   return wrap;
 }
@@ -2352,24 +2380,37 @@ export function glideMenu({ items = [], orientation = 'vertical', onSelect = nul
 }
 
 /* 2. PixelLoader */
-export function pixelLoader({ variant = 'drive', label = 'Working…', elapsedMs = null, className = '' } = {}) {
-  const root = dsEl('div', { class: `ds-pixel-loader${className ? ` ${className}` : ''}`, role: 'status', 'aria-live': 'polite', 'aria-busy': 'true' });
-  const grid = dsEl('span', { class: 'ds-pixel-grid', 'data-variant': variant, 'aria-hidden': 'true' });
-  const orbitOrder = [0, 1, 2, 5, 8, 7, 6, 3];
-  for (let i = 0; i < 9; i++) {
-    const r = Math.floor(i / 3);
-    const c = i % 3;
-    const delay = variant === 'orbit'
-      ? (orbitOrder.indexOf(i) === -1 ? null : orbitOrder.indexOf(i) * 110)
-      : (c + Math.abs(r - 1)) * 90;
-    const cell = dsEl('span', { class: 'ds-pixel-cell', 'data-off': delay === null ? 'true' : null });
-    if (delay !== null) dsSafeSetStyle(cell, 'animation-delay', `${delay}ms`);
-    grid.append(cell);
-  }
-  root.append(grid, shimmerText(label, { active: true }));
-  if (elapsedMs !== null && Number.isFinite(Number(elapsedMs))) {
+const pixelPhases = Object.freeze({
+  drive: [2, 3, 4, 1, 2, 3, 0, 1, 2],
+  dots: [null, null, null, 0, 1, 2, null, null, null],
+  orbit: [0, 1, 2, 7, null, 3, 6, 5, 4],
+  surfer: [3, 1, 3, 2, 0, 2, 1, 2, 4],
+});
+
+export function pixelLoader({ variant = 'drive', size = 'md', label = 'Working…', elapsedMs = null, className = '' } = {}) {
+  const kind = Object.hasOwn(pixelPhases, variant) ? variant : 'drive';
+  const scale = ['sm', 'md', 'lg'].includes(size) ? size : 'md';
+  const root = dsEl('div', {
+    class: ['ds-pixel-loader', className].filter(Boolean).join(' '),
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-busy': 'true',
+    'data-motion-paused': 'true',
+    'data-size': scale,
+  });
+  const grid = dsEl('span', { class: 'ds-pixel-grid', 'data-variant': kind, 'aria-hidden': 'true' });
+  pixelPhases[kind].forEach((phase, index) => {
+    grid.append(dsEl('span', {
+      class: 'ds-pixel-cell',
+      'data-phase': phase === null ? null : String(phase),
+      'data-off': phase === null ? 'true' : null,
+      'data-pixel': String(index),
+    }));
+  });
+  root.append(grid, dsEl('span', { class: 'ds-pixel-label', text: String(label || 'Working…') }));
+  if (elapsedMs !== null && Number.isFinite(Number(elapsedMs)) && Number(elapsedMs) >= 0) {
     const secs = Number(elapsedMs) / 1000;
-    const fmt = secs < 60 ? `${secs.toFixed(1)}s` : `${Math.floor(secs / 60)}m ${(secs % 60).toFixed(1)}s`;
+    const fmt = secs < 60 ? `${secs.toFixed(1)}s` : `${Math.floor(secs / 60)}m ${Math.floor(secs % 60)}s`;
     root.append(dsEl('span', { class: 'ds-pixel-elapsed', text: fmt }));
   }
   return root;
@@ -2669,8 +2710,9 @@ export function taskRows({ rows = [], variant = 'capsules', onSelect = null, cla
   const root = dsEl('ul', { class: `ds-task-rows${className ? ` ${className}` : ''}`, 'data-variant': variant, role: 'list' });
   rows.forEach((r) => {
     const tone = r.state === 'failed' ? 'danger' : r.state === 'done' ? 'success' : r.state === 'waiting' ? 'warning' : 'accent';
+    const hasProgress = Number.isFinite(Number(r.progress));
     const item = dsEl('button', { type: 'button', class: 'ds-task-item' }, [
-      progressRing({ value: r.progress ?? (r.state === 'done' ? 100 : 40), indeterminate: r.state === 'running' && r.progress === undefined, tone, size: 18, label: r.title || 'Task' }),
+      progressRing({ value: hasProgress ? Number(r.progress) : (r.state === 'done' ? 100 : 0), indeterminate: r.state === 'running' && !hasProgress, tone, size: 18, label: r.title || 'Task' }),
       dsEl('span', { class: 'ds-task-item-title', text: r.title || 'Untitled task' }),
       r.meta ? dsEl('span', { class: 'ds-task-item-meta', text: r.meta }) : null,
       statusPill(r.state || 'running', { tone, live: r.state === 'running', dot: false }),
@@ -2705,7 +2747,8 @@ export function taskPlanCard({ title = 'Execution plan', steps = [], status = 'p
       const input = dsEl('input', { type: 'text', class: 'ds-plan-step-input', 'aria-label': `Step ${i + 1}` });
       input.value = step.title || '';
       input.addEventListener('input', () => { step.title = input.value; });
-      li.append(handle, progressRing({ value: step.state === 'done' ? 100 : step.state === 'running' ? 60 : 0, tone: step.state === 'paused' ? 'warning' : step.state === 'done' ? 'success' : 'accent', size: 16 }), input);
+      const hasStepProgress = Number.isFinite(Number(step.progress));
+      li.append(handle, progressRing({ value: hasStepProgress ? Number(step.progress) : (step.state === 'done' ? 100 : 0), indeterminate: step.state === 'running' && !hasStepProgress, tone: step.state === 'paused' ? 'warning' : step.state === 'done' ? 'success' : 'accent', size: 16 }), input);
       if (step.state === 'paused' && typeof onApproveStep === 'function') {
         li.append(uiButton({ label: 'Approve', variant: 'accent', size: 'xs', onClick: () => onApproveStep(step, i) }));
       }
@@ -3221,7 +3264,7 @@ export function fineTuneCard({ title = 'Controls', controls = [], onChange = nul
   controls.forEach((c) => {
     const row = dsEl('div', { class: 'ds-finetune-row' }, [dsEl('span', { class: 'ds-finetune-label', text: c.label || c.key })]);
     if (c.type === 'switch') {
-      row.append(toggleSwitch({ checked: Boolean(c.value), onChange: (v) => { if (typeof onChange === 'function') onChange(c.key, v); } }));
+      row.append(toggleSwitch({ checked: Boolean(c.value), ariaLabel: c.label || c.key, onChange: (v) => { if (typeof onChange === 'function') onChange(c.key, v); } }));
     } else if (c.type === 'number') {
       const inp = dsEl('input', { type: 'number', class: 'ds-finetune-num', 'aria-label': c.label || c.key });
       inp.value = String(c.value ?? 0);

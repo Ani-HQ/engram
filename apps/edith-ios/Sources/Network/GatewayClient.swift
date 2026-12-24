@@ -89,6 +89,9 @@ final class GatewayClient {
     var workspaceName: String? { session?.workspaceName }
     private var attentionPath = "/api/attention"
     private var requests: [AttentionRequest] = []
+    private var fetchedRequests: [String: AttentionRequest] = [:]
+    private var requestSeq: [String: UInt64] = [:]
+    private var attentionSeq: UInt64 = 0
 
     init(baseURL: URL = GatewayClient.defaultBaseURL, store: KeychainStore = .init(),
          configuration: URLSessionConfiguration = .ephemeral) throws {
@@ -214,6 +217,9 @@ final class GatewayClient {
         try store.setSession(next, for: baseURL)
         session = next
         requests = []
+        fetchedRequests.removeAll()
+        requestSeq.removeAll()
+        attentionSeq &+= 1
     }
 
     private static func validSession(_ value: String) -> Bool {
@@ -224,6 +230,9 @@ final class GatewayClient {
         try store.setSession(nil, for: baseURL)
         session = nil
         requests = []
+        fetchedRequests.removeAll()
+        requestSeq.removeAll()
+        attentionSeq &+= 1
     }
 
     func bindings() throws -> [HostBinding] {
@@ -396,8 +405,21 @@ final class GatewayClient {
         return result
     }
 
-    func attention() async throws -> [AttentionRequest] {
-        struct Inbox: Decodable { let requests: [AttentionRequest] }
+    struct AttentionInbox: Equatable {
+        let requests: [AttentionRequest]
+        let moreRequests: Bool
+        let moreReported: Bool
+        var isPartial: Bool { moreRequests || moreReported }
+    }
+
+    func attention() async throws -> AttentionInbox {
+        struct Inbox: Decodable {
+            let requests: [AttentionRequest]
+            let moreRequests: Bool?
+            let moreReported: Bool?
+        }
+        attentionSeq &+= 1
+        let gen = attentionSeq
         let inbox: Inbox
         do {
             inbox = try await request(attentionPath)
@@ -407,8 +429,67 @@ final class GatewayClient {
             attentionPath = "/api/execution-attention"
             inbox = try await request(attentionPath)
         }
-        requests = inbox.requests
-        return requests
+        let result = AttentionInbox(
+            requests: inbox.requests,
+            moreRequests: inbox.moreRequests ?? false,
+            moreReported: inbox.moreReported ?? false
+        )
+        let inboxIDs = Set(result.requests.map(\.id))
+        let nextFetched = fetchedRequests.filter { key, _ in
+            if inboxIDs.contains(key) { return true }
+            if (requestSeq[key] ?? 0) > gen { return true }
+            let truncatedForKind = key.hasPrefix("erp_") ? result.moreReported : result.moreRequests
+            if truncatedForKind { return true }
+            requestSeq[key] = gen
+            return false
+        }
+        fetchedRequests = nextFetched
+        var merged: [AttentionRequest] = []
+        merged.reserveCapacity(result.requests.count)
+        for req in result.requests {
+            if let existingSeq = requestSeq[req.id], existingSeq > gen, let newer = fetchedRequests[req.id] {
+                merged.append(newer)
+            } else {
+                merged.append(req)
+                fetchedRequests[req.id] = req
+                requestSeq[req.id] = gen
+            }
+        }
+        for (id, req) in fetchedRequests where !inboxIDs.contains(id) {
+            merged.append(req)
+        }
+        requests = merged
+        return result
+    }
+
+    func attentionRequest(id: String) async throws -> AttentionRequest {
+        struct Result: Decodable { let request: AttentionRequest }
+        guard !id.isEmpty, id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+            throw GatewayError.unavailable
+        }
+        attentionSeq &+= 1
+        let gen = attentionSeq
+        let result: Result
+        do {
+            result = try await request("\(attentionPath)/\(id)")
+        } catch GatewayError.status(404) {
+            if (requestSeq[id] ?? 0) <= gen {
+                fetchedRequests.removeValue(forKey: id)
+                requests.removeAll { $0.id == id }
+                requestSeq[id] = gen
+            }
+            throw GatewayError.status(404)
+        }
+        if (requestSeq[result.request.id] ?? 0) <= gen {
+            fetchedRequests[result.request.id] = result.request
+            requestSeq[result.request.id] = gen
+            if let index = requests.firstIndex(where: { $0.id == result.request.id }) {
+                requests[index] = result.request
+            } else {
+                requests.append(result.request)
+            }
+        }
+        return fetchedRequests[result.request.id] ?? result.request
     }
 
     func resolve(_ request: AttentionRequest, choice: String, optionID: String? = nil,
@@ -417,12 +498,19 @@ final class GatewayClient {
         guard requests.contains(request) else { throw GatewayError.unavailable }
         let body = try request.decisionBody(choice: choice, optionID: optionID, steeringNote: steeringNote)
         // A timed-out decision has unknown delivery. Require a refresh before retrying.
+        attentionSeq &+= 1
+        requestSeq[request.id] = attentionSeq
         requests.removeAll { $0.id == request.id }
+        fetchedRequests.removeValue(forKey: request.id)
         let result: Result = try await self.request("\(attentionPath)/\(request.id)/decision", method: "POST", body: body)
         let current = result.request
         guard current.id == request.id, current.operationDigest == request.operationDigest,
               current.decision == choice, current.decisionOptionId == optionID, current.status != "pending"
         else { throw GatewayError.invalidResponse }
+        attentionSeq &+= 1
+        requestSeq[current.id] = attentionSeq
+        fetchedRequests[current.id] = current
+        requests.append(current)
         return current
     }
 

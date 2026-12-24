@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { emptyState, loadingState, pill, showToast } from "./design-system.js";
+import { emptyState, pill, pixelLoader, showToast } from "./design-system.js";
 import { icon } from "./icons.js";
 import { settingsCard, settingsRow } from "./account.js";
 
@@ -30,14 +30,14 @@ export function linkedWorkspacesPanel({ api, workspaceId, kind, role, fail = () 
     return settingsCard({
       title: personal ? "Let agents read your teams" : "Linked from personal workspaces",
       description: personal
-        ? "Turn on a team for a connection and that agent can read the team's memory as well as yours. It can't write there. Team owners can see and revoke this."
-        : "Members' personal agent connections that can read this team's memory. They can't write here.",
+        ? "Read-only team memory for personal agents. Team owners can see and revoke links."
+        : "Read-only links from members’ personal agents.",
     }, ...content);
   }
 
   function render() {
     if (!live()) return;
-    if (!data && !error) { body.replaceChildren(card(loadingState({ label: "Loading linked teams…", lines: 2, compact: true }))); return; }
+    if (!data && !error) { body.replaceChildren(card(pixelLoader({ variant: "dots", size: "sm", label: "Loading linked teams…" }))); return; }
     if (!data) { body.replaceChildren(card(h("div", { class: "notice", role: "alert" }, error, button("Try again", load, { class: "text small" })))); return; }
     body.replaceChildren(kind === "personal" ? personalView() : teamView());
   }
@@ -54,7 +54,7 @@ export function linkedWorkspacesPanel({ api, workspaceId, kind, role, fail = () 
         const control = h("input", { type: "checkbox", class: "ds-switch", role: "switch", id, checked: Boolean(link), disabled: busy.has(key) || (!link && !team.linkedReads),
           onchange: event => { event.target.checked = Boolean(link); link ? unlink(link, connection, team) : ask(connection, team); } });
         const confirm = confirming === key ? h("div", { class: "linked-confirm", role: "group", "aria-label": `Confirm linking ${team.name}` },
-          h("p", {}, `Let ${connection.displayName} read ${team.name}'s memory? It can't write there, and ${team.name}'s owners can see and revoke this.`),
+          h("p", {}, `Give ${connection.displayName} Read-only access to ${team.name}? Team owners can see and revoke it.`),
           h("div", { class: "ds-row" }, button("Cancel", () => { confirming = null; render(); document.getElementById(id)?.focus(); }, { class: "text small" }),
             button([icon("check", { size: 14 }), `Let it read ${team.name}`], () => link_(connection, team, id), { class: "primary small", "data-autofocus": "true" }))) : null;
         return h("div", { class: "linked-team" },
@@ -62,15 +62,18 @@ export function linkedWorkspacesPanel({ api, workspaceId, kind, role, fail = () 
           control, confirm);
       });
       return settingsRow(connection.displayName, agentLabel(connection.agent) !== connection.displayName ? agentLabel(connection.agent) : "", h("div", { class: "linked-teams" }, toggles));
-    }), h("div", { class: "ds-settings-foot" }, h("p", { class: "ds-settings-note" }, icon("info", { size: 13 }), " Agents ask with workspace: \"<team>\" on recall and search, or \"all\" to search everything they can read.")));
+    }), h("div", { class: "ds-settings-foot" },
+      h("details", { class: "ds-disclosure-inline" },
+        h("summary", {}, "Recall and search syntax"),
+        h("p", { class: "ds-settings-note" }, icon("info", { size: 13 }), " Agents ask with workspace: \"<team>\" on recall and search, or \"all\" to search everything they can read."))));
   }
 
   function teamView() {
     const links = data.links || [];
     const rows = links.map(link => settingsRow(link.agent, `${link.member} · since ${when(link.createdAt)}`,
-      data.canRevoke ? button("Revoke", () => revokeTeam(link), { class: "small", disabled: busy.has(String(link.id)), "aria-label": `Revoke ${link.member}'s linked connection` }) : pill("Read only")));
+      data.canRevoke ? button("Revoke", () => revokeTeam(link), { class: "small", disabled: busy.has(String(link.id)), "aria-label": `Revoke ${link.member}'s linked connection` }) : pill("Read-only")));
     return card(
-      !data.linkedReads && h("div", { class: "notice", role: "status" }, "Linked reads are turned off for this team in Workspace settings. Existing links are paused."),
+      !data.linkedReads && h("div", { class: "notice", role: "status" }, "Links paused in Workspace settings."),
       ...(rows.length ? rows : [quiet("link", "No linked connections", "When a member lets one of their personal agents read this team, it shows up here.")]));
   }
 

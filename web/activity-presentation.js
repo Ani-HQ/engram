@@ -135,6 +135,15 @@ function repositoryContext(resource) {
   }
   return `${resource.service}:${resource.service === "github" ? name.toLowerCase() : name}`;
 }
+export function evidenceLabel(value) {
+  switch (value) {
+    case "observed": return "Observed by Edith";
+    case "reported": return "Agent-reported";
+    case "mixed": return "Observed + Agent-reported";
+    default: return "Unverified";
+  }
+}
+
 export function activityPresentation(activity) {
   const actions = chronologicalActions(activity.actions || []);
   const tools = [...new Set([...(activity.tools || []), ...actions.map(action => action.tool)].map(text).filter(Boolean))];
@@ -169,5 +178,5 @@ export function activityPresentation(activity) {
   return { kind, title, outcome, currentStep, lead, resources, actions, memoryContext: context, latestReport,
     primaryResource: explicitResource ? resources.find(resource => resource.raw === explicitResource) : resources.length === 1 ? resources[0] : repository,
     approaches: (activity.approaches || []).filter(approach => text(approach.text)).map(approach => ({ ...approach, text: text(approach.text) })),
-    evidence: activity.evidence === "observed" ? "Observed by Edith" : activity.evidence === "mixed" ? "Observed and reported" : "Agent-reported" };
+    evidence: evidenceLabel(activity.evidence) };
 }

@@ -169,6 +169,12 @@ final class EdithRelaySession: ObservableObject {
 
     @Published private(set) var state: State = .offline
     @Published private(set) var sessions: [LiveSession] = []
+    /// True once the host has sent its initial catalog or session state on this connection.
+    @Published private(set) var hasCompletedDiscovery = false
+    /// Gate keys (`sessionID:epoch:gateID`) currently awaiting wire transmission.
+    @Published private(set) var sendingGateKeys: Set<String> = []
+    /// Gate keys whose send threw or lost connection before confirmation.
+    @Published private(set) var unconfirmedGateKeys: Set<String> = []
     /// The pinned binding for the current connection. Its `capsMask` is updated
     /// in place when the host reports new grants; the connection is kept.
     @Published private(set) var binding: HostBinding?
@@ -189,6 +195,10 @@ final class EdithRelaySession: ObservableObject {
     var caps: DeviceCapabilities { binding?.caps ?? [] }
     var canSpawn: Bool { state == .connected && caps.contains(.spawn) }
 
+    static func gateKey(session: LiveSession, gate: SessionGate) -> String {
+        "\(session.id):\(session.epoch):\(gate.id)"
+    }
+
     func disconnect() {
         worker?.cancel()
         worker = nil
@@ -197,6 +207,9 @@ final class EdithRelaySession: ObservableObject {
         binding = nil
         hostCatalog = nil
         hostReportedCaps = false
+        hasCompletedDiscovery = false
+        sendingGateKeys.removeAll()
+        unconfirmedGateKeys.removeAll()
         state = .offline
         sessions = []
         onGatesChanged?()
@@ -244,6 +257,7 @@ final class EdithRelaySession: ObservableObject {
     private func handleHost(_ envelope: SessionEnvelope) {
         switch HostEvents.parse(envelope.body) {
         case .catalog(let catalog):
+            hasCompletedDiscovery = true
             if let caps = catalog.caps { applyHostCaps(caps) }
             let nextCatalog: HostCatalog? = caps.contains(.spawn) ? catalog : nil
             if nextCatalog != hostCatalog { hostCatalog = nextCatalog }
@@ -317,6 +331,8 @@ final class EdithRelaySession: ObservableObject {
                     self.sessions = []
                     self.hostCatalog = nil
                     self.hostReportedCaps = false
+                    self.hasCompletedDiscovery = false
+                    self.sendingGateKeys.removeAll()
                     self.onGatesChanged?()
                     if let failure = error as? GatewayError,
                        [.signInRequired, .unavailable, .status(401), .status(403), .status(404), .status(409)].contains(failure) {
@@ -348,7 +364,13 @@ final class EdithRelaySession: ObservableObject {
         if session.reportedCapsSequence == envelope.sequence, let caps = session.reportedCaps {
             applyHostCaps(caps)
         }
-        if current?.gates != session.gates || current?.tier != session.tier { onGatesChanged?() }
+        hasCompletedDiscovery = true
+        if current?.gates != session.gates || current?.tier != session.tier {
+            let liveKeys = Set(sessions.flatMap { s in s.gates.map { Self.gateKey(session: s, gate: $0) } })
+            unconfirmedGateKeys.formIntersection(liveKeys)
+            sendingGateKeys.formIntersection(liveKeys)
+            onGatesChanged?()
+        }
         if let recovery { try await channel.send(recovery, id: session.id, epoch: session.epoch) }
     }
 
@@ -365,8 +387,10 @@ final class EdithRelaySession: ObservableObject {
         let caps = binding.caps
         switch command {
         case .decide(let gate, _):
+            let key = Self.gateKey(session: live, gate: gate)
             return live.tier == "NativeRpc" && caps.contains(.decide) && live.gates.contains(gate)
-                && !gate.submitted && gate.expiresAt > .now && !gate.summary.isEmpty
+                && !gate.submitted && !unconfirmedGateKeys.contains(key)
+                && gate.expiresAt > .now && !gate.summary.isEmpty
         case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps.contains(.steer)
         case .pty: return live.tier == "LivePty" && caps.contains(.ptyWrite) && !live.readOnly
         case .interrupt:
@@ -389,24 +413,33 @@ final class EdithRelaySession: ObservableObject {
         guard self.connection === connection else { throw RelayFailure.disconnected }
     }
 
-    /// Asks the host to re-send its catalog (host `RequestSnapshot`).
-    func refreshHostCatalog() async {
-        guard let connection, canSpawn else { return }
-        try? await connection.send(SessionEnvelope.control("RequestSnapshot"), id: HostEvents.sessionID,
-                                   epoch: connection.hostEpoch)
+    /// Asks the host to re-send its catalog and session snapshot (host `RequestSnapshot`).
+    func refreshHostCatalog() async throws {
+        guard let connection, canSpawn || (state == .connected && caps.contains(.view)) else {
+            throw RelayFailure.disconnected
+        }
+        try await connection.send(SessionEnvelope.control("RequestSnapshot"), id: HostEvents.sessionID,
+                                  epoch: connection.hostEpoch)
+        guard self.connection === connection else { throw RelayFailure.disconnected }
     }
 
     func send(_ command: Command, to session: LiveSession) async throws {
         guard let connection, let binding, permits(command, in: session) else { throw RelayFailure.denied }
         let body: WireObject
+        var decideKey: String?
+        var decideGateID: String?
         switch command {
         case .decide(let gate, let choice):
-            guard let i = sessions.firstIndex(where: { $0.id == session.id }),
-                  let j = sessions[i].gates.firstIndex(of: gate) else { throw RelayFailure.invalidGate }
+            guard let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }),
+                  sessions[i].gates.contains(gate) else { throw RelayFailure.invalidGate }
+            let key = Self.gateKey(session: session, gate: gate)
+            guard !sendingGateKeys.contains(key) else { throw RelayFailure.invalidGate }
             body = try gate.signedControl(choice, sessionID: session.id, epoch: session.epoch,
                                           binding: binding, key: connection.store.signingKey(for: binding))
-            sessions[i].gates[j].submitted = true
-            onGatesChanged?()
+            decideKey = key
+            decideGateID = gate.id
+            sendingGateKeys.insert(key)
+            unconfirmedGateKeys.remove(key)
         case .pty(let data):
             guard (1...4096).contains(data.count) else { throw RelayFailure.malformed }
             body = SessionEnvelope.control("PtyInput", ["data": Array(data)])
@@ -424,18 +457,37 @@ final class EdithRelaySession: ObservableObject {
                 "limit": limit
             ] as WireObject]]
         }
-        try await connection.send(body, id: session.id, epoch: session.epoch)
-        guard self.connection === connection else { throw RelayFailure.disconnected }
+        do {
+            try await connection.send(body, id: session.id, epoch: session.epoch)
+            guard self.connection === connection else { throw RelayFailure.disconnected }
+            if let decideKey, let decideGateID {
+                sendingGateKeys.remove(decideKey)
+                unconfirmedGateKeys.remove(decideKey)
+                if let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }),
+                   let j = sessions[i].gates.firstIndex(where: { $0.id == decideGateID }) {
+                    sessions[i].gates[j].submitted = true
+                }
+                onGatesChanged?()
+            }
+        } catch {
+            if let decideKey {
+                sendingGateKeys.remove(decideKey)
+                unconfirmedGateKeys.insert(decideKey)
+                onGatesChanged?()
+            }
+            throw error
+        }
     }
 
     deinit { worker?.cancel() }
 
     #if DEBUG
     /// Test seam: install a connected binding and host records without a socket.
-    func installForTesting(binding: HostBinding, state: State = .connected, sessions: [LiveSession] = []) {
+    func installForTesting(binding: HostBinding, state: State = .connected, sessions: [LiveSession] = [], hasCompletedDiscovery: Bool = true) {
         self.binding = binding
         self.state = state
         self.sessions = sessions
+        self.hasCompletedDiscovery = hasCompletedDiscovery
     }
 
     func ingestHostForTesting(_ envelope: SessionEnvelope) {

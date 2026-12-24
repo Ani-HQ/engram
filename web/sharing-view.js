@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { emptyState, flashNew, pill, showToast, staggerIn } from "./design-system.js";
+import { emptyState, flashNew, pill, pixelLoader, showToast, staggerIn } from "./design-system.js";
 import { icon } from "./icons.js";
 import { statusLabel } from "./status-label.js";
 
@@ -16,8 +16,8 @@ const defaultToast = (message, tone = "success") => {
   if (typeof document === "undefined" || !document.body) return;
   showToast(message, { tone, glyph: icon(tone === "danger" ? "circle-alert" : tone === "info" ? "info" : "circle-check", { size: 16 }) });
 };
-const skeleton = (rows = 3) => Array.from({ length: rows }, () => h("div", { class: "ds-skeleton-row", "aria-hidden": "true" }, h("span"), h("span"), h("span"), h("span")));
-const dashed = (glyph, title, description, action) => { const node = emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action }); node.setAttribute("data-variant", "dashed"); return node; };
+const skeleton = (rows = 3) => Array.from({ length: rows }, () => h("div", { class: "ds-skeleton-row", "data-variant": "memory", "aria-hidden": "true" }, h("span"), h("span"), h("span"), h("span")));
+const dashed = (glyph, title, description, action) => emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, variant: "dashed" });
 const disclosure = (summary, ...body) => h("details", { class: "sharing-approved-text" }, h("summary", {}, icon("chevron-right", { size: 14, class: "sharing-chevron" }), summary), ...body);
 
 function teamSharingView({ api, personalWorkspaces, onOpenPersonal, role, initialError, fail, isCurrent }) {
@@ -85,7 +85,7 @@ function teamSharingView({ api, personalWorkspaces, onOpenPersonal, role, initia
     loading = true; refresh.disabled = true; loadMore.disabled = true;
     refresh.setAttribute("aria-busy", "true"); received.setAttribute("aria-busy", "true"); refresh.replaceChildren(...busy("Refresh"));
     if (!append) { items = []; nextOffset = 0; more = false; list.replaceChildren(); count.textContent = ""; loadMore.hidden = true; empty.replaceChildren(); panel.hidden = false; }
-    loadState.replaceChildren(...(append ? [] : skeleton(3)), h("p", { class: "sharing-loading-line", role: "status" }, icon("loader-circle", { size: 14, class: "spin" }), append ? "Loading more received shares…" : "Loading received shares…"));
+    loadState.replaceChildren(...(append ? [] : skeleton(3)), h("div", { class: "sharing-loading-line" }, pixelLoader({ variant: "dots", size: "sm", label: append ? "Loading more received shares…" : "Loading received shares…" })));
     try {
       const result = await api.receivedSharing({ limit: pageSize, offset });
       if (!current() || request !== version) return;
@@ -246,7 +246,7 @@ export function sharingView({ api, workspaceKind = "personal", personalWorkspace
     previewButton.replaceChildren(...busy("Finding excerpts…"));
     discardReview(); setReview(h("div", { class: "ds-panel-list sharing-candidates-panel" },
       h("div", { class: "ds-panel-head" }, h("span", {}, "Proposed excerpts")), ...skeleton(3),
-      h("div", { class: "ds-panel-foot", role: "status" }, icon("loader-circle", { size: 14, class: "spin" }), "Finding a bounded set of excerpts. Nothing is being shared.")));
+      h("div", { class: "ds-panel-foot" }, pixelLoader({ variant: "surfer", size: "sm", label: "Finding a bounded set of excerpts. Nothing is being shared." }))));
     try {
       const result = await api.sharingPreview({ instruction: policy, recipient: target });
       if (!current() || epoch !== scope || version !== previewVersion || revision !== draftVersion) return;
@@ -446,7 +446,7 @@ export function sharingView({ api, workspaceKind = "personal", personalWorkspace
     const version = ++loadVersion, epoch = scope;
     loadBusy = true; refresh.disabled = true;
     loadState.replaceChildren(...(catalog ? [] : [h("div", { class: "ds-panel-list", "aria-hidden": "true" }, h("div", { class: "ds-panel-head" }, h("span", {}, "Sharing")), ...skeleton(3))]),
-      h("p", { class: "sharing-loading-line", role: "status" }, icon("loader-circle", { size: 14, class: "spin" }), "Loading sharing settings…"));
+      h("div", { class: "sharing-loading-line" }, pixelLoader({ variant: "dots", size: "sm", label: "Loading sharing settings…" })));
     lockForm();
     try {
       const result = await api.sharing();

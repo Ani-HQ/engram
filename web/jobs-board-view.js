@@ -33,7 +33,11 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
   listSide.append(h('div', { class: 'ds-toolbar' }, statusGroup, refresh),
     h('div', { class: 'work-board-filters' }, h('label', { class: 'field work-board-search' }, h('span', {}, 'Search'), search), project.field, agent.field), count, results,
     h('div', { class: 'work-board-actions' }, more));
-  const element = h('div', { class: 'work-board jobs-board-view' }, layout, h('p', { class: 'field-hint work-board-coverage' }, 'Jobs come from saved task records. Activity without an explicit job link stays in Activity. Quiet updates do not establish that work stopped.'), announce);
+  const element = h('div', { class: 'work-board jobs-board-view' }, layout,
+    h('details', { class: 'ds-disclosure-inline work-board-coverage' },
+      h('summary', {}, 'What’s included'),
+      h('p', { class: 'field-hint' }, 'Jobs use saved tasks. Unlinked work stays in Activity. Quiet signals leave progress unknown.')),
+    announce);
   const motion = observeLoadingMotion(element);
 
   function syncControls() {
@@ -51,9 +55,9 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     syncControls(); messages.replaceChildren();
     const filtered = filterJobs(rows, state), grouped = groupJobs(filtered), hasFilters = Boolean(state.query || state.project || state.agent);
     count.textContent = data ? `${filtered.length} ${filtered.length === 1 ? 'job' : 'jobs'}${data.more ? ' loaded' : ''}${hasFilters ? filtered.length === 1 ? ' matches your filters' : ' match your filters' : ''}` : '';
-    if (error) messages.append(workNotice(data ? `Could not refresh. Showing the last received jobs. ${error}` : error, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
+    if (error) messages.append(workNotice(data ? `Could not refresh · Last received jobs. ${error}` : error, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
     if (!data && !error) messages.append(pixelLoader({ variant: 'drive', label: 'Loading jobs…' }));
-    if (data && !filtered.length) messages.append(workEmpty(hasFilters ? 'No matching jobs' : state.status === 'attention' ? 'No jobs with received attention requests' : state.status === 'finished' ? 'No finished jobs received' : 'No open jobs received', hasFilters ? 'Try other words or clear your filters.' : 'Saved tasks and explicitly linked work appear here. Reporting coverage may vary between agents.', hasFilters ? button('Clear filters', clearFilters, { class: 'small' }) : h('a', { class: 'ds-button small', href: '#activity' }, 'View activity'), 'layers'));
+    if (data && !filtered.length) messages.append(workEmpty(hasFilters ? 'No matching jobs' : state.status === 'attention' ? 'No jobs with received attention requests' : state.status === 'finished' ? 'No finished jobs received' : 'No open jobs received', hasFilters ? 'Try a different filter.' : 'Check Activity for unlinked work. Coverage varies by agent.', hasFilters ? button('Clear filters', clearFilters, { class: 'small' }) : h('a', { class: 'ds-button small', href: '#activity' }, 'View activity'), 'layers'));
     const wanted = new Set(grouped.map(group => group.project));
     for (const [name, group] of groups) if (!wanted.has(name)) { group.node.remove(); groups.delete(name); }
     for (const group of grouped) {
@@ -63,7 +67,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
         const node = h('section', { class: 'work-board-project' }, h('h2', {}, group.project), body);
         entry = { node, body, cache: new Map() }; groups.set(group.project, entry); list.append(node);
       }
-      keyedWorkRows(entry.body, group.jobs, jobCard, entry.cache);
+      keyedWorkRows(entry.body, group.jobs, jobCard, entry.cache, item => String(item.id === selectedId));
     }
     refreshWorkTimes(list, now());
   }
@@ -73,11 +77,20 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     return Number.isFinite(ts) && now() - ts <= 300_000;
   }
   function jobCard(item) {
-    return h('article', { class: 'ds-focus-row work-board-item ds-row-hover', role: 'listitem', 'data-job-id': item.id, 'data-selected': String(item.id === selectedId) },
+    return h('article', {
+      class: 'ds-focus-row work-board-item ds-row-hover',
+      role: 'listitem',
+      'data-job-id': item.id,
+      'data-selected': String(item.id === selectedId),
+      onclick: event => {
+        if (event?.target?.closest?.('button, a, input, select, textarea')) return;
+        openJob(item.id);
+      },
+    },
       h('div', { class: 'ds-focus-content' },
         h('h3', { class: 'ds-focus-title' }, item.title),
         (item.currentStep || item.objective) && h('p', { class: 'ds-focus-description' }, item.currentStep || item.objective),
-        h('div', { class: 'ds-focus-meta' }, statusPill(jobState(item), { tone: item.state === 'completed' ? 'success' : item.attentionCount > 0 ? 'warning' : 'accent', live: (item.contributors || []).some(person => isContributorLive(item, person)), dot: true }), item.attentionCount > 0 && statusPill(`${item.attentionCount} ${item.attentionCount === 1 ? 'request needs' : 'requests need'} attention`, { tone: 'warning', live: true, dot: true })),
+        h('div', { class: 'ds-focus-meta' }, statusPill(jobState(item), { tone: item.state === 'completed' ? 'success' : item.attentionCount > 0 ? 'warning' : 'accent', live: (item.contributors || []).some(person => isContributorLive(item, person)), dot: true }), item.attentionCount > 0 && statusPill(`${item.attentionCount} ${item.attentionCount === 1 ? 'request needs' : 'requests need'} attention`, { tone: 'warning', live: false, dot: true })),
         h('div', { class: 'ds-focus-meta' }, (item.contributors || []).map(person => workIdentity(person, { compact: true, presence: isContributorLive(item, person) ? 'working' : '' }))),
         h('p', { class: 'ds-focus-meta', title: workTime(item.lastSignalAt), 'data-work-freshness': item.lastSignalAt || '' }, workFreshness(item.lastSignalAt, now())),
         h('div', { class: 'work-board-actions' }, item.attentionRequestId ? requestLink({ id: item.attentionRequestId, kind: 'permission' }) : null, button('View job', () => openJob(item.id), { class: 'small', 'data-work-focus': `job-${item.id}` }))));
@@ -106,9 +119,9 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     preserveWorkFocus(detail, () => detail.replaceChildren(...[
       h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, h('span', { class: 'field-hint' }, job.project || 'General')), h('h2', { tabindex: '-1', 'data-work-heading': '' }, job.title),
         h('div', { class: 'ds-focus-meta' }, statusPill(jobState(job), { tone: job.state === 'completed' ? 'success' : pending.length > 0 ? 'warning' : 'accent', live: (job.contributors || []).some(person => isContributorLive(job, person)), dot: true }), h('span', { title: workTime(job.lastSignalAt) }, workFreshness(job.lastSignalAt, now())))),
-      detailError ? workNotice(`Could not refresh this job. Showing the last received context. ${detailError}`, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : null,
-      pending.length ? workNotice(`${pending.length} ${pending.length === 1 ? 'request needs' : 'requests need'} attention. Other contributors may still be working.`, { tone: 'warning', action: requestLink(pending[0]) }) : null,
-      awaiting.length ? workNotice(`${awaiting.length} ${awaiting.length === 1 ? 'decision is' : 'decisions are'} waiting for native confirmation.`, { action: requestLink(awaiting[0]) }) : null,
+      detailError ? workNotice(`Could not refresh · Last received context. ${detailError}`, { tone: 'danger', action: button('Try again', () => loadDetail(), { class: 'small' }) }) : null,
+      pending.length ? workNotice(`${pending.length} ${pending.length === 1 ? 'request needs' : 'requests need'} attention. Other work may continue.`, { tone: 'warning', action: requestLink(pending[0]) }) : null,
+      awaiting.length ? workNotice(`${awaiting.length} ${awaiting.length === 1 ? 'decision' : 'decisions'} awaiting native confirmation.`, { action: requestLink(awaiting[0]) }) : null,
       detailTabs(), h('div', { class: 'work-board-tab-panel', role: 'tabpanel', id: `${prefix}-tab-panel`, 'aria-labelledby': `${prefix}-tab-${tab}`, tabindex: '0' }, content),
       h('div', { class: 'work-board-actions' }, allowCopy ? button('Copy continue prompt', copyContinue, { class: 'small', 'data-work-focus': 'copy-continue' }) : null, button(detailBusy ? 'Refreshing…' : 'Refresh job', () => loadDetail(), { class: 'small text', 'aria-disabled': String(detailBusy), 'data-work-focus': 'refresh-job' })),
       h('p', { class: 'field-hint', role: 'status' }, copyFeedback),
@@ -120,7 +133,7 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
     return h('div', { class: 'work-board-sections' },
       workSection('Objective', h('p', {}, job.objective || current?.record?.objective || 'No objective supplied.')),
       workSection('Current step', h('p', {}, job.currentStep || 'No current step reported.')),
-      finished ? workSection('Latest reported result', h('p', {}, finished.outcome || finished.detail || finished.summary || 'Result details unavailable.'), h('p', { class: 'field-hint' }, [finished.agent, workTime(finished.recordedAt)].filter(Boolean).join(' · '))) : null,
+      finished ? workSection('Latest Agent-reported result', h('p', {}, finished.outcome || finished.detail || finished.summary || 'Result details unavailable.'), h('p', { class: 'field-hint' }, [finished.agent, workTime(finished.recordedAt)].filter(Boolean).join(' · '))) : null,
       workSection('Next step', h('p', {}, job.next || current?.record?.next || 'No next step supplied.')),
       workSection('Contributors', (job.contributors || []).length ? h('ul', { class: 'work-board-contributors', role: 'list' }, job.contributors.map(person => { const active = isContributorLive(job, person); return h('li', {}, workIdentity(person, { presence: active ? 'working' : '', liveLabel: active ? 'Live' : '' }), h('span', { class: 'field-hint' }, workFreshness(person.lastSignalAt, now()))); })) : h('p', { class: 'field-hint' }, 'No explicitly linked contributor received.')),
       current ? workSection('Latest checkpoint', evidenceList([{ label: 'Saved by', value: current.savedBy || 'Agent not supplied' }, { label: 'Saved', value: workTime(current.savedAt) }, { label: 'Lineage', value: current.lineage || 'Not supplied', note: `${current.revision || 'Unknown'} revision` }], { label: 'Latest saved context' })) : null);
@@ -132,28 +145,29 @@ export function jobsBoardView({ api, isCurrent = () => true, fail = () => {}, jo
       ...actions.map(action => ({ type: 'action', at: action.recordedAt || action.occurredAt, key: `action-${action.id}`, label: action.summary || action.currentStep || 'Activity received', description: action.detail || action.outcome || '', actor: action.agent, action })),
       ...requests.map(request => ({ type: 'request', at: request.updatedAt || request.createdAt, key: `request-${request.id}`, label: request.title, description: attentionStatus(request), actor: [productName(request), request.host].filter(Boolean).join(' · '), request })),
     ].sort((a, b) => String(b.at).localeCompare(String(a.at)));
-    return entries.length ? h('div', { class: 'work-board-sections' }, h('p', { class: 'field-hint' }, 'Only explicitly linked activity is shown. A completed action or agent run does not establish that this job completed.'),
-      h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Job activity history' }, entries.map(entry => h('li', {}, h('strong', {}, entry.label || 'Update'), entry.description && h('p', {}, entry.description), h('p', { class: 'field-hint' }, [entry.actor, workTime(entry.at), entry.action?.evidence === 'observed' ? 'Observed' : entry.type === 'request' && entry.request.source === 'native' ? 'Native request' : 'Agent-reported'].filter(Boolean).join(' · ')),
+    return entries.length ? h('div', { class: 'work-board-sections' }, h('p', { class: 'field-hint' }, 'Linked activity only · A finished run doesn’t confirm job completion.'),
+      h('ol', { class: 'work-board-timeline', role: 'list', 'aria-label': 'Job activity history' }, entries.map(entry => h('li', {}, h('strong', {}, entry.label || 'Update'), entry.description && h('p', {}, entry.description), h('p', { class: 'field-hint' }, [entry.actor, workTime(entry.at), entry.action?.evidence === 'observed' ? 'Observed by Edith' : entry.type === 'request' && entry.request.source === 'native' ? 'Native request' : 'Agent-reported'].filter(Boolean).join(' · ')),
         entry.request ? requestLink(entry.request) : null,
-        entry.action?.runId ? h('details', { 'data-work-disclosure': entry.key }, h('summary', {}, 'Run details'), evidenceList([{ label: 'Run', value: entry.action.runId }, { label: 'State', value: entry.action.status || 'Not supplied' }, { label: 'Tool', value: entry.action.tool || 'Not supplied' }], { label: 'Explicit run link' })) : null,
-        entry.checkpoint?.record ? h('details', { 'data-work-disclosure': entry.key }, h('summary', {}, 'Saved context'), taskRecord(entry.checkpoint.record)) : null))), detailData.moreHistory ? h('p', { class: 'field-hint' }, 'Earlier checkpoints are available in Activity → Handoffs.') : null)
-      : workEmpty('No linked activity received', 'The saved job remains available. New explicitly linked reports appear here.', null, 'history');
+        entry.action?.runId ? h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': entry.key }, h('summary', {}, 'Run details'), evidenceList([{ label: 'Run', value: entry.action.runId }, { label: 'State', value: entry.action.status || 'Not supplied' }, { label: 'Tool', value: entry.action.tool || 'Not supplied' }], { label: 'Explicit run link' })) : null,
+        entry.checkpoint?.record ? h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': entry.key }, h('summary', {}, 'Saved context'), taskRecord(entry.checkpoint.record)) : null))), detailData.moreHistory ? h('p', { class: 'field-hint' }, 'Earlier checkpoints are available in Activity → Handoffs.') : null)
+      : workEmpty('No linked activity received', 'Only explicitly linked reports appear here.', null, 'history');
   }
   function contextContent() {
     const checkpoint = detailData.current;
     if (!checkpoint?.record) return workEmpty('No saved context received', 'Ask the agent to save a checkpoint for this job.', null, 'file-text');
     return h('div', { class: 'work-board-sections' },
-      h('p', { class: 'field-hint' }, `Agent-reported context saved by ${checkpoint.savedBy || 'an agent'} · ${workTime(checkpoint.savedAt)}. Recheck the underlying files and results before relying on it.`),
-      detailData.job.lineages > 1 ? workNotice(`${detailData.job.lineages} parallel lineages are saved. These snapshots are not automatically merged.`, { tone: 'warning' }) : null,
+      h('p', { class: 'field-hint' }, `Agent-reported context saved by ${checkpoint.savedBy || 'an agent'} · ${workTime(checkpoint.savedAt)}`),
+      h('p', { class: 'field-hint' }, 'Recheck files and results.'),
+      detailData.job.lineages > 1 ? workNotice(`${detailData.job.lineages} parallel lineages · No automatic merge.`, { tone: 'warning' }) : null,
       taskRecord(checkpoint.record, { headingLevel: 3 }),
-      workSection('Memory context', h('p', { class: 'field-hint' }, 'Memory references are shown only when explicitly saved in this record. A read or search receipt does not establish which memory informed the work.')));
+      workSection('Memory context', h('p', { class: 'field-hint' }, 'Only saved references appear here. Read or search receipts don’t prove use.')));
   }
 
   async function copyContinue() {
     if (!current() || !detailData?.job) return;
     const id = selectedId;
-    try { await navigator.clipboard.writeText(continuePrompt(detailData.job)); if (current() && id === selectedId) copyFeedback = 'Continue prompt copied. Paste it into the agent you want to continue this job.'; }
-    catch { if (current() && id === selectedId) copyFeedback = 'Could not copy. Use the job ID in this page’s URL with your agent’s resume_task tool.'; }
+    try { await navigator.clipboard.writeText(continuePrompt(detailData.job)); if (current() && id === selectedId) copyFeedback = 'Prompt copied. Paste it into your next agent.'; }
+    catch { if (current() && id === selectedId) copyFeedback = 'Copy failed. Use resume_task with the job ID in the URL.'; }
     if (current() && id === selectedId) renderDetail();
   }
   async function load({ quiet = false, append = false } = {}) {

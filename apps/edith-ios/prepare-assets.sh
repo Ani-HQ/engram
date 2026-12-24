@@ -15,7 +15,7 @@ sips -z 1024 1024 "$web/brand/engram-512-maskable.png" --out "$catalog/AppIcon.a
 cat > "$catalog/AppIcon.appiconset/Contents.json" <<'JSON'
 {"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"AppIcon.png"}],"info":{"author":"xcode","version":1}}
 JSON
-for icon in arrow-up bell check chevron-right circle-alert circle-check eye inbox link lock mic plus settings-2 square terminal triangle-alert; do
+for icon in arrow-down arrow-up bell check chevron-down chevron-right circle-alert circle-check circle-x eye inbox link lock mic plus settings-2 square terminal triangle-alert x; do
     dest="$catalog/$icon.imageset"
     mkdir -p "$dest"
     sed 's/stroke="currentColor"/stroke="black"/' "$web/vendor/lucide/$icon.svg" > "$dest/icon.svg"

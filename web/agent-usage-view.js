@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { emptyState, formatCount, identityMark, loadingState, pill, progressBar, valuePill } from "./design-system.js";
+import { emptyState, formatCount, identityMark, pill, pixelLoader, progressBar, valuePill } from "./design-system.js";
 import { icon } from "./icons.js";
 import { agentVisual, visualIcon } from "./tooling.js";
 import { workTime } from "./work-board-model.js";
@@ -170,7 +170,7 @@ export function agentUsageView({ api, isCurrent = () => true, fail = () => {} })
   function renderBody() {
     renderToolbar();
     if (!loaded && loading) {
-      body.replaceChildren(loadingState({ label: "Loading connected agent usage…" }));
+      body.replaceChildren(pixelLoader({ variant: "drive", label: "Loading connected agent usage…" }));
       return;
     }
     if (errorText && !loaded) {
@@ -187,6 +187,7 @@ export function agentUsageView({ api, isCurrent = () => true, fail = () => {} })
           title: "No connected agents yet",
           description:
             "Open the Edith Mac menu bar app or connect an agent to see remaining Codex and Claude Code quota alongside daily token burn.",
+          variant: "dashed",
         }),
       );
       return;

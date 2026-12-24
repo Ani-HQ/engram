@@ -4,11 +4,13 @@ struct FleetView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @EnvironmentObject private var notifications: NotificationManager
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var scanningQR = false
     @State private var signingIn = false
     @State private var settings = false
     @State private var spawning = false
     @State private var selectedID: String?
+    @State private var confirmingApproval = false
 
     private var steerable: [LiveSession] {
         relay.sessions.filter { relay.permits(.steer(""), in: $0) }
@@ -28,7 +30,7 @@ struct FleetView: View {
                         .padding(.horizontal, DS.s5)
                     }
 
-                    if model.refreshing && model.requests.isEmpty && model.refreshError == nil {
+                    if model.refreshing && !model.hasLoadedRequests && model.refreshError == nil {
                         InlineLoader("Checking for requests…")
                             .padding(.horizontal, DS.s5)
                     }
@@ -45,7 +47,7 @@ struct FleetView: View {
                             .padding(.horizontal, DS.s5)
                     }
 
-                    if !model.passiveRequests.isEmpty {
+                    if !model.passiveRequests.isEmpty || !model.awaitingConfirmationRequests.isEmpty || model.isPartialInbox {
                         otherRequests
                             .padding(.horizontal, DS.s5)
                     }
@@ -83,17 +85,78 @@ struct FleetView: View {
                                                          set: { if !$0 { model.problem = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(model.problem ?? "") }
-        .alert(item: $model.approval) { approval in
-            Alert(title: Text("Approve this request?"), message: Text(approval.detail),
-                  primaryButton: .default(Text("Approve once")) { Task { await approval.confirm() } },
-                  secondaryButton: .cancel())
+        .sheet(item: $model.approval) { approval in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.s4) {
+                        SurfaceCard(padding: DS.s4) {
+                            VStack(alignment: .leading, spacing: DS.s4) {
+                                Text("Approve this request?")
+                                    .font(Theme.sectionTitle)
+                                    .foregroundStyle(Theme.ink)
+                                CodeBlock(
+                                    text: approval.detail,
+                                    label: "operation",
+                                    copyable: true,
+                                    inset: true,
+                                    wrap: true
+                                )
+                                if let error = approval.error {
+                                    Notice(text: error, icon: "circle-alert", tone: .danger)
+                                }
+                                ApprovalActionPair(
+                                    denyTitle: "Cancel",
+                                    approveTitle: "Approve once",
+                                    approveDisabled: false,
+                                    loadingSide: confirmingApproval ? .approve : nil,
+                                    onDeny: {
+                                        if model.approval?.id == approval.id { model.approval = nil }
+                                    },
+                                    onApprove: {
+                                        guard !confirmingApproval else { return }
+                                        let approvalID = approval.id
+                                        confirmingApproval = true
+                                        Task {
+                                            let error = await approval.confirm()
+                                            confirmingApproval = false
+                                            guard model.approval?.id == approvalID else { return }
+                                            if let error {
+                                                model.approval?.error = error
+                                            } else {
+                                                model.approval = nil
+                                            }
+                                        }
+                                    }
+                                )
+                                .disabled(confirmingApproval)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, DS.s5)
+                    .padding(.vertical, DS.s4)
+                    .edithContentWidth()
+                }
+                .background(Theme.paper.ignoresSafeArea())
+                .navigationTitle("Confirm approval")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            if model.approval?.id == approval.id { model.approval = nil }
+                        }
+                        .disabled(confirmingApproval)
+                    }
+                }
+            }
+            .tint(Theme.accent)
+            .interactiveDismissDisabled(confirmingApproval)
         }
     }
 
     // MARK: - Top Header
 
     private var header: some View {
-        HStack(spacing: DS.s2 + 2) {
+        HStack(spacing: DS.s2) {
             Image("engram-mark")
                 .resizable()
                 .scaledToFit()
@@ -127,7 +190,7 @@ struct FleetView: View {
                     .font(Theme.display)
                     .foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Follow live sessions, review requests and steer from your phone.")
+                Text("Follow, review and steer from your phone.")
                     .font(Theme.body)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(3)
@@ -162,7 +225,7 @@ struct FleetView: View {
                 Glyph("lock", size: DS.iconSM)
                     .foregroundStyle(Theme.muted)
                     .padding(.top, 2)
-                Text("Open Edith in your Mac menu bar and choose Pair Phone to show a QR code.")
+                Text("On your Mac: Edith menu bar › Pair Phone")
                     .font(Theme.meta)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -177,19 +240,8 @@ struct FleetView: View {
                     padding: DS.s4
                 ) {
                     VStack(alignment: .leading, spacing: DS.s3) {
-                        HStack(spacing: DS.s2 + 2) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                    .fill(Theme.accentTint)
-                                    .frame(width: DS.markSM, height: DS.markSM)
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                            .strokeBorder(Theme.accent.opacity(0.24), lineWidth: DS.hairline)
-                                    }
-                                Glyph("terminal", size: DS.iconSM)
-                                    .foregroundStyle(Theme.accent)
-                            }
-                            .accessibilityHidden(true)
+                        HStack(spacing: DS.s2) {
+                            IconTile("terminal", size: DS.markSM, tone: .accent, iconSize: DS.iconSM)
                             Text("Example session")
                                 .font(Theme.cardTitle)
                                 .foregroundStyle(Theme.ink)
@@ -245,25 +297,12 @@ struct FleetView: View {
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: DS.s2)
-                HStack(spacing: 5) {
-                    StatusDot(
-                        color: Theme.accent,
-                        size: 6,
-                        pulsing: model.refreshError == nil
-                    )
-                    Text("\(model.actionableCount) live")
-                        .font(Theme.micro.monospacedDigit())
-                        .lineLimit(1)
-                }
-                .foregroundStyle(Theme.accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Theme.surface, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(Theme.accent.opacity(0.28), lineWidth: DS.hairline)
-                }
-                .accessibilityElement(children: .combine)
+                StatusPill(
+                    label: "\(model.actionableCount)\(model.moreRequests ? "+" : "") to review",
+                    tone: .accent,
+                    pulsing: false,
+                    compact: true
+                )
             }
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)
@@ -287,7 +326,6 @@ struct FleetView: View {
                             brand: gateItem.session.displayTitle
                         )
                         .padding(.horizontal, DS.s4)
-                        .padding(.vertical, DS.s1)
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 case .request(let request):
@@ -300,17 +338,16 @@ struct FleetView: View {
                             brand: request.product
                         )
                         .padding(.horizontal, DS.s4)
-                        .padding(.vertical, DS.s1)
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 }
             }
 
-            if model.actionableCount > 3 {
+            if model.actionableCount > 3 || model.moreRequests || model.moreReported {
                 InsetDivider(color: Theme.lineSoft)
                 NavigationLink(value: Destination.inbox(.actionable)) {
                     HStack(spacing: DS.s2) {
-                        Text("View all \(model.actionableCount) live requests")
+                        Text("View all \(model.actionableCount)\(model.moreRequests ? "+" : "") requests")
                             .font(Theme.secondary.weight(.semibold))
                             .foregroundStyle(Theme.accent)
                         Spacer(minLength: DS.s2)
@@ -329,31 +366,35 @@ struct FleetView: View {
     // MARK: - Other Requests
 
     private var otherRequests: some View {
-        GroupedListCard(
+        let otherCount = model.passiveRequests.count + model.awaitingConfirmationRequests.count
+        let title = otherCount > 0 ? "Other requests" : "All requests"
+        let subtitle: String = {
+            if otherCount == 0 && model.moreRequests { return "Showing latest 200 requests" }
+            if otherCount == 0 && model.moreReported { return "Older open tasks were not checked." }
+            if !model.awaitingConfirmationRequests.isEmpty && model.passiveRequests.isEmpty {
+                return "Awaiting confirmation"
+            }
+            if !model.awaitingConfirmationRequests.isEmpty {
+                return "Read-only, awaiting or agent-reported"
+            }
+            return "Read-only or agent-reported"
+        }()
+        let pillLabel = otherCount > 0 ? "\(otherCount)\(model.moreRequests ? "+" : "")" : "View"
+
+        return GroupedListCard(
             background: Theme.surface,
             borderColor: Theme.line,
             cornerRadius: DS.rPanel
         ) {
             NavigationLink(value: Destination.inbox(.all)) {
                 HStack(spacing: DS.s3) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            .fill(Theme.sunken)
-                            .frame(width: 36, height: 36)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                            }
-                        Glyph("inbox", size: DS.iconMD)
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .accessibilityHidden(true)
+                    IconTile("inbox", size: 36, tone: .neutral, iconSize: DS.iconMD)
 
                     VStack(alignment: .leading, spacing: DS.s0_5) {
-                        Text("Other requests")
+                        Text(title)
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.ink)
-                        Text("\(model.passiveRequests.count) read-only or agent-reported")
+                        Text(subtitle)
                             .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
@@ -362,13 +403,13 @@ struct FleetView: View {
                     Spacer(minLength: DS.s2)
 
                     StatusPill(
-                        label: "\(model.passiveRequests.count)",
+                        label: pillLabel,
                         tone: .neutral,
                         dot: false,
                         compact: true
                     )
                     Glyph("chevron-right", size: DS.iconSM)
-                        .foregroundStyle(Theme.muted.opacity(0.75))
+                        .foregroundStyle(Theme.muted)
                 }
                 .padding(.horizontal, DS.s4)
                 .padding(.vertical, DS.s3)
@@ -381,25 +422,14 @@ struct FleetView: View {
 
     // MARK: - Sessions
 
-    private func sessionTone(_ session: LiveSession) -> StatusTone {
-        if !session.gates.filter({ !$0.submitted && $0.expiresAt > .now }).isEmpty ||
-            session.statusText.localizedCaseInsensitiveContains("wait") ||
-            session.statusText.localizedCaseInsensitiveContains("needs") {
-            return .warning
-        }
-        if session.statusText == "Running" {
-            return .accent
-        }
-        return .neutral
-    }
-
     private var sortedSessions: [LiveSession] {
         relay.sessions.enumerated().sorted { lhs, rhs in
             func rank(_ session: LiveSession) -> Int {
-                switch sessionTone(session) {
+                switch session.statusTone {
                 case .warning: 0
-                case .accent: 1
-                default: 2
+                case .danger: 1
+                case .accent: 2
+                default: 3
                 }
             }
             let lr = rank(lhs.element), rr = rank(rhs.element)
@@ -414,12 +444,12 @@ struct FleetView: View {
                 SectionHeader("Sessions", count: relay.sessions.isEmpty ? nil : relay.sessions.count) {
                     if relay.canSpawn {
                         Button { spawning = true } label: {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: DS.s1) {
-                                    Glyph("plus", size: DS.iconSM)
+                            HStack(spacing: DS.s1) {
+                                Glyph("plus", size: DS.iconSM)
+                                if !dynamicTypeSize.isAccessibilitySize {
                                     Text("New session")
+                                        .fixedSize()
                                 }
-                                Glyph("plus", size: DS.iconMD)
                             }
                         }
                         .buttonStyle(QuietAction())
@@ -428,7 +458,7 @@ struct FleetView: View {
                     }
                 }
                 HStack(spacing: DS.s2) {
-                    Text(relay.sessions.isEmpty ? host.hostID : "\(host.hostID) · \(relay.sessions.count) live")
+                    Text(host.hostID)
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
@@ -452,7 +482,7 @@ struct FleetView: View {
                     cornerRadius: DS.rPanel
                 ) {
                     ForEach(Array(sortedSessions.enumerated()), id: \.element.id) { index, session in
-                        let tone = sessionTone(session)
+                        let tone = session.statusTone
                         let isObserved = session.tier == "ObservedHook"
                         if index > 0 {
                             InsetDivider(inset: DS.s4 + DS.markLG + DS.s3)
@@ -464,12 +494,13 @@ struct FleetView: View {
                                     size: DS.markLG,
                                     fallbackGlyph: isObserved ? "eye" : "terminal"
                                 )
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: DS.s1) {
                                     Text(session.displayTitle)
                                         .font(Theme.rowTitle)
                                         .foregroundStyle(Theme.ink)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
+                                        .layoutPriority(1)
                                     HStack(spacing: DS.s1) {
                                         Glyph(isObserved ? "eye" : "terminal", size: 11)
                                             .foregroundStyle(Theme.muted)
@@ -478,11 +509,29 @@ struct FleetView: View {
                                             .foregroundStyle(Theme.muted)
                                             .lineLimit(1)
                                     }
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        StatusPill(
+                                            label: session.statusText,
+                                            tone: tone,
+                                            pulsing: tone == .accent,
+                                            compact: true
+                                        )
+                                    }
                                 }
-                                Spacer(minLength: DS.s2)
-                                sessionStatusView(text: session.statusText, tone: tone)
-                                Glyph("chevron-right", size: DS.iconSM)
-                                    .foregroundStyle(Theme.muted.opacity(0.75))
+                                Spacer(minLength: DS.s1)
+                                HStack(spacing: DS.s2) {
+                                    if !dynamicTypeSize.isAccessibilitySize {
+                                        StatusPill(
+                                            label: session.statusText,
+                                            tone: tone,
+                                            pulsing: tone == .accent,
+                                            compact: true
+                                        )
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    Glyph("chevron-right", size: DS.iconSM)
+                                        .foregroundStyle(Theme.muted)
+                                }
                             }
                             .padding(.horizontal, DS.s4)
                             .padding(.vertical, DS.s3)
@@ -503,32 +552,19 @@ struct FleetView: View {
     }
 
     @ViewBuilder
-    private func sessionStatusView(text: String, tone: StatusTone) -> some View {
-        switch tone {
-        case .warning:
-            StatusPill(label: text, tone: .warning, compact: true)
-        case .accent:
-            StatusPill(label: text, tone: .success, pulsing: true, compact: true)
-        default:
-            HStack(spacing: 5) {
-                StatusDot(color: Theme.muted, size: 6)
-                Text(text)
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    @ViewBuilder
     private func emptySessionsCard(_ host: HostBinding) -> some View {
         switch relay.state {
         case .connected:
-            if relay.canSpawn {
+            if !relay.hasCompletedDiscovery {
+                SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
+                    InlineLoader("Checking sessions on your Mac…", variant: .orbit)
+                        .padding(.vertical, DS.s1)
+                }
+            } else if relay.canSpawn {
                 EmptyStateCard(
                     glyph: "terminal",
                     title: "No sessions yet",
-                    message: "Start an agent on your Mac or create a session from this iPhone.",
+                    message: "Start one here or on your Mac.",
                     actionTitle: "New session",
                     action: { spawning = true }
                 )
@@ -536,39 +572,41 @@ struct FleetView: View {
                 EmptyStateCard(
                     glyph: "terminal",
                     title: "No sessions yet",
-                    message: "The relay is connected. Sessions appear here when your Mac sends activity. To start sessions from this iPhone, enable Start sessions in the Edith menu bar on your Mac."
+                    message: "To start one here, enable Start sessions on your Mac."
                 )
             }
         case .connecting:
             SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
-                InlineLoader("Waiting for your Mac…")
+                InlineLoader("Waiting for your Mac…", variant: .orbit)
                     .padding(.vertical, DS.s1)
             }
         case .retrying:
-            reconnectStateCard(
+            EmptyStateCard(
                 glyph: "link",
                 title: "Trying to reconnect",
-                message: "Confirm this phone in the Edith menu bar and keep your Mac online.",
-                host: host
+                message: "Keep your Mac online and confirm this phone in Edith.",
+                actionTitle: "Reconnect",
+                action: { model.select(host) },
+                isLoading: true
             )
         case .unavailable:
             EmptyStateCard(
                 glyph: "circle-alert",
                 title: "Relay unavailable",
-                message: "Your Mac didn’t provide a relay address. Check its pairing settings."
+                message: "Check relay settings in Edith on your Mac."
             )
         case .denied:
             reconnectStateCard(
                 glyph: "lock",
                 title: "Access denied",
-                message: "Check your sign-in and paired devices in Settings.",
+                message: "Check sign-in and devices in Settings.",
                 host: host
             )
         case .offline:
             reconnectStateCard(
                 glyph: "link",
                 title: "Disconnected from your Mac",
-                message: "Reconnect to resume following live sessions and approvals.",
+                message: "Reconnect to resume sessions and approvals.",
                 host: host
             )
         }
@@ -583,18 +621,7 @@ struct FleetView: View {
         SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
             VStack(alignment: .leading, spacing: DS.s4) {
                 HStack(alignment: .top, spacing: DS.s3) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            .fill(Theme.sunken)
-                            .frame(width: 40, height: 40)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                            }
-                        Glyph(glyph, size: DS.iconMD)
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .accessibilityHidden(true)
+                    IconTile(glyph, size: 40, tone: .neutral, iconSize: DS.iconMD)
 
                     VStack(alignment: .leading, spacing: DS.s1) {
                         Text(title)
@@ -625,11 +652,12 @@ struct FleetView: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: DS.s2)
                 Menu {
-                    ForEach(steerable) { session in
-                        Button {
-                            selectedID = session.id
-                        } label: {
-                            Label(session.displayTitle, systemImage: session.id == target.id ? "checkmark" : "terminal")
+                    Picker("Target session", selection: Binding(
+                        get: { target.id },
+                        set: { selectedID = $0 }
+                    )) {
+                        ForEach(steerable) { session in
+                            Text(session.displayTitle).tag(session.id)
                         }
                     }
                 } label: {
@@ -640,11 +668,10 @@ struct FleetView: View {
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Glyph("chevron-right", size: 12)
+                        Glyph("chevron-down", size: 12)
                             .foregroundStyle(Theme.muted)
-                            .rotationEffect(.degrees(90))
                     }
-                    .padding(.horizontal, DS.s2 + 2)
+                    .padding(.horizontal, DS.s3)
                     .frame(minHeight: DS.minTap)
                     .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
                     .overlay {
@@ -658,7 +685,15 @@ struct FleetView: View {
             .padding(.horizontal, DS.s5)
 
             // SteerBar supplies 16pt horizontal padding; 4pt aligns it cleanly to DS.s5 (20pt).
-            SteerBar(title: "Send instructions", enabled: true) { message in
+            let draftKey = model.composerDraftKey(sessionID: target.id, epoch: target.epoch)
+            SteerBar(
+                title: "Send instructions",
+                enabled: true,
+                externalDraft: Binding(
+                    get: { model.composerDraft(for: draftKey) },
+                    set: { model.setComposerDraft($0, for: draftKey) }
+                )
+            ) { message in
                 await model.send(.steer(message), to: target)
             }
             .id(Destination.session(target.id, target.epoch))
@@ -712,7 +747,7 @@ private struct ExampleView: View {
                             copyable: true,
                             inset: true
                         )
-                        Text("In a live session, review the command and choose one of the options your agent provides.")
+                        Text("Live sessions show the options your agent provides.")
                             .font(Theme.secondary)
                             .foregroundStyle(Theme.muted)
                             .lineSpacing(2)

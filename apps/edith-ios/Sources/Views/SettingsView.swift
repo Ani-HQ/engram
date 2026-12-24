@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var signingIn = false
     @State private var pairing = false
     @State private var devices: [RemoteDevice] = []
+    @State private var hasLoadedDevices = false
     @State private var selected: RemoteDevice?
     @State private var confirming = false
     @State private var revoking = false
@@ -42,7 +43,7 @@ struct SettingsView: View {
                         signOutSection(workspaceName: name)
                     }
                 }
-                .padding(.horizontal, DS.s4)
+                .padding(.horizontal, DS.s5)
                 .padding(.vertical, DS.s4)
                 .edithContentWidth()
             }
@@ -58,6 +59,7 @@ struct SettingsView: View {
             .refreshable { await reload() }
             .task(id: workspace) {
                 devices = []
+                hasLoadedDevices = false
                 selected = nil
                 await reload()
             }
@@ -75,7 +77,7 @@ struct SettingsView: View {
                 Button("Revoke device", role: .destructive) { revoke(device) }
                 Button("Cancel", role: .cancel) {}
             } message: { device in
-                Text("Remove access for \(device.label) on \(device.hostId)? You’ll need a new pairing code to reconnect.")
+                Text("\(device.label) on \(device.hostId) will need a new pairing code.")
             }
             .alert("Device access", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
                 Button("OK") { notice = nil }
@@ -94,7 +96,7 @@ struct SettingsView: View {
             GroupedListCard {
                 Button { signingIn = true } label: {
                     HStack(spacing: DS.s3) {
-                        iconTile("lock", tone: .accent)
+                        IconTile("lock", size: 32, tone: .accent, iconSize: DS.iconMD)
                         Text("Sign in with email")
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.accent)
@@ -109,7 +111,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
             }
-            Text("Sign in with a 4-digit email code when away from your Mac, or tap Pair a Mac below to scan your Mac’s QR code and sign in in one step.")
+            Text("Away from your Mac? Use a 4-digit email code.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -124,22 +126,22 @@ struct SettingsView: View {
                 .padding(.horizontal, DS.s1)
             GroupedListCard {
                 if model.hosts.isEmpty {
-                    Text("No Macs paired on this device yet.")
+                    Text("No Macs paired")
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, DS.s4)
-                        .padding(.vertical, DS.s3 + 2)
+                        .padding(.vertical, DS.s3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     InsetDivider(inset: DS.s4)
                 }
 
                 ForEach(Array(model.hosts.enumerated()), id: \.element.id) { index, host in
-                    if index > 0 { InsetDivider(inset: 58) }
+                    if index > 0 { InsetDivider(inset: 60) }
                     let active = host.id == model.activeHost?.id
                     let revoked = devices.contains { $0.id == host.id && $0.revokedAt != nil }
                     Button { model.select(host) } label: {
                         HStack(spacing: DS.s3) {
-                            iconTile("terminal", tone: active && !revoked ? .accent : .neutral)
+                            IconTile("terminal", size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
                             Text(host.hostID)
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(revoked ? Theme.muted : Theme.ink)
@@ -148,11 +150,7 @@ struct SettingsView: View {
                             if revoked {
                                 StatusPill(label: "Revoked", tone: .neutral, dot: true, compact: true)
                             } else if active {
-                                HStack(spacing: DS.s2) {
-                                    StatusPill(label: "Active", tone: .success, compact: true)
-                                    Glyph("check", size: DS.iconMD)
-                                        .foregroundStyle(Theme.accent)
-                                }
+                                StatusPill(label: "Active", tone: .success, compact: true)
                             }
                         }
                         .padding(.horizontal, DS.s4)
@@ -165,11 +163,11 @@ struct SettingsView: View {
                     .disabled(active || revoked)
                 }
 
-                if !model.hosts.isEmpty { InsetDivider(inset: 58) }
+                if !model.hosts.isEmpty { InsetDivider(inset: 60) }
 
                 Button { pairing = true } label: {
                     HStack(spacing: DS.s3) {
-                        iconTile("plus", tone: .accent)
+                        IconTile("plus", size: 32, tone: .accent, iconSize: DS.iconMD)
                         Text(model.hosts.isEmpty ? "Pair a Mac" : "Pair another Mac")
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.accent)
@@ -189,24 +187,26 @@ struct SettingsView: View {
 
     private var deviceList: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("Workspace devices", count: devices.isEmpty ? nil : devices.count, uppercase: true)
-                .padding(.horizontal, DS.s1)
+            SectionHeader("Workspace devices", count: devices.isEmpty ? nil : devices.count, uppercase: true) {
+                if revoking || loadID != nil {
+                    EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                        .accessibilityHidden(false)
+                        .accessibilityLabel(revoking ? "Revoking device" : "Loading devices")
+                }
+            }
+            .padding(.horizontal, DS.s1)
 
-            if revoking {
-                SurfaceCard(padding: DS.s4) {
-                    InlineLoader("Revoking device…")
-                }
-            } else if loadID != nil {
-                SurfaceCard(padding: DS.s4) {
-                    InlineLoader("Checking devices…")
-                }
-            } else if let issue {
+            if let issue, !revoking, loadID == nil {
                 Notice(text: issue, icon: "circle-alert", tone: .warning, actionTitle: "Try again") {
                     Task { await reload() }
                 }
-            } else if devices.isEmpty {
+            } else if !hasLoadedDevices && !revoking {
                 SurfaceCard(padding: DS.s4) {
-                    Text("No devices in this workspace yet.")
+                    InlineLoader("Checking devices…")
+                }
+            } else if devices.isEmpty && !revoking && loadID == nil {
+                SurfaceCard(padding: DS.s4) {
+                    Text("No devices yet")
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                 }
@@ -233,7 +233,7 @@ struct SettingsView: View {
                                     selected = device
                                     confirming = true
                                 } label: {
-                                    Text("Revoke access")
+                                    Text("Revoke")
                                         .font(Theme.meta)
                                         .foregroundStyle(Theme.danger)
                                         .padding(.horizontal, DS.s3)
@@ -266,13 +266,13 @@ struct SettingsView: View {
 
             GroupedListCard {
                 HStack(spacing: DS.s3) {
-                    iconTile("bell", tone: permissionBadge.tone)
+                    IconTile("bell", size: 32, tone: permissionBadge.tone, iconSize: DS.iconMD)
                     VStack(alignment: .leading, spacing: DS.s0_5) {
                         Text("Push alerts")
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.ink)
-                        if permission != permissionBadge.label {
-                            Text(permission)
+                        if let subtitle = pushAlertsSubtitle {
+                            Text(subtitle)
                                 .font(Theme.secondary)
                                 .foregroundStyle(Theme.muted)
                         }
@@ -300,17 +300,19 @@ struct SettingsView: View {
                         }
                     } label: {
                         HStack(spacing: DS.s2) {
-                            if requestingAlerts {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(Theme.accent)
-                            }
                             Text("Allow notifications")
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(Theme.accent)
                             Spacer(minLength: DS.s2)
-                            Glyph("chevron-right", size: DS.iconSM)
-                                .foregroundStyle(Theme.muted)
+                            Group {
+                                if requestingAlerts {
+                                    EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                                } else {
+                                    Glyph("chevron-right", size: DS.iconSM)
+                                        .foregroundStyle(Theme.muted)
+                                }
+                            }
+                            .frame(width: DS.iconMD, alignment: .trailing)
                         }
                         .padding(.horizontal, DS.s4)
                         .frame(minHeight: DS.minTap + 6)
@@ -318,6 +320,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                     .disabled(requestingAlerts)
+                    .accessibilityLabel(requestingAlerts ? "Requesting notification permission" : "Allow notifications")
                 } else if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                     Button { openURL(url) } label: {
                         HStack {
@@ -335,19 +338,7 @@ struct SettingsView: View {
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 }
 
-                if model.gateway?.workspaceID != nil, notifications.pushRegistered {
-                    InsetDivider(inset: DS.s4)
-                    HStack(spacing: DS.s2 + 2) {
-                        Glyph("circle-check", size: DS.iconMD)
-                            .foregroundStyle(Theme.success)
-                        Text("Push alerts active on this iPhone")
-                            .font(Theme.secondary.weight(.medium))
-                            .foregroundStyle(Theme.success)
-                    }
-                    .padding(.horizontal, DS.s4)
-                    .padding(.vertical, DS.s3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
+                if model.gateway?.workspaceID != nil, notifications.isPushActive {
                     InsetDivider(inset: DS.s4)
 
                     Button {
@@ -366,15 +357,16 @@ struct SettingsView: View {
                         }
                     } label: {
                         HStack(spacing: DS.s2) {
-                            if sendingTestAlert {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(Theme.accent)
-                            }
                             Text(sendingTestAlert ? "Sending test alert…" : "Send test alert")
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(sendingTestAlert ? Theme.muted : Theme.accent)
                             Spacer(minLength: DS.s2)
+                            Group {
+                                if sendingTestAlert {
+                                    EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                                }
+                            }
+                            .frame(width: DS.iconMD, alignment: .trailing)
                         }
                         .padding(.horizontal, DS.s4)
                         .frame(minHeight: DS.minTap + 4)
@@ -382,6 +374,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                     .disabled(sendingTestAlert)
+                    .accessibilityLabel(sendingTestAlert ? "Sending test alert" : "Send test alert")
                 } else if let note = notifications.pushStatusNote {
                     InsetDivider(inset: DS.s4)
                     Text(note)
@@ -392,7 +385,7 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if model.gateway?.workspaceID == nil {
                     InsetDivider(inset: DS.s4)
-                    Text("Sign in to register this iPhone for real-time push alerts.")
+                    Text("Sign in to get push alerts.")
                         .font(Theme.meta)
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, DS.s4)
@@ -405,7 +398,7 @@ struct SettingsView: View {
                 Notice(text: error, icon: "triangle-alert", tone: .danger)
             }
 
-            Text("Edith sends lock-screen alerts without commands or secrets. Unlock and open Edith to review the full request.")
+            Text("Alerts never include commands or secrets.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -418,14 +411,14 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("Appearance", uppercase: true)
                 .padding(.horizontal, DS.s1)
-            SurfaceCard(padding: DS.s3) {
-                Picker("Theme", selection: $appearance) {
-                    Text("System").tag("system")
-                    Text("Light").tag("light")
-                    Text("Dark").tag("dark")
-                }
-                .pickerStyle(.segmented)
-            }
+            EdithSegmented(
+                selection: $appearance,
+                options: [
+                    EdithSegmentedOption(value: "system", label: "System"),
+                    EdithSegmentedOption(value: "light", label: "Light"),
+                    EdithSegmentedOption(value: "dark", label: "Dark")
+                ]
+            )
         }
     }
 
@@ -444,7 +437,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(TactilePressStyle(pressedBackground: Theme.dangerTint, cornerRadius: DS.rPanel))
             }
-            Text("Signed in to \(workspaceName). Signing out keeps your paired Macs for this account.")
+            Text("Signed in to \(workspaceName). Paired Macs are kept.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -456,19 +449,17 @@ struct SettingsView: View {
 
     // MARK: - Helpers
 
-    private func iconTile(_ glyph: String, tone: StatusTone) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                .fill(tone == .neutral ? Theme.sunken : tone.background)
-                .frame(width: 32, height: 32)
-                .overlay {
-                    RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                        .strokeBorder(tone == .neutral ? Theme.line : tone.border, lineWidth: DS.hairline)
-                }
-            Glyph(glyph, size: DS.iconMD)
-                .foregroundStyle(tone.foreground)
+    private var pushAlertsSubtitle: String? {
+        if model.gateway?.workspaceID != nil, notifications.isPushActive {
+            return "Active on this iPhone"
         }
-        .accessibilityHidden(true)
+        if notifications.authorizationStatus == .notDetermined {
+            return "Get alerts for decisions and questions."
+        }
+        if notifications.authorizationStatus == .denied && notifications.pushRegistered {
+            return "Notifications are turned off in iOS Settings."
+        }
+        return nil
     }
 
     private var permissionBadge: (label: String, tone: StatusTone) {
@@ -479,17 +470,6 @@ struct SettingsView: View {
         case .provisional: ("Quiet", .warning)
         case .ephemeral: ("Temporary", .accent)
         @unknown default: ("Check", .neutral)
-        }
-    }
-
-    private var permission: String {
-        switch notifications.authorizationStatus {
-        case .authorized: "Allowed"
-        case .denied: "Turned off in Settings"
-        case .notDetermined: "Get alerts for decisions and questions."
-        case .provisional: "Delivered quietly"
-        case .ephemeral: "Temporarily allowed"
-        @unknown default: "Check notification settings"
         }
     }
 
@@ -504,6 +484,7 @@ struct SettingsView: View {
             let latest = try await gateway.devices()
             guard ticket == loadID, gateway === model.gateway, gateway.workspaceID == id else { return }
             devices = latest
+            hasLoadedDevices = true
         } catch {
             guard !Task.isCancelled, ticket == loadID, gateway === model.gateway, gateway.workspaceID == id else { return }
             issue = gatewayProblem(error)

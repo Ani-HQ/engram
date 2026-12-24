@@ -1,6 +1,9 @@
 /* Attention and Jobs compose shared focus rows, panels and evidence. Only their
    surface layout lives here; visual/state decisions stay in design-system.css. */
 .work-board, .work-board-list-side, .work-board-detail, .work-board-project { min-width: 0; }
+.work-board-coverage { display: flex; align-items: center; flex-wrap: wrap; gap: var(--ds-space-2); margin: 0 0 var(--ds-space-4); }
+.work-board-coverage:empty { display: none; }
+.work-board-coverage > .ds-disclosure-inline { margin: 0; }
 .work-board-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-6); align-items: start; }
 .work-board-layout[data-detail-open='true'] { grid-template-columns: minmax(260px, .9fr) minmax(0, 1.1fr); }
 .work-board-detail, .work-board-sections, .work-board-tab-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ds-space-6); min-width: 0; }
@@ -96,16 +99,16 @@
 
 /* Restore crisp surface boundaries inside Attention, Jobs, Workboard & Spheres (app-theme clears bare .ds-panel). */
 .work-board > .work-board-layout > .work-board-detail,
-.workboard-view :is(.workboard-composer, .work-board-detail, .ds-conflict-card) { padding: var(--ds-space-6); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: var(--ds-shadow-card-elevated); }
-.work-board .work-board-item { background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: var(--ds-shadow-hairline); transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong), box-shadow var(--ds-duration-fast) var(--ds-ease-out-strong); }
-.work-board .work-board-item[data-selected='true'] { background: var(--ds-accent-tint); border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); box-shadow: var(--ds-shadow-raised); }
-.workboard-view :is(.workboard-facet-card, .workboard-edit-form) { padding: var(--ds-space-4); background: var(--ds-surface-inset); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: var(--ds-shadow-hairline); }
-.workboard-view .work-board-item { padding: var(--ds-space-4); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: var(--ds-shadow-card-elevated); cursor: pointer; transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong), box-shadow var(--ds-duration-fast) var(--ds-ease-out-strong); }
-.workboard-view .work-board-item[data-selected='true'] { background: var(--ds-accent-tint); border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); box-shadow: var(--ds-shadow-raised); }
+.workboard-view :is(.workboard-composer, .work-board-detail, .ds-conflict-card) { padding: var(--ds-space-5); background: var(--ds-surface); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-card); box-shadow: none; }
+.work-board .work-board-item { padding: var(--ds-space-4); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: none; transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
+.work-board .work-board-item[data-selected='true'] { background: var(--ds-accent-tint); border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); box-shadow: none; }
+.workboard-view :is(.workboard-facet-card, .workboard-edit-form) { padding: var(--ds-space-4); background: var(--ds-surface-inset); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: none; }
+.workboard-view .work-board-item { padding: var(--ds-space-4); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-card); box-shadow: none; transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
+.workboard-view .work-board-item[data-selected='true'] { background: var(--ds-accent-tint); border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-hairline-strong)); box-shadow: none; }
 @media (hover: hover) and (pointer: fine) {
-  .work-board .work-board-item:hover { border-color: var(--ds-hover-border); box-shadow: var(--ds-shadow-raised); }
+  .work-board .work-board-item:hover { border-color: var(--ds-hover-border); background: var(--ds-hover-bg); }
   .work-board .work-board-item[data-selected='true']:hover { background: color-mix(in srgb, var(--ds-accent) 12%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 46%, var(--ds-hairline-strong)); }
-  .workboard-view .work-board-item:hover { background: var(--ds-surface-raised); border-color: var(--ds-hover-border); box-shadow: var(--ds-shadow-raised); }
+  .workboard-view .work-board-item:hover { background: var(--ds-hover-bg); border-color: var(--ds-hover-border); }
   .workboard-view .work-board-item[data-selected='true']:hover { background: color-mix(in srgb, var(--ds-accent) 12%, var(--ds-surface)); border-color: color-mix(in srgb, var(--ds-accent) 46%, var(--ds-hairline-strong)); }
   .work-board-native-option:not(.primary, .danger):hover:not([aria-disabled='true']) { background: transparent; border-color: var(--ds-hover-border); }
   .work-board-native-option:is(.primary, .danger):hover:not([aria-disabled='true']) { border-color: var(--ds-hover-border); }
@@ -138,8 +141,8 @@
 }
 @media (max-width: 600px) {
   .work-board > .work-board-layout > .work-board-detail,
-  .workboard-view :is(.workboard-composer, .work-board-detail, .ds-conflict-card) { padding: var(--ds-space-5); }
-  .work-board-detail-head { padding-bottom: var(--ds-space-5); }
+  .workboard-view :is(.workboard-composer, .work-board-detail, .ds-conflict-card) { padding: var(--ds-space-4); }
+  .work-board-detail-head { padding-bottom: var(--ds-space-4); }
   .workboard-form-grid { grid-template-columns: minmax(0, 1fr); }
   .spheres-policy-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
   .spheres-nl-form > button { width: 100%; justify-content: center; }
@@ -152,23 +155,23 @@
 .work-board-live-head .field-hint { margin: 0; font-size: var(--ds-text-xs); }
 .work-board-live-strip { display: flex; align-items: stretch; gap: var(--ds-space-2); overflow-x: auto; scroll-snap-type: x proximity; padding: 2px 4px 4px 2px; scrollbar-width: none; }
 .work-board-live-strip::-webkit-scrollbar { display: none; }
-.work-board-live-chip { display: inline-flex; align-items: center; gap: var(--ds-space-2); flex: 0 0 auto; min-height: 46px; padding: 6px 12px 6px 8px; color: var(--ds-ink); background: var(--ds-surface); border: 1px solid var(--ds-hairline); border-radius: var(--ds-radius-window); box-shadow: var(--ds-shadow-card-elevated); font: inherit; text-align: left; cursor: pointer; scroll-snap-align: start; transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong), box-shadow var(--ds-duration-fast) var(--ds-ease-out-strong), transform 120ms var(--ds-ease-out-strong); }
+.work-board-live-chip { display: inline-flex; align-items: center; gap: var(--ds-space-2); flex: 0 0 auto; min-height: 44px; padding: 6px 12px 6px 8px; color: var(--ds-ink); background: var(--ds-surface); border: 1px solid var(--ds-hairline-strong); border-radius: var(--ds-radius-panel); box-shadow: none; font: inherit; text-align: left; cursor: pointer; scroll-snap-align: start; transition: border-color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong), transform var(--ds-duration-fast) var(--ds-ease-out); }
 @media (hover: hover) and (pointer: fine) {
-  .work-board-live-chip:hover { border-color: color-mix(in srgb, var(--ds-accent) 42%, var(--ds-hairline-strong)); background: var(--ds-accent-tint); box-shadow: var(--ds-shadow-raised); }
+  .work-board-live-chip:hover { border-color: color-mix(in srgb, var(--ds-accent) 42%, var(--ds-hairline-strong)); background: var(--ds-accent-tint); }
 }
-.work-board-live-chip:active { transform: scale(0.97); }
+.work-board-live-chip:active:not(:focus-visible) { transform: scale(0.985); }
 .work-board-live-meta { display: grid; line-height: 1.25; }
 .work-board-live-meta strong { font-size: var(--ds-text-xs); font-weight: 600; color: var(--ds-ink); white-space: nowrap; }
 .work-board-live-meta small { font-size: 11px; color: var(--ds-muted); white-space: nowrap; }
 .work-board-live-mic { display: inline-grid; place-items: center; width: 26px; height: 26px; margin-left: 4px; border-radius: 999px; color: var(--ds-accent); background: var(--ds-accent-tint); flex-shrink: 0; }
 .work-board-filters-toggle { display: none; }
-.work-board-item { cursor: pointer; }
+.work-board-item:is([data-request-id], [data-job-id], [data-canvas-id]) { cursor: pointer; }
 @media (max-width: 600px) {
   .work-board-filters-toggle { display: inline-flex; }
   .work-board-list-side[data-filters-open='false'] > .work-board-filters { display: none; }
   .work-board-toolbar { flex-wrap: wrap; gap: var(--ds-space-2); }
   .work-board-live-strip { flex-wrap: wrap; overflow-x: visible; }
-  .work-board-live-chip { min-height: 52px; padding-inline: 10px 12px; }
+  .work-board-live-chip { min-height: 44px; padding-inline: 10px 12px; }
   /* Clean elevated action card in scroll flow on mobile (never occludes prompt/options above it) */
   .work-board-detail .ds-action-bar:has(> .work-board-steer),
   .work-board-detail .ds-action-bar.work-board-decision {
@@ -176,9 +179,9 @@
     padding: var(--ds-space-4);
     background: var(--ds-surface-inset);
     border: 1px solid var(--ds-hairline-strong);
-    border-radius: var(--ds-radius-window);
-    box-shadow: var(--ds-shadow-raised);
+    border-radius: var(--ds-radius-panel);
+    box-shadow: none;
   }
-  .work-board-detail .ds-action-bar-actions > button { min-height: 48px; font-weight: 600; }
-  .work-board-question-options > button { min-height: 42px; }
+  .work-board-detail .ds-action-bar-actions > button { min-height: 44px; font-weight: 600; }
+  .work-board-question-options > button { min-height: 44px; }
 }

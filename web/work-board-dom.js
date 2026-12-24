@@ -6,7 +6,7 @@ import { workTime, workAgo, workDeadline, workFreshness } from './work-board-mod
 
 export const workButton = (text, onclick, attrs = {}) => h('button', { type: 'button', onclick, ...attrs }, text);
 export const workNotice = (text, { tone = 'neutral', action = null } = {}) => h('div', { class: 'ds-notice work-board-notice', 'data-tone': tone, role: tone === 'danger' ? 'alert' : 'status' }, h('span', {}, text), action);
-export const workEmpty = (title, description, action = null, glyph = 'inbox') => emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, className: 'work-board-empty' });
+export const workEmpty = (title, description, action = null, glyph = 'inbox') => emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, variant: 'dashed', className: 'work-board-empty' });
 export const workSection = (title, ...content) => h('section', { class: 'work-board-section ds-heading-group' }, h('h3', {}, title), ...content);
 export const productName = item => agentVisual(item?.agent || item?.product || 'Agent', { harness: item?.product }).label;
 export function workIdentity(item, { compact = false, presence = '', liveLabel = '' } = {}) {
@@ -63,7 +63,7 @@ export function preserveWorkFocus(root, update) {
 }
 
 /** Reconcile keyed cards in place. Unchanged rows retain their DOM and focus. */
-export function keyedWorkRows(container, rows, render, cache) {
+export function keyedWorkRows(container, rows, render, cache, selectedState = null) {
   const wanted = new Set(rows.map(item => item.id));
   for (const [id, entry] of cache) if (!wanted.has(id)) { entry.node.remove(); cache.delete(id); }
   for (const item of rows) {
@@ -72,8 +72,13 @@ export function keyedWorkRows(container, rows, render, cache) {
     else if (previous.signature !== signature) {
       // A focused row stays still until its next explicit interaction. Its detail
       // always reloads from the server before offering a native decision.
-      if (previous.node.contains(document.activeElement)) continue;
+      if (previous.node.contains(document.activeElement)) {
+        if (typeof selectedState === 'function') previous.node.setAttribute?.('data-selected', selectedState(item));
+        continue;
+      }
       const node = render(item); previous.node.replaceWith(node); cache.set(item.id, { node, signature });
+    } else if (typeof selectedState === 'function') {
+      previous.node.setAttribute?.('data-selected', selectedState(item));
     }
   }
 }

@@ -16,6 +16,8 @@ struct TerminalHistory {
     private(set) var exhausted = false
     /// Changes whenever the visible content changes, for cheap UI diffing.
     private(set) var version: UInt64 = 0
+    /// Increments only when a `ScrollbackPage` response is merged, never on live output.
+    private(set) var scrollbackResponseCount: UInt64 = 0
 
     var isEmpty: Bool { count == 0 }
     var oldestSeq: UInt64? { count == 0 ? nil : self[0].seq }
@@ -86,6 +88,7 @@ struct TerminalHistory {
 
     /// Merges a page of older lines returned for `RequestScrollback`.
     mutating func merge(_ page: TerminalScrollbackPage) {
+        scrollbackResponseCount &+= 1
         guard !page.lines.isEmpty else {
             exhausted = !page.hasMore
             hasMoreOlder = page.hasMore

@@ -2,7 +2,7 @@ import { h } from "./profile.js";
 import { agentVisual, toolVisual, visualIcon } from "./tooling.js";
 import { icon } from "./icons.js";
 import { identityMark, slidingIndicator, staggerIn } from "./design-system.js";
-import { activityPresentation, actionPresentation, resourcePresentation, chronologicalActions, contributorName } from "./activity-presentation.js";
+import { activityPresentation, actionPresentation, resourcePresentation, chronologicalActions, contributorName, evidenceLabel } from "./activity-presentation.js";
 
 const plural = (count, word) => `${count} ${count === 1 ? word : word === "approach" ? "approaches" : `${word}s`}`;
 const button = (children, action, attrs = {}) => h("button", { type: "button", onclick: action, ...attrs }, children);
@@ -56,7 +56,7 @@ function toolChip(tool, onFilter, active = false, extraClass = "") {
     { class: `activity-tool-chip ${extraClass}`, title: tool, "aria-label": `Filter by ${tool}`, "aria-pressed": String(active), "data-focus-key": `tool:${tool}` });
 }
 export function activityFilters(stats, selected, onChange) {
-  const group = h("div", { class: "activity-switcher", role: "group", "aria-label": "Activity status" },
+  const group = h("div", { class: "activity-switcher ds-segmented", role: "group", "aria-label": "Activity status" },
     [["", "All statuses", stats.total], ["running", "In progress", stats.running], ["completed", "Completed", stats.completed], ["failed", "Needs attention", stats.failed]].map(([value, label, count]) =>
       button([label, h("span", { class: "filter-count" }, count ?? "—")], () => onChange(value), { class: "activity-filter-tab", "aria-pressed": String(selected === value), "data-activity-status": value })));
   slidingIndicator(group, { key: "activity-status" });
@@ -117,7 +117,7 @@ export function activityCard(activity, { onOpen, onFilter, onResource, filters =
         presentation.primaryResource && (!memory || !presentation.memoryContext?.query) && resourceControl(presentation.primaryResource, activity, onResource, { concise: presentation.title.includes(`“${presentation.primaryResource.label}”`) }),
         tools.length > 0 && h("div", { class: "activity-tools", "aria-label": "Tools used" }, tools.slice(0, memory ? 1 : 2).map(tool => toolChip(tool, onFilter || (() => {}), filters.tool === tool)), tools.length > (memory ? 1 : 2) && h("span", { class: "activity-tool-overflow" }, `+${tools.length - (memory ? 1 : 2)}`)),
         activity.actionCount > 1 && h("span", { class: "activity-step-count" }, plural(activity.actionCount, "step")),
-        h("span", { class: "activity-evidence", "data-evidence": activity.evidence || "reported", title: presentation.evidence }, icon(activity.evidence === "observed" ? "eye" : activity.evidence === "mixed" ? "layers" : "message-square", { size: 12 }), activity.evidence === "observed" ? "Observed" : activity.evidence === "mixed" ? "Mixed evidence" : "Reported"))),
+        h("span", { class: "activity-evidence", "data-evidence": activity.evidence || "unverified", title: presentation.evidence }, icon(activity.evidence === "observed" ? "eye" : activity.evidence === "mixed" ? "layers" : activity.evidence === "reported" ? "message-square" : "info", { size: 12 }), evidenceLabel(activity.evidence)))),
     h("div", { class: "activity-row-aside" }, activityStatus(activity, { compact: true }), h("time", { datetime: activity.updatedAt, title: exactTime(activity.updatedAt), "data-relative-time": activity.updatedAt }, relativeTime(activity.updatedAt))));
 }
 export function activityFeed(activities, options = {}) {
@@ -143,7 +143,7 @@ export function activityFeed(activities, options = {}) {
   return feed;
 }
 function receipt(action, key) {
-  const rows = [["Agent", action.agent], ["Tool", action.tool], ["Evidence", action.evidence === "observed" ? "Observed by Edith" : "Agent-reported"],
+  const rows = [["Agent", action.agent], ["Tool", action.tool], ["Evidence", evidenceLabel(action.evidence)],
     ["Status", action.status], ["Resource", action.resource], ["Run", action.runId], ["Action key", action.actionKey], ["Report ID", action.id],
     ["Started", exactTime(action.startedAt || action.occurredAt)], ["Received", exactTime(action.recordedAt)]];
   return h("details", { class: "work-log-details", "data-disclosure-key": `receipt:${key}` },
@@ -175,7 +175,7 @@ export function activityLog(activity, { onResource } = {}) {
   return h("section", { class: "activity-work-log", "aria-label": "Chronological steps" },
     h("div", { class: "activity-log-heading" }, h("h3", {}, "Steps"), h("span", {}, "Oldest first")),
     h("ol", { class: "work-log-list" }, actions.map(action => actionEntry(action, activity, onResource))),
-    actions.length > 1 && h("p", { class: "work-log-note" }, "Each step shows its latest recorded state. Updates to the same action stay together."));
+    actions.length > 1 && h("p", { class: "work-log-note" }, "Latest recorded state per action."));
 }
 export function activityDetail(activity, { onResource, expandSteps = false } = {}) {
   const presentation = activityPresentation(activity);
@@ -186,14 +186,14 @@ export function activityDetail(activity, { onResource, expandSteps = false } = {
     compact && !lead && presentation.memoryContext && reportLead({ label: "Operation", text: presentation.memoryContext.explanation }, "activity-detail-report"),
     presentation.memoryContext?.query && h("p", { class: "activity-last-step" }, h("span", {}, "Query"), h("q", {}, presentation.memoryContext.query)),
     activity.status !== "completed" && presentation.outcome && presentation.currentStep && presentation.outcome !== presentation.currentStep
-      && h("p", { class: "activity-last-step" }, h("span", {}, lead?.text === presentation.currentStep ? "Reported outcome" : "Last reported step"), lead?.text === presentation.currentStep ? presentation.outcome : presentation.currentStep),
+      && h("p", { class: "activity-last-step" }, h("span", {}, lead?.text === presentation.currentStep ? "Agent-reported outcome" : "Last Agent-reported step"), lead?.text === presentation.currentStep ? presentation.outcome : presentation.currentStep),
     presentation.resources.length > 0 && h("section", { class: "activity-detail-resources", "aria-label": "Resources" },
       presentation.resources.map(resource => resourceControl(resource, activity, onResource, { primary: resource === presentation.primaryResource }))),
     presentation.approaches.length > 0 && h("section", { class: "activity-detail-section" },
-      h("div", { class: "activity-section-heading" }, h("h3", {}, "Method"), h("span", {}, presentation.approaches.every(approach => approach.evidence === "observed") ? "Recorded" : "Agent-reported")),
+      h("div", { class: "activity-section-heading" }, h("h3", {}, "Method")),
       h("div", { class: "activity-approaches" }, presentation.approaches.map(approach => {
         const agent = (activity.agents || []).find(agent => agent.name === approach.agent) || { name: approach.agent };
-        return h("div", { class: "approach-card" }, h("div", { class: "approach-author", title: approach.agent }, agentAvatar(approach.agent, agent), h("span", {}, contributorName(agent))), h("p", {}, approach.text));
+        return h("div", { class: "approach-card" }, h("div", { class: "approach-author", title: approach.agent }, agentAvatar(approach.agent, agent), h("span", {}, contributorName(agent)), h("span", { class: "field-hint" }, evidenceLabel(approach.evidence || "reported"))), h("p", {}, approach.text));
       }))),
     compact && presentation.actions[0] ? h("div", { class: "activity-compact-receipt", "data-action-id": presentation.actions[0].id, "data-log-key": JSON.stringify([presentation.actions[0].agent, presentation.actions[0].actionKey || presentation.actions[0].id]) },
       receipt(presentation.actions[0], JSON.stringify([presentation.actions[0].agent, presentation.actions[0].actionKey || presentation.actions[0].id])))
@@ -201,7 +201,13 @@ export function activityDetail(activity, { onResource, expandSteps = false } = {
         h("summary", { "data-focus-key": `steps:${activity.id}` }, icon("workflow", { size: 14 }), h("span", {}, plural(presentation.actions.length, "step")), h("span", { class: "activity-steps-caption" }, "Oldest first"), icon("chevron-down", { size: 14, class: "disclosure-chevron" })),
         activityLog(activity, { onResource })),
     h("div", { class: "activity-source-note" }, icon(activity.evidence === "observed" ? "shield-check" : "info", { size: 14 }), h("p", {},
-      presentation.evidence, ". ", activity.evidence === "observed" ? "Edith recorded this operation on its own service." : "External actions, outcomes and methods come from agent reports.")));
+      activity.evidence === "observed"
+        ? "Observed by Edith · Service operation."
+        : activity.evidence === "mixed"
+          ? "Observed by Edith · Service operation · Agent-reported · External work."
+          : activity.evidence === "reported"
+            ? "Agent-reported · External work."
+            : "Unverified · Evidence source unavailable.")));
 }
 // Compatibility for callers while the drawer moves to a single content view.
 export const activityOverview = activityDetail;
@@ -212,7 +218,7 @@ export function activityDetailHeader(activity, { onFilter } = {}) {
     h("div", { class: "activity-detail-heading" }, h("h2", { id: "detail-title" }, presentation.title), contributorChips(activity, onFilter, {}, Number.MAX_SAFE_INTEGER)),
     h("div", { class: "activity-detail-meta" }, h("span", {}, icon("clock", { size: 13 }), "Updated ", h("time", { datetime: activity.updatedAt, "data-relative-time": activity.updatedAt, "data-lowercase": "true" }, relativeTime(activity.updatedAt).toLowerCase())),
       activity.actionCount > 1 && h("span", {}, plural(activity.actionCount, "step"))),
-    activity.status === "running" && !activity.workingActions && activity.staleActions > 0 && h("p", { class: "activity-stale-note" }, icon("clock", { size: 13 }), "A running report has not been updated in 15 minutes. Its current state is unknown."));
+    activity.status === "running" && !activity.workingActions && activity.staleActions > 0 && h("p", { class: "activity-stale-note" }, icon("clock", { size: 13 }), "No update for 15 minutes · Current state unknown."));
 }
 export function refreshActivityTimes(scope = document) {
   for (const node of scope.querySelectorAll("[data-relative-time]")) {
@@ -221,7 +227,7 @@ export function refreshActivityTimes(scope = document) {
   }
 }
 export function activitySkeleton() {
-  return h("div", { class: "ds-panel-list activity-skeleton", role: "status", "aria-label": "Loading activity" },
+  return h("div", { class: "ds-panel-list activity-skeleton", role: "status", "aria-label": "Loading activity", "aria-busy": "true" },
     h("div", { class: "ds-panel-head", "aria-hidden": "true" }, h("span", {}, "Loading activity…")),
-    [0, 1, 2, 3, 4].map(index => h("div", { class: "ds-skeleton-row", "aria-hidden": "true", "data-row": index }, h("span"), h("span"), h("span"), h("span"))));
+    [0, 1, 2, 3, 4].map(index => h("div", { class: "ds-skeleton-row", "data-variant": "activity", "aria-hidden": "true", "data-row": index }, h("span"), h("span"), h("span"), h("span"))));
 }

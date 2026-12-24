@@ -18,12 +18,16 @@ struct SpawnSessionSheet: View {
     @State private var customPath = ""
     @State private var prompt = ""
     @State private var catalogTimedOut = false
+    @State private var catalogError: String?
+    @State private var catalogAttemptID = UUID()
+    @State private var confirmDismiss = false
 
     var body: some View {
         NavigationStack {
             SpawnSessionForm(
                 catalog: relay.hostCatalog,
                 catalogTimedOut: catalogTimedOut,
+                catalogError: catalogError,
                 allowed: relay.canSpawn,
                 canTypePrompt: relay.caps.contains(.ptyWrite),
                 phase: spawner.phase,
@@ -40,19 +44,61 @@ struct SpawnSessionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .foregroundStyle(Theme.ink)
+                    Button(spawner.isBusy || spawner.hasCurrentPendingPrompt ? "Close" : "Cancel") {
+                        if spawner.isBusy || spawner.hasCurrentPendingPrompt {
+                            confirmDismiss = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .foregroundStyle(Theme.ink)
                 }
             }
+            .confirmationDialog(
+                "Session setup is still pending",
+                isPresented: $confirmDismiss,
+                titleVisibility: .visible
+            ) {
+                Button("Keep running in background") { dismiss() }
+                if spawner.hasCurrentPendingPrompt {
+                    Button("Cancel first instruction & close", role: .destructive) {
+                        spawner.cancelCurrentPendingPrompt()
+                        dismiss()
+                    }
+                }
+                Button("Stay here", role: .cancel) {}
+            } message: {
+                Text("Closing this sheet does not stop a session that has already started.")
+            }
         }
+        .interactiveDismissDisabled(spawner.isBusy || spawner.hasCurrentPendingPrompt)
         .onAppear {
             spawner.reset()
             if relay.hostCatalog == nil { refreshCatalog() }
         }
-        .task(id: relay.hostCatalog == nil) {
-            guard relay.hostCatalog == nil else { catalogTimedOut = false; return }
-            try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled { catalogTimedOut = relay.hostCatalog == nil }
+        .task(id: catalogAttemptID) {
+            guard relay.hostCatalog == nil else {
+                catalogTimedOut = false
+                catalogError = nil
+                return
+            }
+            let currentAttempt = catalogAttemptID
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            if !Task.isCancelled, catalogAttemptID == currentAttempt, relay.hostCatalog == nil {
+                catalogTimedOut = true
+            }
+        }
+        .onChange(of: relay.hostCatalog) { previous, next in
+            if next != nil {
+                catalogTimedOut = false
+                catalogError = nil
+            } else if previous != nil {
+                // Losing an existing catalog must restart the attempt timer so
+                // the sheet never stalls on a permanent loader.
+                catalogTimedOut = false
+                catalogError = nil
+                catalogAttemptID = UUID()
+            }
         }
         .onChange(of: spawner.phase) { _, phase in
             if case .started = phase { dismiss() }
@@ -61,7 +107,17 @@ struct SpawnSessionSheet: View {
 
     private func refreshCatalog() {
         catalogTimedOut = false
-        Task { await relay.refreshHostCatalog() }
+        catalogError = nil
+        let attempt = UUID()
+        catalogAttemptID = attempt
+        Task {
+            do {
+                try await relay.refreshHostCatalog()
+            } catch {
+                guard catalogAttemptID == attempt else { return }
+                catalogError = "Couldn’t reach your Mac to load agents."
+            }
+        }
     }
 
     private func start() {
@@ -77,6 +133,7 @@ struct SpawnSessionSheet: View {
 struct SpawnSessionForm: View {
     let catalog: HostCatalog?
     let catalogTimedOut: Bool
+    var catalogError: String? = nil
     let allowed: Bool
     let canTypePrompt: Bool
     let phase: SpawnSessionCoordinator.Phase
@@ -91,6 +148,8 @@ struct SpawnSessionForm: View {
 
     @FocusState private var pathFocused: Bool
     @FocusState private var promptFocused: Bool
+    @State private var showAllRepos = false
+    @State private var didApplyInitialDefaults = false
 
     static func resolve(_ choice: SpawnDirectoryChoice?, customPath: String,
                         catalog: HostCatalog) -> (path: String, repoID: String?)? {
@@ -120,28 +179,63 @@ struct SpawnSessionForm: View {
         return Self.resolve(directory, customPath: customPath, catalog: catalog) != nil
     }
 
+    private var loadingCTATitle: String {
+        if case .waitingForSession = phase { return "Opening session…" }
+        return "Starting session…"
+    }
+
+    private var hasBottomStatus: Bool {
+        switch phase {
+        case .failed, .timedOut: true
+        default: false
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s6) {
+                if !allowed {
+                    Notice(text: SpawnFailure.notPermitted.message, icon: "lock", tone: .warning)
+                }
                 if let catalog {
-                    if !allowed {
-                        Notice(text: SpawnFailure.notPermitted.message, icon: "lock", tone: .warning)
+                    if let catalogError {
+                        Notice(
+                            text: catalogError,
+                            icon: "circle-alert",
+                            tone: .danger,
+                            actionTitle: "Refresh",
+                            action: onRefresh
+                        )
                     }
                     agents(catalog)
                     directories(catalog)
                     firstInstruction
-                    status
+                } else if let catalogError {
+                    EmptyStateCard(
+                        glyph: "circle-alert",
+                        title: "Couldn’t load agent list",
+                        message: catalogError,
+                        actionTitle: "Refresh",
+                        action: onRefresh
+                    )
                 } else if catalogTimedOut {
                     EmptyStateCard(
                         glyph: "circle-alert",
                         title: "No agent list from your Mac",
-                        message: "Your Mac didn’t send its installed agents. Update Edith on your Mac, then refresh.",
+                        message: "Update Edith on your Mac, then refresh.",
                         actionTitle: "Refresh",
                         action: onRefresh
                     )
                 } else {
-                    InlineLoader("Checking installed agents…")
-                        .padding(.top, DS.s2)
+                    VStack(spacing: DS.s3) {
+                        EdithPixelLoader(variant: .orbit, size: .lg, tint: Theme.accent)
+                        Text("Checking installed agents…")
+                            .font(Theme.secondary)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, DS.s10)
+                    .accessibilityElement(children: .combine)
                 }
             }
             .disabled(busy)
@@ -153,22 +247,26 @@ struct SpawnSessionForm: View {
         .foregroundStyle(Theme.ink)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if catalog != nil {
+            if catalog != nil || hasBottomStatus {
                 VStack(spacing: 0) {
                     InsetDivider(color: Theme.line)
-                    Button(action: onStart) {
-                        HStack(spacing: DS.s2) {
-                            if busy {
-                                ProgressView().controlSize(.small).tint(Theme.muted)
-                                Text("Starting session…")
-                            } else {
-                                Glyph("plus", size: DS.iconMD)
-                                Text("Start session")
+                    VStack(spacing: DS.s3) {
+                        if hasBottomStatus {
+                            status
+                        }
+                        if catalog != nil {
+                            Button(action: onStart) {
+                                LoadingLabel(
+                                    title: "Start session",
+                                    loadingTitle: loadingCTATitle,
+                                    glyph: "plus",
+                                    isLoading: busy
+                                )
                             }
+                            .buttonStyle(PrimaryAction(isLoading: busy))
+                            .disabled(!canStart)
                         }
                     }
-                    .buttonStyle(PrimaryAction())
-                    .disabled(!canStart)
                     .padding(.horizontal, DS.s5)
                     .padding(.vertical, DS.s3)
                     .edithContentWidth()
@@ -176,17 +274,32 @@ struct SpawnSessionForm: View {
                 .background(.regularMaterial)
             }
         }
-        .onAppear(perform: applyDefaults)
-        .onChange(of: catalog) { applyDefaults() }
+        .onAppear(perform: reconcileSelection)
+        .onChange(of: catalog) { reconcileSelection() }
     }
 
-    private func applyDefaults() {
+    private func reconcileSelection() {
         guard let catalog else { return }
-        if agentID == nil || !catalog.installedAgents.contains(where: { $0.id == agentID }) {
-            agentID = catalog.installedAgents.first?.id
+        if !didApplyInitialDefaults {
+            didApplyInitialDefaults = true
+            if agentID == nil || !catalog.installedAgents.contains(where: { $0.id == agentID }) {
+                agentID = catalog.installedAgents.first?.id
+            }
+            if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) {
+                directory = nil
+            }
+            if directory == nil {
+                directory = catalog.repos.first.map { .repo($0.id) } ?? .custom
+            }
+            return
         }
-        if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) { directory = nil }
-        if directory == nil { directory = catalog.repos.first.map { .repo($0.id) } ?? .custom }
+        // On subsequent refreshes, invalidate disappearing selections without auto-switching.
+        if let currentAgent = agentID, !catalog.installedAgents.contains(where: { $0.id == currentAgent }) {
+            agentID = nil
+        }
+        if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) {
+            directory = nil
+        }
     }
 
     // MARK: Sections
@@ -199,7 +312,7 @@ struct SpawnSessionForm: View {
                 EmptyStateCard(
                     glyph: "terminal",
                     title: "No supported agents found",
-                    message: "Install Claude Code, Codex, Gemini CLI, Antigravity, opencode or aider on your Mac, then refresh.",
+                    message: "Install a supported agent on your Mac, then refresh.",
                     actionTitle: "Refresh",
                     action: onRefresh
                 )
@@ -207,7 +320,11 @@ struct SpawnSessionForm: View {
                 GroupedListCard {
                     ForEach(Array(catalog.installedAgents.enumerated()), id: \.element.id) { index, agent in
                         if index > 0 { InsetDivider(inset: DS.s4 + DS.markLG + DS.s3) }
-                        selectableRow(selected: agentID == agent.id, label: agent.label) {
+                        selectableRow(
+                            selected: agentID == agent.id,
+                            label: agent.label,
+                            value: agent.wrapped ? "Auto-wrapped" : nil
+                        ) {
                             agentID = agent.id
                         } content: {
                             BrandMark(name: agent.id, size: DS.markLG)
@@ -216,7 +333,7 @@ struct SpawnSessionForm: View {
                                     .font(Theme.rowTitle)
                                     .foregroundStyle(Theme.ink)
                                 if agent.wrapped {
-                                    Text("Auto-wrapped on your Mac")
+                                    Text("Auto-wrapped")
                                         .font(Theme.meta)
                                         .foregroundStyle(Theme.muted)
                                 }
@@ -230,12 +347,18 @@ struct SpawnSessionForm: View {
 
     @ViewBuilder
     private func directories(_ catalog: HostCatalog) -> some View {
+        let visibleRepos = showAllRepos ? catalog.repos : Array(catalog.repos.prefix(5))
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("Directory", uppercase: true)
             GroupedListCard {
-                ForEach(Array(catalog.repos.enumerated()), id: \.element.id) { index, repo in
+                ForEach(Array(visibleRepos.enumerated()), id: \.element.id) { index, repo in
                     if index > 0 { InsetDivider(inset: DS.s4) }
-                    selectableRow(selected: directory == .repo(repo.id), label: repo.name) {
+                    let displayPath = abbreviate(repo.path, home: catalog.inferredHome)
+                    selectableRow(
+                        selected: directory == .repo(repo.id),
+                        label: repo.name,
+                        value: displayPath
+                    ) {
                         directory = .repo(repo.id)
                     } content: {
                         VStack(alignment: .leading, spacing: DS.s0_5) {
@@ -243,13 +366,30 @@ struct SpawnSessionForm: View {
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(Theme.ink)
                                 .lineLimit(1)
-                            Text(abbreviate(repo.path, home: catalog.inferredHome))
+                            Text(displayPath)
                                 .font(Theme.monoSmall)
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
                                 .truncationMode(.head)
                         }
                     }
+                }
+                if !showAllRepos && catalog.repos.count > 5 {
+                    InsetDivider(inset: DS.s4)
+                    Button { showAllRepos = true } label: {
+                        HStack(spacing: DS.s2) {
+                            Text("Show all \(catalog.repos.count)")
+                                .font(Theme.secondary.weight(.semibold))
+                                .foregroundStyle(Theme.accent)
+                            Spacer(minLength: DS.s2)
+                            Glyph("chevron-down", size: DS.iconSM)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .padding(.horizontal, DS.s4)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 }
                 if !catalog.repos.isEmpty { InsetDivider(inset: DS.s4) }
                 selectableRow(selected: directory == .custom, label: "Custom path") {
@@ -277,18 +417,20 @@ struct SpawnSessionForm: View {
             if case .failure(let issue) = validation, issue != .empty { return issue }
             return nil
         }()
-        return VStack(alignment: .leading, spacing: DS.s1) {
-            RecessedTextInput(
-                placeholder: catalog.inferredHome.map { "\($0)/repos/project" } ?? "/Users/you/repos/project",
-                text: $customPath, focused: $pathFocused, lineLimit: 1...3, monospaced: true,
-                invalid: issue != nil
-            )
-            .accessibilityLabel("Custom path")
-            Text(issue?.message ?? "Git repository path under your home folder")
-                .font(Theme.meta)
-                .foregroundStyle(issue == nil ? Theme.muted : Theme.danger)
-                .padding(.horizontal, DS.s1)
-                .fixedSize(horizontal: false, vertical: true)
+        return SurfaceCard(padding: DS.s3) {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                RecessedTextInput(
+                    placeholder: catalog.inferredHome.map { "\($0)/repos/project" } ?? "/Users/you/repos/project",
+                    text: $customPath, focused: $pathFocused, lineLimit: 1...3, monospaced: true,
+                    invalid: issue != nil
+                )
+                .accessibilityLabel("Custom path")
+                Text(issue?.message ?? "A Git repository in your home folder")
+                    .font(Theme.meta)
+                    .foregroundStyle(issue == nil ? Theme.muted : Theme.danger)
+                    .padding(.horizontal, DS.s1)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -297,17 +439,21 @@ struct SpawnSessionForm: View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("First instruction", uppercase: true)
             if canTypePrompt {
-                RecessedTextInput(placeholder: "Optional first instruction…", text: $prompt, focused: $promptFocused)
-                Text("Typed into the terminal once the session starts.")
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, DS.s1)
+                SurfaceCard(padding: DS.s3) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        RecessedTextInput(placeholder: "Optional first instruction…", text: $prompt, focused: $promptFocused)
+                        Text("Typed once the session starts.")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, DS.s1)
+                    }
+                }
             } else {
                 HStack(alignment: .top, spacing: DS.s2) {
                     Glyph("lock", size: DS.iconSM)
                         .foregroundStyle(Theme.muted)
                         .padding(.top, 2)
-                    Text("Enable Terminal keyboard for this iPhone on your Mac to send a first instruction automatically.")
+                    Text("Enable Terminal keyboard on your Mac to use this.")
                         .font(Theme.meta)
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -324,11 +470,9 @@ struct SpawnSessionForm: View {
             Notice(text: failure.message, icon: "circle-alert", tone: .danger, actionTitle: "Dismiss", action: onReset)
         case .timedOut:
             Notice(
-                text: "Your Mac hasn’t confirmed the new session yet. Check the Sessions list before starting another.",
+                text: "Not confirmed yet. Check Sessions before starting another.",
                 icon: "triangle-alert", tone: .warning, actionTitle: "Check status", action: onCheckStatus
             )
-        case .waitingForSession:
-            InlineLoader("Opening the new session…")
         default:
             EmptyView()
         }
@@ -337,16 +481,16 @@ struct SpawnSessionForm: View {
     // MARK: Pieces
 
     private func selectableRow<Content: View>(
-        selected: Bool, label: String, action: @escaping () -> Void, @ViewBuilder content: () -> Content
+        selected: Bool, label: String, value: String? = nil, action: @escaping () -> Void, @ViewBuilder content: () -> Content
     ) -> some View {
         Button(action: action) {
             HStack(spacing: DS.s3) {
                 content()
                 Spacer(minLength: DS.s2)
-                if selected {
-                    Glyph("check", size: DS.iconMD)
-                        .foregroundStyle(Theme.accent)
-                }
+                Glyph("check", size: DS.iconMD)
+                    .foregroundStyle(Theme.accent)
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: DS.iconMD, alignment: .center)
             }
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)
@@ -356,6 +500,7 @@ struct SpawnSessionForm: View {
         }
         .buttonStyle(TactilePressStyle(cornerRadius: 0))
         .accessibilityLabel(label)
+        .accessibilityValue(value ?? "")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

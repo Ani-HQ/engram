@@ -40,7 +40,7 @@ import { spheresView } from "./spheres-view.js";
 import { agentUsageView } from "./agent-usage-view.js";
 import { remoteControlView } from "./remote-control-view.js";
 import { createRemoteControlClient, clearStoredSigningKey } from "./remote-control-client.js";
-import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, statusPill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle, attachGlideHighlight } from "./design-system.js";
+import { loadingState, observeLoadingMotion, observeSelects, emptyState, identityMark, markStack, pill, statusPill, commandPalette, showToast, routeProgress, banner, slidingIndicator, themeToggle, attachGlideHighlight, pixelLoader, evidenceList } from "./design-system.js";
 import { statusLabel } from "./status-label.js";
 import { createJevSettingsPanel } from "./jev-settings.js";
 import { deviceView } from "./device-view.js";
@@ -108,10 +108,12 @@ let currentActivity, activityRequest = 0, activityRefreshTimer;
 let inputMode = "pointer";
 let navigationOpen = false;
 let deferredInstallPrompt = null;
+let appInstalled = false;
 const installListeners = new Set();
 const notifyInstallChange = () => { for (const fn of installListeners) { try { fn(); } catch {} } };
 const pwaInstallAdapter = {
   canInstall: () => Boolean(deferredInstallPrompt),
+  isInstalled: () => appInstalled,
   async promptInstall() {
     if (!deferredInstallPrompt) return { outcome: "unavailable" };
     const promptEvent = deferredInstallPrompt;
@@ -119,7 +121,8 @@ const pwaInstallAdapter = {
     notifyInstallChange();
     try {
       await promptEvent.prompt();
-      return (await promptEvent.userChoice) || { outcome: "accepted" };
+      const choice = await promptEvent.userChoice;
+      return choice && typeof choice.outcome === "string" ? choice : { outcome: "unknown" };
     } catch {
       return { outcome: "dismissed" };
     }
@@ -137,6 +140,7 @@ if (typeof window !== "undefined") {
   });
   window.addEventListener("appinstalled", () => {
     deferredInstallPrompt = null;
+    appInstalled = true;
     notifyInstallChange();
   });
 }
@@ -247,11 +251,21 @@ function copyButton(label, value, attrs = {}) {
   const original = [...node.childNodes];
   return node;
 }
-function busy(button, label, pending) { button.disabled = pending; button.setAttribute('aria-busy', String(pending)); button.replaceChildren(...(pending ? [el("span", { class: "ds-spinner", "aria-hidden": "true" }), label] : [label])); }
-function skeletonRows(count = 5, label = "Loading…") {
+function busy(control, label, pending) {
+  if (!control) return;
+  control.disabled = pending;
+  control.setAttribute('aria-busy', String(pending));
+  if (control.tagName === "BUTTON") {
+    control.replaceChildren(...(pending ? [el("span", { class: "ds-spinner", "aria-hidden": "true" }), label] : [label]));
+  }
+}
+const SKELETON_VARIANTS = new Set(["activity", "memory", "connection", "settings"]);
+function skeletonRows(count = 5, label = "Loading…", variant = "") {
+  const safeVariant = SKELETON_VARIANTS.has(variant) ? variant : "";
+  const cols = safeVariant === "settings" ? 2 : 4;
   return el("div", { class: "ds-panel-list ds-skeleton-panel", role: "status", "aria-live": "polite", "aria-busy": "true" },
     el("div", { class: "ds-panel-head" }, el("span", { class: "ds-spinner", "aria-hidden": "true" }), el("span", {}, label)),
-    Array.from({ length: Math.max(1, Math.min(8, count)) }, () => el("div", { class: "ds-skeleton-row", "aria-hidden": "true" }, el("span"), el("span"), el("span"), el("span"))));
+    Array.from({ length: Math.max(1, Math.min(8, count)) }, () => el("div", { class: "ds-skeleton-row", "data-variant": safeVariant || null, "aria-hidden": "true" }, ...Array.from({ length: cols }, () => el("span")))));
 }
 const option = (value, label) => el("option", { value }, label);
 function select(label, value, options, change, attrs = {}) {
@@ -310,7 +324,7 @@ function showDetail(title, body, { activity = false, memory = false, reporting =
     if (target) { if (!restoreCloseFocus) target.setAttribute("tabindex", "-1"); target.focus({ preventScroll: true }); }
   }
 }
-function empty(title, description, action, glyph = "activity") { const node = emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, className: "empty" }); node.setAttribute("data-variant", "dashed"); return node; }
+function empty(title, description, action, glyph = "activity") { return emptyState({ glyph: icon(glyph, { size: 22 }), title, description, action, variant: "dashed", className: "empty" }); }
 const docsFor = { analytics: "/privacy", activity: "/how-it-works#activity", memory: "/how-it-works#remember", connect: "/how-it-works#connections", device: "/how-it-works#connections", sharing: "/how-it-works#sharing", showcase: "/support", workspace: "/support", billing: "/pricing" };
 function heading(title, description, side) {
   const docs = docsFor[state.view] && el("a", { class: "button-link small page-docs", href: docsFor[state.view], target: "_blank", rel: "noopener" }, icon("book-open", { size: 14 }), "Docs");
@@ -529,6 +543,7 @@ function render() {
     const workspaceId = state.session.org.id, epoch = authEpoch;
     globalPushPanel = pushNotificationsView({
       api: workspaceApi(workspaceId),
+      workspaceKey: workspaceId,
       isCurrent: () => !sessionMutation && authEpoch === epoch && state.session?.org.id === workspaceId,
       fail: error => { if (error instanceof AuthError) expired(); },
       canSubscribe: true,
@@ -683,10 +698,10 @@ function watchPreview() {
   if (document.hidden) previewWatcher.pause();
 }
 function activityView() {
-  if (activityHandoffsActive()) return [heading("Activity", "Saved task records any connected agent can continue."), activitySections({ tab: "handoffs", ...activitySectionHrefs() }), handoffsSection()];
+  if (activityHandoffsActive()) return [heading("Activity", "Saved handoffs."), activitySections({ tab: "handoffs", ...activitySectionHrefs() }), handoffsSection()];
   const checking = activityChecksActive(), memory = state.activityKind === "memory";
-  const description = checking ? "Review recorded work for loose ends, find related activity, and prepare a handoff."
-    : memory ? "Memory calls recorded by Edith in this workspace." : state.activityKind === "tasks" ? "Steps, progress, and outcomes reported by your agents." : "Memory calls and agent-reported work across this workspace.";
+  const description = checking ? "Check recorded activity and prepare a handoff."
+    : memory ? "Observed memory calls." : state.activityKind === "tasks" ? "Agent-reported progress and outcomes." : "Observed memory calls and Agent-reported work.";
   return [heading("Activity", description, !checking && el("div", { class: "activity-refresh-controls" },
     el("span", { class: "activity-refresh-label" }, state.activities.length <= 100 && el("span", { class: "activity-refresh-dot", "aria-hidden": "true" }), state.activities.length > 100 ? "History view · Updates paused" : liveStreamConnected ? "Live updates" : "Auto-updates every 5s"),
     iconButton("refresh-cw", "Refresh activity", () => loadActivity(), { id: "activity-refresh" }))),
@@ -715,7 +730,7 @@ function activityHistoryView() {
     activityKindSwitcher(),
     activityFilters(state.activityStats, state.filters.status, value => filterActivities("status", value)),
     el("div", { class: "filters activity-search-filters" }, el("div", { class: "search-field" }, icon("search", { size: 16 }), search, el("kbd", {}, "/")),
-      button([icon("sparkles", { size: 13 }), "Search by intent"], () => launchInsights({ q: state.filters.q }), { class: "small activity-intent-button", title: "Find related work; text matching is used when model processing is unavailable" }),
+      button([icon("sparkles", { size: 13 }), "Search by intent"], () => launchInsights({ q: state.filters.q }), { class: "small activity-intent-button", title: "Find related work. Text matching is available without model processing." }),
       el("span", { class: "filter-spacer" }),
       select("Filter by agent", state.filters.agent, [["", "All agents"], ...state.agents.map(agent => [agent, agentLabel(agent)])], value => filterActivities("agent", value)),
       select("Filter by tool", state.filters.tool, [["", "All tools"], ...state.tools.map(tool => [tool, toolLabel(tool)])], value => filterActivities("tool", value))),
@@ -792,10 +807,10 @@ function activityResults() {
       el("div", { class: "ds-panel-foot activity-list-footer" },
         el("span", {}, `${state.activities.length} ${state.activities.length === 1 ? "activity" : "activities"}${state.more ? " shown" : ""}`),
         el("span", { class: "activity-key-hint" }, el("kbd", {}, "↑"), el("kbd", {}, "↓"), "to move", el("kbd", {}, "Enter"), "to inspect"),
-        state.more && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadActivity({ append: true }), { class: "small", disabled: state.loading }))) : state.loading ? activitySkeleton() : state.error ? null : empty(filtered ? "No results found" : state.activityKind === "tasks" ? "No task reports yet" : "No activity yet", filtered ? "Nothing matches these filters. Try a different search, or clear the filters." : state.activityKind === "tasks" ? "Agents report progress and outcomes here once task reporting is set up. Their memory calls are already in All activity." : "Ask a connected agent to save or recall a memory and its calls show up here. Work in other tools appears when the agent reports it.",
+        state.more && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadActivity({ append: true }), { class: "small", disabled: state.loading }))) : state.loading ? activitySkeleton() : state.error ? null : empty(filtered ? "No results found" : state.activityKind === "tasks" ? "No task reports yet" : "No activity yet", filtered ? "Try a different search." : state.activityKind === "tasks" ? "Set up reporting for agent progress and outcomes." : "Ask a connected agent to save or recall a memory.",
       !filtered && state.activityKind === "tasks" ? el("div", { class: "task-empty-actions" }, button("Set up reporting", taskReportingHelp, { class: "primary" }), button("See all activity", () => changeActivityKind("all"))) : button(filtered ? "Clear filters" : "View connections", () => { if (filtered) clearActivityFilters(); else location.hash = "connect"; })),
-    state.activities.length > 100 && el("div", { class: "activity-history-paused", role: "status" }, icon("pause", { size: 13 }), "Live refresh is paused while you explore older work.", button("Back to latest", () => loadActivity(), { class: "text small" })),
-    el("p", { class: "activity-footnote" }, icon("shield-check", { size: 13 }), memory ? "Private to this workspace. These operations were observed by Edith." : "Private to this workspace. Memory calls are recorded by Edith; external work comes from agent reports."),
+    state.activities.length > 100 && el("div", { class: "activity-history-paused", role: "status" }, icon("pause", { size: 13 }), "Older activity · Updates paused.", button("Back to latest", () => loadActivity(), { class: "text small" })),
+    el("p", { class: "activity-footnote" }, icon("shield-check", { size: 13 }), memory ? "Workspace only · Observed memory calls." : "Workspace only · Observed memory calls · Agent-reported external work."),
   ];
 }
 function refreshActivityResults() {
@@ -870,7 +885,7 @@ async function loadActivity({ append = false, quiet = false } = {}) {
   } catch (error) {
     if (requestId !== generation || workspaceId !== state.session?.org.id) return;
     if (error instanceof AuthError) return expired("Your session expired. Please sign in again.");
-    state.error = quiet ? "Activity could not refresh. Showing the last loaded results." : errorMessage(error);
+    state.error = quiet ? "Refresh failed · Last loaded activity." : errorMessage(error);
   } finally {
     if (requestId === generation) {
       state.loading = false;
@@ -931,7 +946,7 @@ function renderActivityPanel() {
       for (let ancestor = cited.parentElement; ancestor && ancestor !== panel; ancestor = ancestor.parentElement) if (ancestor.tagName === "DETAILS") ancestor.open = true;
       cited.classList.add("is-cited"); cited.setAttribute("tabindex", "-1"); cited.querySelector("details")?.setAttribute("open", ""); cited.focus({ preventScroll: true }); cited.scrollIntoView({ block: "center", behavior: "instant" });
     }
-    else panel.prepend(el("p", { class: "detail-note" }, "This check cited an earlier action report. The work log shows the latest recorded state."));
+    else panel.prepend(el("p", { class: "detail-note" }, "Earlier report cited · Work log shows the latest state."));
     currentActivity.sourceActionId = null;
   }
 }
@@ -990,16 +1005,16 @@ function activityChecksView() {
     }, { class: "text small", disabled: checking })),
     el("form", { class: "insight-toolbar activity-check-toolbar", onsubmit: event => { event.preventDefault(); runInsights(); } },
       el("label", { class: "field activity-check-query", for: "activity-check-query" }, "Find related work (optional)", el("span", { class: "search-field" }, icon("search", { size: 15 }), query)), run),
-    el("p", { class: "ds-hint activity-check-hint", id: "activity-check-hint" }, "Leave this blank to check recorded work for loose ends. Add a description to find related activity. Results include source links and a handoff brief."),
-    readOnly && el("p", { class: "ds-notice", role: "status" }, "Write access is required to run a check. You can still read existing results."),
+    el("p", { class: "ds-hint activity-check-hint", id: "activity-check-hint" }, "Leave blank for loose ends. Describe a task to find related work."),
+    readOnly && el("p", { class: "ds-notice", role: "status" }, "Write access required to run checks. Existing results are Read-only."),
     el("div", { id: "insights-results", class: "ds-results", "aria-busy": String(checking) }, insightResults()),
   ];
 }
 function insightResults() {
   const job = state.insights?.job, pending = ["queued", "running"].includes(job?.status);
   return [state.insightError && notice(state.insightError, () => loadInsights()),
-    pending && loadingState({ label: job.status === "queued" ? "Checks queued…" : "Checking activity…", description: "Read-only checks. Your agents and memory stay unchanged.", lines: 2 }),
-    ["failed", "cancelled"].includes(job?.status) && notice(job.status === "cancelled" ? "This check was cancelled. You can run it again." : "The check could not finish. Run checks to try again."),
+    pending && loadingState({ label: job.status === "queued" ? "Checks queued…" : "Checking activity…", description: "Read-only · Agents and memory unchanged.", lines: 2 }),
+    ["failed", "cancelled"].includes(job?.status) && notice(job.status === "cancelled" ? "Check cancelled. Run again." : "Check failed. Run again."),
     !state.insights && state.insightBusy ? skeletonRows(3, "Starting checks…") : (state.insights?.result || !pending) && attentionResults(state.insights, { onSource: openInsightSource, onActivity: id => openInsightSource(id), onCopy: async text => { if (await copy(text)) toast("Brief copied"); } }),
     state.insights?.external && aiConfiguration(state.insights.external),
   ];
@@ -1049,7 +1064,7 @@ async function loadInsights({ jobId, quiet = false } = {}) {
 }
 async function openInsightSource(id, actionId) {
   const workspaceId = state.session.org.id;
-  showDetail("Source evidence", [el("h2", { id: "detail-title" }, "Opening work log…"), skeletonRows(2)]);
+  showDetail("Source evidence", [el("h2", { id: "detail-title" }, "Opening work log…"), skeletonRows(2, "Opening work log…", "activity")]);
   const requestId = detailGeneration;
   try {
     const data = await api.activity(id, workspaceId);
@@ -1075,7 +1090,7 @@ function memoryView() {
 function memoryResults() {
   const rows = state.memories.map(memory => button([
       el("span", { class: "memory-icon", "aria-hidden": "true" }, icon(memory.type === "shared-context" ? "share-2" : "file-text", { size: 16 })),
-      el("span", { class: "memory-row-copy" }, el("span", { class: "memory-row-title" }, el("strong", { class: "action-title" }, memory.title || memory.slug), memory.type === "shared-context" && pill("Read only", { tone: "accent" })),
+      el("span", { class: "memory-row-copy" }, el("span", { class: "memory-row-title" }, el("strong", { class: "action-title" }, memory.title || memory.slug), memory.type === "shared-context" && pill("Read-only", { tone: "accent" })),
         el("span", { class: "muted" }, memory.snippet || (memory.type === "shared-context" ? "An approved excerpt shared with this workspace." : memory.slug))),
       memory.updated_at && el("span", { class: "memory-date" }, day(memory.updated_at)),
       icon("chevron-right", { size: 15, class: "memory-row-chevron" }),
@@ -1086,7 +1101,7 @@ function memoryResults() {
     el("div", { class: "ds-panel-foot" }, el("span", {}, `${state.memories.length} ${state.memories.length === 1 ? "page" : "pages"}${state.more ? " shown" : ""}`),
       state.more && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadMemories({ append: true }), { class: "small", disabled: state.loading })));
   return [state.error && notice(state.error, loadMemories), panel,
-    !state.memories.length && !state.error && (state.loading ? skeletonRows(5, "Loading memory…") : state.memoryQuery ? empty("No results found", `Nothing matches “${state.memoryQuery}”. Try another search, or clear it to see every page.`, button("Clear search", () => { state.memoryQuery = ""; const search = document.querySelector('input[aria-label="Search memory"]'); if (search) { search.value = ""; search.focus(); } loadMemories(); }), "search")
+    !state.memories.length && !state.error && (state.loading ? skeletonRows(5, "Loading memory…", "memory") : state.memoryQuery ? empty("No results found", `Nothing matches “${state.memoryQuery}”. Try another search, or clear it to see every page.`, button("Clear search", () => { state.memoryQuery = ""; const search = document.querySelector('input[aria-label="Search memory"]'); if (search) { search.value = ""; search.focus(); } loadMemories(); }), "search")
       : empty("No memory yet", "Save a decision, preference or project detail. Every connected agent can recall it later.", state.session.canWrite !== false && button([icon("plus", { size: 14 }), "Add your first memory"], captureMemory, { class: "small" }), "brain"))];
 }
 function refreshMemoryResults() {
@@ -1149,7 +1164,7 @@ function reviewResults() {
       el("span", {}, `${state.reviews.length} ${state.reviews.length === 1 ? "proposal" : "proposals"}${state.reviewMore ? " shown" : ""}`),
       state.reviewMore && button(state.loading ? [icon("loader-circle", { size: 14, class: "spin" }), "Loading…"] : "Load more", () => loadReviews({ append: true }), { class: "small", disabled: state.loading })));
   return [state.error && notice(state.error, loadReviews), panel,
-    !state.reviews.length && !state.error && (state.loading ? skeletonRows(3) : empty("No proposals here", state.reviewState === "pending" ? "New memory proposals appear here when reconciliation finds a relationship or a change worth reviewing. Nothing is applied automatically." : `There are no ${state.reviewState} proposals in this workspace.`)),
+    !state.reviews.length && !state.error && (state.loading ? skeletonRows(3, "Loading proposals…", "memory") : empty("No proposals here", state.reviewState === "pending" ? "New memory proposals appear here when reconciliation finds a relationship or a change worth reviewing. Nothing is applied automatically." : `There are no ${state.reviewState} proposals in this workspace.`)),
   ];
 }
 function refreshReviews() {
@@ -1167,7 +1182,7 @@ async function loadReviews({ append = false } = {}) {
 }
 async function reviewDetail(id) {
   const workspaceId = state.session.org.id;
-  showDetail("Memory review", [el("h2", { id: "detail-title" }, "Loading proposal…"), skeletonRows(2)]);
+  showDetail("Memory review", [el("h2", { id: "detail-title" }, "Loading proposal…"), skeletonRows(2, "Loading proposal…", "memory")]);
   const requestId = detailGeneration;
   try {
     const data = await api.review(id, workspaceId);
@@ -1310,7 +1325,7 @@ function macMenuBarNudgeBanner(setupSlotNode) {
   return el("div", { class: "mac-nudge-slot" }, banner({
     glyph: icon("sparkles", { size: 16 }),
     title: "Using a Mac? Get the Edith Menu Bar app.",
-    description: "Auto-discover Claude Code, Codex, Cursor, and local agents in one click with Keychain credentials, live quotas, and remote approvals.",
+    description: "Find local agents and review approvals from your menu bar.",
     action: el("a", { class: "ds-button primary small", href: "/download/macos" }, icon("download", { size: 14 }), "Download for Mac (.dmg)"),
     onDismiss: () => {
       try { window.localStorage.setItem(MAC_NUDGE_KEY, "1"); } catch {}
@@ -1326,27 +1341,28 @@ function connectComputerPanel() {
     el("div", { class: "ds-panel-head" }, icon("plug-zap", { size: 13 }), el("span", {}, "Quick setup · 3 ways to connect")),
     el("div", { class: "ds-stack connect-computer-body" },
       el("div", { class: "ds-heading-group" },
-        el("h2", { id: "connect-computer-title" }, "Connect this computer"),
-        el("p", { class: "ds-hint" }, "Pick the fastest lane for your setup: Mac Menu Bar app for local agents, Remote MCP for cloud/web agents, or one CLI command for Linux and headless machines.")),
+        el("h2", { id: "connect-computer-title" }, "Connect this computer")),
       el("div", { class: "connect-lanes" },
         el("article", { class: "connect-lane connect-lane--primary" },
           el("div", { class: "connect-lane-head" },
-            statusPill(localReady ? "Local agent connected" : "Recommended for Mac", { tone: localReady ? "success" : "accent" }),
+            statusPill(localReady ? "Access authorized" : "Recommended for Mac", { tone: localReady ? "neutral" : "accent" }),
             markStack(["claude", "codex", "cursor", "openclaw"].map(brand => identityMark(brandIcon(brand, { size: 14 }), { size: "sm" })), { max: 4, label: "Claude Code, Codex, Cursor and OpenClaw" })),
           el("h3", {}, "Mac Menu Bar app"),
-          el("p", { class: "ds-hint" }, "One click discovers Claude Code, Codex, Cursor, Antigravity, and Gemini CLI with Keychain credentials, live quotas, dark HUD notifications, and remote control."),
+          el("p", { class: "ds-hint" }, "Discover local agents and review quotas and approvals."),
+          el("details", { class: "ds-disclosure-inline" }, el("summary", {}, "Supported clients"), el("p", { class: "ds-hint" }, "Claude Code, Codex, Cursor, Antigravity and Gemini CLI.")),
           el("div", { class: "connect-lane-actions" },
             el("a", { class: "ds-button primary small", href: "/download/macos" }, icon("download", { size: 14 }), "Download Edith for Mac (.dmg)"))),
         el("article", { class: "connect-lane" },
           el("div", { class: "connect-lane-head" }, statusPill("Remote MCP · OAuth / Key", { tone: "neutral" })),
           el("h3", {}, "Cloud, web & personal agents"),
-          el("p", { class: "ds-hint" }, "ChatGPT, Claude, Grok, Muse, Instinct, and Grok Bot connect directly over HTTPS MCP using OAuth sign-in or a scoped access key — no CLI required."),
+          el("p", { class: "ds-hint" }, "Use OAuth or a scoped key with HTTPS MCP."),
+          el("details", { class: "ds-disclosure-inline" }, el("summary", {}, "Supported clients"), el("p", { class: "ds-hint" }, "ChatGPT, Claude, Grok, Muse, Instinct and Grok Bot.")),
           el("div", { class: "connect-lane-actions" },
             canConnect && button("Connect cloud or personal agent", () => beginConnection(), { class: "small" }))),
         el("article", { class: "connect-lane connect-lane--cli" },
           el("div", { class: "connect-lane-head" }, statusPill("Linux · Devbox · SSH", { tone: "neutral" })),
           el("h3", {}, "Terminal CLI"),
-          el("p", { class: "ds-hint" }, "Run this in a terminal and approve in your browser. It connects Claude Code, Codex, Cursor, OpenClaw, Hermes Agent, Amp and Devin CLI in one step."),
+          el("p", { class: "ds-hint" }, "Run on the target machine, then approve in your browser."),
           el("div", { class: "ds-command" },
             el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Setup command. Scroll horizontally to read." }, command),
             copyButton("Copy", command, { "aria-label": "Copy setup command" }))))));
@@ -1373,7 +1389,7 @@ function connectView() {
     }))),
     canConnect ? state.connections ? connectionInventory(state.connections, { list: state.connectionList, onInspect: connectionHelp,
       actions: connection => button(state.session.role === "owner" ? "Manage" : "Details", () => connectionHelp(connection), { class: "text small", "aria-label": `${state.session.role === "owner" ? "Manage" : "Details for"} ${connection.displayName || connection.name || "connection"}` }),
-    }) : !state.error && !state.connectionError && skeletonRows(3, "Loading connections…") : empty("Managed by your workspace owner", "Sign in with your own account to connect an agent or manage its access."),
+    }) : !state.error && !state.connectionError && skeletonRows(3, "Loading connections…", "connection") : empty("Managed by your workspace owner", "Sign in to manage your own agent connections."),
     canConnect && linkedTeamsSection(),
   );
 }
@@ -1471,7 +1487,7 @@ function connectionHelp(connection) {
     el("div", { class: "detail-tool-icon" }, visualIcon(agentVisual(connection.agent, { ...connection, harness: connection.harness || connectionClient(connection).harness || "other" }), { size: 26 })),
     el("h2", { id: "detail-title" }, agentIdentity(connection.agent)?.name || connection.displayName || connection.name || "Agent connection"),
     el("p", { class: "detail-note", title: connectionClient(connection).detail }, `Client: ${connectionClient(connection).label}`),
-    el("p", { class: "detail-note" }, archived ? "This connection is archived and disconnected. Its memory and activity stay available. Restore it to the current list, then reconnect separately when you need it." : reconnect ? "This authorization no longer grants access. Reconnect in the agent, or replace its access key." : connection.status === "authorized" ? "This authorization can access Edith. Activity appears when the agent makes memory calls or reports its work." : "This connection's access could not be verified. Refresh Connections to check its current status."),
+    el("p", { class: "detail-note" }, archived ? "Archived · Access disconnected. Restore, then reconnect." : reconnect ? "Access ended. Reconnect or replace the key." : connection.status === "authorized" ? "Authorized · Activity requires calls or reports." : "Unverified access · Refresh Connections."),
     !archived && agentIdentitySection(connection, { owner, save: body => workspaceApi(workspaceId).saveAgentIdentity(body), onSaved: identity => {
       if (workspaceId !== state.session?.org.id || epoch !== authEpoch || !state.connections) return;
       const others = (state.connections.identities || []).filter(row => !(row.agent === identity.agent && row.kind === identity.kind));
@@ -1482,25 +1498,25 @@ function connectionHelp(connection) {
     } }),
     owner && el("section", { class: "connection-management stack", "aria-label": "Manage connection" },
       el("h3", {}, "Connection actions"),
-      pending && el("p", { class: "detail-note", role: "status" }, el("span", { class: "ds-spinner", "aria-hidden": "true" }), "Updating this connection… Refresh Connections to check the result."),
+      pending && pixelLoader({ variant: "dots", size: "sm", label: "Updating connection…" }),
       token && el("div", { class: "ds-toolbar" },
         button("Edit source", () => connectionSource(token), { class: "small", disabled: pending }),
-        button(token.canWrite === false ? "Allow writes" : "Make read only", () => changeConnectionPermission(connection, token), { class: "small", disabled: pending }),
+        button(token.canWrite === false ? "Allow writes" : "Make Read-only", () => changeConnectionPermission(connection, token), { class: "small", disabled: pending }),
         button("Disconnect", () => disconnect(token.name), { class: "small", disabled: pending })),
-      el("p", { class: "detail-note" }, archived ? "Restore returns the listing. Access stays disconnected." : "Archive disconnects the agent and keeps its listing in Archived."),
+      el("p", { class: "detail-note" }, archived ? "Restore listing only." : "Archive revokes access."),
       el("div", { class: "ds-toolbar" },
         button(archived ? "Restore connection" : "Archive connection", () => connectionLifecycleConfirm(connection, archived ? "restore" : "archive"), { class: "small", disabled: pending }),
         button("Delete connection", () => connectionLifecycleConfirm(connection, "delete"), { class: "ds-button small", "data-variant": "danger", disabled: pending })),
-      el("p", { class: "detail-note" }, "Delete removes this connection permanently. Memories and activity stay available.")),
-    el("dl", {}, el("dt", {}, "Connection"), el("dd", {}, connection.kind === "oauth" ? "Agent sign-in" : connection.name || "Unavailable"), el("dt", {}, "Access"), el("dd", {}, connection.canWrite === true ? "Read and write" : connection.canWrite === false ? "Read only" : "Unavailable"), el("dt", {}, "Task reports"), el("dd", {}, reporting.label)),
-    el("p", { class: "detail-note" }, reporting.detail),
+      el("p", { class: "detail-note" }, "Permanent deletion keeps memory and activity.")),
+    el("dl", {}, el("dt", {}, "Connection"), el("dd", {}, connection.kind === "oauth" ? "Agent sign-in" : connection.name || "Unavailable"), el("dt", {}, "Access"), el("dd", {}, connection.canWrite === true ? "Read and write" : connection.canWrite === false ? "Read-only" : "Unavailable"), el("dt", {}, "Task reports"), el("dd", {}, reporting.label)),
+    el("details", { class: "ds-disclosure-inline" }, el("summary", {}, "Task reporting limits"), el("p", { class: "detail-note" }, reporting.detail)),
     memoryUsagePanel(connection),
     !archived && el("details", { class: "connection-guide" }, el("summary", {}, "Reconnect from your agent"), el("ol", {},
-      el("li", {}, "Open the agent’s MCP or connector settings and choose Edith."),
-      el("li", {}, "Use this endpoint, then sign in or update the bearer token as required by the agent."),
-      el("li", {}, "Ask the agent to call Edith’s whoami tool, then refresh Connections to check for contact.")),
+      el("li", {}, "Update MCP settings."),
+      el("li", {}, "Reload the agent."),
+      el("li", {}, "Check whoami and refresh Connections.")),
       el("div", { class: "endpoint" }, el("code", {}, endpoint), copyButton("Copy", endpoint)),
-      el("p", { class: "detail-note" }, "For access keys, replace the bearer token in the agent’s MCP settings with a fresh key. Give each agent or computer its own connection."),
+      el("p", { class: "detail-note" }, "Use a separate key per agent or computer."),
     owner && connection.kind === "token" && button("Create a fresh key", () => {
       if (workspaceId !== state.session?.org.id) return;
       beginConnection({ draft: { name: `${connection.name.slice(0, 96)}-new`, harness: connection.harness, sourceLabel: connection.sourceLabel, canWrite: connection.canWrite, helpAgentId: connection.harness || "", keyExpanded: true } });
@@ -1526,11 +1542,11 @@ function connectionLifecycleConfirm(connection, action) {
       if (!current()) return;
       state.connectionFetchedAt = 0;
       if (!currentDialog()) return;
-      if (result?.ok !== true || result.id !== connection.id || result.action !== action) throw new Error("The connection change could not be confirmed. Refresh Connections before trying again.");
+      if (result?.ok !== true || result.id !== connection.id || result.action !== action) throw new Error("Change unconfirmed. Refresh before retrying.");
       if (state.connections) state.connections = { ...state.connections, connections: state.connections.connections.flatMap(row => row.id !== connection.id ? [row] : action === "delete" ? [] : [{ ...row, archivedAt: action === "archive" ? result.archivedAt : null, status: "revoked" }]) };
       if (action === "restore") state.connectionList = "current";
       returnFocusSelector = '[aria-label="Refresh connections"]';
-      closeDetail(); render(); toast(action === "delete" ? "Connection deleted. History kept." : action === "restore" ? "Connection restored. Reconnect to grant access." : "Connection archived and disconnected.");
+      closeDetail(); render(); toast(action === "delete" ? "Connection deleted. History kept." : action === "restore" ? "Listing restored. Reconnect to grant access." : "Connection archived and disconnected.");
       if (state.view === "connect") loadConnections();
     } catch (error) {
       if (!currentDialog()) return;
@@ -1543,13 +1559,13 @@ function connectionLifecycleConfirm(connection, action) {
   }, { class: action === "delete" ? "ds-button" : "primary", "data-variant": action === "delete" ? "danger" : undefined, disabled: connectionMutations.has(key) });
   const cancel = button("Cancel", () => connectionHelp(connection), { disabled: connectionMutations.has(key) });
   showDetail("Manage connection", [el("h2", { id: "detail-title" }, `${action === "delete" ? "Delete" : action === "restore" ? "Restore" : "Archive"} ${name}?`),
-    el("p", { class: "detail-note" }, action === "delete" ? "This permanently removes the connection from your list and revokes its access. You cannot undo this deletion. Its memories, activity, and task reports stay available." : action === "restore" ? "This returns the connection to your current list. Access stays disconnected. Sign in again from the agent or create a fresh key when you want to reconnect." : "This revokes the connection’s access and moves it to Archived. Its memories, activity, and task reports stay available. Restoring its listing later will not restore access."),
+    el("p", { class: "detail-note" }, action === "delete" ? "Permanently remove and revoke access. This cannot be undone. Memory, activity and reports stay available." : action === "restore" ? "Restore the listing. Sign in or create a key to reconnect." : "Move to Archived and revoke access. Restoring won’t restore access. Memory, activity and reports stay available."),
     feedback, el("div", { class: "ds-toolbar" }, cancel, submit)]);
 }
 function changeConnectionPermission(connection, token) {
   const workspaceId = state.session.org.id, epoch = authEpoch, canWrite = token.canWrite === false;
   const feedback = el("p", { class: "form-feedback detail-note ds-notice", "data-tone": "danger", role: "alert", tabindex: "-1" });
-  const save = button(canWrite ? "Allow writes" : "Make read only", async () => {
+  const save = button(canWrite ? "Allow writes" : "Make Read-only", async () => {
     if (sessionMutation || epoch !== authEpoch || workspaceId !== state.session?.org.id || state.session.role !== "owner" || save.disabled) return;
     const requestId = detailGeneration; busy(save, "Updating…", true); feedback.textContent = "";
     try {
@@ -1560,11 +1576,11 @@ function changeConnectionPermission(connection, token) {
     } catch (error) {
       if (epoch !== authEpoch || workspaceId !== state.session?.org.id || requestId !== detailGeneration || !dialog.open || sessionMutation) return;
       if (error instanceof AuthError) return expired();
-      feedback.textContent = errorMessage(error); feedback.focus(); busy(save, canWrite ? "Allow writes" : "Make read only", false);
+      feedback.textContent = errorMessage(error); feedback.focus(); busy(save, canWrite ? "Allow writes" : "Make Read-only", false);
     }
   }, { class: "primary" });
-  showDetail("Connection permission", [el("h2", { id: "detail-title" }, canWrite ? "Allow this connection to write?" : "Make this connection read only?"),
-    el("p", { class: "detail-note" }, canWrite ? "The connection can save memory and send task reports, subject to workspace policy and plan access." : "The connection can still read memory. New memory writes and task reports will be denied."), feedback,
+  showDetail("Connection permission", [el("h2", { id: "detail-title" }, canWrite ? "Allow this connection to write?" : "Make this connection Read-only?"),
+    el("p", { class: "detail-note" }, canWrite ? "Allow memory saves and reports within workspace and plan limits." : "Read-only · Memory reads continue. Writes and reports stop."), feedback,
     el("div", { class: "ds-toolbar" }, button("Cancel", () => connectionHelp(connection)), save)]);
 }
 function focusConnectionKey(afterLoad = false) {
@@ -1591,7 +1607,7 @@ function connectionSource(token) {
       if (workspaceId !== state.session?.org.id || requestId !== detailGeneration) return;
       if (error instanceof AuthError) return expired(); feedback.textContent = errorMessage(error);
     } finally { busy(save, "Save source", false); }
-  } }, el("h2", { id: "detail-title" }, token.name), el("p", { class: "detail-note" }, "This is a source label you set. Client names received from a connection are shown separately."), field("Source", source), field("Display label", sourceLabel), feedback, save));
+  } }, el("h2", { id: "detail-title" }, token.name), el("p", { class: "detail-note" }, "Your label is separate from client-supplied names."), field("Source", source), field("Display label", sourceLabel), feedback, save));
 }
 async function loadConnections() {
   const requestId = ++generation, workspaceId = state.session.org.id; state.loading = true; state.error = "";
@@ -1635,27 +1651,31 @@ function tokenDetail(data, helpAgentId = "") {
   const refresh = () => { promptPreview.textContent = showMasked(fullPrompt() || ""); configPreview.textContent = showMasked(accessKeyConfiguration(format.value, data.mcp, secret.value)); };
   const panels = {
     prompt: el("div", { class: "ds-stack connection-ready-panel", id: "ready-panel-prompt", role: "tabpanel", "aria-labelledby": "ready-tab-prompt" },
-      el("p", { class: "ds-hint" }, "Paste this into the agent. It adds Edith with your key and checks the connection. The key will be in that agent’s chat history; use the configuration file instead to keep it out."),
+      el("p", { class: "ds-hint" }, "Pasting puts your key in chat history. Use Configuration file to avoid this."),
       el("div", { class: "ds-row" }, copyButton("Copy setup prompt with key", () => fullPrompt() || "", { class: "primary small", "data-connection-focus": "ready-prompt" })),
-      el("details", { class: "connection-setup-disclosure" }, el("summary", {}, "Review prompt"), promptPreview)),
+      el("details", { class: "connection-setup-disclosure ds-disclosure-inline" }, el("summary", {}, "Review prompt"), promptPreview)),
     config: el("div", { class: "ds-stack connection-ready-panel", id: "ready-panel-config", role: "tabpanel", "aria-labelledby": "ready-tab-config", hidden: true },
-      el("p", { class: "ds-hint" }, "Add this to the client’s MCP configuration file, then reload the agent. Formats vary by client; choosing one does not label the connection."),
+      el("p", { class: "ds-hint" }, "Add to MCP settings, then reload. Format selection doesn’t label the connection."),
       configPreview,
       el("div", { class: "ds-row" }, copyButton("Copy configuration with key", () => accessKeyConfiguration(format.value, data.mcp, secret.value), { class: "primary small" }))),
   };
   const tabs = [["prompt", "Setup prompt"], ["config", "Configuration file"]].map(([id, label]) => el("button", { type: "button", role: "tab", class: "ds-client-tab", id: `ready-tab-${id}`, "aria-controls": `ready-panel-${id}`, "aria-selected": String(id === "prompt"), tabindex: id === "prompt" ? "0" : "-1", onclick: () => choose(id) }, icon(id === "prompt" ? "message-square" : "file-text", { size: 14 }), el("span", {}, label)));
   const choose = (id, focus = false) => { for (const tab of tabs) { const on = tab.id === `ready-tab-${id}`; tab.setAttribute("aria-selected", String(on)); tab.tabIndex = on ? 0 : -1; if (on && focus) tab.focus(); } panels.prompt.hidden = id !== "prompt"; panels.config.hidden = id !== "config"; };
-  const tablist = el("div", { class: "ds-window-tabs connection-tabs", role: "tablist", "aria-label": "Ready to paste", onkeydown: event => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); choose(panels.prompt.hidden ? "prompt" : "config", true); } } }, tabs);
+  const tablist = el("div", { class: "ds-window-tabs connection-tabs", role: "tablist", "aria-label": "Ready to paste", onkeydown: event => {
+    if (event.key === "Home") { event.preventDefault(); choose("prompt", true); }
+    else if (event.key === "End") { event.preventDefault(); choose("config", true); }
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); choose(panels.prompt.hidden ? "prompt" : "config", true); }
+  } }, tabs);
   refresh();
   showDetail("Connect an agent", el("div", { class: "connection-result ds-stack" },
     el("div", { class: "ds-heading-group" }, el("h2", { id: "detail-title" }, data.name),
-      el("p", { class: "ds-hint" }, `Copy this key now. It is only shown once. Its permission is ${data.canWrite === false ? "read only" : "read and write"}; workspace policy and hosted plan access also apply.`)),
+      el("p", { class: "ds-hint" }, `Copy now · Shown once. ${data.canWrite === false ? "Read-only" : "Read and write"} · Workspace policy and plan limits apply.`)),
     el("div", { class: "connection-secret-row" }, secret, reveal),
     el("div", { class: "ds-row" }, copyButton("Copy access key", data.token, { class: "small" }), copyButton("Copy endpoint", data.mcp, { class: "small" })),
     el("h3", {}, "Ready to paste"),
     field("Client", format),
     el("div", { class: "ds-window connection-window connection-ready" }, tablist, el("div", { class: "ds-window-panel" }, panels.prompt, panels.config)),
-    el("p", { class: "ds-hint" }, "Reload the agent after updating its settings, then refresh Connections. Its client name appears when the app supplies one."),
+    el("p", { class: "ds-hint" }, "Refresh Connections after reload. Client names appear when supplied."),
     el("div", { class: "ds-row" }, button("Done", () => { closeDetail(); loadConnections(); }, { class: "small" })),
   ), { returnTo: '[data-connect-action]' });
   returnFocusSelector = '[data-connect-action]';
@@ -1671,11 +1691,12 @@ function disconnect(name) {
     try { await api.revokeToken(name, workspaceId); if (workspaceId !== state.session?.org.id || requestId !== detailGeneration) return; closeDetail(); toast("Agent disconnected"); loadConnections(); }
     catch (error) { if (workspaceId !== state.session?.org.id || requestId !== detailGeneration) return; if (error instanceof AuthError) return expired("Your session expired. Please sign in again."); toast(errorMessage(error)); busy(confirmButton, "Disconnect agent", false); }
   }, { class: "primary" });
-  showDetail("Connection", [el("h2", { id: "detail-title" }, `Disconnect ${name}?`), el("p", { class: "detail-note" }, "This revokes its access to Edith. Its existing activity and memory stay available."), confirmButton]);
+  showDetail("Connection", [el("h2", { id: "detail-title" }, `Disconnect ${name}?`), el("p", { class: "detail-note" }, "Revoke access and keep prior activity and memory."), confirmButton]);
 }
 function showcaseView() {
-  if (state.session.role !== "owner") return [heading("Public profile", "A shareable view of your agents’ work."), empty("Managed by your workspace owner", "Only workspace owners can publish a profile and choose its sharing scope.")];
-  if (!state.showcase) return [heading("Public profile", "A live window into your agents’ work."), state.error ? notice(state.error, loadShowcase) : profileSkeleton()];
+  const isPersonalWorkspace = state.session.org.kind === "personal";
+  if (state.session.role !== "owner") return [heading("Public profile", isPersonalWorkspace ? "Choose which activity to publish." : "Choose what this team publishes."), empty("Managed by your workspace owner", "Only workspace owners can publish a profile and choose its sharing scope.")];
+  if (!state.showcase) return [heading("Public profile", isPersonalWorkspace ? "Choose which activity to publish." : "Choose what this team publishes."), state.error ? notice(state.error, loadShowcase) : profileSkeleton()];
   const draft = state.showcaseDraft;
   const saved = state.showcase.profile;
   const scope = state.showcase.scope;
@@ -1683,8 +1704,9 @@ function showcaseView() {
   const profileTitle = personal ? "Personal public profile" : "Team public profile";
   const sourceIds = value => [...(value?.sourceTeams || [])].sort((a, b) => a - b).join(",");
   const sourceChoices = (scope?.teams || []).map(team => {
-    const input = el("input", { type: "checkbox", class: "ds-switch", role: "switch", checked: (draft.sourceTeams || []).includes(team.id), "aria-label": `Include my activity in ${team.name}` });
-    return { team, input };
+    const id = `showcase-source-team-${team.id}`;
+    const input = el("input", { id, type: "checkbox", class: "ds-switch", role: "switch", checked: (draft.sourceTeams || []).includes(team.id), "aria-label": `Include my activity in ${team.name}` });
+    return { team, id, input };
   });
   // Older servers neither return nor accept showTokens; the switch appears only when this one does.
   const tokensSupported = showcaseTokensSupported();
@@ -1742,9 +1764,33 @@ function showcaseView() {
   const preview = el("div", { class: "profile-preview-content", hidden: sourceIds(draft) !== sourceIds(saved) }, showcasePreview());
   const presentation = createProfilePresentationEditor({ profile: draft, isCurrent, onChange: () => { setFeedback(""); update(); } });
   const photo = profilePhotoEditor = createProfilePhotoEditor({ photo: draft.photo ?? null, isCurrent, onChange: () => { setFeedback(""); update(); } });
+  const visibilityNote = el("div", { class: "ds-stack", id: "showcase-visibility-note" });
+  const renderVisibilitySummary = () => {
+    const activeProfile = saved.published ? saved : state.showcaseDraft;
+    const selectedTeamCount = (activeProfile.sourceTeams || []).length;
+    const scopeLabel = personal
+      ? (selectedTeamCount > 0 ? `Personal + ${selectedTeamCount} selected ${selectedTeamCount === 1 ? "team" : "teams"}` : "Personal workspace")
+      : state.session.org.name;
+    const activityLabel = activeProfile.showActivity ? "Products and action labels" : "Stream off · Counts and categories may appear";
+    const highlightCount = Array.isArray(activeProfile.highlights) ? activeProfile.highlights.length : 0;
+    const rows = [
+      { label: "Scope", value: scopeLabel },
+      { label: "Activity", value: activityLabel },
+      { label: "Highlights", value: String(highlightCount) },
+      ...(tokensSupported ? [{ label: "Token usage", value: showsTokens(activeProfile) ? "On" : "Off" }] : []),
+    ];
+    visibilityNote.replaceChildren(
+      el("p", { class: "ds-settings-help" }, saved.published
+        ? (hasChanges(state.showcaseDraft) ? "Showing saved public settings. Save changes below to update the live page." : "Showing saved public settings.")
+        : "Publishes the current draft immediately."),
+      evidenceList(rows, { label: "Profile visibility summary" }),
+      el("p", { class: "ds-settings-help" }, "Private task text and resource names are never added automatically."),
+    );
+  };
   const update = () => {
     if (!isCurrent() || pending) return;
     state.showcaseDraft = { ...draft, displayName: name.value, slug: slug.value, bio: bio.value, showActivity: showActivity.checked, ...(tokensSupported ? { showTokens: showTokens.checked } : {}), photo: photo.read(), ...presentation.read(), ...(scope ? { sourceTeams: sourceChoices.filter(choice => choice.input.checked).map(choice => choice.team.id) } : {}) };
+    renderVisibilitySummary();
     const card = preview.querySelector('.public-profile');
     if (card && state.showcase?.preview) updateProfileCard(card, showcasePreviewData(state.showcase.preview));
     else preview.replaceChildren(showcasePreview());
@@ -1756,6 +1802,7 @@ function showcaseView() {
     save.disabled = photo.isBusy() || !hasChanges(state.showcaseDraft);
     cancel.disabled = !hasChanges(state.showcaseDraft);
   };
+  renderVisibilitySummary();
   for (const [control, errorNode] of [[name, nameError], [slug, slugError], [bio, bioError]]) control.addEventListener("input", () => { if (!pending && isCurrent()) { setFieldError(control, errorNode); setFeedback(""); } });
   [name, slug, bio, showActivity, showTokens, ...sourceChoices.map(choice => choice.input)].forEach(node => node.addEventListener("input", update));
   save.disabled = !hasChanges(draft); cancel.disabled = !hasChanges(draft);
@@ -1768,26 +1815,26 @@ function showcaseView() {
   const settingRow = (label, help, control, forId) => el("div", { class: "ds-settings-row" }, el("div", { class: "ds-settings-label" }, forId ? el("label", { for: forId }, label) : el("span", {}, label), help), el("div", { class: "ds-settings-control" }, control));
   name.id = "showcase-display-name"; slug.id = "showcase-slug"; bio.id = "showcase-bio";
   const form = el("form", { class: "showcase-form ds-settings", novalidate: true, onsubmit: async event => { event.preventDefault(); if (pending || !isCurrent()) return; update(); if (validate()) await persistShowcase(saved.published, save, feedback, state.showcaseDraft, controller); } },
-    sectionCard("showcase-scope-title", personal ? "Your activity" : "Team activity", personal ? "Your personal workspace, plus your own attributable activity in any teams you select below. An activity can appear on both your personal page and its team page." : "Everyone’s activity in this team workspace. Your personal profile is managed separately.",
-      personal && sourceChoices.map(({ team, input }) => settingRow(team.name, el("p", { class: "ds-settings-help" }, "Include only activity attributable to your credentials in this team."), input)),
-      personal && !sourceChoices.length && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "No team workspaces available. This profile shows your personal workspace.")),
-      personal && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "Older activity without a recorded owner cannot be attributed to you. Save source changes to recalculate the preview."))),
+    sectionCard("showcase-scope-title", personal ? "Your activity" : "Team activity", personal ? "Personal activity plus your work in selected teams. Both profiles may show the same activity." : "Everyone’s recorded team activity. Personal profiles are separate.",
+      personal && sourceChoices.map(({ team, id, input }) => settingRow(team.name, el("p", { class: "ds-settings-help" }, "Only activity tied to your credentials."), input, id)),
+      personal && !sourceChoices.length && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "Personal workspace only. No teams available.")),
+      personal && el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-hint" }, "Older activity without an owner is excluded. Save sources to refresh the preview."))),
     sectionCard("showcase-profile-title", "Profile", personal ? "How you appear on your public page." : "How your team appears on its public page.",
       el("div", { class: "ds-settings-row-full" }, photo.element),
       settingRow("Display name", null, [name, nameError], "showcase-display-name"),
       settingRow("Profile URL", el("p", { id: "slug-hint", class: "ds-settings-help" }, "3–48 lowercase letters or numbers, with single hyphens between them."), [el("div", { class: "slug-field" }, el("span", {}, "/u/"), slug), slugError, el("p", { id: "slug-change-hint", class: "field-hint", hidden: true }, "Changing this address makes the old link unavailable.")], "showcase-slug"),
       settingRow("About you", el("p", { class: "ds-settings-help counter", id: "bio-hint" }, `${bio.value.length} / 160`), [bio, bioError], "showcase-bio")),
-    sectionCard("showcase-layout-title", "Layout & highlights", "Choose how the page reads and what you pin to it.",
+    sectionCard("showcase-layout-title", "Layout & highlights", "Choose a layout and highlights.",
       el("div", { class: "ds-settings-row-full" }, presentation.layoutElement),
       el("div", { class: "ds-settings-row-full" }, presentation.element)),
     sectionCard("showcase-activity-title", "Activity sharing", "What the profile shows about your agents’ work.",
       settingRow("Share activity", el("p", { class: "ds-settings-help", id: "activity-sharing-note" }, "Show agent products, services, broad action labels, status, and receipt times."), showActivity, "showcase-show-activity"),
-      el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-settings-help" }, "Off hides the activity stream. Counts, broad categories, and any highlights you write can still appear on a published profile. Review the preview before saving; saved changes to a published profile become public.")),
-      tokensSupported && settingRow("Show token usage", el("p", { class: "ds-settings-help", id: "token-sharing-note" }, "Show the all-time token total, today’s count, the input, output and cache mix, and totals per agent product. Counts come from each agent’s local session log, sent by the Edith connector. Only counts are shared."), showTokens, "showcase-show-tokens"),
+      el("div", { class: "ds-settings-row-full" }, el("p", { class: "ds-settings-help" }, "Turning this off hides the stream. Counts, categories and highlights may stay public.")),
+      tokensSupported && settingRow("Show token usage", [el("p", { class: "ds-settings-help", id: "token-sharing-note" }, "Share reported counts only · All-time, today, input, output, cache and per product."), el("p", { class: "ds-settings-help" }, "The Edith connector reports local session logs or account usage exports.")], showTokens, "showcase-show-tokens"),
       el("div", { class: "ds-settings-foot" }, feedback, el("span", { class: "ds-settings-note showcase-save-hint" }, saved.published ? "Changes update your public page." : "Saving keeps your profile private."), cancel, save)));
   const urls = state.showcase.urls;
   return [
-    heading(profileTitle, personal ? "Your work across agents and selected teams." : "A shared view of the whole team’s agents and activity.", pill(saved.published ? "Published" : "Unpublished", { tone: saved.published ? "success" : "neutral" })),
+    heading(profileTitle, personal ? "Choose which activity to publish." : "Choose what this team publishes.", pill(saved.published ? "Published" : "Unpublished", { tone: saved.published ? "success" : "neutral" })),
     el("nav", { class: "ds-row", "aria-label": "Public profiles" }, (state.session.orgs || []).filter(org => org.role === "owner").map(org => button(org.kind === "personal" ? "My personal profile" : `${org.name} · Team profile`, () => switchOrg(String(org.id)), { class: "small", disabled: org.id === workspaceId }))),
     state.error && notice(state.error),
     el("div", { class: "showcase-layout" },
@@ -1795,10 +1842,10 @@ function showcaseView() {
         el("section", { class: "ds-settings-card visibility-panel", "aria-labelledby": "showcase-visibility-title" },
           el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id: "showcase-visibility-title" }, "Visibility"), el("p", {}, saved.published ? "Anyone with the link can see this profile." : "Only you can see this profile."))),
           el("div", { class: "ds-settings-row" },
-            el("div", { class: "ds-settings-label" }, el("label", { for: "showcase-published" }, "Publish profile"), el("p", { class: "ds-settings-help", id: "showcase-visibility-note" }, `Shows ${personal ? "your personal workspace and your attributable activity in selected teams" : `everyone’s recorded activity in ${state.session.org.name}`}. ${saved.showActivity ? "Agent products and broad action labels are included." : "The activity stream is off; counts and broad categories can appear."} ${saved.highlights?.length ? "Your saved highlights are included when published. " : ""}Private task text and resource names are never added automatically.`)),
+            el("div", { class: "ds-settings-label" }, el("label", { for: "showcase-published" }, "Publish profile"), visibilityNote),
             el("div", { class: "ds-settings-control" }, el("span", { class: "ds-settings-switch" }, publish, publishState)))),
         form,
-        el("section", { class: "ds-settings-card share-links", "aria-labelledby": "showcase-share-title" }, el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id: "showcase-share-title" }, "Share anywhere"), el("p", {}, "Share the live profile link, or connect the same updates to your website."))), el("div", { class: "ds-settings-row-full share-links-body" },
+        el("section", { class: "ds-settings-card share-links", "aria-labelledby": "showcase-share-title" }, el("header", { class: "ds-settings-head" }, el("div", {}, el("h2", { id: "showcase-share-title" }, "Share anywhere"), el("p", {}, "Copy links or embed your profile."))), el("div", { class: "ds-settings-row-full share-links-body" },
           el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("link", { size: 14 }), "Profile"), el("code", { id: "profile-permalink", class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Profile URL. Scroll horizontally to read." }, publicUrl), copyButton("Copy", () => state.showcase.urls.page, { disabled: !saved.published, "aria-label": "Copy profile URL" })),
           saved.published && el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("code", { size: 14 }), "JSON"), el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "JSON URL. Scroll horizontally to read." }, urls.json), copyButton("Copy", urls.json, { "aria-label": "Copy JSON URL" })),
           saved.published && el("div", { class: "share-link-row" }, el("span", { class: "share-link-label" }, icon("radio", { size: 14 }), "Live API"), el("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": "Live API URL. Scroll horizontally to read." }, urls.stream || `${urls.json}/stream`), copyButton("Copy", urls.stream || `${urls.json}/stream`, { "aria-label": "Copy live API URL" })),
@@ -1808,9 +1855,9 @@ function showcaseView() {
           saved.published && el("div", { class: "profile-link-actions" },
             el("a", { href: urls.page, target: "_blank", rel: "noopener", class: "button-link" }, "Open profile"),
             el("button", { type: "button", class: "ds-button", onclick: event => openShareCardExporter({ slug: saved.slug, jsonUrl: urls.json, displayName: saved.displayName || saved.slug, opener: event.currentTarget }) }, icon("download", { size: 14 }), "Export image")),
-          !saved.published && el("p", { class: "field-hint" }, "Publish to activate the profile, JSON endpoint, and live stream. Unpublishing disables all three."),
-          saved.published && el("details", {}, el("summary", {}, "Live website embed"), el("p", { class: "detail-note" }, "Paste this into your website for live counts, or use EventSource in your own design. JSON and the stream follow the sharing scope saved above."), el("pre", {}, liveEmbed(urls.stream || `${urls.json}/stream`)), copyButton("Copy live embed", liveEmbed(urls.stream || `${urls.json}/stream`))),
-          saved.published && el("details", {}, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages that do not run JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Edith" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Edith" /></a>`))))),
+          !saved.published && el("p", { class: "field-hint" }, "Profile, JSON and stream are available only while published."),
+          saved.published && el("details", { class: "ds-disclosure-inline" }, el("summary", {}, "Live website embed"), el("p", { class: "detail-note" }, "Embed live counts or use EventSource. JSON and stream use saved permissions."), el("pre", {}, liveEmbed(urls.stream || `${urls.json}/stream`)), copyButton("Copy live embed", liveEmbed(urls.stream || `${urls.json}/stream`))),
+          saved.published && el("details", { class: "ds-disclosure-inline" }, el("summary", {}, "Image card embed"), el("p", { class: "detail-note" }, "A scalable snapshot for pages without JavaScript."), el("pre", {}, `<a href="${urls.page}">\n  <img src="${urls.json}/card.svg"\n       alt="My agent activity on Edith" />\n</a>`), copyButton("Copy image embed", `<a href="${urls.page}"><img src="${urls.json}/card.svg" alt="My agent activity on Edith" /></a>`))))),
       el("aside", { class: "showcase-preview ds-preview-panel", "aria-label": "Public preview" },
         el("div", { class: "ds-panel-head" }, el("span", { class: "preview-label" }, icon("eye", { size: 13 }), "Preview"), el("span", { class: "showcase-preview-status" }, sourceIds(draft) !== sourceIds(saved) ? "Save sources to recalculate the preview" : "What others will see")),
         el("div", { class: "ds-preview-body" }, preview))),
@@ -1916,12 +1963,17 @@ async function persistShowcase(published, submit, feedback, profile, controller)
     if (error instanceof AuthError) return expired("Your session expired. Please sign in again.");
     const restoreFocus = document.activeElement === submit || document.activeElement === document.body;
     controller.setPending(false);
-    submit.removeAttribute("aria-busy"); submit.replaceChildren(...original);
+    submit.removeAttribute("aria-busy");
+    if (submit.tagName === "BUTTON") submit.replaceChildren(...original);
     controller.error(errorMessage(error), restoreFocus);
   } finally {
     if (showcaseSaving === request) {
       showcaseSaving = false;
-      if (controller.isCurrent()) { controller.setPending(false); submit.removeAttribute("aria-busy"); submit.replaceChildren(...original); }
+      if (controller.isCurrent()) {
+        controller.setPending(false);
+        submit.removeAttribute("aria-busy");
+        if (submit.tagName === "BUTTON") submit.replaceChildren(...original);
+      }
     }
   }
 }
@@ -2003,7 +2055,7 @@ function workboardPageView() {
     onSelectCanvas: id => setWorkboardCanvas(id),
     onCloseCanvas: () => setWorkboardCanvas(null),
   });
-  return [heading("Workboard", "Shared canvases where agents update progress, pass handoffs, and work in parallel without overwriting each other."), workboardPanel.element];
+  return [heading("Workboard", "Track shared progress and handoffs."), workboardPanel.element];
 }
 function usagePageView() {
   const title = heading("Usage", "Remaining subscription quota and today’s recorded token burn across your connected agents.");
@@ -2073,6 +2125,7 @@ function workPageView() {
     const canPair = ["owner", "member"].includes(state.session.role);
     pushPanel = pushNotificationsView({
       api: scopedApi,
+      workspaceKey: workspaceId,
       isCurrent,
       fail,
       canSubscribe: canPair,
@@ -2084,7 +2137,7 @@ function workPageView() {
   }
   return [heading(view === "inbox" ? "Attention" : "Jobs", view === "inbox"
     ? "Decisions, questions and blockers from your agents."
-    : "The goals your agents are working on, with their context and history."), pushPanel?.promptElement, workPanel.element, pushPanel?.element, runtimePanel?.element];
+    : "Saved tasks, linked activity and context."), pushPanel?.promptElement, workPanel.element, pushPanel?.element, runtimePanel?.element];
 }
 function remotePageView() {
   remotePanel?.dispose();
@@ -2105,12 +2158,12 @@ function remotePageView() {
     onAuthError: () => expired(),
   });
   remotePanel = remoteControlView({ client, ownsClient: true });
-  return [heading("Remote", "Monitor connected sessions, review gated commands, switch between cards and terminal output, and pair devices with end-to-end encryption."), remotePanel.element];
+  return [heading("Remote", "Pair a host, review commands and inspect sessions."), remotePanel.element];
 }
 function approvalsAvailable() { return state.session?.org.kind === "personal" && state.session.role === "owner"; }
 function approvalsPageView() {
-  const title = heading("Memory approvals", "Teammates' agents can ask for something from your memory. Nothing is shared until you review the exact excerpts.");
-  if (!approvalsAvailable()) return [title, empty("Open your personal workspace", "Requests are about your personal memory, so they're answered from your personal workspace.", null, "inbox")];
+  const title = heading("Memory approvals", "Review exact personal excerpts requested by teammates’ agents.");
+  if (!approvalsAvailable()) return [title, empty("Open your personal workspace", "Answer from your personal workspace.", null, "inbox")];
   const workspaceId = state.session.org.id, epoch = authEpoch;
   approvalsPanel = approvalsView({ api: workspaceApi(workspaceId), fail: error => { if (error instanceof AuthError) expired(); },
     isCurrent: () => !sessionMutation && authEpoch === epoch && state.view === "approvals" && state.session?.org.id === workspaceId });
@@ -2159,7 +2212,7 @@ function accountView() {
   const billing = state.view === "billing";
   const workspaceId = state.session.org.id;
   const title = billing ? "Plan & billing" : "Workspace";
-  const description = billing ? "Your current plan, access, and subscription details. All in one place." : "A shared space with clear boundaries. Manage people, permissions, and processing.";
+  const description = billing ? "Plan, access and subscription." : "Manage people, permissions and processing.";
   if (!["owner", "member"].includes(state.session.role) || (billing && state.session.role !== "owner")) return [heading(title, description), empty("Managed by your workspace owner", "Sign in with your own account to manage this workspace.")];
   if (!state.account || state.account.view !== state.view) return [heading(title, description), state.error ? notice(state.error, loadAccount) : settingsSkeleton(billing ? 2 : 3)];
   const fail = error => { if (workspaceId === state.session?.org.id && error instanceof AuthError) expired("Your session expired. Please sign in again."); };
@@ -2455,7 +2508,7 @@ async function boot() {
   // Warm the public policy for sign-out too; a failed policy check never stops
   // an existing session or makes signup available by assumption.
   loadSignupPolicy().catch(() => {});
-  root.replaceChildren(el("main", { class: "auth boot-loader", role: "status" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 27, height: 27, alt: "" }), el("span", { class: "ds-spinner", "aria-hidden": "true" }), el("p", { class: "muted" }, "Opening your workspace…")));
+  root.replaceChildren(el("main", { class: "auth boot-loader", role: "status" }, el("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 27, height: 27, alt: "" }), pixelLoader({ variant: "drive", size: "sm", label: "Opening your workspace…" })));
   if (invited) { await openAuth(pendingInviteEntry ? "" : "This invite link could not be read. Ask for a fresh link, or enter a code manually."); return; }
   const hash = location.hash.slice(1), joining = hash.startsWith("join="), recovery = joining ? emailLinkRecovery(hash.slice(5)) : null;
   // Email bearer links must leave the address bar on both success and failure.

@@ -58,7 +58,7 @@ final class TerminalResizeTests: XCTestCase {
         XCTAssertEqual(sent.count, 1, "a reconnect does not resend when the host already matches")
     }
 
-    func testSizeLockShowsChipAndStopsRetrying() async throws {
+    func testUnconfirmedResizeIsDistinctFromHostLockAndStopsRetrying() async throws {
         let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(40))
         var sent = 0
         resize.send = { _ in sent += 1; return true }
@@ -67,7 +67,8 @@ final class TerminalResizeTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         resize.hostReported(cols: 120, rows: 40) // the Mac kept its size
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertTrue(resize.sizeLocked)
+        XCTAssertTrue(resize.resizeUnconfirmed, "unconfirmed resize should be flagged without falsely asserting host lock")
+        XCTAssertFalse(resize.sizeLocked, "only an explicit host lock sets sizeLocked")
         resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(sent, 1, "no retry until the viewport changes")
@@ -75,13 +76,32 @@ final class TerminalResizeTests: XCTestCase {
         resize.update(viewport: CGSize(width: 500, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(sent, 2)
-        XCTAssertFalse(resize.sizeLocked)
+        XCTAssertFalse(resize.resizeUnconfirmed)
         resize.hostReported(cols: 64, rows: 20)
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertFalse(resize.sizeLocked, "confirmed by the host")
+        XCTAssertEqual(resize.resizeStatus, .idle, "confirmed by the host")
     }
 
-    func testHeightOnlyMismatchLocksAndFailedSendAllowsRetry() async throws {
+    func testStaleConfirmationIsCancelledWhenViewportReturnsToHostGrid() async throws {
+        let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(80))
+        var sent: [TerminalResizeCoordinator.Grid] = []
+        resize.send = { sent.append($0); return true }
+        resize.hostReported(cols: 64, rows: 20)
+
+        // Send Grid A (45x20), arm confirmation timer.
+        resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(sent, [.init(cols: 45, rows: 20)])
+
+        // Viewport returns to current host grid (64x20) before A's timer fires.
+        resize.update(viewport: CGSize(width: 500, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(resize.resizeStatus, .idle, "stale confirmation for Grid A must not fire")
+        XCTAssertFalse(resize.resizeUnconfirmed)
+        XCTAssertFalse(resize.sizeLocked)
+    }
+
+    func testHeightOnlyMismatchMarksUnconfirmedAndFailedSendAllowsRetry() async throws {
         let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(40))
         var shouldSucceed = false
         var attempts = 0
@@ -95,6 +115,7 @@ final class TerminalResizeTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(attempts, 1)
         XCTAssertTrue(resize.sentGrids.isEmpty)
+        XCTAssertEqual(resize.resizeStatus, .sendFailed)
 
         shouldSucceed = true
         resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
@@ -102,12 +123,31 @@ final class TerminalResizeTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
         XCTAssertEqual(resize.sentGrids, [.init(cols: 45, rows: 20)])
 
-        // Same cols (45) but different rows (40) means height is locked on Mac.
+        // Same cols (45) but different rows (40) means height did not confirm.
         resize.hostReported(cols: 45, rows: 40)
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertTrue(resize.sizeLocked, "height-only lock must still show chip")
+        XCTAssertTrue(resize.resizeUnconfirmed, "height-only mismatch must remain unconfirmed")
 
         resize.hostReported(cols: 45, rows: 20)
-        XCTAssertFalse(resize.sizeLocked, "exact cols and rows clears lock")
+        XCTAssertEqual(resize.resizeStatus, .idle, "exact cols and rows clears state")
+    }
+
+    func testSameGridViewportUpdateDoesNotCancelActiveConfirmation() async throws {
+        let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(60))
+        var sent = 0
+        resize.send = { _ in sent += 1; return true }
+        resize.hostReported(cols: 120, rows: 40)
+
+        // 351x310 -> 45x20
+        resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(resize.resizeStatus, .pending)
+
+        // 354x312 also resolves to 45x20 — must NOT cancel the active confirmation timer.
+        resize.update(viewport: CGSize(width: 354, height: 312), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(resize.resizeStatus, .unconfirmed, "confirmation timer must survive same-grid updates")
     }
 }

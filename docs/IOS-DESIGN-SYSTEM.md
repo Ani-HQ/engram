@@ -25,7 +25,7 @@ This document defines the visual tokens, component primitives, motion grammar, a
 
 1. **Canonical accent only.** Never hardcode raw hex greens (`#059669`, `#10b981`) or system colors for semantic UI. Use `Theme.*`.
 2. **Continuous concentric radii.** Always use `RoundedRectangle(cornerRadius: ..., style: .continuous)`. Outer panels use `DS.rPanel` (16pt); nested code blocks/controls inside panels use `DS.rControl` (10pt) with `inset: true` so strokes never double up heavily.
-3. **One icon pack.** Prefer `Glyph` for the 16 bundled Lucide icons exported by `prepare-assets.sh`: `arrow-up`, `bell`, `check`, `chevron-right`, `circle-alert`, `circle-check`, `eye`, `inbox`, `link`, `lock`, `mic`, `plus`, `settings-2`, `square`, `terminal`, `triangle-alert`. Keep `qrcode.viewfinder` as SF Symbol until a Lucide equivalent is bundled.
+3. **One icon pack.** Prefer `Glyph` for the 20 bundled Lucide icons exported by `prepare-assets.sh`: `arrow-down`, `arrow-up`, `bell`, `check`, `chevron-down`, `chevron-right`, `circle-alert`, `circle-check`, `circle-x`, `eye`, `inbox`, `link`, `lock`, `mic`, `plus`, `settings-2`, `square`, `terminal`, `triangle-alert`, `x`. Keep `qrcode.viewfinder` as SF Symbol until a Lucide equivalent is bundled.
 4. **Truthful state.** Color alone never carries meaning — pair a dot or icon with visible words (`StatusPill`, `ConnectionPill`). Pulse only when genuinely active/connected.
 5. **No italics, no serif, no negative tracking.** Reserve positive tracking (`0.6`) strictly for optional uppercase mono section kickers.
 6. **Minimum 44pt targets.** Every interactive control (buttons, icon buttons, rows, segmented toggles, copy controls) provides a `>= 44pt` touch target.
@@ -59,15 +59,16 @@ All `ds-*` asset tokens come from `apps/edith-ios/prepare-assets.sh`. Extended t
 | `Theme.success` | `ds-success` | `#0f7a53` | `#83dcb0` | Connected / approved text |
 | `Theme.warning` | `ds-warning` | `#9a5b06` | `#edc686` | Needs review / caution text |
 | `Theme.danger` | `ds-danger` | `#b92b27` | `#f0aaa5` | Destructive / denied text |
-| `Theme.accentTint` | adaptive α | `9%` | `14%` | Accent pill / notice fill |
-| `Theme.successTint` | adaptive α | `9%` | `14%` | Success pill / notice fill |
-| `Theme.warningTint` | adaptive α | `9%` | `14%` | Warning pill / notice fill |
+| `Theme.accentTint` | adaptive α | `6%` | `14%` | Accent pill / notice fill |
+| `Theme.successTint` | adaptive α | `6%` | `14%` | Success pill / notice fill |
+| `Theme.warningTint` | adaptive α | `6%` | `14%` | Warning pill / notice fill |
 | `Theme.dangerTint` | adaptive α | `9%` | `14%` | Destructive button / notice fill |
 | `Theme.hoverBg` | adaptive α | `ink 4.5%` | `ink 6%` | Quiet button hover |
-| `Theme.pressBg` | adaptive α | `ink 8.5%` | `ink 10%` | Tactile row/secondary press |
+| `Theme.pressBg` | adaptive α | `ink 8.5%` | `ink 10%` | Tactile row/secondary/quiet press |
 | `Theme.selectedBg` | adaptive α | `accent 9%` | `ink 8%` | Selected row/option |
-| `Theme.overlayScrim` | adaptive α | `ink 36%` | `#000 62%` | Modal/camera scrim |
+| `Theme.overlayScrim` | adaptive α | `ink 36%` | `#000 62%` | Modal scrim |
 | `Theme.shadowColor` | adaptive α | `ink 8%` | `#000 36%` | Floating chrome only |
+| `Theme.cameraScrim` | fixed α | `#000 62%` | `#000 62%` | Appearance-independent QR viewfinder scrim (`cameraChromeFill`, `cameraPromptFill`, `cameraChromeStroke`, `cameraChromePress`, `cameraInk`, `cameraBracket`, `cameraBackdrop`) |
 
 ### Verified WCAG AA Contrast Ratios
 
@@ -81,9 +82,10 @@ All `ds-*` asset tokens come from `apps/edith-ios/prepare-assets.sh`. Extended t
 | `accentInk` on `accent` | **5.34:1** | **9.36:1** |
 | `accent` on `paper` | **5.15:1** | **10.93:1** |
 | `accent` on `surface` | **5.34:1** | **10.17:1** |
-| `accent` / `success` on `accentTint` (`surface`) | **4.72:1** | **7.79:1** |
-| `accent` on `accentTint` (`paper`) | **4.55:1** | — |
-| `warning` on `warningTint` (`surface`) | **4.79:1** | **7.83:1** |
+| `accent` on `accentTint` (`surface`) | **4.92:1** | **7.51:1** |
+| `accent` on `accentTint` (`paper`) | **4.75:1** | **8.08:1** |
+| `success` on `successTint` (`surface`) | **4.92:1** | **7.75:1** |
+| `warning` on `warningTint` (`surface`) | **5.00:1** | **7.83:1** |
 | `danger` on `dangerTint` (`surface`) | **5.31:1** | **6.87:1** |
 
 Every semantic pair passes WCAG AA (`>= 4.5:1`) in both Light and Dark mode.
@@ -116,9 +118,9 @@ Rules:
 - **Contrast clamping.** 16–231 use the xterm 6×6×6 cube, 232–255 the gray ramp, truecolor is literal. Then inverse swaps foreground/background, dim blends the foreground 25% toward its background (never `.opacity()`), and the final pair is clamped to 4.5:1 by the smallest blend toward black or white.
 - **Italic is never rendered** (rule 5). Bold uses `Theme.mono.weight(.semibold)`.
 - **Sanitized text only.** C0/C1 controls and BiDi overrides (`U+202A–202E`, `U+2066–2069`, `U+061C`, `U+200E/200F`) become `U+FFFD` so cell offsets stay aligned; raw `PtyChunk` output is plain text in `CodeBlock`, never Markdown.
-- **Cursor.** Writable: `Theme.accent` block with `Theme.accentInk` glyph. Read-only: `Theme.pressBg` with a `Theme.muted` underline. Hidden while recovering, reconnecting or exited. Static (no blink).
+- **Cursor.** Writable: `Theme.accent` block with `Theme.accentInk` glyph. Read-only: preserves resolved contrast-clamped foreground/background pair with a solid underline. Hidden while recovering, reconnecting or exited. Static (no blink).
 - **Scrollback.** Up to 500 lines / 1 MiB. The view follows the live bottom until the user scrolls up, then shows the floating `JumpToLivePill` (`Theme.surface` capsule, `Theme.accent` text, `.cardElevation(.floating)`, 44pt).
-- **Size lock.** When a terminal on the Mac controls the size, show `StatusPill("Size controlled on Mac", icon: "lock")` and scroll horizontally at the host's columns.
+- **Size lock.** When a terminal on the Mac controls the size, show `StatusPill("Size controlled on Mac", icon: "lock")` inside the fixed 44pt terminal header (replacing the `Terminal` label and dimensions so canvas height never changes) and scroll horizontally at the host's columns.
 
 ## Typography Scale (Dynamic Type Friendly)
 
@@ -147,10 +149,11 @@ All text uses semantic SwiftUI styles so it scales cleanly with Dynamic Type.
 - **Targets & Sizes:** `minTap` (44), `ctaHeight` (52), `maxContentWidth` (720), `markXS` (20), `markSM` (28), `markMD` (34), `markLG` (40), `markXL` (56), `iconSM` (14), `iconMD` (18), `iconLG` (20).
 - **Motion:**
   - `DS.springPress`: `.spring(response: 0.24, dampingFraction: 0.78)` — tactile button/row press with `DS.pressScale = 0.985`.
-  - `DS.springContent`: `.spring(response: 0.32, dampingFraction: 0.86)` — content transitions, copy feedback, disclosures.
+  - `DS.springToggle`: `.spring(response: 0.28, dampingFraction: 0.82)` — `EdithToggleStyle` thumb travel (44×26pt capsule, 3pt inset, 20pt thumb stretching to 23pt on press).
+  - `DS.springContent`: `.spring(response: 0.32, dampingFraction: 0.86)` — content transitions, copy feedback, disclosures, segmented control thumb.
   - `DS.fast` (120ms easeOut) & `DS.base` (180ms easeOut) — color/border state transitions.
   - `DS.pulse`: 1.35s repeatForever easeInOut — strictly for live `StatusDot` indicators when `pulsing == true`.
-  - **Reduced Motion:** `TactilePressModifier`, `StatusDot`, `CodeBlock`, and all four `ButtonStyle`s check `@Environment(\.accessibilityReduceMotion)` and disable scaling, pulsing, and spring motion when enabled.
+  - **Reduced Motion:** `TactilePressModifier`, `TactilePressStyle`, `EdithToggleStyle`, `EdithPixelLoader`, `EdithSegmented`, `StatusDot`, `CopyChip`, and all four `ButtonStyle`s check `@Environment(\.accessibilityReduceMotion)` and disable scaling, pulsing, and spring motion when enabled.
 
 ## Accessibility Checklist
 
@@ -162,7 +165,7 @@ All text uses semantic SwiftUI styles so it scales cleanly with Dynamic Type.
 
 ## Component API Reference
 
-All existing symbols (`Theme`, `BrandCatalog`, `BrandMark`, `Glyph`, `PrimaryAction`, `DestructiveAction`, `RichInlineText`, `ConnectionPill`, `.panel(_:padding:)`, `InlineLoader`, `Notice`) remain source-compatible.
+All core symbols (`Theme`, `BrandCatalog`, `BrandMark`, `IconTile`, `Glyph`, `EdithToggleStyle`, `EdithPixelLoader`, `LoadingLabel`, `EdithSegmented`, `PrimaryAction`, `SecondaryAction`, `DestructiveAction`, `QuietAction`, `RichInlineText`, `CopyChip`, `CodeBlock`, `KeyValueRow`, `StatusPill`, `ConnectionPill`, `InlineLoader`, `Notice`, `EmptyStateCard`, `RecessedTextInput`, `FourDigitCodeField`) live in `Theme.swift`.
 
 ### Containers & Dividers
 
@@ -220,11 +223,13 @@ StatusPill(label: "Revoked", tone: .danger, dot: true, compact: true)
 ConnectionPill(state: relay.state, paired: model.activeHost != nil)
 ```
 
-### Buttons & Tactile Press
+### Buttons, Toggles, Loaders & Tactile Press
 
 ```swift
-Button("Approve once") { ... }
-    .buttonStyle(PrimaryAction())
+Button { ... } label: {
+    LoadingLabel(title: "Approve once", loadingTitle: "Sending…", isLoading: sending)
+}
+.buttonStyle(PrimaryAction(isLoading: sending))
 
 Button("Enter code manually") { ... }
     .buttonStyle(SecondaryAction())
@@ -234,6 +239,17 @@ Button("Deny") { ... }
 
 Button("Or sign in with email") { ... }
     .buttonStyle(QuietAction())
+
+Toggle("Auto-wrap terminals", isOn: $enabled)
+    .toggleStyle(EdithToggleStyle())
+
+EdithPixelLoader(variant: .dots, size: .md, tint: Theme.accent)
+EdithPixelLoader(variant: .orbit, size: .lg, tint: Theme.accent)
+
+EdithSegmented(selection: $filter, options: [
+    EdithSegmentedOption(value: .actionable, label: "Actionable"),
+    EdithSegmentedOption(value: .all, label: "All")
+])
 
 // For clickable rows / cards
 .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
@@ -299,7 +315,7 @@ SpawnSessionForm(catalog: catalog, catalogTimedOut: false, allowed: true, canTyp
 ## Wave 2 Adoption Checklist
 
 - **`FleetView.swift`:** Replace negative bleed (`-16pt`) on `Quick steer`, unify cards on `GroupedListCard` + `InsetDivider(inset: 64)`, use `CodeBlock(inset: true)` inside `Example session` card (remove double 16pt border & duplicate CTA), replace raw `Disconnect` height (`36pt`) with `>= 44pt` target, use `StatusPill` and `EmptyStateCard`.
-- **`SessionDetailView.swift`:** Add `StatusPill` (pulsing only while genuinely running) + `Observed`/`Live PTY` pill, use `CodeBlock(copyable: true, inset: true)` inside `Activity` and `TerminalView`/`DiffView`, replace plain `No output yet` text with `EmptyStateCard`, use `TactilePressStyle` on `QuickKeys`, add top `InsetDivider` above floating `safeAreaInset`.
+- **`SessionDetailView.swift`:** Add `StatusPill` (pulsing only while genuinely running) + `Observed + hook` / `Live terminal` (+ `Read-only` when PTY write is not permitted) pill, use `CodeBlock(copyable: true, inset: true)` inside `Activity` and `TerminalView`/`DiffView`, replace plain `No output yet` text with `EmptyStateCard`, use `TactilePressStyle` on `QuickKeys`, add top `InsetDivider` above floating `safeAreaInset`, keep a fixed 44pt terminal header and compact 28pt strip for `Live terminal`.
 - **`DecisionViews.swift`:** Standardize `AttentionRow` dot/brand alignment, frame pending `GateReview`/`NativeReview` with `StatusTone.warning.border`, use `CodeBlock(copyable: true, inset: true)` for commands, use `KeyValueRow` for verification details, allow `Deny` / `Approve once` to adapt cleanly under large Dynamic Type, use `EmptyStateCard` for inbox empty/no-search states.
 - **`SteerBar.swift`:** Fix send and dictating mic foregrounds from `Theme.surface` to `Theme.accentInk`, use `.continuous` `DS.rBar` with `.cardElevation(.floating)`, color `voice.errorMessage` with `Theme.danger`, add `tactilePress` feedback on mic.
 - **`SignInView.swift` / `PairDeviceView.swift` / `QRScannerView.swift`:** Remove `.accentColor(.clear)` (keep `.tint(.clear)`), style `FourDigitCodeField` with `Theme.codeDisplay.monospacedDigit()`, keep horizontal inset on `Notice` inside `Form`, unify pairing confirmation states with `SurfaceCard` / `InlineLoader`, add darkened `Theme.overlayScrim` viewfinder cutout in `QRScannerView`.

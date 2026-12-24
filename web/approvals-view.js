@@ -64,14 +64,14 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
     const list = h("div", { class: "approvals-list" }, pending.map(pendingCard));
     body.replaceChildren(
       section("Waiting for you", pending.length,
-        pending.length ? list : quiet("inbox", "Nothing waiting", "When a teammate's agent asks for something from your memory, it shows up here and by email.")),
+        pending.length ? list : quiet("inbox", "Nothing waiting", "Requests appear here and by email.")),
       section("Active 90-day approvals", grants.length,
-        grants.length ? h("ul", { class: "approvals-grants" }, grants.map(grantRow)) : h("p", { class: "field-hint" }, "None. A 90-day approval lets one teammate get excerpts you already approved on a topic without asking again.")),
+        grants.length ? h("ul", { class: "approvals-grants" }, grants.map(grantRow)) : h("p", { class: "field-hint" }, "A 90-day approval reuses approved excerpts for one teammate and topic.")),
       rules.length || rulesError ? section("Automatic sharing", rules.length || null,
-        h("p", { class: "field-hint" }, "Rules made through the API that copy new matching memories to a team. Each one stops after 90 days unless you renew it. Stopping or expiring never removes what was already shared."),
+        h("p", { class: "field-hint" }, "API rules copy matching new memories to a team. Renew after 90 days. Stopping leaves earlier shares intact."),
         rulesError ? notice(rulesError, "danger", true) : h("ul", { class: "approvals-grants" }, rules.map(ruleRow))) : null,
       history.length ? section("Past requests", null, h("ul", { class: "approvals-history" }, history.map(historyRow))) : null,
-      h("p", { class: "field-hint approvals-gaps" }, "Known limits: excerpt matching is simple and can miss things or suggest the wrong ones, so your review is the privacy control. Revoking a share removes it from the team, but an agent that already read it keeps what it read."));
+      h("p", { class: "field-hint approvals-gaps" }, "Check every excerpt. Matching can miss details. Revocation cannot recall earlier reads."));
     staggerIn(list);
   }
 
@@ -82,7 +82,7 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
       h("header", { class: "approvals-card-head" },
         h("div", {},
           h("h3", { id: `${prefix}-${item.id}` }, `${item.requester} asked`),
-          h("p", { class: "approvals-meta" }, `From their agent in ${item.team.name} · `, statusPill(remaining, { tone: remaining === "Lapsed" ? "neutral" : "warning", live: remaining !== "Lapsed", dot: true }))),
+          h("p", { class: "approvals-meta" }, `From their agent in ${item.team.name} · `, statusPill(remaining, { tone: remaining === "Lapsed" ? "neutral" : "warning", live: false, dot: true }))),
         !reviewing && h("div", { class: "ds-row" },
           button("Decline", () => decline(item), { class: "text small", disabled: busy.has(item.id) }),
           button([icon("eye", { size: 14 }), "Review excerpts"], () => review(item), { class: "primary small", disabled: busy.has(item.id) }))),
@@ -92,11 +92,11 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
 
   function reviewPanel(item) {
     const state = open;
-    if (state.loading) return h("div", { class: "approvals-review", "aria-busy": "true" }, pixelLoader({ variant: "orbit", label: "Finding excerpts in your memory…" }));
+    if (state.loading) return h("div", { class: "approvals-review", "aria-busy": "true" }, pixelLoader({ variant: "surfer", label: "Finding excerpts in your memory…" }));
     if (state.error) return h("div", { class: "approvals-review" }, notice(state.error, "danger", true), h("div", { class: "ds-row" }, button("Close", () => { open = null; render(); }, { class: "text small" }), button("Try again", () => review(item), { class: "small" })));
     const candidates = state.candidates;
     if (!candidates.length) return h("div", { class: "approvals-review" },
-      quiet("search", "Nothing in your memory matched", `Declining tells ${item.requester} you didn't share anything. It doesn't say why.`),
+      quiet("search", "Nothing in your memory matched", `${item.requester} sees only that nothing was shared.`),
       h("div", { class: "ds-action-bar" }, h("span"), h("div", { class: "ds-action-bar-actions" }, button("Close", () => { open = null; render(); }, { class: "text small" }), button("Decline", () => decline(item), { class: "small" }))));
 
     const nodes = candidates.map((candidate, index) => {
@@ -126,18 +126,18 @@ export function approvalsView({ api, fail = () => {}, isCurrent = () => true, no
       approve.disabled = state.saving || !selected.length || invalid || !state.acknowledged || !topicOk;
       if (!state.saving) approve.replaceChildren(icon("check", { size: 14 }), selected.length ? `Approve ${plural(selected.length, "excerpt")}` : "Approve excerpts");
       noteLine.textContent = invalid ? "Keep a continuous part of each selected excerpt, or uncheck it."
-        : !selected.length ? "Select what to share. Nothing is preselected."
+        : !selected.length ? "Select excerpts. None preselected."
         : !topicOk ? "Name the topic for the 90-day approval."
         : !state.acknowledged ? "Confirm your review to approve." : `${plural(selected.length, "excerpt")} ready.`;
     }
     const list = h("div", { class: "sharing-candidates" }, nodes);
     const panel = h("div", { class: "approvals-review" },
-      notice(state.method === "model" ? "Jev proposed these excerpts. Suggestions can be wrong; check every word." : "Text matching proposed these. It can be wrong; check every word.", "warning"),
+      notice(state.method === "model" ? "Jev suggestions can be wrong. Review each word." : "Text matches can be wrong. Review each word.", "warning"),
       h("p", { class: "sharing-edit-hint", id: `${prefix}-edit-hint` }, "You can shorten an excerpt but not add to it."),
       list,
       h("fieldset", { class: "approvals-mode" }, h("legend", {}, "How long"),
-        h("label", { class: "approvals-choice" }, once, h("span", {}, h("strong", {}, "Just this once"), h("small", {}, "Only this answer. The next question asks you again."))),
-        h("label", { class: "approvals-choice" }, standing, h("span", {}, h("strong", {}, `${item.requester}, this topic, for 90 days`), h("small", {}, "Later questions on this topic get excerpts you've already approved, without asking. Anything new still comes to you."))),
+        h("label", { class: "approvals-choice" }, once, h("span", {}, h("strong", {}, "Just this once"), h("small", {}, "Ask again next time."))),
+        h("label", { class: "approvals-choice" }, standing, h("span", {}, h("strong", {}, `${item.requester}, this topic, for 90 days`), h("small", {}, "Reuse only approved excerpts for this topic. Review anything new."))),
         h("label", { class: "field approvals-topic" }, h("span", { class: "ds-mono-label" }, "Topic"), topic)),
       h("label", { class: "sharing-acknowledgment" }, acknowledge, h("span", {},
         h("strong", {}, `I reviewed the selected text and want to share it with ${item.team.name}.`),

@@ -21,7 +21,7 @@ export function signupAdminPanel({ session, api, fail = () => {}, copy, isCurren
   const pendingLinks = new Map();
   const pendingSends = new Map();
   const email = h("input", { type: "email", autocomplete: "email", placeholder: "friend@example.com", maxlength: 254 });
-  const sendToggle = h("input", { type: "checkbox", class: "ds-switch", disabled: true });
+  const sendToggle = h("input", { type: "checkbox", class: "ds-switch", role: "switch", disabled: true });
   const sendToggleLabel = h("label", { class: "signup-send-toggle" }, sendToggle, "Email the invite link to this address");
   const issueLabel = () => sendToggle.checked ? [icon("mail", { size: 14 }), "Create and email invite"] : [icon("plus", { size: 14 }), "Create invite link"];
   const issue = h("button", { type: "submit", class: "small primary" }, ...issueLabel());
@@ -93,13 +93,13 @@ export function signupAdminPanel({ session, api, fail = () => {}, copy, isCurren
       ? action(sendLabel(), event => sendEmailFor({ id: inviteId, email: address }, event.currentTarget), { class: "small" })
       : null;
     const deliveryNote = emailDelivery === "sent"
-      ? `This ${noun} was emailed to ${address}. You can also copy it below.`
+      ? `Emailed to ${address}.`
       : emailDelivery === "demo"
-        ? `Preview mode: no real email was sent locally. Copy this ${noun} below to test it.`
+        ? "Preview only. No email sent."
         : emailDelivery === "skipped" || emailDelivery === "failed"
-          ? `The email could not be sent right now. Copy this ${noun} and share it privately, or try Send email again.`
+          ? "The email could not be sent right now. Copy privately or retry Send email."
           : "Generating an invitation does not send an email.";
-    codeRegion.replaceChildren(h("strong", {}, address ? `Bound to ${address}` : "Single-use link · not bound to an email yet"), h("p", {}, `Copy this ${noun} and share it privately. ${address ? "Only this email address may verify and claim it." : "The first person to verify an email address claims it; entering an email alone does not reserve it."} You can copy an unused invitation's link again from the list below. ${deliveryNote}`), secretInput,
+    codeRegion.replaceChildren(h("strong", {}, address ? `Bound to ${address}` : "Single-use link · not bound to an email yet"), h("p", {}, `Copy privately. ${address ? `Only ${address} can claim this.` : "The first person to verify an email address claims it."} ${deliveryNote}`), secretInput,
       h("div", { class: "form-actions" }, reveal, copyCode, sendNow, action(`Done · clear ${noun}`, clearSecret, { class: "text small" })));
   };
   const copyLabel = () => [icon("link", { size: 14 }), "Copy link"];
@@ -152,23 +152,25 @@ export function signupAdminPanel({ session, api, fail = () => {}, copy, isCurren
           const result = await api.revokeSignupInvite(invite.id);
           if (!current()) return;
           invites = invites.map(item => item.id === invite.id ? result.invite : item); renderList(more);
-          feedback.textContent = result.revocationPending ? "Revocation is pending. The code is revoked; free access removal is still queued. Refresh or retry to check completion." : "Invite code and its free access have been revoked.";
+          feedback.textContent = result.revocationPending ? "Code revoked, but free access removal is still queued. Retry to check." : "Invite code and its free access have been revoked.";
         } catch (error) { if (current()) { fail(error); feedback.textContent = error.message || "Revocation could not be confirmed. Refresh and try again."; button.disabled = false; } }
       }, { class: "text small" });
       return h("div", { class: "token-row signup-invite-row" }, h("div", { class: "signup-invite-info" }, h("span", {}, invite.email || "Unbound invitation"), h("small", {}, invite.email ? "Bound to this email" : "First verified email claims it"), h("small", {}, signupInviteStatus(invite)), h("small", {}, invite.redeemedAt ? `Redeemed ${date(invite.redeemedAt)}${invite.accessExpiresAt ? ` · Access ends ${date(invite.accessExpiresAt)}` : ""}` : `Unused invitation expires ${date(invite.expiresAt)}`)), h("div", { class: "signup-invite-actions" }, copyLink, sendEmail, (!invite.revokedAt || pending) && revoke));
-    }) : [h("p", { class: "detail-note" }, "No invitations yet. Create one above to share early access.")]), ...(more ? [h("p", { class: "field-hint" }, "Showing the 100 newest invitations. Older invitations are not shown here.")] : []));
+    }) : [h("p", { class: "detail-note" }, "No invitations yet. Create one above to share early access.")]), ...(more ? [h("p", { class: "field-hint" }, "Showing the 100 newest invitations.")] : []));
   };
   const refresh = async () => {
     const id = ++request;
     clearPendingLinks();
     clearPendingSends();
+    list.setAttribute("aria-busy", "true");
     list.replaceChildren(h("p", { role: "status", class: "sr-only" }, "Loading invitations…"),
       ...[0, 1, 2].map(() => h("div", { class: "ds-skeleton-row", "aria-hidden": "true" }, h("span", {}), h("span", {}), h("span", {}), h("span", {}))));
     try {
       const result = await api.signupInvites();
       if (!current() || id !== request || !panel.open) return;
+      list.removeAttribute("aria-busy");
       invites = result.invites || []; loaded = true; hasMore = result.more === true; renderList(hasMore);
-    } catch (error) { if (current() && id === request && panel.open) { fail(error); list.replaceChildren(h("p", { class: "detail-note" }, error.message || "Invitations could not be loaded.")); } }
+    } catch (error) { if (current() && id === request && panel.open) { list.removeAttribute("aria-busy"); fail(error); list.replaceChildren(h("p", { class: "detail-note" }, error.message || "Invitations could not be loaded.")); } }
   };
   const form = h("form", { class: "stack", onsubmit: async event => {
     event.preventDefault(); if (!current() || issue.disabled) return;
@@ -188,18 +190,19 @@ export function signupAdminPanel({ session, api, fail = () => {}, copy, isCurren
       email.value = "";
       sendToggle.checked = false;
       sendToggle.disabled = true;
-      if (delivery === "sent") feedback.textContent = `Invite emailed to ${result.invite.email}. Only that email can verify and claim it. The 60-day access period starts after verification.`;
-      else if (delivery === "demo") feedback.textContent = `Preview mode: invite created for ${result.invite.email} (no real email sent locally). Copy the link below to test it.`;
-      else if (delivery === "skipped" || delivery === "failed") feedback.textContent = `Invite created for ${result.invite.email}, but the email could not be sent right now. Copy the link below or try Send email again.`;
-      else feedback.textContent = result.invite.email ? "Invite created. Only the bound email can verify and claim it. The 60-day access period starts after verification." : "Single-use invitation created. The first verified email claims it and starts 60 days of unlimited knowledge transfers. Jev is separate.";
+      if (delivery === "sent") feedback.textContent = `Invite emailed to ${result.invite.email}.`;
+      else if (delivery === "demo") feedback.textContent = `Preview mode: invite created for ${result.invite.email} (no real email sent locally).`;
+      else if (delivery === "skipped" || delivery === "failed") feedback.textContent = "Invite created, but the email could not be sent right now. Copy privately or retry Send email.";
+      else feedback.textContent = "Invite created.";
     } catch (error) { if (current() && panel.open && id === request) { fail(error); feedback.textContent = error.message || "The invite could not be created."; } }
     finally { issue.disabled = false; issue.removeAttribute("aria-busy"); syncSendToggle(); }
-  } }, h("label", { class: "field" }, "Bind to an email (optional)", email), h("p", { class: "field-hint" }, "Leave blank for a single-use link the first verified email can claim. Enter an email to restrict the invitation to that address."), sendToggleLabel, issue);
+  } }, h("label", { class: "field" }, "Bind to an email (optional)", email), h("p", { class: "field-hint" }, "Blank allows the first verified email. An address restricts who can claim it."), sendToggleLabel, issue);
   const panel = h("details", { class: "account-section signup-admin", ontoggle: () => {
     if (!panel.open) { clearSecret(); clearPendingLinks(); clearPendingSends(); ++request; }
     else if (!loaded) refresh();
   } }, h("summary", {}, "Early access invitations"), h("div", { class: "signup-admin-content stack" },
-    h("p", { class: "detail-note" }, "Operator access · Friends get 60 days of unlimited knowledge transfers in a personal workspace after email verification, with no card required. Jev has separate permission and usage costs. An unused invitation expires after seven days."), form, codeRegion, feedback,
+    h("p", { class: "detail-note" }, "Personal workspace · 60 days of unlimited knowledge transfers after verification · No card required."),
+    h("p", { class: "field-hint" }, "Unused invitations expire in 7 days. Jev has separate permission and usage costs."), form, codeRegion, feedback,
     h("div", { class: "form-actions" }, action([icon("refresh-cw", { size: 14 }), "Refresh invitations"], () => { clearSecret(); refresh(); }, { class: "small" })), list));
   return { element: panel, clearSecrets() { ++request; clearPendingLinks(); clearPendingSends(); clearSecret(); }, dispose() { active = false; ++request; clearPendingLinks(); clearPendingSends(); clearSecret(); email.value = ""; sendToggle.checked = false; sendToggle.disabled = true; } };
 }

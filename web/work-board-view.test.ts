@@ -346,4 +346,165 @@ describe('live fleet quick-steer strip and pending badge callback', () => {
     view.refreshQuietly(); await tick();
     expect(root.textContent).toContain('Could not refresh');
   });
+
+  test('separates native, agent-reported, and unverified evidence labels and keeps waiting rows static', async () => {
+    const reported = { ...request, id: 'ear_rep', source: 'reported', canDecide: false };
+    const unknown = { ...request, id: 'ear_unk', source: 'unknown', canDecide: false };
+    const view = executionAttentionView({
+      api: {
+        attention: async () => listResult([request, reported, unknown]),
+        attentionRequest: async (id: string) => payload([request, reported, unknown].find(r => r.id === id) as any),
+      },
+      requestId: request.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(root.textContent).toContain('Native adapter context');
+    expect(root.textContent).not.toContain('Agent-reported context · Read-only');
+    // Waiting rows must not use pulsing live dots or working presence.
+    const pulsing = nodes(root).filter(el => (el.attrs.class || '').includes('ds-pulse-dot') || el.attrs['data-presence'] === 'working');
+    expect(pulsing).toHaveLength(0);
+
+    const repBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_rep')!;
+    await repBtn.fire('click'); await tick();
+    expect(root.textContent).toContain('Agent-reported context · Read-only');
+
+    const unkBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_unk')!;
+    await unkBtn.fire('click'); await tick();
+    expect(root.textContent).toContain('Unverified context · Read-only');
+  });
+
+  test('reports rejected memory capture separately when decision succeeds and preserves question drafts across refresh', async () => {
+    const question = { ...request, id: 'ear_q', kind: 'question', title: 'Which rollout mode?', operation: {} };
+    const view = executionAttentionView({
+      api: {
+        attention: async () => ({ ...listResult([request, question]), runtimes: [{ id: 'ert_1', product: 'claude-code', host: 'Example Lenovo', profile: 'Default', status: 'online', canReview: true }] }),
+        attentionRequest: async (id: string) => ({ ...payload(id === question.id ? question : request), runtime: { id: 'ert_1', status: 'online', canReview: true, lastSeenAt: request.updatedAt } }),
+        decideAttention: async (_id: string, body: any) => payload({ ...request, status: 'decision_queued', canDecide: false, decision: body.choice, steeringNote: body.steeringNote, rememberRule: body.rememberRule } as any),
+        steerExecutionRuntime: async () => ({ ok: true }),
+        capture: async () => { throw new Error('disk full'); },
+      },
+      requestId: request.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    const note = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    note.value = 'Always run bun test first';
+    note.fire('input');
+    const saveToggle = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'checkbox')! as Element & { checked?: boolean };
+    saveToggle.checked = true;
+    saveToggle.fire('change');
+    const approve = find(root, 'Approve once');
+    await approve.fire('click'); await tick();
+    expect(root.textContent).toContain('Memory save failed.');
+
+    const qBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_q')!;
+    await qBtn.fire('click'); await tick();
+    const answer = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    answer.value = 'Canary 10% first';
+    answer.fire('input');
+    view.refreshQuietly(); await tick();
+    const answerAfter = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    expect(answerAfter.value).toBe('Canary 10% first');
+  });
+
+  test('keeps "Where to reply" disclosure node stable across refreshes and renders decision before slow memory capture', async () => {
+    let paired = 1;
+    let resolveCapture: (value: any) => void = () => {};
+    const view = executionAttentionView({
+      api: {
+        attention: async () => ({ ...listResult([request]), coverage: { paired, online: paired } }),
+        attentionRequest: async () => payload(request),
+        decideAttention: async (_id: string, body: any) => payload({ ...request, status: 'decision_queued', canDecide: false, decision: body.choice, steeringNote: body.steeringNote, rememberRule: Boolean(body.rememberRule) } as any),
+        capture: () => new Promise(resolve => { resolveCapture = resolve; }),
+      },
+      requestId: request.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+
+    // W-5: same <details> instance survives refresh and only count text changes
+    const whereDetails = nodes(root).find(n => n.tag === 'details' && n.textContent.includes('Where to reply'))!;
+    expect(whereDetails).toBeDefined();
+    whereDetails.open = true;
+    paired = 3;
+    view.refreshQuietly();
+    await tick();
+    const whereAfter = nodes(root).find(n => n.tag === 'details' && n.textContent.includes('Where to reply'))!;
+    expect(whereAfter).toBe(whereDetails);
+    expect(whereAfter.open).toBe(true);
+    expect(root.textContent).toContain('3 paired sessions');
+
+    // W-8: confirmed decision renders before api.capture resolves
+    const steerField = root.querySelector('input[aria-label="Optional steering note"]')!;
+    const rememberBox = root.querySelector('input[aria-label="Save steering note to memory"]')! as any;
+    steerField.value = 'Keep edits focused';
+    rememberBox.checked = true;
+    const decidePromise = find(root, 'Approve once').fire('click');
+    await tick();
+    expect(root.textContent).toContain('Decision saved · waiting for agent');
+    expect(find(root, 'Approve once')).toBeUndefined();
+    resolveCapture({ ok: true });
+    await decidePromise;
+    await tick();
+    expect(root.textContent).toContain('Recorded in workspace memory.');
+  });
+
+  test('keeps quick-steer sheet open and announces failure when memory save fails', async () => {
+    const bodyChildren: Element[] = [];
+    const doc = globalThis.document as any;
+    const origBody = doc.body;
+    const origAdd = doc.addEventListener;
+    const origRemove = doc.removeEventListener;
+    doc.body = { append: (el: Element) => { bodyChildren.push(el); el.parent = null; } };
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    const runtime = { id: 'ert_1', product: 'codex', host: 'MacBook Pro', profile: 'Default', status: 'online', canReview: true };
+    let view: { element: unknown; dispose(): void } | null = null;
+    try {
+      view = executionAttentionView({
+        api: {
+          attention: async () => ({ ...listResult([]), runtimes: [runtime] }),
+          steerExecutionRuntime: async () => ({ ok: true }),
+          capture: async () => { throw new Error('storage down'); },
+        },
+        now: () => now,
+        pollMs: 0,
+      });
+      const root = view.element as unknown as Element;
+      await tick();
+
+      const liveChip = nodes(root).find(n => n.tag === 'button' && (n.attrs.class || '').includes('work-board-live-chip'))!;
+      liveChip.fire('click');
+      const backdrop = bodyChildren[0];
+      expect(backdrop).toBeDefined();
+      expect(backdrop.hidden).toBe(false);
+
+      const input = nodes(backdrop).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+      const remember = nodes(backdrop).find(n => n.tag === 'input' && n.attrs.type === 'checkbox')! as any;
+      input.value = 'Run focused tests';
+      remember.checked = true;
+      await find(backdrop, 'Send steering note').fire('click');
+      await new Promise(resolve => setTimeout(resolve, 750));
+
+      expect(backdrop.hidden).toBe(false);
+      expect(backdrop.textContent).toContain('Memory save failed.');
+      const liveRegion = nodes(root).find(n => n.attrs['aria-live'] === 'polite')!;
+      expect(liveRegion.textContent).toContain('Memory save failed.');
+    } finally {
+      view?.dispose();
+      doc.body = origBody;
+      doc.addEventListener = origAdd;
+      doc.removeEventListener = origRemove;
+    }
+  });
 });

@@ -1,6 +1,6 @@
 import { h } from "./profile.js";
 import { icon } from "./icons.js";
-import { loadingState, observeLoadingMotion, pill, policyTogglePreview, showToast, workflowFlowchart } from "./design-system.js";
+import { observeLoadingMotion, pill, pixelLoader, policyTogglePreview, showToast, workflowFlowchart } from "./design-system.js";
 import { workButton as button, workEmpty, workNotice, workIdentity } from "./work-board-dom.js";
 
 const RULE_EXAMPLES = [
@@ -220,7 +220,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-nl-title" }, "Plain-English scoping rules"),
-          h("p", {}, "Write who can read or save to each compartment. Preview your sentence as explicit toggles before turning it on."))),
+          h("p", {}, "Describe who can read or save. Check the switches before confirming."))),
       h("div", { class: "ds-settings-row-full ds-stack" },
         !isOwner && workNotice("Only a workspace owner can create or modify scoping rules.", { tone: "neutral" }),
         h("form", {
@@ -255,9 +255,9 @@ export function spheresView({
           h("p", {}, "Checked on every recall, search, page read, and save.")),
         pill(`${policies.filter(p => p.enabled).length} active`, { tone: policies.some(p => p.enabled) ? "accent" : "neutral" })),
       h("div", { class: "ds-settings-row-full ds-stack" },
-        loading && !policies.length ? loadingState({ label: "Loading scoping rules…", compact: true })
+        loading && !policies.length ? pixelLoader({ variant: "dots", size: "sm", label: "Loading scoping rules…" })
           : !policies.length
-            ? workEmpty("No custom scoping rules yet", "Preview and confirm a plain-English rule above to constrain any agent or provider across compartments.", null, "shield-check")
+            ? workEmpty("No custom scoping rules yet", "Preview and confirm a rule above.", null, "shield-check")
             : policies.map(policy => {
                 const busy = busyPolicyId === policy.id;
                 const toggle = h("input", {
@@ -321,10 +321,10 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-connections-title" }, "Per-agent compartment clearances"),
-          h("p", {}, "Limit any connected key or sign-in to specific compartments without rotating credentials.")),
+          h("p", {}, "Choose compartments without rotating credentials.")),
         button([icon("refresh-cw", { size: 14 }), "Refresh"], () => load(), { class: "small" })),
       h("div", { class: "ds-settings-row-full ds-stack" },
-        loading && !connections.length ? loadingState({ label: "Loading connected agents…", compact: true })
+        loading && !connections.length ? pixelLoader({ variant: "dots", size: "sm", label: "Loading connected agents…" })
           : !connections.length
             ? workEmpty("No connections with scope records", "Connect Claude Code, Codex, ChatGPT, or Antigravity from Connections first.", h("a", { href: "#connect", class: "ds-button small" }, "Open Connections"), "plug")
             : connections.map(conn => {
@@ -426,7 +426,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-compartments-title" }, "Workspace compartments"),
-          h("p", {}, "Built-in compartments (personal, work, projects) plus custom compartments for granular memory isolation."))),
+          h("p", {}, "Personal, work, projects and your custom compartments."))),
       h("div", { class: "ds-settings-row-full ds-stack" },
         h("div", { class: "ds-chip-row" },
           (spheres.length ? spheres : [
@@ -485,7 +485,7 @@ export function spheresView({
       h("header", { class: "ds-settings-head" },
         h("div", {},
           h("h2", { id: "spheres-profiles-title" }, "Pre-scoped MCP connector URLs"),
-          h("p", {}, "One-paste endpoints so Business ChatGPT, Personal ChatGPT, or Claude Desktop connect directly to pre-scoped compartments."))),
+          h("p", {}, "Connect clients directly to selected compartments."))),
       h("div", { class: "ds-settings-row-full ds-stack" },
         profiles.length === 0
           ? h("p", { class: "field-hint" }, `No custom connector profiles yet. Default endpoint: ${origin}/mcp`)
@@ -494,7 +494,7 @@ export function spheresView({
                 h("div", { class: "ds-stack" },
                   h("div", { class: "ds-row" },
                     h("strong", {}, p.label || p.slug),
-                    pill(p.accessMode === "read_only" ? "Read only" : "Read & write", { tone: p.accessMode === "read_only" ? "warning" : "accent" }),
+                    pill(p.accessMode === "read_only" ? "Read-only" : "Read & write", { tone: p.accessMode === "read_only" ? "warning" : "accent" }),
                     ...(p.spheres || []).map(sp => pill(sp, { tone: "neutral" }))),
                   h("code", { class: "ds-code-scroll", tabindex: "0", role: "region", "aria-label": `Connector URL for ${p.label || p.slug}` }, p.mcpUrl || `${origin}/mcp/p/${p.slug}`)),
                 h("div", { class: "ds-row spheres-policy-actions" },

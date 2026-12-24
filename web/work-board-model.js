@@ -26,12 +26,12 @@ export function attentionAvailability(item, { now = Date.now(), stale = false } 
   if (item.kind !== 'permission' && !(item.kind === 'question' && hasInteractive)) return { available: false, reason: 'Respond in the agent’s native session.' };
   if (item.scopeRedacted) return { available: false, reason: 'Review this request in the native agent.' };
   if (!supportedProducts.has(item.product) || item.source !== 'native' || item.canDecide !== true || !item.operationDigest) {
-    return { available: false, reason: item.decisionUnavailableReason || 'Remote decisions are not available for this session. Use the native agent.' };
+    return { available: false, reason: item.decisionUnavailableReason || 'Use the native agent for this decision.' };
   }
   const expiry = Date.parse(item.expiresAt);
-  if (Number.isFinite(expiry) && expiry <= now) return { available: false, reason: 'The native deadline has passed. Check status in the native agent.' };
+  if (Number.isFinite(expiry) && expiry <= now) return { available: false, reason: 'Native deadline passed. Check the native agent.' };
   const responseWindow = Date.parse(item.responseWindowEndsAt);
-  if (Number.isFinite(responseWindow) && responseWindow <= now) return { available: false, reason: 'The Edith response window has ended. Check status in the native agent.' };
+  if (Number.isFinite(responseWindow) && responseWindow <= now) return { available: false, reason: 'The Edith response window has ended. Check the native agent.' };
   return { available: true, reason: 'Applies to this exact operation once.' };
 }
 
@@ -87,7 +87,7 @@ export function filterJobs(items = [], filters = {}) {
     (!query || [item.title, item.objective, item.currentStep, item.project, item.next].filter(Boolean).join(' ').toLowerCase().includes(query)));
 }
 
-export function jobState(item = {}) { return item.state === 'completed' ? 'Completed · agent-reported' : item.state === 'closed' ? 'Closed · completion not confirmed' : 'Open'; }
+export function jobState(item = {}) { return item.state === 'completed' ? 'Completed · Agent-reported' : item.state === 'closed' ? 'Closed · completion not confirmed' : 'Open'; }
 
 export function operationFields(operation = {}) {
   const rows = [];

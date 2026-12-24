@@ -415,4 +415,131 @@ describe("zero-dependency RFC 8291/8292 Web Push engine", () => {
       (globalThis as any).Node = prevNode;
     }
   });
+
+  test("pushNotificationsView verifies persisted device subscription across page reload per workspace", async () => {
+    const prevDoc = (globalThis as any).document;
+    const prevText = (globalThis as any).Text;
+    const prevNode = (globalThis as any).Node;
+    const prevStorage = (globalThis as any).localStorage;
+    const storageMap = new Map<string, string>();
+    const mockStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    };
+    class MockNode {}
+    const makeEl = (tag: string): any => {
+      const attrs = new Map<string, string>();
+      const listeners = new Map<string, Function[]>();
+      const el: any = Object.assign(new MockNode(), {
+        tagName: tag.toUpperCase(),
+        children: [] as any[],
+        hidden: false,
+        open: true,
+        text: "",
+        setAttribute(k: string, v: string) { attrs.set(k, String(v)); if (k === "hidden") el.hidden = true; },
+        getAttribute(k: string) { return attrs.get(k) ?? null; },
+        removeAttribute(k: string) { attrs.delete(k); if (k === "hidden") el.hidden = false; },
+        addEventListener(type: string, fn: Function) {
+          listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+        },
+        click() {
+          for (const fn of listeners.get("click") ?? []) fn({ currentTarget: el, target: el, preventDefault() {} });
+        },
+        append(...nodes: any[]) {
+          for (const n of nodes) el.children.push(typeof n === "string" ? Object.assign(new MockNode(), { nodeType: 3, textContent: n }) : n);
+        },
+        replaceChildren(...nodes: any[]) {
+          el.text = "";
+          el.children = [];
+          el.append(...nodes);
+        },
+        remove() {},
+      });
+      Object.defineProperty(el, "textContent", {
+        get() { return el.text + el.children.map((c: any) => c.textContent || "").join(""); },
+        set(v: string) { el.text = String(v); el.children = []; },
+      });
+      return el;
+    };
+    (globalThis as any).Node = MockNode;
+    (globalThis as any).document = {
+      createElement: makeEl,
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (value: string) => Object.assign(new MockNode(), { nodeType: 3, textContent: String(value) }),
+    };
+    (globalThis as any).Text = class extends MockNode {};
+    (globalThis as any).localStorage = mockStorage;
+
+    const findBtn = (node: any, label: string): any => {
+      if (!node || typeof node !== "object") return undefined;
+      if (node.tagName === "BUTTON" && node.textContent === label) return node;
+      for (const child of node.children || []) {
+        const hit = findBtn(child, label);
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+    try {
+      const endpoint = "https://web.push.apple.com/reload-sub-1";
+      let serverSubs: any[] = [];
+      const api = {
+        attentionPush: async () => ({ supported: true, publicKey: "BKey", subscriptions: serverSubs }),
+        subscribeAttentionPush: async (body: any) => {
+          serverSubs = [{ id: "eps_reload_1", deviceLabel: body.deviceLabel, createdAt: "2026-12-20T00:00:00Z", lastUsedAt: null }];
+          return { publicKey: "BKey", subscription: serverSubs[0] };
+        },
+        unsubscribeAttentionPush: async (body: any) => {
+          serverSubs = serverSubs.filter(s => s.id !== body.id && body.endpoint !== endpoint);
+          return { removed: true };
+        },
+      };
+      const browser = {
+        env: () => ({ state: "capable", isIos: true, isAndroid: false, standalone: true, permission: "granted", reason: "" }),
+        deviceLabel: () => "iPhone Home Screen",
+        currentEndpoint: async () => (serverSubs.length ? endpoint : null),
+        subscribe: async () => ({ endpoint, keys: { p256dh: "pub", auth: "auth" } }),
+        unsubscribeLocal: async () => endpoint,
+      };
+
+      // Session 1: subscribe in workspace ws_alpha
+      const first = pushNotificationsView({ api, workspaceKey: "ws_alpha", browser, defaultOpen: true });
+      await tick();
+      await findBtn(first.element, "Enable push alerts on this device")!.click();
+      await tick();
+      expect(first.element.textContent).toContain("Active on this device");
+      expect(storageMap.get("edith-push-sub:ws_alpha")).toBe(JSON.stringify({ subscriptionId: "eps_reload_1", endpoint }));
+      first.dispose();
+
+      // Session 2 (simulated reload): API omits endpoint, localStorage verifies device in ws_alpha
+      const reloaded = pushNotificationsView({ api, workspaceKey: "ws_alpha", browser, defaultOpen: true });
+      await tick();
+      expect(reloaded.element.textContent).toContain("Active on this device");
+      expect(findBtn(reloaded.element, "Send test alert")).toBeDefined();
+      expect(findBtn(reloaded.element, "Turn off on this device")).toBeDefined();
+      expect(reloaded.promptElement.hidden).toBe(true);
+      reloaded.dispose();
+
+      // Other workspace must not inherit ws_alpha verification
+      const otherWs = pushNotificationsView({ api, workspaceKey: "ws_beta", browser, defaultOpen: true });
+      await tick();
+      expect(otherWs.element.textContent).not.toContain("Active on this device");
+      otherWs.dispose();
+
+      // Turning off clears localStorage
+      const disableView = pushNotificationsView({ api, workspaceKey: "ws_alpha", browser, defaultOpen: true });
+      await tick();
+      await findBtn(disableView.element, "Turn off on this device")!.click();
+      await tick();
+      expect(storageMap.has("edith-push-sub:ws_alpha")).toBe(false);
+      disableView.dispose();
+    } finally {
+      (globalThis as any).document = prevDoc;
+      (globalThis as any).Text = prevText;
+      (globalThis as any).Node = prevNode;
+      (globalThis as any).localStorage = prevStorage;
+    }
+  });
 });

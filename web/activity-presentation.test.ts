@@ -297,7 +297,7 @@ describe("recorded activity presentation", () => {
       ],
     };
     const header = render(() => activityDetailHeader(activity) as Element);
-    expect(header.textContent).not.toContain("not been updated in 15 minutes");
+    expect(header.textContent).not.toContain("No update for 15 minutes");
     expect(header.textContent).toContain("Antigravity");
     expect(header.textContent).toContain("×3");
     const chip = nodes(header).find(node => node.attrs["data-focus-key"] === "agent:ag-1")!;

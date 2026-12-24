@@ -73,12 +73,14 @@ Modeled on developer dashboards (Supabase's, via Mobbin), with Engram's palette.
 | `pill(text, { tone })` | Small mono uppercase pill for a fixed category ("Team", "Read only"). Never a status claim. |
 | `showToast(message, { tone, glyph, action })` | Top-right toast with a countdown hairline; pauses on hover; max three. Older toasts stack behind the newest (12px peek, smaller, dimmer) and fan out on hover. Returns `dismiss()`, whose `dismiss.update({ message, tone, glyph })` changes the toast in place with a blur swap. Tone `pending` has no timer. App `toast()` wraps it and marks failures red. |
 | `toastPromise(promise, { pending, success, failure, glyphs })` | One toast that follows a real operation: pending while it runs, then success or failure in place. Never claims success before the promise resolves. |
-| `routeProgress.start()/done()` | 2px mint bar while a view's data loads (not on background polling). |
+| `routeProgress.start()/done()` | 2px indeterminate mint transform bar while a view's data loads (not on background polling, never fakes completion percentages). |
 | `banner({ glyph, title, description, action, onDismiss })` | Dismissible notice with an icon tile; `.ds-banner` wraps its action button full-width on narrow screens (`<=600px`). |
 | `.ds-panel-list`, `.ds-panel-head`, `.ds-panel-foot` | Bordered list with a mono uppercase header row, hairline rows and a footer bar (counts, load more, key hints). |
-| `.ds-skeleton-row` | Shimmering placeholder row; app `skeletonRows()` renders a loading panel of them. |
-| `.ds-empty[data-variant='dashed']` | Dashed empty box (`emptyState()`), used by every app list. |
-| `input.ds-switch` | Mint toggle for booleans. |
+| `.ds-skeleton-row` | Transform-shimmering placeholder row with `data-variant="activity\|memory\|connection\|settings"` geometry matching real rows; app `skeletonRows()` renders a loading panel of them. |
+| `.ds-empty[data-variant='dashed']` | Dashed empty box (`emptyState({ ..., variant: 'dashed' })`), used by every app list. |
+| `input.ds-switch` / `toggleSwitch()` | Tactile native checkbox (`role="switch"`) with a 34×20px track inside a 32px desktop / 44px mobile-coarse hit box, visible `--ds-input-border` edge, 16px elevated thumb (muted when off in light, ink in dark, `--ds-accent-ink` when checked), `scaleX(1.125)` press stretch, 220ms spring slide, instant keyboard/reduced-motion toggle, and `forced-colors` support. |
+| `busyButtonContent({ idleLabel, busyLabel, busy, glyph })` | Zero-layout-shift inline button spinner reserving a 16px icon slot (`class="ds-spinner"`) and hidden idle/busy label width twins. |
+| `pixelLoader({ variant, size, label, elapsedMs })` | 3×3 integer pixel-grid loader (`drive`, `dots`, `orbit`, `surfer`) in `sm` (16px), `md` (24px), `lg` (32px) with closed `data-phase="0..7"` CSS delays, static reduced-motion silhouette, and `observeLoadingMotion()` visibility observation. |
 | `kbd` | Key hints (⌘K, Esc, ↑ ↓). |
 | `.ds-settings`, `.ds-settings-card` (`-head`, `-row`, `-row-full`, `-label`, `-help`, `-control`, `-value`, `-switch`, `-foot`, `-note`) | Settings card: header, two-column rows (label and help left, control right), footer with Cancel / Save changes disabled until dirty. `data-tone="danger"` for a danger zone. |
 | `details.ds-disclosure-card`, `.ds-disclosure-body`, `details.ds-disclosure-inline`, `ul.ds-item-list`, `li.ds-item-card` | Native bordered disclosure card and inline disclosure button with a rotating chevron mask, plus hairline sub-item cards for paired runtimes and subscribed push alert devices. Gallery: `/design-system#work-boards`. |
@@ -721,9 +723,9 @@ Repurposed from `beautifului.dev` (MIT license) into Edith's native vanilla-JS/C
 ### Foundation Upgrades (`web/design-system.css`, `web/theme.js`)
 - **Layered neutral surfaces & 3-step ink ramp:** `--ds-surface-inset`, `--ds-surface-field`, `--ds-surface-hover-2`, `--ds-ink-3`, `--ds-line-soft`, `--ds-accent-tint`, `--ds-success-tint`, `--ds-warning-tint`, `--ds-danger-tint`.
 - **Layered shadow stack (Light & Dark):** `--ds-shadow-hairline`, `--ds-shadow-btn`, `--ds-shadow-card-elevated`, `--ds-shadow-raised`, `--ds-shadow-overlay`, `--ds-shadow-inset-field` (using subtle light hairline rings dissolving into dark depth in dark mode).
-- **Radii & strong motion curves:** `--ds-radius-chip` (`6px`), `--ds-radius-control` (`8px`), `--ds-radius-card` (`10px`), `--ds-radius-panel` (`12px`), `--ds-radius-window` (`14px`), `--ds-radius-pill` (`999px`); `--ds-ease-out-strong`, `--ds-ease-in-out-strong`, `--ds-ease-expo`.
+- **Radii & strong motion curves:** `--ds-radius-chip` (`6px`), `--ds-radius-control` (`6px`), `--ds-radius-card` (`8px`), `--ds-radius-panel` (`12px`), `--ds-radius-window` (`12px`), `--ds-radius-pill` (`999px`); `--ds-ease-out-strong`, `--ds-ease-in-out-strong`, `--ds-ease-expo`.
 - **Instant theme flip:** `web/theme.js` toggles `.theme-switching` on `document.documentElement` during theme switches to freeze transitions for a single crisp repaint.
-- **Typography & optical utilities:** `font-feature-settings: "cv11", "ss01"`, `text-wrap: balance/pretty`, `text-underline-position: from-font`, `.ds-card-pad`, `.ds-card-bar`, `.ds-card-footer`, `.ds-table-cell`, `.ds-icon-btn`, `.ds-hairline-card`, `.ds-elevated-card`. Tactile button press uses `scale(.96)` with reduced-motion and touch guards.
+- **Typography & optical utilities:** `font-feature-settings: "cv11", "ss01"`, `text-wrap: balance/pretty`, `text-underline-position: from-font`, `.ds-card-pad`, `.ds-card-bar`, `.ds-card-footer`, `.ds-table-cell`, `.ds-icon-btn`, `.ds-hairline-card`, `.ds-elevated-card`. Tactile button press uses `scale(.985)` with reduced-motion, keyboard and touch guards, and no primary opacity flash.
 
 ### 12 Atoms (`/design-system#ui-atoms`)
 `uiButton`, `tokenChip`, `monogram`, `entityChip`, `progressRing`, `segmentedControl`, `shimmerText`, `statusPill`, `streamText`, `toggleSwitch`, `textRow`, `toolLogo`, `valuePill`.

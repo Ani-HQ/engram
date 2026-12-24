@@ -2,7 +2,7 @@ import { h } from "./profile.js";
 import { icon } from "./icons.js";
 import { billingPresentation } from "./billing-model.js";
 import { jevUsageSummary } from "./jev-settings.js";
-import { banner, pill } from "./design-system.js";
+import { banner, pill, pixelLoader } from "./design-system.js";
 
 const action = (label, onclick, attrs = {}) => h("button", { type: "button", onclick, ...attrs }, label);
 const link = (label, href, className = "text") => h("a", { href, class: className }, label);
@@ -45,12 +45,12 @@ export function provisioningPanel({ session, checking, error, retry, signOut, sw
   const choices = (session.orgs || []).filter(org => org.id !== session.org.id);
   return h("main", { class: "auth provisioning", "aria-labelledby": "provisioning-title" },
     h("a", { class: "wordmark", href: "/" }, h("img", { class: "brand-mark", src: "/brand/engram-mark.svg", width: 32, height: 32, alt: "" }), "edith"),
-    h("div", { role: "status", "aria-live": "polite" }, !failed && h("span", { class: "ds-spinner", "aria-hidden": "true" }),
-      h("h1", { id: "provisioning-title" }, failed ? "Setup needs another try." : "Making room for your ideas."),
-      h("p", {}, failed ? "We couldn’t finish setting up this workspace. Check again in a moment." : `Your account is ready. We’re setting up ${session.org.name} so your agents have a place to work.`)),
+    h("div", { role: "status", "aria-live": "polite" }, !failed && pixelLoader({ variant: "drive", size: "sm", label: `Setting up ${session.org.name}…` }),
+      h("h1", { id: "provisioning-title" }, failed ? "Setup incomplete." : `Setting up ${session.org.name}`),
+      h("p", {}, failed ? "Check again in a moment." : "Your account is ready. This page checks automatically.")),
     error && h("p", { class: "notice", role: "alert" }, error),
     h("div", { class: "form-actions" }, action(checking ? "Checking…" : "Check again", retry, { class: "small", disabled: checking }), action("Sign out", signOut, { class: "text small" })),
-    !failed && h("p", { class: "field-hint" }, "This page checks for updates automatically. You can leave and return later."),
+    !failed && h("p", { class: "field-hint" }, "You can leave and return later."),
     choices.length > 0 && h("div", { class: "stack" }, h("p", { class: "detail-note" }, "Or open another workspace:"), choices.map(org => action(org.name, () => switchOrg(org.id), { class: "text small" }))),
   );
 }
@@ -105,7 +105,7 @@ function billingPlans(catalog, { hosted, trial }) {
         : team
           ? (plan.includedSeats ? `Includes ${plan.includedSeats} seats${plan.extraSeatMonthlyPrice ? ` · +$${plan.extraSeatMonthlyPrice}/seat/mo` : ""} · USD` : "USD · per team workspace")
           : "You cover your infrastructure costs.";
-      const planFoot = cloud ? "Billed per workspace. Other workspaces are billed separately."
+      const planFoot = cloud ? "Each workspace is billed separately."
         : team ? "Shared workspaces, client channels & guided onboarding." : "Open source · MIT license";
       return h("article", { class: "ds-plan-card", "data-current": current ? "true" : null, "aria-label": `${plan.name}${current ? ", current plan" : ""}` },
         h("h3", { class: "ds-plan-name" }, icon(cloud ? "cloud" : team ? "users" : "terminal", { size: 16 }), plan.name, current && pill(cloud && trial ? "Current · trial" : "Current plan", { tone: "accent" })),
@@ -143,9 +143,9 @@ export function billingPanel({ billing, catalog, jev, jevError, api, notify, fai
     settingsRow("Current plan", "", h("span", { class: "ds-settings-value account-plan-title" }, plan.title)),
     settingsRow("Status", "", status),
     hosted && settingsRow(plan.dateLabel, "", h("span", { class: "ds-settings-value" }, plan.noExpiry ? "No expiry" : date(plan.dateValue))),
-    plan.subscriptionLabel && settingsRow("Stripe subscription", "Complimentary access does not cancel a subscription. Manage it below.", h("span", { class: "ds-settings-value" }, `Existing Stripe subscription: ${plan.subscriptionLabel}`)),
-    hosted && !billing.canWrite && h("div", { class: "ds-settings-row-full" }, h("p", { class: "ds-settings-help" }, "You can still read and export existing memory and activity, revoke access, and unpublish your profile. A subscription restores writes.")),
-    hosted && !complimentary && !billing.checkoutAvailable && h("div", { class: "ds-settings-row-full" }, h("p", { class: "ds-settings-help" }, "The operator has not connected hosted billing on this installation yet.")),
+    plan.subscriptionLabel && settingsRow("Stripe subscription", "Complimentary access does not cancel a subscription.", h("span", { class: "ds-settings-value" }, `Existing Stripe subscription: ${plan.subscriptionLabel}`)),
+    hosted && !billing.canWrite && h("div", { class: "ds-settings-row-full" }, h("p", { class: "ds-settings-help" }, "Writes paused. You can read and export memory and activity, revoke access and unpublish. Subscribe to restore writes.")),
+    hosted && !complimentary && !billing.checkoutAvailable && h("div", { class: "ds-settings-row-full" }, h("p", { class: "ds-settings-help" }, "Hosted checkout is unavailable here.")),
     hosted ? settingsFoot(feedback, billing.portalAvailable && manage, plan.showSubscribe && subscribe) : feedback);
   return h("div", { class: "account-content ds-settings" },
     returnState === "success" && banner({ glyph: icon("circle-check", { size: 18 }), title: "Checkout returned successfully", description: "Your plan updates after payment confirmation.", action: action("Refresh plan", refresh, { class: "small" }) }),
@@ -153,14 +153,16 @@ export function billingPanel({ billing, catalog, jev, jevError, api, notify, fai
     subscription,
     complimentary ? h("p", { class: "account-footnote" }, link("Compare hosting options", "/pricing", "text small")) : billingPlans(catalog, { hosted, trial }),
     jevUsageSummary(jev, { error: jevError, refresh }),
-    settingsCard({ title: "About Edith billing", description: "How revenue and boundaries work across hosted and self-hosted workspaces." },
-      settingsRow("Built with open source", "As Edith earns revenue, we’ll use a portion to sponsor open-source projects.",
-        h("p", { class: "ds-settings-value" }, "Edith’s memory engine is ", link("gbrain", "https://github.com/garrytan/gbrain"), " by Garry Tan. Edith uses a pinned fork and other open-source tools.")),
-      settingsRow("Your space, your boundaries", "The same access and publishing controls apply on hosted and self-hosted workspaces.", h("ul", { class: "account-trust-list" },
-        h("li", {}, icon("lock", { size: 14 }), "Workspace-scoped access and agent credentials."),
-        h("li", {}, icon("shield-check", { size: 14 }), "Jev and embeddings/generated briefs have separate workspace permissions."),
-        h("li", {}, icon("eye-off", { size: 14 }), "Your activity profile stays private until you publish it."),
-        h("li", {}, link("Read how privacy works", "/privacy"))))),
+    h("details", { class: "ds-disclosure-card" },
+      h("summary", {}, "About Edith billing"),
+      h("div", { class: "ds-disclosure-body" },
+        settingsRow("Built with open source", "As Edith earns revenue, we’ll use a portion to sponsor open-source projects.",
+          h("p", { class: "ds-settings-value" }, "Edith’s memory engine is ", link("gbrain", "https://github.com/garrytan/gbrain"), " by Garry Tan. Edith uses a pinned fork and other open-source tools.")),
+        settingsRow("Your space, your boundaries", "The same access and publishing controls apply on hosted and self-hosted workspaces.", h("ul", { class: "account-trust-list" },
+          h("li", {}, icon("lock", { size: 14 }), "Workspace-scoped access and agent credentials."),
+          h("li", {}, icon("shield-check", { size: 14 }), "Jev and embeddings/generated briefs have separate workspace permissions."),
+          h("li", {}, icon("eye-off", { size: 14 }), "Your activity profile stays private until you publish it."),
+          h("li", {}, link("Read how privacy works", "/privacy")))))),
   );
 }
 
@@ -221,12 +223,12 @@ export function workspacePanel({ session, members, invites, api, saved, notify, 
     finally { if (isCurrent()) { pending = false; switches.forEach(control => { control.disabled = !owner; }); settings.setAttribute("aria-busy", "false"); save.removeAttribute("aria-busy"); save.textContent = "Save changes"; sync(); } }
   } },
     settingsRow("Allow agents to write", "Individual connection permissions also apply.", writes, { forId: writesId, helpId: `${writesId}-help` }),
-    team && settingsRow("Let members link personal agents", "A member can let one of their personal agent connections read this team. Read-only. You can see and revoke links on Connections. Turning this off pauses every link.", linked, { forId: linkedId, helpId: `${linkedId}-help` }),
-    team && settingsRow("Let agents ask teammates", "Members' agents can ask a teammate for something from that teammate's personal memory. The teammate reviews and approves exact excerpts first.", requests, { forId: requestsId, helpId: `${requestsId}-help` }),
-    settingsRow("Allow embeddings & generated briefs", "Allows configured Voyage embeddings to process relevant memory text and queries, and OpenAI to process bounded activity context for optional generated briefs. This permission does not enable Jev. Provider keys stay on the server; provider terms and retention apply.", ai, { forId: aiId, helpId: `${aiId}-help` }),
+    team && settingsRow("Let members link personal agents", "Read-only team memory for linked personal agents. Owners can revoke links in Connections. Off pauses all links.", linked, { forId: linkedId, helpId: `${linkedId}-help` }),
+    team && settingsRow("Let agents ask teammates", "Agents can request a teammate’s personal memory. The teammate approves exact excerpts first.", requests, { forId: requestsId, helpId: `${requestsId}-help` }),
+    settingsRow("Allow embeddings & generated briefs", "Voyage · Relevant memory and queries for embeddings. OpenAI · Limited activity context for optional briefs. Jev needs separate permission. Provider keys stay on the server. Provider terms and retention apply.", ai, { forId: aiId, helpId: `${aiId}-help` }),
     owner ? settingsFoot(feedback, cancel, save) : settingsFoot(h("p", { class: "ds-settings-note" }, "Only an owner can change these settings.")));
   switches.forEach(control => { control.disabled = !owner; });
-  cards.push(settingsCard({ title: "Privacy & access", description: "These settings apply to this workspace. Only an owner can change them." }, settings));
+  cards.push(settingsCard({ title: "Privacy & access", description: owner ? "Workspace-wide permissions." : "Workspace-wide permissions. Only an owner can change them." }, settings));
 
   // Members: a bordered list with the invite form below.
   const emailId = uid("invite");
@@ -253,7 +255,7 @@ export function workspacePanel({ session, members, invites, api, saved, notify, 
       catch (error) { if (isCurrent()) { fail(error); notify(error.message || "Member access could not be removed. Please try again."); button.disabled = false; button.removeAttribute("aria-busy"); button.setAttribute("aria-label", `Confirm removal of ${member.email}`); button.textContent = "Confirm removal"; if (document.activeElement === document.body) button.focus(); } }
     }, { class: "small ds-button", "data-variant": "danger", "aria-label": `Remove ${member.email}` }))));
   const memberCount = `${members.length} ${members.length === 1 ? "member" : "members"}`;
-  cards.push(settingsCard({ title: "Members", description: session.org.kind === "personal" ? "A personal workspace has one owner. Shared work belongs in a team workspace." : "Everyone in this workspace can read its shared memory and activity." },
+  cards.push(settingsCard({ title: "Members", description: session.org.kind === "personal" ? "One owner. Use a team workspace for shared work." : "Everyone in this workspace can read its shared memory and activity." },
     h("div", { class: "account-members-panel" }, h("div", { class: "ds-panel-head" }, h("span", {}, "Email"), h("span", { class: "account-members-role" }, "Role")), people),
     owner && session.org.kind !== "personal" && invite,
     h("div", { class: "ds-settings-foot account-members-foot" }, h("p", { class: "ds-settings-note" }, invites?.length > 0 ? `${memberCount} · ${invites.length} pending invitation${invites.length === 1 ? "" : "s"}` : memberCount))));
@@ -262,7 +264,7 @@ export function workspacePanel({ session, members, invites, api, saved, notify, 
   const exportFeedback = note();
   const exportButton = action([icon("download", { size: 14 }), "Export memory & activity"], event => exportWorkspace(event.currentTarget, exportFeedback, session, api, fail, notify, isCurrent), { class: "small" });
   cards.push(settingsCard({ title: "Export data", description: "Take a copy of what you can read in this workspace." },
-    settingsRow("Memory & activity", "Download the memory pages and activity you can read in this workspace. The file may contain sensitive data.", exportButton),
+    settingsRow("Memory & activity", "Includes memory and activity you can read. May contain sensitive data.", exportButton),
     settingsFoot(exportFeedback)));
 
   return h("div", { class: "account-content ds-settings" }, cards,
