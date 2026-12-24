@@ -11,17 +11,24 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::grid::{MAX_RICH_SNAPSHOT_CHUNK, ScreenGrid, TerminalDiff, chunk_snapshot};
+use crate::grid::{
+    MAX_RICH_SNAPSHOT_CHUNK, ScreenGrid, ScrollbackPage, TerminalDiff, chunk_snapshot,
+};
 use crate::pty::{InterruptMethod, PtyConfig, RawPty, ReadOutcome};
 use crate::socket::{
-    ControlMessage, MAX_CONTROL_FRAME_BYTES, bind_secure_listener, current_euid, read_frame,
-    set_cloexec, socket_path, verify_peer_uid, write_frame,
+    ControlMessage, MAX_CONTROL_FRAME_BYTES, MAX_RAW_OUTPUT_BYTES, SIZE_LOCKED,
+    bind_secure_listener, current_euid, read_frame, set_cloexec, socket_path, verify_peer_uid,
+    write_frame,
 };
 use crate::{PtyError, Result};
 
 /// Default coalescing window for dirty-row terminal patch emission (~60 Hz).
 pub const DEFAULT_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 const CLIENT_QUEUE_CAP: usize = 128;
+/// Per-client frame queue for raw (`AttachRaw`) subscribers.
+const RAW_QUEUE_CAP: usize = 1024;
+/// Raw PTY bytes retained since spawn for the first raw attach (dropped once exceeded).
+const RAW_PRELUDE_CAP: usize = 256 * 1024;
 
 /// Non-blocking `CLOEXEC` self-pipe used to wake `poll(2)` loops immediately.
 struct WakePipe {
@@ -80,10 +87,63 @@ struct Subscriber {
     tx: SyncSender<ControlMessage>,
 }
 
+/// Local raw-byte subscriber (`AttachRaw`). `stale` = a frame was dropped on a
+/// full queue, so the next broadcast sends a full `render_ansi` repaint instead.
+struct RawSubscriber {
+    id: u64,
+    tx: SyncSender<ControlMessage>,
+    stale: bool,
+}
+
+/// Send `bytes` as `<= MAX_RAW_OUTPUT_BYTES` `RawOutput` frames.
+fn send_raw_chunks(
+    tx: &SyncSender<ControlMessage>,
+    bytes: &[u8],
+) -> std::result::Result<(), TrySendError<()>> {
+    for chunk in bytes.chunks(MAX_RAW_OUTPUT_BYTES) {
+        tx.try_send(ControlMessage::RawOutput {
+            bytes: chunk.to_vec(),
+        })
+        .map_err(|err| match err {
+            TrySendError::Full(_) => TrySendError::Full(()),
+            TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+        })?;
+    }
+    Ok(())
+}
+
+/// Drop the oldest lines of a scrollback page until it fits in one control frame.
+fn fit_scrollback_page(mut page: ScrollbackPage) -> ScrollbackPage {
+    const BUDGET: usize = MAX_CONTROL_FRAME_BYTES - 1024;
+    let sizes: Vec<usize> = page
+        .lines
+        .iter()
+        .map(|line| {
+            serde_json::to_vec(line)
+                .map(|v| v.len() + 1)
+                .unwrap_or(BUDGET)
+        })
+        .collect();
+    let mut total = sizes.iter().fold(0usize, |acc, n| acc.saturating_add(*n));
+    let mut drop_n = 0usize;
+    while total > BUDGET && drop_n + 1 < page.lines.len() {
+        total -= sizes[drop_n];
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        page.lines.drain(..drop_n);
+        page.has_more = true;
+    }
+    page
+}
+
 struct SessionState {
     pty: RawPty,
     grid: ScreenGrid,
     subscribers: Vec<Subscriber>,
+    raw_subscribers: Vec<RawSubscriber>,
+    /// All PTY bytes since spawn (capped); `None` once exceeded or after the first raw attach.
+    raw_prelude: Option<Vec<u8>>,
     exit_code: Option<i32>,
     exited: bool,
     next_sub_id: u64,
@@ -91,6 +151,61 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Feed PTY output into the grid, the raw prelude and every raw subscriber.
+    fn ingest_pty_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.grid.advance(bytes);
+        if let Some(prelude) = self.raw_prelude.as_mut() {
+            if prelude.len() + bytes.len() > RAW_PRELUDE_CAP {
+                self.raw_prelude = None;
+            } else {
+                prelude.extend_from_slice(bytes);
+            }
+        }
+        if self.raw_subscribers.is_empty() {
+            return;
+        }
+        let grid = &self.grid;
+        let mut repaint: Option<Vec<u8>> = None;
+        self.raw_subscribers.retain_mut(|sub| {
+            let payload: &[u8] = if sub.stale {
+                repaint.get_or_insert_with(|| grid.render_ansi())
+            } else {
+                bytes
+            };
+            match send_raw_chunks(&sub.tx, payload) {
+                Ok(()) => {
+                    sub.stale = false;
+                    true
+                }
+                Err(TrySendError::Full(())) => {
+                    sub.stale = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(())) => false,
+            }
+        });
+    }
+
+    /// Deliver `Exited` to both diff and raw subscribers.
+    fn broadcast_exit(&mut self, code: Option<i32>) {
+        let msg = ControlMessage::Exited { code };
+        self.broadcast(msg.clone());
+        self.raw_subscribers.retain(|sub| {
+            !matches!(sub.tx.try_send(msg.clone()), Err(TrySendError::Disconnected(_)))
+        });
+    }
+
+    /// Take and broadcast a pending diff immediately (no-op without subscribers).
+    fn flush_diff(&mut self) {
+        if !self.subscribers.is_empty()
+            && let Some(diff) = self.grid.take_diff()
+        {
+            self.broadcast_diff(diff);
+        }
+    }
     fn broadcast(&mut self, msg: ControlMessage) {
         self.subscribers.retain(|sub| match sub.tx.try_send(msg.clone()) {
             Ok(()) => true,
@@ -199,6 +314,8 @@ impl PtySession {
                 pty,
                 grid,
                 subscribers: Vec::new(),
+                raw_subscribers: Vec::new(),
+                raw_prelude: Some(Vec::new()),
                 exit_code: None,
                 exited: false,
                 next_sub_id: 1,
@@ -259,6 +376,8 @@ impl PtySession {
     }
 
     /// Resize the PTY and backing [`ScreenGrid`] (validated & rate-limited).
+    ///
+    /// The resulting full frame is broadcast to diff subscribers immediately.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.exited {
@@ -266,6 +385,7 @@ impl PtySession {
         }
         st.pty.resize(cols, rows)?;
         st.grid.resize(cols, rows)?;
+        st.flush_diff();
         drop(st);
         self.shared.io_wake.wake();
         Ok(())
@@ -381,6 +501,7 @@ impl PtySession {
         let exit_code = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.subscribers.clear();
+            st.raw_subscribers.clear();
             let code = if !st.pty.is_reaped() {
                 st.pty.terminate(Duration::from_millis(500)).ok().flatten()
             } else {
@@ -479,7 +600,7 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
         for _ in 0..MAX_READ_ITERS_PER_TICK {
             match st.pty.read_nonblocking(&mut read_buf) {
                 Ok(ReadOutcome::Bytes(n)) => {
-                    st.grid.advance(&read_buf[..n]);
+                    st.ingest_pty_bytes(&read_buf[..n]);
                     got_bytes = true;
                 }
                 Ok(ReadOutcome::WouldBlock) => break,
@@ -502,11 +623,7 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
         // the deadline once due so we never spin in a zero-timeout poll loop.
         let flush_due = pending_flush_at.is_some_and(|at| Instant::now() >= at);
         if flush_due || master_eof {
-            if !st.subscribers.is_empty()
-                && let Some(diff) = st.grid.take_diff()
-            {
-                st.broadcast_diff(diff);
-            }
+            st.flush_diff();
             pending_flush_at = None;
         }
 
@@ -516,17 +633,13 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
             let mut extra = Vec::new();
             let _ = st.pty.drain_remaining(&mut extra);
             if !extra.is_empty() {
-                st.grid.advance(&extra);
-                if !st.subscribers.is_empty()
-                    && let Some(diff) = st.grid.take_diff()
-                {
-                    st.broadcast_diff(diff);
-                }
+                st.ingest_pty_bytes(&extra);
+                st.flush_diff();
             }
             if let Ok(Some(code)) = st.pty.try_reap() {
                 st.exited = true;
                 st.exit_code = Some(code);
-                st.broadcast(ControlMessage::Exited { code: Some(code) });
+                st.broadcast_exit(Some(code));
                 shared.exit_cv.notify_all();
                 break;
             }
@@ -537,17 +650,11 @@ fn run_io_loop(shared: Arc<Shared>, coalesce_interval: Duration) {
             // Child exited before master returned EOF: drain any trailing bytes first.
             let mut extra = Vec::new();
             let _ = st.pty.drain_remaining(&mut extra);
-            if !extra.is_empty() {
-                st.grid.advance(&extra);
-            }
-            if !st.subscribers.is_empty()
-                && let Some(diff) = st.grid.take_diff()
-            {
-                st.broadcast_diff(diff);
-            }
+            st.ingest_pty_bytes(&extra);
+            st.flush_diff();
             st.exited = true;
             st.exit_code = Some(code);
-            st.broadcast(ControlMessage::Exited { code: Some(code) });
+            st.broadcast_exit(Some(code));
             shared.exit_cv.notify_all();
             break;
         }
@@ -620,159 +727,86 @@ fn run_accept_loop(shared: Arc<Shared>, listener: UnixListener) {
     }
 }
 
+/// Lazily-started per-client writer thread. The queue capacity is fixed by the
+/// first frame that needs a reply (`AttachRaw` => 1024, otherwise 128).
+struct ClientWriter {
+    stream: Option<UnixStream>,
+    closed: Arc<AtomicBool>,
+    tx: Option<SyncSender<ControlMessage>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ClientWriter {
+    fn new(stream: UnixStream, closed: Arc<AtomicBool>) -> Self {
+        Self {
+            stream: Some(stream),
+            closed,
+            tx: None,
+            handle: None,
+        }
+    }
+
+    fn tx(&mut self, cap: usize) -> Option<SyncSender<ControlMessage>> {
+        if self.tx.is_none() {
+            let mut writer_stream = self.stream.take()?;
+            let (tx, rx) = mpsc::sync_channel::<ControlMessage>(cap);
+            let writer_closed = Arc::clone(&self.closed);
+            let handle = thread::Builder::new()
+                .name("edith-pty-cwrite".to_string())
+                .spawn(move || {
+                    while let Ok(msg) = rx.recv() {
+                        if write_frame(&mut writer_stream, &msg).is_err() {
+                            break;
+                        }
+                        if writer_closed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    let _ = writer_stream.shutdown(std::net::Shutdown::Both);
+                })
+                .ok()?;
+            self.handle = Some(handle);
+            self.tx = Some(tx);
+        }
+        self.tx.clone()
+    }
+
+    fn finish(mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.tx = None;
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn send_error(tx: &SyncSender<ControlMessage>, message: impl Into<String>) {
+    let _ = tx.try_send(ControlMessage::Error {
+        message: message.into(),
+    });
+}
+
 fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let Ok(mut reader) = stream.try_clone() else {
         return;
     };
-    let mut writer_stream = stream;
-
-    let (tx, rx) = mpsc::sync_channel::<ControlMessage>(CLIENT_QUEUE_CAP);
-    let client_closed = Arc::new(AtomicBool::new(false));
-    let writer_closed = Arc::clone(&client_closed);
-    let writer_handle = thread::Builder::new()
-        .name("edith-pty-cwrite".to_string())
-        .spawn(move || {
-            while let Ok(msg) = rx.recv() {
-                if write_frame(&mut writer_stream, &msg).is_err() {
-                    break;
-                }
-                if writer_closed.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-            let _ = writer_stream.shutdown(std::net::Shutdown::Both);
-        })
-        .ok();
+    let mut writer = ClientWriter::new(stream, Arc::new(AtomicBool::new(false)));
 
     let mut sub_id: Option<u64> = None;
+    let mut raw_id: Option<u64> = None;
     let client_label = format!("sock-client-{}", NEXT_CLIENT_LABEL.fetch_add(1, Ordering::Relaxed));
 
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        match read_frame(&mut reader) {
-            Ok(Some(msg)) => match msg {
-                ControlMessage::Attach => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let had_subscribers = !st.subscribers.is_empty();
-                    if had_subscribers {
-                        if let Some(diff) = st.grid.take_diff() {
-                            st.broadcast_diff(diff);
-                        }
-                    }
-                    let snap = if had_subscribers {
-                        st.grid.snapshot()
-                    } else {
-                        st.grid.take_full_snapshot()
-                    };
-                    if sub_id.is_none() {
-                        let id = st.next_sub_id;
-                        st.next_sub_id = st.next_sub_id.saturating_add(1);
-                        st.subscribers.push(Subscriber {
-                            id,
-                            tx: tx.clone(),
-                        });
-                        sub_id = Some(id);
-                    }
-                    if let Ok(frames) = st.snapshot_messages(snap) {
-                        for frame in frames {
-                            let _ = tx.try_send(frame);
-                        }
-                    }
-                    if st.exited {
-                        let _ = tx.try_send(ControlMessage::Exited { code: st.exit_code });
-                    }
-                }
-                ControlMessage::Input { bytes } => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.exited {
-                        let _ = tx.try_send(ControlMessage::Exited { code: st.exit_code });
-                        continue;
-                    }
-                    if let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
-                        let _ = tx.try_send(ControlMessage::Error {
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                    if let Err(err) = st.pty.enqueue_input(&bytes) {
-                        let _ = tx.try_send(ControlMessage::Error {
-                            message: err.to_string(),
-                        });
-                    } else {
-                        drop(st);
-                        shared.io_wake.wake();
-                    }
-                }
-                ControlMessage::Resize { cols, rows } => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.exited {
-                        continue;
-                    }
-                    if let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
-                        let _ = tx.try_send(ControlMessage::Error {
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                    match st.pty.resize(cols, rows) {
-                        Ok(()) => {
-                            if let Err(err) = st.grid.resize(cols, rows) {
-                                let _ = tx.try_send(ControlMessage::Error {
-                                    message: err.to_string(),
-                                });
-                            } else {
-                                drop(st);
-                                shared.io_wake.wake();
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.try_send(ControlMessage::Error {
-                                message: err.to_string(),
-                            });
-                        }
-                    }
-                }
-                ControlMessage::Interrupt => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.exited {
-                        if let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
-                            let _ = tx.try_send(ControlMessage::Error {
-                                message: err.to_string(),
-                            });
-                            continue;
-                        }
-                        if let Err(err) = st.pty.interrupt() {
-                            let _ = tx.try_send(ControlMessage::Error {
-                                message: err.to_string(),
-                            });
-                        } else {
-                            drop(st);
-                            shared.io_wake.wake();
-                        }
-                    }
-                }
-                ControlMessage::RequestSnapshot => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let snap = st.grid.snapshot();
-                    if let Ok(frames) = st.snapshot_messages(snap) {
-                        for frame in frames {
-                            let _ = tx.try_send(frame);
-                        }
-                    }
-                }
-                ControlMessage::Detach => {
-                    break;
-                }
-                _ => {
-                    let _ = tx.try_send(ControlMessage::Error {
-                        message: "unexpected control message from client".to_string(),
-                    });
-                }
-            },
+        let msg = match read_frame(&mut reader) {
+            Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(PtyError::Io(err))
                 if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
@@ -780,19 +814,175 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
                 continue;
             }
             Err(_) => break,
+        };
+        let cap = if matches!(msg, ControlMessage::AttachRaw) {
+            RAW_QUEUE_CAP
+        } else {
+            CLIENT_QUEUE_CAP
+        };
+        let Some(tx) = writer.tx(cap) else {
+            break;
+        };
+        // The local raw terminal is the authority: it bypasses the writer lease.
+        let is_raw = raw_id.is_some();
+        match msg {
+            ControlMessage::Attach => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = raw_id.take() {
+                    st.raw_subscribers.retain(|sub| sub.id != id);
+                }
+                let had_subscribers = !st.subscribers.is_empty();
+                if had_subscribers && let Some(diff) = st.grid.take_diff() {
+                    st.broadcast_diff(diff);
+                }
+                let snap = if had_subscribers {
+                    st.grid.snapshot()
+                } else {
+                    st.grid.take_full_snapshot()
+                };
+                if sub_id.is_none() {
+                    let id = st.next_sub_id;
+                    st.next_sub_id = st.next_sub_id.saturating_add(1);
+                    st.subscribers.push(Subscriber {
+                        id,
+                        tx: tx.clone(),
+                    });
+                    sub_id = Some(id);
+                }
+                if let Ok(frames) = st.snapshot_messages(snap) {
+                    for frame in frames {
+                        let _ = tx.try_send(frame);
+                    }
+                }
+                if st.exited {
+                    let _ = tx.try_send(ControlMessage::Exited { code: st.exit_code });
+                }
+            }
+            ControlMessage::AttachRaw => {
+                // Repaint + register atomically w.r.t. the io thread (same lock),
+                // so no PTY byte is lost or duplicated between them.
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = sub_id.take() {
+                    st.subscribers.retain(|sub| sub.id != id);
+                }
+                if let Some(id) = raw_id.take() {
+                    st.raw_subscribers.retain(|sub| sub.id != id);
+                }
+                let repaint = match st.raw_prelude.take() {
+                    Some(prelude) => prelude,
+                    None => st.grid.render_ansi(),
+                };
+                let stale = send_raw_chunks(&tx, &repaint).is_err();
+                let id = st.next_sub_id;
+                st.next_sub_id = st.next_sub_id.saturating_add(1);
+                st.raw_subscribers.push(RawSubscriber {
+                    id,
+                    tx: tx.clone(),
+                    stale,
+                });
+                raw_id = Some(id);
+                if st.exited {
+                    let _ = tx.try_send(ControlMessage::Exited { code: st.exit_code });
+                }
+            }
+            ControlMessage::Input { bytes } => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.exited {
+                    let _ = tx.try_send(ControlMessage::Exited { code: st.exit_code });
+                    continue;
+                }
+                if !is_raw && let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
+                    send_error(&tx, err.to_string());
+                    continue;
+                }
+                if let Err(err) = st.pty.enqueue_input(&bytes) {
+                    send_error(&tx, err.to_string());
+                } else {
+                    drop(st);
+                    shared.io_wake.wake();
+                }
+            }
+            ControlMessage::Resize { cols, rows } => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.exited {
+                    continue;
+                }
+                if !is_raw {
+                    if !st.raw_subscribers.is_empty() {
+                        send_error(&tx, SIZE_LOCKED);
+                        continue;
+                    }
+                    if let Err(err) = st.pty.check_writer_authorized(Some(&client_label)) {
+                        send_error(&tx, err.to_string());
+                        continue;
+                    }
+                }
+                match st.pty.resize(cols, rows) {
+                    Ok(()) => {
+                        if let Err(err) = st.grid.resize(cols, rows) {
+                            send_error(&tx, err.to_string());
+                        } else {
+                            st.flush_diff();
+                            drop(st);
+                            shared.io_wake.wake();
+                        }
+                    }
+                    Err(err) => send_error(&tx, err.to_string()),
+                }
+            }
+            ControlMessage::Interrupt => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.exited {
+                    if !is_raw
+                        && let Err(err) = st.pty.check_writer_authorized(Some(&client_label))
+                    {
+                        send_error(&tx, err.to_string());
+                        continue;
+                    }
+                    if let Err(err) = st.pty.interrupt() {
+                        send_error(&tx, err.to_string());
+                    } else {
+                        drop(st);
+                        shared.io_wake.wake();
+                    }
+                }
+            }
+            ControlMessage::RequestSnapshot => {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let snap = st.grid.snapshot();
+                if let Ok(frames) = st.snapshot_messages(snap) {
+                    for frame in frames {
+                        let _ = tx.try_send(frame);
+                    }
+                }
+            }
+            ControlMessage::RequestScrollback { before_seq, limit } => {
+                let page = {
+                    let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.grid.scrollback_page(before_seq, limit)
+                };
+                let _ = tx.try_send(ControlMessage::Scrollback {
+                    page: fit_scrollback_page(page),
+                });
+            }
+            ControlMessage::Detach => {
+                break;
+            }
+            _ => send_error(&tx, "unexpected control message from client"),
         }
     }
 
-    if let Some(id) = sub_id {
+    {
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.subscribers.retain(|sub| sub.id != id);
+        if let Some(id) = sub_id {
+            st.subscribers.retain(|sub| sub.id != id);
+        }
+        if let Some(id) = raw_id {
+            st.raw_subscribers.retain(|sub| sub.id != id);
+        }
     }
-    client_closed.store(true, Ordering::SeqCst);
-    drop(tx);
     drop(reader);
-    if let Some(h) = writer_handle {
-        let _ = h.join();
-    }
+    writer.finish();
 }
 
 static NEXT_CLIENT_LABEL: AtomicU64 = AtomicU64::new(1);
@@ -811,13 +1001,52 @@ impl PtyAttachClient {
 
     /// Connect to an explicit Unix socket path, verify host UID, and send `Attach`.
     pub fn connect_path(path: &Path) -> Result<Self> {
+        Self::connect_with(path, &ControlMessage::Attach)
+    }
+
+    /// Connect to `<state_dir>/pty/<16-hex>.sock` as a local raw terminal
+    /// (`AttachRaw`): receives an ANSI repaint, then live `RawOutput` bytes.
+    /// Requires a holder with [`crate::HOLDER_PROTO_VERSION`] `>= 2`.
+    pub fn connect_raw(state_dir: &Path, session_id: &str) -> Result<Self> {
+        let path = socket_path(state_dir, session_id)?;
+        Self::connect_raw_path(&path)
+    }
+
+    /// Connect to an explicit Unix socket path and send `AttachRaw`.
+    pub fn connect_raw_path(path: &Path) -> Result<Self> {
+        Self::connect_with(path, &ControlMessage::AttachRaw)
+    }
+
+    fn connect_with(path: &Path, hello: &ControlMessage) -> Result<Self> {
         let mut stream = UnixStream::connect(path)?;
         set_cloexec(stream.as_raw_fd())?;
         verify_peer_uid(&stream, current_euid())?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        write_frame(&mut stream, &ControlMessage::Attach)?;
+        write_frame(&mut stream, hello)?;
         Ok(Self { stream })
+    }
+
+    /// Clone the underlying socket (e.g. one handle for reading, one for writing).
+    /// Socket options such as read timeouts are shared between clones.
+    pub fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+        })
+    }
+
+    /// Raw file descriptor of the control socket (for `poll(2)` loops).
+    pub fn raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    /// Request up to `limit` (1..=200) scrollback lines older than `before_seq`;
+    /// the holder replies with `Scrollback { page }` to this client only.
+    pub fn request_scrollback(&mut self, before_seq: Option<u64>, limit: u16) -> Result<()> {
+        write_frame(
+            &mut self.stream,
+            &ControlMessage::RequestScrollback { before_seq, limit },
+        )
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {

@@ -22,9 +22,12 @@ use std::io;
 use std::path::PathBuf;
 
 pub use grid::{
-    DEFAULT_SCROLLBACK_LIMIT, DirtyRow, MAX_COLS, MAX_EPAPER_SNAPSHOT_CHUNK,
-    MAX_RICH_SNAPSHOT_CHUNK, MAX_ROWS, MIN_COLS, MIN_ROWS, ScreenGrid, SnapshotAssembler,
-    SnapshotChunk, TerminalDiff, chunk_snapshot, chunk_snapshot_bytes, validate_dimensions,
+    ATTR_BOLD, ATTR_DIM, ATTR_INVERSE, ATTR_STRIKE, ATTR_UNDERLINE, DEFAULT_SCROLLBACK_LIMIT,
+    DirtyRow, MAX_COLS, MAX_EPAPER_SNAPSHOT_CHUNK, MAX_RICH_SNAPSHOT_CHUNK, MAX_ROWS,
+    MAX_SCROLLBACK_BYTES, MAX_SCROLLBACK_PAGE_LINES, MAX_SCROLLED_PER_DIFF,
+    MAX_STYLE_RUNS_PER_ROW, MIN_COLS, MIN_ROWS, Pen, RowStyle, ScreenGrid, ScrollLine,
+    ScrollbackPage, SnapshotAssembler, SnapshotChunk, StyleRun, TerminalDiff, chunk_snapshot,
+    chunk_snapshot_bytes, validate_dimensions,
 };
 pub use pty::{
     DEFAULT_RESIZE_MIN_INTERVAL, InterruptMethod, MAX_INPUT_QUEUE_BYTES, PtyConfig, RawPty,
@@ -32,11 +35,15 @@ pub use pty::{
 };
 pub use session::{DEFAULT_COALESCE_INTERVAL, PtyAttachClient, PtySession};
 pub use socket::{
-    ControlMessage, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_BYTES, SOCKET_HASH_HEX_LEN,
-    UNIX_PATH_MAX_PORTABLE, bind_secure_listener, current_euid, ensure_secure_dir, pty_socket_dir,
-    read_frame, set_cloexec, socket_filename, socket_path, socket_path_in_dir, verify_peer_uid,
-    write_frame,
+    ControlMessage, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RAW_OUTPUT_BYTES,
+    SIZE_LOCKED, SOCKET_HASH_HEX_LEN, UNIX_PATH_MAX_PORTABLE, bind_secure_listener, current_euid,
+    ensure_secure_dir, pty_socket_dir, read_frame, set_cloexec, socket_filename, socket_path,
+    socket_path_in_dir, verify_peer_uid, write_frame,
 };
+
+/// Holder control-protocol version. `2` = understands `AttachRaw`,
+/// `RawOutput`, `RequestScrollback`/`Scrollback`, size lock and styled diffs.
+pub const HOLDER_PROTO_VERSION: u16 = 2;
 
 /// Result alias for `edith-pty` operations.
 pub type Result<T> = std::result::Result<T, PtyError>;

@@ -11,13 +11,20 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::grid::{SnapshotChunk, TerminalDiff, validate_dimensions};
+use crate::grid::{
+    MAX_SCROLLBACK_PAGE_LINES, ScrollbackPage, SnapshotChunk, TerminalDiff, validate_dimensions,
+};
 use crate::{PtyError, Result};
 
 /// Maximum length of a JSON control frame on the local Unix socket (`64 KiB`).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum raw input payload size per [`ControlMessage::Input`] frame.
 pub const MAX_INPUT_BYTES: usize = 4096;
+/// Maximum raw PTY byte payload per [`ControlMessage::RawOutput`] frame.
+pub const MAX_RAW_OUTPUT_BYTES: usize = 8192;
+/// `Error.message` returned when a non-raw client resizes while a local raw
+/// terminal controls the size.
+pub const SIZE_LOCKED: &str = "size_locked";
 /// Number of lowercase hex characters in the socket filename hash prefix.
 pub const SOCKET_HASH_HEX_LEN: usize = 16;
 /// Conservative macOS/BSD `sun_path` limit including trailing NUL byte.
@@ -59,6 +66,15 @@ pub enum ControlMessage {
     SnapshotChunk { chunk: SnapshotChunk },
     Exited { code: Option<i32> },
     Error { message: String },
+    /// Local-only: subscribe to the raw PTY byte stream (with ANSI repaint).
+    /// Never forwarded to remote viewers.
+    AttachRaw,
+    /// Local-only: raw PTY output bytes (`<= MAX_RAW_OUTPUT_BYTES`).
+    RawOutput { bytes: Vec<u8> },
+    /// Request a page of scrollback lines older than `before_seq` (`None` = newest).
+    RequestScrollback { before_seq: Option<u64>, limit: u16 },
+    /// Reply to [`ControlMessage::RequestScrollback`], sent only to the requester.
+    Scrollback { page: ScrollbackPage },
 }
 
 impl ControlMessage {
@@ -72,6 +88,19 @@ impl ControlMessage {
                 )))
             }
             Self::Resize { cols, rows } => validate_dimensions(*cols, *rows),
+            Self::RawOutput { bytes } if bytes.len() > MAX_RAW_OUTPUT_BYTES => {
+                Err(PtyError::InvalidFrame(format!(
+                    "raw output payload {} bytes exceeds max {MAX_RAW_OUTPUT_BYTES}",
+                    bytes.len()
+                )))
+            }
+            Self::RequestScrollback { limit, .. }
+                if !(1..=MAX_SCROLLBACK_PAGE_LINES).contains(limit) =>
+            {
+                Err(PtyError::InvalidFrame(format!(
+                    "scrollback limit {limit} outside 1..={MAX_SCROLLBACK_PAGE_LINES}"
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -479,5 +508,77 @@ mod tests {
             read_frame(&mut Cursor::new(bad_len)),
             Err(PtyError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn raw_and_scrollback_variants_roundtrip_and_validate() {
+        use crate::grid::{ScrollLine, StyleRun};
+        let page = ScrollbackPage {
+            before_seq: 42,
+            has_more: true,
+            lines: vec![ScrollLine {
+                seq: 41,
+                text: "hello".into(),
+                runs: vec![StyleRun {
+                    start: 0,
+                    len: 5,
+                    fg: 2,
+                    bg: 0,
+                    attrs: 1,
+                }],
+            }],
+        };
+        let msgs = [
+            ControlMessage::AttachRaw,
+            ControlMessage::RawOutput {
+                bytes: vec![0x1b, b'[', b'H', 0xff],
+            },
+            ControlMessage::RawOutput {
+                bytes: vec![0xff; MAX_RAW_OUTPUT_BYTES],
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 1,
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: Some(7),
+                limit: 200,
+            },
+            ControlMessage::Scrollback { page },
+        ];
+        for msg in msgs {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).unwrap();
+            assert_eq!(read_frame(&mut Cursor::new(&buf)).unwrap().unwrap(), msg);
+        }
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::AttachRaw).unwrap(),
+            r#"{"type":"attach_raw"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 5
+            })
+            .unwrap(),
+            r#"{"type":"request_scrollback","before_seq":null,"limit":5}"#
+        );
+
+        for bad in [
+            ControlMessage::RawOutput {
+                bytes: vec![0; MAX_RAW_OUTPUT_BYTES + 1],
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 0,
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: Some(1),
+                limit: 201,
+            },
+        ] {
+            assert!(bad.validate().is_err());
+            assert!(write_frame(&mut Vec::new(), &bad).is_err());
+        }
     }
 }
