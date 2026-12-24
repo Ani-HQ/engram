@@ -139,10 +139,10 @@ enum Theme {
     static let danger = Color("ds-danger")                       // #b92b27 / #f0aaa5
     static let warning = Color("ds-warning")                     // #9a5b06 / #edc686
 
-    // Semantic tints (tuned for AA+ text legibility on both paper and surface)
-    static let accentTint = adaptiveAlpha(lightHex: 0x0f7a53, lightAlpha: 0.09, darkHex: 0x77d9ad, darkAlpha: 0.14)
-    static let successTint = adaptiveAlpha(lightHex: 0x0f7a53, lightAlpha: 0.09, darkHex: 0x83dcb0, darkAlpha: 0.14)
-    static let warningTint = adaptiveAlpha(lightHex: 0x9a5b06, lightAlpha: 0.09, darkHex: 0xedc686, darkAlpha: 0.14)
+    // Semantic tints (tuned for AA+ text legibility on paper, surface, and surfaceRaised)
+    static let accentTint = adaptiveAlpha(lightHex: 0x0f7a53, lightAlpha: 0.06, darkHex: 0x77d9ad, darkAlpha: 0.14)
+    static let successTint = adaptiveAlpha(lightHex: 0x0f7a53, lightAlpha: 0.06, darkHex: 0x83dcb0, darkAlpha: 0.14)
+    static let warningTint = adaptiveAlpha(lightHex: 0x9a5b06, lightAlpha: 0.06, darkHex: 0xedc686, darkAlpha: 0.14)
     static let dangerTint = adaptiveAlpha(lightHex: 0xb92b27, lightAlpha: 0.09, darkHex: 0xf0aaa5, darkAlpha: 0.14)
 
     // Interaction state fills (no opacity flash, never underlined)
@@ -803,13 +803,14 @@ struct RichInlineText: View {
     }
 }
 
-/// Monospaced code / command block with concentric radius, optional header, scroll cap, and copy action.
+/// Monospaced code / command block with concentric radius, optional header, wrap mode, scroll cap, and copy action.
 struct CodeBlock: View {
     let text: String
     var label: String? = nil
     var copyable: Bool = false
     var maxHeight: CGFloat? = nil
     var inset: Bool = false
+    var wrap: Bool = false
 
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -844,7 +845,7 @@ struct CodeBlock: View {
                                 RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
                                     .strokeBorder(Theme.line, lineWidth: DS.hairline)
                             }
-                            .frame(minWidth: DS.minTap, minHeight: 28, alignment: .trailing)
+                            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -852,7 +853,7 @@ struct CodeBlock: View {
                     }
                 }
                 .padding(.horizontal, DS.s3)
-                .padding(.vertical, DS.s2)
+                .padding(.vertical, copyable ? 0 : DS.s2)
                 InsetDivider(color: Theme.line)
             }
 
@@ -868,22 +869,33 @@ struct CodeBlock: View {
 
     @ViewBuilder
     private var codeScrollArea: some View {
-        let content = ScrollView(.horizontal, showsIndicators: false) {
-            Text(text)
-                .font(Theme.mono)
-                .foregroundStyle(Theme.ink)
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .padding(DS.s3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        let codeText = Text(text)
+            .font(Theme.mono)
+            .foregroundStyle(Theme.ink)
+            .lineSpacing(3)
+            .textSelection(.enabled)
+            .padding(DS.s3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
         if let maxHeight {
             ScrollView(.vertical, showsIndicators: true) {
-                content
+                if wrap {
+                    codeText
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        codeText
+                    }
+                }
             }
             .frame(maxHeight: maxHeight)
+        } else if wrap {
+            codeText
+                .fixedSize(horizontal: false, vertical: true)
         } else {
-            content
+            ScrollView(.horizontal, showsIndicators: true) {
+                codeText
+            }
         }
     }
 
@@ -973,12 +985,15 @@ struct Notice: View {
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                 if let actionTitle, let action {
-                    Button(actionTitle, action: action)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(tone == .danger ? Theme.danger : Theme.accent)
-                        .buttonStyle(.plain)
-                        .padding(.vertical, DS.s1)
-                        .contentShape(Rectangle())
+                    Button(action: action) {
+                        Text(actionTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(tone == .danger ? Theme.danger : Theme.accent)
+                            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, -DS.s2)
                 }
             }
             Spacer(minLength: 0)
