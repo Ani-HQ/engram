@@ -140,9 +140,9 @@ export async function listNativeExecutionRequests(token: TokenRecord, params = n
   // Keep the result bounded. Each request retains its immutable identity when
   // polling refreshes it; native duplicate publishes do not add extra cards.
   const rows = await db`SELECT * FROM execution_requests WHERE org_id = ${actor.orgId}
-    AND (${status} = 'all' OR (${status} = 'pending' AND status IN ('pending','decision_queued','decision_returned','acknowledged')) OR (${status} = 'history' AND (status IN ('started','completed','denied','expired','cancelled','answered_elsewhere','response_window_ended') OR (status IN ('pending','decision_queued') AND expires_at <= now()))))
-    ORDER BY CASE WHEN status IN ('pending','decision_queued','decision_returned','acknowledged')
-      AND (expires_at IS NULL OR expires_at > now() OR status IN ('decision_returned','acknowledged')) THEN 0 ELSE 1 END,
+    AND (${status} = 'all' OR (${status} = 'pending' AND (status IN ('decision_returned','acknowledged') OR (status IN ('pending','decision_queued') AND coalesce(expires_at, created_at + interval '24 hours') > now()))) OR (${status} = 'history' AND (status IN ('started','completed','denied','expired','cancelled','answered_elsewhere','response_window_ended') OR (status IN ('pending','decision_queued') AND coalesce(expires_at, created_at + interval '24 hours') <= now()))))
+    ORDER BY CASE WHEN status IN ('decision_returned','acknowledged')
+      OR (status IN ('pending','decision_queued') AND coalesce(expires_at, created_at + interval '24 hours') > now()) THEN 0 ELSE 1 END,
       created_at DESC, id DESC LIMIT 201`;
   const requests = rows.slice(0,200).flatMap(row => {
     const runtime = runtimes.get(row.runtime_id); if (!runtime) return [];

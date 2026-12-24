@@ -15,6 +15,7 @@ export const MODES = Object.freeze({
   antigravity: "antigravity-hook",
 });
 export const LIVE_RUNTIME_MS = 120_000;
+export const LEGACY_PENDING_TTL_MS = 24 * 60 * 60_000;
 export const TERMINAL_REQUESTS = new Set(["completed", "denied", "expired", "cancelled", "answered_elsewhere"]);
 export const iso = (value: unknown): string | null => value ? new Date(value as string).toISOString() : null;
 export const hashSecret = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -130,7 +131,13 @@ export function runtimeLive(row: any, now = Date.now()) {
   return !row.revoked_at && !!row.secret_hash && row.capable === true && !!row.last_seen_at && now - new Date(row.last_seen_at).getTime() <= LIVE_RUNTIME_MS;
 }
 export function effectiveRequestStatus(row: any, now = Date.now()) {
-  if (["pending", "decision_queued"].includes(row.status) && row.expires_at && new Date(row.expires_at).getTime() <= now) return "expired";
+  if (["pending", "decision_queued"].includes(row.status)) {
+    if (row.expires_at && new Date(row.expires_at).getTime() <= now) return "expired";
+    if (!row.expires_at && row.created_at) {
+      const createdAtMs = new Date(row.created_at).getTime();
+      if (Number.isFinite(createdAtMs) && now - createdAtMs >= LEGACY_PENDING_TTL_MS) return "expired";
+    }
+  }
   return row.status;
 }
 export function completeOperationScope(operation: any) {

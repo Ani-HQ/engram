@@ -3,10 +3,22 @@ import CryptoKit
 import Foundation
 import UserNotifications
 
+enum InboxFilter: Hashable {
+    case actionable
+    case all
+}
+
 enum Destination: Hashable {
     case session(String, UInt64)
     case request(String)
+    case inbox(InboxFilter)
     case example
+}
+
+struct LiveGateItem: Identifiable {
+    let session: LiveSession
+    let gate: SessionGate
+    var id: String { "\(session.id):\(session.epoch):\(gate.id)" }
 }
 
 @MainActor
@@ -31,10 +43,20 @@ final class AppModel: ObservableObject {
 
     var gatewayURL: String { (gateway?.baseURL ?? GatewayClient.defaultBaseURL).absoluteString }
     var pending: [AttentionRequest] { requests.filter { $0.status == "pending" } }
-    var pendingCount: Int {
-        pending.count + relay.sessions.reduce(0) {
-            $0 + $1.gates.filter { !$0.submitted && $0.expiresAt > .now }.count
+    var liveGates: [LiveGateItem] {
+        relay.sessions.flatMap { session in
+            session.gates
+                .filter { !$0.submitted && $0.expiresAt > .now }
+                .map { LiveGateItem(session: session, gate: $0) }
         }
+    }
+    var actionableRequests: [AttentionRequest] { requests.filter { $0.canDecide } }
+    var passiveRequests: [AttentionRequest] {
+        requests.filter { $0.status == "pending" && !$0.canDecide && !$0.isExpired }
+    }
+    var actionableCount: Int { liveGates.count + actionableRequests.count }
+    var pendingCount: Int {
+        pending.count + liveGates.count
     }
 
     init() {

@@ -9,7 +9,7 @@ struct NativeOption: Decodable, Identifiable, Equatable {
 struct AttentionRequest: Decodable, Identifiable, Equatable {
     let id, title, summary, source, kind, product, status: String
     let sessionId, host, reason, operationDigest, decisionUnavailableReason, project: String?
-    let decision, decisionOptionId, expiresAt, responseWindowEndsAt: String?
+    let decision, decisionOptionId, expiresAt, responseWindowEndsAt, createdAt, updatedAt: String?
     let scopeRedacted: Bool
     private let operation: Operation
     private let options: [NativeOption]?
@@ -18,7 +18,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, title, summary, source, kind, product, status
         case sessionId, host, reason, operationDigest, decisionUnavailableReason, project
-        case decision, decisionOptionId, expiresAt, responseWindowEndsAt, scopeRedacted, operation
+        case decision, decisionOptionId, expiresAt, responseWindowEndsAt, createdAt, updatedAt, scopeRedacted, operation
         case options = "nativeOptions"
         case authorized = "canDecide"
     }
@@ -26,6 +26,88 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     var nativeOptions: [NativeOption] { options ?? [] }
     var interactiveOptions: [NativeOption] { nativeOptions.filter(\.interactive) }
     var operationText: String { operation.text }
+
+    var commandPreview: String? {
+        guard let raw = operation.command else { return nil }
+        let collapsed = raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        return collapsed.isEmpty ? nil : collapsed
+    }
+
+    var productDisplayName: String {
+        switch product {
+        case "claude-code": "Claude Code"
+        case "codex": "Codex"
+        case "openclaw": "OpenClaw"
+        case "cursor": "Cursor"
+        case "gemini-cli": "Gemini CLI"
+        case "devin": "Devin"
+        case "antigravity": "Antigravity"
+        default: product.replacingOccurrences(of: "-", with: " ").capitalized
+        }
+    }
+
+    var isCommandHeadline: Bool {
+        commandPreview != nil && (
+            title.caseInsensitiveCompare("Run a command") == .orderedSame ||
+            title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+    }
+
+    var displayHeadline: String {
+        if isCommandHeadline, let commandPreview { return commandPreview }
+        let genericNativeTitles: Set<String> = [
+            "Review permission in the native agent",
+            "Answer in the native agent"
+        ]
+        if genericNativeTitles.contains(title),
+           !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           summary != "Review this request in the native agent." {
+            return summary
+        }
+        return title
+    }
+
+    var createdDate: Date? {
+        createdAt.flatMap(Self.parseISO8601)
+    }
+
+    var isExpired: Bool {
+        if status == "expired" { return true }
+        let now = Date()
+        for deadline in [expiresAt, responseWindowEndsAt].compactMap({ $0 }) {
+            if let date = Self.parseISO8601(deadline), date <= now { return true }
+        }
+        if expiresAt == nil, let createdDate, now.timeIntervalSince(createdDate) >= 86_400 {
+            return true
+        }
+        return false
+    }
+
+    func relativeAgeText(relativeTo now: Date = .now) -> String? {
+        guard let createdDate else { return nil }
+        let seconds = max(0, Int(now.timeIntervalSince(createdDate)))
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(seconds / 60)m ago" }
+        if seconds < 86_400 { return "\(seconds / 3600)h ago" }
+        return "\(seconds / 86_400)d ago"
+    }
+
+    var metadataLine: String {
+        let origin = source == "native" ? productDisplayName : "Agent report · \(productDisplayName)"
+        return [origin, project, relativeAgeText()]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
+            .joined(separator: " · ")
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(value, strategy: .iso8601))
+    }
 
     var canDecide: Bool {
         guard authorized, source == "native", status == "pending", !scopeRedacted,
@@ -36,9 +118,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
               operation.complete, !operationText.isEmpty, nativeOptions.count <= 8,
               Set(nativeOptions.map(\.id)).count == nativeOptions.count else { return false }
         for deadline in [expiresAt, responseWindowEndsAt].compactMap({ $0 }) {
-            let date = (try? Date(deadline, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
-                ?? (try? Date(deadline, strategy: .iso8601))
-            guard let date, date > Date() else { return false }
+            guard let date = Self.parseISO8601(deadline), date > Date() else { return false }
         }
         return true
     }

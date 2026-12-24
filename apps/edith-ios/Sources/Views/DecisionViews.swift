@@ -1,5 +1,151 @@
 import SwiftUI
 
+struct AttentionRow: View {
+    let headline: String
+    let metadata: String
+    var isCommand = false
+    var actionable = true
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Circle()
+                        .fill(actionable ? Theme.accent : Theme.muted.opacity(0.6))
+                        .frame(width: 7, height: 7)
+                    Text(headline)
+                        .font(isCommand ? .callout.monospaced().weight(.medium) : .callout.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                HStack(spacing: 8) {
+                    Text(metadata)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                    if !actionable {
+                        Text("Read-only")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Theme.sunken, in: Capsule())
+                    }
+                }
+                .padding(.leading, 15)
+            }
+            Spacer(minLength: 4)
+            Glyph("chevron-right", size: 16).foregroundStyle(Theme.muted)
+        }
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+    }
+}
+
+struct AttentionInboxView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var filter: InboxFilter
+    @State private var query = ""
+
+    init(initialFilter: InboxFilter = .actionable) {
+        _filter = State(initialValue: initialFilter)
+    }
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func matches(_ values: String?...) -> Bool {
+        guard !trimmedQuery.isEmpty else { return true }
+        return values.compactMap { $0?.lowercased() }.contains { $0.contains(trimmedQuery) }
+    }
+
+    private var filteredGates: [LiveGateItem] {
+        model.liveGates.filter { matches($0.gate.summary, $0.session.displayTitle, $0.session.id, $0.gate.repo) }
+    }
+
+    private var filteredRequests: [AttentionRequest] {
+        let source: [AttentionRequest] = filter == .actionable
+            ? model.actionableRequests
+            : model.actionableRequests + model.passiveRequests
+        return source.filter {
+            matches($0.displayHeadline, $0.title, $0.summary, $0.commandPreview, $0.productDisplayName, $0.product, $0.project)
+        }
+    }
+
+    private var totalAllCount: Int {
+        model.actionableCount + model.passiveRequests.count
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Picker("Filter", selection: $filter) {
+                    Text("Actionable (\(model.actionableCount))").tag(InboxFilter.actionable)
+                    Text("All (\(totalAllCount))").tag(InboxFilter.all)
+                }
+                .pickerStyle(.segmented)
+
+                if let error = model.refreshError {
+                    Notice(text: error, actionTitle: "Retry") { Task { await model.refresh() } }
+                }
+
+                if filteredGates.isEmpty && filteredRequests.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(trimmedQuery.isEmpty ? "All caught up" : "No matching requests")
+                            .font(.headline)
+                        Text(trimmedQuery.isEmpty
+                             ? (filter == .actionable ? "No live approvals or questions need a response right now." : "Nothing waiting in your inbox right now.")
+                             : "Try a different command, agent, or project name.")
+                            .font(.callout)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .panel()
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(filteredGates.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 { Divider().overlay(Theme.line) }
+                            NavigationLink(value: Destination.session(item.session.id, item.session.epoch)) {
+                                AttentionRow(
+                                    headline: item.gate.summary,
+                                    metadata: [item.session.displayTitle, item.gate.repo].compactMap { $0 }.joined(separator: " · "),
+                                    isCommand: false,
+                                    actionable: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(Array(filteredRequests.enumerated()), id: \.element.id) { index, request in
+                            if index > 0 || !filteredGates.isEmpty { Divider().overlay(Theme.line) }
+                            NavigationLink(value: Destination.request(request.id)) {
+                                AttentionRow(
+                                    headline: request.displayHeadline,
+                                    metadata: request.metadataLine,
+                                    isCommand: request.isCommandHeadline,
+                                    actionable: request.canDecide
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .panel(Theme.surface, padding: 14)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 720, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Theme.paper)
+        .foregroundStyle(Theme.ink)
+        .navigationTitle("Requests")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "Search commands, agents, or projects")
+        .refreshable { await model.refresh() }
+    }
+}
+
 struct AttentionDetailView: View {
     let id: String
     @EnvironmentObject private var model: AppModel
@@ -39,15 +185,36 @@ struct NativeReview: View {
         }
     }
 
+    private var headerMetadata: String {
+        let prefix = request.source == "native" ? "Native request" : "Agent report"
+        return [prefix, request.productDisplayName, request.project, request.relativeAgeText()]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
+            .joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(request.source == "native" ? "Native request · \(request.product)" : "Agent report · \(request.product)")
+            Text(headerMetadata)
                 .font(.subheadline).foregroundStyle(Theme.muted)
             Text(request.title).font(.title3.bold())
             if let host = request.host { Text(host).font(Theme.mono).foregroundStyle(Theme.muted) }
             if request.summary != request.title { Text(request.summary).textSelection(.enabled) }
             if let reason = request.reason { Text(reason).foregroundStyle(Theme.muted) }
-            if !request.operationText.isEmpty {
+            if let cmd = request.commandPreview {
+                Text(cmd).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
+                if !request.operationText.isEmpty {
+                    DisclosureGroup("Operation details") {
+                        Text(request.operationText).font(Theme.mono).textSelection(.enabled)
+                            .padding(.top, 6)
+                    }
+                    .font(.footnote)
+                }
+            } else if !request.operationText.isEmpty {
                 Text(request.operationText).font(Theme.mono).textSelection(.enabled).panel(Theme.sunken)
             }
             if let digest = request.operationDigest {

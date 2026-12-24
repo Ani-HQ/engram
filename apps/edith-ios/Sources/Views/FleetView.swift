@@ -21,12 +21,13 @@ struct FleetView: View {
                     if let error = model.refreshError {
                         Notice(text: error, actionTitle: "Retry") { Task { await model.refresh() } }
                     }
-                    if model.pendingCount > 0 { attention }
+                    if model.actionableCount > 0 { attention }
                     if let host = model.activeHost {
                         sessions(host)
                     } else {
                         onboarding
                     }
+                    if !model.passiveRequests.isEmpty { otherRequests }
                     if model.refreshing && model.requests.isEmpty && model.refreshError == nil {
                         InlineLoader("Checking for requests…")
                     }
@@ -42,6 +43,7 @@ struct FleetView: View {
                 switch destination {
                 case .request(let id): AttentionDetailView(id: id)
                 case .session(let id, let epoch): SessionDetailView(id: id, epoch: epoch)
+                case .inbox(let filter): AttentionInboxView(initialFilter: filter)
                 case .example: ExampleView()
                 }
             }
@@ -123,46 +125,134 @@ struct FleetView: View {
         .padding(.top, 24)
     }
 
+    private enum PreviewItem: Identifiable {
+        case gate(LiveGateItem)
+        case request(AttentionRequest)
+
+        var id: String {
+            switch self {
+            case .gate(let item): "gate:\(item.id)"
+            case .request(let request): "req:\(request.id)"
+            }
+        }
+    }
+
+    private var previewItems: [PreviewItem] {
+        let combined = model.liveGates.map(PreviewItem.gate) + model.actionableRequests.map(PreviewItem.request)
+        return Array(combined.prefix(3))
+    }
+
     private var attention: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Glyph("inbox")
                 Text("Needs attention").font(.headline)
                 Spacer()
-                Text("\(model.pendingCount)").monospacedDigit()
+                Text("\(model.actionableCount)")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.accent.opacity(0.16), in: Capsule())
             }
             .foregroundStyle(Theme.success)
-            ForEach(relay.sessions) { session in
-                ForEach(session.gates.filter { !$0.submitted && $0.expiresAt > .now }) { gate in
-                    reviewLink(gate.summary, context: session.id, to: .session(session.id, session.epoch))
+            .padding(.bottom, 4)
+
+            ForEach(Array(previewItems.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { Divider().overlay(Theme.line) }
+                switch item {
+                case .gate(let gateItem):
+                    NavigationLink(value: Destination.session(gateItem.session.id, gateItem.session.epoch)) {
+                        AttentionRow(
+                            headline: gateItem.gate.summary,
+                            metadata: [gateItem.session.displayTitle, gateItem.gate.repo].compactMap { $0 }.joined(separator: " · "),
+                            isCommand: false,
+                            actionable: true
+                        )
+                    }
+                    .buttonStyle(.plain)
+                case .request(let request):
+                    NavigationLink(value: Destination.request(request.id)) {
+                        AttentionRow(
+                            headline: request.displayHeadline,
+                            metadata: request.metadataLine,
+                            isCommand: request.isCommandHeadline,
+                            actionable: true
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            ForEach(model.pending) { request in
-                reviewLink(request.title, context: request.source == "native" ? request.product : "Agent report",
-                           to: .request(request.id))
+
+            if model.actionableCount > 3 {
+                Divider().overlay(Theme.line)
+                NavigationLink(value: Destination.inbox(.actionable)) {
+                    HStack {
+                        Text("View all \(model.actionableCount) live requests")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                        Spacer()
+                        Glyph("chevron-right", size: 16).foregroundStyle(Theme.accent)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .panel(Theme.accent.opacity(0.07))
     }
 
-    private func reviewLink(_ title: String, context: String, to destination: Destination) -> some View {
-        NavigationLink(value: destination) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.body.weight(.medium)).lineLimit(2)
-                    Text(context).font(.caption).foregroundStyle(Theme.muted)
+    private var otherRequests: some View {
+        NavigationLink(value: Destination.inbox(.all)) {
+            HStack(spacing: 12) {
+                Glyph("inbox", size: 18).foregroundStyle(Theme.muted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Other requests")
+                        .font(.headline)
+                        .foregroundStyle(Theme.ink)
+                    Text("\(model.passiveRequests.count) read-only or agent-reported")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
                 }
                 Spacer()
-                Glyph("chevron-right", size: 18)
+                Text("\(model.passiveRequests.count)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .monospacedDigit()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.sunken, in: Capsule())
+                Glyph("chevron-right", size: 16).foregroundStyle(Theme.muted)
             }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .panel()
         }
         .buttonStyle(.plain)
     }
 
+    private func sessionDotColor(_ session: LiveSession) -> Color {
+        if !session.gates.filter({ !$0.submitted && $0.expiresAt > .now }).isEmpty ||
+            session.statusText.localizedCaseInsensitiveContains("wait") {
+            return Theme.warning
+        }
+        if session.statusText == "Running" {
+            return Theme.accent
+        }
+        return Theme.muted
+    }
+
     @ViewBuilder private func sessions(_ host: HostBinding) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Sessions").font(.largeTitle.bold())
+            HStack(alignment: .firstTextBaseline) {
+                Text("Sessions").font(.largeTitle.bold())
+                Spacer()
+                if relay.state == .connected || relay.state == .retrying {
+                    Button("Disconnect") { relay.disconnect() }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .frame(minHeight: 36)
+                }
+            }
             Text(host.hostID).foregroundStyle(Theme.muted).textSelection(.enabled)
         }
         if relay.sessions.isEmpty {
@@ -198,7 +288,11 @@ struct FleetView: View {
                                 }
                                 .foregroundStyle(Theme.muted)
                                 Text(session.displayTitle).font(.headline).lineLimit(2).truncationMode(.middle)
-                                Text(session.statusText).font(.callout).foregroundStyle(Theme.success)
+                                HStack(spacing: 6) {
+                                    Circle().fill(sessionDotColor(session)).frame(width: 7, height: 7)
+                                    Text(session.statusText).font(.callout)
+                                        .foregroundStyle(sessionDotColor(session) == Theme.warning ? Theme.warning : (sessionDotColor(session) == Theme.accent ? Theme.success : Theme.muted))
+                                }
                             }
                             .panel().frame(width: 246)
                         }
@@ -223,10 +317,6 @@ struct FleetView: View {
                     .padding(.horizontal, -16)
                 }
             }
-        }
-        if relay.state == .connected || relay.state == .retrying {
-            Button("Disconnect") { relay.disconnect() }
-                .foregroundStyle(Theme.muted).frame(minHeight: 44)
         }
     }
 }

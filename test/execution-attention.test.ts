@@ -86,6 +86,8 @@ describe("decision delivery and execution are different states", () => {
   });
   test("native expiry and local response window remain distinct", () => {
     expect(effectiveRequestStatus({ ...row, expires_at: new Date(now - 1) }, now)).toBe("expired");
+    expect(effectiveRequestStatus({ ...row, expires_at: null, created_at: new Date(now - 24 * 60 * 60_000 - 1000) }, now)).toBe("expired");
+    expect(effectiveRequestStatus({ ...row, expires_at: null, created_at: new Date(now - 60_000) }, now)).toBe("pending");
     expect(transitionNative(row, "response_window_ended")).toBe("response_window_ended");
     expect(effectiveRequestStatus({ ...row, status: "response_window_ended", expires_at: null }, now)).toBe("response_window_ended");
     expect(transitionNative({ ...row, status: "response_window_ended" }, "answered_elsewhere")).toBe("answered_elsewhere");

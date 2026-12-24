@@ -52,6 +52,31 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertTrue(item.nativeOptions.isEmpty)
     }
 
+    func testAttentionDisplayFormattingAndLegacyExpiry() throws {
+        var json = InboxFixture.question
+        json["title"] = "Run a command"
+        json["kind"] = "permission"
+        json["product"] = "codex"
+        json["operation"] = ["tool": "Bash", "command": "bun test\n  --watch", "cwd": "/work/engram"]
+        json["expiresAt"] = NSNull()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        json["createdAt"] = formatter.string(from: Date().addingTimeInterval(-86_400 - 120))
+        let stale = try decode(json)
+        XCTAssertTrue(stale.isCommandHeadline)
+        XCTAssertEqual(stale.displayHeadline, "bun test --watch")
+        XCTAssertEqual(stale.productDisplayName, "Codex")
+        XCTAssertTrue(stale.isExpired)
+
+        json["createdAt"] = formatter.string(from: Date().addingTimeInterval(-300))
+        let fresh = try decode(json)
+        XCTAssertFalse(fresh.isExpired)
+        XCTAssertEqual(fresh.relativeAgeText(), "5m ago")
+        XCTAssertTrue(fresh.metadataLine.contains("Codex"))
+        XCTAssertTrue(fresh.metadataLine.contains("5m ago"))
+    }
+
     private func decode(_ fields: [String: Any]) throws -> AttentionRequest {
         try JSONDecoder().decode(AttentionRequest.self, from: JSONSerialization.data(withJSONObject: fields))
     }
