@@ -1420,4 +1420,77 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     expect(created.session?.label).toBe('Codex');
     client.dispose();
   });
+
+  test('tracks host-revocation warnings per device ID with device names', async () => {
+    const bodyChildren: MockElement[] = [];
+    const origBody = (globalThis.document as any).body;
+    (globalThis.document as any).body = {
+      append: (el: MockElement) => { bodyChildren.push(el); },
+      contains: () => true,
+    };
+    try {
+      const idA = 'aa'.repeat(16);
+      const idB = 'bb'.repeat(16);
+      const devices = [
+        { id: idA, label: 'Mac Studio', revokedAt: null as string | null },
+        { id: idB, label: 'Laptop Air', revokedAt: null as string | null },
+      ];
+      const mockClient = {
+        getState: () => ({
+          sessions: buildDemoSessions(),
+          activeSessionId: 'demo-claude-auth',
+          viewMode: 'cards',
+          autonomy: 'Guarded',
+          metrics: { maxParallelAgents: 3.5, meanNeglectMs: 28_000, meanInteractionMs: 11_000, attentionDemand: 0.28 },
+          devices,
+          bindings: {},
+          liveDeviceId: null,
+          pairingOffer: null,
+          connectionState: 'demo',
+          demoMode: true,
+          error: '',
+          signingStatus: 'ready',
+          pendingSnapshotSessions: [],
+        }),
+        getBinding: () => null,
+        subscribe: () => () => {},
+        init: async () => {},
+        loadDevices: async () => {},
+        requestPairingOffer: async () => ({ ok: true }),
+        completePairing: async () => ({ ok: true }),
+        connectLive: async () => ({ ok: true }),
+        disconnectLive: () => {},
+        revokeDevice: async (id: string) => {
+          const target = devices.find(d => d.id === id);
+          if (target) target.revokedAt = '2026-12-20T00:00:00Z';
+          return { ok: true, relayRevoked: id === idB, hostRevocationPending: id === idA };
+        },
+        dispose: () => {},
+      };
+
+      const view = remoteControlView({ client: mockClient });
+      const pairBtn = walk(view.element as unknown as MockElement).find(n => n.getAttribute('data-action') === 'pair-device')!;
+      pairBtn.dispatch('click');
+
+      const latestDialog = () => bodyChildren.filter(el => el.tag === 'dialog').at(-1)!;
+      const revokeBtnFor = (label: string) => {
+        const rows = walk(latestDialog()).filter(n => n.getAttribute('class') === 'ds-rc-device-row');
+        const row = rows.find(r => r.textContent.includes(label))!;
+        return walk(row).find(n => n.tag === 'button' && n.textContent === 'Revoke')!;
+      };
+
+      revokeBtnFor('Mac Studio').dispatch('click');
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(latestDialog().textContent).toContain('Mac Studio');
+      expect(latestDialog().textContent).toContain('Host revocation pending');
+
+      revokeBtnFor('Laptop Air').dispatch('click');
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(latestDialog().textContent).toContain('Mac Studio');
+      expect(latestDialog().textContent).not.toContain('Laptop Air: Host revocation pending');
+      view.dispose();
+    } finally {
+      (globalThis.document as any).body = origBody;
+    }
+  });
 });

@@ -1683,9 +1683,9 @@ html[data-design-system] input.ds-switch {
   --ds-switch-x: 0px;
   --ds-switch-stretch: 1;
   --ds-switch-anchor: left;
-  --ds-switch-track: color-mix(in srgb, var(--ds-ink) 18%, var(--ds-surface-sunken));
-  --ds-switch-edge: color-mix(in srgb, var(--ds-ink) 14%, transparent);
-  --ds-switch-thumb: #ffffff;
+  --ds-switch-track: var(--ds-surface-sunken);
+  --ds-switch-edge: color-mix(in srgb, var(--ds-muted) 25%, var(--ds-input-border));
+  --ds-switch-thumb: var(--ds-muted);
   appearance: none;
   -webkit-appearance: none;
   position: relative;
@@ -1710,13 +1710,13 @@ html[data-design-system] input.ds-switch {
 }
 html[data-design-system][data-theme='dark'] input.ds-switch {
   --ds-switch-track: color-mix(in srgb, var(--ds-ink) 20%, var(--ds-surface-sunken));
-  --ds-switch-edge: color-mix(in srgb, var(--ds-ink) 18%, transparent);
+  --ds-switch-edge: var(--ds-input-border);
   --ds-switch-thumb: var(--ds-ink);
 }
 @media (prefers-color-scheme: dark) {
   html[data-design-system]:not([data-theme='light']) input.ds-switch {
     --ds-switch-track: color-mix(in srgb, var(--ds-ink) 20%, var(--ds-surface-sunken));
-    --ds-switch-edge: color-mix(in srgb, var(--ds-ink) 18%, transparent);
+    --ds-switch-edge: var(--ds-input-border);
     --ds-switch-thumb: var(--ds-ink);
   }
 }
@@ -1758,12 +1758,22 @@ html[data-design-system] input.ds-switch:checked {
 }
 @media (hover: hover) and (pointer: fine) {
   html[data-design-system] input.ds-switch:hover:enabled:not([aria-disabled='true']) {
+    --ds-switch-track: color-mix(in srgb, var(--ds-ink) 6%, var(--ds-surface-sunken));
+    --ds-switch-edge: var(--ds-hover-border);
+  }
+  html[data-design-system][data-theme='dark'] input.ds-switch:hover:enabled:not([aria-disabled='true']) {
     --ds-switch-track: color-mix(in srgb, var(--ds-ink) 24%, var(--ds-surface-sunken));
-    --ds-switch-edge: color-mix(in srgb, var(--ds-ink) 22%, transparent);
+    --ds-switch-edge: var(--ds-hover-border);
   }
   html[data-design-system] input.ds-switch:checked:hover:enabled:not([aria-disabled='true']) {
     --ds-switch-track: color-mix(in srgb, var(--ds-accent) 92%, var(--ds-ink));
     --ds-switch-edge: transparent;
+  }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-color-scheme: dark) {
+  html[data-design-system]:not([data-theme='light']) input.ds-switch:hover:enabled:not([aria-disabled='true']) {
+    --ds-switch-track: color-mix(in srgb, var(--ds-ink) 24%, var(--ds-surface-sunken));
+    --ds-switch-edge: var(--ds-hover-border);
   }
 }
 html[data-design-system] input.ds-switch:active:enabled:not([aria-disabled='true']) {

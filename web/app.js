@@ -543,6 +543,7 @@ function render() {
     const workspaceId = state.session.org.id, epoch = authEpoch;
     globalPushPanel = pushNotificationsView({
       api: workspaceApi(workspaceId),
+      workspaceKey: workspaceId,
       isCurrent: () => !sessionMutation && authEpoch === epoch && state.session?.org.id === workspaceId,
       fail: error => { if (error instanceof AuthError) expired(); },
       canSubscribe: true,
@@ -2124,6 +2125,7 @@ function workPageView() {
     const canPair = ["owner", "member"].includes(state.session.role);
     pushPanel = pushNotificationsView({
       api: scopedApi,
+      workspaceKey: workspaceId,
       isCurrent,
       fail,
       canSubscribe: canPair,

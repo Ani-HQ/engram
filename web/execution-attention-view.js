@@ -86,7 +86,11 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     filterToggle.setAttribute('aria-expanded', String(filtersOpen));
   }, { class: 'small work-board-filters-toggle', 'aria-expanded': 'false', 'aria-controls': 'attention-filters' });
   const count = h('p', { class: 'field-hint' });
-  const coverage = h('div', { class: 'field-hint work-board-coverage' });
+  const coverageSummary = h('span', {});
+  const coverageDisclosure = h('details', { class: 'ds-disclosure-inline' },
+    h('summary', {}, 'Where to reply'),
+    h('p', { class: 'field-hint' }, 'Pair a supported session to reply here. Other prompts stay in the agent’s window.'));
+  const coverage = h('div', { class: 'field-hint work-board-coverage', hidden: true }, coverageSummary, coverageDisclosure);
   const search = h('input', { type: 'search', placeholder: 'Search requests…', 'aria-label': 'Search attention requests', value: state.query, oninput: event => { state.query = event.target.value; renderList(); } });
   const tabs = [['pending', 'Pending'], ['history', 'History']].map(([value, label]) => button(label, () => { state.status = value; renderList(); }, { class: 'small', 'aria-pressed': String(state.status === value), 'data-status': value }));
   const kind = workSelect('Request type', value => { state.kind = value; renderList(); });
@@ -134,22 +138,24 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         const rememberRule = Boolean(rememberBox.checked);
         await api.steerExecutionRuntime(runtime.id, { note: noteText, ...(rememberRule ? { rememberRule: true } : {}) });
         let captureNote = '';
+        let captureFailed = false;
         if (rememberRule && typeof api.capture === 'function') {
           try {
             await api.capture({ title: `${label} steering rule`, text: `Operator steering rule: ${noteText}` });
             captureNote = ' Memory saved.';
           } catch {
+            captureFailed = true;
             captureNote = ' Memory save failed.';
           }
         } else if (rememberRule) {
           captureNote = ' Memory save unconfirmed.';
         }
         if (current()) {
-          announce.textContent = `Steering note queued for ${label}.`;
-          statusBox.replaceChildren(workNotice(`Queued for ${label}’s next check-in.${captureNote}`));
+          announce.textContent = `Steering note queued for ${label}.${captureNote}`;
+          statusBox.replaceChildren(workNotice(`Queued for ${label}’s next check-in.${captureNote}`, captureFailed ? { tone: 'warning' } : undefined));
           noteInput.value = '';
           rememberBox.checked = false;
-          setTimeout(() => { sheet.close(); }, 650);
+          if (!captureFailed) setTimeout(() => { if (activeSteerSheet === sheet) sheet.close(); }, 650);
         }
       } catch (err) {
         if (current()) { fail(err); statusBox.replaceChildren(workNotice(err.message || 'Could not queue steering note.', { tone: 'danger' })); }
@@ -237,14 +243,18 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       const parts = [];
       if (Number.isFinite(paired)) parts.push(`${paired} paired ${paired === 1 ? 'session' : 'sessions'}`);
       if (data.moreReported || data.moreRequests) parts.push('Partial history · Check Jobs or native sessions for more');
-      coverage.replaceChildren(
-        parts.length ? h('span', {}, `${parts.join(' · ')}. `) : null,
-        h('details', { class: 'ds-disclosure-inline' },
-          h('summary', {}, 'Where to reply'),
-          h('p', { class: 'field-hint' }, 'Pair a supported session to reply here. Other prompts stay in the agent’s window.'))
-      );
+      const nextText = parts.length ? `${parts.join(' · ')}. ` : '';
+      if (coverageSummary.textContent !== nextText) coverageSummary.textContent = nextText;
+      coverageSummary.hidden = !parts.length;
+      if (coverage.hidden) {
+        coverage.hidden = false;
+        coverage.removeAttribute('hidden');
+      }
+      if (!coverage.contains?.(coverageDisclosure)) coverage.replaceChildren(coverageSummary, coverageDisclosure);
     } else {
-      coverage.replaceChildren();
+      coverage.hidden = true;
+      coverage.setAttribute('hidden', '');
+      coverageSummary.textContent = '';
     }
     listMessage.replaceChildren();
     if (listError) listMessage.append(workNotice(data ? `Could not refresh · Last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
@@ -620,6 +630,15 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       const result = await api.decideAttention(id, decisionBody);
       if (!result?.request || result.request.id !== id || result.request.operationDigest !== digest || result.request.status === 'pending' || attentionStatus(result.request) === 'Status unconfirmed') throw new Error('The decision result was not confirmed.');
       if (decisionStates.get(id) === pendingDecision) { pendingDecision.state = 'confirmed'; pendingDecision.status = result.request.status; }
+      const index = rows.findIndex(item => item.id === id);
+      if (current() && index >= 0) rows[index] = result.request;
+      if (current() && id === selectedId && version === detailVersion) {
+        detailData = result;
+        decisionBusy = false;
+        announce.textContent = attentionStatus(result.request);
+        renderDetail();
+        renderList();
+      }
       if (rememberRule) {
         if (typeof api.capture === 'function') {
           try {
@@ -627,14 +646,15 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
             captureResults.set(id, 'confirmed');
           } catch {
             captureResults.set(id, 'failed');
+            if (current() && id === selectedId && version === detailVersion) {
+              announce.textContent = `${attentionStatus(result.request)} Memory save failed.`;
+            }
           }
         } else {
           captureResults.set(id, 'unconfirmed');
         }
       }
       if (!current() || id !== selectedId || version !== detailVersion) return;
-      detailData = result; announce.textContent = attentionStatus(result.request);
-      const index = rows.findIndex(item => item.id === id); if (index >= 0) rows[index] = result.request;
     } catch (error) {
       if (decisionStates.get(id) === pendingDecision) pendingDecision.state = 'uncertain';
       if (!current() || id !== selectedId || version !== detailVersion) return;

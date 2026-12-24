@@ -7,7 +7,7 @@
 .activity-switcher { margin-bottom:var(--ds-space-5); }
 .activity-switcher.ds-segmented { display:inline-flex; width:fit-content; max-width:100%; gap:2px; padding:3px; }
 :is(.workspace, .detail) .activity-kind-switcher button { gap:var(--ds-space-2); min-height:32px; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; color:var(--ds-muted); font-size:var(--ds-text-base); font-weight:450; white-space:nowrap; }
-:is(.workspace, .detail) .activity-switcher.ds-segmented .activity-filter-tab { gap:var(--ds-space-2); min-height:30px; padding:0 10px; border:0; border-radius:var(--ds-radius-control); background:transparent; box-shadow:none; color:var(--ds-muted); font-size:var(--ds-text-sm); font-weight:500; white-space:nowrap; }
+:is(.workspace, .detail) .activity-switcher.ds-segmented .activity-filter-tab { gap:var(--ds-space-2); padding:0 10px; border:0; border-radius:var(--ds-radius-control); background:transparent; box-shadow:none; font-size:var(--ds-text-sm); white-space:nowrap; }
 :is(.workspace, .detail) .activity-switcher:not(.ds-segmented) .activity-filter-tab { gap:var(--ds-space-2); min-height:32px; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; color:var(--ds-muted); font-size:var(--ds-text-base); font-weight:450; white-space:nowrap; }
 :is(.workspace, .detail) :is(.activity-kind-switcher button, .activity-filter-tab)[aria-pressed="true"] { color:var(--ds-ink); font-weight:600; }
 .filter-count { color:var(--ds-muted); font-weight:450; font-variant-numeric:tabular-nums; }
@@ -248,7 +248,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(180deg); }
 .workspace .activity-switcher { margin-bottom: var(--ds-space-4); max-width: 100%; }
 :is(.workspace, .detail) .activity-switcher .activity-filter-tab { min-height: var(--ds-button-height); padding: 0 10px; font-size: var(--ds-text-sm); font-weight: 450; }
 .activity-switcher .filter-count { padding: 0 5px; margin-left: 2px; color: var(--ds-ink-3); background: var(--ds-surface-field); border-radius: 4px; font-size: var(--ds-text-xs); }
-.activity-switcher .activity-filter-tab[aria-pressed="true"] .filter-count { background: var(--ds-accent-tint); color: var(--ds-accent); }
+.activity-switcher .activity-filter-tab[aria-pressed="true"] .filter-count { background: var(--ds-surface); color: var(--ds-ink); }
 /* Kind tabs: underline tabs on a hairline. */
 .workspace .activity-kind-switcher { gap: var(--ds-space-5); margin-bottom: var(--ds-space-5); padding-bottom: 6px; border-bottom: 1px solid var(--ds-line-soft); }
 .workspace .activity-kind-switcher .ds-tab-underline::after { bottom: -7px; }

@@ -192,8 +192,47 @@ function defaultBrowserPushAdapter() {
   };
 }
 
+function pushSubscriptionStorageKey(workspaceKey) {
+  const key = String(workspaceKey || "").trim();
+  return key ? `edith-push-sub:${key}` : "";
+}
+
+function readStoredPushSubscription(storageKey) {
+  if (!storageKey) return null;
+  try {
+    const raw = globalThis.localStorage?.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.subscriptionId === "string" &&
+      parsed.subscriptionId &&
+      typeof parsed.endpoint === "string" &&
+      parsed.endpoint
+    ) {
+      return { subscriptionId: parsed.subscriptionId, endpoint: parsed.endpoint };
+    }
+  } catch {}
+  return null;
+}
+
+function writeStoredPushSubscription(storageKey, record) {
+  if (!storageKey) return;
+  try {
+    if (record?.subscriptionId && record?.endpoint) {
+      globalThis.localStorage?.setItem(
+        storageKey,
+        JSON.stringify({ subscriptionId: record.subscriptionId, endpoint: record.endpoint }),
+      );
+    } else {
+      globalThis.localStorage?.removeItem(storageKey);
+    }
+  } catch {}
+}
+
 export function pushNotificationsView({
   api,
+  workspaceKey = "",
   isCurrent = () => true,
   fail = () => {},
   canSubscribe = true,
@@ -203,6 +242,7 @@ export function pushNotificationsView({
   initialPromptDismissed = false,
   onPromptDismiss = null,
 }) {
+  const storageKey = pushSubscriptionStorageKey(workspaceKey);
   let disposed = false,
     request = 0,
     loading = false,
@@ -487,10 +527,22 @@ export function pushNotificationsView({
       const endpoint = await Promise.resolve(browser.currentEndpoint?.(publicKey)).catch(() => null);
       if (!live() || own !== request) return;
       localEndpoint = endpoint || null;
+      const stored = readStoredPushSubscription(storageKey);
       const matchedById = Boolean(localSubscriptionId && subscriptions.some(sub => sub?.id === localSubscriptionId));
+      const matchedByStored = Boolean(
+        localEndpoint &&
+        stored &&
+        stored.endpoint === localEndpoint &&
+        subscriptions.some(sub => sub?.id === stored.subscriptionId),
+      );
       const matchedByEndpoint = Boolean(localEndpoint && subscriptions.some(sub => sub?.endpoint && sub.endpoint === localEndpoint));
-      localDeviceVerified = Boolean(localEndpoint && (matchedById || matchedByEndpoint));
-      if (!matchedById && !matchedByEndpoint) localSubscriptionId = null;
+      localDeviceVerified = Boolean(localEndpoint && (matchedById || matchedByStored || matchedByEndpoint));
+      if (matchedByStored && !matchedById) {
+        localSubscriptionId = stored.subscriptionId;
+      } else if (!matchedById && !matchedByStored && !matchedByEndpoint) {
+        localSubscriptionId = null;
+        if (stored) writeStoredPushSubscription(storageKey, null);
+      }
       loaded = true;
     } catch (error) {
       if (live() && own === request) {
@@ -531,6 +583,12 @@ export function pushNotificationsView({
       localEndpoint = sub.endpoint;
       localSubscriptionId = saved?.subscription?.id || null;
       localDeviceVerified = Boolean(localSubscriptionId);
+      if (localSubscriptionId && localEndpoint) {
+        writeStoredPushSubscription(storageKey, {
+          subscriptionId: localSubscriptionId,
+          endpoint: localEndpoint,
+        });
+      }
       promptError = "";
       feedback.replaceChildren(
         notice("Push alerts enabled on this device."),
@@ -568,6 +626,7 @@ export function pushNotificationsView({
       localEndpoint = null;
       localSubscriptionId = null;
       localDeviceVerified = false;
+      writeStoredPushSubscription(storageKey, null);
       feedback.replaceChildren(notice("Push alerts turned off on this device."));
       await load();
     } catch (error) {
@@ -631,9 +690,11 @@ export function pushNotificationsView({
     try {
       await api.unsubscribeAttentionPush({ id: sub.id });
       if (!live()) return;
-      if (sub.id && sub.id === localSubscriptionId) {
+      const stored = readStoredPushSubscription(storageKey);
+      if (sub.id && (sub.id === localSubscriptionId || sub.id === stored?.subscriptionId)) {
         localSubscriptionId = null;
         localDeviceVerified = false;
+        writeStoredPushSubscription(storageKey, null);
       }
       feedback.replaceChildren(notice(`Removed ${sub.deviceLabel || "device"} from push alerts.`));
       await load();

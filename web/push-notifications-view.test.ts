@@ -354,4 +354,66 @@ describe("PWA & Web Push environment detection and UI", () => {
     expect(safariPrompt.hidden).toBe(true);
     safariView.dispose();
   });
+
+  test("persists subscription per workspace across reload, clears on removeDevice, and tolerates restricted storage", async () => {
+    const prevStorage = (globalThis as any).localStorage;
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    try {
+      const endpoint = "https://push.example/device-1";
+      let subs: any[] = [];
+      const api = {
+        attentionPush: async () => ({ supported: true, publicKey: "BKey", subscriptions: subs }),
+        subscribeAttentionPush: async (body: any) => {
+          subs = [{ id: "eps_persist", deviceLabel: body.deviceLabel, createdAt: "2026-12-20T00:00:00Z", lastUsedAt: null }];
+          return { publicKey: "BKey", subscription: subs[0] };
+        },
+        unsubscribeAttentionPush: async (body: any) => {
+          subs = subs.filter(s => s.id !== body.id);
+          return { removed: true };
+        },
+      };
+      const browser = {
+        env: () => ({ state: "capable", isIos: false, isAndroid: false, standalone: false, permission: "granted", reason: "" }),
+        deviceLabel: () => "Mac browser",
+        currentEndpoint: async () => (subs.length ? endpoint : null),
+        subscribe: async () => ({ endpoint, keys: { p256dh: "pub", auth: "auth" } }),
+        unsubscribeLocal: async () => endpoint,
+      };
+
+      const v1 = pushNotificationsView({ api, workspaceKey: "org_1", browser, defaultOpen: true });
+      await tick();
+      await findButton(v1.element as unknown as Element, "Enable push alerts on this device")!.fire("click");
+      await tick();
+      expect(store.get("edith-push-sub:org_1")).toBeDefined();
+      v1.dispose();
+
+      // Reload verifies device and removeDevice clears storage
+      const v2 = pushNotificationsView({ api, workspaceKey: "org_1", browser, defaultOpen: true });
+      await tick();
+      expect((v2.element as unknown as Element).textContent).toContain("Active on this device");
+      await findButton(v2.element as unknown as Element, "Remove device")!.fire("click");
+      await tick();
+      expect(store.has("edith-push-sub:org_1")).toBe(false);
+      expect((v2.element as unknown as Element).textContent).not.toContain("Active on this device");
+      v2.dispose();
+
+      // Restricted storage that throws must not break view load
+      (globalThis as any).localStorage = {
+        getItem: () => { throw new Error("SecurityError"); },
+        setItem: () => { throw new Error("SecurityError"); },
+        removeItem: () => { throw new Error("SecurityError"); },
+      };
+      const v3 = pushNotificationsView({ api, workspaceKey: "org_1", browser, defaultOpen: true });
+      await tick();
+      expect((v3.element as unknown as Element).textContent).toContain("No devices subscribed");
+      v3.dispose();
+    } finally {
+      (globalThis as any).localStorage = prevStorage;
+    }
+  });
 });

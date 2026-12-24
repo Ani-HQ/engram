@@ -445,9 +445,20 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   let pairingDialog = null;
   let startDialog = null;
   let lastPairedBinding = null;
-  let hostRevocationWarning = '';
+  const hostRevocationWarnings = new Map();
   let disposeViewSwitchIndicator = null;
   let disposed = false;
+
+  function hostRevocationBanner() {
+    if (hostRevocationWarnings.size === 0) return null;
+    const names = [...hostRevocationWarnings.values()];
+    return banner({
+      tone: 'warning',
+      glyph: icon('circle-alert', { size: 16 }),
+      title: 'Host revocation pending',
+      description: `${names.join(', ')}: Host revocation pending. Revoke offline with engramd.`,
+    });
+  }
 
   function safeToast(msg, tone = 'success') {
     try { showToast(msg, { tone }); } catch { /* headless test environment */ }
@@ -594,9 +605,12 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                       if (lastPairedBinding?.deviceId && String(lastPairedBinding.deviceId).toLowerCase() === String(id).toLowerCase()) {
                         lastPairedBinding = null;
                       }
-                      hostRevocationWarning = res.hostRevocationPending
-                        ? 'Host revocation pending. Revoke offline with engramd.'
-                        : '';
+                      const warningKey = String(id).toLowerCase();
+                      if (res.hostRevocationPending) {
+                        hostRevocationWarnings.set(warningKey, dev.label || dev.name || String(id || 'Paired device'));
+                      } else {
+                        hostRevocationWarnings.delete(warningKey);
+                      }
                       safeToast(
                         res.relayRevoked === true
                           ? 'Revoked in account · Relay disconnected.'
@@ -713,7 +727,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         h('h2', { id: 'rc-pair-title' }, 'Pair a device'),
         h('p', {}, 'Use the pairing code from your host. Compare the host fingerprint.'),
       ),
-      hostRevocationWarning ? banner({ tone: 'warning', glyph: icon('circle-alert', { size: 16 }), title: 'Host revocation pending', description: hostRevocationWarning }) : null,
+      hostRevocationBanner(),
       qrPairCard({
         workspaceLabel: offer?.workspaceLabel || offer?.workspace_id || offer?.hostId || '',
         pairingCode: offer?.pairingCode || offer?.pairing_code || (state.error ? 'Unavailable' : 'Host offer required'),
@@ -830,16 +844,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       );
     }
 
-    if (hostRevocationWarning) {
-      nodes.push(
-        banner({
-          tone: 'warning',
-          glyph: icon('circle-alert', { size: 16 }),
-          title: 'Host revocation pending',
-          description: hostRevocationWarning,
-        }),
-      );
-    }
+    const revocationBanner = hostRevocationBanner();
+    if (revocationBanner) nodes.push(revocationBanner);
 
     if (state.connectionState === 'loading' && state.sessions.length === 0) {
       nodes.push(pixelLoader({ variant: 'orbit', label: 'Connecting to remote sessions…' }));
