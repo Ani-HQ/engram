@@ -47,7 +47,6 @@ struct SettingsView: View {
                 .edithContentWidth()
             }
             .disabled(revoking)
-            .scrollContentBackground(.hidden)
             .background(Theme.paper.ignoresSafeArea())
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -211,7 +210,9 @@ struct SettingsView: View {
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                 }
-            } else {
+            }
+
+            if !devices.isEmpty {
                 GroupedListCard {
                     ForEach(Array(devices.enumerated()), id: \.element.id) { index, device in
                         if index > 0 { InsetDivider(inset: DS.s4) }

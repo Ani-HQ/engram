@@ -16,78 +16,81 @@ struct PairingStatusCard: View {
     var footnote: String? = nil
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: DS.s6)
-            SurfaceCard(padding: DS.s6) {
-                VStack(spacing: DS.s4) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                            .fill(showSpinner ? Theme.sunken : tone.background)
-                            .frame(width: DS.markXL, height: DS.markXL)
-                            .overlay {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    SurfaceCard(padding: DS.s6) {
+                        VStack(spacing: DS.s4) {
+                            ZStack {
                                 RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                    .strokeBorder(
-                                        showSpinner ? Theme.line : tone.border,
-                                        lineWidth: DS.hairline
-                                    )
+                                    .fill(showSpinner ? Theme.sunken : tone.background)
+                                    .frame(width: DS.markXL, height: DS.markXL)
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                            .strokeBorder(
+                                                showSpinner ? Theme.line : tone.border,
+                                                lineWidth: DS.hairline
+                                            )
+                                    }
+                                if showSpinner && loaderText == nil {
+                                    ProgressView()
+                                        .controlSize(.regular)
+                                        .tint(Theme.accent)
+                                } else {
+                                    Glyph(icon, size: 24)
+                                        .foregroundStyle(showSpinner ? Theme.accent : tone.foreground)
+                                }
                             }
-                        if showSpinner && loaderText == nil {
-                            ProgressView()
-                                .controlSize(.regular)
-                                .tint(Theme.accent)
-                        } else {
-                            Glyph(icon, size: 24)
-                                .foregroundStyle(showSpinner ? Theme.accent : tone.foreground)
+                            .accessibilityHidden(true)
+
+                            if let statusLabel {
+                                StatusPill(label: statusLabel, tone: tone, compact: true)
+                            }
+
+                            VStack(spacing: DS.s2) {
+                                Text(title)
+                                    .font(Theme.sectionTitle)
+                                    .foregroundStyle(Theme.ink)
+                                    .multilineTextAlignment(.center)
+                                Text(subtitle)
+                                    .font(Theme.secondary)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineSpacing(2)
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let detail {
+                                    Text(detail)
+                                        .font(Theme.meta)
+                                        .foregroundStyle(Theme.ink3)
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.top, DS.s1)
+                                }
+                            }
+
+                            if let loaderText {
+                                InsetDivider()
+                                    .padding(.vertical, DS.s1)
+                                InlineLoader(loaderText, centered: true)
+                            }
                         }
+                        .frame(maxWidth: .infinity)
                     }
-                    .accessibilityHidden(true)
-
-                    if let statusLabel {
-                        StatusPill(label: statusLabel, tone: tone, compact: true)
-                    }
-
-                    VStack(spacing: DS.s2) {
-                        Text(title)
-                            .font(Theme.sectionTitle)
-                            .foregroundStyle(Theme.ink)
-                            .multilineTextAlignment(.center)
-                        Text(subtitle)
-                            .font(Theme.secondary)
+                    if let footnote {
+                        Text(footnote)
+                            .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
-                            .lineSpacing(2)
                             .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let detail {
-                            Text(detail)
-                                .font(Theme.meta)
-                                .foregroundStyle(Theme.ink3)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, DS.s1)
-                        }
-                    }
-
-                    if let loaderText {
-                        InsetDivider()
-                            .padding(.vertical, DS.s1)
-                        InlineLoader(loaderText, centered: true)
+                            .padding(.top, DS.s4)
+                            .padding(.horizontal, DS.s4)
                     }
                 }
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, DS.s5)
+                .padding(.vertical, DS.s6)
+                .edithContentWidth(480)
+                .frame(minHeight: proxy.size.height)
             }
-            if let footnote {
-                Text(footnote)
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, DS.s4)
-                    .padding(.horizontal, DS.s4)
-            }
-            Spacer(minLength: DS.s6)
         }
-        .padding(.horizontal, DS.s5)
-        .edithContentWidth(480)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.paper.ignoresSafeArea())
     }
 }
@@ -241,7 +244,7 @@ struct QRPairFlowSheet: View {
                             .overlay {
                                 RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                                     .strokeBorder(
-                                        codeFocused ? Theme.accent : Theme.line,
+                                        codeFocused ? Theme.accent : Theme.inputBorder,
                                         lineWidth: codeFocused ? DS.focusWidth : DS.hairline
                                     )
                             }
@@ -254,7 +257,7 @@ struct QRPairFlowSheet: View {
                         if busy {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(Theme.accentInk)
+                                .tint(Theme.muted)
                             Text("Connecting…")
                         } else {
                             Text("Connect")
@@ -481,7 +484,7 @@ private struct QRCameraBody: View {
             GeometryReader { proxy in
                 let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2 - 20)
                 ZStack {
-                    Color.black.opacity(0.58)
+                    Theme.overlayScrim
                     RoundedRectangle(cornerRadius: cutoutRadius, style: .continuous)
                         .frame(width: cutoutSize, height: cutoutSize)
                         .position(center)
@@ -578,55 +581,57 @@ private struct QRCameraBody: View {
     }
 
     private func fallbackCard(title: String, message: String, showSettings: Bool = false) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: DS.s6)
-            SurfaceCard(padding: DS.s6) {
-                VStack(spacing: DS.s4) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                            .fill(Theme.sunken)
-                            .frame(width: DS.markXL, height: DS.markXL)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
+        GeometryReader { proxy in
+            ScrollView {
+                SurfaceCard(padding: DS.s6) {
+                    VStack(spacing: DS.s4) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                .fill(Theme.sunken)
+                                .frame(width: DS.markXL, height: DS.markXL)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                        .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                                }
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 26, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .accessibilityHidden(true)
+
+                        VStack(spacing: DS.s2) {
+                            Text(title)
+                                .font(Theme.sectionTitle)
+                                .foregroundStyle(Theme.ink)
+                                .multilineTextAlignment(.center)
+                            Text(message)
+                                .font(Theme.secondary)
+                                .foregroundStyle(Theme.muted)
+                                .lineSpacing(2)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        VStack(spacing: DS.s2 + 2) {
+                            if showSettings, let url = URL(string: UIApplication.openSettingsURLString) {
+                                Button("Open Settings") { openURL(url) }
+                                    .buttonStyle(PrimaryAction())
                             }
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 26, weight: .medium))
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .accessibilityHidden(true)
-
-                    VStack(spacing: DS.s2) {
-                        Text(title)
-                            .font(Theme.sectionTitle)
-                            .foregroundStyle(Theme.ink)
-                            .multilineTextAlignment(.center)
-                        Text(message)
-                            .font(Theme.secondary)
-                            .foregroundStyle(Theme.muted)
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    VStack(spacing: DS.s2 + 2) {
-                        if showSettings, let url = URL(string: UIApplication.openSettingsURLString) {
-                            Button("Open Settings") { openURL(url) }
-                                .buttonStyle(PrimaryAction())
+                            if let onManualEntry {
+                                Button("Enter code manually", action: onManualEntry)
+                                    .buttonStyle(SecondaryAction())
+                            }
                         }
-                        if let onManualEntry {
-                            Button("Enter code manually", action: onManualEntry)
-                                .buttonStyle(SecondaryAction())
-                        }
+                        .padding(.top, DS.s1)
                     }
-                    .padding(.top, DS.s1)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, DS.s5)
+                .padding(.vertical, DS.s6)
+                .edithContentWidth(460)
+                .frame(minHeight: proxy.size.height)
             }
-            Spacer(minLength: DS.s6)
         }
-        .padding(.horizontal, DS.s5)
-        .edithContentWidth(460)
     }
 }
 
@@ -683,6 +688,10 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: QRScannerController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: QRScannerController, coordinator: ()) {
+        uiViewController.stopSession()
+    }
 }
 
 private final class QRScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
@@ -731,6 +740,10 @@ private final class QRScannerController: UIViewController, AVCaptureMetadataOutp
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopSession()
+    }
+
+    func stopSession() {
         sessionQueue.async { [weak self] in
             if self?.session.isRunning == true {
                 self?.session.stopRunning()
