@@ -8,6 +8,7 @@ struct SteerBar: View {
     /// typed automatically). Never sent without the user tapping Send.
     var initialDraft: String? = nil
     var onConsumeInitialDraft: (() -> Void)? = nil
+    var previewSending: Bool = false
     let onSend: (String) async -> Bool
 
     @Environment(\.scenePhase) private var scenePhase
@@ -21,9 +22,10 @@ struct SteerBar: View {
     @FocusState private var editing: Bool
     @FocusState private var micFocused: Bool
 
+    private var isSending: Bool { sending || previewSending }
     private var dictating: Bool { voice.isRecording || voice.isStarting }
     private var focused: Bool { editing || micFocused || dictating }
-    private var canRecord: Bool { enabled && !sending && !voice.isFinishing }
+    private var canRecord: Bool { enabled && !isSending && !voice.isFinishing }
     private var overLimit: Bool { !terminal && draft.count > 1000 }
     /// Terminal drafts are framed by `PTYInputEncoder`; explain why Send is off.
     private var terminalIssue: PTYInputEncoder.InputError? {
@@ -35,12 +37,18 @@ struct SteerBar: View {
         canRecord && !dictating && !overLimit && terminalIssue == nil
             && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    private var fieldPlaceholder: String {
+        if voice.isStarting { return "Starting dictation…" }
+        if voice.isRecording { return "Listening…" }
+        if voice.isFinishing { return "Finishing dictation…" }
+        return title
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
             if overLimit {
                 statusRow(
-                    text: "Message too long (\(draft.count)/1000 characters).",
+                    text: "\(draft.count - 1000) characters over the limit",
                     tone: .danger,
                     icon: "circle-alert"
                 )
@@ -51,25 +59,23 @@ struct SteerBar: View {
                     .padding(.horizontal, DS.s1)
             } else if let issue = terminalIssue, !dictating {
                 terminalIssueRow(issue)
-            } else if let status {
+            } else if let error = voice.errorMessage, !error.isEmpty {
                 statusRow(
-                    text: status.text,
-                    tone: status.tone,
-                    icon: status.icon,
-                    loading: status.loading,
-                    pulsingDot: status.pulsingDot
+                    text: error,
+                    tone: .danger,
+                    icon: "circle-alert"
                 )
             }
 
             HStack(alignment: .bottom, spacing: DS.s1) {
-                TextField(title, text: $draft, axis: .vertical)
+                TextField(fieldPlaceholder, text: $draft, axis: .vertical)
                     .font(terminal ? Theme.mono : Theme.body)
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1...5)
                     .textInputAutocapitalization(terminal ? .never : .sentences)
                     .autocorrectionDisabled(terminal)
                     .focused($editing)
-                    .disabled(!enabled || dictating || voice.isFinishing)
+                    .disabled(!enabled || isSending || dictating || voice.isFinishing)
                     .frame(minHeight: DS.minTap)
                     .padding(.leading, DS.s3)
                     .onChange(of: draft) {
@@ -79,24 +85,31 @@ struct SteerBar: View {
                 microphone
 
                 Button(action: send) {
-                    Glyph("arrow-up", size: DS.iconMD)
-                        .foregroundStyle(canSend ? Theme.accentInk : Theme.muted)
-                        .frame(width: 36, height: 36)
-                        .background(canSend ? Theme.accent : Theme.surfaceField, in: Circle())
-                        .overlay {
-                            if !canSend {
-                                Circle()
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                            }
+                    ZStack {
+                        if isSending || voice.isFinishing {
+                            EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accentInk)
+                        } else {
+                            Glyph("arrow-up", size: DS.iconMD)
+                                .foregroundStyle(canSend ? Theme.accentInk : Theme.muted)
                         }
-                        .frame(width: DS.minTap, height: DS.minTap)
-                        .contentShape(Rectangle())
+                    }
+                    .frame(width: 36, height: 36)
+                    .background((canSend || isSending || voice.isFinishing) ? Theme.accent : Theme.surfaceField, in: Circle())
+                    .overlay {
+                        if !canSend && !isSending && !voice.isFinishing {
+                            Circle()
+                                .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                        }
+                    }
+                    .frame(width: DS.minTap, height: DS.minTap)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(IconTactileButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel("Send message")
+                .accessibilityLabel(isSending ? "Sending message" : "Send message")
                 .disabled(!canSend)
                 .animation(reduceMotion ? nil : DS.fast, value: canSend)
+                .animation(reduceMotion ? nil : DS.fast, value: isSending)
             }
             .padding(DS.s1)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rBar, style: .continuous))
@@ -137,68 +150,33 @@ struct SteerBar: View {
             HStack(spacing: DS.s2) {
                 Glyph("circle-alert", size: DS.iconSM)
                     .foregroundStyle(Theme.warning)
-                Text("This terminal can’t safely paste multiple lines.")
+                Text("Can’t safely paste multiple lines.")
                     .font(Theme.meta)
                     .foregroundStyle(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: DS.s1)
-                Button("Convert to one line") { draft = PTYInputEncoder.singleLine(draft) }
+                Button("Make one line") { draft = PTYInputEncoder.singleLine(draft) }
                     .buttonStyle(QuietAction())
             }
             .padding(.horizontal, DS.s1)
         case .tooLarge:
-            statusRow(text: "Too long for one terminal input (4,095 bytes).", tone: .danger, icon: "circle-alert")
+            statusRow(text: "Over the 4,095-byte terminal limit.", tone: .danger, icon: "circle-alert")
         case .disallowedCharacters:
-            statusRow(text: "Remove control or text-direction characters before sending.", tone: .danger,
+            statusRow(text: "Remove control or text-direction characters.", tone: .danger,
                       icon: "circle-alert")
         case .empty:
             EmptyView()
         }
     }
 
-    private struct StatusDisplay {
-        let text: String
-        var tone: StatusTone = .neutral
-        var icon: String? = nil
-        var loading = false
-        var pulsingDot = false
-    }
-
-    private var status: StatusDisplay? {
-        if sending {
-            return StatusDisplay(text: "Sending…", loading: true)
-        }
-        if voice.isStarting {
-            return StatusDisplay(text: "Starting dictation…", loading: true)
-        }
-        if voice.isRecording {
-            return StatusDisplay(text: "Listening…", tone: .accent, pulsingDot: true)
-        }
-        if voice.isFinishing {
-            return StatusDisplay(text: "Finishing dictation…", loading: true)
-        }
-        if let error = voice.errorMessage, !error.isEmpty {
-            return StatusDisplay(text: error, tone: .danger, icon: "circle-alert")
-        }
-        return nil
-    }
-
     @ViewBuilder
     private func statusRow(
         text: String,
         tone: StatusTone,
-        icon: String? = nil,
-        loading: Bool = false,
-        pulsingDot: Bool = false
+        icon: String? = nil
     ) -> some View {
         HStack(spacing: DS.s2) {
-            if loading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Theme.accent)
-            } else if pulsingDot {
-                StatusDot(color: Theme.accent, size: 6, pulsing: true)
-            } else if let icon {
+            if let icon {
                 Glyph(icon, size: DS.iconSM)
                     .foregroundStyle(tone.foreground)
             }
@@ -220,7 +198,6 @@ struct SteerBar: View {
             )
             .frame(width: DS.minTap, height: DS.minTap)
             .contentShape(Rectangle())
-            .opacity(canRecord ? 1 : 0.45)
             .tactilePress(isPressed: holding && canRecord, scale: 0.92)
             .animation(reduceMotion ? nil : DS.fast, value: dictating)
             .gesture(DragGesture(minimumDistance: 0).updating($holding) { _, pressed, _ in

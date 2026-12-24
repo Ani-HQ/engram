@@ -8,6 +8,7 @@ struct PairingStatusCard: View {
     let title: String
     let subtitle: String
     var detail: String? = nil
+    var metadata: [(String, String)] = []
     var statusLabel: String? = nil
     var icon: String = "link"
     var tone: StatusTone = .accent
@@ -21,27 +22,7 @@ struct PairingStatusCard: View {
                 VStack(spacing: 0) {
                     SurfaceCard(padding: DS.s6) {
                         VStack(spacing: DS.s4) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                    .fill(showSpinner ? Theme.sunken : tone.background)
-                                    .frame(width: DS.markXL, height: DS.markXL)
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                            .strokeBorder(
-                                                showSpinner ? Theme.line : tone.border,
-                                                lineWidth: DS.hairline
-                                            )
-                                    }
-                                if showSpinner && loaderText == nil {
-                                    ProgressView()
-                                        .controlSize(.regular)
-                                        .tint(Theme.accent)
-                                } else {
-                                    Glyph(icon, size: 24)
-                                        .foregroundStyle(showSpinner ? Theme.accent : tone.foreground)
-                                }
-                            }
-                            .accessibilityHidden(true)
+                            IconTile(icon, size: DS.markXL, tone: tone, iconSize: 24, isLoading: showSpinner)
 
                             if let statusLabel {
                                 StatusPill(label: statusLabel, tone: tone, compact: true)
@@ -68,10 +49,22 @@ struct PairingStatusCard: View {
                                 }
                             }
 
+                            if !metadata.isEmpty {
+                                InsetDivider()
+                                VStack(spacing: DS.s2) {
+                                    ForEach(Array(metadata.enumerated()), id: \.offset) { _, row in
+                                        KeyValueRow(label: row.0, value: row.1, axis: .horizontal)
+                                    }
+                                }
+                            }
+
                             if let loaderText {
                                 InsetDivider()
                                     .padding(.vertical, DS.s1)
-                                InlineLoader(loaderText, centered: true)
+                                Text(loaderText)
+                                    .font(Theme.secondary)
+                                    .foregroundStyle(Theme.muted)
+                                    .multilineTextAlignment(.center)
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -148,14 +141,14 @@ struct QRPairFlowSheet: View {
                 case .connecting:
                     PairingStatusCard(
                         title: "Connecting to your Mac…",
-                        subtitle: "Exchanging secure pairing keys.",
-                        showSpinner: true,
-                        loaderText: "Securing connection…"
+                        subtitle: "Securing connection…",
+                        showSpinner: true
                     )
                 case .confirming(_, let hostID):
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Click “Confirm & Connect” on the notification on \(hostID). You’ll be signed in and connected automatically.",
+                        subtitle: "Choose Confirm & Connect in Edith.",
+                        metadata: [("Mac", hostID)],
                         icon: "link",
                         tone: .accent,
                         showSpinner: true,
@@ -164,13 +157,20 @@ struct QRPairFlowSheet: View {
                 case .confirmedSignedIn(let binding):
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Click “Confirm & Connect” on the notification on \(binding.hostID) to finish connecting \(binding.label).",
+                        subtitle: "Check the name, then choose Confirm & Connect.",
+                        metadata: [("Mac", binding.hostID), ("This iPhone", binding.label)],
                         statusLabel: "Code accepted",
                         icon: "link",
                         tone: .success
                     )
                 case .manual:
-                    manualBody
+                    QRManualEntryView(
+                        code: $code,
+                        busy: busy,
+                        codeFocused: $codeFocused,
+                        onConnect: { submit(code) },
+                        onScanQR: { stage = .scanning }
+                    )
                 case .failed(let message):
                     failedBody(message: message)
                 }
@@ -212,80 +212,6 @@ struct QRPairFlowSheet: View {
         }
     }
 
-    private var manualBody: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DS.s5) {
-                Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then enter the code below.")
-                    .font(Theme.secondary)
-                    .foregroundStyle(Theme.muted)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                SurfaceCard(padding: DS.s4) {
-                    VStack(alignment: .leading, spacing: DS.s2) {
-                        Text("One-time pairing code")
-                            .font(Theme.micro)
-                            .foregroundStyle(Theme.muted)
-                        SecureField("One-time code", text: $code)
-                            .font(Theme.mono)
-                            .foregroundStyle(Theme.ink)
-                            .textContentType(.oneTimeCode)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .privacySensitive()
-                            .focused($codeFocused)
-                            .onSubmit { submit(code) }
-                            .padding(.horizontal, DS.s3)
-                            .frame(minHeight: DS.minTap + 4)
-                            .background(
-                                codeFocused ? Theme.surface : Theme.surfaceField,
-                                in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                    .strokeBorder(
-                                        codeFocused ? Theme.accent : Theme.inputBorder,
-                                        lineWidth: codeFocused ? DS.focusWidth : DS.hairline
-                                    )
-                            }
-                            .animation(reduceMotion ? nil : DS.fast, value: codeFocused)
-                    }
-                }
-
-                Button { submit(code) } label: {
-                    HStack(spacing: 10) {
-                        if busy {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.muted)
-                            Text("Connecting…")
-                        } else {
-                            Text("Connect")
-                        }
-                    }
-                }
-                .buttonStyle(PrimaryAction())
-                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
-
-                Button {
-                    stage = .scanning
-                } label: {
-                    HStack(spacing: DS.s2) {
-                        Image(systemName: "qrcode.viewfinder")
-                        Text("Scan QR code")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(QuietAction())
-            }
-            .padding(.horizontal, DS.s5)
-            .padding(.vertical, DS.s4)
-            .edithContentWidth()
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .background(Theme.paper.ignoresSafeArea())
-    }
-
     private func failedBody(message: String) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s5) {
@@ -294,7 +220,7 @@ struct QRPairFlowSheet: View {
                 Button {
                     stage = .scanning
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: DS.s2) {
                         Image(systemName: "qrcode.viewfinder")
                         Text("Scan again")
                     }
@@ -348,9 +274,9 @@ struct QRPairFlowSheet: View {
                 }
             } catch GatewayError.status(401) {
                 try? model.signOut()
-                stage = .failed("Your session expired. Scan a fresh QR code from your Mac.")
+                stage = .failed("Session expired. Scan a new code or sign in.")
             } catch GatewayError.status(409) {
-                stage = .failed("That pairing code expired or was already used. Open Pair Phone on your Mac and scan a fresh QR code.")
+                stage = .failed("Code expired or used. Open Pair Phone for a new one.")
             } catch {
                 stage = .failed(gatewayProblem(error))
             }
@@ -370,7 +296,7 @@ struct QRPairFlowSheet: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    stage = .failed("That pairing code expired. Open Pair Phone on your Mac and scan a fresh QR code.")
+                    stage = .failed("Code expired or used. Open Pair Phone for a new one.")
                 }
                 return
             } catch {
@@ -424,67 +350,85 @@ struct QRScannerSheet: View {
     }
 }
 
-// MARK: - Shared Camera Viewfinder & Fallback
+// MARK: - Shared Camera Viewfinder, Manual Entry & Fallback
 
-private struct QRCameraBody: View {
-    @Binding var authorization: AVAuthorizationStatus
-    @Binding var cameraUnavailable: Bool
-    let onCode: (String) -> Void
+struct QRManualEntryView: View {
+    @Binding var code: String
+    let busy: Bool
+    var codeFocused: FocusState<Bool>.Binding
+    let onConnect: () -> Void
+    let onScanQR: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.s5) {
+                Text("On your Mac: Edith menu bar › Pair Phone")
+                    .font(Theme.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                SurfaceCard(padding: DS.s4) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        Text("One-time pairing code")
+                            .font(Theme.micro)
+                            .foregroundStyle(Theme.muted)
+                        SecureField("One-time code", text: $code)
+                            .font(Theme.mono)
+                            .foregroundStyle(Theme.ink)
+                            .textContentType(.oneTimeCode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
+                            .focused(codeFocused)
+                            .onSubmit(onConnect)
+                            .recessedField(focused: codeFocused.wrappedValue)
+                            .onTapGesture { codeFocused.wrappedValue = true }
+                    }
+                }
+
+                Button(action: onConnect) {
+                    LoadingLabel(
+                        title: "Connect",
+                        loadingTitle: "Connecting…",
+                        isLoading: busy
+                    )
+                }
+                .buttonStyle(PrimaryAction(isLoading: busy))
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+
+                Button(action: onScanQR) {
+                    HStack(spacing: DS.s2) {
+                        Image(systemName: "qrcode.viewfinder")
+                        Text("Scan QR code")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(QuietAction())
+            }
+            .padding(.horizontal, DS.s5)
+            .padding(.vertical, DS.s4)
+            .edithContentWidth()
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(Theme.paper.ignoresSafeArea())
+    }
+}
+
+/// Pure camera viewfinder chrome overlaid on either the live camera feed or a test backdrop.
+struct QRViewfinderChrome: View {
     var onManualEntry: (() -> Void)?
     let onClose: () -> Void
 
-    @Environment(\.openURL) private var openURL
+    private let cutoutSize: CGFloat = 248
+    private let cutoutRadius: CGFloat = 28
 
     var body: some View {
         ZStack {
-            Theme.paper.ignoresSafeArea()
-            switch authorization {
-            case .authorized:
-                if cameraUnavailable {
-                    fallbackCard(
-                        title: "Camera unavailable",
-                        message: "Camera unavailable on this device. Enter the pairing code manually."
-                    )
-                } else {
-                    cameraViewfinder
-                }
-            case .notDetermined:
-                InlineLoader("Requesting camera access…", centered: true)
-                    .task {
-                        let granted = await AVCaptureDevice.requestAccess(for: .video)
-                        authorization = granted ? .authorized : .denied
-                    }
-            case .denied, .restricted:
-                fallbackCard(
-                    title: "Camera access needed",
-                    message: "Allow camera access in Settings to scan the pairing QR code from your Mac, or enter the code manually.",
-                    showSettings: true
-                )
-            @unknown default:
-                fallbackCard(
-                    title: "Camera unavailable",
-                    message: "Enter the pairing code shown in Edith on your Mac."
-                )
-            }
-        }
-    }
-
-    private var cameraViewfinder: some View {
-        let cutoutSize: CGFloat = 248
-        let cutoutRadius: CGFloat = 28
-
-        return ZStack {
-            QRScannerRepresentable(
-                onCode: onCode,
-                onUnavailable: { cameraUnavailable = true }
-            )
-            .ignoresSafeArea()
-
-            // Trust Wallet-inspired dimmed translucent scrim with rounded cutout
             GeometryReader { proxy in
                 let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2 - 20)
                 ZStack {
-                    Theme.overlayScrim
+                    Theme.cameraScrim
                     RoundedRectangle(cornerRadius: cutoutRadius, style: .continuous)
                         .frame(width: cutoutSize, height: cutoutSize)
                         .position(center)
@@ -495,7 +439,7 @@ private struct QRCameraBody: View {
 
                 QRCornerBrackets(cornerRadius: cutoutRadius, armLength: 32)
                     .stroke(
-                        Color.white.opacity(0.95),
+                        Theme.cameraBracket,
                         style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
                     )
                     .frame(width: cutoutSize, height: cutoutSize)
@@ -507,35 +451,33 @@ private struct QRCameraBody: View {
             VStack(spacing: 0) {
                 HStack {
                     Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
+                        Glyph("x", size: DS.iconMD)
+                            .foregroundStyle(Theme.cameraInk)
                             .frame(width: DS.minTap, height: DS.minTap)
-                            .background(Color.black.opacity(0.48), in: Circle())
+                            .background(Theme.cameraChromeFill, in: Circle())
                             .overlay {
                                 Circle()
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: DS.hairline)
+                                    .strokeBorder(Theme.cameraChromeStroke, lineWidth: DS.hairline)
                             }
                     }
-                    .buttonStyle(TactilePressStyle(pressedBackground: Color.white.opacity(0.18), cornerRadius: DS.rPill, scale: 0.94))
+                    .buttonStyle(TactilePressStyle(pressedBackground: Theme.cameraChromePress, cornerRadius: DS.rPill, scale: 0.94))
                     .accessibilityLabel("Cancel")
 
                     Spacer()
 
                     Text("Scan QR code")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.48), in: Capsule())
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.cameraInk)
+                        .padding(.horizontal, DS.s4)
+                        .padding(.vertical, DS.s2)
+                        .background(Theme.cameraChromeFill, in: Capsule())
                         .overlay {
                             Capsule()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: DS.hairline)
+                                .strokeBorder(Theme.cameraChromeStroke, lineWidth: DS.hairline)
                         }
 
                     Spacer()
 
-                    // Balance spacer to keep title visually centered
                     Color.clear
                         .frame(width: DS.minTap, height: DS.minTap)
                         .accessibilityHidden(true)
@@ -546,32 +488,36 @@ private struct QRCameraBody: View {
                 Spacer()
 
                 VStack(spacing: DS.s3) {
-                    Text("Point at the QR code in Edith on your Mac")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.white)
+                    Text("Point at the QR code on your Mac")
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.cameraInk)
                         .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, DS.s4)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .padding(.vertical, DS.s3)
+                        .background(
+                            Theme.cameraPromptFill,
+                            in: RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous)
+                        )
                         .overlay {
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: DS.hairline)
+                            RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous)
+                                .strokeBorder(Theme.cameraChromeStroke, lineWidth: DS.hairline)
                         }
 
                     if let onManualEntry {
                         Button(action: onManualEntry) {
                             Text("Enter code manually")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .font(Theme.secondary.weight(.semibold))
+                                .foregroundStyle(Theme.cameraInk)
                                 .padding(.horizontal, DS.s5)
                                 .frame(minHeight: DS.minTap)
-                                .background(Color.black.opacity(0.48), in: Capsule())
+                                .background(Theme.cameraChromeFill, in: Capsule())
                                 .overlay {
                                     Capsule()
-                                        .strokeBorder(Color.white.opacity(0.24), lineWidth: DS.hairline)
+                                        .strokeBorder(Theme.cameraChromeStroke, lineWidth: DS.hairline)
                                 }
                         }
-                        .buttonStyle(TactilePressStyle(pressedBackground: Color.white.opacity(0.18), cornerRadius: DS.rPill))
+                        .buttonStyle(TactilePressStyle(pressedBackground: Theme.cameraChromePress, cornerRadius: DS.rPill))
                     }
                 }
                 .padding(.horizontal, DS.s5)
@@ -579,25 +525,22 @@ private struct QRCameraBody: View {
             }
         }
     }
+}
 
-    private func fallbackCard(title: String, message: String, showSettings: Bool = false) -> some View {
+struct QRFallbackCard: View {
+    let title: String
+    let message: String
+    var showSettings: Bool = false
+    var onManualEntry: (() -> Void)? = nil
+
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
         GeometryReader { proxy in
             ScrollView {
                 SurfaceCard(padding: DS.s6) {
                     VStack(spacing: DS.s4) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                .fill(Theme.sunken)
-                                .frame(width: DS.markXL, height: DS.markXL)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                                        .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                                }
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 26, weight: .medium))
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .accessibilityHidden(true)
+                        IconTile(systemImage: "qrcode.viewfinder", size: DS.markXL, tone: .neutral)
 
                         VStack(spacing: DS.s2) {
                             Text(title)
@@ -612,7 +555,7 @@ private struct QRCameraBody: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        VStack(spacing: DS.s2 + 2) {
+                        VStack(spacing: DS.s2) {
                             if showSettings, let url = URL(string: UIApplication.openSettingsURLString) {
                                 Button("Open Settings") { openURL(url) }
                                     .buttonStyle(PrimaryAction())
@@ -630,6 +573,60 @@ private struct QRCameraBody: View {
                 .padding(.vertical, DS.s6)
                 .edithContentWidth(460)
                 .frame(minHeight: proxy.size.height)
+            }
+        }
+        .background(Theme.paper.ignoresSafeArea())
+    }
+}
+
+private struct QRCameraBody: View {
+    @Binding var authorization: AVAuthorizationStatus
+    @Binding var cameraUnavailable: Bool
+    let onCode: (String) -> Void
+    var onManualEntry: (() -> Void)?
+    let onClose: () -> Void
+
+    var body: some View {
+        ZStack {
+            Theme.paper.ignoresSafeArea()
+            switch authorization {
+            case .authorized:
+                if cameraUnavailable {
+                    QRFallbackCard(
+                        title: "Camera unavailable",
+                        message: "Enter the code manually.",
+                        onManualEntry: onManualEntry
+                    )
+                } else {
+                    ZStack {
+                        QRScannerRepresentable(
+                            onCode: onCode,
+                            onUnavailable: { cameraUnavailable = true }
+                        )
+                        .ignoresSafeArea()
+
+                        QRViewfinderChrome(onManualEntry: onManualEntry, onClose: onClose)
+                    }
+                }
+            case .notDetermined:
+                InlineLoader("Requesting camera access…", centered: true, variant: .orbit)
+                    .task {
+                        let granted = await AVCaptureDevice.requestAccess(for: .video)
+                        authorization = granted ? .authorized : .denied
+                    }
+            case .denied, .restricted:
+                QRFallbackCard(
+                    title: "Camera access needed",
+                    message: "Allow camera access, or enter the code.",
+                    showSettings: true,
+                    onManualEntry: onManualEntry
+                )
+            @unknown default:
+                QRFallbackCard(
+                    title: "Camera unavailable",
+                    message: "Enter the code shown on your Mac.",
+                    onManualEntry: onManualEntry
+                )
             }
         }
     }
@@ -705,7 +702,7 @@ private final class QRScannerController: UIViewController, AVCaptureMetadataOutp
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = UIColor(Theme.cameraBackdrop)
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {

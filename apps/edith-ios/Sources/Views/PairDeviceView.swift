@@ -22,32 +22,30 @@ struct PairDeviceView: View {
                 if let claim = pendingClaim {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "On \(claim.binding.hostID), open Edith in the menu bar and choose “Confirm & Connect”.",
-                        detail: "You’ll be signed in and connected automatically.",
+                        subtitle: "Choose Confirm & Connect in Edith.",
+                        metadata: [("Mac", claim.binding.hostID)],
                         icon: "link",
                         tone: .accent,
                         showSpinner: true,
-                        loaderText: "Waiting for Mac confirmation…",
-                        footnote: "You can cancel anytime using Cancel above."
+                        loaderText: "Waiting for Mac confirmation…"
                     )
                 } else if let paired {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "On \(paired.hostID), open Edith in the menu bar. Check that the request is for \(paired.label), then choose “Confirm & Connect”.",
+                        subtitle: "Check the name, then choose Confirm & Connect.",
                         detail: paired.relayURL == nil
-                            ? "This Mac didn’t provide a relay address. Check its relay settings."
+                            ? "No relay address. Check relay settings on your Mac."
                             : nil,
+                        metadata: [("Mac", paired.hostID), ("This iPhone", paired.label)],
                         statusLabel: "Code accepted",
                         icon: "link",
-                        tone: .success,
-                        footnote: "Tap Done once you’ve confirmed on your Mac."
+                        tone: .success
                     )
                 } else if initialCode != nil, problem == nil {
                     PairingStatusCard(
                         title: "Connecting to your Mac…",
-                        subtitle: "Exchanging secure pairing keys.",
-                        showSpinner: true,
-                        loaderText: "Securing connection…"
+                        subtitle: "Securing connection…",
+                        showSpinner: true
                     )
                 } else {
                     ScrollView {
@@ -130,12 +128,12 @@ struct PairDeviceView: View {
 
     private var codeSection: some View {
         VStack(alignment: .leading, spacing: DS.s4) {
-            VStack(alignment: .leading, spacing: DS.s1 + 2) {
+            VStack(alignment: .leading, spacing: DS.s1) {
                 Text(model.gateway?.workspaceName ?? "Pair from your Mac")
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("Open Edith in the Mac menu bar and choose “Pair Phone”, then scan the QR code or enter it below.")
+                Text("On your Mac: Edith menu bar › Pair Phone")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -143,7 +141,7 @@ struct PairDeviceView: View {
             }
 
             Button { scanningQR = true } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: DS.s2) {
                     Image(systemName: "qrcode.viewfinder")
                     Text("Scan QR code")
                 }
@@ -166,7 +164,7 @@ struct PairDeviceView: View {
                         .font(Theme.micro)
                         .foregroundStyle(Theme.muted)
                     HStack(spacing: DS.s2) {
-                        SecureField("Or enter one-time code", text: $code)
+                        SecureField("One-time code", text: $code)
                             .font(Theme.mono)
                             .foregroundStyle(Theme.ink)
                             .textContentType(.oneTimeCode)
@@ -179,7 +177,7 @@ struct PairDeviceView: View {
                             Button {
                                 code = ""
                             } label: {
-                                Image(systemName: "xmark.circle.fill")
+                                Glyph("circle-x", size: DS.iconMD)
                                     .foregroundStyle(Theme.muted)
                                     .frame(width: DS.minTap, height: DS.minTap)
                                     .contentShape(Rectangle())
@@ -188,44 +186,22 @@ struct PairDeviceView: View {
                             .accessibilityLabel("Clear code")
                         }
                     }
-                    .padding(.leading, DS.s3)
-                    .padding(.trailing, code.isEmpty ? DS.s3 : 0)
-                    .frame(minHeight: DS.minTap + 4)
-                    .background(
-                        codeFocused ? Theme.surface : Theme.surfaceField,
-                        in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            .strokeBorder(
-                                codeFocused ? Theme.accent : Theme.inputBorder,
-                                lineWidth: codeFocused ? DS.focusWidth : DS.hairline
-                            )
-                    }
-                    .animation(reduceMotion ? nil : DS.fast, value: codeFocused)
+                    .recessedField(focused: codeFocused, trailingPadding: code.isEmpty ? DS.s3 : 0)
+                    .onTapGesture { codeFocused = true }
                 }
             }
 
-            if !blank(code) || busy {
-                Button { submitPair(with: code) } label: {
-                    HStack(spacing: 10) {
-                        if busy {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.muted)
-                            Text("Pairing…")
-                        } else {
-                            Text("Pair Mac")
-                        }
-                    }
-                }
-                .buttonStyle(PrimaryAction())
-                .disabled(blank(code))
+            Button { submitPair(with: code) } label: {
+                LoadingLabel(
+                    title: "Pair Mac",
+                    loadingTitle: "Pairing…",
+                    isLoading: busy
+                )
             }
+            .buttonStyle(PrimaryAction(isLoading: busy))
+            .disabled(blank(code) || busy)
 
-            Text(model.gateway?.workspaceName == nil
-                 ? "Confirming on your Mac signs this iPhone in and connects automatically."
-                 : "You’ll confirm this device on your Mac before connecting.")
+            Text("You’ll confirm on your Mac.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -264,7 +240,7 @@ struct PairDeviceView: View {
             } catch GatewayError.status(401) {
                 try? model.signOut()
                 clearFields()
-                problem = "Your session expired. Scan a fresh QR code from your Mac or sign in with email."
+                problem = "Session expired. Scan a new code or sign in."
             } catch GatewayError.status(409) {
                 problem = "Use a fresh pairing QR code from your Mac."
             } catch {
@@ -285,7 +261,7 @@ struct PairDeviceView: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    problem = "This pairing code expired. Open Pair Phone on your Mac and scan a fresh QR code."
+                    problem = "Code expired. Open Pair Phone for a new one."
                 }
                 return
             } catch {
@@ -317,18 +293,7 @@ struct GatewaySection: View {
                     editing = true
                 } label: {
                     HStack(spacing: DS.s3) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                .fill(Theme.sunken)
-                                .frame(width: 32, height: 32)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                        .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                                }
-                            Glyph("link", size: DS.iconMD)
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .accessibilityHidden(true)
+                        IconTile("link", size: 32, tone: .neutral, iconSize: DS.iconMD)
 
                         Text(model.gatewayURL)
                             .font(Theme.secondary)
@@ -373,20 +338,8 @@ struct GatewaySection: View {
                                         .focused($hostFocused)
                                         .onSubmit(save)
                                         .accessibilityLabel("Gateway URL")
-                                        .padding(.horizontal, DS.s3)
-                                        .frame(minHeight: DS.minTap + 4)
-                                        .background(
-                                            hostFocused ? Theme.surface : Theme.surfaceField,
-                                            in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                        )
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                                .strokeBorder(
-                                                    hostFocused ? Theme.accent : Theme.inputBorder,
-                                                    lineWidth: hostFocused ? DS.focusWidth : DS.hairline
-                                                )
-                                        }
-                                        .animation(reduceMotion ? nil : DS.fast, value: hostFocused)
+                                        .recessedField(focused: hostFocused)
+                                        .onTapGesture { hostFocused = true }
                                 }
 
                                 InsetDivider()
@@ -399,7 +352,7 @@ struct GatewaySection: View {
                             }
                         }
 
-                        Text("Only use a gateway you trust. Each gateway has its own account and paired Macs.")
+                        Text("Only use a gateway you trust.")
                             .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
                             .lineSpacing(2)

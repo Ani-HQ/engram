@@ -58,6 +58,8 @@ enum DS {
     // MARK: Motion Curves
     /// Tactile button / row press feedback.
     static let springPress = Animation.spring(response: 0.24, dampingFraction: 0.78)
+    /// Toggle switch thumb travel.
+    static let springToggle = Animation.spring(response: 0.28, dampingFraction: 0.82)
     /// State changes, card reveals, disclosure flips, tab swaps.
     static let springContent = Animation.spring(response: 0.32, dampingFraction: 0.86)
     /// Fast color/border feedback (120ms).
@@ -154,6 +156,16 @@ enum Theme {
     static let overlayScrim = adaptiveAlpha(lightHex: 0x111615, lightAlpha: 0.36, darkHex: 0x000000, darkAlpha: 0.62)
     static let shadowColor = adaptiveAlpha(lightHex: 0x111615, lightAlpha: 0.08, darkHex: 0x000000, darkAlpha: 0.36)
 
+    // Appearance-independent camera viewfinder chrome
+    static let cameraBackdrop = Color.black
+    static let cameraScrim = Color.black.opacity(0.62)
+    static let cameraChromeFill = Color.black.opacity(0.48)
+    static let cameraPromptFill = Color.black.opacity(0.62)
+    static let cameraChromeStroke = Color.white.opacity(0.22)
+    static let cameraChromePress = Color.white.opacity(0.18)
+    static let cameraInk = Color.white
+    static let cameraBracket = Color.white.opacity(0.95)
+
     // Typography (Dynamic Type friendly — no italics, no serif, no negative tracking)
     static let display = Font.largeTitle.weight(.semibold)
     static let screenTitle = Font.title2.weight(.semibold)
@@ -248,6 +260,7 @@ struct TactilePressStyle: ButtonStyle {
     var pressedBackground: Color = Theme.pressBg
     var cornerRadius: CGFloat = DS.rCard
     var scale: CGFloat = DS.pressScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -258,7 +271,7 @@ struct TactilePressStyle: ButtonStyle {
                 }
             }
             .modifier(TactilePressModifier(isPressed: configuration.isPressed, scale: scale))
-            .animation(DS.fast, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DS.fast, value: configuration.isPressed)
     }
 }
 
@@ -279,17 +292,6 @@ extension View {
         case .floating:
             self.shadow(color: Theme.shadowColor, radius: 14, x: 0, y: 6)
         }
-    }
-
-    /// Flat hairline-framed panel container. Kept source-compatible with existing views.
-    func panel(_ background: Color = Theme.surface, padding: CGFloat = DS.s4) -> some View {
-        self.padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(background, in: RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous)
-                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-            }
     }
 
     /// Constrains content to Edith's comfortable reading width and centers it on wide displays.
@@ -414,7 +416,7 @@ struct SectionHeader<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
+        HStack(alignment: .center, spacing: DS.s2) {
             HStack(spacing: DS.s2) {
                 Text(uppercase ? title.uppercased() : title)
                     .font(uppercase ? Theme.monoSmall.weight(.medium) : Theme.cardTitle)
@@ -436,6 +438,7 @@ struct SectionHeader<Trailing: View>: View {
             Spacer(minLength: DS.s2)
             trailing()
         }
+        .frame(minHeight: 28)
     }
 }
 
@@ -551,6 +554,246 @@ struct Glyph: View {
     }
 }
 
+/// Framed icon badge matching `BrandMark`'s continuous radius proportion (`round(size * 0.28)`).
+struct IconTile: View {
+    let glyph: String?
+    let systemImage: String?
+    var size: CGFloat = 32
+    var tone: StatusTone = .neutral
+    var iconSize: CGFloat? = nil
+    var isLoading: Bool = false
+    var loaderPose: EdithPixelLoader.Pose = .live
+
+    init(
+        _ glyph: String,
+        size: CGFloat = 32,
+        tone: StatusTone = .neutral,
+        iconSize: CGFloat? = nil,
+        isLoading: Bool = false,
+        loaderPose: EdithPixelLoader.Pose = .live
+    ) {
+        self.glyph = glyph
+        self.systemImage = nil
+        self.size = size
+        self.tone = tone
+        self.iconSize = iconSize
+        self.isLoading = isLoading
+        self.loaderPose = loaderPose
+    }
+
+    init(systemImage: String, size: CGFloat = DS.markXL, tone: StatusTone = .neutral) {
+        self.glyph = nil
+        self.systemImage = systemImage
+        self.size = size
+        self.tone = tone
+        self.iconSize = nil
+        self.isLoading = false
+        self.loaderPose = .live
+    }
+
+    var body: some View {
+        let radius = round(size * 0.28)
+        let resolvedIconSize = iconSize ?? round(size * 0.5)
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(isLoading || tone == .neutral ? Theme.sunken : tone.background)
+            if isLoading {
+                EdithPixelLoader(
+                    variant: .orbit,
+                    size: size >= 44 ? .lg : .md,
+                    tint: Theme.accent,
+                    pose: loaderPose
+                )
+            } else if let glyph {
+                Glyph(glyph, size: resolvedIconSize)
+                    .foregroundStyle(tone.foreground)
+            } else if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(tone.foreground)
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(isLoading || tone == .neutral ? Theme.line : tone.border, lineWidth: DS.hairline)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Toggle Switch
+
+struct EdithToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+            UISelectionFeedbackGenerator().selectionChanged()
+        } label: {
+            configuration.label
+        }
+        .buttonStyle(EdithSwitchButtonStyle(isOn: configuration.isOn))
+        // .switch is required: inheriting this style would recurse.
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.switch)
+        }
+    }
+}
+
+private struct EdithSwitchButtonStyle: ButtonStyle {
+    let isOn: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: DS.s3) {
+            configuration.label
+                .frame(maxWidth: .infinity, alignment: .leading)
+            EdithSwitchTrack(isOn: isOn, pressed: configuration.isPressed)
+        }
+        .frame(minWidth: DS.minTap, minHeight: DS.minTap)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct EdithSwitchTrack: View {
+    let isOn: Bool
+    let pressed: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var track: Color {
+        enabled ? (isOn ? Theme.accent : Theme.inputBorder)
+                : (isOn ? Theme.accentMuted : Theme.surfaceInset)
+    }
+
+    private var stroke: Color {
+        enabled ? (isOn ? .clear : Theme.pressBg) : Theme.line
+    }
+
+    private var thumb: Color {
+        enabled ? (isOn ? Theme.accentInk : Theme.surface) : Theme.muted
+    }
+
+    var body: some View {
+        // Alignment instead of offset, so it mirrors in right-to-left layouts.
+        ZStack(alignment: isOn ? .trailing : .leading) {
+            Capsule()
+                .fill(track)
+                .overlay {
+                    Capsule().strokeBorder(stroke, lineWidth: DS.hairline)
+                }
+            Capsule()
+                .fill(thumb)
+                .frame(width: pressed && enabled && !reduceMotion ? 23 : 20, height: 20)
+                .shadow(color: .black.opacity(enabled ? 0.22 : 0), radius: 1, x: 0, y: 1)
+                .padding(3)
+        }
+        .frame(width: 44, height: 26)
+        .animation(reduceMotion ? nil : DS.springToggle, value: isOn)
+        .animation(reduceMotion ? nil : DS.springPress, value: pressed)
+    }
+}
+
+// MARK: - Pixel Loaders
+
+struct EdithPixelLoader: View {
+    enum Variant { case dots, orbit }
+    enum Size { case sm, md, lg }
+    /// `.still` and `.at` exist because `accessibilityReduceMotion` is get-only in tests.
+    enum Pose: Equatable { case live, still, at(Double) }
+
+    var variant: Variant = .dots
+    var size: Size = .md
+    var tint: Color = Theme.accent
+    var pose: Pose = .live
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var m: (dot: CGFloat, gap: CGFloat, w: CGFloat, h: CGFloat, lift: CGFloat, ring: CGFloat, sat: CGFloat) {
+        switch size {
+        case .sm: (3, 2, 14, 12, 1.5, 14, 3)
+        case .md: (4, 3, 18, 16, 2, 18, 4)
+        case .lg: (6, 4, 26, 24, 3, 32, 6)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if case .at(let t) = pose {
+                mark(t)
+            } else if reduceMotion || pose == .still {
+                mark(nil)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    mark(context.date.timeIntervalSinceReferenceDate)
+                }
+            }
+        }
+        .frame(width: variant == .dots ? m.w : m.ring, height: variant == .dots ? m.h : m.ring)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func mark(_ t: Double?) -> some View {
+        switch variant {
+        case .dots:
+            HStack(spacing: m.gap) {
+                ForEach(0..<3, id: \.self) { i in
+                    let wave = t.map { Self.wave($0, i) }
+                    Circle()
+                        .fill(tint)
+                        .frame(width: m.dot, height: m.dot)
+                        .opacity(wave.map { 0.35 + 0.65 * $0 } ?? [0.4, 0.7, 1.0][i])
+                        .offset(y: -m.lift * CGFloat(wave ?? 0))
+                }
+            }
+        case .orbit:
+            ZStack {
+                Circle()
+                    .strokeBorder(tint.opacity(0.22), lineWidth: 1.5)
+                Circle()
+                    .fill(tint)
+                    .frame(width: m.sat, height: m.sat)
+                    .offset(y: -(m.ring - m.sat) / 2)
+                    .rotationEffect(.degrees(t.map { $0.truncatingRemainder(dividingBy: 2.2) / 2.2 * 360 } ?? 45))
+            }
+        }
+    }
+
+    private static func wave(_ t: Double, _ index: Int) -> Double {
+        var p = (t / 1.05 - Double(index) * 0.14 / 1.05).truncatingRemainder(dividingBy: 1)
+        if p < 0 { p += 1 }
+        return p < 0.5 ? sin(p * 2 * .pi) : 0
+    }
+}
+
+/// Lays out both states at once so switching never causes a width or height jump.
+struct LoadingLabel: View {
+    let title: String
+    let loadingTitle: String
+    var glyph: String? = nil
+    let isLoading: Bool
+    var tint: Color = Theme.accentInk
+    var loaderPose: EdithPixelLoader.Pose = .live
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: DS.s2) {
+                if let glyph { Glyph(glyph, size: DS.iconMD) }
+                Text(title)
+            }
+            .opacity(isLoading ? 0 : 1)
+            .accessibilityHidden(isLoading)
+
+            HStack(spacing: DS.s2) {
+                EdithPixelLoader(tint: tint, pose: loaderPose)
+                Text(loadingTitle)
+            }
+            .opacity(isLoading ? 1 : 0)
+            .accessibilityHidden(!isLoading)
+        }
+    }
+}
+
 // MARK: - Status Indicators & Connection Pill
 
 /// Compact status dot. Pulses softly only while `pulsing == true` and Reduced Motion is off.
@@ -594,22 +837,22 @@ struct StatusDot: View {
     }
 }
 
-/// Capsule status indicator that always pairs a dot or Lucide `Glyph` with visible words.
+/// Capsule status indicator that always pairs a dot, loader, or Lucide `Glyph` with visible words.
 struct StatusPill: View {
     let label: String
     var tone: StatusTone = .neutral
     var icon: String? = nil
     var dot: Bool = true
     var pulsing: Bool = false
+    var loading: Bool = false
     var compact: Bool = false
+    var leadingSlotWidth: CGFloat? = nil
 
     var body: some View {
         HStack(spacing: compact ? 5 : 6) {
-            if let icon {
-                Glyph(icon, size: compact ? 11 : 12)
-                    .foregroundStyle(tone.foreground)
-            } else if dot {
-                StatusDot(color: tone.dotColor, size: compact ? 6 : 7, pulsing: pulsing)
+            if loading || icon != nil || dot {
+                leadingIndicator
+                    .frame(width: leadingSlotWidth, alignment: .center)
             }
             Text(label)
                 .font(compact ? Theme.micro : Theme.meta)
@@ -624,6 +867,18 @@ struct StatusPill: View {
                 .strokeBorder(tone.border, lineWidth: DS.hairline)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var leadingIndicator: some View {
+        if loading {
+            EdithPixelLoader(variant: .dots, size: .sm, tint: tone.foreground)
+        } else if let icon {
+            Glyph(icon, size: compact ? 11 : 12)
+                .foregroundStyle(tone.foreground)
+        } else if dot {
+            StatusDot(color: tone.dotColor, size: compact ? 6 : 7, pulsing: pulsing)
+        }
     }
 }
 
@@ -645,54 +900,44 @@ struct ConnectionPill: View {
         paired ? state.rawValue : "Not paired"
     }
 
+    private var isConnecting: Bool {
+        paired && (state == .connecting || state == .retrying)
+    }
+
     var body: some View {
-        HStack(spacing: 6) {
-            if paired && (state == .connecting || state == .retrying) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Theme.accent)
-            } else {
-                StatusDot(
-                    color: tone.dotColor,
-                    size: 7,
-                    pulsing: paired && state == .connected
-                )
-            }
-            Text(label)
-                .font(Theme.meta)
-                .lineLimit(1)
-        }
-        .foregroundStyle(tone.foreground)
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background(tone.background, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(tone.border, lineWidth: DS.hairline)
-        }
-        .accessibilityElement(children: .combine)
+        StatusPill(
+            label: label,
+            tone: tone,
+            dot: true,
+            pulsing: paired && state == .connected,
+            loading: isConnecting,
+            compact: false,
+            leadingSlotWidth: 14
+        )
     }
 }
 
 // MARK: - Tactile Button Styles
 
 struct PrimaryAction: ButtonStyle {
+    var isLoading: Bool = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let active = enabled || isLoading
         let pressed = configuration.isPressed && enabled
         configuration.label
             .font(.headline)
-            .foregroundStyle(enabled ? Theme.accentInk : Theme.muted)
+            .foregroundStyle(active ? Theme.accentInk : Theme.muted)
             .frame(maxWidth: .infinity, minHeight: DS.ctaHeight)
             .padding(.horizontal, DS.s4)
             .background(
-                enabled ? (pressed ? Theme.accentPress : Theme.accent) : Theme.surfaceField,
+                active ? (pressed ? Theme.accentPress : Theme.accent) : Theme.surfaceField,
                 in: RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
             )
             .overlay {
-                if !enabled {
+                if !active {
                     RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
                         .strokeBorder(Theme.line, lineWidth: DS.hairline)
                 }
@@ -703,23 +948,28 @@ struct PrimaryAction: ButtonStyle {
 }
 
 struct SecondaryAction: ButtonStyle {
+    var isLoading: Bool = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let active = enabled || isLoading
         let pressed = configuration.isPressed && enabled
         configuration.label
             .font(.headline)
-            .foregroundStyle(enabled ? Theme.ink : Theme.muted)
+            .foregroundStyle(active ? Theme.ink : Theme.muted)
             .frame(maxWidth: .infinity, minHeight: DS.ctaHeight)
             .padding(.horizontal, DS.s4)
             .background(
-                enabled ? (pressed ? Theme.pressBg : Theme.surface) : Theme.surfaceInset,
+                active ? (pressed ? Theme.pressBg : Theme.surface) : Theme.surfaceInset,
                 in: RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
-                    .strokeBorder(enabled ? (pressed ? Theme.hairlineStrong : Theme.inputBorder.opacity(0.65)) : Theme.line, lineWidth: DS.borderWidth)
+                    .strokeBorder(
+                        active ? (pressed ? Theme.hairlineStrong : Theme.inputBorder.opacity(0.65)) : Theme.line,
+                        lineWidth: DS.borderWidth
+                    )
             }
             .modifier(TactilePressModifier(isPressed: pressed))
             .animation(reduceMotion ? nil : DS.fast, value: pressed)
@@ -727,23 +977,25 @@ struct SecondaryAction: ButtonStyle {
 }
 
 struct DestructiveAction: ButtonStyle {
+    var isLoading: Bool = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let active = enabled || isLoading
         let pressed = configuration.isPressed && enabled
         configuration.label
             .font(.headline)
-            .foregroundStyle(enabled ? Theme.danger : Theme.muted)
+            .foregroundStyle(active ? Theme.danger : Theme.muted)
             .frame(maxWidth: .infinity, minHeight: DS.ctaHeight)
             .padding(.horizontal, DS.s4)
             .background(
-                enabled ? (pressed ? Theme.danger.opacity(0.18) : Theme.dangerTint) : Theme.surfaceInset,
+                active ? (pressed ? Theme.danger.opacity(0.18) : Theme.dangerTint) : Theme.surfaceInset,
                 in: RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
             )
             .overlay {
                 RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
-                    .strokeBorder(enabled ? Theme.danger.opacity(pressed ? 0.45 : 0.30) : Theme.line, lineWidth: DS.hairline)
+                    .strokeBorder(active ? Theme.danger.opacity(pressed ? 0.45 : 0.30) : Theme.line, lineWidth: DS.hairline)
             }
             .modifier(TactilePressModifier(isPressed: pressed))
             .animation(reduceMotion ? nil : DS.fast, value: pressed)
@@ -764,7 +1016,7 @@ struct QuietAction: ButtonStyle {
             .padding(.horizontal, DS.s3)
             .frame(minHeight: DS.minTap)
             .background(
-                pressed ? Theme.hoverBg : Color.clear,
+                pressed ? Theme.pressBg : Color.clear,
                 in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -789,7 +1041,11 @@ struct RichInlineText: View {
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            return Text(attributed)
+            var clean = attributed
+            for run in attributed.runs where run.inlinePresentationIntent?.contains(.emphasized) == true {
+                clean[run.range].inlinePresentationIntent = run.inlinePresentationIntent?.subtracting(.emphasized)
+            }
+            return Text(clean)
         }
         return Text(text)
     }
@@ -803,22 +1059,84 @@ struct RichInlineText: View {
     }
 }
 
+/// Shared copy chip with 44pt hit area and `.task(id:)` timer reset on rapid taps.
+struct CopyChip: View {
+    let text: String
+    var title: String = "Copy"
+    var accessibilityLabel: String? = nil
+
+    @State private var copied = false
+    @State private var copyCount = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: copy) {
+            HStack(spacing: 4) {
+                if copied {
+                    Glyph("check", size: 12)
+                        .foregroundStyle(Theme.success)
+                }
+                Text(copied ? "Copied" : title)
+                    .font(Theme.micro)
+                    .foregroundStyle(copied ? Theme.success : Theme.muted)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
+                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
+            }
+            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "Copied to clipboard" : (accessibilityLabel ?? title))
+        .task(id: copyCount) {
+            guard copyCount > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            if reduceMotion {
+                copied = false
+            } else {
+                withAnimation(DS.fast) { copied = false }
+            }
+        }
+    }
+
+    private func copy() {
+        UIPasteboard.general.string = text
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        if reduceMotion {
+            copied = true
+        } else {
+            withAnimation(DS.springContent) { copied = true }
+        }
+        copyCount += 1
+    }
+}
+
 /// Monospaced code / command block with concentric radius, optional header, wrap mode, scroll cap, and copy action.
 struct CodeBlock: View {
     let text: String
     var label: String? = nil
     var copyable: Bool = false
+    var copyText: String? = nil
+    var copyTitle: String = "Copy"
+    var copyAccessibilityLabel: String? = nil
     var maxHeight: CGFloat? = nil
     var inset: Bool = false
     var wrap: Bool = false
 
-    @State private var copied = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var resolvedCopyText: String? {
+        if let copyText { return copyText }
+        return copyable ? text : nil
+    }
 
     var body: some View {
         let radius = inset ? DS.rControl : DS.rCard
         VStack(alignment: .leading, spacing: 0) {
-            if label != nil || copyable {
+            if label != nil || resolvedCopyText != nil {
                 HStack(spacing: DS.s2) {
                     if let label {
                         Text(label)
@@ -827,33 +1145,16 @@ struct CodeBlock: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: DS.s2)
-                    if copyable {
-                        Button(action: copy) {
-                            HStack(spacing: 4) {
-                                if copied {
-                                    Glyph("check", size: 12)
-                                        .foregroundStyle(Theme.success)
-                                }
-                                Text(copied ? "Copied" : "Copy")
-                                    .font(Theme.micro)
-                                    .foregroundStyle(copied ? Theme.success : Theme.muted)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                            }
-                            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copied ? "Copied to clipboard" : "Copy code")
+                    if let payload = resolvedCopyText {
+                        CopyChip(
+                            text: payload,
+                            title: copyTitle,
+                            accessibilityLabel: copyAccessibilityLabel ?? "Copy \(label ?? "code")"
+                        )
                     }
                 }
                 .padding(.horizontal, DS.s3)
-                .padding(.vertical, copyable ? 0 : DS.s2)
+                .padding(.vertical, resolvedCopyText != nil ? 0 : DS.s2)
                 InsetDivider(color: Theme.line)
             }
 
@@ -898,69 +1199,91 @@ struct CodeBlock: View {
             }
         }
     }
-
-    private func copy() {
-        UIPasteboard.general.string = text
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        if reduceMotion {
-            copied = true
-        } else {
-            withAnimation(DS.springContent) { copied = true }
-        }
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if reduceMotion {
-                copied = false
-            } else {
-                withAnimation(DS.fast) { copied = false }
-            }
-        }
-    }
 }
 
-/// Clean two-column metadata row for verification details, digests, and settings summaries.
+/// Clean metadata row for verification details, digests, and settings summaries.
 struct KeyValueRow: View {
+    enum Axis { case vertical, horizontal }
+
     let label: String
     let value: String
     var monospaced: Bool = false
     var valueColor: Color = Theme.ink
+    var axis: Axis = .vertical
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s0_5) {
-            Text(label)
-                .font(Theme.micro)
-                .foregroundStyle(Theme.muted)
-            Text(value)
-                .font(monospaced ? Theme.mono : Theme.secondary)
-                .foregroundStyle(valueColor)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+        Group {
+            switch axis {
+            case .vertical:
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    Text(label)
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                    Text(value)
+                        .font(monospaced ? Theme.mono : Theme.secondary)
+                        .foregroundStyle(valueColor)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            case .horizontal:
+                HStack(alignment: .firstTextBaseline, spacing: DS.s3) {
+                    Text(label)
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.muted)
+                    Spacer(minLength: DS.s2)
+                    Text(value)
+                        .font(monospaced ? Theme.mono : Theme.secondary.weight(.medium))
+                        .foregroundStyle(valueColor)
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 }
 
 // MARK: - Loading, Notice & Empty States
 
+/// Source-compatible with `InlineLoader(_:centered:)`.
 struct InlineLoader: View {
     let text: String
     var centered = false
+    var variant: EdithPixelLoader.Variant = .dots
+    var size: EdithPixelLoader.Size = .md
+    var tint: Color = Theme.accent
+    var font: Font = Theme.secondary
+    var pose: EdithPixelLoader.Pose = .live
 
-    init(_ text: String, centered: Bool = false) {
+    init(
+        _ text: String,
+        centered: Bool = false,
+        variant: EdithPixelLoader.Variant = .dots,
+        size: EdithPixelLoader.Size = .md,
+        tint: Color = Theme.accent,
+        font: Font = Theme.secondary,
+        pose: EdithPixelLoader.Pose = .live
+    ) {
         self.text = text
         self.centered = centered
+        self.variant = variant
+        self.size = size
+        self.tint = tint
+        self.font = font
+        self.pose = pose
     }
 
     var body: some View {
-        HStack(spacing: DS.s2 + 2) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(Theme.accent)
+        HStack(spacing: DS.s2) {
+            EdithPixelLoader(variant: variant, size: size, tint: tint, pose: pose)
             Text(text)
-                .font(Theme.secondary)
+                .font(font)
                 .foregroundStyle(Theme.muted)
         }
+        .frame(minHeight: 20)
         .frame(maxWidth: centered ? .infinity : nil, alignment: centered ? .center : .leading)
         .accessibilityElement(children: .combine)
     }
@@ -974,31 +1297,44 @@ struct Notice: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: DS.s3) {
-            Glyph(icon, size: DS.iconMD)
-                .foregroundStyle(tone.foreground)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: DS.s2) {
-                Text(text)
-                    .font(.callout)
-                    .foregroundStyle(Theme.ink)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let actionTitle, let action {
-                    Button(action: action) {
-                        Text(actionTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(tone == .danger ? Theme.danger : Theme.accent)
-                            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .leading)
-                            .contentShape(Rectangle())
+        Group {
+            if let actionTitle, let action {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: DS.s3) {
+                        Glyph(icon, size: DS.iconMD)
+                            .foregroundStyle(tone.foreground)
+                        Text(text)
+                            .font(Theme.secondary)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: DS.s2)
+                        noticeAction(title: actionTitle, alignment: .trailing, action: action)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, -DS.s2)
+                    HStack(alignment: .top, spacing: DS.s3) {
+                        Glyph(icon, size: DS.iconMD)
+                            .foregroundStyle(tone.foreground)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: DS.s1) {
+                            noticeText
+                            noticeAction(title: actionTitle, alignment: .leading, action: action)
+                                .padding(.vertical, -DS.s1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: DS.s3) {
+                    Glyph(icon, size: DS.iconMD)
+                        .foregroundStyle(tone.foreground)
+                        .padding(.top, 2)
+                    noticeText
+                    Spacer(minLength: 0)
                 }
             }
-            Spacer(minLength: 0)
         }
-        .padding(DS.s4)
+        .padding(.horizontal, DS.s4)
+        .padding(.vertical, DS.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tone.background, in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
         .overlay {
@@ -1006,9 +1342,29 @@ struct Notice: View {
                 .strokeBorder(tone.border, lineWidth: DS.hairline)
         }
     }
+
+    private var noticeText: some View {
+        Text(text)
+            .font(Theme.secondary)
+            .foregroundStyle(Theme.ink)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func noticeAction(title: String, alignment: Alignment, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(Theme.secondary.weight(.semibold))
+                .foregroundStyle(tone == .danger ? Theme.danger : Theme.accent)
+                .fixedSize()
+                .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: alignment)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
-/// Calm hairline empty state card with icon tile, clear heading, one-line copy, and optional action.
+/// Calm hairline empty state card with icon tile (or orbit loader), heading, copy, and optional action.
 struct EmptyStateCard: View {
     let glyph: String
     let title: String
@@ -1016,22 +1372,12 @@ struct EmptyStateCard: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
     var centered: Bool = false
+    var isLoading: Bool = false
 
     var body: some View {
         SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
             VStack(alignment: centered ? .center : .leading, spacing: DS.s3) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                        .fill(Theme.sunken)
-                        .frame(width: 40, height: 40)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                        }
-                    Glyph(glyph, size: DS.iconMD)
-                        .foregroundStyle(Theme.muted)
-                }
-                .accessibilityHidden(true)
+                IconTile(glyph, size: isLoading ? 44 : 40, tone: .neutral, isLoading: isLoading)
 
                 VStack(alignment: centered ? .center : .leading, spacing: DS.s1) {
                     Text(title)
@@ -1057,9 +1403,119 @@ struct EmptyStateCard: View {
     }
 }
 
+// MARK: - Segmented Control
+
+struct EdithSegmentedOption<Selection: Hashable>: Identifiable {
+    let value: Selection
+    let label: String
+    var id: Selection { value }
+}
+
+/// 44pt segmented control matching Edith's sunken-track + surface-thumb elevation grammar.
+struct EdithSegmented<Selection: Hashable>: View {
+    @Binding var selection: Selection
+    let options: [EdithSegmentedOption<Selection>]
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var thumbNamespace
+
+    var body: some View {
+        HStack(spacing: DS.s1) {
+            ForEach(options) { option in
+                let selected = option.value == selection
+                Button {
+                    guard selection != option.value else { return }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    if reduceMotion {
+                        selection = option.value
+                    } else {
+                        withAnimation(DS.springContent) {
+                            selection = option.value
+                        }
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(Theme.secondary.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Theme.ink : Theme.muted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .padding(.horizontal, DS.s2)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap - 6)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: DS.rControl - 2, style: .continuous)
+                                    .fill(Theme.surface)
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: DS.rControl - 2, style: .continuous)
+                                            .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                                    }
+                                    .matchedGeometryEffect(id: "edith-segmented-thumb", in: thumbNamespace)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(3)
+        .frame(minHeight: DS.minTap)
+        .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                .strokeBorder(Theme.line, lineWidth: DS.hairline)
+        }
+    }
+}
+
 // MARK: - Inputs
 
-/// Recessed text input (`Theme.surfaceField`, `DS.rControl`, `Theme.inputBorder`
+private struct RecessedFieldModifier: ViewModifier {
+    let focused: Bool
+    let invalid: Bool
+    let leadingPadding: CGFloat
+    let trailingPadding: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.leading, leadingPadding)
+            .padding(.trailing, trailingPadding)
+            .frame(minHeight: DS.minTap + 4)
+            .background(
+                focused ? Theme.surface : Theme.surfaceField,
+                in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                    .strokeBorder(
+                        invalid ? Theme.danger : (focused ? Theme.accent : Theme.inputBorder),
+                        lineWidth: focused || invalid ? DS.focusWidth : DS.hairline
+                    )
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : DS.fast, value: focused)
+    }
+}
+
+extension View {
+    func recessedField(
+        focused: Bool,
+        invalid: Bool = false,
+        leadingPadding: CGFloat = DS.s3,
+        trailingPadding: CGFloat = DS.s3
+    ) -> some View {
+        modifier(RecessedFieldModifier(
+            focused: focused,
+            invalid: invalid,
+            leadingPadding: leadingPadding,
+            trailingPadding: trailingPadding
+        ))
+    }
+}
+
+/// Recessed multi-line text input (`Theme.surfaceField`, `DS.rControl`, `Theme.inputBorder`
 /// at rest, `Theme.accent` + `DS.focusWidth` when focused). `monospaced` is for
 /// paths, commands and other literal input.
 struct RecessedTextInput: View {
@@ -1090,6 +1546,115 @@ struct RecessedTextInput: View {
                     )
                     .allowsHitTesting(false)
             }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                focused.wrappedValue = true
+            }
             .animation(reduceMotion ? nil : DS.fast, value: focused.wrappedValue)
+    }
+}
+
+/// Shared 4-digit verification code input with large cells and optional blinking caret.
+struct FourDigitCodeField: View {
+    @Binding var code: String
+    @FocusState.Binding var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cursorVisible = true
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: DS.s3) {
+                ForEach(0..<4, id: \.self) { index in
+                    let digit = digitAt(index)
+                    let isActive = isFocused && (index == code.count || (index == 3 && code.count == 4))
+                    let hasDigit = digit != nil
+
+                    Text(digit ?? " ")
+                        .font(Theme.codeDisplay.monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                        .opacity(hasDigit ? 1 : 0)
+                        .transition(reduceMotion ? .identity : .scale(scale: 0.85).combined(with: .opacity))
+                        .padding(.vertical, DS.s2)
+                        .frame(maxWidth: .infinity, minHeight: 64)
+                        .background(
+                            isActive ? Theme.surface : Theme.surfaceField,
+                            in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                .strokeBorder(
+                                    isActive
+                                        ? Theme.accent
+                                        : (hasDigit ? Theme.hairlineStrong : Theme.inputBorder),
+                                    lineWidth: isActive ? DS.focusWidth : DS.hairline
+                                )
+                        }
+                        .overlay {
+                            if !hasDigit && isActive {
+                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                    .fill(Theme.accent)
+                                    .frame(width: 18, height: 2.5)
+                                    .offset(y: 12)
+                                    .opacity(reduceMotion ? 1 : (cursorVisible ? 1 : 0.25))
+                            }
+                        }
+                        .animation(reduceMotion ? nil : DS.fast, value: isActive)
+                        .animation(reduceMotion ? nil : DS.springPress, value: digit)
+                }
+            }
+            TextField("", text: $code)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .focused($isFocused)
+                .tint(.clear)
+                .foregroundStyle(.clear)
+                .frame(maxWidth: .infinity, minHeight: 64)
+                .contentShape(Rectangle())
+                .accessibilityLabel("4-digit verification code")
+                .accessibilityValue(code.isEmpty ? "Empty" : code)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isFocused = true
+        }
+        .onAppear { updateCursorBlink() }
+        .onChange(of: isFocused) { updateCursorBlink() }
+        .onChange(of: reduceMotion) { updateCursorBlink() }
+    }
+
+    private func digitAt(_ index: Int) -> String? {
+        guard index < code.count else { return nil }
+        let charIndex = code.index(code.startIndex, offsetBy: index)
+        return String(code[charIndex])
+    }
+
+    private func updateCursorBlink() {
+        if isFocused && !reduceMotion {
+            cursorVisible = true
+            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                cursorVisible = false
+            }
+        } else {
+            cursorVisible = true
+        }
+    }
+}
+
+// MARK: - LiveSession Presentation Helpers
+
+extension LiveSession {
+    var statusTone: StatusTone {
+        if !gates.filter({ !$0.submitted && $0.expiresAt > .now }).isEmpty ||
+            statusText.localizedCaseInsensitiveContains("wait") ||
+            statusText.localizedCaseInsensitiveContains("needs") {
+            return .warning
+        }
+        if status == "Error" || statusText.localizedCaseInsensitiveContains("error") {
+            return .danger
+        }
+        if statusText == "Running" {
+            return .accent
+        }
+        return .neutral
     }
 }

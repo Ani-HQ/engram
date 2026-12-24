@@ -242,7 +242,7 @@ final class GatewayClientTests: XCTestCase {
     }
 }
 
-private enum InboxFixture {
+enum InboxFixture {
     static let id = "ear_" + String(repeating: "b", count: 32)
     static let digest = String(repeating: "a", count: 64)
     static var question: [String: Any] {
@@ -262,7 +262,7 @@ private enum InboxFixture {
 }
 
 /// Entirely local. Return an error for any unrecognized path or authorization.
-private final class GatewayFixture: URLProtocol {
+final class GatewayFixture: URLProtocol {
     static var exchangeAttempts = 0
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -350,6 +350,14 @@ private final class GatewayFixture: URLProtocol {
             json = ["configured": true, "device": ["id": "ead_" + String(repeating: "1", count: 32), "environment": "sandbox"]]
         case ("POST", "/api/attention/push/test"):
             json = ["sent": 1, "removed": 0, "failed": 0]
+        case ("GET", "/api/remote/devices"):
+            json = ["devices": [
+                ["id": device, "label": "Ani’s iPhone", "kind": "ios", "displayProfile": "RichMobile",
+                 "sigAlg": "EcdsaP256", "hostId": "Mac Studio", "capsMask": 31],
+                ["id": String(repeating: "f", count: 32), "label": "Old iPad", "kind": "ios",
+                 "displayProfile": "RichMobile", "sigAlg": "EcdsaP256", "hostId": "MacBook Pro",
+                 "capsMask": 7, "revokedAt": "2026-12-20T12:00:00Z"]
+            ]]
         case ("DELETE", "/api/remote/devices/\(device)"):
             json = ["ok": true, "relayRevoked": true, "hostRevocationPending": true, "revocationScope": "account_and_relay"]
         default:

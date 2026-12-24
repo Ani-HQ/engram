@@ -31,6 +31,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var hosts: [HostBinding] = []
     @Published private(set) var activeHost: HostBinding?
     @Published private(set) var requests: [AttentionRequest] = []
+    @Published private(set) var hasLoadedRequests = false
     @Published private(set) var refreshing = false
     @Published private(set) var resolving: String?
     @Published private(set) var refreshError: String?
@@ -84,6 +85,7 @@ final class AppModel: ObservableObject {
         path = []
         approval = nil
         requests = []
+        hasLoadedRequests = false
         refreshing = false
         resolving = nil
         refreshError = nil
@@ -236,6 +238,7 @@ final class AppModel: ObservableObject {
             let next = try await gateway.attention()
             guard original == scope, !Task.isCancelled else { return }
             requests = next
+            hasLoadedRequests = true
             refreshError = nil
             uncertain.removeAll()
             syncNotifications()
@@ -406,4 +409,31 @@ final class AppModel: ObservableObject {
         default: break
         }
     }
+
+    #if DEBUG
+    func installForTesting(
+        gateway: GatewayClient? = nil,
+        hosts: [HostBinding] = [],
+        activeHost: HostBinding? = nil,
+        requests: [AttentionRequest] = [],
+        refreshError: String? = nil,
+        hasLoadedRequests: Bool = true
+    ) {
+        scope = UUID()
+        relay.disconnect()
+        spawner.forceReset()
+        path = []
+        approval = nil
+        problem = nil
+        self.gateway = gateway
+        self.hosts = hosts
+        self.activeHost = activeHost
+        self.requests = requests
+        self.refreshError = refreshError
+        self.hasLoadedRequests = hasLoadedRequests
+        self.refreshing = false
+        self.resolving = nil
+        self.uncertain.removeAll()
+    }
+    #endif
 }

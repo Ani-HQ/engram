@@ -91,6 +91,7 @@ struct SpawnSessionForm: View {
 
     @FocusState private var pathFocused: Bool
     @FocusState private var promptFocused: Bool
+    @State private var showAllRepos = false
 
     static func resolve(_ choice: SpawnDirectoryChoice?, customPath: String,
                         catalog: HostCatalog) -> (path: String, repoID: String?)? {
@@ -120,6 +121,18 @@ struct SpawnSessionForm: View {
         return Self.resolve(directory, customPath: customPath, catalog: catalog) != nil
     }
 
+    private var loadingCTATitle: String {
+        if case .waitingForSession = phase { return "Opening session…" }
+        return "Starting session…"
+    }
+
+    private var hasBottomStatus: Bool {
+        switch phase {
+        case .failed, .timedOut: true
+        default: false
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s6) {
@@ -130,18 +143,24 @@ struct SpawnSessionForm: View {
                     agents(catalog)
                     directories(catalog)
                     firstInstruction
-                    status
                 } else if catalogTimedOut {
                     EmptyStateCard(
                         glyph: "circle-alert",
                         title: "No agent list from your Mac",
-                        message: "Your Mac didn’t send its installed agents. Update Edith on your Mac, then refresh.",
+                        message: "Update Edith on your Mac, then refresh.",
                         actionTitle: "Refresh",
                         action: onRefresh
                     )
                 } else {
-                    InlineLoader("Checking installed agents…")
-                        .padding(.top, DS.s2)
+                    VStack(spacing: DS.s3) {
+                        EdithPixelLoader(variant: .orbit, size: .lg, tint: Theme.accent)
+                        Text("Checking installed agents…")
+                            .font(Theme.secondary)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, DS.s10)
+                    .accessibilityElement(children: .combine)
                 }
             }
             .disabled(busy)
@@ -156,19 +175,21 @@ struct SpawnSessionForm: View {
             if catalog != nil {
                 VStack(spacing: 0) {
                     InsetDivider(color: Theme.line)
-                    Button(action: onStart) {
-                        HStack(spacing: DS.s2) {
-                            if busy {
-                                ProgressView().controlSize(.small).tint(Theme.muted)
-                                Text("Starting session…")
-                            } else {
-                                Glyph("plus", size: DS.iconMD)
-                                Text("Start session")
-                            }
+                    VStack(spacing: DS.s3) {
+                        if hasBottomStatus {
+                            status
                         }
+                        Button(action: onStart) {
+                            LoadingLabel(
+                                title: "Start session",
+                                loadingTitle: loadingCTATitle,
+                                glyph: "plus",
+                                isLoading: busy
+                            )
+                        }
+                        .buttonStyle(PrimaryAction(isLoading: busy))
+                        .disabled(!canStart)
                     }
-                    .buttonStyle(PrimaryAction())
-                    .disabled(!canStart)
                     .padding(.horizontal, DS.s5)
                     .padding(.vertical, DS.s3)
                     .edithContentWidth()
@@ -199,7 +220,7 @@ struct SpawnSessionForm: View {
                 EmptyStateCard(
                     glyph: "terminal",
                     title: "No supported agents found",
-                    message: "Install Claude Code, Codex, Gemini CLI, Antigravity, opencode or aider on your Mac, then refresh.",
+                    message: "Install a supported agent on your Mac, then refresh.",
                     actionTitle: "Refresh",
                     action: onRefresh
                 )
@@ -216,7 +237,7 @@ struct SpawnSessionForm: View {
                                     .font(Theme.rowTitle)
                                     .foregroundStyle(Theme.ink)
                                 if agent.wrapped {
-                                    Text("Auto-wrapped on your Mac")
+                                    Text("Auto-wrapped")
                                         .font(Theme.meta)
                                         .foregroundStyle(Theme.muted)
                                 }
@@ -230,10 +251,11 @@ struct SpawnSessionForm: View {
 
     @ViewBuilder
     private func directories(_ catalog: HostCatalog) -> some View {
+        let visibleRepos = showAllRepos ? catalog.repos : Array(catalog.repos.prefix(5))
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("Directory", uppercase: true)
             GroupedListCard {
-                ForEach(Array(catalog.repos.enumerated()), id: \.element.id) { index, repo in
+                ForEach(Array(visibleRepos.enumerated()), id: \.element.id) { index, repo in
                     if index > 0 { InsetDivider(inset: DS.s4) }
                     selectableRow(selected: directory == .repo(repo.id), label: repo.name) {
                         directory = .repo(repo.id)
@@ -250,6 +272,23 @@ struct SpawnSessionForm: View {
                                 .truncationMode(.head)
                         }
                     }
+                }
+                if !showAllRepos && catalog.repos.count > 5 {
+                    InsetDivider(inset: DS.s4)
+                    Button { showAllRepos = true } label: {
+                        HStack(spacing: DS.s2) {
+                            Text("Show all \(catalog.repos.count)")
+                                .font(Theme.secondary.weight(.semibold))
+                                .foregroundStyle(Theme.accent)
+                            Spacer(minLength: DS.s2)
+                            Glyph("chevron-down", size: DS.iconSM)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .padding(.horizontal, DS.s4)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 }
                 if !catalog.repos.isEmpty { InsetDivider(inset: DS.s4) }
                 selectableRow(selected: directory == .custom, label: "Custom path") {
@@ -277,18 +316,20 @@ struct SpawnSessionForm: View {
             if case .failure(let issue) = validation, issue != .empty { return issue }
             return nil
         }()
-        return VStack(alignment: .leading, spacing: DS.s1) {
-            RecessedTextInput(
-                placeholder: catalog.inferredHome.map { "\($0)/repos/project" } ?? "/Users/you/repos/project",
-                text: $customPath, focused: $pathFocused, lineLimit: 1...3, monospaced: true,
-                invalid: issue != nil
-            )
-            .accessibilityLabel("Custom path")
-            Text(issue?.message ?? "Git repository path under your home folder")
-                .font(Theme.meta)
-                .foregroundStyle(issue == nil ? Theme.muted : Theme.danger)
-                .padding(.horizontal, DS.s1)
-                .fixedSize(horizontal: false, vertical: true)
+        return SurfaceCard(padding: DS.s3) {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                RecessedTextInput(
+                    placeholder: catalog.inferredHome.map { "\($0)/repos/project" } ?? "/Users/you/repos/project",
+                    text: $customPath, focused: $pathFocused, lineLimit: 1...3, monospaced: true,
+                    invalid: issue != nil
+                )
+                .accessibilityLabel("Custom path")
+                Text(issue?.message ?? "A Git repository in your home folder")
+                    .font(Theme.meta)
+                    .foregroundStyle(issue == nil ? Theme.muted : Theme.danger)
+                    .padding(.horizontal, DS.s1)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -297,17 +338,21 @@ struct SpawnSessionForm: View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("First instruction", uppercase: true)
             if canTypePrompt {
-                RecessedTextInput(placeholder: "Optional first instruction…", text: $prompt, focused: $promptFocused)
-                Text("Typed into the terminal once the session starts.")
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, DS.s1)
+                SurfaceCard(padding: DS.s3) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        RecessedTextInput(placeholder: "Optional first instruction…", text: $prompt, focused: $promptFocused)
+                        Text("Typed once the session starts.")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, DS.s1)
+                    }
+                }
             } else {
                 HStack(alignment: .top, spacing: DS.s2) {
                     Glyph("lock", size: DS.iconSM)
                         .foregroundStyle(Theme.muted)
                         .padding(.top, 2)
-                    Text("Enable Terminal keyboard for this iPhone on your Mac to send a first instruction automatically.")
+                    Text("Enable Terminal keyboard on your Mac to use this.")
                         .font(Theme.meta)
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -324,11 +369,9 @@ struct SpawnSessionForm: View {
             Notice(text: failure.message, icon: "circle-alert", tone: .danger, actionTitle: "Dismiss", action: onReset)
         case .timedOut:
             Notice(
-                text: "Your Mac hasn’t confirmed the new session yet. Check the Sessions list before starting another.",
+                text: "Not confirmed yet. Check Sessions before starting another.",
                 icon: "triangle-alert", tone: .warning, actionTitle: "Check status", action: onCheckStatus
             )
-        case .waitingForSession:
-            InlineLoader("Opening the new session…")
         default:
             EmptyView()
         }
@@ -343,10 +386,10 @@ struct SpawnSessionForm: View {
             HStack(spacing: DS.s3) {
                 content()
                 Spacer(minLength: DS.s2)
-                if selected {
-                    Glyph("check", size: DS.iconMD)
-                        .foregroundStyle(Theme.accent)
-                }
+                Glyph("check", size: DS.iconMD)
+                    .foregroundStyle(Theme.accent)
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: DS.iconMD, alignment: .center)
             }
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)
