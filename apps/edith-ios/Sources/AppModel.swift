@@ -48,7 +48,7 @@ final class AppModel: ObservableObject {
     var liveGates: [LiveGateItem] {
         relay.sessions.flatMap { session in
             session.gates
-                .filter { !$0.submitted && $0.expiresAt > .now }
+                .filter { relay.permits(.decide($0, .approve), in: session) }
                 .map { LiveGateItem(session: session, gate: $0) }
         }
     }
@@ -90,6 +90,7 @@ final class AppModel: ObservableObject {
         uncertain.removeAll()
         lastRegisteredAPNsKey = nil
         notifications.setPushRegistered(false)
+        spawner.forceReset()
         relay.disconnect()
         gateway = client
         activeHost = nil
@@ -148,6 +149,7 @@ final class AppModel: ObservableObject {
 
     func select(_ binding: HostBinding) {
         guard let gateway, let current = hosts.first(where: { $0.matchesPinnedIdentity(binding) }) else { return }
+        spawner.forceReset()
         path = []
         approval = nil
         activeHost = current
@@ -215,6 +217,7 @@ final class AppModel: ObservableObject {
         let result = try await gateway.revoke(deviceID: deviceID)
         guard self.gateway === gateway else { throw CancellationError() }
         if activeHost?.id == deviceID {
+            spawner.forceReset()
             relay.disconnect()
             activeHost = nil
             path = []

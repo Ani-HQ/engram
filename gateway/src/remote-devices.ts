@@ -538,8 +538,15 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
           capsMask < 1 || capsMask > 31 || (capsMask & 1) !== 1) {
         throw new RemoteError("Invalid capsMask", 400);
       }
+      const [existing] = await db`SELECT id, display_profile FROM remote_paired_devices
+        WHERE org_id = ${actor.orgId} AND id = ${id} AND revoked_at IS NULL AND host_bound_email = ${email}`;
+      if (!existing) return reply({ error: "Device not found" }, 404);
+      if (existing.display_profile === "Epaper296x128" && (capsMask & ~0x07) !== 0) {
+        throw new RemoteError("Invalid capsMask", 400);
+      }
       const [row] = await db`UPDATE remote_paired_devices SET caps_mask = ${capsMask}
         WHERE org_id = ${actor.orgId} AND id = ${id} AND revoked_at IS NULL AND host_bound_email = ${email}
+          AND (display_profile != 'Epaper296x128' OR ${capsMask} <= 7)
         RETURNING id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at`;
       if (!row) return reply({ error: "Device not found" }, 404);
       return reply({ ok: true, device: displayDevice(row) });

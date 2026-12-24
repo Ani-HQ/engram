@@ -171,4 +171,46 @@ final class CapabilityTests: XCTestCase {
         XCTAssertTrue(relay.permits(.requestScrollback(beforeSeq: 10, limit: 100), in: session))
         XCTAssertFalse(relay.permits(.requestScrollback(beforeSeq: 10, limit: 201), in: session))
     }
+
+    func testRevokingSpawnClearsCatalogAndRevokingDecideClearsGates() throws {
+        let relay = EdithRelaySession()
+        var session = LiveSession(id: "rpc1", epoch: 1)
+        _ = try session.apply(SessionEnvelope(id: "rpc1", epoch: 1, sequence: 1,
+                                              body: ["Event": ["Status": ["tier": "NativeRpc", "status": "WaitingPermission"]]]))
+        let futureMs = String(Int64((Date.now.timeIntervalSince1970 + 300) * 1000))
+        _ = try session.apply(SessionEnvelope(id: "rpc1", epoch: 1, sequence: 2,
+                                              body: ["Event": ["DecisionGate": [
+                                                  "boot_epoch": "1",
+                                                  "gate_id": String(repeating: "ab", count: 16),
+                                                  "operation_digest": [UInt8](repeating: 1, count: 32),
+                                                  "expires_at_ms": futureMs,
+                                                  "kind": "Exec",
+                                                  "summary": "run tests",
+                                                  "taint": ""
+                                              ]]]))
+        XCTAssertEqual(session.gates.count, 1)
+
+        let original = Self.binding(caps: 31)
+        relay.installForTesting(binding: original, sessions: [session])
+        let fullCatalog = SessionEnvelope(id: HostEvents.sessionID, epoch: 1, sequence: 1, body: ["Event": ["Output": [
+            "Text": "\u{1e}edith-host-catalog:{\"v\":1,\"host\":\"Mac\",\"caps\":31,\"agents\":[{\"id\":\"claude\",\"label\":\"Claude\",\"installed\":true,\"wrapped\":false}],\"repos\":[]}"
+        ]]])
+        relay.ingestHostForTesting(fullCatalog)
+        XCTAssertNotNil(relay.hostCatalog)
+        XCTAssertTrue(relay.canSpawn)
+
+        // Stripped catalog with caps=7 clears hostCatalog even with zero PTYs.
+        let strippedCatalog = SessionEnvelope(id: HostEvents.sessionID, epoch: 1, sequence: 2, body: ["Event": ["Output": [
+            "Text": "\u{1e}edith-host-catalog:{\"v\":1,\"host\":\"Mac\",\"caps\":7,\"agents\":[],\"repos\":[]}"
+        ]]])
+        relay.ingestHostForTesting(strippedCatalog)
+        XCTAssertEqual(relay.caps.rawValue, 7)
+        XCTAssertFalse(relay.canSpawn)
+        XCTAssertNil(relay.hostCatalog)
+
+        // Revoking DECIDE (caps=1) clears stale pending gates immediately.
+        relay.refreshCaps(original.withCaps(1))
+        XCTAssertEqual(relay.caps.rawValue, 1)
+        XCTAssertTrue(try XCTUnwrap(relay.sessions.first).gates.isEmpty)
+    }
 }

@@ -114,10 +114,9 @@ enum TerminalExtDecoder {
             return (index, try runs(row["runs"]))
         }
         var scrolled: [TerminalStyledLine] = []
-        let rawScrolled = object["scrolled"]
-        if rawScrolled != nil, !(rawScrolled is NSNull) {
-            guard part == 0 else { throw TerminalExtError.invalid }
+        if let rawScrolled = object["scrolled"], !(rawScrolled is NSNull) {
             scrolled = try lines(rawScrolled)
+            guard part == 0 || scrolled.isEmpty else { throw TerminalExtError.invalid }
         }
         return TerminalStylePart(rev: rev, part: part, total: total, rows: decodedRows, scrolled: scrolled)
     }
@@ -218,8 +217,11 @@ enum TerminalSanitizer {
     static func isUnsafe(_ scalar: Unicode.Scalar) -> Bool {
         let value = scalar.value
         return value < 0x20 || value == 0x7f || (0x80...0x9f).contains(value)
-            || (0x202a...0x202e).contains(value) || (0x2066...0x2069).contains(value)
-            || value == 0x061c || value == 0x200e || value == 0x200f
+            || (0x200b...0x200f).contains(value)
+            || (0x2028...0x202e).contains(value)
+            || (0x2066...0x2069).contains(value)
+            || value == 0x061c || value == 0xfeff
+            || (0xe0000...0xe007f).contains(value)
     }
 
     static func clean(_ text: String) -> String {

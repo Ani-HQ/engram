@@ -16,9 +16,8 @@ use crate::grid::{
 };
 use crate::pty::{InterruptMethod, PtyConfig, RawPty, ReadOutcome};
 use crate::socket::{
-    ControlMessage, MAX_CONTROL_FRAME_BYTES, MAX_RAW_OUTPUT_BYTES, SIZE_LOCKED,
-    bind_secure_listener, current_euid, read_frame, set_cloexec, socket_path, verify_peer_uid,
-    write_frame,
+    ControlMessage, FrameReader, MAX_CONTROL_FRAME_BYTES, MAX_RAW_OUTPUT_BYTES, SIZE_LOCKED,
+    bind_secure_listener, current_euid, set_cloexec, socket_path, verify_peer_uid, write_frame,
 };
 use crate::{PtyError, Result};
 
@@ -799,13 +798,14 @@ fn handle_client(shared: Arc<Shared>, stream: UnixStream) {
 
     let mut sub_id: Option<u64> = None;
     let mut raw_id: Option<u64> = None;
+    let mut frame_reader = FrameReader::new();
     let client_label = format!("sock-client-{}", NEXT_CLIENT_LABEL.fetch_add(1, Ordering::Relaxed));
 
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let msg = match read_frame(&mut reader) {
+        let msg = match frame_reader.read_frame(&mut reader) {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(PtyError::Io(err))
@@ -990,6 +990,7 @@ static NEXT_CLIENT_LABEL: AtomicU64 = AtomicU64::new(1);
 /// Local client attached to a running [`PtySession`] over its Unix domain socket.
 pub struct PtyAttachClient {
     stream: UnixStream,
+    reader: FrameReader,
 }
 
 impl PtyAttachClient {
@@ -1024,7 +1025,10 @@ impl PtyAttachClient {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         write_frame(&mut stream, hello)?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            reader: FrameReader::new(),
+        })
     }
 
     /// Clone the underlying socket (e.g. one handle for reading, one for writing).
@@ -1032,6 +1036,7 @@ impl PtyAttachClient {
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             stream: self.stream.try_clone()?,
+            reader: FrameReader::new(),
         })
     }
 
@@ -1076,7 +1081,7 @@ impl PtyAttachClient {
     }
 
     pub fn read_message(&mut self) -> Result<Option<ControlMessage>> {
-        read_frame(&mut self.stream)
+        self.reader.read_frame(&mut self.stream)
     }
 
     /// Detach cleanly without killing or stopping the remote PTY session.

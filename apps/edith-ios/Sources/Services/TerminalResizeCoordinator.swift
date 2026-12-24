@@ -95,17 +95,20 @@ final class TerminalResizeCoordinator: ObservableObject {
         pending = Task { [weak self, debounce] in
             try? await Task.sleep(for: debounce)
             guard !Task.isCancelled, let self else { return }
-            self.lastSent = (key, grid)
             self.sizeLocked = false
-            self.sentGrids.append(grid)
-            if await self.send(grid) { self.armConfirmation(for: grid) }
+            if await self.send(grid) {
+                self.lastSent = (key, grid)
+                self.sentGrids.append(grid)
+                self.armConfirmation(for: grid)
+            }
         }
     }
 
     /// Call whenever an authoritative frame reports the host grid.
     func hostReported(cols: Int, rows: Int) {
-        hostGrid = Grid(cols: cols, rows: rows)
-        if let lastSent, lastSent.grid.cols == cols {
+        let reported = Grid(cols: cols, rows: rows)
+        hostGrid = reported
+        if let lastSent, lastSent.grid == reported {
             confirm?.cancel()
             confirm = nil
             sizeLocked = false
@@ -124,7 +127,7 @@ final class TerminalResizeCoordinator: ObservableObject {
         confirm = Task { [weak self, confirmWindow] in
             try? await Task.sleep(for: confirmWindow)
             guard !Task.isCancelled, let self else { return }
-            if self.hostGrid?.cols != grid.cols { self.sizeLocked = true }
+            if self.hostGrid != grid { self.sizeLocked = true }
         }
     }
 }

@@ -7,6 +7,7 @@ struct SteerBar: View {
     /// Prefills an empty draft once (e.g. a first instruction that could not be
     /// typed automatically). Never sent without the user tapping Send.
     var initialDraft: String? = nil
+    var onConsumeInitialDraft: (() -> Void)? = nil
     let onSend: (String) async -> Bool
 
     @Environment(\.scenePhase) private var scenePhase
@@ -118,10 +119,15 @@ struct SteerBar: View {
         }
         .onChange(of: enabled) { if !enabled { cancel() } }
         .onChange(of: scenePhase) { if scenePhase != .active { cancel() } }
-        .onAppear {
-            if draft.isEmpty, let initialDraft, !initialDraft.isEmpty { draft = initialDraft }
-        }
+        .onAppear(perform: adoptInitialDraft)
+        .onChange(of: initialDraft) { adoptInitialDraft() }
         .onDisappear(perform: cancel)
+    }
+
+    private func adoptInitialDraft() {
+        guard draft.isEmpty, let initialDraft, !initialDraft.isEmpty else { return }
+        draft = initialDraft
+        onConsumeInitialDraft?()
     }
 
     @ViewBuilder

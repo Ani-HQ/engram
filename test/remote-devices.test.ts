@@ -444,6 +444,29 @@ describe("PATCH /api/remote/devices/:id", () => {
     expect((await f.call("devices")).data.devices).toEqual([device]);
   });
 
+  test("enforces the Epaper296x128 capability ceiling (no PTY_WRITE or SPAWN)", async () => {
+    using f = fixture();
+    const { pairingCode } = (await f.call("pairing/offer", host)).data;
+    const { data, status } = await f.call("pairing/complete", {
+      ...controller,
+      displayProfile: "Epaper296x128",
+      pairingCode,
+    });
+    expect(status).toBe(201);
+    const epaper = data.device;
+    expect(epaper.displayProfile).toBe("Epaper296x128");
+    for (const badMask of [9, 15, 17, 23, 31]) {
+      const response = await f.patch(epaper.id, { capsMask: badMask }, daemon);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Invalid capsMask" });
+    }
+    for (const okMask of [1, 3, 5, 7]) {
+      const response = await f.patch(epaper.id, { capsMask: okMask }, daemon);
+      expect(response.status).toBe(200);
+      expect((await response.json()).device.capsMask).toBe(okMask);
+    }
+  });
+
   test("requires authentication, console CSRF protection, workspace pinning and a scoped writer", async () => {
     using f = fixture();
     const device = await pair(f);

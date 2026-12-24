@@ -146,6 +146,48 @@ fn euid() -> u32 {
     edith_pty::current_euid()
 }
 
+/// Returns true only when `dir` is an absolute directory owned by `uid` or root,
+/// not group/world-writable, and every strict ancestor up to `/` is owned by
+/// `uid` or root and either non-group/world-writable or sticky (e.g. `/tmp`).
+pub fn trusted_bin_dir(dir: &Path, uid: u32) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    let Ok(sym) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if sym.uid() != uid && sym.uid() != 0 {
+        return false;
+    }
+    if sym.is_dir() && sym.mode() & 0o022 != 0 {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
+        return false;
+    }
+    let mut cur = canon.parent();
+    while let Some(ancestor) = cur {
+        let Ok(ameta) = fs::metadata(ancestor) else {
+            return false;
+        };
+        if !ameta.is_dir() || (ameta.uid() != uid && ameta.uid() != 0) {
+            return false;
+        }
+        let amode = ameta.mode();
+        if amode & 0o022 != 0 && amode & 0o1000 == 0 {
+            return false;
+        }
+        cur = ancestor.parent();
+    }
+    true
+}
+
 /// Wraps the catalog's binary search but refuses anything a local attacker
 /// or a shim could have planted: it must be a canonical, regular, executable
 /// file owned by the user or root, in a directory nobody else can write.
@@ -156,10 +198,19 @@ pub fn find_trusted_agent_binary_in(bin: &str, home: &Path, dirs: &[PathBuf]) ->
     let shim_dir = canonical_or_self(&edith_bin_dir(home));
     let uid = euid();
     for dir in dirs {
-        if !dir.is_absolute() || canonical_or_self(dir) == shim_dir {
+        if !trusted_bin_dir(dir, uid) || canonical_or_self(dir) == shim_dir {
             continue;
         }
         let candidate = dir.join(bin);
+        let Ok(cand_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if cand_meta.uid() != uid && cand_meta.uid() != 0 {
+            continue;
+        }
+        if !cand_meta.file_type().is_symlink() && cand_meta.mode() & 0o022 != 0 {
+            continue;
+        }
         let Ok(canonical) = fs::canonicalize(&candidate) else {
             continue;
         };
@@ -179,8 +230,7 @@ pub fn find_trusted_agent_binary_in(bin: &str, home: &Path, dirs: &[PathBuf]) ->
         }
         let parent_ok = canonical
             .parent()
-            .and_then(|p| fs::metadata(p).ok())
-            .is_some_and(|m| m.mode() & 0o022 == 0 && (m.uid() == uid || m.uid() == 0));
+            .is_some_and(|p| trusted_bin_dir(p, uid));
         if !parent_ok || is_shim_file(&canonical) {
             continue;
         }
@@ -194,12 +244,13 @@ pub fn find_trusted_agent_binary(bin: &str, home: &Path) -> Option<PathBuf> {
 }
 
 pub fn is_shim_file(path: &Path) -> bool {
+    // Fail closed: an unreadable candidate is never trusted as a real agent.
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
     else {
-        return false;
+        return true;
     };
     let mut head = Vec::with_capacity(128);
     if file.take(128).read_to_end(&mut head).is_err() {
@@ -322,9 +373,10 @@ pub fn plan_remote_spawn(op: &OperationSpec, ctx: &SpawnContext<'_>) -> Result<S
 }
 
 /// PATH for a remotely spawned agent: the vetted binary's directory first,
-/// then the usual search directories, never `~/.edith/bin`.
+/// then trusted search directories, never `~/.edith/bin` or writable dirs.
 pub fn sanitized_path(home: &Path, binary: &Path) -> String {
     let shim_dir = canonical_or_self(&edith_bin_dir(home));
+    let uid = euid();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(parent) = binary.parent() {
         dirs.push(parent.to_path_buf());
@@ -337,6 +389,7 @@ pub fn sanitized_path(home: &Path, binary: &Path) -> String {
         if !dir.is_absolute()
             || text.contains(':')
             || canonical_or_self(&dir) == shim_dir
+            || !trusted_bin_dir(&dir, uid)
             || out.iter().any(|d| d == text)
         {
             continue;
@@ -949,5 +1002,42 @@ mod tests {
         assert_eq!(line["action"], "spawn");
         assert_eq!(line["agent"], "claude");
         assert!(line.get("cwd").is_none() && line.get("argv").is_none());
+    }
+
+    #[test]
+    fn trusted_binary_rejects_writable_dir_symlinks_and_unreadable_candidates() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let sb = Sandbox::new();
+        let writable_dir = sb.home.join("shared-bin");
+        fs::create_dir_all(&writable_dir).unwrap();
+        fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        // Even a symlink to a trusted root binary (/bin/sh) inside a writable
+        // directory must be rejected before canonicalize.
+        symlink("/bin/sh", writable_dir.join("claude")).unwrap();
+        assert!(!trusted_bin_dir(&writable_dir, euid()));
+        assert_eq!(
+            find_trusted_agent_binary_in("claude", &sb.home, std::slice::from_ref(&writable_dir)),
+            None
+        );
+
+        // Non-sticky writable ancestor must also reject a private child bin dir.
+        let nested_bin = writable_dir.join("private-bin");
+        fs::create_dir_all(&nested_bin).unwrap();
+        fs::set_permissions(&nested_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!trusted_bin_dir(&nested_bin, euid()));
+
+        // sanitized_path filters out writable directories.
+        let safe_bin = sb.home.join("safe-bin");
+        fs::create_dir_all(&safe_bin).unwrap();
+        fs::set_permissions(&safe_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin_file = safe_bin.join("claude");
+        fs::write(&bin_file, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o700)).unwrap();
+        let sp = sanitized_path(&sb.home, &bin_file);
+        assert!(sp.split(':').any(|p| p == safe_bin.to_str().unwrap()));
+        assert!(!sp.split(':').any(|p| p == writable_dir.to_str().unwrap()));
+
+        // is_shim_file fails closed on missing / unreadable files.
+        assert!(is_shim_file(&sb.home.join("does-not-exist")));
     }
 }

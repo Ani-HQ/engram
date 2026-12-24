@@ -206,8 +206,7 @@ final class EdithRelaySession: ObservableObject {
     func refreshCaps(_ updated: HostBinding) {
         guard let current = binding, current.matchesPinnedIdentity(updated),
               current.capsMask != updated.capsMask else { return }
-        binding = current.withCaps(updated.capsMask)
-        onGatesChanged?()
+        applyBindingCaps(current.withCaps(updated.capsMask))
     }
 
     private func applyHostCaps(_ mask: Int) {
@@ -215,9 +214,21 @@ final class EdithRelaySession: ObservableObject {
         hostReportedCaps = true
         guard current.capsMask != mask else { return }
         let updated = current.withCaps(mask)
-        binding = updated
-        onGatesChanged?()
+        applyBindingCaps(updated)
         onHostCaps?(updated)
+    }
+
+    private func applyBindingCaps(_ updated: HostBinding) {
+        binding = updated
+        if !updated.caps.contains(.spawn) {
+            hostCatalog = nil
+        }
+        if !updated.caps.contains(.decide) {
+            for index in sessions.indices where !sessions[index].gates.isEmpty {
+                sessions[index].gates = []
+            }
+        }
+        onGatesChanged?()
     }
 
     enum Route: Equatable { case host, session, ignore }
@@ -233,8 +244,9 @@ final class EdithRelaySession: ObservableObject {
     private func handleHost(_ envelope: SessionEnvelope) {
         switch HostEvents.parse(envelope.body) {
         case .catalog(let catalog):
-            if catalog != hostCatalog { hostCatalog = catalog }
             if let caps = catalog.caps { applyHostCaps(caps) }
+            let nextCatalog: HostCatalog? = caps.contains(.spawn) ? catalog : nil
+            if nextCatalog != hostCatalog { hostCatalog = nextCatalog }
         case .spawnResult(let result):
             onSpawnResult?(result)
         case .ignored:

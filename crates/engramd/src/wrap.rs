@@ -20,14 +20,27 @@ const RC_BODY: &str = "case \":$PATH:\" in *\":$HOME/.edith/bin:\"*) ;; *) expor
 const SHIM_TEMPLATE: &str = r#"#!/bin/sh
 # edith-shim v1 agent=@ID@ (managed by `engramd wrap`; do not edit)
 _edith_dir="${HOME}/.edith/bin"
+_edith_canon=$(cd -P -- "$_edith_dir" 2>/dev/null && pwd -P || printf '%s' "$_edith_dir")
 _edith_p=; _edith_ifs=$IFS; IFS=:; set -f
 for _edith_d in $PATH; do
-  case "$_edith_d" in "$_edith_dir"|"$_edith_dir/"|"") ;; *) _edith_p="${_edith_p:+$_edith_p:}$_edith_d" ;; esac
+  case "$_edith_d" in
+    "$_edith_dir"|"$_edith_dir/"|"") continue ;;
+    "~/"*) _edith_d="${HOME}/${_edith_d#\~/}" ;;
+  esac
+  _edith_dc=$(cd -P -- "$_edith_d" 2>/dev/null && pwd -P || printf '%s' "$_edith_d")
+  if [ "$_edith_dc" = "$_edith_canon" ] || [ "$_edith_dc" = "$_edith_dir" ]; then
+    continue
+  fi
+  _edith_p="${_edith_p:+$_edith_p:}$_edith_d"
 done
 set +f; IFS=$_edith_ifs; PATH=$_edith_p; export PATH
 _edith_real=$(command -v @ID@ 2>/dev/null) || { echo "edith: @ID@ not found on PATH" >&2; exit 127; }
 case "$_edith_real" in /*) ;; *) echo "edith: @ID@ did not resolve to an absolute path" >&2; exit 127 ;; esac
-unset _edith_p _edith_d _edith_ifs _edith_dir
+if head -n 3 "$_edith_real" 2>/dev/null | grep -Fq 'edith-shim'; then
+  echo "edith: @ID@ resolved to an edith shim; refusing to recurse" >&2
+  exit 127
+fi
+unset _edith_p _edith_d _edith_dc _edith_ifs _edith_dir _edith_canon
 # Recursion guard, explicit opt-out, and TTY check: run the real binary untouched.
 if [ "${EDITH_WRAPPED:-}" = 1 ] || [ "${EDITH_NO_WRAP:-}" = 1 ] || ! [ -t 0 ] || ! [ -t 1 ]; then
   exec "$_edith_real" "$@"
@@ -713,6 +726,39 @@ mod tests {
             .unwrap();
         assert_eq!(out.status.code(), Some(127));
         assert!(String::from_utf8_lossy(&out.stdout).contains("claude not found on PATH"));
+
+        // Alternate PATH spellings (symlink to ~/.edith/bin, double slash) and
+        // copied shims on PATH must never cause an infinite self-exec loop.
+        let alias_bin = home.0.join("shim-link");
+        std::os::unix::fs::symlink(host_catalog::edith_bin_dir(&home.0), &alias_bin).unwrap();
+        let double_slash = format!("{}//", host_catalog::edith_bin_dir(&home.0).display());
+        let out_alias = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{} 2>&1", shim.display()))
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("PATH", format!("{}:{double_slash}:/usr/bin:/bin", alias_bin.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out_alias.status.code(), Some(127));
+        assert!(String::from_utf8_lossy(&out_alias.stdout).contains("claude not found on PATH"));
+
+        let decoy_dir = home.0.join("decoy-bin");
+        fs::create_dir_all(&decoy_dir).unwrap();
+        fs::copy(&shim, decoy_dir.join("claude")).unwrap();
+        fs::set_permissions(decoy_dir.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        let out_decoy = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{} 2>&1", shim.display()))
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("PATH", format!("{}:/usr/bin:/bin", decoy_dir.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out_decoy.status.code(), Some(127));
+        assert!(String::from_utf8_lossy(&out_decoy.stdout).contains("refusing to recurse"));
     }
 
     #[test]

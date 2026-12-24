@@ -267,6 +267,21 @@ final class HostChannelTests: XCTestCase {
         multi.handle(spawnResult(second.commandHex, ok: true, session: "s2"))
         multi.observe([try attached("s2")])
         XCTAssertTrue(multiTyped().isEmpty, "never silently flattened")
-        XCTAssertEqual(multi.takeDraft(for: "s2"), "line one\nline two")
+        // Non-destructive read keeps the draft available across SwiftUI re-renders until cleared.
+        XCTAssertEqual(multi.draft(for: "s2"), "line one\nline two")
+        XCTAssertEqual(multi.draft(for: "s2"), "line one\nline two")
+        multi.clearDraft(for: "s2")
+        XCTAssertNil(multi.draft(for: "s2"))
+
+        // forceReset clears in-flight state and buffered drafts (e.g. on host switch or sign-out).
+        let (busy, _, _) = coordinator(timeout: .seconds(10))
+        busy.canDeliverPrompt = { false }
+        let third = SpawnOperation(agentID: "claude", cwd: "/Users/ani/x", repoID: nil)
+        await busy.start(third, prompt: "keep secret")
+        XCTAssertTrue(busy.isBusy)
+        busy.forceReset()
+        XCTAssertFalse(busy.isBusy)
+        XCTAssertEqual(busy.phase, .idle)
+        XCTAssertTrue(busy.drafts.isEmpty)
     }
 }

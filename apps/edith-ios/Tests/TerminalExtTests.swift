@@ -307,5 +307,61 @@ final class TerminalExtTests: XCTestCase {
         XCTAssertEqual(spawnFrame[2], 2)
         let decodedSpawn = try XCTUnwrap(try SessionEnvelope.decode(spawnFrame))
         XCTAssertEqual(decodedSpawn.id, HostEvents.sessionID)
+
+        // Two-part multipart Style round-trip through Rust FFI: Rust emits `"scrolled": []` on part 1.
+        let part0Body: WireObject = ["Terminal": ["Style": style(
+            rev: "11",
+            rows: [["row": 0, "runs": [run(0, 3, fg: 2)]]],
+            scrolled: [line(50, "hist")],
+            part: 0,
+            total: 2
+        )]]
+        let part1Body: WireObject = ["Terminal": ["Style": style(
+            rev: "11",
+            rows: [["row": 1, "runs": [run(0, 4, fg: 3)]]],
+            scrolled: [],
+            part: 1,
+            total: 2
+        )]]
+        let part0Frame = try SessionEnvelope(id: "pty", epoch: 3, sequence: 5, body: part0Body).encode()
+        let part1Frame = try SessionEnvelope(id: "pty", epoch: 3, sequence: 6, body: part1Body).encode()
+        let decodedPart0 = try TerminalExtDecoder.decodeStyle(
+            XCTUnwrap(((try XCTUnwrap(try SessionEnvelope.decode(part0Frame)).body as? WireObject)?["Terminal"] as? WireObject)?["Style"] as? WireObject)
+        )
+        let decodedPart1 = try TerminalExtDecoder.decodeStyle(
+            XCTUnwrap(((try XCTUnwrap(try SessionEnvelope.decode(part1Frame)).body as? WireObject)?["Terminal"] as? WireObject)?["Style"] as? WireObject)
+        )
+        XCTAssertEqual(decodedPart0.part, 0)
+        XCTAssertEqual(decodedPart0.scrolled.map(\.seq), [50])
+        XCTAssertEqual(decodedPart1.part, 1)
+        XCTAssertTrue(decodedPart1.scrolled.isEmpty)
+        XCTAssertEqual(decodedPart1.rows.first?.row, 1)
+        XCTAssertEqual(decodedPart1.rows.first?.runs.first?.foreground, .ansi(2))
+    }
+
+    func testSanitizerMatchesRustSpoofingSetAndDropsUnknownControlRecords() throws {
+        for value: UInt32 in [0x200b, 0x200c, 0x200d, 0x2028, 0x2029, 0xfeff, 0xe0000, 0xe0041, 0xe007f] {
+            let scalar = try XCTUnwrap(Unicode.Scalar(value))
+            XCTAssertTrue(TerminalSanitizer.isUnsafe(scalar), String(value, radix: 16))
+        }
+        XCTAssertThrowsError(try PTYInputEncoder.submission("hi\u{2028}ls")) { error in
+            XCTAssertEqual(error as? PTYInputEncoder.InputError, .disallowedCharacters)
+        }
+        XCTAssertThrowsError(try PTYInputEncoder.submission("hi\u{2029}ls")) { error in
+            XCTAssertEqual(error as? PTYInputEncoder.InputError, .disallowedCharacters)
+        }
+
+        // Unknown / malformed single-\u{1e} control records never leak into transcript.
+        var session = LiveSession(id: "s1", epoch: 1)
+        let unknown = SessionEnvelope(id: "s1", epoch: 1, sequence: 1,
+                                      body: ["Event": ["Output": ["Text": "\u{1e}edith-future:{\"x\":1}"]]])
+        let malformed = SessionEnvelope(id: "s1", epoch: 1, sequence: 2,
+                                        body: ["Event": ["Output": ["Text": "\u{1e}edith-session:{bad-json"]]])
+        let escaped = SessionEnvelope(id: "s1", epoch: 1, sequence: 3,
+                                      body: ["Event": ["Output": ["Text": "\u{1e}\u{1e}literal"]]])
+        XCTAssertNil(try session.apply(unknown))
+        XCTAssertNil(try session.apply(malformed))
+        XCTAssertNil(try session.apply(escaped))
+        XCTAssertEqual(session.output.map(\.text), ["\u{1e}literal"])
     }
 }

@@ -1368,12 +1368,35 @@ async fn hub_mux_live_caps_refresh_host_spawn_receipt_and_scrollback() {
     mux.command(&mut store, &mut peer, &ping, None).unwrap();
 
     // First scan at caps=7: PTY descriptor has caps=7, readOnly=true, origin=local;
-    // NO edith-host-catalog emitted yet, and NEVER Status for edith-host.
+    // edith-host emits ONLY a stripped catalog (caps=7, empty agents/repos) and NEVER Status.
     let envs = decode(&mut transport, mux.updates(&mut store, &mut peer).unwrap());
     assert!(
-        !envs.iter().any(|e| e.session_id == HOST_SESSION_ID),
-        "default caps=7 must not emit edith-host catalog"
+        !envs.iter().any(|e| {
+            e.session_id == HOST_SESSION_ID
+                && matches!(e.body, MessageBody::Event(proto::AgentEvent::Status { .. }))
+        }),
+        "must never emit Status for edith-host"
     );
+    let initial_host = envs
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == HOST_SESSION_ID
+                    && t.starts_with("\u{1e}edith-host-catalog:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-host-catalog:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected stripped edith-host-catalog carrying caps=7");
+    assert_eq!(initial_host["caps"], 7);
+    assert_eq!(initial_host["agents"], serde_json::json!([]));
+    assert_eq!(initial_host["repos"], serde_json::json!([]));
     let desc = envs
         .iter()
         .find_map(|e| match &e.body {
@@ -1539,6 +1562,20 @@ async fn hub_mux_live_caps_refresh_host_spawn_receipt_and_scrollback() {
         serde_json::from_str(rec.strip_prefix("\u{1e}edith-spawn-result:").unwrap()).unwrap();
     assert_eq!(bad_json["ok"], false);
     assert_eq!(bad_json["error"], "agent_unavailable");
+    // Invalid-shape / disallowed-agent spawn must NOT persist a disk receipt.
+    let trust_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("remote-devices.json")).unwrap()).unwrap();
+    let has_receipt = |cid: [u8; 16]| {
+        trust_disk["receipts"].as_array().unwrap().iter().any(|entry| {
+            entry
+                .as_array()
+                .and_then(|arr| arr.get(1))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|n| n.as_u64().map(|x| x as u8)).collect::<Vec<_>>())
+                .is_some_and(|v| v == cid)
+        })
+    };
+    assert!(!has_receipt([0x20; 16]));
 
     // Exhaust burst (2 more spawns succeed -> 3 total in burst), 4th is rate_limited.
     for cid in [[0x21; 16], [0x22; 16]] {
@@ -1567,6 +1604,17 @@ async fn hub_mux_live_caps_refresh_host_spawn_receipt_and_scrollback() {
     };
     assert!(r.contains("\"error\":\"rate_limited\""), "{r}");
     assert_eq!(launched.load(Ordering::SeqCst), 3);
+    // Rate-limited spawn must NOT persist a disk receipt.
+    let trust_disk_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("remote-devices.json")).unwrap()).unwrap();
+    assert!(!trust_disk_after["receipts"].as_array().unwrap().iter().any(|entry| {
+        entry
+            .as_array()
+            .and_then(|arr| arr.get(1))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|n| n.as_u64().map(|x| x as u8)).collect::<Vec<_>>())
+            .is_some_and(|v| v == [0x23; 16])
+    }));
 
     // RequestScrollback on the LivePty returns a styled ScrollbackPage with no control chars.
     let sb_req = send(
@@ -1613,4 +1661,47 @@ async fn hub_mux_live_caps_refresh_host_spawn_receipt_and_scrollback() {
         }),
     );
     assert!(mux.command(&mut store, &mut peer, &fifth_resize, None).is_err());
+
+    // Revoking SPAWN while a PTY exits in the same scan interval must still
+    // emit SessionStatus::Exited AND send a stripped edith-host-catalog with
+    // caps=7 and empty agents/repos so an idle controller drops stale UI.
+    drop(_pty);
+    store
+        .set_device_caps(device_id, DeviceCaps::VIEW | DeviceCaps::DECIDE | DeviceCaps::STEER)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(520)).await;
+    let downgraded = decode(&mut transport, mux.updates(&mut store, &mut peer).unwrap());
+    assert!(
+        downgraded.iter().any(|e| {
+            e.session_id == pty_id
+                && matches!(
+                    e.body,
+                    MessageBody::Event(proto::AgentEvent::Status {
+                        status: proto::SessionStatus::Exited,
+                        ..
+                    })
+                )
+        }),
+        "capability toggle must not suppress SessionStatus::Exited"
+    );
+    let stripped = downgraded
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == HOST_SESSION_ID
+                    && t.starts_with("\u{1e}edith-host-catalog:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-host-catalog:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected stripped edith-host-catalog on SPAWN revocation");
+    assert_eq!(stripped["caps"], 7);
+    assert_eq!(stripped["agents"], serde_json::json!([]));
+    assert_eq!(stripped["repos"], serde_json::json!([]));
 }

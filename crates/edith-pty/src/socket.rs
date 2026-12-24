@@ -348,43 +348,95 @@ pub fn write_frame<W: Write>(writer: &mut W, msg: &ControlMessage) -> Result<()>
     Ok(())
 }
 
+/// Stateful bounded length-prefixed JSON control frame reader.
+/// Preserves partial 4-byte length prefixes and payloads across `TimedOut` /
+/// `WouldBlock` errors so callers using short socket read timeouts never lose
+/// frame boundaries.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read the next complete frame. Returns `Ok(None)` on clean EOF at a frame
+    /// boundary. On `TimedOut` / `WouldBlock`, any already-read bytes stay
+    /// buffered for the next call.
+    pub fn read_frame<R: Read>(&mut self, reader: &mut R) -> Result<Option<ControlMessage>> {
+        while self.len_read < 4 {
+            match reader.read(&mut self.len_buf[self.len_read..]) {
+                Ok(0) if self.len_read == 0 => return Ok(None),
+                Ok(0) => {
+                    self.reset();
+                    return Err(PtyError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated frame length prefix",
+                    )));
+                }
+                Ok(n) => self.len_read += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(PtyError::Io(err)),
+            }
+        }
+
+        if self.payload.is_empty() {
+            let len = u32::from_be_bytes(self.len_buf) as usize;
+            if len == 0 {
+                self.reset();
+                return Err(PtyError::InvalidFrame("zero-length frame".into()));
+            }
+            if len > MAX_CONTROL_FRAME_BYTES {
+                self.reset();
+                return Err(PtyError::FrameTooLarge {
+                    len,
+                    max: MAX_CONTROL_FRAME_BYTES,
+                });
+            }
+            self.payload = vec![0u8; len];
+            self.payload_read = 0;
+        }
+
+        while self.payload_read < self.payload.len() {
+            match reader.read(&mut self.payload[self.payload_read..]) {
+                Ok(0) => {
+                    self.reset();
+                    return Err(PtyError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated frame payload",
+                    )));
+                }
+                Ok(n) => self.payload_read += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(PtyError::Io(err)),
+            }
+        }
+
+        let payload = std::mem::take(&mut self.payload);
+        self.len_read = 0;
+        self.payload_read = 0;
+        let msg: ControlMessage = serde_json::from_slice(&payload)?;
+        msg.validate()?;
+        Ok(Some(msg))
+    }
+
+    fn reset(&mut self) {
+        self.len_read = 0;
+        self.payload.clear();
+        self.payload_read = 0;
+    }
+}
+
 /// Read a bounded length-prefixed JSON control frame.
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<ControlMessage>> {
-    let mut len_buf = [0u8; 4];
-    let mut read_so_far = 0usize;
-    while read_so_far < 4 {
-        match reader.read(&mut len_buf[read_so_far..]) {
-            Ok(0) if read_so_far == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(PtyError::Io(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "truncated frame length prefix",
-                )));
-            }
-            Ok(n) => read_so_far += n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(PtyError::Io(err)),
-        }
-    }
-
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        return Err(PtyError::InvalidFrame("zero-length frame".into()));
-    }
-    if len > MAX_CONTROL_FRAME_BYTES {
-        return Err(PtyError::FrameTooLarge {
-            len,
-            max: MAX_CONTROL_FRAME_BYTES,
-        });
-    }
-
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
-    let msg: ControlMessage = serde_json::from_slice(&payload)?;
-    msg.validate()?;
-    Ok(Some(msg))
+    FrameReader::new().read_frame(reader)
 }
 
 #[cfg(test)]
@@ -580,5 +632,62 @@ mod tests {
             assert!(bad.validate().is_err());
             assert!(write_frame(&mut Vec::new(), &bad).is_err());
         }
+    }
+
+    #[test]
+    fn frame_reader_preserves_partial_header_and_payload_across_timeouts() {
+        struct ChunkedTimeoutReader {
+            data: Vec<u8>,
+            pos: usize,
+            yield_timeout: bool,
+        }
+        impl Read for ChunkedTimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                if self.yield_timeout {
+                    self.yield_timeout = false;
+                    return Err(io::Error::new(ErrorKind::TimedOut, "simulated timeout"));
+                }
+                self.yield_timeout = true;
+                // Deliver 2 bytes at a time so timeouts hit mid-header and mid-payload.
+                let n = buf.len().min(2).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let first = ControlMessage::RawOutput {
+            bytes: b"\x1b[32mhello world\x1b[0m".to_vec(),
+        };
+        let second = ControlMessage::Exited { code: Some(0) };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &first).unwrap();
+        write_frame(&mut wire, &second).unwrap();
+
+        let mut source = ChunkedTimeoutReader {
+            data: wire,
+            pos: 0,
+            yield_timeout: false,
+        };
+        let mut reader = FrameReader::new();
+        let mut decoded = Vec::new();
+        let mut timeouts = 0usize;
+        loop {
+            match reader.read_frame(&mut source) {
+                Ok(Some(msg)) => decoded.push(msg),
+                Ok(None) => break,
+                Err(PtyError::Io(err))
+                    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    timeouts += 1;
+                }
+                Err(err) => panic!("unexpected framing error after {timeouts} timeouts: {err}"),
+            }
+        }
+        assert!(timeouts >= 5, "expected multiple timeouts mid-frame");
+        assert_eq!(decoded, vec![first, second]);
     }
 }

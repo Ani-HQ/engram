@@ -16,6 +16,7 @@ final class SpawnSessionCoordinator: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var drafts: [String: String] = [:]
 
     /// Sends the operation. Injected so the flow is testable without a socket.
     var send: (SpawnOperation) async throws -> Void = { _ in throw RelayFailure.disconnected }
@@ -31,7 +32,6 @@ final class SpawnSessionCoordinator: ObservableObject {
     private var commandID: String?
     private var prompt: String?
     private var promptTargets: [String: String] = [:]
-    private var drafts: [String: String] = [:]
     private var lastSessions: [LiveSession] = []
     private var timer: Task<Void, Never>?
     private(set) var sendCount = 0
@@ -111,6 +111,17 @@ final class SpawnSessionCoordinator: ObservableObject {
         return destination
     }
 
+    /// Non-destructive lookup for a first instruction that could not be typed
+    /// automatically. Safe to read from SwiftUI `View.body`.
+    func draft(for sessionID: String) -> String? {
+        drafts[sessionID]
+    }
+
+    /// Consumes a pending fallback draft after the composer adopts it.
+    func clearDraft(for sessionID: String) {
+        drafts.removeValue(forKey: sessionID)
+    }
+
     /// A first instruction that could not be typed for the user; shown as an
     /// editable composer draft instead. Taken once.
     func takeDraft(for sessionID: String) -> String? {
@@ -130,6 +141,19 @@ final class SpawnSessionCoordinator: ObservableObject {
         phase = .idle
         commandID = nil
         prompt = nil
+    }
+
+    /// Hard-resets all in-flight spawn state and buffered drafts on host switch,
+    /// revocation, or sign-out so prompts never leak across hosts or accounts.
+    func forceReset() {
+        timer?.cancel()
+        timer = nil
+        phase = .idle
+        commandID = nil
+        prompt = nil
+        promptTargets.removeAll()
+        drafts.removeAll()
+        lastSessions.removeAll()
     }
 
     private func arm(_ command: String) {

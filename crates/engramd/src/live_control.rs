@@ -3021,6 +3021,10 @@ mod hub_mux {
             && device.caps.contains(DeviceCaps::VIEW | DeviceCaps::SPAWN)
     }
 
+    /// Process-wide gate serializing remote session count checks with holder launch
+    /// so concurrent `Spawn` commands cannot exceed `MAX_TOTAL_SESSIONS` / `MAX_REMOTE_SESSIONS`.
+    static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
     /// Production launcher: a detached `__pty-holder` running the vetted
     /// absolute binary in the canonical cwd. No shell, no inherited loader or
     /// interpreter hooks, and never `~/.edith/bin` on PATH.
@@ -3055,7 +3059,14 @@ mod hub_mux {
                 holder.env_remove(key);
             }
         }
-        spawn_detached_holder(data_dir, &id, holder)?;
+        let (mut child, _) = spawn_detached_holder(data_dir, &id, holder)?;
+        // Reap the detached holder when it eventually exits so `engramd` never
+        // accumulates zombie children across remote spawns.
+        let _ = std::thread::Builder::new()
+            .name("edith-holder-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(id)
     }
 
@@ -3105,14 +3116,34 @@ mod hub_mux {
 
         /// Emit the host catalog on `edith-host` when it is new, changed
         /// (checked at most every 5 s) or explicitly requested.
+        /// For `RichMobile + VIEW` devices without `SPAWN`, emits a stripped
+        /// catalog carrying only `caps` (empty `agents`/`repos`) so live cap
+        /// revocations propagate even when zero sessions are active.
         fn emit_catalog(
             &mut self,
             output: &mut Output<'_>,
             cwds: &[(String, i64)],
             force: bool,
         ) -> LiveResult<()> {
-            if !catalog_eligible(output.device) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
                 self.catalog_hash = None;
+                return Ok(());
+            }
+            if !catalog_eligible(output.device) {
+                let record = host_catalog::catalog_record(
+                    &crate::admin::computer_name(),
+                    output.device.caps.bits(),
+                    &[],
+                    Vec::new(),
+                    proto::MAX_RICH_FRAME_BYTES - 512,
+                );
+                let hash: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+                if force || self.catalog_hash != Some(hash) {
+                    output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
+                    self.catalog_hash = Some(hash);
+                }
                 return Ok(());
             }
             if !force
@@ -3164,16 +3195,13 @@ mod hub_mux {
             cwds
         }
 
-        /// Validate, plan and launch. Every refusal maps to a fixed code.
+        /// Plan, cap-check under `SPAWN_GATE`, and launch. Caller has already
+        /// validated `validate_spawn_shape` and acquired `SPAWN_LIMITER`.
         fn run_spawn(
             &mut self,
             device: &DeviceEnrollment,
             op: &OperationSpec,
         ) -> Result<(String, SpawnPlan), SpawnError> {
-            host_catalog::validate_spawn_shape(op)?;
-            if !host_catalog::SPAWN_LIMITER.try_acquire(device.device_id) {
-                return Err(SpawnError::RateLimited);
-            }
             let home = self.home.clone().ok_or(SpawnError::SpawnFailed)?;
             let data_dir = self.hub.data_dir.clone();
             let repos: Vec<_> =
@@ -3188,15 +3216,18 @@ mod hub_mux {
                 op,
                 &host_catalog::SpawnContext::new(&home, &data_dir, &repos),
             )?;
-            let live = discover_live_pty_sessions(&data_dir);
-            if live.len() >= host_catalog::MAX_TOTAL_SESSIONS
-                || live.iter().filter(|m| m.spawned_by.is_some()).count()
-                    >= host_catalog::MAX_REMOTE_SESSIONS
-            {
-                return Err(SpawnError::LimitReached);
-            }
-            let session = (self.spawn_launcher)(&data_dir, &plan, &device.device_id)
-                .map_err(|_| SpawnError::SpawnFailed)?;
+            let session = {
+                let _gate = SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                let live = discover_live_pty_sessions(&data_dir);
+                if live.len() >= host_catalog::MAX_TOTAL_SESSIONS
+                    || live.iter().filter(|m| m.spawned_by.is_some()).count()
+                        >= host_catalog::MAX_REMOTE_SESSIONS
+                {
+                    return Err(SpawnError::LimitReached);
+                }
+                (self.spawn_launcher)(&data_dir, &plan, &device.device_id)
+                    .map_err(|_| SpawnError::SpawnFailed)?
+            };
             let _ = host_catalog::touch_repo(&data_dir, &plan.cwd, now_ms());
             // Surface the new PTY on the next update without a full re-sync.
             self.last_scan = self
@@ -3235,15 +3266,21 @@ mod hub_mux {
                     {
                         return Err("duplicate host command".into());
                     }
-                    let result = if catalog_eligible(device) {
+                    let result = if !catalog_eligible(device) {
+                        drop(lock);
+                        Err(SpawnError::NotPermitted)
+                    } else if let Err(err) = host_catalog::validate_spawn_shape(&operation) {
+                        drop(lock);
+                        Err(err)
+                    } else if !host_catalog::SPAWN_LIMITER.try_acquire(id) {
+                        drop(lock);
+                        Err(SpawnError::RateLimited)
+                    } else {
                         // Persist the receipt BEFORE anything can run.
                         store.data.record_receipt((id, command_id));
                         store.data.save(&store.dir)?;
                         drop(lock);
                         self.run_spawn(device, &operation)
-                    } else {
-                        drop(lock);
-                        Err(SpawnError::NotPermitted)
                     };
                     let (agent, repo_id, session) = match &result {
                         Ok((session, plan)) => (
@@ -3325,6 +3362,7 @@ mod hub_mux {
             store: &mut DeviceTrustStore,
             output: &mut Output<'_>,
             mut snapshot: Snapshot,
+            caps_changed: bool,
         ) -> LiveResult<()> {
             self.exited.retain(|id, started| {
                 if snapshot
@@ -3377,9 +3415,10 @@ mod hub_mux {
                     if previous.as_ref().is_none_or(|v| v.status != view.status) {
                         output.event(&engine, engine.status(view.status))?;
                     }
-                    if previous
-                        .as_ref()
-                        .is_none_or(|v| v.descriptor != view.descriptor)
+                    if caps_changed
+                        || previous
+                            .as_ref()
+                            .is_none_or(|v| v.descriptor != view.descriptor)
                     {
                         output.event(
                             &engine,
@@ -3472,7 +3511,7 @@ mod hub_mux {
                 }
                 store.expire_ticket(&binding);
             }
-            self.emit_catalog(output, &snapshot.cwds, fresh)?;
+            self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
             Ok(())
         }
@@ -3515,11 +3554,14 @@ mod hub_mux {
             store.refresh()?;
             let device = store.peer_device(peer)?;
             // Grants change without a reconnect: commands re-read them per
-            // frame; pushed views re-emit (descriptors, gates, catalog) here.
+            // frame; pushed views re-emit descriptors and catalog here without
+            // resetting `last_scan` (which would hide session exits or duplicate
+            // unchanged text).
             peer.can_view = device.caps.contains(DeviceCaps::VIEW);
+            let mut caps_changed = false;
             if self.last_caps != Some(device.caps) {
                 if self.last_caps.is_some() {
-                    self.last_scan = None;
+                    caps_changed = true;
                     self.catalog_hash = None;
                     self.catalog_checked = None;
                     due = true;
@@ -3538,7 +3580,7 @@ mod hub_mux {
             if due {
                 store.gates.observe_clock(now_ms())?;
                 let state = snapshot(&self.hub, &device, &mut self.ids)?;
-                self.scan(store, &mut output, state)?;
+                self.scan(store, &mut output, state, caps_changed)?;
             }
             if device.caps.contains(DeviceCaps::VIEW) {
                 for (id, started, frame) in patches {
@@ -3656,12 +3698,32 @@ mod hub_mux {
                     return Err("duplicate hub command".into());
                 }
                 drop(lock);
-                // An older holder would reject the frame and drop the bridge.
+                // Reply with an empty page on legacy holders (`has_more: false`)
+                // or rate-limit (`has_more: true`) so iOS never hangs on
+                // "Loading earlier output…".
                 if session.view.holder_proto < 2 {
-                    return Ok(Vec::new());
+                    let empty = MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(
+                        proto::ScrollbackPage {
+                            before_seq: before_seq.unwrap_or(0),
+                            has_more: false,
+                            lines: Vec::new(),
+                        },
+                    ));
+                    return session
+                        .engine
+                        .encrypt_sequenced(transport, profile, empty, &mut self.sent);
                 }
                 if !host_catalog::SCROLLBACK_LIMITER.try_acquire(device.device_id) {
-                    return Err("scrollback rate limited".into());
+                    let empty = MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(
+                        proto::ScrollbackPage {
+                            before_seq: before_seq.unwrap_or(0),
+                            has_more: true,
+                            lines: Vec::new(),
+                        },
+                    ));
+                    return session
+                        .engine
+                        .encrypt_sequenced(transport, profile, empty, &mut self.sent);
                 }
                 let page = session.engine.scrollback(before_seq, limit)?;
                 return session.engine.encrypt_sequenced(

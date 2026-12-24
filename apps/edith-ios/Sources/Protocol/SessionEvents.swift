@@ -301,6 +301,8 @@ struct LiveSession: Identifiable {
                     }
                 } else if text.hasPrefix("\u{1e}\u{1e}") {
                     append(String(text.dropFirst()), kind: .text, sequence: seq)
+                } else if text.hasPrefix("\u{1e}") {
+                    // Single record separator introduces control records (including future or malformed ones).
                 } else {
                     append(text, kind: .text, sequence: seq)
                 }

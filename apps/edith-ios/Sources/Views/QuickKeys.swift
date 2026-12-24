@@ -155,7 +155,8 @@ struct TerminalControls: View {
                     Task { await model.send(.pty(key.bytes), to: session) }
                 }
                 SteerBar(title: "Type in terminal", enabled: true, terminal: true,
-                         initialDraft: model.spawner.takeDraft(for: session.id)) { text in
+                         initialDraft: model.spawner.draft(for: session.id),
+                         onConsumeInitialDraft: { model.spawner.clearDraft(for: session.id) }) { text in
                     guard let bytes = try? PTYInputEncoder.submission(text) else { return false }
                     return await model.send(.pty(bytes), to: session)
                 }

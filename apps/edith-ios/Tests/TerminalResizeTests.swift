@@ -80,4 +80,34 @@ final class TerminalResizeTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertFalse(resize.sizeLocked, "confirmed by the host")
     }
+
+    func testHeightOnlyMismatchLocksAndFailedSendAllowsRetry() async throws {
+        let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(40))
+        var shouldSucceed = false
+        var attempts = 0
+        resize.send = { _ in
+            attempts += 1
+            return shouldSucceed
+        }
+
+        // Failed send must not poison lastSent so retrying the same viewport works.
+        resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(resize.sentGrids.isEmpty)
+
+        shouldSucceed = true
+        resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(resize.sentGrids, [.init(cols: 45, rows: 20)])
+
+        // Same cols (45) but different rows (40) means height is locked on Mac.
+        resize.hostReported(cols: 45, rows: 40)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(resize.sizeLocked, "height-only lock must still show chip")
+
+        resize.hostReported(cols: 45, rows: 20)
+        XCTAssertFalse(resize.sizeLocked, "exact cols and rows clears lock")
+    }
 }

@@ -35,7 +35,7 @@ pub use pty::{
 };
 pub use session::{DEFAULT_COALESCE_INTERVAL, PtyAttachClient, PtySession};
 pub use socket::{
-    ControlMessage, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RAW_OUTPUT_BYTES,
+    ControlMessage, FrameReader, MAX_CONTROL_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RAW_OUTPUT_BYTES,
     SIZE_LOCKED, SOCKET_HASH_HEX_LEN, UNIX_PATH_MAX_PORTABLE, bind_secure_listener, current_euid,
     ensure_secure_dir, pty_socket_dir, read_frame, set_cloexec, socket_filename, socket_path,
     socket_path_in_dir, verify_peer_uid, write_frame,
