@@ -34,6 +34,8 @@ final class SpawnSessionCoordinator: ObservableObject {
     private var promptTargets: [String: String] = [:]
     private var lastSessions: [LiveSession] = []
     private var timer: Task<Void, Never>?
+    private var promptTasks: [String: Task<Void, Never>] = [:]
+    private var scopeGeneration: UInt64 = 0
     private(set) var sendCount = 0
 
     init(timeout: Duration = .seconds(10), promptDelay: Duration = .milliseconds(600)) {
@@ -145,15 +147,31 @@ final class SpawnSessionCoordinator: ObservableObject {
 
     /// Hard-resets all in-flight spawn state and buffered drafts on host switch,
     /// revocation, or sign-out so prompts never leak across hosts or accounts.
+    var hasPendingPrompt: Bool {
+        prompt != nil || !promptTargets.isEmpty || !promptTasks.isEmpty
+    }
+
     func forceReset() {
+        scopeGeneration &+= 1
         timer?.cancel()
         timer = nil
+        for task in promptTasks.values { task.cancel() }
+        promptTasks.removeAll()
         phase = .idle
         commandID = nil
         prompt = nil
         promptTargets.removeAll()
         drafts.removeAll()
         lastSessions.removeAll()
+    }
+
+    /// Cancels any scheduled first instruction without discarding an already-spawned session.
+    func cancelPendingPrompts() {
+        scopeGeneration &+= 1
+        prompt = nil
+        promptTargets.removeAll()
+        for task in promptTasks.values { task.cancel() }
+        promptTasks.removeAll()
     }
 
     private func arm(_ command: String) {
@@ -176,10 +194,30 @@ final class SpawnSessionCoordinator: ObservableObject {
             drafts[session.id] = text
             return
         }
-        Task { [weak self, promptDelay] in
-            if promptDelay > .zero { try? await Task.sleep(for: promptDelay) }
-            guard let self else { return }
-            if !(await self.deliver(session, bytes)) { self.drafts[session.id] = text }
+        let generation = scopeGeneration
+        let targetID = session.id
+        let targetEpoch = session.epoch
+        promptTasks[targetID]?.cancel()
+        promptTasks[targetID] = Task { [weak self, promptDelay] in
+            defer {
+                if let self, self.scopeGeneration == generation {
+                    self.promptTasks.removeValue(forKey: targetID)
+                }
+            }
+            if promptDelay > .zero {
+                do { try await Task.sleep(for: promptDelay) } catch { return }
+            }
+            guard let self, !Task.isCancelled, self.scopeGeneration == generation,
+                  let live = Self.liveTerminal(targetID, in: self.lastSessions),
+                  live.epoch == targetEpoch else { return }
+            guard self.canDeliverPrompt() else {
+                self.drafts[targetID] = text
+                return
+            }
+            let ok = await self.deliver(live, bytes)
+            guard !Task.isCancelled, self.scopeGeneration == generation,
+                  self.lastSessions.contains(where: { $0.id == targetID && $0.epoch == targetEpoch }) else { return }
+            if !ok { self.drafts[targetID] = text }
         }
     }
 

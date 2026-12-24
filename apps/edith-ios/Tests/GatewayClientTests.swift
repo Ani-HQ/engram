@@ -189,7 +189,9 @@ final class GatewayClientTests: XCTestCase {
         let token = try await restored.relayToken(for: host)
         XCTAssertFalse(token.isEmpty)
         let inbox = try await restored.attention()
-        let item = try XCTUnwrap(inbox.first)
+        XCTAssertFalse(inbox.moreRequests)
+        XCTAssertFalse(inbox.moreReported)
+        let item = try XCTUnwrap(inbox.requests.first)
         let result = try await restored.resolve(item, choice: "approve", optionID: "once:1")
         XCTAssertEqual(result.status, "decision_queued")
         let apnsConfigured = try await restored.registerAPNsDevice(

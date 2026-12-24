@@ -173,6 +173,7 @@ struct LiveSession: Identifiable {
     var tier: String?
     var status: String?
     var label: String?
+    var repo: String?
     var readOnly = false
     var lastSequence: UInt64?
     var output: [Entry] = []
@@ -290,6 +291,16 @@ struct LiveSession: Identifiable {
                    let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                     if let name = meta["label"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         label = name
+                    }
+                    if let rawRepo = meta["repo"] as? String {
+                        let trimmed = rawRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            let last = URL(fileURLWithPath: trimmed).lastPathComponent
+                            let cleaned = (!last.isEmpty && last != "/") ? last : trimmed
+                            let sanitized = cleaned.unicodeScalars.filter { !TerminalSanitizer.isUnsafe($0) }
+                            let finalRepo = String(String.UnicodeScalarView(sanitized))
+                            repo = finalRepo.isEmpty ? nil : finalRepo
+                        }
                     }
                     if let ro = meta["readOnly"] as? Bool {
                         readOnly = ro

@@ -81,30 +81,39 @@ struct KeycapButtonStyle: ButtonStyle {
 /// granted Terminal keyboard (PTY_WRITE) to this iPhone.
 struct TerminalLockStrip: View {
     var refreshing = false
+    var errorMessage: String? = nil
     let onRefresh: () -> Void
 
     var body: some View {
-        HStack(spacing: DS.s2) {
-            Glyph("lock", size: DS.iconSM)
-                .foregroundStyle(Theme.muted)
-            Text("Enable Terminal keyboard on your Mac")
-                .font(Theme.meta)
-                .foregroundStyle(Theme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: DS.s2)
-            Button(action: onRefresh) {
-                ZStack {
-                    Text("Refresh")
-                        .opacity(refreshing ? 0 : 1)
-                        .accessibilityHidden(refreshing)
-                    EdithPixelLoader(variant: .dots, size: .md, tint: Theme.accent)
-                        .opacity(refreshing ? 1 : 0)
+        VStack(alignment: .leading, spacing: DS.s1) {
+            HStack(spacing: DS.s2) {
+                Glyph("lock", size: DS.iconSM)
+                    .foregroundStyle(Theme.muted)
+                Text("Enable Terminal keyboard on your Mac")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: DS.s2)
+                Button(action: onRefresh) {
+                    ZStack {
+                        Text("Refresh")
+                            .opacity(refreshing ? 0 : 1)
+                            .accessibilityHidden(refreshing)
+                        EdithPixelLoader(variant: .dots, size: .md, tint: Theme.accent, pose: refreshing ? .live : .still)
+                            .opacity(refreshing ? 1 : 0)
+                    }
                 }
+                .buttonStyle(QuietAction())
+                .disabled(refreshing)
+                .accessibilityLabel(refreshing ? "Refreshing permissions" : "Refresh")
+                .accessibilityHint("Checks the gateway for updated permission status.")
             }
-            .buttonStyle(QuietAction())
-            .disabled(refreshing)
-            .accessibilityLabel(refreshing ? "Refreshing permissions" : "Refresh")
-            .accessibilityHint("Checks your Mac for updated permissions.")
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(Theme.micro)
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, DS.s4)
         .padding(.vertical, DS.s1)
@@ -144,8 +153,10 @@ struct TerminalControls: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @State private var refreshing = false
+    @State private var refreshError: String?
 
     private var writable: Bool { relay.permits(.pty(Data()), in: session) }
+    private var draftKey: String { model.composerDraftKey(sessionID: session.id, epoch: session.epoch) }
 
     var body: some View {
         if session.status == "Exited" {
@@ -157,18 +168,27 @@ struct TerminalControls: View {
                 QuickKeyPad(enabled: true) { key in
                     Task { await model.send(.pty(key.bytes), to: session) }
                 }
-                SteerBar(title: "Type in terminal", enabled: true, terminal: true,
-                         initialDraft: model.spawner.draft(for: session.id),
-                         onConsumeInitialDraft: { model.spawner.clearDraft(for: session.id) }) { text in
+                SteerBar(
+                    title: "Type in terminal",
+                    enabled: true,
+                    terminal: true,
+                    initialDraft: model.spawner.draft(for: session.id),
+                    onConsumeInitialDraft: { model.spawner.clearDraft(for: session.id) },
+                    externalDraft: Binding(
+                        get: { model.composerDraft(for: draftKey) },
+                        set: { model.setComposerDraft($0, for: draftKey) }
+                    )
+                ) { text in
                     guard let bytes = try? PTYInputEncoder.submission(text) else { return false }
                     return await model.send(.pty(bytes), to: session)
                 }
             }
         } else {
-            TerminalLockStrip(refreshing: refreshing) {
+            TerminalLockStrip(refreshing: refreshing, errorMessage: refreshError) {
                 refreshing = true
+                refreshError = nil
                 Task {
-                    await model.refreshCapabilities()
+                    refreshError = await model.refreshCapabilities()
                     refreshing = false
                 }
             }

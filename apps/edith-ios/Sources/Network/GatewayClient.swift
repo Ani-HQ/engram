@@ -396,8 +396,19 @@ final class GatewayClient {
         return result
     }
 
-    func attention() async throws -> [AttentionRequest] {
-        struct Inbox: Decodable { let requests: [AttentionRequest] }
+    struct AttentionInbox: Equatable {
+        let requests: [AttentionRequest]
+        let moreRequests: Bool
+        let moreReported: Bool
+        var isPartial: Bool { moreRequests || moreReported }
+    }
+
+    func attention() async throws -> AttentionInbox {
+        struct Inbox: Decodable {
+            let requests: [AttentionRequest]
+            let moreRequests: Bool?
+            let moreReported: Bool?
+        }
         let inbox: Inbox
         do {
             inbox = try await request(attentionPath)
@@ -408,7 +419,25 @@ final class GatewayClient {
             inbox = try await request(attentionPath)
         }
         requests = inbox.requests
-        return requests
+        return AttentionInbox(
+            requests: inbox.requests,
+            moreRequests: inbox.moreRequests ?? false,
+            moreReported: inbox.moreReported ?? false
+        )
+    }
+
+    func attentionRequest(id: String) async throws -> AttentionRequest {
+        struct Result: Decodable { let request: AttentionRequest }
+        guard !id.isEmpty, id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+            throw GatewayError.unavailable
+        }
+        let result: Result = try await request("\(attentionPath)/\(id)")
+        if let index = requests.firstIndex(where: { $0.id == result.request.id }) {
+            requests[index] = result.request
+        } else {
+            requests.append(result.request)
+        }
+        return result.request
     }
 
     func resolve(_ request: AttentionRequest, choice: String, optionID: String? = nil,

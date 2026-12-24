@@ -101,6 +101,9 @@ struct FleetView: View {
                                     inset: true,
                                     wrap: true
                                 )
+                                if let error = approval.error {
+                                    Notice(text: error, icon: "circle-alert", tone: .danger)
+                                }
                                 ApprovalActionPair(
                                     denyTitle: "Cancel",
                                     approveTitle: "Approve once",
@@ -111,9 +114,13 @@ struct FleetView: View {
                                         guard !confirmingApproval else { return }
                                         confirmingApproval = true
                                         Task {
-                                            await approval.confirm()
+                                            let error = await approval.confirm()
                                             confirmingApproval = false
-                                            model.approval = nil
+                                            if let error {
+                                                model.approval?.error = error
+                                            } else {
+                                                model.approval = nil
+                                            }
                                         }
                                     }
                                 )
@@ -285,9 +292,9 @@ struct FleetView: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: DS.s2)
                 StatusPill(
-                    label: "\(model.actionableCount) to review",
+                    label: "\(model.actionableCount)\(model.isPartialInbox ? "+" : "") to review",
                     tone: .accent,
-                    pulsing: model.refreshError == nil,
+                    pulsing: false,
                     compact: true
                 )
             }
@@ -426,7 +433,6 @@ struct FleetView: View {
                         }
                         .buttonStyle(QuietAction())
                         .padding(.trailing, -DS.s3)
-                        .padding(.vertical, -DS.s2)
                         .accessibilityLabel("New session")
                     }
                 }
@@ -442,7 +448,6 @@ struct FleetView: View {
                         Button("Disconnect") { relay.disconnect() }
                             .buttonStyle(QuietAction(foreground: Theme.muted))
                             .padding(.trailing, -DS.s3)
-                            .padding(.vertical, -DS.s2)
                     }
                 }
             }
@@ -529,7 +534,12 @@ struct FleetView: View {
     private func emptySessionsCard(_ host: HostBinding) -> some View {
         switch relay.state {
         case .connected:
-            if relay.canSpawn {
+            if !relay.hasCompletedDiscovery {
+                SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
+                    InlineLoader("Checking sessions on your Mac…", variant: .orbit)
+                        .padding(.vertical, DS.s1)
+                }
+            } else if relay.canSpawn {
                 EmptyStateCard(
                     glyph: "terminal",
                     title: "No sessions yet",
@@ -654,7 +664,15 @@ struct FleetView: View {
             .padding(.horizontal, DS.s5)
 
             // SteerBar supplies 16pt horizontal padding; 4pt aligns it cleanly to DS.s5 (20pt).
-            SteerBar(title: "Send instructions", enabled: true) { message in
+            let draftKey = model.composerDraftKey(sessionID: target.id, epoch: target.epoch)
+            SteerBar(
+                title: "Send instructions",
+                enabled: true,
+                externalDraft: Binding(
+                    get: { model.composerDraft(for: draftKey) },
+                    set: { model.setComposerDraft($0, for: draftKey) }
+                )
+            ) { message in
                 await model.send(.steer(message), to: target)
             }
             .id(Destination.session(target.id, target.epoch))

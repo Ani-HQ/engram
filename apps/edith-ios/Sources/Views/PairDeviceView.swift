@@ -238,9 +238,10 @@ struct PairDeviceView: View {
                     pendingClaim = claim
                 }
             } catch GatewayError.status(401) {
-                try? model.signOut()
+                var signOutIssue: String?
+                do { try model.signOut() } catch { signOutIssue = gatewayProblem(error) }
                 clearFields()
-                problem = "Session expired. Scan a new code or sign in."
+                problem = signOutIssue ?? "Session expired. Scan a new code or sign in."
             } catch GatewayError.status(409) {
                 problem = "Use a fresh pairing QR code from your Mac."
             } catch {
@@ -250,24 +251,40 @@ struct PairDeviceView: View {
     }
 
     private func pollClaim(_ claim: PendingPairingClaim) async {
+        var transientFailures = 0
         while !Task.isCancelled, pendingClaim?.offerId == claim.offerId {
             do {
                 let confirmed = try await model.completePairingExchange(claim)
+                transientFailures = 0
                 if confirmed {
                     pendingClaim = nil
                     dismiss()
                     return
                 }
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
                     problem = "Code expired. Open Pair Phone for a new one."
                 }
                 return
+            } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {
+                transientFailures += 1
+            } catch let error as URLError where error.code == .cancelled {
+                return
             } catch {
-                // Retry transient network errors while the pairing window stays open.
+                if pendingClaim?.offerId == claim.offerId {
+                    pendingClaim = nil
+                    problem = gatewayProblem(error)
+                }
+                return
             }
-            try? await Task.sleep(for: .milliseconds(1500))
+            do {
+                try await Task.sleep(for: .milliseconds(1500))
+            } catch {
+                return
+            }
         }
     }
 }
@@ -374,7 +391,7 @@ struct GatewaySection: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save", action: save).disabled(draft == model.gatewayURL && model.gateway != nil)
+                        Button("Save", action: save).disabled(!canSave)
                     }
                 }
             }
@@ -382,7 +399,12 @@ struct GatewaySection: View {
         }
     }
 
+    private var canSave: Bool {
+        !(draft == model.gatewayURL && model.gateway != nil)
+    }
+
     private func save() {
+        guard canSave else { return }
         do {
             try model.configure(draft)
             editing = false

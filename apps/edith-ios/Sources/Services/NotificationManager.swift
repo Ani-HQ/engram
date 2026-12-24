@@ -64,12 +64,20 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         ])
     }
 
+    var isAuthorized: Bool {
+        [.authorized, .provisional, .ephemeral].contains(authorizationStatus)
+    }
+
+    var isPushActive: Bool {
+        isAuthorized && pushRegistered
+    }
+
     func refresh() async {
         #if DEBUG
         if lockedForTesting { return }
         #endif
         authorizationStatus = await center.notificationSettings().authorizationStatus
-        if [.authorized, .provisional, .ephemeral].contains(authorizationStatus) {
+        if isAuthorized {
             UIApplication.shared.registerForRemoteNotifications()
         }
     }
@@ -90,7 +98,6 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     func didRegisterRemoteToken(_ data: Data) {
         let hex = data.map { String(format: "%02x", $0) }.joined()
         deviceToken = hex
-        pushStatusNote = nil
         let env = Self.apnsEnvironment
         Task { [weak self] in
             await self?.onDeviceToken?(hex, env)

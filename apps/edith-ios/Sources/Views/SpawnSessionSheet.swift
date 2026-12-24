@@ -18,12 +18,16 @@ struct SpawnSessionSheet: View {
     @State private var customPath = ""
     @State private var prompt = ""
     @State private var catalogTimedOut = false
+    @State private var catalogError: String?
+    @State private var catalogAttemptID = UUID()
+    @State private var confirmDismiss = false
 
     var body: some View {
         NavigationStack {
             SpawnSessionForm(
                 catalog: relay.hostCatalog,
                 catalogTimedOut: catalogTimedOut,
+                catalogError: catalogError,
                 allowed: relay.canSpawn,
                 canTypePrompt: relay.caps.contains(.ptyWrite),
                 phase: spawner.phase,
@@ -40,19 +44,54 @@ struct SpawnSessionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .foregroundStyle(Theme.ink)
+                    Button(spawner.isBusy || spawner.hasPendingPrompt ? "Close" : "Cancel") {
+                        if spawner.isBusy || spawner.hasPendingPrompt {
+                            confirmDismiss = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .foregroundStyle(Theme.ink)
                 }
+            }
+            .confirmationDialog(
+                "Session setup is still pending",
+                isPresented: $confirmDismiss,
+                titleVisibility: .visible
+            ) {
+                Button("Keep running in background") { dismiss() }
+                if spawner.hasPendingPrompt {
+                    Button("Cancel first instruction & close", role: .destructive) {
+                        spawner.cancelPendingPrompts()
+                        dismiss()
+                    }
+                }
+                Button("Stay here", role: .cancel) {}
+            } message: {
+                Text("Closing this sheet does not stop a session that has already started.")
             }
         }
         .onAppear {
             spawner.reset()
             if relay.hostCatalog == nil { refreshCatalog() }
         }
-        .task(id: relay.hostCatalog == nil) {
-            guard relay.hostCatalog == nil else { catalogTimedOut = false; return }
-            try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled { catalogTimedOut = relay.hostCatalog == nil }
+        .task(id: catalogAttemptID) {
+            guard relay.hostCatalog == nil else {
+                catalogTimedOut = false
+                catalogError = nil
+                return
+            }
+            let currentAttempt = catalogAttemptID
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            if !Task.isCancelled, catalogAttemptID == currentAttempt, relay.hostCatalog == nil {
+                catalogTimedOut = true
+            }
+        }
+        .onChange(of: relay.hostCatalog) { _, next in
+            if next != nil {
+                catalogTimedOut = false
+                catalogError = nil
+            }
         }
         .onChange(of: spawner.phase) { _, phase in
             if case .started = phase { dismiss() }
@@ -61,7 +100,17 @@ struct SpawnSessionSheet: View {
 
     private func refreshCatalog() {
         catalogTimedOut = false
-        Task { await relay.refreshHostCatalog() }
+        catalogError = nil
+        let attempt = UUID()
+        catalogAttemptID = attempt
+        Task {
+            do {
+                try await relay.refreshHostCatalog()
+            } catch {
+                guard catalogAttemptID == attempt else { return }
+                catalogError = "Couldn’t reach your Mac to load agents."
+            }
+        }
     }
 
     private func start() {
@@ -77,6 +126,7 @@ struct SpawnSessionSheet: View {
 struct SpawnSessionForm: View {
     let catalog: HostCatalog?
     let catalogTimedOut: Bool
+    var catalogError: String? = nil
     let allowed: Bool
     let canTypePrompt: Bool
     let phase: SpawnSessionCoordinator.Phase
@@ -92,6 +142,7 @@ struct SpawnSessionForm: View {
     @FocusState private var pathFocused: Bool
     @FocusState private var promptFocused: Bool
     @State private var showAllRepos = false
+    @State private var didApplyInitialDefaults = false
 
     static func resolve(_ choice: SpawnDirectoryChoice?, customPath: String,
                         catalog: HostCatalog) -> (path: String, repoID: String?)? {
@@ -136,13 +187,21 @@ struct SpawnSessionForm: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s6) {
+                if !allowed {
+                    Notice(text: SpawnFailure.notPermitted.message, icon: "lock", tone: .warning)
+                }
                 if let catalog {
-                    if !allowed {
-                        Notice(text: SpawnFailure.notPermitted.message, icon: "lock", tone: .warning)
-                    }
                     agents(catalog)
                     directories(catalog)
                     firstInstruction
+                } else if let catalogError {
+                    EmptyStateCard(
+                        glyph: "circle-alert",
+                        title: "Couldn’t load agent list",
+                        message: catalogError,
+                        actionTitle: "Refresh",
+                        action: onRefresh
+                    )
                 } else if catalogTimedOut {
                     EmptyStateCard(
                         glyph: "circle-alert",
@@ -172,23 +231,25 @@ struct SpawnSessionForm: View {
         .foregroundStyle(Theme.ink)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if catalog != nil {
+            if catalog != nil || hasBottomStatus {
                 VStack(spacing: 0) {
                     InsetDivider(color: Theme.line)
                     VStack(spacing: DS.s3) {
                         if hasBottomStatus {
                             status
                         }
-                        Button(action: onStart) {
-                            LoadingLabel(
-                                title: "Start session",
-                                loadingTitle: loadingCTATitle,
-                                glyph: "plus",
-                                isLoading: busy
-                            )
+                        if catalog != nil {
+                            Button(action: onStart) {
+                                LoadingLabel(
+                                    title: "Start session",
+                                    loadingTitle: loadingCTATitle,
+                                    glyph: "plus",
+                                    isLoading: busy
+                                )
+                            }
+                            .buttonStyle(PrimaryAction(isLoading: busy))
+                            .disabled(!canStart)
                         }
-                        .buttonStyle(PrimaryAction(isLoading: busy))
-                        .disabled(!canStart)
                     }
                     .padding(.horizontal, DS.s5)
                     .padding(.vertical, DS.s3)
@@ -197,17 +258,32 @@ struct SpawnSessionForm: View {
                 .background(.regularMaterial)
             }
         }
-        .onAppear(perform: applyDefaults)
-        .onChange(of: catalog) { applyDefaults() }
+        .onAppear(perform: reconcileSelection)
+        .onChange(of: catalog) { reconcileSelection() }
     }
 
-    private func applyDefaults() {
+    private func reconcileSelection() {
         guard let catalog else { return }
-        if agentID == nil || !catalog.installedAgents.contains(where: { $0.id == agentID }) {
-            agentID = catalog.installedAgents.first?.id
+        if !didApplyInitialDefaults {
+            didApplyInitialDefaults = true
+            if agentID == nil || !catalog.installedAgents.contains(where: { $0.id == agentID }) {
+                agentID = catalog.installedAgents.first?.id
+            }
+            if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) {
+                directory = nil
+            }
+            if directory == nil {
+                directory = catalog.repos.first.map { .repo($0.id) } ?? .custom
+            }
+            return
         }
-        if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) { directory = nil }
-        if directory == nil { directory = catalog.repos.first.map { .repo($0.id) } ?? .custom }
+        // On subsequent refreshes, invalidate disappearing selections without auto-switching.
+        if let currentAgent = agentID, !catalog.installedAgents.contains(where: { $0.id == currentAgent }) {
+            agentID = nil
+        }
+        if case .repo(let id) = directory, !catalog.repos.contains(where: { $0.id == id }) {
+            directory = nil
+        }
     }
 
     // MARK: Sections
@@ -228,7 +304,11 @@ struct SpawnSessionForm: View {
                 GroupedListCard {
                     ForEach(Array(catalog.installedAgents.enumerated()), id: \.element.id) { index, agent in
                         if index > 0 { InsetDivider(inset: DS.s4 + DS.markLG + DS.s3) }
-                        selectableRow(selected: agentID == agent.id, label: agent.label) {
+                        selectableRow(
+                            selected: agentID == agent.id,
+                            label: agent.label,
+                            value: agent.wrapped ? "Auto-wrapped" : nil
+                        ) {
                             agentID = agent.id
                         } content: {
                             BrandMark(name: agent.id, size: DS.markLG)
@@ -257,7 +337,12 @@ struct SpawnSessionForm: View {
             GroupedListCard {
                 ForEach(Array(visibleRepos.enumerated()), id: \.element.id) { index, repo in
                     if index > 0 { InsetDivider(inset: DS.s4) }
-                    selectableRow(selected: directory == .repo(repo.id), label: repo.name) {
+                    let displayPath = abbreviate(repo.path, home: catalog.inferredHome)
+                    selectableRow(
+                        selected: directory == .repo(repo.id),
+                        label: repo.name,
+                        value: displayPath
+                    ) {
                         directory = .repo(repo.id)
                     } content: {
                         VStack(alignment: .leading, spacing: DS.s0_5) {
@@ -265,7 +350,7 @@ struct SpawnSessionForm: View {
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(Theme.ink)
                                 .lineLimit(1)
-                            Text(abbreviate(repo.path, home: catalog.inferredHome))
+                            Text(displayPath)
                                 .font(Theme.monoSmall)
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
@@ -380,7 +465,7 @@ struct SpawnSessionForm: View {
     // MARK: Pieces
 
     private func selectableRow<Content: View>(
-        selected: Bool, label: String, action: @escaping () -> Void, @ViewBuilder content: () -> Content
+        selected: Bool, label: String, value: String? = nil, action: @escaping () -> Void, @ViewBuilder content: () -> Content
     ) -> some View {
         Button(action: action) {
             HStack(spacing: DS.s3) {
@@ -399,6 +484,7 @@ struct SpawnSessionForm: View {
         }
         .buttonStyle(TactilePressStyle(cornerRadius: 0))
         .accessibilityLabel(label)
+        .accessibilityValue(value ?? "")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
