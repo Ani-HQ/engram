@@ -1093,11 +1093,44 @@ enum HostPreset: String {
 
 @MainActor
 final class DaemonController: ObservableObject {
+    struct ScopeSaveError: Equatable {
+        let message: String
+        let connectionId: String
+        let tokenName: String?
+        let accessMode: String
+        let spheres: [String]
+    }
+
+    struct ActionFeedback: Equatable {
+        enum Tone: Equatable {
+            case neutral
+            case accent
+            case warning
+            case danger
+        }
+
+        let tone: Tone
+        let message: String
+    }
+
+    struct RemoteActionError: Equatable {
+        enum Action: Equatable {
+            case pair
+            case cancel
+            case revoke(deviceId: String)
+        }
+
+        let action: Action
+        let title: String
+        let message: String
+    }
+
     @Published var overview: AdminOverview?
     @Published var lastMessage: String = "Checking local hub..."
+    @Published var actionFeedback: ActionFeedback?
     @Published var isBusy: Bool = false
-    @Published var busyHarness: String?
-    @Published var busyApprovalId: String?
+    @Published var busyHarnesses: Set<String> = []
+    @Published var busyApprovalIds: Set<String> = []
     @Published var selectedHostPreset: HostPreset = .cloud
     @Published var customHost = ""
     var signInHost: String? { selectedHostPreset.origin(customHost: customHost) }
@@ -1108,6 +1141,8 @@ final class DaemonController: ObservableObject {
     @Published var showDelegateComposer: Bool = false
     @Published var delegateComposerDismissed: Bool = false
     @Published var scopeHints: [String: String] = [:]
+    @Published var scopeSaveErrors: [String: ScopeSaveError] = [:]
+    @Published var savingScopeConnectionIds: Set<String> = []
     @Published var delegatePrompt: String = ""
     @Published var delegateSphere: String = "work"
     @Published var delegateCwd: String = ""
@@ -1116,6 +1151,7 @@ final class DaemonController: ObservableObject {
     @Published var customFolders: [WorkspaceFolderEntry] = []
     @Published var isLaunchingHandoff: Bool = false
     @Published var busyTaskId: String?
+    @Published var busyDrainIds: Set<String> = []
     @Published var expandedSteerApprovalIds: Set<String> = []
     @Published var approvalSteerNotes: [String: String] = [:]
     @Published var approvalSaveRules: Set<String> = []
@@ -1124,12 +1160,13 @@ final class DaemonController: ObservableObject {
     @Published var expandedSessionGroups: Set<String> = []
     @Published var sessionSteerNotes: [String: String] = [:]
     @Published var sessionSaveRules: Set<String> = []
-    @Published var busySessionSteerId: String?
+    @Published var busySessionSteerIds: Set<String> = []
     @Published var hubBootPhase: HubBootPhase = .idle
     @Published var showRemotePairingCard: Bool = false
     @Published var remoteStatus: RemoteStatusResponse?
     @Published var isRemoteBusy: Bool = false
     @Published var remoteError: String?
+    @Published var remoteActionError: RemoteActionError?
     @Published private(set) var remotePollError: String?
     let pendingPairPermissions = PendingPairPermissions()
     let remoteCapsStore = RemoteCapsStore()
@@ -1139,12 +1176,14 @@ final class DaemonController: ObservableObject {
     @Published var remoteSyncNotice: String?
     @Published var revokingDeviceIds: Set<String> = []
 
+    private var actionFeedbackClearTask: Task<Void, Never>?
     private var remotePollID: UUID?
     private var wrapGeneration: UInt64 = 0
     private var wrapRetryTarget: Bool?
 
     typealias RemoteReply = @MainActor (Int, Data?, Error?) -> Void
     typealias RemoteRequest = @MainActor (String, String, [String: Any]?, @escaping RemoteReply) -> Void
+    private var injectedRemoteAdmin: RemoteRequest?
     private lazy var remoteAdmin: RemoteRequest = { [weak self] method, path, body, reply in
         self?.sendAdmin(method: method, path: path, body: body) { code, data, error in
             Task { @MainActor in reply(code, data, error) }
@@ -1175,7 +1214,31 @@ final class DaemonController: ObservableObject {
 
     // An injected remote transport can run without launching the daemon or notification UI.
     init(remoteAdmin: @escaping RemoteRequest) {
+        self.injectedRemoteAdmin = remoteAdmin
         self.remoteAdmin = remoteAdmin
+    }
+
+    func attachHUDControllerForTesting(_ hud: AlertHUDController) {
+        self.hudController = hud
+    }
+
+    func setActionFeedback(_ message: String, tone: ActionFeedback.Tone = .neutral, ttl: TimeInterval? = nil) {
+        actionFeedbackClearTask?.cancel()
+        actionFeedback = ActionFeedback(tone: tone, message: message)
+        if let ttl {
+            actionFeedbackClearTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(ttl * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                if self?.actionFeedback?.message == message {
+                    self?.actionFeedback = nil
+                }
+            }
+        }
+    }
+
+    func dismissActionFeedback() {
+        actionFeedbackClearTask?.cancel()
+        actionFeedback = nil
     }
 
     init() {
@@ -1281,6 +1344,8 @@ final class DaemonController: ObservableObject {
                 self.dismissedApprovalIds.insert(item.id)
                 if item.isQuestion {
                     self.resolveApproval(item, decision: "dismiss")
+                } else {
+                    self.hudController?.dismiss(alertKey: item.stableAlertKey)
                 }
             },
             onConfirmPair: { [weak self] mask in
@@ -1351,7 +1416,7 @@ final class DaemonController: ObservableObject {
 
     func cancelHubStartup() {
         bootGeneration += 1
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
             hubBootPhase = .idle
         }
         lastMessage = "Local hub paused"
@@ -1361,7 +1426,7 @@ final class DaemonController: ObservableObject {
         if hubBootPhase.isActive && !userInitiated { return }
         bootGeneration += 1
         let gen = bootGeneration
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.32, dampingFraction: 0.82))) {
             hubBootPhase = .checking
         }
         lastMessage = "Checking local hub…"
@@ -1377,18 +1442,18 @@ final class DaemonController: ObservableObject {
                 guard let self, self.bootGeneration == gen else { return }
                 let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data != nil
                 if ok {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                         self.hubBootPhase = .loadingWorkspace
                     }
                     self.lastMessage = "Loading agents & workspace…"
                     self.refreshOverview(force: true, bootGen: gen)
                 } else {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                         self.hubBootPhase = .launching
                     }
                     self.lastMessage = "Starting local hub…"
                     if let launchErr = self.startDaemonIfNeeded() {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.hubBootPhase = .failed(launchErr)
                         }
                         self.lastMessage = launchErr
@@ -1427,7 +1492,7 @@ final class DaemonController: ObservableObject {
                     guard let self, self.bootGeneration == generation else { return }
                     let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && data != nil
                     if ok && (self.hubToken()?.isEmpty == false) {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                             self.hubBootPhase = .loadingWorkspace
                         }
                         self.lastMessage = "Loading agents & workspace…"
@@ -1476,6 +1541,12 @@ final class DaemonController: ObservableObject {
         body: [String: Any]? = nil,
         completion: @escaping @Sendable (Int, Data?, Error?) -> Void
     ) {
+        if let transport = injectedRemoteAdmin {
+            transport(method, path, body) { code, data, error in
+                completion(code, data, error)
+            }
+            return
+        }
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return }
         guard let token = hubToken(), !token.isEmpty else {
             let err = NSError(
@@ -1549,12 +1620,12 @@ final class DaemonController: ObservableObject {
                     self.consecutiveOverviewFailures += 1
                     let detail = error?.localizedDescription ?? (code > 0 ? "HTTP \(code)" : "Local hub unreachable")
                     if let bootGen, bootGen == self.bootGeneration {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.hubBootPhase = .failed(detail)
                         }
                         self.lastMessage = "Startup failed: \(detail)"
                     } else if self.overview == nil || self.consecutiveOverviewFailures >= 3 {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.overview = nil
                         }
                         self.lastMessage = "Hub offline: \(detail)"
@@ -1590,38 +1661,46 @@ final class DaemonController: ObservableObject {
     }
 
     func connectAgent(_ harness: String) {
-        busyHarness = harness
-        sendAdmin(method: "POST", path: "/admin/agents/connect", body: ["harness": harness]) { [weak self] code, _, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.busyHarness = nil
-                self.lastMessage = code == 200 ? "Connected \(harness)" : "Could not connect \(harness)"
-                self.refreshOverview()
+        guard busyHarnesses.insert(harness).inserted else { return }
+        remoteAdmin("POST", "/admin/agents/connect", ["harness": harness]) { [weak self] code, _, error in
+            guard let self else { return }
+            self.busyHarnesses.remove(harness)
+            if Self.isHTTPSuccess(code, error: error) {
+                self.setActionFeedback("Connected \(harness)", tone: .accent, ttl: 4)
+            } else {
+                self.setActionFeedback("Could not connect \(harness)", tone: .danger)
             }
+            self.refreshOverview()
         }
     }
 
     func connectAllInstalled() {
         isBusy = true
-        sendAdmin(method: "POST", path: "/admin/agents/connect", body: ["allInstalled": true]) { [weak self] code, _, _ in
+        sendAdmin(method: "POST", path: "/admin/agents/connect", body: ["allInstalled": true]) { [weak self] code, _, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isBusy = false
-                self.lastMessage = code == 200 ? "Connected detected agents" : "Failed connecting agents"
+                if Self.isHTTPSuccess(code, error: error) {
+                    self.setActionFeedback("Connected detected agents", tone: .accent, ttl: 4)
+                } else {
+                    self.setActionFeedback("Failed connecting agents", tone: .danger)
+                }
                 self.refreshOverview()
             }
         }
     }
 
     func disconnectAgent(_ harness: String) {
-        busyHarness = harness
-        sendAdmin(method: "POST", path: "/admin/agents/disconnect", body: ["harness": harness, "revokeToken": true]) { [weak self] code, _, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.busyHarness = nil
-                self.lastMessage = code == 200 ? "Disconnected \(harness)" : "Could not disconnect \(harness)"
-                self.refreshOverview()
+        guard busyHarnesses.insert(harness).inserted else { return }
+        remoteAdmin("POST", "/admin/agents/disconnect", ["harness": harness, "revokeToken": true]) { [weak self] code, _, error in
+            guard let self else { return }
+            self.busyHarnesses.remove(harness)
+            if Self.isHTTPSuccess(code, error: error) {
+                self.setActionFeedback("Disconnected \(harness)", tone: .neutral, ttl: 4)
+            } else {
+                self.setActionFeedback("Could not disconnect \(harness)", tone: .danger)
             }
+            self.refreshOverview()
         }
     }
 
@@ -1632,6 +1711,7 @@ final class DaemonController: ObservableObject {
         currentSpheres: [String],
         toggling slug: String
     ) {
+        guard !savingScopeConnectionIds.contains(connectionId) else { return }
         let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
         if allSelected {
             scopeHints.removeValue(forKey: connectionId)
@@ -1654,7 +1734,9 @@ final class DaemonController: ObservableObject {
     }
 
     func updateScope(connectionId: String, tokenName: String?, accessMode: String, spheres: [String]) {
+        guard savingScopeConnectionIds.insert(connectionId).inserted else { return }
         scopeHints.removeValue(forKey: connectionId)
+        scopeSaveErrors.removeValue(forKey: connectionId)
         var payload: [String: Any] = [
             "connectionId": connectionId,
             "accessMode": accessMode,
@@ -1665,14 +1747,32 @@ final class DaemonController: ObservableObject {
         }
         remoteAdmin("POST", "/admin/permissions/scope", payload) { [weak self] code, _, error in
             guard let self else { return }
+            self.savingScopeConnectionIds.remove(connectionId)
             if Self.isHTTPSuccess(code, error: error) {
-                self.lastMessage = "Permissions updated"
+                self.setActionFeedback("Permissions updated", tone: .accent, ttl: 4)
                 self.refreshOverview()
             } else {
-                self.scopeHints[connectionId] = "Could not save permissions (HTTP \(code))."
-                self.lastMessage = "Could not save permissions (HTTP \(code))"
+                let message = "Could not save permissions (HTTP \(code))."
+                self.scopeSaveErrors[connectionId] = ScopeSaveError(
+                    message: message,
+                    connectionId: connectionId,
+                    tokenName: tokenName,
+                    accessMode: accessMode,
+                    spheres: spheres
+                )
+                self.setActionFeedback(message, tone: .danger)
             }
         }
+    }
+
+    func retryScopeSave(connectionId: String) {
+        guard let failed = scopeSaveErrors[connectionId] else { return }
+        updateScope(
+            connectionId: failed.connectionId,
+            tokenName: failed.tokenName,
+            accessMode: failed.accessMode,
+            spheres: failed.spheres
+        )
     }
 
     func previewRule() {
@@ -1744,17 +1844,11 @@ final class DaemonController: ObservableObject {
         optionId: String? = nil,
         answerText: String? = nil
     ) {
+        guard busyApprovalIds.insert(item.id).inserted else { return }
         if item.isQuestion && decision == "dismiss" {
             dismissedApprovalIds.insert(item.id)
         }
-        if Self.isRunningInsideAppBundle {
-            let center = UNUserNotificationCenter.current()
-            center.removeDeliveredNotifications(withIdentifiers: [item.stableAlertKey])
-            center.removePendingNotificationRequests(withIdentifiers: [item.stableAlertKey])
-            activeNotifiedKeys.remove(item.stableAlertKey)
-        }
-        hudController?.dismiss(alertKey: item.stableAlertKey)
-        busyApprovalId = item.id
+        hudController?.markPending(alertKey: item.stableAlertKey)
         var payload: [String: Any] = [
             "kind": item.kind,
             "id": item.rawId,
@@ -1782,23 +1876,32 @@ final class DaemonController: ObservableObject {
                 payload["rememberRule"] = true
             }
         }
-        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] code, _, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.busyApprovalId = nil
-                if Self.isHTTPSuccess(code, error: error) {
-                    self.approvalSteerNotes.removeValue(forKey: item.id)
-                    self.approvalSaveRules.remove(item.id)
-                    self.expandedSteerApprovalIds.remove(item.id)
-                    if !openedAgent {
-                        self.lastMessage = !steer.isEmpty ? "Decision and note sent" : "Decision saved"
-                    }
-                } else {
-                    self.dismissedApprovalIds.remove(item.id)
-                    self.lastMessage = "Could not apply decision"
+        remoteAdmin("POST", "/admin/approvals/resolve", payload) { [weak self] code, _, error in
+            guard let self else { return }
+            self.busyApprovalIds.remove(item.id)
+            if Self.isHTTPSuccess(code, error: error) {
+                if Self.isRunningInsideAppBundle {
+                    let center = UNUserNotificationCenter.current()
+                    center.removeDeliveredNotifications(withIdentifiers: [item.stableAlertKey])
+                    center.removePendingNotificationRequests(withIdentifiers: [item.stableAlertKey])
+                    self.activeNotifiedKeys.remove(item.stableAlertKey)
                 }
-                self.refreshOverview()
+                self.hudController?.dismiss(alertKey: item.stableAlertKey)
+                self.seenRemoteAlertKeys.insert(item.stableAlertKey)
+                self.approvalSteerNotes.removeValue(forKey: item.id)
+                self.approvalSaveRules.remove(item.id)
+                self.expandedSteerApprovalIds.remove(item.id)
+                if !openedAgent {
+                    self.setActionFeedback(!steer.isEmpty ? "Decision and note sent" : "Decision saved", tone: .accent, ttl: 4)
+                }
+            } else {
+                self.dismissedApprovalIds.remove(item.id)
+                self.seenRemoteAlertKeys.remove(item.stableAlertKey)
+                let message = "Could not apply decision (HTTP \(code))."
+                self.hudController?.restore(item: item, alertKey: item.stableAlertKey, error: message)
+                self.setActionFeedback(message, tone: .danger)
             }
+            self.refreshOverview()
         }
     }
 
@@ -1826,7 +1929,7 @@ final class DaemonController: ObservableObject {
     func steerActiveSession(_ session: ActiveSessionEntry) {
         let note = (sessionSteerNotes[session.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !note.isEmpty else { return }
-        busySessionSteerId = session.id
+        guard busySessionSteerIds.insert(session.id).inserted else { return }
         var payload: [String: Any] = [
             "runtime": session.runtime,
             "repoKey": session.repoKey,
@@ -1837,20 +1940,18 @@ final class DaemonController: ObservableObject {
         if let sid = session.sessionId, !sid.isEmpty {
             payload["sessionId"] = sid
         }
-        sendAdmin(method: "POST", path: "/admin/sessions/steer", body: payload) { [weak self] code, _, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.busySessionSteerId = nil
-                if Self.isHTTPSuccess(code, error: error) {
-                    self.sessionSteerNotes.removeValue(forKey: session.id)
-                    self.sessionSaveRules.remove(session.id)
-                    self.expandedSteerSessionIds.remove(session.id)
-                    self.lastMessage = "Steering queued for \(session.label)"
-                } else {
-                    self.lastMessage = "Could not queue steering note"
-                }
-                self.refreshOverview()
+        remoteAdmin("POST", "/admin/sessions/steer", payload) { [weak self] code, _, error in
+            guard let self else { return }
+            self.busySessionSteerIds.remove(session.id)
+            if Self.isHTTPSuccess(code, error: error) {
+                self.sessionSteerNotes.removeValue(forKey: session.id)
+                self.sessionSaveRules.remove(session.id)
+                self.expandedSteerSessionIds.remove(session.id)
+                self.setActionFeedback("Steering queued for \(session.label)", tone: .accent, ttl: 4)
+            } else {
+                self.setActionFeedback("Could not queue steering note", tone: .danger)
             }
+            self.refreshOverview()
         }
     }
 
@@ -2078,6 +2179,9 @@ final class DaemonController: ObservableObject {
             }
             resolveApproval(item, decision: decision)
         } else if !payload.rawId.isEmpty {
+            let busyKey = payload.alertKey
+            guard busyApprovalIds.insert(busyKey).inserted else { return }
+            hudController?.markPending(alertKey: payload.alertKey)
             var body: [String: Any] = [
                 "kind": payload.kind,
                 "id": payload.rawId,
@@ -2092,23 +2196,32 @@ final class DaemonController: ObservableObject {
             if let note = steeringNote, !note.isEmpty {
                 body["steeringNote"] = note
             }
-            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, error in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if Self.isHTTPSuccess(code, error: error) {
-                        self.lastMessage = steeringNote != nil ? "Steering sent" : "Decision saved"
+            remoteAdmin("POST", "/admin/approvals/resolve", body) { [weak self] code, _, error in
+                guard let self else { return }
+                self.busyApprovalIds.remove(busyKey)
+                if Self.isHTTPSuccess(code, error: error) {
+                    if Self.isRunningInsideAppBundle {
+                        let center = UNUserNotificationCenter.current()
+                        center.removeDeliveredNotifications(withIdentifiers: [payload.alertKey])
+                        center.removePendingNotificationRequests(withIdentifiers: [payload.alertKey])
+                        self.activeNotifiedKeys.remove(payload.alertKey)
                     }
-                    self.refreshOverview()
+                    self.hudController?.dismiss(alertKey: payload.alertKey)
+                    self.seenRemoteAlertKeys.insert(payload.alertKey)
+                    self.setActionFeedback(steeringNote != nil ? "Steering sent" : "Decision saved", tone: .accent, ttl: 4)
+                } else {
+                    self.seenRemoteAlertKeys.remove(payload.alertKey)
+                    let message = "Could not apply decision (HTTP \(code))."
+                    self.hudController?.restore(
+                        item: self.recentRemoteAlertsByKey[payload.alertKey],
+                        alertKey: payload.alertKey,
+                        error: message
+                    )
+                    self.setActionFeedback(message, tone: .danger)
                 }
+                self.refreshOverview()
             }
         }
-        if Self.isRunningInsideAppBundle {
-            let center = UNUserNotificationCenter.current()
-            center.removeDeliveredNotifications(withIdentifiers: [payload.alertKey])
-            center.removePendingNotificationRequests(withIdentifiers: [payload.alertKey])
-            activeNotifiedKeys.remove(payload.alertKey)
-        }
-        hudController?.dismiss(alertKey: payload.alertKey)
     }
 
     private func handleNotificationClick(payload: NotificationFocusPayload) {
@@ -2194,18 +2307,22 @@ final class DaemonController: ObservableObject {
                 if seenRemoteAlertKeys.contains(key) {
                     continue
                 }
-                seenRemoteAlertKeys.insert(key)
                 if isInitialSeed {
                     if let created = item.createdDate, now.timeIntervalSince(created) > 120 {
+                        seenRemoteAlertKeys.insert(key)
                         continue
                     } else if item.createdDate == nil {
+                        seenRemoteAlertKeys.insert(key)
                         continue
                     }
                 }
 
                 if useHUD {
-                    hudController?.present(item)
-                    NSSound(named: NSSound.Name("Pop"))?.play()
+                    let alreadyShown = hudController?.items.contains(where: { $0.stableAlertKey == key }) == true
+                    if !alreadyShown {
+                        hudController?.present(item)
+                        NSSound(named: NSSound.Name("Pop"))?.play()
+                    }
                 }
 
                 let content = UNMutableNotificationContent()
@@ -2272,8 +2389,13 @@ final class DaemonController: ObservableObject {
                 content.userInfo = info
 
                 let req = UNNotificationRequest(identifier: key, content: content, trigger: nil)
-                center.add(req, withCompletionHandler: nil)
-                activeNotifiedKeys.insert(key)
+                center.add(req) { [weak self] error in
+                    guard error == nil else { return }
+                    Task { @MainActor in
+                        self?.activeNotifiedKeys.insert(key)
+                        self?.seenRemoteAlertKeys.insert(key)
+                    }
+                }
             }
         } else {
             hasSeededInitialAlerts = true
@@ -2305,9 +2427,13 @@ final class DaemonController: ObservableObject {
                     let sent = (obj["sent"] as? Int) ?? 0
                     let pending = (obj["walPending"] as? Int) ?? 0
                     let failed = (obj["walFailed"] as? Int) ?? (obj["failed"] as? Int) ?? 0
-                    self.lastMessage = "\(sent) sent · \(pending) pending · \(failed) failed"
+                    self.setActionFeedback(
+                        "\(sent) sent · \(pending) pending · \(failed) failed",
+                        tone: failed > 0 ? .warning : .accent,
+                        ttl: 5
+                    )
                 } else {
-                    self.lastMessage = "Sync failed"
+                    self.setActionFeedback("Sync failed", tone: .danger)
                 }
                 self.refreshOverview(force: true)
             }
@@ -2316,29 +2442,35 @@ final class DaemonController: ObservableObject {
 
     func dismissFailedSync() {
         isBusy = true
-        sendAdmin(method: "POST", path: "/admin/wal/dismiss-failed", body: [:]) { [weak self] code, data, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isBusy = false
-                if Self.isHTTPSuccess(code, error: error),
-                   let data,
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let dismissed = obj["dismissed"] as? Int {
-                    self.lastMessage = "Dismissed \(dismissed) failed \(dismissed == 1 ? "event" : "events")"
-                } else {
-                    self.lastMessage = "Could not dismiss failed events"
-                }
-                self.refreshOverview(force: true)
+        remoteAdmin("POST", "/admin/wal/dismiss-failed", [:]) { [weak self] code, data, error in
+            guard let self else { return }
+            self.isBusy = false
+            if Self.isHTTPSuccess(code, error: error),
+               let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let dismissed = obj["dismissed"] as? Int {
+                self.setActionFeedback(
+                    "Dismissed \(dismissed) failed \(dismissed == 1 ? "event" : "events")",
+                    tone: .accent,
+                    ttl: 4
+                )
+            } else {
+                self.setActionFeedback("Could not dismiss failed events", tone: .danger)
             }
+            self.refreshOverview(force: true)
         }
     }
 
     func unlinkMac() {
-        sendAdmin(method: "POST", path: "/admin/auth/unlink", body: [:]) { [weak self] _, _, _ in
-            Task { @MainActor in
-                self?.compiledRule = nil
-                self?.refreshOverview()
+        remoteAdmin("POST", "/admin/auth/unlink", [:]) { [weak self] code, _, error in
+            guard let self else { return }
+            if Self.isHTTPSuccess(code, error: error) {
+                self.compiledRule = nil
+                self.setActionFeedback("Mac unlinked", tone: .neutral, ttl: 4)
+            } else {
+                self.setActionFeedback("Could not unlink Mac (HTTP \(code))", tone: .danger)
             }
+            self.refreshOverview()
         }
     }
 
@@ -2486,13 +2618,19 @@ final class DaemonController: ObservableObject {
         lastMessage = "Pick-up prompt copied (⌘V)"
     }
 
-    func launchQuickDelegate(ov: AdminOverview) {
+    func launchQuickDelegate(ov: AdminOverview, viaKeyboard: Bool = false) {
+        guard !isLaunchingHandoff else { return }
         let note = delegatePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !note.isEmpty else { return }
         let targets = availableTargets(ov)
-        let selectedTarget = targets.first { $0.id == delegateTargetId } ?? targets.first
+        guard let selectedTarget = targets.first(where: { $0.id == delegateTargetId }) ?? targets.first else {
+            return
+        }
         let folderPath = !delegateCwd.isEmpty ? delegateCwd : (availableFolders(ov).first?.path ?? "")
-        let needsGrant = selectedTarget.map { !isClearedForSphere($0.spheres, taskSphere: delegateSphere) && $0.canManageScope } ?? false
+        let needsGrant = !isClearedForSphere(selectedTarget.spheres, taskSphere: delegateSphere) && selectedTarget.canManageScope
+        if viaKeyboard && needsGrant {
+            return
+        }
 
         launchHandoff(
             taskId: nil,
@@ -2510,6 +2648,7 @@ final class DaemonController: ObservableObject {
     }
 
     func launchTaskHandoff(task: HandoffTaskEntry, target: HandoffTarget, cwd: String?, grantSphere: Bool) {
+        guard !isLaunchingHandoff else { return }
         launchHandoff(
             taskId: task.taskId,
             canvasId: task.canvasId,
@@ -2539,9 +2678,10 @@ final class DaemonController: ObservableObject {
         clearQuickComposer: Bool = false,
         busyId: String? = nil
     ) {
+        guard !isLaunchingHandoff, let target else { return }
         isLaunchingHandoff = true
         busyTaskId = busyId
-        lastMessage = "Preparing handoff to \(target?.label ?? "agent")..."
+        lastMessage = "Preparing handoff to \(target.label)..."
 
         var payload: [String: Any] = [
             "sphere": sphere,
@@ -2554,88 +2694,88 @@ final class DaemonController: ObservableObject {
         if let next, !next.isEmpty { payload["next"] = next }
         if let project, !project.isEmpty { payload["project"] = project }
         if !cwd.isEmpty { payload["cwd"] = cwd }
-        if let target {
-            if let harness = target.harness, !harness.isEmpty {
-                payload["targetHarness"] = harness
-            }
-            payload["targetLabel"] = target.label
-            if let cid = target.connectionId, !cid.isEmpty {
-                payload["connectionId"] = cid
-            }
-            if let tn = target.tokenName, !tn.isEmpty {
-                payload["tokenName"] = tn
-            }
+        if let harness = target.harness, !harness.isEmpty {
+            payload["targetHarness"] = harness
+        }
+        payload["targetLabel"] = target.label
+        if let cid = target.connectionId, !cid.isEmpty {
+            payload["connectionId"] = cid
+        }
+        if let tn = target.tokenName, !tn.isEmpty {
+            payload["tokenName"] = tn
         }
 
-        sendAdmin(method: "POST", path: "/admin/handoffs/launch", body: payload) { [weak self] code, data, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isLaunchingHandoff = false
-                self.busyTaskId = nil
-                if code == 200,
-                   let data,
-                   let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
-                   decoded.ok {
-                    if decoded.status == "draining" {
-                        self.lastMessage = decoded.message
-                        if clearQuickComposer {
-                            self.delegatePrompt = ""
-                            self.showDelegateComposer = false
-                        }
-                        self.refreshOverview()
-                    } else {
-                        if !decoded.prompt.isEmpty {
-                            self.copyToPasteboard(decoded.prompt)
-                        }
-                        self.lastMessage = decoded.message
-                        if clearQuickComposer {
-                            self.delegatePrompt = ""
-                            self.showDelegateComposer = false
-                        }
-                        self.refreshOverview()
-                        if decoded.launchMethod != "clipboard_only" {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                NSApp.keyWindow?.close()
-                            }
-                        }
+        remoteAdmin("POST", "/admin/handoffs/launch", payload) { [weak self] code, data, error in
+            guard let self else { return }
+            self.isLaunchingHandoff = false
+            self.busyTaskId = nil
+            if Self.isHTTPSuccess(code, error: error),
+               let data,
+               let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
+               decoded.ok {
+                if decoded.status == "draining" {
+                    self.setActionFeedback(decoded.message, tone: .accent, ttl: 5)
+                    if clearQuickComposer {
+                        self.delegatePrompt = ""
+                        self.showDelegateComposer = false
                     }
-                } else if let data,
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let err = obj["error"] as? String {
-                    self.lastMessage = err
+                    self.refreshOverview()
                 } else {
-                    self.lastMessage = "Could not launch handoff (HTTP \(code))"
-                }
-            }
-        }
-    }
-
-    func forceLaunchDrain(_ drainId: String) {
-        isLaunchingHandoff = true
-        lastMessage = "Launching next agent now..."
-        sendAdmin(method: "POST", path: "/admin/handoffs/drain/force", body: ["drainId": drainId]) { [weak self] code, data, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isLaunchingHandoff = false
-                if code == 200,
-                   let data,
-                   let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
-                   decoded.ok {
-                    self.seenLaunchedDrainIds.insert(drainId)
                     if !decoded.prompt.isEmpty {
                         self.copyToPasteboard(decoded.prompt)
                     }
-                    self.lastMessage = decoded.message
+                    self.setActionFeedback(decoded.message, tone: .accent, ttl: 5)
+                    if clearQuickComposer {
+                        self.delegatePrompt = ""
+                        self.showDelegateComposer = false
+                    }
                     self.refreshOverview()
                     if decoded.launchMethod != "clipboard_only" {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             NSApp.keyWindow?.close()
                         }
                     }
-                } else {
-                    self.lastMessage = "Could not force launch (HTTP \(code))"
-                    self.refreshOverview()
                 }
+            } else if let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let err = obj["error"] as? String {
+                self.setActionFeedback(err, tone: .danger)
+            } else {
+                self.setActionFeedback("Could not launch handoff (HTTP \(code))", tone: .danger)
+            }
+        }
+    }
+
+    func forceLaunchDrain(_ drainId: String) {
+        guard busyDrainIds.insert(drainId).inserted else { return }
+        guard !isLaunchingHandoff else {
+            busyDrainIds.remove(drainId)
+            return
+        }
+        isLaunchingHandoff = true
+        lastMessage = "Launching next agent now..."
+        remoteAdmin("POST", "/admin/handoffs/drain/force", ["drainId": drainId]) { [weak self] code, data, error in
+            guard let self else { return }
+            self.busyDrainIds.remove(drainId)
+            self.isLaunchingHandoff = false
+            if Self.isHTTPSuccess(code, error: error),
+               let data,
+               let decoded = try? JSONDecoder().decode(HandoffLaunchResponse.self, from: data),
+               decoded.ok {
+                self.seenLaunchedDrainIds.insert(drainId)
+                if !decoded.prompt.isEmpty {
+                    self.copyToPasteboard(decoded.prompt)
+                }
+                self.setActionFeedback(decoded.message, tone: .accent, ttl: 5)
+                self.refreshOverview()
+                if decoded.launchMethod != "clipboard_only" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        NSApp.keyWindow?.close()
+                    }
+                }
+            } else {
+                self.setActionFeedback("Could not force launch (HTTP \(code))", tone: .danger)
+                self.refreshOverview()
             }
         }
     }
@@ -2679,6 +2819,7 @@ final class DaemonController: ObservableObject {
         showRemotePairingCard.toggle()
         if showRemotePairingCard {
             remoteError = nil
+            remoteActionError = nil
             refreshWrapStatus()
             refreshRemoteStatus()
         }
@@ -2832,15 +2973,36 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    func retryRemoteAction() {
+        guard let action = remoteActionError?.action else {
+            refreshRemoteStatus()
+            return
+        }
+        switch action {
+        case .pair:
+            startRemotePairing()
+        case .cancel:
+            cancelRemotePairing()
+        case .revoke(let id):
+            revokeRemoteDevice(id)
+        }
+    }
+
     func startRemotePairing() {
         guard !isRemoteBusy else { return }
         isRemoteBusy = true
         remoteError = nil
+        remoteActionError = nil
         remoteAdmin("POST", "/admin/remote/pair", [:]) { [weak self] code, data, err in
             guard let self else { return }
             self.isRemoteBusy = false
             if let err {
                 self.remoteError = err.localizedDescription
+                self.remoteActionError = RemoteActionError(
+                    action: .pair,
+                    title: "Couldn’t start pairing",
+                    message: err.localizedDescription
+                )
                 return
             }
             if Self.isHTTPSuccess(code, error: err) {
@@ -2851,12 +3013,14 @@ final class DaemonController: ObservableObject {
                     self.lastMessage = "Pairing code copied"
                 }
                 self.refreshRemoteStatus()
-            } else if let data,
-                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let msg = obj["error"] as? String {
-                self.remoteError = msg
             } else {
-                self.remoteError = "Could not create pairing offer (HTTP \(code))"
+                let message = self.remoteFailure(err, data, fallback: "Could not create pairing offer (HTTP \(code)).")
+                self.remoteError = message
+                self.remoteActionError = RemoteActionError(
+                    action: .pair,
+                    title: "Couldn’t start pairing",
+                    message: message
+                )
             }
         }
     }
@@ -2917,6 +3081,7 @@ final class DaemonController: ObservableObject {
         pendingPairPermissions.submitting = true
         hudController?.setPendingPairBusy(true)
         remoteError = nil
+        remoteActionError = nil
         remoteAdmin("POST", "/admin/remote/cancel", [:]) { [weak self] code, data, error in
             guard let self else { return }
             self.isRemoteBusy = false
@@ -2925,8 +3090,14 @@ final class DaemonController: ObservableObject {
             } else {
                 self.hudController?.setPendingPairBusy(false)
             }
-            if code != 200 {
-                self.remoteError = self.remoteFailure(error, data, fallback: "Couldn’t cancel pairing (HTTP \(code)).")
+            if !Self.isHTTPSuccess(code, error: error) {
+                let message = self.remoteFailure(error, data, fallback: "Couldn’t cancel pairing (HTTP \(code)).")
+                self.remoteError = message
+                self.remoteActionError = RemoteActionError(
+                    action: .cancel,
+                    title: "Couldn’t cancel pairing",
+                    message: message
+                )
             }
             self.refreshRemoteStatus()
         }
@@ -2935,15 +3106,22 @@ final class DaemonController: ObservableObject {
     func revokeRemoteDevice(_ id: String) {
         guard !remoteCapsStore.isSaving(deviceId: id), revokingDeviceIds.insert(id).inserted else { return }
         remoteError = nil
+        remoteActionError = nil
         remoteAdmin("POST", "/admin/remote/revoke", ["deviceId": id]) { [weak self] code, data, err in
             guard let self else { return }
             self.revokingDeviceIds.remove(id)
-            if code == 200 {
-                self.lastMessage = "Device revoked"
+            if Self.isHTTPSuccess(code, error: err) {
+                self.setActionFeedback("Device revoked", tone: .neutral, ttl: 4)
                 self.remoteStatus?.devices.removeAll { $0.id == id }
                 self.refreshRemoteStatus()
             } else {
-                self.remoteError = self.remoteFailure(err, data, fallback: "Couldn’t revoke device (HTTP \(code)).")
+                let message = self.remoteFailure(err, data, fallback: "Couldn’t revoke device (HTTP \(code)).")
+                self.remoteError = message
+                self.remoteActionError = RemoteActionError(
+                    action: .revoke(deviceId: id),
+                    title: "Couldn’t revoke device",
+                    message: message
+                )
             }
         }
     }
@@ -3208,6 +3386,22 @@ struct MenuBarPopoverView: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            if let feedback = controller.actionFeedback {
+                let noticeTone: EdithNotice<EmptyView>.Tone = {
+                    switch feedback.tone {
+                    case .neutral: return .neutral
+                    case .accent: return .accent
+                    case .warning: return .warning
+                    case .danger: return .danger
+                    }
+                }()
+                EdithNotice(
+                    tone: noticeTone,
+                    title: feedback.message,
+                    onDismiss: { controller.dismissActionFeedback() }
+                )
+            }
         }
     }
 
@@ -3378,8 +3572,18 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            if let err = controller.remoteError ?? controller.remotePollError, !err.isEmpty {
-                EdithNotice(tone: .warning, title: "Couldn’t refresh devices", message: err) {
+            if let actionErr = controller.remoteActionError {
+                EdithNotice(tone: .warning, title: actionErr.title, message: actionErr.message) {
+                    HStack {
+                        Spacer()
+                        Button("Retry") {
+                            controller.retryRemoteAction()
+                        }
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                    }
+                }
+            } else if let pollErr = controller.remotePollError, !pollErr.isEmpty {
+                EdithNotice(tone: .warning, title: "Couldn’t refresh devices", message: pollErr) {
                     HStack {
                         Spacer()
                         Button("Retry") {
@@ -3521,7 +3725,7 @@ struct MenuBarPopoverView: View {
                         set: { controller.approvalSteerNotes[item.id] = $0 }
                     ),
                     saveRule: saveRule,
-                    isBusy: controller.busyApprovalId == item.id,
+                    isBusy: controller.busyApprovalIds.contains(item.id),
                     onGoToAgent: {
                         controller.openAgentAndResolve(item)
                     },
@@ -3729,7 +3933,7 @@ struct MenuBarPopoverView: View {
 
                             Spacer()
                         }
-                        .disabled(controller.busyApprovalId == item.id)
+                        .disabled(controller.busyApprovalIds.contains(item.id))
                     }
                 }
 
@@ -3839,7 +4043,7 @@ struct MenuBarPopoverView: View {
                 set: { controller.sessionSteerNotes[session.id] = $0 }
             ),
             saveRule: saveRule,
-            isBusy: controller.busySessionSteerId == session.id,
+            isBusy: controller.busySessionSteerIds.contains(session.id),
             siblingCount: siblingCount,
             isGroupExpanded: isGroupExpanded,
             onToggleGroup: onToggleGroup,
@@ -4090,7 +4294,7 @@ struct MenuBarPopoverView: View {
             if showComposer {
                 EdithCard(fill: .surface, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
                     EdithTextField(placeholder: "Describe the task…", text: $controller.delegatePrompt) {
-                        controller.launchQuickDelegate(ov: ov)
+                        controller.launchQuickDelegate(ov: ov, viaKeyboard: true)
                     }
 
                     ViewThatFits(in: .horizontal) {
@@ -4310,16 +4514,19 @@ struct MenuBarPopoverView: View {
             .fixedSize(horizontal: false, vertical: true)
 
             if drain.status == "waiting_for_checkpoint" {
+                let isDrainBusy = controller.busyDrainIds.contains(drain.id)
                 HStack(spacing: EdithTokens.Space.sm) {
-                    Button("Launch now") {
+                    Button(isDrainBusy ? "Launching…" : "Launch now") {
                         controller.forceLaunchDrain(drain.id)
                     }
-                    .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                    .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isDrainBusy, loadingVariant: .drive))
+                    .disabled(isDrainBusy || controller.isLaunchingHandoff)
 
                     Button("Cancel") {
                         controller.cancelDrain(drain.id)
                     }
                     .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                    .disabled(isDrainBusy)
 
                     Spacer()
                 }
@@ -4551,8 +4758,8 @@ struct MenuBarPopoverView: View {
                                 Button("Connect") {
                                     controller.connectAgent(tool.harness)
                                 }
-                                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.busyHarness == tool.harness, loadingVariant: .dots))
-                                .disabled(controller.busyHarness == tool.harness)
+                                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.busyHarnesses.contains(tool.harness), loadingVariant: .dots))
+                                .disabled(controller.busyHarnesses.contains(tool.harness))
                             }
                             .padding(.horizontal, EdithTokens.Space.md)
                             .padding(.vertical, EdithTokens.Space.sm)
@@ -4573,7 +4780,7 @@ struct MenuBarPopoverView: View {
 
     private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool) -> some View {
         let isExpanded = expandedId == "local:\(agent.harness)"
-        let isBusy = controller.busyHarness == agent.harness
+        let isBusy = controller.busyHarnesses.contains(agent.harness)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: EdithTokens.Space.sm) {
@@ -4778,6 +4985,7 @@ struct MenuBarPopoverView: View {
     ) -> some View {
         let hairline = 1 / max(1, scale)
         let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
+        let isSaving = controller.savingScopeConnectionIds.contains(connectionId)
 
         return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
             HStack(spacing: EdithTokens.Space.xxs) {
@@ -4794,6 +5002,8 @@ struct MenuBarPopoverView: View {
                 RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
                     .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
             )
+            .disabled(isSaving)
+            .opacity(isSaving ? 0.55 : 1)
 
             WrapChipFlow(spacing: EdithTokens.Space.xs) {
                 SphereToggleChip(label: "All compartments", selected: allSelected) {
@@ -4812,6 +5022,17 @@ struct MenuBarPopoverView: View {
                     }
                 }
             }
+            .disabled(isSaving)
+            .opacity(isSaving ? 0.55 : 1)
+
+            if isSaving {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Saving permissions", accessible: false)
+                    Text("Saving permissions…")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
+                }
+            }
 
             if let hint = controller.scopeHints[connectionId] {
                 EdithNotice(tone: .warning, title: hint) {
@@ -4821,6 +5042,20 @@ struct MenuBarPopoverView: View {
                             controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
                         }
                         .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                        .disabled(isSaving)
+                    }
+                }
+            }
+
+            if let saveError = controller.scopeSaveErrors[connectionId] {
+                EdithNotice(tone: .danger, title: saveError.message) {
+                    HStack {
+                        Spacer()
+                        Button("Retry") {
+                            controller.retryScopeSave(connectionId: connectionId)
+                        }
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                        .disabled(isSaving)
                     }
                 }
             }
@@ -4839,6 +5074,7 @@ struct MenuBarPopoverView: View {
                 ) {
                     controller.previewRule()
                 }
+                .disabled(controller.isCompilingRule)
                 .onChange(of: controller.ruleInput) { _, newValue in
                     if let existing = controller.compiledRule,
                        existing.sourceNl != newValue.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -4869,6 +5105,7 @@ struct MenuBarPopoverView: View {
                             controller.compiledRule = nil
                         }
                         .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                        .disabled(controller.isCompilingRule)
 
                         Spacer()
 
@@ -5845,9 +6082,9 @@ private struct NativeOptionRowButton: View {
                     .font(EdithTokens.Typography.count)
                     .foregroundStyle(
                         tone == "primary"
-                            ? EdithBrand.accentInk.opacity(0.75)
+                            ? EdithBrand.accentInk
                             : tone == "danger"
-                                ? EdithBrand.danger.opacity(0.85)
+                                ? EdithBrand.danger
                                 : EdithBrand.muted
                     )
                     .frame(width: 14, alignment: .leading)
@@ -5881,7 +6118,7 @@ private struct NativeOptionRowButton: View {
                 if let desc = option.description, !desc.isEmpty, tone == "primary" || tone == "danger" {
                     Text(desc)
                         .font(EdithTokens.Typography.compact)
-                        .foregroundStyle(tone == "primary" ? EdithBrand.accentInk.opacity(0.82) : EdithBrand.danger.opacity(0.78))
+                        .foregroundStyle(tone == "primary" ? EdithBrand.accentInk : EdithBrand.danger)
                         .lineLimit(1)
                 }
             }
@@ -6229,6 +6466,7 @@ private struct HostPill: View {
                 .contentShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -6247,7 +6485,7 @@ private struct SphereToggleChip: View {
                     .lineLimit(1)
             }
             .font(EdithTokens.Typography.compact)
-            .foregroundStyle(selected ? EdithBrand.accent : EdithBrand.muted)
+            .foregroundStyle(selected ? EdithBrand.accentText : EdithBrand.muted)
             .padding(.horizontal, EdithTokens.Space.sm)
             .frame(minHeight: EdithTokens.Size.compactControl)
             .background(selected ? EdithBrand.accentTint : EdithBrand.surface, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
@@ -6257,6 +6495,7 @@ private struct SphereToggleChip: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -6533,6 +6772,8 @@ final class AlertHUDController: ObservableObject {
     @Published var draftNotes: [String: String] = [:]
     @Published var hoveredKeys: Set<String> = []
     @Published var selectedOptions: [String: String] = [:]
+    @Published var pendingAlertKeys: Set<String> = []
+    @Published var alertErrors: [String: String] = [:]
 
     let onApprove: (ApprovalEntry, String?) -> Void
     let onDeny: (ApprovalEntry, String?) -> Void
@@ -6608,7 +6849,7 @@ final class AlertHUDController: ObservableObject {
     }
 
     func reconcile(liveKeys: Set<String>) {
-        let stale = items.filter { !liveKeys.contains($0.stableAlertKey) }
+        let stale = items.filter { !liveKeys.contains($0.stableAlertKey) && !pendingAlertKeys.contains($0.stableAlertKey) }
         guard !stale.isEmpty else { return }
         for item in stale {
             let key = item.stableAlertKey
@@ -6617,9 +6858,30 @@ final class AlertHUDController: ObservableObject {
             hoveredKeys.remove(key)
             draftNotes.removeValue(forKey: key)
             selectedOptions.removeValue(forKey: key)
+            alertErrors.removeValue(forKey: key)
             if expandedInputKey == key { expandedInputKey = nil }
         }
-        items.removeAll { !liveKeys.contains($0.stableAlertKey) }
+        items.removeAll { !liveKeys.contains($0.stableAlertKey) && !pendingAlertKeys.contains($0.stableAlertKey) }
+        relayout()
+    }
+
+    func markPending(alertKey: String) {
+        pendingAlertKeys.insert(alertKey)
+        alertErrors.removeValue(forKey: alertKey)
+        autoHideTimers[alertKey]?.invalidate()
+        autoHideTimers.removeValue(forKey: alertKey)
+        relayout()
+    }
+
+    func restore(item: ApprovalEntry?, alertKey: String, error: String) {
+        pendingAlertKeys.remove(alertKey)
+        alertErrors[alertKey] = error
+        autoHideTimers[alertKey]?.invalidate()
+        autoHideTimers.removeValue(forKey: alertKey)
+        if let item, !items.contains(where: { $0.stableAlertKey == alertKey }) {
+            items.insert(item, at: 0)
+        }
+        ensurePanel()
         relayout()
     }
 
@@ -6629,6 +6891,8 @@ final class AlertHUDController: ObservableObject {
         hoveredKeys.remove(alertKey)
         draftNotes.removeValue(forKey: alertKey)
         selectedOptions.removeValue(forKey: alertKey)
+        pendingAlertKeys.remove(alertKey)
+        alertErrors.removeValue(forKey: alertKey)
         if expandedInputKey == alertKey { expandedInputKey = nil }
         items.removeAll { $0.stableAlertKey == alertKey }
         relayout()
@@ -6666,24 +6930,26 @@ final class AlertHUDController: ObservableObject {
 
     func selectNativeOption(for item: ApprovalEntry, option: NativeOptionEntry) {
         let key = item.stableAlertKey
-        dismiss(alertKey: key)
+        guard !pendingAlertKeys.contains(key) else { return }
+        markPending(alertKey: key)
         onSelectOption(item, option)
     }
 
     func submitSteer(for item: ApprovalEntry, decision: String) {
         let key = item.stableAlertKey
+        guard !pendingAlertKeys.contains(key) else { return }
         let note = (draftNotes[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         switch decision {
         case "approve":
+            markPending(alertKey: key)
             onApprove(item, note.isEmpty ? nil : note)
-            dismiss(alertKey: key)
         case "deny":
+            markPending(alertKey: key)
             onDeny(item, note.isEmpty ? nil : note)
-            dismiss(alertKey: key)
         default:
             guard !note.isEmpty else { return }
+            markPending(alertKey: key)
             onReply(item, note)
-            dismiss(alertKey: key)
         }
     }
 
@@ -6696,7 +6962,11 @@ final class AlertHUDController: ObservableObject {
     private func scheduleAutoHide(for item: ApprovalEntry) {
         let key = item.stableAlertKey
         autoHideTimers[key]?.invalidate()
-        guard !hoveredKeys.contains(key), expandedInputKey != key, !pendingPairBusy else { return }
+        guard !hoveredKeys.contains(key),
+              expandedInputKey != key,
+              !pendingPairBusy,
+              !pendingAlertKeys.contains(key),
+              alertErrors[key] == nil else { return }
         let timeout: TimeInterval = item.isQuestion ? 18 : 28
         autoHideTimers[key] = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -6912,6 +7182,8 @@ private struct AlertHUDCardView: View {
 
     private var alertKey: String { item.stableAlertKey }
     private var inputOpen: Bool { hud.expandedInputKey == alertKey }
+    private var isPending: Bool { hud.pendingAlertKeys.contains(alertKey) }
+    private var inlineError: String? { hud.alertErrors[alertKey] }
     private var trimmedDraft: String {
         (hud.draftNotes[alertKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -6996,8 +7268,10 @@ private struct AlertHUDCardView: View {
                                     if !inputOpen { hud.toggleInput(for: alertKey) }
                                 }
                             }
+                            .disabled(isPending)
                         }
                     }
+                    .opacity(isPending ? 0.55 : 1)
                 }
             } else {
                 let cmd = (item.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7025,6 +7299,17 @@ private struct AlertHUDCardView: View {
                 }
             }
 
+            if isPending {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Sending decision", accessible: false)
+                    Text("Sending decision…")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
+                }
+            } else if let inlineError {
+                EdithNotice(tone: .danger, title: inlineError)
+            }
+
             if item.isQuestion {
                 HStack(spacing: EdithTokens.Space.sm) {
                     Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
@@ -7032,19 +7317,21 @@ private struct AlertHUDCardView: View {
                         hud.onJump(item)
                     }
                     .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                    .disabled(isPending)
 
                     Button(inputOpen ? "Hide reply" : "Reply…") {
                         hud.toggleInput(for: alertKey)
                     }
                     .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                    .disabled(isPending)
 
                     Spacer()
 
                     Button("Dismiss") {
-                        hud.dismiss(alertKey: alertKey)
                         hud.onDismiss(item)
                     }
                     .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                    .disabled(isPending)
                 }
             } else if !inputOpen || trimmedDraft.isEmpty {
                 VStack(spacing: EdithTokens.Space.sm) {
@@ -7053,8 +7340,10 @@ private struct AlertHUDCardView: View {
                             NativeOptionRowButton(option: opt, index: idx) {
                                 hud.selectNativeOption(for: item, option: opt)
                             }
+                            .disabled(isPending)
                         }
                     }
+                    .opacity(isPending ? 0.55 : 1)
 
                     HStack(spacing: EdithTokens.Space.sm) {
                         Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
@@ -7062,6 +7351,7 @@ private struct AlertHUDCardView: View {
                             hud.onJump(item)
                         }
                         .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                        .disabled(isPending)
 
                         Spacer()
 
@@ -7069,6 +7359,7 @@ private struct AlertHUDCardView: View {
                             hud.toggleInput(for: alertKey)
                         }
                         .buttonStyle(EdithQuietButtonStyle(size: .compact, active: inputOpen))
+                        .disabled(isPending)
                     }
                 }
             }
@@ -7106,20 +7397,22 @@ private struct AlertHUDCardView: View {
                             Button("Send reply") {
                                 hud.submitSteer(for: item, decision: "reply")
                             }
-                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
-                            .disabled(trimmedDraft.isEmpty)
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isPending, loadingVariant: .dots))
+                            .disabled(trimmedDraft.isEmpty || isPending)
                         }
                     } else if !trimmedDraft.isEmpty {
                         HStack(spacing: EdithTokens.Space.sm) {
                             Button("Approve with note") {
                                 hud.submitSteer(for: item, decision: "approve")
                             }
-                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isPending, loadingVariant: .drive))
+                            .disabled(isPending)
 
                             Button("Deny with note") {
                                 hud.submitSteer(for: item, decision: "deny")
                             }
                             .buttonStyle(EdithDangerButtonStyle(size: .compact))
+                            .disabled(isPending)
 
                             Spacer()
                         }
