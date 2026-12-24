@@ -14,5 +14,9 @@ let package = Package(
             name: "EngramMenuBar",
             path: "Sources"
         ),
+        .testTarget(
+            name: "EngramMenuBarTests",
+            dependencies: ["EngramMenuBar"]
+        ),
     ]
 )

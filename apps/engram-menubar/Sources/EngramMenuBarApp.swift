@@ -884,7 +884,7 @@ private enum EdithBrandIcon {
     }
 }
 
-private enum Brand {
+enum Brand {
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let match = appearance.bestMatch(from: [.darkAqua, .aqua])
@@ -1110,41 +1110,6 @@ private final class AlertNotificationBridge: NSObject, UNUserNotificationCenterD
     }
 }
 
-struct ActiveRemoteOffer: Decodable, Equatable {
-    let offerId: String
-    let pairingCode: String
-    let relayUrl: String
-    let hostId: String
-    let expiresAt: String
-}
-
-struct PendingRemoteDevice: Decodable, Equatable {
-    let id: String
-    let label: String
-    let kind: String?
-    let sigAlg: String?
-    let hostId: String?
-}
-
-struct PairedRemoteDevice: Decodable, Identifiable, Equatable {
-    let id: String
-    let label: String
-    let connected: Bool
-    let hasRoute: Bool
-    let relayUrl: String
-}
-
-struct RemoteStatusResponse: Decodable, Equatable {
-    let relayUrl: String
-    let hasCredentials: Bool
-    let hostEd25519PubHex: String?
-    let hostX25519PubHex: String?
-    let activeOffer: ActiveRemoteOffer?
-    let pendingDevice: PendingRemoteDevice?
-    let devices: [PairedRemoteDevice]
-    let error: String?
-}
-
 enum HostPreset: String {
     case cloud = "https://engram.ani.computer"
     case local = "http://127.0.0.1:8787"
@@ -1201,6 +1166,26 @@ final class DaemonController: ObservableObject {
     @Published var remoteStatus: RemoteStatusResponse?
     @Published var isRemoteBusy: Bool = false
     @Published var remoteError: String?
+    @Published private(set) var remotePollError: String?
+    let pendingPairPermissions = PendingPairPermissions()
+    let remoteCapsStore = RemoteCapsStore()
+    @Published var remoteWrapStatus: RemoteWrapStatus?
+    @Published var isWrapBusy = false
+    @Published var wrapError: String?
+    @Published var remoteSyncNotice: String?
+    @Published var revokingDeviceIds: Set<String> = []
+
+    private var remotePollID: UUID?
+    private var wrapGeneration: UInt64 = 0
+    private var wrapRetryTarget: Bool?
+
+    typealias RemoteReply = @MainActor (Int, Data?, Error?) -> Void
+    typealias RemoteRequest = @MainActor (String, String, [String: Any]?, @escaping RemoteReply) -> Void
+    private lazy var remoteAdmin: RemoteRequest = { [weak self] method, path, body, reply in
+        self?.sendAdmin(method: method, path: path, body: body) { code, data, error in
+            Task { @MainActor in reply(code, data, error) }
+        }
+    }
 
     private var daemonProcess: Process?
     private var spawnedDaemon: Bool = false
@@ -1222,6 +1207,11 @@ final class DaemonController: ObservableObject {
 
     private static var isRunningInsideAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    // An injected remote transport can run without launching the daemon or notification UI.
+    init(remoteAdmin: @escaping RemoteRequest) {
+        self.remoteAdmin = remoteAdmin
     }
 
     init() {
@@ -1277,6 +1267,7 @@ final class DaemonController: ObservableObject {
             center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         }
         let hud = AlertHUDController(
+            pendingPairPermissions: pendingPairPermissions,
             onApprove: { [weak self] item, steer in
                 guard let self else { return }
                 if let steer, !steer.isEmpty {
@@ -1328,8 +1319,8 @@ final class DaemonController: ObservableObject {
                     self.resolveApproval(item, decision: "dismiss")
                 }
             },
-            onConfirmPair: { [weak self] in
-                self?.confirmRemotePairing()
+            onConfirmPair: { [weak self] mask in
+                self?.confirmRemotePairing(capsMask: mask)
             },
             onCancelPair: { [weak self] in
                 self?.cancelRemotePairing()
@@ -1346,6 +1337,7 @@ final class DaemonController: ObservableObject {
 
     deinit {
         pollTimer?.invalidate()
+        remotePollTimer?.invalidate()
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
             proc.terminate()
         }
@@ -2676,6 +2668,7 @@ final class DaemonController: ObservableObject {
         showRemotePairingCard.toggle()
         if showRemotePairingCard {
             remoteError = nil
+            refreshWrapStatus()
             refreshRemoteStatus()
         }
         updateRemotePolling()
@@ -2688,7 +2681,7 @@ final class DaemonController: ObservableObject {
         guard showRemotePairingCard || hasActiveOffer else { return }
         remotePollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.remotePollID == nil else { return }
                 if self.remoteStatus?.activeOffer != nil || self.showRemotePairingCard {
                     self.refreshRemoteStatus()
                 }
@@ -2697,38 +2690,134 @@ final class DaemonController: ObservableObject {
     }
 
     func refreshRemoteStatus() {
-        sendAdmin(method: "GET", path: "/admin/remote/status") { [weak self] code, data, err in
-            Task { @MainActor in
-                guard let self else { return }
-                if let err {
-                    self.remoteError = err.localizedDescription
-                    return
-                }
-                guard let data else { return }
-                if code == 200, let decoded = try? JSONDecoder().decode(RemoteStatusResponse.self, from: data) {
-                    self.remoteStatus = decoded
-                    if let pending = decoded.pendingDevice {
-                        self.hudController?.presentPendingPair(pending)
-                        if self.notifiedPendingDeviceId != pending.id {
-                            self.notifiedPendingDeviceId = pending.id
-                            self.showRemotePairingCard = true
-                            NSSound(named: NSSound.Name("Glass"))?.play()
-                        }
-                    } else {
-                        self.notifiedPendingDeviceId = nil
-                        self.hudController?.clearPendingPair()
-                    }
-                    if let pollErr = decoded.error, !pollErr.isEmpty {
-                        self.remoteError = pollErr
-                    } else if self.isRemoteBusy == false {
-                        self.remoteError = nil
-                    }
-                    self.updateRemotePolling()
-                } else if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          let msg = obj["error"] as? String {
-                    self.remoteError = msg
-                }
+        // Explicit refreshes after a mutation supersede outstanding timer reads.
+        let pollID = UUID()
+        remotePollID = pollID
+        let pollGen = remoteCapsStore.mutationGeneration
+        let wrapGen = wrapGeneration
+        remoteAdmin("GET", "/admin/remote/status", nil) { [weak self] code, data, err in
+            guard let self, self.remotePollID == pollID else { return }
+            self.remotePollID = nil
+            guard code == 200, let data,
+                  var decoded = try? JSONDecoder().decode(RemoteStatusResponse.self, from: data) else {
+                self.remotePollError = self.remoteFailure(err, data, fallback: "Couldn’t check remote devices (HTTP \(code)).")
+                return
             }
+            // A temporary gateway error doesn't expire the current invitation.
+            let offerID = decoded.activeOffer?.offerId
+            if decoded.error?.isEmpty == false, decoded.pendingDevice == nil,
+               let offerID, offerID == self.remoteStatus?.activeOffer?.offerId {
+                decoded.pendingDevice = self.remoteStatus?.pendingDevice
+            }
+            self.remoteStatus = decoded
+            self.remoteCapsStore.reconcilePolledDevices(decoded.devices, pollStartedGeneration: pollGen)
+            let draft = self.pendingPairPermissions
+            draft.syncPending(offerID: offerID, device: decoded.pendingDevice)
+            let supported = decoded.canChoosePairPermissions
+            if draft.supportsDeviceCaps != supported { draft.supportsDeviceCaps = supported }
+            if let wrap = decoded.wrap, self.wrapGeneration == wrapGen, !self.isWrapBusy {
+                self.applyWrapStatus(wrap)
+            }
+            if let pending = decoded.pendingDevice, let hud = self.hudController {
+                hud.presentPendingPair(pending)
+                if self.notifiedPendingDeviceId != pending.id {
+                    self.notifiedPendingDeviceId = pending.id
+                    self.showRemotePairingCard = true
+                    NSSound(named: NSSound.Name("Glass"))?.play()
+                }
+            } else {
+                self.notifiedPendingDeviceId = nil
+                self.hudController?.clearPendingPair()
+            }
+            self.remotePollError = decoded.error
+            self.updateRemotePolling()
+        }
+    }
+
+    private func remoteFailure(_ error: Error?, _ data: Data?, fallback: String) -> String {
+        if let error { return error.localizedDescription }
+        guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = object["error"] as? String, !message.isEmpty else { return fallback }
+        if message == "not_found" { return "Update the local daemon to use this feature." }
+        return RemoteCapabilities.friendlyErrorMessage(for: message)
+    }
+
+    func updateRemoteDeviceCaps(deviceId: String, capsMask: UInt16) {
+        guard let status = remoteStatus, status.supportsDeviceCaps != false,
+              let device = status.devices.first(where: { $0.id == deviceId }), !device.isEpaper,
+              !revokingDeviceIds.contains(deviceId), !remoteCapsStore.isSaving(deviceId: deviceId),
+              let current = remoteCapsStore.effectiveMask(for: device),
+              current != capsMask,
+              (current ^ capsMask) & ~(RemoteCapabilities.ptyWrite | RemoteCapabilities.spawn) == 0 else { return }
+        let requestID = remoteCapsStore.beginSave(
+            deviceId: deviceId, currentMask: current, targetMask: capsMask, currentRevision: device.capsRevision ?? 0
+        )
+        let body: [String: Any] = ["deviceId": deviceId, "capsMask": Int(capsMask)]
+        remoteAdmin("POST", "/admin/remote/caps", body) { [weak self] code, data, error in
+            guard let self else { return }
+            if code == 200, let data,
+               let response = try? JSONDecoder().decode(RemoteCapsUpdateResponse.self, from: data),
+               response.ok, response.deviceId == deviceId,
+               response.capsMask & ~RemoteCapabilities.remoteGrantable == 0,
+               response.capsMask & RemoteCapabilities.view != 0 {
+                self.remoteCapsStore.completeSave(
+                    deviceId: deviceId, requestID: requestID, confirmedMask: response.capsMask,
+                    revision: response.capsRevision, mirrored: response.mirrored
+                )
+            } else {
+                let message = self.remoteFailure(error, data, fallback: "Couldn’t save permissions (HTTP \(code)).")
+                self.remoteCapsStore.failSave(deviceId: deviceId, requestID: requestID, error: message)
+                self.refreshRemoteStatus()
+            }
+        }
+    }
+
+    func refreshWrapStatus() {
+        guard !isWrapBusy else { return }
+        requestWrapStatus(target: nil)
+    }
+
+    func toggleAutoWrap(enabled: Bool) {
+        guard !isWrapBusy else { return }
+        requestWrapStatus(target: enabled)
+    }
+
+    func retryWrap() {
+        if let target = wrapRetryTarget {
+            toggleAutoWrap(enabled: target)
+        } else {
+            refreshWrapStatus()
+        }
+    }
+
+    private func applyWrapStatus(_ status: RemoteWrapStatus) {
+        if let error = status.error, !error.isEmpty {
+            wrapError = RemoteCapabilities.friendlyErrorMessage(for: error)
+        } else if status.ok == false || (status.agents == nil && status.enabled == nil) {
+            wrapError = "Couldn’t verify auto-wrap settings."
+        } else {
+            remoteWrapStatus = status
+            if wrapRetryTarget == nil { wrapError = nil }
+        }
+    }
+
+    private func requestWrapStatus(target: Bool?) {
+        wrapGeneration += 1
+        let generation = wrapGeneration
+        isWrapBusy = target != nil
+        wrapError = nil
+        wrapRetryTarget = nil
+        let body: [String: Any]? = target.map { ["action": $0 ? "install" : "uninstall", "shellRc": true] }
+        remoteAdmin(target == nil ? "GET" : "POST", "/admin/remote/wrap", body) { [weak self] code, data, error in
+            guard let self, generation == self.wrapGeneration else { return }
+            if target != nil { self.wrapGeneration += 1 }
+            self.isWrapBusy = false
+            if code == 200, let data, let status = try? JSONDecoder().decode(RemoteWrapStatus.self, from: data) {
+                self.applyWrapStatus(status)
+            } else {
+                self.wrapError = self.remoteFailure(error, data, fallback: "Couldn’t check auto-wrap settings (HTTP \(code)).")
+            }
+            if self.wrapError != nil { self.wrapRetryTarget = target }
         }
     }
 
@@ -2736,106 +2825,114 @@ final class DaemonController: ObservableObject {
         guard !isRemoteBusy else { return }
         isRemoteBusy = true
         remoteError = nil
-        sendAdmin(method: "POST", path: "/admin/remote/pair", body: [:]) { [weak self] code, data, err in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isRemoteBusy = false
-                if let err {
-                    self.remoteError = err.localizedDescription
-                    return
+        remoteAdmin("POST", "/admin/remote/pair", [:]) { [weak self] code, data, err in
+            guard let self else { return }
+            self.isRemoteBusy = false
+            if let err {
+                self.remoteError = err.localizedDescription
+                return
+            }
+            if code < 300 {
+                if let data,
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let pairingCode = obj["pairingCode"] as? String {
+                    self.copyToPasteboard(pairingCode)
+                    self.lastMessage = "Pairing code copied"
                 }
-                if code < 300 {
-                    if let data,
-                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                       let pairingCode = obj["pairingCode"] as? String {
-                        self.copyToPasteboard(pairingCode)
-                        self.lastMessage = "Pairing code copied"
-                    }
-                    self.refreshRemoteStatus()
-                } else if let data,
-                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          let msg = obj["error"] as? String {
-                    self.remoteError = msg
-                } else {
-                    self.remoteError = "Could not create pairing offer (HTTP \(code))"
-                }
+                self.refreshRemoteStatus()
+            } else if let data,
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let msg = obj["error"] as? String {
+                self.remoteError = msg
+            } else {
+                self.remoteError = "Could not create pairing offer (HTTP \(code))"
             }
         }
     }
 
-    func confirmRemotePairing() {
-        guard !isRemoteBusy else { return }
+    private func clearPendingPair() {
+        pendingPairPermissions.reset()
+        remoteStatus?.pendingDevice = nil
+        remoteStatus?.activeOffer = nil
+        notifiedPendingDeviceId = nil
+        hudController?.clearPendingPair()
+    }
+
+    func confirmRemotePairing(capsMask: UInt16? = nil) {
+        let draft = pendingPairPermissions
+        guard !isRemoteBusy, !draft.submitting,
+              let device = remoteStatus?.pendingDevice, device.id == draft.deviceID,
+              draft.offerID == remoteStatus?.activeOffer?.offerId else { return }
+        let offerID = draft.offerID
+        let mask = capsMask ?? draft.selectedCapsMask
+        guard mask == draft.selectedCapsMask else { return }
         isRemoteBusy = true
+        draft.submitting = true
+        draft.error = nil
         hudController?.setPendingPairBusy(true)
         remoteError = nil
-        sendAdmin(method: "POST", path: "/admin/remote/confirm", body: [:]) { [weak self] code, data, err in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isRemoteBusy = false
-                self.hudController?.setPendingPairBusy(false)
-                if let err {
-                    self.remoteError = err.localizedDescription
-                    return
+        remoteAdmin("POST", "/admin/remote/confirm", ["capsMask": Int(mask)]) { [weak self] code, data, err in
+            guard let self else { return }
+            self.isRemoteBusy = false
+            let sameDraft = draft.offerID == offerID && draft.deviceID == device.id
+            if code == 200, let data,
+               let response = try? JSONDecoder().decode(RemoteConfirmResponse.self, from: data), response.ok {
+                self.remoteSyncNotice = response.syncNotice
+                if self.remoteSyncNotice == nil, mask != RemoteCapabilities.baseline, response.capsMask == nil {
+                    self.remoteSyncNotice = "Paired on this Mac. The daemon didn’t confirm the additional permissions."
                 }
-                if code == 200 {
-                    self.lastMessage = "Device paired — connecting relay"
-                    self.notifiedPendingDeviceId = nil
-                    self.hudController?.clearPendingPair()
-                    self.refreshRemoteStatus()
-                } else if let data,
-                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          let msg = obj["error"] as? String {
-                    self.remoteError = msg
-                    if code == 409 {
-                        self.notifiedPendingDeviceId = nil
-                        self.hudController?.clearPendingPair()
-                        self.refreshRemoteStatus()
-                    }
+                self.lastMessage = self.remoteSyncNotice ?? "Device paired — connecting relay"
+                if sameDraft { self.clearPendingPair() }
+                self.refreshRemoteStatus()
+            } else {
+                let message = self.remoteFailure(err, data, fallback: "Couldn’t confirm device (HTTP \(code)).")
+                if sameDraft && code != 409 {
+                    draft.submitting = false
+                    draft.error = message
                 } else {
-                    self.remoteError = "Could not confirm device (HTTP \(code))"
+                    self.remoteError = message
+                    if sameDraft { self.clearPendingPair() }
+                    self.refreshRemoteStatus()
                 }
             }
+            self.hudController?.setPendingPairBusy(false)
         }
     }
 
     func cancelRemotePairing() {
         guard !isRemoteBusy else { return }
         isRemoteBusy = true
+        let offerID = remoteStatus?.activeOffer?.offerId
+        pendingPairPermissions.submitting = true
         hudController?.setPendingPairBusy(true)
         remoteError = nil
-        sendAdmin(method: "POST", path: "/admin/remote/cancel", body: [:]) { [weak self] _, _, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isRemoteBusy = false
-                self.notifiedPendingDeviceId = nil
-                self.hudController?.clearPendingPair()
-                self.refreshRemoteStatus()
+        remoteAdmin("POST", "/admin/remote/cancel", [:]) { [weak self] code, data, error in
+            guard let self else { return }
+            self.isRemoteBusy = false
+            if self.remoteStatus?.activeOffer?.offerId == offerID {
+                self.clearPendingPair()
+            } else {
+                self.hudController?.setPendingPairBusy(false)
             }
+            if code != 200 {
+                self.remoteError = self.remoteFailure(error, data, fallback: "Couldn’t cancel pairing (HTTP \(code)).")
+            }
+            self.refreshRemoteStatus()
         }
     }
 
     func revokeRemoteDevice(_ id: String) {
-        guard !isRemoteBusy else { return }
-        isRemoteBusy = true
+        guard !remoteCapsStore.isSaving(deviceId: id), revokingDeviceIds.insert(id).inserted else { return }
         remoteError = nil
-        sendAdmin(method: "POST", path: "/admin/remote/revoke", body: ["deviceId": id]) { [weak self] code, data, err in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isRemoteBusy = false
-                if let err {
-                    self.remoteError = err.localizedDescription
-                    return
-                }
-                if code == 200 {
-                    self.lastMessage = "Device revoked"
-                    self.refreshRemoteStatus()
-                } else if let data,
-                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                          let msg = obj["error"] as? String {
-                    self.remoteError = msg
-                } else {
-                    self.remoteError = "Could not revoke device (HTTP \(code))"
-                }
+        remoteAdmin("POST", "/admin/remote/revoke", ["deviceId": id]) { [weak self] code, data, err in
+            guard let self else { return }
+            self.revokingDeviceIds.remove(id)
+            if code == 200 {
+                self.lastMessage = "Device revoked"
+                self.remoteStatus?.devices.removeAll { $0.id == id }
+                self.refreshRemoteStatus()
+            } else {
+                self.remoteError = self.remoteFailure(err, data, fallback: "Couldn’t revoke device (HTTP \(code)).")
             }
         }
     }
@@ -3082,7 +3179,7 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(Brand.muted)
                 Spacer()
                 if connectedCount > 0 {
-                    Text("\(connectedCount) live")
+                    Text("\(connectedCount) on relay")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(Brand.accent)
                 }
@@ -3098,14 +3195,36 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
             }
 
+            if let notice = controller.remoteSyncNotice {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(notice)
+                        .font(.system(size: 11, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        controller.remoteSyncNotice = nil
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss sync notice")
+                }
+                .foregroundStyle(Brand.warning)
+                .padding(7)
+                .background(Brand.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
             if let pending = status?.pendingDevice {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(pending.label) wants to pair")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Brand.ink)
+                        .lineLimit(1)
+                        .help(pending.label)
                     Text("Confirm on this Mac to grant encrypted remote access.")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.muted)
+                    PendingPairControls(permissions: controller.pendingPairPermissions, isDisabled: controller.isRemoteBusy)
                     HStack(spacing: 6) {
                         Button {
                             controller.confirmRemotePairing()
@@ -3184,6 +3303,7 @@ struct MenuBarPopoverView: View {
                             controller.cancelRemotePairing()
                         }
                         .buttonStyle(.plain)
+                        .disabled(controller.isRemoteBusy)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Brand.muted)
                         .padding(.trailing, 8)
@@ -3214,36 +3334,33 @@ struct MenuBarPopoverView: View {
                 .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
             }
 
-            if !devices.isEmpty {
+            ForEach(devices) { device in
                 Rectangle().fill(Brand.hairline).frame(height: 1)
-                ForEach(devices) { dev in
-                    HStack(spacing: 6) {
-                        LivePulseDot(color: dev.connected ? Brand.accent : Brand.warning, size: 5, active: dev.connected)
-                        Text(dev.label)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(dev.connected ? "Live" : (dev.hasRoute ? "Connecting" : "Paired"))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(dev.connected ? Brand.accent : Brand.muted)
-                        Button("Revoke") {
-                            controller.revokeRemoteDevice(dev.id)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Brand.warning)
-                        .disabled(controller.isRemoteBusy)
-                    }
-                }
+                RemoteDeviceRow(
+                    device: device,
+                    store: controller.remoteCapsStore,
+                    supportsDeviceCaps: status?.supportsDeviceCaps != false,
+                    isRevoking: controller.revokingDeviceIds.contains(device.id),
+                    onUpdate: { controller.updateRemoteDeviceCaps(deviceId: device.id, capsMask: $0) },
+                    onRevoke: { controller.revokeRemoteDevice(device.id) }
+                )
             }
 
-            if let err = controller.remoteError, !err.isEmpty {
+            if let err = controller.remoteError ?? controller.remotePollError, !err.isEmpty {
                 Text(err)
                     .font(.system(size: 10.5))
                     .foregroundStyle(Brand.warning)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+
+            Rectangle().fill(Brand.hairline).frame(height: 1)
+            RemoteWrapCard(
+                status: controller.remoteWrapStatus,
+                isBusy: controller.isWrapBusy,
+                error: controller.wrapError,
+                onToggle: controller.toggleAutoWrap,
+                onRetry: controller.retryWrap
+            )
         }
         .padding(10)
         .background(Brand.surface)
@@ -5141,7 +5258,7 @@ private final class BrandLogoStore {
     }
 }
 
-private struct LivePulseDot: View {
+struct LivePulseDot: View {
     var color: Color = Brand.accent
     var size: CGFloat = 6
     var active: Bool = true
@@ -6687,7 +6804,7 @@ private struct VisualEffectBlur: NSViewRepresentable {
 }
 
 @MainActor
-private final class AlertHUDController: ObservableObject {
+final class AlertHUDController: ObservableObject {
     @Published var items: [ApprovalEntry] = []
     @Published var pendingPair: PendingRemoteDevice?
     @Published var pendingPairBusy: Bool = false
@@ -6702,7 +6819,8 @@ private final class AlertHUDController: ObservableObject {
     let onReply: (ApprovalEntry, String) -> Void
     let onJump: (ApprovalEntry) -> Void
     let onDismiss: (ApprovalEntry) -> Void
-    let onConfirmPair: () -> Void
+    let pendingPairPermissions: PendingPairPermissions
+    let onConfirmPair: (UInt16) -> Void
     let onCancelPair: () -> Void
 
     private var panel: AlertHUDPanel?
@@ -6711,15 +6829,17 @@ private final class AlertHUDController: ObservableObject {
     private let panelWidth: CGFloat = 432
 
     init(
+        pendingPairPermissions: PendingPairPermissions,
         onApprove: @escaping (ApprovalEntry, String?) -> Void,
         onDeny: @escaping (ApprovalEntry, String?) -> Void,
         onSelectOption: @escaping (ApprovalEntry, NativeOptionEntry) -> Void,
         onReply: @escaping (ApprovalEntry, String) -> Void,
         onJump: @escaping (ApprovalEntry) -> Void,
         onDismiss: @escaping (ApprovalEntry) -> Void,
-        onConfirmPair: @escaping () -> Void = {},
+        onConfirmPair: @escaping (UInt16) -> Void = { _ in },
         onCancelPair: @escaping () -> Void = {}
     ) {
+        self.pendingPairPermissions = pendingPairPermissions
         self.onApprove = onApprove
         self.onDeny = onDeny
         self.onSelectOption = onSelectOption
@@ -6730,9 +6850,14 @@ private final class AlertHUDController: ObservableObject {
         self.onCancelPair = onCancelPair
     }
 
-    func presentPendingPair(_ device: PendingRemoteDevice) {
+    func updatePendingPair(_ device: PendingRemoteDevice) {
+        if pendingPair?.id != device.id { pendingPairBusy = false }
         pendingPair = device
-        pendingPairBusy = false
+    }
+
+    func presentPendingPair(_ device: PendingRemoteDevice) {
+        guard pendingPair != device else { return }
+        updatePendingPair(device)
         ensurePanel()
         relayout()
     }
@@ -6915,12 +7040,12 @@ private struct AlertHUDStackView: View {
     }
 
     var body: some View {
-        let visibleItems = Array(hud.items.prefix(2))
+        let visibleItems = Array(hud.items.prefix(hud.pendingPair != nil ? 1 : 2))
         let extraCount = max(0, hud.items.count - visibleItems.count)
 
         VStack(alignment: .trailing, spacing: 10) {
             if let pair = hud.pendingPair {
-                PairingHUDCardView(hud: hud, device: pair)
+                PairingHUDCardView(hud: hud, permissions: hud.pendingPairPermissions, device: pair)
             }
             ForEach(visibleItems, id: \.stableAlertKey) { item in
                 AlertHUDCardView(hud: hud, item: item)
@@ -6951,7 +7076,9 @@ private struct AlertHUDStackView: View {
 
 private struct PairingHUDCardView: View {
     @ObservedObject var hud: AlertHUDController
+    @ObservedObject var permissions: PendingPairPermissions
     let device: PendingRemoteDevice
+    private var busy: Bool { hud.pendingPairBusy || permissions.submitting }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -6968,6 +7095,7 @@ private struct PairingHUDCardView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Brand.ink)
                         .lineLimit(1)
+                        .help(device.label)
                     Text("Pairing request")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.muted)
@@ -6984,7 +7112,7 @@ private struct PairingHUDCardView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(hud.pendingPairBusy)
+                .disabled(busy)
             }
 
             Text("Confirm on this Mac to sign in and grant encrypted remote access.")
@@ -6992,11 +7120,13 @@ private struct PairingHUDCardView: View {
                 .foregroundStyle(Brand.ink.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
 
+            PendingPairControls(permissions: permissions, isDisabled: busy)
+
             HStack(spacing: 8) {
                 Button {
-                    hud.onConfirmPair()
+                    hud.onConfirmPair(permissions.selectedCapsMask)
                 } label: {
-                    Text(hud.pendingPairBusy ? "Confirming..." : "Confirm & Connect")
+                    Text(busy ? "Confirming…" : "Confirm & Connect")
                         .font(.system(size: 12, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
@@ -7005,7 +7135,7 @@ private struct PairingHUDCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(hud.pendingPairBusy)
+                .disabled(busy)
                 Button {
                     hud.onCancelPair()
                 } label: {
@@ -7019,7 +7149,7 @@ private struct PairingHUDCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(hud.pendingPairBusy)
+                .disabled(busy)
             }
         }
         .padding(14)
