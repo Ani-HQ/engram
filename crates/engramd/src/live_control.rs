@@ -3131,6 +3131,14 @@ mod hub_mux {
                 self.catalog_hash = None;
                 return Ok(());
             }
+            if !force
+                && self
+                    .catalog_checked
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return Ok(());
+            }
+            self.catalog_checked = Some(Instant::now());
             if !catalog_eligible(output.device) {
                 let record = host_catalog::catalog_record(
                     &crate::admin::computer_name(),
@@ -3146,14 +3154,6 @@ mod hub_mux {
                 }
                 return Ok(());
             }
-            if !force
-                && self
-                    .catalog_checked
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            {
-                return Ok(());
-            }
-            self.catalog_checked = Some(Instant::now());
             let Some(home) = self.home.clone() else {
                 return Ok(());
             };

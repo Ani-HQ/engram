@@ -146,9 +146,31 @@ fn euid() -> u32 {
     edith_pty::current_euid()
 }
 
+fn unsafe_dir_write_mode_gid(mode: u32, gid: u32) -> bool {
+    if mode & 0o002 != 0 {
+        return true;
+    }
+    if mode & 0o020 != 0 {
+        // macOS Homebrew creates /opt/homebrew/{bin,lib,Cellar,Caskroom} as
+        // 0775 owned by <user>:admin (gid 80); wheel is gid 0.
+        #[cfg(target_os = "macos")]
+        if gid == 0 || gid == 80 {
+            return false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = gid;
+        return true;
+    }
+    false
+}
+
+fn unsafe_dir_write(meta: &fs::Metadata) -> bool {
+    unsafe_dir_write_mode_gid(meta.mode(), meta.gid())
+}
+
 /// Returns true only when `dir` is an absolute directory owned by `uid` or root,
-/// not group/world-writable, and every strict ancestor up to `/` is owned by
-/// `uid` or root and either non-group/world-writable or sticky (e.g. `/tmp`).
+/// not world- or untrusted-group-writable, and every strict ancestor up to `/`
+/// is owned by `uid` or root and either safe-write or sticky (e.g. `/tmp`).
 pub fn trusted_bin_dir(dir: &Path, uid: u32) -> bool {
     if !dir.is_absolute() {
         return false;
@@ -159,7 +181,7 @@ pub fn trusted_bin_dir(dir: &Path, uid: u32) -> bool {
     if sym.uid() != uid && sym.uid() != 0 {
         return false;
     }
-    if sym.is_dir() && sym.mode() & 0o022 != 0 {
+    if sym.is_dir() && unsafe_dir_write(&sym) {
         return false;
     }
     let Ok(canon) = fs::canonicalize(dir) else {
@@ -168,7 +190,7 @@ pub fn trusted_bin_dir(dir: &Path, uid: u32) -> bool {
     let Ok(meta) = fs::metadata(&canon) else {
         return false;
     };
-    if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
+    if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || unsafe_dir_write(&meta) {
         return false;
     }
     let mut cur = canon.parent();
@@ -179,8 +201,7 @@ pub fn trusted_bin_dir(dir: &Path, uid: u32) -> bool {
         if !ameta.is_dir() || (ameta.uid() != uid && ameta.uid() != 0) {
             return false;
         }
-        let amode = ameta.mode();
-        if amode & 0o022 != 0 && amode & 0o1000 == 0 {
+        if unsafe_dir_write(&ameta) && ameta.mode() & 0o1000 == 0 {
             return false;
         }
         cur = ancestor.parent();
@@ -1039,5 +1060,29 @@ mod tests {
 
         // is_shim_file fails closed on missing / unreadable files.
         assert!(is_shim_file(&sb.home.join("does-not-exist")));
+
+        // Directory write policy: world-write (0777) and untrusted-group-write (0775)
+        // are always rejected; on macOS, 0775 with wheel (0) or admin (80) is accepted
+        // so default Homebrew /opt/homebrew/{bin,Cellar} remains discoverable.
+        assert!(unsafe_dir_write_mode_gid(0o777, 0));
+        assert!(unsafe_dir_write_mode_gid(0o777, 80));
+        assert!(unsafe_dir_write_mode_gid(0o775, 20));
+        assert!(!unsafe_dir_write_mode_gid(0o755, 20));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!unsafe_dir_write_mode_gid(0o775, 0));
+            assert!(!unsafe_dir_write_mode_gid(0o775, 80));
+            if Path::new("/opt/homebrew/bin").is_dir() {
+                assert!(trusted_bin_dir(Path::new("/opt/homebrew/bin"), euid()));
+            }
+        }
+        let untrusted_group_dir = sb.home.join("staff-writable");
+        fs::create_dir_all(&untrusted_group_dir).unwrap();
+        fs::set_permissions(&untrusted_group_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        if fs::metadata(&untrusted_group_dir).unwrap().gid() != 0
+            && fs::metadata(&untrusted_group_dir).unwrap().gid() != 80
+        {
+            assert!(!trusted_bin_dir(&untrusted_group_dir, euid()));
+        }
     }
 }
