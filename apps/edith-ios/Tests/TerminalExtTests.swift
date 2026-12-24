@@ -254,4 +254,58 @@ final class TerminalExtTests: XCTestCase {
         XCTAssertTrue(cursor[1].isCursor)
         XCTAssertTrue(TerminalCellMap.segments(text: "", runs: []).isEmpty)
     }
+
+    // MARK: Rust FFI tag 8 & Spawn wire round-trip
+
+    func testTerminalExtAndSpawnRoundTripThroughRustFFI() throws {
+        // Style (tag 8)
+        let styleBody: WireObject = ["Terminal": ["Style": style(
+            rev: "9",
+            rows: [["row": 0, "runs": [run(0, 4, fg: 0x02ff_8001, bg: 0x0100_0005, attrs: 5)]]],
+            scrolled: [line(40, "older", runs: [run(0, 5, fg: 4)])]
+        )]]
+        let styleFrame = try SessionEnvelope(id: "pty", epoch: 3, sequence: 1, body: styleBody).encode()
+        XCTAssertEqual(styleFrame[2], 8)
+        XCTAssertEqual(styleFrame[3], 0)
+        let decodedStyleEnv = try XCTUnwrap(try SessionEnvelope.decode(styleFrame))
+        let decodedStyle = try TerminalExtDecoder.decodeStyle(
+            XCTUnwrap(((decodedStyleEnv.body as? WireObject)?["Terminal"] as? WireObject)?["Style"] as? WireObject)
+        )
+        XCTAssertEqual(decodedStyle.rev, 9)
+        XCTAssertEqual(decodedStyle.rows.first?.row, 0)
+        XCTAssertEqual(decodedStyle.rows.first?.runs.first?.foreground, .rgb(0xff, 0x80, 0x01))
+        XCTAssertEqual(decodedStyle.scrolled.first?.seq, 40)
+
+        // ScrollbackPage (tag 8)
+        let pageBody: WireObject = ["Terminal": ["ScrollbackPage": [
+            "before_seq": "40", "has_more": true, "lines": [line(38, "a"), line(39, "b")]
+        ] as WireObject]]
+        let pageFrame = try SessionEnvelope(id: "pty", epoch: 3, sequence: 2, body: pageBody).encode()
+        XCTAssertEqual(pageFrame[2], 8)
+        let decodedPageEnv = try XCTUnwrap(try SessionEnvelope.decode(pageFrame))
+        let decodedPage = try TerminalExtDecoder.decodePage(
+            XCTUnwrap(((decodedPageEnv.body as? WireObject)?["Terminal"] as? WireObject)?["ScrollbackPage"] as? WireObject)
+        )
+        XCTAssertEqual(decodedPage.lines.map(\.seq), [38, 39])
+        XCTAssertTrue(decodedPage.hasMore)
+
+        // RequestScrollback (tag 8) with both null and decimal before_seq
+        for before: Any in [NSNull(), "42"] {
+            let reqBody: WireObject = ["Terminal": ["RequestScrollback": [
+                "command_id": SessionEnvelope.randomID(), "before_seq": before, "limit": 100
+            ] as WireObject]]
+            let reqFrame = try SessionEnvelope(id: "pty", epoch: 3, sequence: 3, body: reqBody).encode()
+            XCTAssertEqual(reqFrame[2], 8)
+            let decodedReq = try XCTUnwrap(try SessionEnvelope.decode(reqFrame))
+            let reqObj = try XCTUnwrap(((decodedReq.body as? WireObject)?["Terminal"] as? WireObject)?["RequestScrollback"] as? WireObject)
+            XCTAssertEqual((reqObj["limit"] as? NSNumber)?.intValue, 100)
+        }
+
+        // ControlCmd::Spawn on reserved edith-host channel
+        let spawn = SpawnOperation(agentID: "claude", cwd: "/Users/test/repo", repoID: "0123456789abcdef")
+        let spawnFrame = try SessionEnvelope(id: HostEvents.sessionID, epoch: 1, sequence: 4, body: spawn.wireBody).encode()
+        XCTAssertEqual(spawnFrame[2], 2)
+        let decodedSpawn = try XCTUnwrap(try SessionEnvelope.decode(spawnFrame))
+        XCTAssertEqual(decodedSpawn.id, HostEvents.sessionID)
+    }
 }
