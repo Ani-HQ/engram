@@ -6,7 +6,6 @@ struct SessionDetailView: View {
     let epoch: UInt64
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
-    @Environment(\.dismiss) private var dismiss
     @State private var confirmInterrupt = false
 
     private var session: LiveSession? {
@@ -50,7 +49,7 @@ struct SessionDetailView: View {
 
     private func sessionSubtitle(for session: LiveSession) -> String? {
         let repo = session.gates.compactMap(\.shortRepoName).first
-        let parts = [model.activeHost?.label, repo]
+        let parts = [model.activeHost?.hostID, repo]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
                     return nil
@@ -135,7 +134,7 @@ struct SessionDetailView: View {
                         title: "Session disconnected",
                         message: "This session is no longer connected. Return to Sessions to see the latest activity.",
                         actionTitle: "Back to Sessions",
-                        action: { dismiss() },
+                        action: { model.path.removeAll() },
                         centered: true
                     )
                 }
@@ -171,7 +170,7 @@ struct SessionDetailView: View {
             Text("This sends an interrupt signal to the running agent on your Mac.")
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let session {
+            if let session, session.tier == "LivePty" || session.tier == "NativeRpc" {
                 VStack(spacing: 0) {
                     InsetDivider(color: Theme.line)
                     Group {
@@ -490,30 +489,35 @@ private struct DiffView: View {
                         RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
                             .strokeBorder(Theme.line, lineWidth: DS.hairline)
                     }
-                    .frame(minWidth: DS.minTap, minHeight: 28, alignment: .trailing)
+                    .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Copied diff to clipboard" : "Copy diff")
             }
             .padding(.horizontal, DS.s3)
-            .padding(.vertical, DS.s2)
 
             InsetDivider(color: Theme.line)
 
             ScrollView(.horizontal, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        let isAdded = line.hasPrefix("+")
-                        let isRemoved = line.hasPrefix("-")
+                        let isAdded = line.hasPrefix("+") && !line.hasPrefix("+++")
+                        let isRemoved = line.hasPrefix("-") && !line.hasPrefix("---")
                         let color = isAdded ? Theme.success : isRemoved ? Theme.danger : Theme.ink
-                        let bg = isAdded ? Theme.successTint.opacity(0.65) : isRemoved ? Theme.dangerTint.opacity(0.65) : Color.clear
+                        let barColor = isAdded ? Theme.success.opacity(0.65) : isRemoved ? Theme.danger.opacity(0.65) : Color.clear
                         Text(line.isEmpty ? " " : line)
                             .foregroundStyle(color)
-                            .padding(.horizontal, DS.s3)
+                            .padding(.leading, DS.s3)
+                            .padding(.trailing, DS.s3)
                             .padding(.vertical, 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(bg)
+                            .overlay(alignment: .leading) {
+                                Rectangle()
+                                    .fill(barColor)
+                                    .frame(width: 2)
+                                    .accessibilityHidden(true)
+                            }
                             .accessibilityLabel((isAdded ? "Added " : isRemoved ? "Removed " : "") + line)
                     }
                 }
@@ -528,7 +532,6 @@ private struct DiffView: View {
             RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                 .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
         }
-        .accessibilityLabel("Changes")
     }
 
     private func copyPatch() {
