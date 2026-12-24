@@ -160,15 +160,15 @@ struct AgentQuotaWindow: Decodable, Identifiable {
         return Brand.accent
     }
 
-    var resetSummary: String? {
-        if expired { return "Reset · waiting for next turn" }
+    func resetSummary(now: Date = Date()) -> String? {
+        if expired { return "Reset · awaiting next turn" }
         guard let raw = resetsAt, !raw.isEmpty else { return nil }
         let frac = ISO8601DateFormatter()
         frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
         guard let date = frac.date(from: raw) ?? plain.date(from: raw) else { return nil }
-        let secs = max(0, Int(date.timeIntervalSinceNow))
+        let secs = max(0, Int(date.timeIntervalSince(now)))
         if secs < 60 { return "Resets in <1m" }
         let mins = secs / 60
         if mins < 60 { return "Resets in \(mins)m" }
@@ -180,6 +180,10 @@ struct AgentQuotaWindow: Decodable, Identifiable {
         let days = hours / 24
         let remHours = hours % 24
         return remHours > 0 ? "Resets in \(days)d \(remHours)h" : "Resets in \(days)d"
+    }
+
+    var resetSummary: String? {
+        resetSummary(now: Date())
     }
 }
 
@@ -368,6 +372,15 @@ struct TerminalFocusInfo: Decodable, Equatable, Sendable {
     }
 }
 
+enum SessionPresenceState: Equatable {
+    case working
+    case waiting
+    case blocked
+    case recentContact
+    case staleWorking
+    case unverified
+}
+
 struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     var id: String {
         if let sid = sessionId, !sid.isEmpty {
@@ -392,11 +405,34 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
         "\(runtime.lowercased())::\(repoKey)"
     }
 
+    func presenceState(now: Date = Date()) -> SessionPresenceState {
+        if lastEvent == "CloudMcpContact" {
+            return .recentContact
+        }
+        switch sessionState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "blocked":
+            return .blocked
+        case "waiting":
+            return .waiting
+        case "working", "running", "active":
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+            if lastSeenMs > 0 && nowMs - lastSeenMs > 15 * 60 * 1000 {
+                return .staleWorking
+            }
+            return .working
+        default:
+            return .unverified
+        }
+    }
+
     var effectiveState: String {
-        switch sessionState?.lowercased() {
-        case "blocked": return "blocked"
-        case "waiting": return "waiting"
-        default: return "working"
+        switch presenceState() {
+        case .blocked: return "blocked"
+        case .waiting: return "waiting"
+        case .working: return "working"
+        case .recentContact: return "recent_contact"
+        case .staleWorking: return "stale"
+        case .unverified: return "unverified"
         }
     }
 
@@ -670,13 +706,17 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         return frac.date(from: raw) ?? plain.date(from: raw)
     }
 
-    var relativeAge: String? {
+    func relativeAge(now: Date = Date()) -> String? {
         guard let date = createdDate else { return nil }
-        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        let secs = max(0, Int(now.timeIntervalSince(date)))
         if secs < 60 { return "\(secs)s ago" }
         if secs < 3600 { return "\(secs / 60)m ago" }
         if secs < 86400 { return "\(secs / 3600)h ago" }
         return "\(secs / 86400)d ago"
+    }
+
+    var relativeAge: String? {
+        relativeAge(now: Date())
     }
 
     enum CodingKeys: String, CodingKey {
@@ -884,56 +924,6 @@ private enum EdithBrandIcon {
     }
 }
 
-enum Brand {
-    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let match = appearance.bestMatch(from: [.darkAqua, .aqua])
-            return match == .aqua ? light : dark
-        })
-    }
-
-    static let canvas = adaptive(
-        light: NSColor(srgbRed: 0.980, green: 0.984, blue: 0.980, alpha: 1.0), // #FAFBFA
-        dark: NSColor(srgbRed: 0.067, green: 0.075, blue: 0.075, alpha: 1.0)   // #111313
-    )
-    static let surface = adaptive(
-        light: NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0), // #FFFFFF
-        dark: NSColor(srgbRed: 0.094, green: 0.106, blue: 0.102, alpha: 1.0)   // #181B1A
-    )
-    static let raised = adaptive(
-        light: NSColor(srgbRed: 0.953, green: 0.961, blue: 0.957, alpha: 1.0), // #F3F5F4
-        dark: NSColor(srgbRed: 0.082, green: 0.098, blue: 0.094, alpha: 1.0)   // #151918
-    )
-    static let ink = adaptive(
-        light: NSColor(srgbRed: 0.067, green: 0.086, blue: 0.082, alpha: 1.0), // #111615
-        dark: NSColor(srgbRed: 0.929, green: 0.929, blue: 0.929, alpha: 1.0)   // #EDEDED
-    )
-    static let muted = adaptive(
-        light: NSColor(srgbRed: 0.322, green: 0.369, blue: 0.353, alpha: 1.0), // #525E5A
-        dark: NSColor(srgbRed: 0.631, green: 0.667, blue: 0.651, alpha: 1.0)   // #A1AAA6
-    )
-    static let accent = adaptive(
-        light: NSColor(srgbRed: 0.059, green: 0.478, blue: 0.325, alpha: 1.0), // #0F7A53
-        dark: NSColor(srgbRed: 0.467, green: 0.851, blue: 0.678, alpha: 1.0)   // #77D9AD
-    )
-    static let accentInk = adaptive(
-        light: NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0), // #FFFFFF
-        dark: NSColor(srgbRed: 0.063, green: 0.149, blue: 0.106, alpha: 1.0)   // #10261B
-    )
-    static let warning = adaptive(
-        light: NSColor(srgbRed: 0.604, green: 0.357, blue: 0.024, alpha: 1.0), // #9A5B06
-        dark: NSColor(srgbRed: 0.929, green: 0.776, blue: 0.525, alpha: 1.0)   // #EDC686
-    )
-    static let danger = adaptive(
-        light: NSColor(srgbRed: 0.725, green: 0.169, blue: 0.153, alpha: 1.0), // #B92B27
-        dark: NSColor(srgbRed: 0.929, green: 0.463, blue: 0.463, alpha: 1.0)   // #ED7676
-    )
-    static let hairline = adaptive(
-        light: NSColor(srgbRed: 0.890, green: 0.910, blue: 0.898, alpha: 1.0), // #E3E8E5
-        dark: NSColor(srgbRed: 0.165, green: 0.192, blue: 0.184, alpha: 1.0)   // #2A312F
-    )
-}
-
 enum HubBootPhase: Equatable {
     case idle
     case checking
@@ -962,37 +952,9 @@ enum HubBootPhase: Equatable {
         case .waitingForSocket:
             return "Binding local socket…"
         case .loadingWorkspace:
-            return "Loading agents & workspace…"
+            return "Loading agents and workspace…"
         case .failed:
             return "Couldn’t start local hub"
-        }
-    }
-
-    var stepIndex: Int {
-        switch self {
-        case .idle, .failed:
-            return -1
-        case .checking, .launching:
-            return 0
-        case .waitingForSocket:
-            return 1
-        case .loadingWorkspace:
-            return 2
-        }
-    }
-
-    var progress: Double {
-        switch self {
-        case .idle, .failed:
-            return 0.0
-        case .checking:
-            return 0.24
-        case .launching:
-            return 0.44
-        case .waitingForSocket(let attempt):
-            return min(0.82, 0.52 + Double(attempt) * 0.04)
-        case .loadingWorkspace:
-            return 0.94
         }
     }
 }
@@ -1144,6 +1106,8 @@ final class DaemonController: ObservableObject {
     @Published var isCompilingRule: Bool = false
     @Published var ruleError: String?
     @Published var showDelegateComposer: Bool = false
+    @Published var delegateComposerDismissed: Bool = false
+    @Published var scopeHints: [String: String] = [:]
     @Published var delegatePrompt: String = ""
     @Published var delegateSphere: String = "work"
     @Published var delegateCwd: String = ""
@@ -1440,25 +1404,19 @@ final class DaemonController: ObservableObject {
         guard bootGeneration == generation else { return }
         let maxAttempts = 24
         if attempt > maxAttempts {
-            let reason = "Local hub didn’t respond on port \(port). Try again or check ~/.local/share/engram/engramd.log."
-            withAnimation(.easeOut(duration: 0.2)) {
-                hubBootPhase = .failed(reason)
-            }
+            let reason = "Hub timed out on port \(port)."
+            hubBootPhase = .failed(reason)
             lastMessage = "Startup timed out"
             return
         }
         if spawnedDaemon, let proc = daemonProcess, !proc.isRunning {
             let status = proc.terminationStatus
-            let reason = "engramd exited early (code \(status)). Check ~/.local/share/engram/engramd.log."
-            withAnimation(.easeOut(duration: 0.2)) {
-                hubBootPhase = .failed(reason)
-            }
+            let reason = "engramd exited with code \(status)."
+            hubBootPhase = .failed(reason)
             lastMessage = "Local hub exited"
             return
         }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            hubBootPhase = .waitingForSocket(attempt: attempt)
-        }
+        hubBootPhase = .waitingForSocket(attempt: attempt)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self, self.bootGeneration == generation else { return }
             guard let url = URL(string: "http://127.0.0.1:\(self.port)/health") else { return }
@@ -1508,6 +1466,10 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    static func isHTTPSuccess(_ code: Int, error: Error?) -> Bool {
+        error == nil && (200..<300).contains(code)
+    }
+
     private func sendAdmin(
         method: String,
         path: String,
@@ -1552,11 +1514,9 @@ final class DaemonController: ObservableObject {
                         self.selectedHostPreset = HostPreset(rawValue: host) ?? .custom
                         if self.selectedHostPreset == .custom { self.customHost = host }
                     }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        self.overview = decoded
-                        if bootGen == nil || bootGen == self.bootGeneration {
-                            self.hubBootPhase = .idle
-                        }
+                    self.overview = decoded
+                    if bootGen == nil || bootGen == self.bootGeneration {
+                        self.hubBootPhase = .idle
                     }
                     let currentIds = Set(decoded.approvals.map(\.id))
                     self.dismissedApprovalIds = self.dismissedApprovalIds.intersection(currentIds)
@@ -1577,11 +1537,11 @@ final class DaemonController: ObservableObject {
                         self.lastMessage = "\(wsName) · Syncing…"
                     } else if decoded.daemon.companionLinked {
                         let wsName = decoded.workspace?.name ?? "Edith Workspace"
-                        self.lastMessage = "\(wsName) · Live"
+                        self.lastMessage = "\(wsName) · Linked"
                     } else if decoded.deviceAuth?.status == "pending" {
-                        self.lastMessage = "Waiting for browser approval (\(decoded.deviceAuth?.userCode ?? ""))"
+                        self.lastMessage = "Waiting for browser approval."
                     } else if decoded.daemon.cloudConfigured {
-                        self.lastMessage = "Link Mac for permissions & Spheres"
+                        self.lastMessage = "Link Mac for permissions and Spheres"
                     } else {
                         self.lastMessage = "Sign in to sync your workspace"
                     }
@@ -1665,7 +1625,36 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    func toggleCompartmentScope(
+        connectionId: String,
+        tokenName: String?,
+        accessMode: String,
+        currentSpheres: [String],
+        toggling slug: String
+    ) {
+        let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
+        if allSelected {
+            scopeHints.removeValue(forKey: connectionId)
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: [slug])
+            return
+        }
+        if currentSpheres.contains(slug) {
+            let remaining = currentSpheres.filter { $0 != slug }
+            guard !remaining.isEmpty else {
+                scopeHints[connectionId] = "Choose another compartment or select All."
+                return
+            }
+            scopeHints.removeValue(forKey: connectionId)
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: remaining)
+        } else {
+            scopeHints.removeValue(forKey: connectionId)
+            let next = currentSpheres.filter { $0 != "all" } + [slug]
+            updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: accessMode, spheres: next)
+        }
+    }
+
     func updateScope(connectionId: String, tokenName: String?, accessMode: String, spheres: [String]) {
+        scopeHints.removeValue(forKey: connectionId)
         var payload: [String: Any] = [
             "connectionId": connectionId,
             "accessMode": accessMode,
@@ -1674,29 +1663,32 @@ final class DaemonController: ObservableObject {
         if let tokenName, !tokenName.isEmpty {
             payload["tokenName"] = tokenName
         }
-        sendAdmin(method: "POST", path: "/admin/permissions/scope", body: payload) { [weak self] code, _, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if code == 200 {
-                    self.lastMessage = "Permissions updated"
-                    self.refreshOverview()
-                } else {
-                    self.lastMessage = "Could not save permissions (HTTP \(code))"
-                }
+        remoteAdmin("POST", "/admin/permissions/scope", payload) { [weak self] code, _, error in
+            guard let self else { return }
+            if Self.isHTTPSuccess(code, error: error) {
+                self.lastMessage = "Permissions updated"
+                self.refreshOverview()
+            } else {
+                self.scopeHints[connectionId] = "Could not save permissions (HTTP \(code))."
+                self.lastMessage = "Could not save permissions (HTTP \(code))"
             }
         }
     }
 
     func previewRule() {
+        guard !isCompilingRule else { return }
         let nl = ruleInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !nl.isEmpty else { return }
         isCompilingRule = true
         ruleError = nil
-        sendAdmin(method: "POST", path: "/admin/policies/compile", body: ["nl": nl]) { [weak self] code, data, _ in
+        sendAdmin(method: "POST", path: "/admin/policies/compile", body: ["nl": nl]) { [weak self] code, data, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isCompilingRule = false
-                if code == 200, let data, let decoded = try? JSONDecoder().decode(CompileRuleResponse.self, from: data) {
+                if Self.isHTTPSuccess(code, error: error),
+                   let data,
+                   let decoded = try? JSONDecoder().decode(CompileRuleResponse.self, from: data) {
+                    guard self.ruleInput.trimmingCharacters(in: .whitespacesAndNewlines) == nl else { return }
                     self.compiledRule = CompiledRulePreview(
                         sourceNl: nl,
                         backTranslation: decoded.backTranslation,
@@ -1715,7 +1707,7 @@ final class DaemonController: ObservableObject {
     }
 
     func saveCompiledRule() {
-        guard let rule = compiledRule else { return }
+        guard !isCompilingRule, let rule = compiledRule else { return }
         isCompilingRule = true
         let irData = try? JSONEncoder().encode(rule.ir)
         let togglesData = try? JSONEncoder().encode(rule.toggles)
@@ -1729,11 +1721,11 @@ final class DaemonController: ObservableObject {
             "confirmed": true,
             "enabled": true,
         ]
-        sendAdmin(method: "POST", path: "/admin/policies/save", body: payload) { [weak self] code, _, _ in
+        sendAdmin(method: "POST", path: "/admin/policies/save", body: payload) { [weak self] code, _, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isCompilingRule = false
-                if code < 300 {
+                if Self.isHTTPSuccess(code, error: error) {
                     self.compiledRule = nil
                     self.ruleInput = ""
                     self.lastMessage = "Scoping rule enabled"
@@ -1790,16 +1782,16 @@ final class DaemonController: ObservableObject {
                 payload["rememberRule"] = true
             }
         }
-        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] code, _, _ in
+        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] code, _, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.busyApprovalId = nil
-                if code < 300 {
+                if Self.isHTTPSuccess(code, error: error) {
                     self.approvalSteerNotes.removeValue(forKey: item.id)
                     self.approvalSaveRules.remove(item.id)
                     self.expandedSteerApprovalIds.remove(item.id)
                     if !openedAgent {
-                        self.lastMessage = !steer.isEmpty ? "Decision + steering sent" : "Decision saved"
+                        self.lastMessage = !steer.isEmpty ? "Decision and note sent" : "Decision saved"
                     }
                 } else {
                     self.dismissedApprovalIds.remove(item.id)
@@ -1845,11 +1837,11 @@ final class DaemonController: ObservableObject {
         if let sid = session.sessionId, !sid.isEmpty {
             payload["sessionId"] = sid
         }
-        sendAdmin(method: "POST", path: "/admin/sessions/steer", body: payload) { [weak self] code, _, _ in
+        sendAdmin(method: "POST", path: "/admin/sessions/steer", body: payload) { [weak self] code, _, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.busySessionSteerId = nil
-                if code < 300 {
+                if Self.isHTTPSuccess(code, error: error) {
                     self.sessionSteerNotes.removeValue(forKey: session.id)
                     self.sessionSaveRules.remove(session.id)
                     self.expandedSteerSessionIds.remove(session.id)
@@ -2008,7 +2000,7 @@ final class DaemonController: ObservableObject {
             let dict = term.asDictionary
             if !dict.isEmpty { payload["terminal"] = dict }
         }
-        sendAdmin(method: "POST", path: "/admin/focus-agent", body: payload) { [weak self] code, data, _ in
+        sendAdmin(method: "POST", path: "/admin/focus-agent", body: payload) { [weak self] code, data, error in
             var respFocusUrl: String?
             var respAppPath: String?
             var respTarget: String?
@@ -2040,7 +2032,7 @@ final class DaemonController: ObservableObject {
                         )
                     }
                 }
-                if code < 300 {
+                if Self.isHTTPSuccess(code, error: error) {
                     let who = respTarget ?? label ?? harness ?? "agent"
                     self.lastMessage = "Focused \(who)"
                 } else if !immediateActivated {
@@ -2100,10 +2092,10 @@ final class DaemonController: ObservableObject {
             if let note = steeringNote, !note.isEmpty {
                 body["steeringNote"] = note
             }
-            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, _ in
+            sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: body) { [weak self] code, _, error in
                 Task { @MainActor in
                     guard let self else { return }
-                    if code < 300 {
+                    if Self.isHTTPSuccess(code, error: error) {
                         self.lastMessage = steeringNote != nil ? "Steering sent" : "Decision saved"
                     }
                     self.refreshOverview()
@@ -2302,22 +2294,41 @@ final class DaemonController: ObservableObject {
         if let token = hubToken(), !token.isEmpty {
             req.setValue(token, forHTTPHeaderField: "X-Engram-Hub-Token")
         }
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, error in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             Task { @MainActor in
-                self?.isBusy = false
-                self?.lastMessage = "Queue synced"
-                self?.refreshOverview(force: true)
+                guard let self else { return }
+                self.isBusy = false
+                if Self.isHTTPSuccess(code, error: error),
+                   let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let sent = (obj["sent"] as? Int) ?? 0
+                    let pending = (obj["walPending"] as? Int) ?? 0
+                    let failed = (obj["walFailed"] as? Int) ?? (obj["failed"] as? Int) ?? 0
+                    self.lastMessage = "\(sent) sent · \(pending) pending · \(failed) failed"
+                } else {
+                    self.lastMessage = "Sync failed"
+                }
+                self.refreshOverview(force: true)
             }
         }.resume()
     }
 
     func dismissFailedSync() {
         isBusy = true
-        sendAdmin(method: "POST", path: "/admin/wal/dismiss-failed", body: [:]) { [weak self] _, _, _ in
+        sendAdmin(method: "POST", path: "/admin/wal/dismiss-failed", body: [:]) { [weak self] code, data, error in
             Task { @MainActor in
-                self?.isBusy = false
-                self?.lastMessage = "Cleared failed sync events"
-                self?.refreshOverview(force: true)
+                guard let self else { return }
+                self.isBusy = false
+                if Self.isHTTPSuccess(code, error: error),
+                   let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let dismissed = obj["dismissed"] as? Int {
+                    self.lastMessage = "Dismissed \(dismissed) failed \(dismissed == 1 ? "event" : "events")"
+                } else {
+                    self.lastMessage = "Could not dismiss failed events"
+                }
+                self.refreshOverview(force: true)
             }
         }
     }
@@ -2406,7 +2417,7 @@ final class DaemonController: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Select Project Folder"
+        panel.prompt = "Choose folder"
         if panel.runModal() == .OK, let url = panel.url {
             let path = url.path
             let homePath = FileManager.default.homeDirectoryForCurrentUser.path
@@ -2832,7 +2843,7 @@ final class DaemonController: ObservableObject {
                 self.remoteError = err.localizedDescription
                 return
             }
-            if code < 300 {
+            if Self.isHTTPSuccess(code, error: err) {
                 if let data,
                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                    let pairingCode = obj["pairingCode"] as? String {
@@ -2879,7 +2890,7 @@ final class DaemonController: ObservableObject {
                let response = try? JSONDecoder().decode(RemoteConfirmResponse.self, from: data), response.ok {
                 self.remoteSyncNotice = response.syncNotice
                 if self.remoteSyncNotice == nil, mask != RemoteCapabilities.baseline, response.capsMask == nil {
-                    self.remoteSyncNotice = "Paired on this Mac. The daemon didn’t confirm the additional permissions."
+                    self.remoteSyncNotice = "Paired on this Mac · Extra permissions Unverified."
                 }
                 self.lastMessage = self.remoteSyncNotice ?? "Device paired — connecting relay"
                 if sameDraft { self.clearPendingPair() }
@@ -2948,22 +2959,58 @@ final class DaemonController: ObservableObject {
 }
 
 struct MenuBarPopoverView: View {
+    struct PresentationConfig {
+        var expandedId: String? = nil
+        var showOtherTools: Bool = false
+        var showMemoryReview: Bool = false
+        var showAllAgentUsage: Bool = false
+        var unscrolled: Bool = false
+        var appearanceOverride: ColorScheme? = nil
+        var notificationStyleOverride: String? = nil
+    }
+
     @ObservedObject var controller: DaemonController
     @AppStorage("edith.appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
     @AppStorage("edith.notificationStyle") private var notificationStyle: String = "hud"
+    @Environment(\.edithRenderContext) private var renderContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var scale
     @State private var expandedId: String?
     @State private var showOtherTools: Bool = false
     @State private var showMemoryReview: Bool = false
     @State private var showAllAgentUsage: Bool = false
+    private let unscrolled: Bool
+    private let appearanceOverride: ColorScheme?
+    private let notificationStyleOverride: String?
+
+    init(controller: DaemonController, presentation: PresentationConfig = PresentationConfig()) {
+        self.controller = controller
+        self._expandedId = State(initialValue: presentation.expandedId)
+        self._showOtherTools = State(initialValue: presentation.showOtherTools)
+        self._showMemoryReview = State(initialValue: presentation.showMemoryReview)
+        self._showAllAgentUsage = State(initialValue: presentation.showAllAgentUsage)
+        self.unscrolled = presentation.unscrolled
+        self.appearanceOverride = presentation.appearanceOverride
+        self.notificationStyleOverride = presentation.notificationStyleOverride
+    }
 
     private var appearance: AppAppearance {
         AppAppearance(rawValue: appearanceRaw) ?? .system
     }
 
-    private var statusColor: Color {
-        if controller.hubBootPhase.isActive { return Brand.accent }
-        guard let ov = controller.overview, ov.ok else { return Brand.warning }
-        return ov.daemon.walFailed > 0 ? Brand.warning : Brand.accent
+    private var activeNotificationStyle: String {
+        notificationStyleOverride ?? notificationStyle
+    }
+
+    private var effectiveColorScheme: ColorScheme? {
+        renderContext.appearance ?? appearanceOverride ?? appearance.colorScheme
+    }
+
+    private var statusTone: EdithPill.Tone {
+        if controller.hubBootPhase.isActive { return .accent }
+        guard let ov = controller.overview, ov.ok else { return .warning }
+        if ov.cloudSyncing { return .accent }
+        return ov.daemon.walFailed > 0 ? .warning : .success
     }
 
     private var statusLabel: String {
@@ -2971,6 +3018,13 @@ struct MenuBarPopoverView: View {
         guard let ov = controller.overview, ov.ok else { return "Offline" }
         if ov.cloudSyncing { return "Syncing" }
         return ov.daemon.walFailed > 0 ? "Sync warning" : "Online"
+    }
+
+    private var workspaceTitle: String {
+        if let name = controller.overview?.workspace?.name, !name.isEmpty {
+            return name
+        }
+        return "Edith"
     }
 
     private var detectedAgents: [LocalAgentEntry] {
@@ -2988,182 +3042,172 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
+                .padding(.horizontal, EdithTokens.Space.lg)
+                .padding(.top, EdithTokens.Space.lg)
+                .padding(.bottom, EdithTokens.Space.md)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Rectangle()
-                .fill(Brand.hairline)
-                .frame(height: 1)
+            EdithHairline()
 
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let ov = controller.overview {
-                        let visibleApprovals = ov.approvals.filter { !controller.dismissedApprovalIds.contains($0.id) }
-                        let remoteItems = visibleApprovals.filter { $0.isRemoteControl }
-                        let reviewItems = visibleApprovals.filter { $0.isReview }
-                        if !ov.daemon.companionLinked {
-                            linkMacCard(ov)
-                        }
-                        if controller.showRemotePairingCard {
-                            remotePairingCard
-                        }
-                        if !remoteItems.isEmpty {
-                            approvalsSection(remoteItems)
-                        }
-                        if !ov.activeSessions.isEmpty {
-                            activeSessionsSection(ov.activeSessions)
-                        }
-                        if !ov.agentUsage.isEmpty {
-                            agentUsageSection(ov.agentUsage)
-                        }
-                        if !reviewItems.isEmpty {
-                            memoryReviewSection(reviewItems)
-                        }
-                        if ov.daemon.companionLinked || ov.daemon.cloudConfigured {
-                            handoffsSection(ov)
-                        }
-                        localAgentsSection(ov)
-                        if !ov.cloudConnections.isEmpty {
-                            cloudConnectionsSection(ov)
-                        }
-                        if ov.daemon.companionLinked {
-                            quickRuleSection
-                        }
-                        quickJumpSection
-                        if ov.daemon.walFailed > 0 {
-                            syncIssueBanner(ov.daemon.walFailed)
-                        }
-                    } else {
-                        offlineSection
-                    }
+            if unscrolled {
+                popoverSections
+                    .padding(EdithTokens.Space.lg)
+            } else if renderContext.frozen {
+                popoverSections
+                    .padding(EdithTokens.Space.lg)
+                    .frame(width: EdithTokens.Size.popover, height: 490, alignment: .topLeading)
+                    .clipped()
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    popoverSections
+                        .padding(EdithTokens.Space.lg)
                 }
-                .padding(14)
+                .frame(height: 490)
+                .clipped()
             }
-            .frame(height: 490)
-            .clipped()
 
-            Rectangle()
-                .fill(Brand.hairline)
-                .frame(height: 1)
+            EdithHairline()
 
             footerSection
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.horizontal, EdithTokens.Space.lg)
+                .padding(.vertical, EdithTokens.Space.md)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 392)
-        .background(Brand.canvas)
-        .foregroundStyle(Brand.ink)
-        .preferredColorScheme(appearance.colorScheme)
+        .frame(width: EdithTokens.Size.popover)
+        .background(EdithBrand.canvas)
+        .foregroundStyle(EdithBrand.ink)
+        .preferredColorScheme(effectiveColorScheme)
+    }
+
+    @ViewBuilder
+    private var popoverSections: some View {
+        VStack(alignment: .leading, spacing: EdithTokens.Space.lg) {
+            if let ov = controller.overview {
+                let visibleApprovals = ov.approvals.filter { !controller.dismissedApprovalIds.contains($0.id) }
+                let remoteItems = visibleApprovals.filter { $0.isRemoteControl }
+                let reviewItems = visibleApprovals.filter { $0.isReview }
+                if !ov.daemon.companionLinked {
+                    linkMacCard(ov)
+                }
+                if controller.showRemotePairingCard {
+                    remotePairingCard
+                }
+                if !remoteItems.isEmpty {
+                    approvalsSection(remoteItems)
+                }
+                if !ov.activeSessions.isEmpty {
+                    activeSessionsSection(ov.activeSessions)
+                }
+                if !ov.agentUsage.isEmpty {
+                    agentUsageSection(ov.agentUsage)
+                }
+                if !reviewItems.isEmpty {
+                    memoryReviewSection(reviewItems)
+                }
+                if ov.daemon.companionLinked || ov.daemon.cloudConfigured {
+                    handoffsSection(ov)
+                }
+                localAgentsSection(ov)
+                if !ov.cloudConnections.isEmpty {
+                    cloudConnectionsSection(ov)
+                }
+                if ov.daemon.companionLinked {
+                    quickRuleSection
+                }
+                quickJumpSection
+                if ov.daemon.walFailed > 0 {
+                    syncIssueBanner(ov.daemon.walFailed)
+                }
+            } else {
+                offlineSection
+            }
+        }
     }
 
     private var headerSection: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.102, green: 0.251, blue: 0.180),
-                                Color(red: 0.055, green: 0.075, blue: 0.075)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+        let hairline = 1 / max(1, scale)
+        let anyConnected = controller.remoteStatus?.devices.contains(where: { $0.connected }) == true
+
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            HStack(spacing: EdithTokens.Space.sm) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                        .fill(EdithBrand.brandPlate)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                                .strokeBorder(EdithBrand.brandPlateBorder, lineWidth: hairline)
                         )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(red: 0.21, green: 0.40, blue: 0.31).opacity(0.65), lineWidth: 1)
-                    )
-                EdithMarkShape()
-                    .fill(Color(red: 0.965, green: 0.973, blue: 0.969), style: FillStyle(eoFill: true))
-                    .frame(width: 19, height: 19)
-            }
-            .frame(width: 32, height: 32)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Edith")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Brand.ink)
-                Text(controller.lastMessage)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Brand.muted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer()
-
-            Button {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    controller.toggleRemotePairingCard()
+                    EdithMarkShape()
+                        .fill(EdithBrand.brandPlateInk, style: FillStyle(eoFill: true))
+                        .frame(width: 19, height: 19)
                 }
-            } label: {
-                let anyConnected = controller.remoteStatus?.devices.contains(where: { $0.connected }) == true
-                Image(systemName: "iphone.and.arrow.forward")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(controller.showRemotePairingCard || anyConnected ? Brand.accent : Brand.muted)
-                    .frame(width: 26, height: 26)
-                    .background(controller.showRemotePairingCard ? Brand.accent.opacity(0.14) : Brand.raised)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(controller.showRemotePairingCard ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1)
+                .frame(width: EdithTokens.Size.control, height: EdithTokens.Size.control)
+
+                Text(workspaceTitle)
+                    .font(EdithTokens.Typography.title)
+                    .foregroundStyle(EdithBrand.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: EdithTokens.Space.xs) {
+                    Button {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
+                            controller.toggleRemotePairingCard()
+                        }
+                    } label: {
+                        Image(systemName: "iphone.and.arrow.forward")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(EdithIconButtonStyle(active: controller.showRemotePairingCard || anyConnected))
+                    .help("Pair phone or browser for remote control")
+                    .accessibilityLabel("Pair phone or browser")
+
+                    Button {
+                        notificationStyle = activeNotificationStyle == "hud" ? "system" : "hud"
+                    } label: {
+                        Image(systemName: activeNotificationStyle == "hud" ? "macwindow.badge.plus" : "bell")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(EdithIconButtonStyle())
+                    .help(
+                        activeNotificationStyle == "hud"
+                            ? "Floating HUD and Notification Center. Switch to banners."
+                            : "Banners. Switch to floating HUD."
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .help("Pair phone or browser for remote control")
-            .accessibilityLabel("Pair phone or browser")
+                    .accessibilityLabel(
+                        activeNotificationStyle == "hud"
+                            ? "Switch to banners"
+                            : "Switch to floating HUD"
+                    )
 
-            Button {
-                let next = notificationStyle == "hud" ? "system" : "hud"
-                notificationStyle = next
-            } label: {
-                Image(systemName: notificationStyle == "hud" ? "macwindow.badge.plus" : "bell")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Brand.muted)
-                    .frame(width: 26, height: 26)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Button {
+                        appearanceRaw = appearance.next.rawValue
+                    } label: {
+                        Image(systemName: appearance.symbolName)
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(EdithIconButtonStyle())
+                    .help(appearance.helpText)
+                    .accessibilityLabel(appearance.helpText)
+                }
             }
-            .buttonStyle(.plain)
-            .help(notificationStyle == "hud" ? "Notifications: Floating Edith HUD + Notification Center sidebar (click for macOS banners)" : "Notifications: macOS banners (click for Floating Edith HUD)")
-            .accessibilityLabel(notificationStyle == "hud" ? "Switch to macOS banners" : "Switch to Floating Edith HUD")
 
-            Button {
-                appearanceRaw = appearance.next.rawValue
-            } label: {
-                Image(systemName: appearance.symbolName)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Brand.muted)
-                    .frame(width: 26, height: 26)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            HStack(spacing: EdithTokens.Space.sm) {
+                EdithPill(statusLabel, tone: statusTone, shape: .capsule, showDot: true)
+                Text(controller.lastMessage)
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .buttonStyle(.plain)
-            .help(appearance.helpText)
-            .accessibilityLabel(appearance.helpText)
-
-            HStack(spacing: 4) {
-                LivePulseDot(
-                    color: statusColor,
-                    size: 6,
-                    active: controller.hubBootPhase.isActive
-                        || (controller.overview?.ok == true && (controller.overview?.daemon.walFailed ?? 0) == 0)
-                )
-                Text(statusLabel)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(statusColor)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(statusColor.opacity(0.1))
-            .overlay(Capsule().strokeBorder(statusColor.opacity(0.28), lineWidth: 1))
-            .clipShape(Capsule())
         }
     }
 
@@ -3172,222 +3216,178 @@ struct MenuBarPopoverView: View {
         let devices = status?.devices ?? []
         let connectedCount = devices.filter { $0.connected }.count
         let showingFlow = status?.pendingDevice != nil || status?.activeOffer != nil
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                LivePulseDot(color: connectedCount > 0 ? Brand.accent : Brand.muted, size: 6, active: connectedCount > 0)
-                Text("Remote devices")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Brand.ink)
-                if connectedCount > 0 {
-                    Text("\(connectedCount) live")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Brand.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Brand.accent.opacity(0.12), in: Capsule())
-                }
-                Spacer()
-                if !devices.isEmpty && !showingFlow {
-                    Button {
-                        controller.startRemotePairing()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(controller.isRemoteBusy ? "Pairing…" : "Pair")
-                                .font(.system(size: 11, weight: .medium))
+        let hairline = 1 / max(1, scale)
+
+        return EdithCard(fill: .surface, tone: .neutral, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.md) {
+            EdithSectionHeader("Remote devices", systemImage: "iphone") {
+                HStack(spacing: EdithTokens.Space.xs) {
+                    if connectedCount > 0 {
+                        EdithPill("\(connectedCount) connected", tone: .success, shape: .capsule, showDot: true, numeric: true)
+                    }
+                    if !devices.isEmpty && !showingFlow {
+                        Button {
+                            controller.startRemotePairing()
+                        } label: {
+                            Label(controller.isRemoteBusy ? "Pairing…" : "Pair", systemImage: "plus")
                         }
-                        .foregroundStyle(Brand.ink)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Brand.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Brand.hairline, lineWidth: 1)
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
+                        .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
+                    }
+                    Button {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
                         )
+                        withAnimation(anim) {
+                            controller.toggleRemotePairingCard()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
+                    .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
+                    .accessibilityLabel("Close remote devices")
                 }
-                Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        controller.toggleRemotePairingCard()
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close remote devices")
             }
 
             if let notice = controller.remoteSyncNotice {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(notice)
-                        .font(.system(size: 11, weight: .medium))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button {
-                        controller.remoteSyncNotice = nil
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss sync notice")
-                }
-                .foregroundStyle(Brand.warning)
-                .padding(8)
-                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1))
+                EdithNotice(
+                    tone: .warning,
+                    title: notice,
+                    onDismiss: { controller.remoteSyncNotice = nil }
+                )
             }
 
             if let pending = status?.pendingDevice {
-                VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+                EdithCard(fill: .raised, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
                         Text("\(pending.label) wants to pair")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(1)
+                            .font(EdithTokens.Typography.section)
+                            .foregroundStyle(EdithBrand.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                             .help(pending.label)
-                        Text("Confirm on this Mac to grant encrypted remote access.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Brand.muted)
+                        Text("Confirm to grant this device remote access.")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+
                     PendingPairControls(permissions: controller.pendingPairPermissions, isDisabled: controller.isRemoteBusy)
-                    HStack(spacing: 6) {
-                        Button {
+
+                    HStack(spacing: EdithTokens.Space.sm) {
+                        Button(controller.isRemoteBusy ? "Confirming…" : "Confirm pairing") {
                             controller.confirmRemotePairing()
-                        } label: {
-                            Text(controller.isRemoteBusy ? "Confirming…" : "Confirm & Connect")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(Brand.accent)
-                                .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: controller.isRemoteBusy, loadingVariant: .drive))
                         .disabled(controller.isRemoteBusy)
-                        Button {
+
+                        Button("Cancel") {
                             controller.cancelRemotePairing()
-                        } label: {
-                            Text("Cancel")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Brand.raised)
-                                .foregroundStyle(Brand.ink)
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithSecondaryButtonStyle())
                         .disabled(controller.isRemoteBusy)
                     }
                 }
-                .padding(10)
-                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Brand.accent.opacity(0.45), lineWidth: 1))
             } else if let offer = status?.activeOffer {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Scan on iPhone or enter this code:")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.muted)
+                EdithCard(fill: .raised, tone: .neutral, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+                    Text("Scan or enter this code.")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
+
                     HStack {
                         Spacer()
                         PairingQRCodeView(payload: offer.pairingCode)
                         Spacer()
                     }
-                    .padding(.vertical, 2)
-                    HStack(spacing: 6) {
+                    .padding(.vertical, EdithTokens.Space.xxs)
+
+                    HStack(spacing: EdithTokens.Space.sm) {
                         Text(offer.pairingCode)
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                            .font(EdithTokens.Typography.codeMedium)
+                            .foregroundStyle(EdithBrand.ink)
                             .textSelection(.enabled)
-                        Spacer()
-                        Button {
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: EdithTokens.Space.xs)
+                        Button("Copy") {
                             controller.copyToPasteboard(offer.pairingCode)
                             controller.lastMessage = "Pairing code copied"
-                        } label: {
-                            Text("Copy")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Brand.raised)
-                                .foregroundStyle(Brand.ink)
-                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
                     }
-                    .padding(7)
-                    .background(Brand.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(EdithTokens.Space.sm)
+                    .background(EdithBrand.surface, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
 
-                    HStack {
-                        Text("Waiting for phone or browser…")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Brand.muted)
+                    HStack(spacing: EdithTokens.Space.sm) {
+                        Text("Waiting for a device…")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                         Spacer()
                         Button("Cancel") {
                             controller.cancelRemotePairing()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
                         .disabled(controller.isRemoteBusy)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Brand.muted)
-                        .padding(.trailing, 8)
                         Button("Open Web") {
                             controller.openConsole(hash: "remote")
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Brand.accent)
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
                     }
                 }
-                .padding(10)
-                .background(Brand.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+            } else if status == nil && controller.remotePollError == nil && controller.remoteError == nil {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Checking remote devices")
+                    Text("Checking remote devices…")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
+                }
+                .padding(.vertical, EdithTokens.Space.xs)
             } else if devices.isEmpty {
-                Button {
-                    controller.startRemotePairing()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "qrcode")
-                        Text(controller.isRemoteBusy ? "Generating code…" : "Pair Phone")
+                EdithEmptyState(
+                    systemImage: "iphone.and.arrow.forward",
+                    title: "No paired devices yet",
+                    description: "Pair a phone or browser to review approvals remotely."
+                ) {
+                    Button {
+                        controller.startRemotePairing()
+                    } label: {
+                        Label(controller.isRemoteBusy ? "Generating code…" : "Pair device", systemImage: "qrcode")
                     }
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(Brand.accent)
-                    .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
+                    .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
                 }
-                .buttonStyle(.plain)
-                .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
             }
 
-            ForEach(devices) { device in
-                RemoteDeviceRow(
-                    device: device,
-                    store: controller.remoteCapsStore,
-                    supportsDeviceCaps: status?.supportsDeviceCaps != false,
-                    isRevoking: controller.revokingDeviceIds.contains(device.id),
-                    onUpdate: { controller.updateRemoteDeviceCaps(deviceId: device.id, capsMask: $0) },
-                    onRevoke: { controller.revokeRemoteDevice(device.id) }
-                )
+            if !devices.isEmpty {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+                    ForEach(devices) { device in
+                        RemoteDeviceRow(
+                            device: device,
+                            store: controller.remoteCapsStore,
+                            supportsDeviceCaps: status?.supportsDeviceCaps != false,
+                            isRevoking: controller.revokingDeviceIds.contains(device.id),
+                            onUpdate: { controller.updateRemoteDeviceCaps(deviceId: device.id, capsMask: $0) },
+                            onRevoke: { controller.revokeRemoteDevice(device.id) }
+                        )
+                    }
+                }
             }
 
             if let err = controller.remoteError ?? controller.remotePollError, !err.isEmpty {
-                Text(err)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Brand.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                EdithNotice(tone: .warning, title: "Couldn’t refresh devices", message: err) {
+                    HStack {
+                        Spacer()
+                        Button("Retry") {
+                            controller.refreshRemoteStatus()
+                        }
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                    }
+                }
             }
 
             RemoteWrapCard(
@@ -3398,48 +3398,45 @@ struct MenuBarPopoverView: View {
                 onRetry: controller.retryWrap
             )
         }
-        .padding(12)
-        .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Brand.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func linkMacCard(_ ov: AdminOverview) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hairline = 1 / max(1, scale)
+        return EdithCard(fill: .surface, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
             if let flow = ov.deviceAuth, flow.status == "pending" {
-                HStack {
-                    Text("Approve this Mac in your browser")
-                        .font(.system(size: 12, weight: .semibold))
+                HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
+                    Text("Approve this Mac in your browser.")
+                        .font(EdithTokens.Typography.section)
+                        .foregroundStyle(EdithBrand.ink)
                     Spacer()
-                    ProgressView().controlSize(.small)
+                    if controller.isBusy {
+                        EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Checking approval")
+                    } else {
+                        EdithPill("Waiting", tone: .warning, shape: .capsule, systemImage: "clock")
+                    }
                 }
-                HStack {
+
+                HStack(spacing: EdithTokens.Space.sm) {
                     Text(flow.userCode)
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Brand.accent)
+                        .foregroundStyle(EdithBrand.accent)
+                        .textSelection(.enabled)
                     Spacer()
                     Button("Open Browser") {
                         controller.openExternalURL(flow.verificationUriComplete)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
                 }
             } else {
-                Text("One-click setup")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("Found \(detectedAgents.count) AI tools on this Mac. Sign in once in your browser to connect them and control compartments here.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Brand.muted)
+                Text("Link this Mac")
+                    .font(EdithTokens.Typography.section)
+                    .foregroundStyle(EdithBrand.ink)
+                Text("\(detectedAgents.count) \(detectedAgents.count == 1 ? "tool" : "tools") detected. Sign in to connect them.")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 6) {
+                HStack(spacing: EdithTokens.Space.xxs) {
                     HostPill(title: "Edith Cloud", selected: controller.selectedHostPreset == .cloud) {
                         controller.selectedHostPreset = .cloud
                     }
@@ -3450,18 +3447,32 @@ struct MenuBarPopoverView: View {
                         controller.selectedHostPreset = .custom
                     }
                 }
+                .padding(3)
+                .background(EdithBrand.sunken, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                        .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                )
                 .disabled(controller.isBusy)
 
                 if controller.selectedHostPreset == .custom {
-                    TextField("https://host.example.com", text: $controller.customHost)
-                        .accessibilityLabel("Custom host URL")
-                        .autocorrectionDisabled()
-                        .disabled(controller.isBusy)
-                    if !controller.customHost.isEmpty && controller.signInHost == nil {
-                        Text("Enter an HTTPS host without credentials, path or query. HTTP works on localhost.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Brand.warning)
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                        EdithTextField(placeholder: "https://host.example.com", text: $controller.customHost)
+                            .accessibilityLabel("Custom host URL")
+                            .autocorrectionDisabled()
+                            .disabled(controller.isBusy)
+
+                        Text("Use an HTTPS host only. HTTP is allowed on loopback.")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        if !controller.customHost.isEmpty && controller.signInHost == nil {
+                            Text("Remove credentials, path, query and fragment.")
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
@@ -3470,51 +3481,34 @@ struct MenuBarPopoverView: View {
                         controller.startDeviceSignIn(host: host, connectAll: true)
                     }
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                        Text(controller.isBusy ? "Starting sign-in..." : "Sign in & Connect Mac")
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(Brand.accent)
-                    .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text(controller.isBusy ? "Starting sign-in…" : "Sign in and connect Mac")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: controller.isBusy, loadingVariant: .dots))
                 .disabled(controller.isBusy || controller.signInHost == nil)
             }
         }
-        .padding(10)
-        .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Brand.accent.opacity(0.32), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func approvalsSection(_ approvals: [ApprovalEntry]) -> some View {
         let hasPermission = approvals.contains { $0.isPermission }
         let hasQuestion = approvals.contains { $0.isQuestion }
-        let sectionTone = (hasQuestion && !hasPermission) ? Brand.accent : Brand.warning
+        let sectionTone = (hasQuestion && !hasPermission) ? EdithBrand.accent : EdithBrand.warning
         let headerTitle = if hasPermission && hasQuestion {
-            "NEEDS ATTENTION · \(approvals.count)"
+            "Needs attention"
         } else if hasPermission {
-            "NEEDS APPROVAL · \(approvals.count)"
+            "Needs approval"
         } else if hasQuestion {
-            "NEEDS YOUR INPUT · \(approvals.count)"
+            "Needs your input"
         } else {
-            "NEEDS APPROVAL · \(approvals.count)"
+            "Needs approval"
         }
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                LivePulseDot(color: sectionTone, size: 5, active: true)
-                Text(headerTitle)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(sectionTone)
-                Spacer()
-            }
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader(
+                headerTitle,
+                systemImage: hasPermission ? "exclamationmark.shield" : "bubble.left.and.text.bubble.right",
+                tone: sectionTone,
+                count: approvals.count
+            )
 
             ForEach(approvals.prefix(4)) { item in
                 let steerOpen = controller.expandedSteerApprovalIds.contains(item.id)
@@ -3547,7 +3541,13 @@ struct MenuBarPopoverView: View {
                         controller.openConsole(hash: hash)
                     },
                     onToggleSteer: {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             if steerOpen {
                                 controller.expandedSteerApprovalIds.remove(item.id)
                             } else {
@@ -3557,7 +3557,13 @@ struct MenuBarPopoverView: View {
                     },
                     onSelectOption: { opt in
                         controller.approvalSteerNotes[item.id] = opt
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             _ = controller.expandedSteerApprovalIds.insert(item.id)
                         }
                     },
@@ -3574,6 +3580,7 @@ struct MenuBarPopoverView: View {
                     onResolve: { decision in
                         if item.hasInteractiveQuestionOptions && decision == "steer" {
                             let ans = (controller.approvalSteerNotes[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !ans.isEmpty else { return }
                             controller.resolveApproval(item, decision: "approve", openedAgent: false, optionId: "custom", answerText: ans)
                         } else {
                             controller.resolveApproval(item, decision: decision)
@@ -3581,179 +3588,164 @@ struct MenuBarPopoverView: View {
                     }
                 )
             }
+
+            if approvals.count > 4 {
+                Button("Review all \(approvals.count) in Console") {
+                    controller.openConsole(hash: "inbox")
+                }
+                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, fullWidth: true))
+            }
         }
     }
 
     private func memoryReviewSection(_ reviews: [ApprovalEntry]) -> some View {
         let quarantineCount = reviews.filter { $0.kind == "quarantine" }.count
         let proposalCount = reviews.count - quarantineCount
-        let summaryParts: [String] = [
-            quarantineCount > 0 ? "\(quarantineCount) quarantined" : nil,
-            proposalCount > 0 ? "\(proposalCount) \(proposalCount == 1 ? "proposal" : "proposals")" : nil,
-        ].compactMap { $0 }
-        let summaryText = summaryParts.isEmpty ? "\(reviews.count) pending" : summaryParts.joined(separator: " · ")
+        let now = renderContext.currentDate
+        let hairline = 1 / max(1, scale)
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
             Button {
-                withAnimation(.easeOut(duration: 0.14)) {
+                let anim = EdithTokens.Motion.resolve(
+                    EdithTokens.Motion.transition,
+                    reduceMotion: reduceMotion,
+                    context: renderContext,
+                    pointerOnly: true
+                )
+                withAnimation(anim) {
                     showMemoryReview.toggle()
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: EdithTokens.Space.sm) {
                     Image(systemName: quarantineCount > 0 ? "shield.lefthalf.filled" : "tray.full")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(quarantineCount > 0 ? Brand.warning : Brand.muted)
-                    Text("MEMORY REVIEW")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Brand.muted)
-                    Text("· \(summaryText)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(quarantineCount > 0 ? Brand.warning : Brand.ink)
-                        .lineLimit(1)
-                    Spacer()
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(quarantineCount > 0 ? EdithBrand.warning : EdithBrand.muted)
+                    Text("Memory review")
+                        .font(EdithTokens.Typography.section)
+                        .foregroundStyle(EdithBrand.ink)
+                    if proposalCount > 0 {
+                        EdithPill("\(proposalCount) \(proposalCount == 1 ? "proposal" : "proposals")", tone: .neutral, shape: .chip, numeric: true)
+                    }
+                    if quarantineCount > 0 {
+                        EdithPill("\(quarantineCount) quarantined", tone: .warning, shape: .chip, numeric: true)
+                    }
+                    Spacer(minLength: EdithTokens.Space.xs)
                     Image(systemName: showMemoryReview ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Brand.muted)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(EdithBrand.muted)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(Brand.surface)
+                .padding(EdithTokens.Space.md)
+                .frame(maxWidth: .infinity, minHeight: EdithTokens.Size.control, alignment: .leading)
+                .background(EdithBrand.surface, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(quarantineCount > 0 ? Brand.warning.opacity(0.32) : Brand.hairline, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
+                        .strokeBorder(quarantineCount > 0 ? EdithBrand.warning.opacity(0.38) : EdithBrand.hairline, lineWidth: hairline)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Memory review, \(reviews.count) items")
+            .accessibilityValue(showMemoryReview ? "Expanded" : "Collapsed")
 
             if showMemoryReview {
                 ForEach(reviews.prefix(6)) { item in
                     let isQuarantine = item.kind == "quarantine"
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
+                    let hasSource = (item.agentLabel?.isEmpty == false) || (item.harness?.isEmpty == false)
+                    EdithCard(
+                        fill: .surface,
+                        tone: isQuarantine ? .warning : .neutral,
+                        padding: EdithTokens.Space.md,
+                        spacing: EdithTokens.Space.sm
+                    ) {
+                        HStack(spacing: EdithTokens.Space.sm) {
                             ProviderLogoMark(
                                 harness: item.harness,
                                 label: item.agentLabel,
-                                size: 18,
+                                size: 22,
                                 isLive: false,
                                 fallbackSymbol: isQuarantine ? "shield.lefthalf.filled" : "tray.full"
                             )
-                            Text(item.agentLabel ?? (isQuarantine ? "Compartment Guard" : "Memory Review"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(isQuarantine ? Brand.warning : Brand.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background((isQuarantine ? Brand.warning : Brand.accent).opacity(0.14))
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            if let badge = item.tool, !badge.isEmpty {
-                                Text(badge)
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
+                            VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                                Text(item.title)
+                                    .font(EdithTokens.Typography.bodyMedium)
+                                    .foregroundStyle(EdithBrand.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: EdithTokens.Space.xs) {
+                                    EdithPill(
+                                        hasSource ? (item.agentLabel ?? item.harness ?? "Agent-reported") : "Unverified",
+                                        tone: hasSource ? .reported : .unverified,
+                                        shape: .chip
+                                    )
+                                    if isQuarantine {
+                                        EdithPill("Quarantine", tone: .warning, shape: .chip)
+                                    } else {
+                                        EdithPill("Proposal", tone: .neutral, shape: .chip)
+                                    }
+                                    if let age = item.relativeAge(now: now) {
+                                        Text(age)
+                                            .font(EdithTokens.Typography.count)
+                                            .foregroundStyle(EdithBrand.muted)
+                                    }
+                                }
                             }
-                            Spacer()
-                            if let age = item.relativeAge {
-                                Text(age)
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Brand.muted)
-                            }
+                            Spacer(minLength: 0)
                         }
-
-                        Text(item.title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
 
                         if let slug = item.project, !slug.isEmpty {
                             Text(slug)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Brand.accent)
+                                .font(EdithTokens.Typography.code)
+                                .foregroundStyle(EdithBrand.accent)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
 
                         Text(item.subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Brand.muted)
-                            .lineLimit(3)
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(7)
-                            .background(Brand.canvas)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .padding(EdithTokens.Space.sm)
+                            .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                            )
 
-                        HStack(spacing: 6) {
+                        HStack(spacing: EdithTokens.Space.sm) {
                             Button("Approve") {
                                 controller.resolveApproval(item, decision: "approve")
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
 
                             Button("Reject") {
                                 controller.resolveApproval(item, decision: "reject")
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
 
                             Button("Inspect") {
                                 controller.openConsole(hash: "memory")
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact))
 
                             Spacer()
                         }
                         .disabled(controller.busyApprovalId == item.id)
                     }
-                    .padding(9)
-                    .background(Brand.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder((isQuarantine ? Brand.warning : Brand.hairline).opacity(isQuarantine ? 0.35 : 1.0), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 if reviews.count > 6 {
-                    Button {
+                    Button("Review all \(reviews.count) in Console") {
                         controller.openConsole(hash: "memory")
-                    } label: {
-                        Text("Open all \(reviews.count) in Edith Console →")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Brand.accent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Brand.surface)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact, fullWidth: true))
                 }
             }
         }
     }
 
     private func activeSessionsSection(_ sessions: [ActiveSessionEntry]) -> some View {
-        let hasWorking = sessions.contains { $0.effectiveState == "working" }
-        let hasWaiting = sessions.contains { $0.effectiveState == "waiting" }
-        let hasNeedsAttention = sessions.contains { $0.effectiveState == "blocked" || $0.effectiveState == "waiting" }
-        let dotColor = hasWorking ? Brand.accent : (hasNeedsAttention ? Brand.warning : Brand.muted)
+        let now = renderContext.currentDate
+        let hasWaiting = sessions.contains { $0.presenceState(now: now) == .waiting }
 
         var grouped: [(key: String, items: [ActiveSessionEntry])] = []
         var groupIndex: [String: Int] = [:]
@@ -3766,25 +3758,22 @@ struct MenuBarPopoverView: View {
             }
         }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                LivePulseDot(color: dotColor, size: 5, active: hasWorking)
-                Text("LIVE AGENTS (\(sessions.count))")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("Sessions", systemImage: "terminal", count: sessions.count) {
                 if hasWaiting {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                    Button("Dismiss waiting") {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             controller.clearWaitingSessions()
                         }
-                    } label: {
-                        Text("Clear waiting")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.muted)
                     }
-                    .buttonStyle(.plain)
-                    .help("Dismiss finished waiting sessions")
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                    .help("Dismiss waiting sessions")
                 }
             }
 
@@ -3798,7 +3787,13 @@ struct MenuBarPopoverView: View {
                     siblingCount: siblings.count,
                     isGroupExpanded: isGroupExpanded,
                     onToggleGroup: {
-                        withAnimation(.easeOut(duration: 0.14)) {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             if isGroupExpanded {
                                 controller.expandedSessionGroups.remove(group.key)
                             } else {
@@ -3809,7 +3804,7 @@ struct MenuBarPopoverView: View {
                 )
 
                 if isGroupExpanded && !siblings.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
                         ForEach(siblings) { sibling in
                             renderActiveSessionCard(
                                 sibling,
@@ -3819,7 +3814,7 @@ struct MenuBarPopoverView: View {
                             )
                         }
                     }
-                    .padding(.leading, 10)
+                    .padding(.leading, EdithTokens.Space.md)
                 }
             }
         }
@@ -3849,7 +3844,13 @@ struct MenuBarPopoverView: View {
             isGroupExpanded: isGroupExpanded,
             onToggleGroup: onToggleGroup,
             onDismiss: {
-                withAnimation(.easeOut(duration: 0.14)) {
+                let anim = EdithTokens.Motion.resolve(
+                    EdithTokens.Motion.transition,
+                    reduceMotion: reduceMotion,
+                    context: renderContext,
+                    pointerOnly: true
+                )
+                withAnimation(anim) {
                     controller.dismissActiveSession(session)
                 }
             },
@@ -3865,7 +3866,13 @@ struct MenuBarPopoverView: View {
                 )
             },
             onToggleSteer: {
-                withAnimation(.easeOut(duration: 0.14)) {
+                let anim = EdithTokens.Motion.resolve(
+                    EdithTokens.Motion.transition,
+                    reduceMotion: reduceMotion,
+                    context: renderContext,
+                    pointerOnly: true
+                )
+                withAnimation(anim) {
                     if steerOpen {
                         controller.expandedSteerSessionIds.remove(session.id)
                     } else {
@@ -3890,108 +3897,98 @@ struct MenuBarPopoverView: View {
 
     private func agentUsageSection(_ items: [AgentUsageEntry]) -> some View {
         let visible = showAllAgentUsage ? items : Array(items.prefix(3))
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("AGENT USAGE")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
-                Button {
+        let now = renderContext.currentDate
+
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("Agent usage", systemImage: "chart.bar") {
+                Button("Console") {
                     controller.openConsole(hash: "usage")
-                } label: {
-                    Text("Console")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Brand.accent)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
             }
 
-            ForEach(visible) { item in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        ProviderLogoMark(harness: item.harness, label: item.label, size: 18, isLive: false)
-                        Text(item.label)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
-                        if let plan = item.planType, !plan.isEmpty {
-                            Text(plan.capitalized)
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Brand.muted)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Brand.raised)
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
-                        Spacer()
-                        if let tok = item.formattedTodayTokens {
-                            Text("Today \(tok)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(Brand.muted)
-                        }
+            EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        EdithHairline()
                     }
-
-                    if !item.windows.isEmpty {
-                        ForEach(item.windows) { window in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(window.shortLabel)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(Brand.muted)
-                                    Spacer()
-                                    Text(window.formattedRemaining)
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(window.toneColor)
-                                }
-                                GeometryReader { geo in
-                                    let ratio = max(0.0, min(1.0, window.remainingPercent / 100.0))
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(Brand.raised)
-                                        Capsule()
-                                            .fill(window.toneColor)
-                                            .frame(width: max(ratio > 0 ? 4 : 0, geo.size.width * ratio))
-                                    }
-                                }
-                                .frame(height: 4)
-                                if let reset = window.resetSummary {
-                                    Text(reset)
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(Brand.muted)
-                                }
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+                        HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
+                            ProviderLogoMark(harness: item.harness, label: item.label, size: 22, isLive: false)
+                            Text(item.label)
+                                .font(EdithTokens.Typography.bodyMedium)
+                                .foregroundStyle(EdithBrand.ink)
+                                .lineLimit(1)
+                            if let plan = item.planType, !plan.isEmpty {
+                                EdithPill(plan.capitalized, tone: .neutral, shape: .chip)
+                            }
+                            Spacer(minLength: EdithTokens.Space.xs)
+                            if let tok = item.formattedTodayTokens {
+                                Text("Today (UTC) · \(tok)")
+                                    .font(EdithTokens.Typography.count)
+                                    .foregroundStyle(EdithBrand.muted)
                             }
                         }
-                    } else if item.quotaSupported {
-                        Text("Waiting for next turn in \(item.label)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Brand.muted)
-                    } else {
-                        Text("Quota not exposed")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Brand.muted)
+
+                        if !item.windows.isEmpty {
+                            ForEach(item.windows) { window in
+                                VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                                    HStack {
+                                        Text(window.shortLabel)
+                                            .font(EdithTokens.Typography.metadata)
+                                            .foregroundStyle(EdithBrand.muted)
+                                        Spacer()
+                                        Text(window.formattedRemaining)
+                                            .font(EdithTokens.Typography.count)
+                                            .foregroundStyle(window.toneColor)
+                                    }
+                                    GeometryReader { geo in
+                                        let ratio = min(1.0, max(0.0, window.remainingPercent / 100.0))
+                                        ZStack(alignment: .leading) {
+                                            Capsule()
+                                                .fill(EdithBrand.raised)
+                                            if ratio > 0 {
+                                                Capsule()
+                                                    .fill(window.toneColor)
+                                                    .frame(width: geo.size.width * ratio)
+                                            }
+                                        }
+                                    }
+                                    .frame(height: 4)
+                                    if let reset = window.resetSummary(now: now) {
+                                        Text(reset)
+                                            .font(EdithTokens.Typography.metadata)
+                                            .foregroundStyle(EdithBrand.muted)
+                                    }
+                                }
+                            }
+                        } else if item.quotaSupported {
+                            Text("Awaiting next turn")
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.muted)
+                        } else {
+                            Text("Quota not exposed")
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.muted)
+                        }
                     }
+                    .padding(EdithTokens.Space.md)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Brand.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Brand.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if items.count > 3 {
-                Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
+                Button(showAllAgentUsage ? "Show fewer" : "Show all (\(items.count))") {
+                    let anim = EdithTokens.Motion.resolve(
+                        EdithTokens.Motion.transition,
+                        reduceMotion: reduceMotion,
+                        context: renderContext,
+                        pointerOnly: true
+                    )
+                    withAnimation(anim) {
                         showAllAgentUsage.toggle()
                     }
-                } label: {
-                    Text(showAllAgentUsage ? "Show fewer" : "Show all (\(items.count))")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Brand.muted)
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 2)
+                .buttonStyle(EdithQuietButtonStyle(size: .compact))
             }
         }
     }
@@ -4003,74 +4000,87 @@ struct MenuBarPopoverView: View {
         let selectedFolderPath = !controller.delegateCwd.isEmpty ? controller.delegateCwd : (folders.first?.path ?? "")
         let selectedFolderLabel = folders.first(where: { $0.path == selectedFolderPath })?.label ?? "Home folder"
         let needsGrant = selectedTarget.map { !controller.isClearedForSphere($0.spheres, taskSphere: controller.delegateSphere) } ?? false
-        let showComposer = controller.showDelegateComposer || (ov.activeTasks.isEmpty && !targets.isEmpty)
+        let showComposer = controller.showDelegateComposer || (!controller.delegateComposerDismissed && ov.activeTasks.isEmpty && !targets.isEmpty)
+        let hairline = 1 / max(1, scale)
 
         let activeDrains = ov.pendingDrains.filter {
             $0.status == "waiting_for_checkpoint" || $0.status == "launching"
         }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("TASKS & HANDOFFS")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
-                if !ov.terminals.isEmpty {
-                    let termEntries: [NativeMenuEntry] = [
-                        .item(
-                            title: "Auto (\(ov.terminals.first?.label ?? "Terminal"))",
-                            checked: ov.preferredTerminal == "auto",
-                            action: { controller.setPreferredTerminal("auto") }
-                        ),
-                        .divider,
-                    ] + ov.terminals.map { term in
-                        NativeMenuEntry.item(
-                            title: term.label,
-                            checked: ov.preferredTerminal == term.id,
-                            action: { controller.setPreferredTerminal(term.id) }
-                        )
-                    } + [
-                        .divider,
-                        .item(
-                            title: "Remote permission prompts",
-                            checked: ov.remoteApprovalsEnabled,
-                            action: { controller.setRemoteApprovalsEnabled(!ov.remoteApprovalsEnabled) }
-                        ),
-                        .item(
-                            title: "Auto-capture git commits",
-                            checked: ov.autoCaptureCommits,
-                            action: { controller.setAutoCaptureCommits(!ov.autoCaptureCommits) }
-                        ),
-                    ]
-                    NativeMenuButton(entries: { termEntries }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 9))
-                            Text(ov.preferredTerminal == "auto" ? (ov.terminals.first?.label ?? "Terminal") : ov.preferredTerminal.capitalized)
-                                .font(.system(size: 10, weight: .medium))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8))
-                                .foregroundStyle(Brand.muted)
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader(
+                "Tasks and handoffs",
+                systemImage: "arrow.triangle.branch",
+                count: ov.activeTasks.isEmpty ? nil : ov.activeTasks.count
+            ) {
+                HStack(spacing: EdithTokens.Space.xs) {
+                    if !ov.terminals.isEmpty {
+                        let termEntries: [NativeMenuEntry] = [
+                            .item(
+                                title: "Auto (\(ov.terminals.first?.label ?? "Terminal"))",
+                                checked: ov.preferredTerminal == "auto",
+                                action: { controller.setPreferredTerminal("auto") }
+                            ),
+                            .divider,
+                        ] + ov.terminals.map { term in
+                            NativeMenuEntry.item(
+                                title: term.label,
+                                checked: ov.preferredTerminal == term.id,
+                                action: { controller.setPreferredTerminal(term.id) }
+                            )
+                        } + [
+                            .divider,
+                            .item(
+                                title: "Remote permission prompts",
+                                checked: ov.remoteApprovalsEnabled,
+                                action: { controller.setRemoteApprovalsEnabled(!ov.remoteApprovalsEnabled) }
+                            ),
+                            .item(
+                                title: "Auto-capture git commits",
+                                checked: ov.autoCaptureCommits,
+                                action: { controller.setAutoCaptureCommits(!ov.autoCaptureCommits) }
+                            ),
+                        ]
+                        NativeMenuButton(entries: { termEntries }) {
+                            HStack(spacing: EdithTokens.Space.xs) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(ov.preferredTerminal == "auto" ? (ov.terminals.first?.label ?? "Terminal") : ov.preferredTerminal.capitalized)
+                                    .font(EdithTokens.Typography.compact)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(EdithBrand.muted)
+                            }
+                            .foregroundStyle(EdithBrand.ink)
+                            .padding(.horizontal, EdithTokens.Space.sm)
+                            .frame(minHeight: EdithTokens.Size.compactControl)
+                            .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                            )
                         }
-                        .foregroundStyle(Brand.ink)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Brand.raised)
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .fixedSize()
                     }
-                    .fixedSize()
-                }
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        controller.showDelegateComposer.toggle()
+                    Button(showComposer ? "Close" : "Delegate") {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
+                            if showComposer {
+                                controller.showDelegateComposer = false
+                                controller.delegateComposerDismissed = true
+                            } else {
+                                controller.showDelegateComposer = true
+                                controller.delegateComposerDismissed = false
+                            }
+                        }
                     }
-                } label: {
-                    Text(controller.showDelegateComposer ? "Close" : "+ Delegate")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Brand.accent)
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact, active: !showComposer))
                 }
-                .buttonStyle(.plain)
             }
 
             ForEach(activeDrains) { drain in
@@ -4078,180 +4088,59 @@ struct MenuBarPopoverView: View {
             }
 
             if showComposer {
-                VStack(alignment: .leading, spacing: 7) {
-                    TextField("Delegate task (e.g. Run tests & deploy staging)", text: $controller.delegatePrompt)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(Brand.canvas)
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .onSubmit {
-                            controller.launchQuickDelegate(ov: ov)
-                        }
-
-                    HStack(spacing: 5) {
-                        NativeMenuButton(entries: {
-                            var items: [NativeMenuEntry] = folders.map { folder in
-                                .item(
-                                    title: "\(folder.label) · \(folder.displayPath)",
-                                    checked: selectedFolderPath == folder.path,
-                                    action: { controller.delegateCwd = folder.path }
-                                )
-                            }
-                            if !folders.isEmpty { items.append(.divider) }
-                            items.append(.item(title: "Choose Folder…") {
-                                controller.chooseFolder { picked in
-                                    controller.delegateCwd = picked
-                                }
-                            })
-                            items.append(.item(title: "Home folder", checked: selectedFolderPath.isEmpty) {
-                                controller.delegateCwd = ""
-                            })
-                            return items
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(Brand.accent)
-                                Text(selectedFolderLabel)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(Brand.muted)
-                            }
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        .fixedSize()
-
-                        NativeMenuButton(entries: {
-                            var items: [NativeMenuEntry] = ["work", "projects", "personal", "clients"].map { slug in
-                                .item(
-                                    title: slug.capitalized,
-                                    checked: controller.delegateSphere == slug,
-                                    action: { controller.delegateSphere = slug }
-                                )
-                            }
-                            let custom = ov.spheres.filter { !["work", "projects", "personal", "clients"].contains($0.slug) }
-                            if !custom.isEmpty {
-                                items.append(.divider)
-                                items.append(contentsOf: custom.map { sp in
-                                    .item(
-                                        title: sp.label ?? sp.slug,
-                                        checked: controller.delegateSphere == sp.slug,
-                                        action: { controller.delegateSphere = sp.slug }
-                                    )
-                                })
-                            }
-                            return items
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "shield")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(Brand.accent)
-                                Text(controller.delegateSphere)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(Brand.muted)
-                            }
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        .fixedSize()
-
-                        Spacer()
+                EdithCard(fill: .surface, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+                    EdithTextField(placeholder: "Describe the task…", text: $controller.delegatePrompt) {
+                        controller.launchQuickDelegate(ov: ov)
                     }
 
-                    HStack(spacing: 6) {
-                        NativeMenuButton(entries: {
-                            targets.map { t in
-                                .item(
-                                    title: "\(t.label) · \(t.actionCaption)",
-                                    checked: selectedTarget?.id == t.id,
-                                    action: { controller.delegateTargetId = t.id }
-                                )
-                            }
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(Brand.accent)
-                                Text(selectedTarget?.label ?? "Select agent")
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(Brand.muted)
-                            }
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: EdithTokens.Space.xs) {
+                            delegateFolderMenu(folders: folders, selectedPath: selectedFolderPath, selectedLabel: selectedFolderLabel)
+                            delegateSphereMenu(ov: ov)
+                            delegateTargetMenu(targets: targets, selectedTarget: selectedTarget)
+                            Spacer(minLength: 0)
                         }
-                        .fixedSize()
+                        VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                            HStack(spacing: EdithTokens.Space.xs) {
+                                delegateFolderMenu(folders: folders, selectedPath: selectedFolderPath, selectedLabel: selectedFolderLabel)
+                                delegateSphereMenu(ov: ov)
+                                Spacer(minLength: 0)
+                            }
+                            delegateTargetMenu(targets: targets, selectedTarget: selectedTarget)
+                        }
+                    }
 
+                    if needsGrant, let target = selectedTarget {
+                        EdithNotice(
+                            tone: .warning,
+                            title: "\(target.label) lacks \(controller.delegateSphere) access."
+                        )
+                    }
+
+                    HStack {
                         Spacer()
-
-                        Button {
-                            controller.launchQuickDelegate(ov: ov)
-                        } label: {
-                            HStack(spacing: 4) {
-                                if controller.isLaunchingHandoff && controller.busyTaskId == nil {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.system(size: 9))
-                                }
-                                Text("Launch")
-                                    .font(.system(size: 11, weight: .semibold))
+                        let launchLabel: String = {
+                            if needsGrant, let target = selectedTarget, target.canManageScope {
+                                return "Grant \(controller.delegateSphere) and launch"
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            return "Launch"
+                        }()
+                        let launching = controller.isLaunchingHandoff && controller.busyTaskId == nil
+                        Button(launchLabel) {
+                            controller.launchQuickDelegate(ov: ov)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: launching, loadingVariant: .drive))
                         .disabled(
                             controller.isLaunchingHandoff
                             || controller.delegatePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || targets.isEmpty
                         )
                     }
-
-                    if needsGrant, let target = selectedTarget {
-                        Text(
-                            target.canManageScope
-                                ? "\(target.label) will be granted \(controller.delegateSphere) scope on Launch."
-                                : "Note: \(target.label) is not scoped for \(controller.delegateSphere)."
-                        )
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Brand.warning)
-                    }
                 }
-                .padding(9)
-                .background(Brand.surface)
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if !ov.activeTasks.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: EdithTokens.Space.sm) {
                     ForEach(ov.activeTasks.prefix(4)) { task in
                         handoffTaskRow(task, ov: ov, targets: targets, folders: folders)
                     }
@@ -4260,79 +4149,182 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private func delegateFolderMenu(
+        folders: [WorkspaceFolderEntry],
+        selectedPath: String,
+        selectedLabel: String
+    ) -> some View {
+        let hairline = 1 / max(1, scale)
+        return NativeMenuButton(entries: {
+            var items: [NativeMenuEntry] = folders.map { folder in
+                .item(
+                    title: "\(folder.label) · \(folder.displayPath)",
+                    checked: selectedPath == folder.path,
+                    action: { controller.delegateCwd = folder.path }
+                )
+            }
+            if !folders.isEmpty { items.append(.divider) }
+            items.append(.item(title: "Choose folder…") {
+                controller.chooseFolder { picked in
+                    controller.delegateCwd = picked
+                }
+            })
+            items.append(.item(title: "Home folder", checked: selectedPath.isEmpty) {
+                controller.delegateCwd = ""
+            })
+            return items
+        }) {
+            HStack(spacing: EdithTokens.Space.xs) {
+                Image(systemName: "folder")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(EdithBrand.accent)
+                Text(selectedLabel)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(EdithBrand.muted)
+            }
+            .font(EdithTokens.Typography.compact)
+            .foregroundStyle(EdithBrand.ink)
+            .padding(.horizontal, EdithTokens.Space.sm)
+            .frame(minHeight: EdithTokens.Size.compactControl)
+            .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+            )
+        }
+        .fixedSize()
+    }
+
+    private func delegateSphereMenu(ov: AdminOverview) -> some View {
+        let hairline = 1 / max(1, scale)
+        return NativeMenuButton(entries: {
+            var items: [NativeMenuEntry] = ["work", "projects", "personal", "clients"].map { slug in
+                .item(
+                    title: slug.capitalized,
+                    checked: controller.delegateSphere == slug,
+                    action: { controller.delegateSphere = slug }
+                )
+            }
+            let custom = ov.spheres.filter { !["work", "projects", "personal", "clients"].contains($0.slug) }
+            if !custom.isEmpty {
+                items.append(.divider)
+                items.append(contentsOf: custom.map { sp in
+                    .item(
+                        title: sp.label ?? sp.slug,
+                        checked: controller.delegateSphere == sp.slug,
+                        action: { controller.delegateSphere = sp.slug }
+                    )
+                })
+            }
+            return items
+        }) {
+            HStack(spacing: EdithTokens.Space.xs) {
+                Image(systemName: "shield")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(EdithBrand.accent)
+                Text(controller.delegateSphere)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(EdithBrand.muted)
+            }
+            .font(EdithTokens.Typography.compact)
+            .foregroundStyle(EdithBrand.ink)
+            .padding(.horizontal, EdithTokens.Space.sm)
+            .frame(minHeight: EdithTokens.Size.compactControl)
+            .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+            )
+        }
+        .fixedSize()
+    }
+
+    private func delegateTargetMenu(targets: [HandoffTarget], selectedTarget: HandoffTarget?) -> some View {
+        let hairline = 1 / max(1, scale)
+        return NativeMenuButton(entries: {
+            targets.map { t in
+                .item(
+                    title: "\(t.label) · \(t.actionCaption)",
+                    checked: selectedTarget?.id == t.id,
+                    action: { controller.delegateTargetId = t.id }
+                )
+            }
+        }) {
+            HStack(spacing: EdithTokens.Space.xs) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(EdithBrand.accent)
+                Text(selectedTarget?.label ?? "Select agent")
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(EdithBrand.muted)
+            }
+            .font(EdithTokens.Typography.compact)
+            .foregroundStyle(EdithBrand.ink)
+            .padding(.horizontal, EdithTokens.Space.sm)
+            .frame(minHeight: EdithTokens.Size.compactControl)
+            .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+            )
+        }
+        .fixedSize()
+    }
+
     private func gracefulDrainBanner(_ drain: PendingDrainEntry) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                ProviderLogoMark(harness: drain.sourceRuntime, label: drain.sourceLabel, size: 18, isLive: true)
+        EdithCard(fill: .surface, tone: .warning, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+            HStack(spacing: EdithTokens.Space.sm) {
+                ProviderLogoMark(harness: drain.sourceRuntime, label: drain.sourceLabel, size: 20, isLive: false)
                 Image(systemName: "arrow.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Brand.warning)
-                ProviderLogoMark(harness: drain.targetHarness, label: drain.targetLabel, size: 18, isLive: drain.status == "launching")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(EdithBrand.warning)
+                ProviderLogoMark(harness: drain.targetHarness, label: drain.targetLabel, size: 20, isLive: false)
                 Text(
                     drain.status == "launching"
                         ? "Launching \(drain.targetLabel)…"
                         : "\(drain.sourceLabel) → \(drain.targetLabel)"
                 )
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Brand.ink)
+                .font(EdithTokens.Typography.bodyMedium)
+                .foregroundStyle(EdithBrand.ink)
                 .lineLimit(1)
                 Spacer()
                 if drain.status == "waiting_for_checkpoint" {
-                    Text("\(drain.remainingSecs)s")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Brand.warning)
+                    EdithPill("\(drain.remainingSecs)s", tone: .warning, shape: .chip, numeric: true)
                 }
             }
 
             Text(
                 drain.promptInjected
-                    ? "Handoff directive sent via hook — waiting for final checkpoint_task."
-                    : "Hook queued to ask \(drain.sourceLabel) to wrap up & save context on its next step."
+                    ? "Hook sent · Awaiting checkpoint_task"
+                    : "Queued for \(drain.sourceLabel)’s next step."
             )
-            .font(.system(size: 10))
-            .foregroundStyle(Brand.muted)
+            .font(EdithTokens.Typography.metadata)
+            .foregroundStyle(EdithBrand.muted)
             .fixedSize(horizontal: false, vertical: true)
 
             if drain.status == "waiting_for_checkpoint" {
-                HStack(spacing: 6) {
-                    Button {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    Button("Launch now") {
                         controller.forceLaunchDrain(drain.id)
-                    } label: {
-                        Text("Launch now")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
 
-                    Button {
+                    Button("Cancel") {
                         controller.cancelDrain(drain.id)
-                    } label: {
-                        Text("Cancel")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
 
                     Spacer()
                 }
             }
         }
-        .padding(9)
-        .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Brand.warning.opacity(0.45), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func handoffTaskRow(
@@ -4341,6 +4333,7 @@ struct MenuBarPopoverView: View {
         targets: [HandoffTarget],
         folders: [WorkspaceFolderEntry]
     ) -> some View {
+        let hairline = 1 / max(1, scale)
         let chosenCwd = controller.taskSelectedFolders[task.id] ?? task.suggestedCwd ?? ""
         let chosenFolderLabel: String = {
             if let matched = folders.first(where: { $0.path == chosenCwd }) {
@@ -4354,45 +4347,35 @@ struct MenuBarPopoverView: View {
         let clearedTargets = targets.filter { controller.isClearedForSphere($0.spheres, taskSphere: task.sphere) }
         let blockedTargets = targets.filter { !controller.isClearedForSphere($0.spheres, taskSphere: task.sphere) }
 
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 6) {
+        return EdithCard(fill: .surface, tone: .neutral, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: EdithTokens.Space.sm) {
                 Text(task.title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Brand.ink)
+                    .font(EdithTokens.Typography.bodyMedium)
+                    .foregroundStyle(EdithBrand.ink)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: EdithTokens.Space.xs)
+                EdithPill(task.sphere, tone: .accent, shape: .chip)
+            }
+
+            WrapChipFlow(spacing: EdithTokens.Space.xs) {
+                EdithPill("Agent-reported", tone: .reported, shape: .chip)
                 if let active = task.activeAgent, !active.isEmpty {
-                    HStack(spacing: 4) {
-                        ProviderLogoMark(harness: nil, label: active, size: 15, isLive: false)
-                        LiveWaveformBars(color: Brand.accent, height: 7)
-                        Text(active)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Brand.accent)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Brand.accent.opacity(0.11))
-                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    EdithPill("Session in repo · \(active)", tone: .neutral, shape: .chip)
                 }
-                Text(task.sphere)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Brand.accent)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Brand.accent.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                if let assigned = task.assignedTo, !assigned.isEmpty {
+                    EdithPill("Assigned to \(assigned)", tone: .neutral, shape: .chip)
+                }
             }
 
             if !task.next.isEmpty || !task.objective.isEmpty {
                 Text(task.next.isEmpty ? task.objective : task.next)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Brand.muted)
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: EdithTokens.Space.sm) {
                 NativeMenuButton(entries: {
                     var items: [NativeMenuEntry] = folders.map { folder in
                         .item(
@@ -4402,7 +4385,7 @@ struct MenuBarPopoverView: View {
                         )
                     }
                     if !folders.isEmpty { items.append(.divider) }
-                    items.append(.item(title: "Choose Folder…") {
+                    items.append(.item(title: "Choose folder…") {
                         controller.chooseFolder { picked in
                             controller.taskSelectedFolders[task.id] = picked
                         }
@@ -4412,38 +4395,41 @@ struct MenuBarPopoverView: View {
                     })
                     return items
                 }) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: EdithTokens.Space.xs) {
                         Image(systemName: "folder")
-                            .font(.system(size: 9))
-                            .foregroundStyle(Brand.accent)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(EdithBrand.accent)
                         Text(chosenFolderLabel)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8))
-                            .foregroundStyle(Brand.muted)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(EdithBrand.muted)
                     }
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Brand.ink)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .font(EdithTokens.Typography.compact)
+                    .foregroundStyle(EdithBrand.ink)
+                    .padding(.horizontal, EdithTokens.Space.sm)
+                    .frame(minHeight: EdithTokens.Size.compactControl)
+                    .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
                 }
                 .fixedSize()
-
-                if let assigned = task.assignedTo, !assigned.isEmpty {
-                    Text("→ \(assigned)")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Brand.muted)
-                        .lineLimit(1)
-                }
 
                 Spacer()
 
                 if controller.busyTaskId == task.id {
-                    ProgressView().controlSize(.small)
+                    HStack(spacing: EdithTokens.Space.xs) {
+                        EdithPixelLoader(variant: .drive, size: EdithTokens.Size.loader, label: "Handing off task", tint: EdithBrand.accentInk, accessible: false)
+                        Text("Handing off…")
+                            .font(EdithTokens.Typography.compact)
+                    }
+                    .foregroundStyle(EdithBrand.accentInk)
+                    .padding(.horizontal, EdithTokens.Space.sm)
+                    .frame(minHeight: EdithTokens.Size.compactControl)
+                    .background(EdithBrand.accent, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
                 } else {
                     NativeMenuButton(entries: {
                         var items: [NativeMenuEntry] = []
@@ -4464,7 +4450,7 @@ struct MenuBarPopoverView: View {
                                 if !clearedTargets.isEmpty { items.append(.divider) }
                                 for target in blockedTargets {
                                     let title = target.canManageScope
-                                        ? "Grant \(task.sphere) & launch \(target.label)"
+                                        ? "Grant \(task.sphere) and launch \(target.label)"
                                         : "\(target.label) (unscoped for \(task.sphere))"
                                     items.append(.item(title: title) {
                                         controller.launchTaskHandoff(
@@ -4483,226 +4469,191 @@ struct MenuBarPopoverView: View {
                         })
                         return items
                     }) {
-                        HStack(spacing: 4) {
+                        HStack(spacing: EdithTokens.Space.xs) {
                             Text("Hand off")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(EdithTokens.Typography.compact)
                             Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 8.5, weight: .bold))
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .padding(.horizontal, EdithTokens.Space.sm)
+                        .frame(minHeight: EdithTokens.Size.compactControl)
+                        .background(EdithBrand.accent, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                        .foregroundStyle(EdithBrand.accentInk)
                     }
                     .fixedSize()
                 }
             }
         }
-        .padding(9)
-        .background(Brand.surface)
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func localAgentsSection(_ ov: AdminOverview) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("ON THIS MAC")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Brand.muted)
-                Spacer()
+        let connectedCount = detectedAgents.filter(\.connected).count
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("On this Mac", systemImage: "desktopcomputer") {
                 if unconnectedDetectedCount > 0 {
                     Button {
                         controller.connectAllInstalled()
                     } label: {
-                        Text("Connect all (\(unconnectedDetectedCount))")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Brand.accent)
+                        HStack(spacing: EdithTokens.Space.xs) {
+                            Text("Connect all")
+                            EdithPill("\(unconnectedDetectedCount)", tone: .accent, shape: .chip, numeric: true)
+                        }
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    Text("\(detectedAgents.filter(\.connected).count)/\(detectedAgents.count) active")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Brand.muted)
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
+                } else if !detectedAgents.isEmpty {
+                    Text("\(connectedCount)/\(detectedAgents.count) connected")
+                        .font(EdithTokens.Typography.count)
+                        .foregroundStyle(EdithBrand.muted)
                 }
             }
 
             if detectedAgents.isEmpty {
-                Text("No AI coding apps or CLIs found yet.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Brand.muted)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Brand.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
+                EdithEmptyState(
+                    systemImage: "desktopcomputer",
+                    title: "No local tools detected",
+                    description: "Install a supported app or CLI."
+                )
             } else {
-                let liveHarnesses = Set(ov.activeSessions.map { $0.runtime.lowercased() })
-                VStack(spacing: 0) {
+                EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
                     ForEach(Array(detectedAgents.enumerated()), id: \.element.id) { index, agent in
                         if index > 0 {
-                            Divider().background(Brand.hairline)
+                            EdithHairline()
                         }
                         localAgentRow(
                             agent,
                             spheres: ov.spheres,
-                            companionLinked: ov.daemon.companionLinked,
-                            isLive: liveHarnesses.contains(agent.harness.lowercased())
+                            companionLinked: ov.daemon.companionLinked
                         )
                     }
                 }
-                .background(Brand.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Brand.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if !undetectedAgents.isEmpty {
                 DisclosureGroup(isExpanded: $showOtherTools) {
-                    VStack(spacing: 0) {
+                    EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
                         ForEach(Array(undetectedAgents.enumerated()), id: \.element.id) { idx, tool in
                             if idx > 0 {
-                                Divider().background(Brand.hairline)
+                                EdithHairline()
                             }
-                            HStack(spacing: 8) {
+                            HStack(spacing: EdithTokens.Space.sm) {
                                 ProviderLogoMark(
                                     harness: tool.harness,
                                     label: tool.label,
-                                    size: 20,
+                                    size: 22,
                                     isLive: false,
                                     isMuted: true,
                                     fallbackSymbol: tool.iconSymbol
                                 )
                                 Text(tool.label)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Brand.muted)
+                                    .font(EdithTokens.Typography.body)
+                                    .foregroundStyle(EdithBrand.muted)
                                 Spacer()
                                 Button("Connect") {
                                     controller.connectAgent(tool.harness)
                                 }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 10, weight: .medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Brand.raised)
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
+                                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.busyHarness == tool.harness, loadingVariant: .dots))
+                                .disabled(controller.busyHarness == tool.harness)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, EdithTokens.Space.md)
+                            .padding(.vertical, EdithTokens.Space.sm)
                         }
                     }
-                    .background(Brand.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.top, EdithTokens.Space.xs)
                 } label: {
-                    Text("Other supported tools (\(undetectedAgents.count))")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Brand.muted)
+                    HStack(spacing: EdithTokens.Space.xs) {
+                        Text("Other supported tools")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                        EdithPill("\(undetectedAgents.count)", tone: .neutral, shape: .chip, numeric: true)
+                    }
                 }
             }
         }
     }
 
-    private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool, isLive: Bool = false) -> some View {
+    private func localAgentRow(_ agent: LocalAgentEntry, spheres: [SphereEntry], companionLinked: Bool) -> some View {
         let isExpanded = expandedId == "local:\(agent.harness)"
+        let isBusy = controller.busyHarness == agent.harness
+
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: EdithTokens.Space.sm) {
                 ProviderLogoMark(
                     harness: agent.harness,
                     label: agent.label,
-                    size: 24,
-                    isLive: isLive,
+                    size: 26,
+                    isLive: false,
                     isMuted: !agent.connected,
                     fallbackSymbol: agent.iconSymbol
                 )
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(agent.label)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(1)
-                        if isLive {
-                            LiveSignalBadge(text: "Live")
-                        }
-                    }
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                    Text(agent.label)
+                        .font(EdithTokens.Typography.bodyMedium)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineLimit(1)
                     Text(agentSubtitle(agent))
-                        .font(.system(size: 10))
-                        .foregroundStyle(Brand.muted)
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
                         .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer()
-
-                if controller.busyHarness == agent.harness {
-                    ProgressView().controlSize(.small)
-                } else if agent.connected && agent.connectionMode == "hub" {
+                if agent.connected && agent.connectionMode == "hub" {
                     Button {
                         controller.delegateTargetId = "local:\(agent.harness)"
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        controller.delegateComposerDismissed = false
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             controller.showDelegateComposer = true
                         }
                     } label: {
                         Image(systemName: "paperplane")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(Brand.raised)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip))
                     .help("Delegate task to \(agent.label)")
+                    .accessibilityLabel("Delegate task to \(agent.label)")
+                    .disabled(isBusy)
 
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
                             expandedId = isExpanded ? nil : "local:\(agent.harness)"
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(agent.accessMode == "read" ? "Read only" : "Permissions")
-                                .font(.system(size: 10, weight: .medium))
+                        HStack(spacing: EdithTokens.Space.xs) {
+                            Text(agent.accessMode == "read" ? "Read-only" : "Permissions")
                             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9))
+                                .font(.system(size: 8.5, weight: .semibold))
                         }
-                        .foregroundStyle(Brand.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Brand.accent.opacity(0.1))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.accent.opacity(0.28), lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true, isLoading: isBusy, loadingVariant: .dots))
+                    .disabled(isBusy)
+                    .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
                 } else {
                     Button(agent.connected ? "Switch to Hub" : "Connect") {
                         controller.connectAgent(agent.harness)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Brand.ink)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: isBusy, loadingVariant: .dots))
+                    .disabled(isBusy)
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if agent.connected && agent.connectionMode == "hub" {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        expandedId = isExpanded ? nil : "local:\(agent.harness)"
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, EdithTokens.Space.md)
+            .padding(.vertical, EdithTokens.Space.sm)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 8) {
+                EdithHairline()
+                VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
                     if companionLinked, let connId = agent.connectionId {
                         scopeEditor(
                             connectionId: connId,
@@ -4712,84 +4663,96 @@ struct MenuBarPopoverView: View {
                             availableSpheres: spheres
                         )
                     } else if companionLinked {
-                        Text("Reconnect once to bind a dedicated scoped token for this tool.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.muted)
+                        Text("Reconnect for a dedicated scoped token.")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                     } else {
-                        Text("Link your Mac above to edit compartment permissions inline.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.muted)
+                        Text("Link this Mac to edit permissions.")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                     }
 
-                    HStack {
+                    HStack(spacing: EdithTokens.Space.sm) {
                         Button("Disconnect") {
                             controller.disconnectAgent(agent.harness)
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Brand.danger)
+                        .buttonStyle(EdithDangerButtonStyle(size: .compact))
+                        .disabled(isBusy)
+
                         Spacer()
+
                         if !agent.connected || agent.connectionId == nil {
                             Button("Rebind token") {
                                 controller.connectAgent(agent.harness)
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Brand.accent)
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
+                            .disabled(isBusy)
                         }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 9)
-                .padding(.top, 2)
-                .background(Brand.raised)
+                .padding(EdithTokens.Space.md)
+                .background(EdithBrand.raised)
             }
         }
     }
 
     private func cloudConnectionsSection(_ ov: AdminOverview) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("CLOUD & WORKSPACE AGENTS")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Brand.muted)
+        VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("Cloud and workspace agents", systemImage: "globe", count: ov.cloudConnections.count)
 
-            VStack(spacing: 0) {
+            EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
                 ForEach(Array(ov.cloudConnections.enumerated()), id: \.element.id) { index, conn in
                     if index > 0 {
-                        Divider().background(Brand.hairline)
+                        EdithHairline()
                     }
                     let isExpanded = expandedId == "cloud:\(conn.id)"
                     VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 8) {
-                            ProviderLogoMark(
-                                harness: conn.harness,
-                                label: conn.displayName,
-                                size: 24,
-                                isLive: false,
-                                fallbackSymbol: conn.kind == "oauth" ? "globe" : "key.fill"
+                        Button {
+                            let anim = EdithTokens.Motion.resolve(
+                                EdithTokens.Motion.transition,
+                                reduceMotion: reduceMotion,
+                                context: renderContext,
+                                pointerOnly: true
                             )
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(conn.displayName)
-                                    .font(.system(size: 12, weight: .medium))
-                                Text("\(conn.accessMode == "read" ? "Read only" : "Read & write") · \(sphereSummary(conn.spheres))")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Brand.muted)
-                            }
-                            Spacer()
-                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.muted)
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(anim) {
                                 expandedId = isExpanded ? nil : "cloud:\(conn.id)"
                             }
+                        } label: {
+                            HStack(spacing: EdithTokens.Space.sm) {
+                                ProviderLogoMark(
+                                    harness: conn.harness,
+                                    label: conn.displayName,
+                                    size: 26,
+                                    isLive: false,
+                                    fallbackSymbol: conn.kind == "oauth" ? "globe" : "key.fill"
+                                )
+                                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                                    Text(conn.displayName)
+                                        .font(EdithTokens.Typography.bodyMedium)
+                                        .foregroundStyle(EdithBrand.ink)
+                                        .lineLimit(1)
+                                    Text("\(conn.accessMode == "read" ? "Read-only" : "Read and write") · \(sphereSummary(conn.spheres))")
+                                        .font(EdithTokens.Typography.metadata)
+                                        .foregroundStyle(EdithBrand.muted)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(EdithBrand.muted)
+                            }
+                            .padding(.horizontal, EdithTokens.Space.md)
+                            .padding(.vertical, EdithTokens.Space.sm)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(conn.displayName) permissions")
+                        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
                         if isExpanded {
+                            EdithHairline()
                             scopeEditor(
                                 connectionId: conn.id,
                                 tokenName: conn.kind == "token" ? conn.name : nil,
@@ -4797,17 +4760,12 @@ struct MenuBarPopoverView: View {
                                 currentSpheres: conn.spheres,
                                 availableSpheres: ov.spheres
                             )
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 9)
-                            .padding(.top, 2)
-                            .background(Brand.raised)
+                            .padding(EdithTokens.Space.md)
+                            .background(EdithBrand.raised)
                         }
                     }
                 }
             }
-            .background(Brand.surface)
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -4818,35 +4776,51 @@ struct MenuBarPopoverView: View {
         currentSpheres: [String],
         availableSpheres: [SphereEntry]
     ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                HostPill(title: "Read & write", selected: currentMode != "read") {
+        let hairline = 1 / max(1, scale)
+        let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
+
+        return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            HStack(spacing: EdithTokens.Space.xxs) {
+                HostPill(title: "Read and write", selected: currentMode != "read") {
                     controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: "read_write", spheres: currentSpheres)
                 }
-                HostPill(title: "Read only", selected: currentMode == "read") {
+                HostPill(title: "Read-only", selected: currentMode == "read") {
                     controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: "read", spheres: currentSpheres)
                 }
-                Spacer()
             }
+            .padding(3)
+            .background(EdithBrand.sunken, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                    .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+            )
 
-            let allSelected = currentSpheres.contains("all") || currentSpheres.isEmpty
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 5)], alignment: .leading, spacing: 5) {
-                SphereToggleChip(label: "All spheres", selected: allSelected) {
+            WrapChipFlow(spacing: EdithTokens.Space.xs) {
+                SphereToggleChip(label: "All compartments", selected: allSelected) {
                     controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
                 }
                 ForEach(availableSpheres) { sp in
                     let isOn = !allSelected && currentSpheres.contains(sp.slug)
                     SphereToggleChip(label: sp.label ?? sp.slug.capitalized, selected: isOn) {
-                        var next: [String]
-                        if allSelected {
-                            next = [sp.slug]
-                        } else if currentSpheres.contains(sp.slug) {
-                            next = currentSpheres.filter { $0 != sp.slug }
-                            if next.isEmpty { next = ["all"] }
-                        } else {
-                            next = currentSpheres.filter { $0 != "all" } + [sp.slug]
+                        controller.toggleCompartmentScope(
+                            connectionId: connectionId,
+                            tokenName: tokenName,
+                            accessMode: currentMode,
+                            currentSpheres: currentSpheres,
+                            toggling: sp.slug
+                        )
+                    }
+                }
+            }
+
+            if let hint = controller.scopeHints[connectionId] {
+                EdithNotice(tone: .warning, title: hint) {
+                    HStack {
+                        Spacer()
+                        Button("All compartments") {
+                            controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
                         }
-                        controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: next)
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
                     }
                 }
             }
@@ -4854,80 +4828,72 @@ struct MenuBarPopoverView: View {
     }
 
     private var quickRuleSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("QUICK PRIVACY RULE")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Brand.muted)
+        VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("Quick privacy rule", systemImage: "lock.shield")
 
-            HStack(spacing: 6) {
-                TextField("Never let Cursor read personal notes", text: $controller.ruleInput)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Brand.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .onSubmit {
-                        controller.previewRule()
-                    }
-
-                Button(controller.isCompilingRule ? "..." : "Preview") {
+            HStack(spacing: EdithTokens.Space.sm) {
+                EdithTextField(
+                    placeholder: "Never let Cursor read personal notes",
+                    text: $controller.ruleInput,
+                    fill: EdithBrand.surface
+                ) {
                     controller.previewRule()
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Brand.surface)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
+                .onChange(of: controller.ruleInput) { _, newValue in
+                    if let existing = controller.compiledRule,
+                       existing.sourceNl != newValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        controller.compiledRule = nil
+                    }
+                    controller.ruleError = nil
+                }
+
+                Button("Preview") {
+                    controller.previewRule()
+                }
+                .buttonStyle(EdithSecondaryButtonStyle(isLoading: controller.isCompilingRule, loadingVariant: .dots))
                 .disabled(controller.isCompilingRule || controller.ruleInput.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
             if let err = controller.ruleError {
-                Text(err)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Brand.danger)
+                EdithNotice(tone: .danger, title: err)
             }
 
             if let rule = controller.compiledRule {
-                VStack(alignment: .leading, spacing: 6) {
+                EdithCard(fill: .surface, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
                     Text(rule.backTranslation)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.ink)
-                    HStack {
-                        Button("Enable rule") {
-                            controller.saveCompiledRule()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
+                        .font(EdithTokens.Typography.body)
+                        .foregroundStyle(EdithBrand.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: EdithTokens.Space.sm) {
                         Button("Cancel") {
                             controller.compiledRule = nil
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.muted)
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
+
+                        Spacer()
+
+                        Button("Enable rule") {
+                            controller.saveCompiledRule()
+                        }
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: controller.isCompilingRule, loadingVariant: .dots))
+                        .disabled(controller.isCompilingRule)
                     }
                 }
-                .padding(8)
-                .background(Brand.surface)
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.accent.opacity(0.32), lineWidth: 1))
             }
         }
     }
 
     private var quickJumpSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("WORKSPACE")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Brand.muted)
+        VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+            EdithSectionHeader("Workspace", systemImage: "square.grid.2x2")
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+            LazyVGrid(
+                columns: [
+                    GridItem(.fixed(176), spacing: EdithTokens.Space.sm),
+                    GridItem(.fixed(176), spacing: EdithTokens.Space.sm),
+                ],
+                spacing: EdithTokens.Space.sm
+            ) {
                 QuickLinkButton(title: "Workboard", systemImage: "rectangle.3.group") {
                     controller.openConsole(hash: "workboard")
                 }
@@ -4945,47 +4911,26 @@ struct MenuBarPopoverView: View {
     }
 
     private func syncIssueBanner(_ failedCount: Int) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(Brand.warning)
-            Text("\(failedCount) \(failedCount == 1 ? "event" : "events") couldn’t sync")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Brand.ink)
-            Spacer()
-            HStack(spacing: 6) {
-                Button {
+        EdithNotice(
+            tone: .warning,
+            title: "\(failedCount) \(failedCount == 1 ? "event" : "events") couldn’t sync"
+        ) {
+            HStack(spacing: EdithTokens.Space.sm) {
+                Button(controller.isBusy ? "Retrying…" : "Retry") {
                     controller.syncNow()
-                } label: {
-                    Text(controller.isBusy ? "Retrying…" : "Retry")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Brand.surface)
-                        .foregroundStyle(Brand.ink)
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.hairline, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isBusy, loadingVariant: .dots))
                 .disabled(controller.isBusy)
 
-                Button {
+                Button("Dismiss failed events") {
                     controller.dismissFailedSync()
-                } label: {
-                    Text("Dismiss")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .foregroundStyle(Brand.muted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithQuietButtonStyle(size: .compact))
                 .disabled(controller.isBusy)
+
+                Spacer()
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Brand.warning.opacity(0.08))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.warning.opacity(0.28), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var offlineSection: some View {
@@ -4997,47 +4942,33 @@ struct MenuBarPopoverView: View {
     }
 
     private var footerSection: some View {
-        HStack(spacing: 8) {
-            Button {
+        HStack(spacing: EdithTokens.Space.sm) {
+            Button("Open Console") {
                 controller.openConsole()
-            } label: {
-                Text("Open Edith Console")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(Brand.accent)
-                    .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true))
 
             if controller.overview?.daemon.companionLinked == true {
                 Button {
                     controller.unlinkMac()
                 } label: {
-                    Image(systemName: "link.badge.plus")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 30, height: 30)
-                        .background(Brand.surface)
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(.plain)
-                .help("Unlink companion session")
+                .buttonStyle(EdithIconButtonStyle(quiet: true))
+                .help("Unlink Mac")
+                .accessibilityLabel("Unlink Mac")
             }
 
             Button {
                 controller.shutdownForQuit()
             } label: {
                 Image(systemName: "power")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Brand.muted)
-                    .frame(width: 30, height: 30)
-                    .background(Brand.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
+                    .font(.system(size: 13, weight: .medium))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(EdithIconButtonStyle(quiet: true))
             .help("Quit Edith")
+            .accessibilityLabel("Quit Edith")
         }
     }
 
@@ -5046,15 +4977,15 @@ struct MenuBarPopoverView: View {
             return "Detected on Mac"
         }
         if agent.connectionMode != "hub" {
-            return "Direct config · click Switch to Hub"
+            return "Direct configuration"
         }
-        let modeLabel = agent.accessMode == "read" ? "Read only" : "Read & write"
+        let modeLabel = agent.accessMode == "read" ? "Read-only" : "Read and write"
         return "\(modeLabel) · \(sphereSummary(agent.spheres))"
     }
 
     private func sphereSummary(_ spheres: [String]) -> String {
         if spheres.isEmpty || spheres.contains("all") {
-            return "All spheres"
+            return "All compartments"
         }
         return spheres.joined(separator: ", ")
     }
@@ -5240,13 +5171,13 @@ private final class BrandLogoStore {
         let badgeRect = canvas.insetBy(dx: 4, dy: 4)
         let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 28, yRadius: 28)
         if isDarkMode {
-            NSColor(calibratedRed: 0.075, green: 0.090, blue: 0.086, alpha: 1.0).setFill()
+            EdithBrand.srgb(EdithBrand.surfaceHex.dark).setFill()
             badgePath.fill()
-            NSColor(calibratedRed: 0.161, green: 0.196, blue: 0.184, alpha: 1.0).setStroke()
+            EdithBrand.srgb(EdithBrand.hairlineHex.dark).setStroke()
         } else {
-            NSColor(calibratedRed: 0.961, green: 0.969, blue: 0.965, alpha: 1.0).setFill()
+            EdithBrand.srgb(EdithBrand.raisedHex.light).setFill()
             badgePath.fill()
-            NSColor(calibratedRed: 0.839, green: 0.875, blue: 0.859, alpha: 1.0).setStroke()
+            EdithBrand.srgb(EdithBrand.hairlineHex.light).setStroke()
         }
         badgePath.lineWidth = 2.0
         badgePath.stroke()
@@ -5268,7 +5199,7 @@ private final class BrandLogoStore {
         if loaded.isMono, let tinted = loaded.image.copy() as? NSImage {
             tinted.isTemplate = false
             tinted.lockFocus()
-            (isDarkMode ? NSColor.white : NSColor(calibratedRed: 0.067, green: 0.086, blue: 0.082, alpha: 1.0)).set()
+            (isDarkMode ? EdithBrand.srgb(EdithBrand.inkHex.dark) : EdithBrand.srgb(EdithBrand.inkHex.light)).set()
             NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
             tinted.unlockFocus()
             tinted.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1.0)
@@ -5299,11 +5230,16 @@ struct LivePulseDot: View {
     var size: CGFloat = 6
     var active: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.edithRenderContext) private var renderContext
     @State private var pulsing = false
+
+    private var shouldAnimate: Bool {
+        active && !reduceMotion && !renderContext.frozen
+    }
 
     var body: some View {
         ZStack {
-            if active && !reduceMotion {
+            if shouldAnimate {
                 Circle()
                     .stroke(color.opacity(0.75), lineWidth: 1)
                     .frame(width: size, height: size)
@@ -5320,7 +5256,7 @@ struct LivePulseDot: View {
         }
         .frame(width: size + 4, height: size + 4)
         .onAppear {
-            if active && !reduceMotion {
+            if shouldAnimate {
                 pulsing = true
             }
         }
@@ -5334,7 +5270,12 @@ private struct LiveWaveformBars: View {
     var color: Color = Brand.accent
     var height: CGFloat = 8.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.edithRenderContext) private var renderContext
     @State private var animating = false
+
+    private var isStatic: Bool {
+        reduceMotion || renderContext.frozen
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 1.5) {
@@ -5344,7 +5285,7 @@ private struct LiveWaveformBars: View {
         }
         .frame(height: height)
         .onAppear {
-            if !reduceMotion {
+            if !isStatic {
                 animating = true
             }
         }
@@ -5357,9 +5298,9 @@ private struct LiveWaveformBars: View {
         Capsule(style: .continuous)
             .fill(color)
             .frame(width: 2, height: height)
-            .scaleEffect(y: reduceMotion ? restScale : (animating ? maxScale : minScale), anchor: .bottom)
+            .scaleEffect(y: isStatic ? restScale : (animating ? maxScale : minScale), anchor: .bottom)
             .animation(
-                reduceMotion
+                isStatic
                     ? nil
                     : .easeInOut(duration: duration).repeatForever(autoreverses: true).delay(delay),
                 value: animating
@@ -5368,25 +5309,26 @@ private struct LiveWaveformBars: View {
 }
 
 private struct LiveSignalBadge: View {
-    var text: String = "Live"
+    var text: String = "Working"
     var color: Color = Brand.accent
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: EdithTokens.Space.xs) {
             LiveWaveformBars(color: color, height: 8)
             Text(text)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(EdithTokens.Typography.compact)
                 .foregroundStyle(color)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(color.opacity(0.11))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .frame(minHeight: 22)
+        .background(color.opacity(0.11), in: Capsule())
         .overlay(
             Capsule()
-                .strokeBorder(color.opacity(0.32), lineWidth: 1)
+                .strokeBorder(color.opacity(0.32), lineWidth: 1 / max(1, scale))
         )
-        .clipShape(Capsule())
         .fixedSize()
     }
 }
@@ -5399,25 +5341,46 @@ private struct ProviderLogoMark: View {
     var isMuted: Bool = false
     var fallbackSymbol: String = "cpu"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.edithRenderContext) private var renderContext
+    @Environment(\.displayScale) private var scale
     @State private var pulseActive = false
 
+    private var shouldPulse: Bool {
+        isLive && !reduceMotion && !renderContext.frozen
+    }
+
+    private var resolvedFallbackSymbol: String {
+        if fallbackSymbol != "cpu" { return fallbackSymbol }
+        let key = (harness ?? label ?? "").lowercased()
+        if key.contains("claude") || key.contains("codex") || key.contains("opencode") || key.contains("aider") {
+            return "terminal"
+        }
+        if key.contains("cursor") || key.contains("vscode") || key.contains("windsurf") || key.contains("zed") {
+            return "curlybraces"
+        }
+        if key.contains("chatgpt") || key.contains("openai") || key.contains("grok") || key.contains("web") {
+            return "globe"
+        }
+        return fallbackSymbol
+    }
+
     var body: some View {
-        let asset = BrandLogoStore.shared.asset(harness: harness, label: label)
-        let cornerRadius = max(4.5, size * 0.28)
+        let asset = renderContext.frozen ? nil : BrandLogoStore.shared.asset(harness: harness, label: label)
+        let cornerRadius = EdithTokens.Radius.chip
         let iconSize = size * 0.64
         let dotSize = max(6.5, size * 0.29)
+        let hairline = 1 / max(1, scale)
 
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Brand.raised)
+                .fill(EdithBrand.raised)
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
-                            isLive ? Brand.accent.opacity(0.55) : Brand.hairline,
-                            lineWidth: 1
+                            isLive ? EdithBrand.accent.opacity(0.55) : EdithBrand.hairline,
+                            lineWidth: hairline
                         )
                 )
-                .shadow(color: isLive ? Brand.accent.opacity(0.14) : .clear, radius: isLive ? 4 : 0)
 
             if let asset {
                 Image(nsImage: asset.image)
@@ -5426,21 +5389,21 @@ private struct ProviderLogoMark: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: iconSize, height: iconSize)
-                    .foregroundStyle(isMuted ? Brand.muted : Brand.ink)
+                    .foregroundStyle(isMuted ? EdithBrand.muted : EdithBrand.ink)
                     .opacity(isMuted && !asset.isMono ? 0.68 : 1.0)
             } else {
-                Image(systemName: fallbackSymbol)
-                    .font(.system(size: max(9, size * 0.44), weight: .medium))
-                    .foregroundStyle(isLive ? Brand.accent : (isMuted ? Brand.muted : Brand.ink))
+                Image(systemName: resolvedFallbackSymbol)
+                    .font(.system(size: max(10, size * 0.44), weight: .medium))
+                    .foregroundStyle(isLive ? EdithBrand.accent : (isMuted ? EdithBrand.muted : EdithBrand.ink))
             }
         }
         .frame(width: size, height: size)
         .overlay(alignment: .bottomTrailing) {
             if isLive {
                 ZStack {
-                    if !reduceMotion {
+                    if shouldPulse {
                         Circle()
-                            .fill(Brand.accent)
+                            .fill(EdithBrand.accent)
                             .frame(width: dotSize, height: dotSize)
                             .scaleEffect(pulseActive ? 2.3 : 1.0)
                             .opacity(pulseActive ? 0.0 : 0.6)
@@ -5450,16 +5413,16 @@ private struct ProviderLogoMark: View {
                             )
                     }
                     Circle()
-                        .fill(Brand.accent)
+                        .fill(EdithBrand.accent)
                         .frame(width: dotSize, height: dotSize)
                         .overlay(
                             Circle()
-                                .strokeBorder(Brand.surface, lineWidth: 1.5)
+                                .strokeBorder(EdithBrand.surface, lineWidth: 1.5)
                         )
                 }
                 .offset(x: 2.5, y: 2.5)
                 .onAppear {
-                    if !reduceMotion {
+                    if shouldPulse {
                         pulseActive = true
                     }
                 }
@@ -5485,47 +5448,44 @@ private struct ActiveSessionCard: View {
     let onToggleSteer: () -> Void
     let onToggleSaveRule: () -> Void
     let onSendSteer: () -> Void
+    @Environment(\.edithRenderContext) private var renderContext
+    @Environment(\.displayScale) private var scale
     @State private var hovered = false
 
+    private var state: SessionPresenceState {
+        session.presenceState(now: renderContext.currentDate)
+    }
+
+    @ViewBuilder
     private var stateBadge: some View {
-        switch session.effectiveState {
-        case "blocked":
-            return AnyView(LiveSignalBadge(text: "Needs input", color: Brand.warning))
-        case "waiting":
-            return AnyView(
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Brand.warning)
-                        .frame(width: 5, height: 5)
-                    Text("Waiting for you")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Brand.warning)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Brand.warning.opacity(0.11))
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Brand.warning.opacity(0.32), lineWidth: 1)
-                )
-                .clipShape(Capsule())
-                .fixedSize()
-            )
-        default:
-            return AnyView(LiveSignalBadge(text: "Working", color: Brand.accent))
+        switch state {
+        case .working:
+            LiveSignalBadge(text: "Working", color: EdithBrand.accent)
+        case .blocked:
+            EdithPill("Blocked", tone: .warning, shape: .capsule, showDot: true)
+        case .waiting:
+            EdithPill("Waiting for you", tone: .warning, shape: .capsule, showDot: true)
+        case .recentContact:
+            EdithPill("Observed · Recent contact", tone: .observed, shape: .chip)
+        case .staleWorking:
+            EdithPill("Updates quiet", tone: .neutral, shape: .capsule, showDot: true)
+        case .unverified:
+            EdithPill("Unverified", tone: .unverified, shape: .chip)
         }
     }
 
     private var metaLine: String {
-        var parts: [String] = [session.repoName]
+        var parts: [String] = []
+        if state != .recentContact {
+            parts.append(session.repoName)
+        }
         if let host = session.hostAppLabel, !host.isEmpty {
             parts.append(host)
         }
         if let subCount = session.subagentCount, subCount > 0 {
             parts.append("\(subCount) subagent\(subCount == 1 ? "" : "s")")
         }
-        if session.effectiveState == "working",
+        if state == .working,
            let lastTool = session.recentTools.last,
            !lastTool.isEmpty {
             parts.append(lastTool)
@@ -5533,177 +5493,139 @@ private struct ActiveSessionCard: View {
         return parts.joined(separator: " · ")
     }
 
-    private var borderStrokeColor: Color {
-        if hovered || steerOpen {
-            return (session.effectiveState == "working" ? Brand.accent : Brand.warning).opacity(0.5)
-        }
-        switch session.effectiveState {
-        case "blocked": return Brand.warning.opacity(0.45)
-        case "waiting": return Brand.warning.opacity(0.32)
-        default: return Brand.hairline
-        }
+    private var cardTone: EdithCard<AnyView>.Tone {
+        if state == .blocked || state == .waiting { return .warning }
+        if steerOpen { return .accent }
+        return .neutral
     }
 
     var body: some View {
-        let isWorking = session.effectiveState == "working"
-        let isAttentionState = session.effectiveState == "waiting" || session.effectiveState == "blocked"
+        let isAttentionState = state == .waiting || state == .blocked
         let focusTarget = session.hostAppLabel ?? session.label
+        let hairline = 1 / max(1, scale)
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        EdithCard(
+            fill: hovered ? .raised : .surface,
+            tone: state == .blocked || state == .waiting ? .warning : (steerOpen ? .accent : .neutral),
+            padding: EdithTokens.Space.md,
+            spacing: EdithTokens.Space.sm
+        ) {
+            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
                 Button(action: onFocus) {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
                         ProviderLogoMark(
                             harness: session.runtime,
                             label: session.label,
-                            size: 26,
-                            isLive: isWorking,
-                            fallbackSymbol: "terminal"
+                            size: EdithTokens.Size.mark,
+                            isLive: false,
+                            fallbackSymbol: state == .recentContact ? "globe" : "terminal"
                         )
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(session.label)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(Brand.ink)
-                                    .lineLimit(1)
-                                stateBadge
-                            }
-                            Text(metaLine)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Brand.muted)
+                        VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                            Text(session.label)
+                                .font(EdithTokens.Typography.bodyMedium)
+                                .foregroundStyle(EdithBrand.ink)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
+                            stateBadge
                         }
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Open in \(focusTarget) (\(session.repoName))")
+                .help("Open in \(focusTarget)")
 
-                Button(action: onToggleSteer) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "paperplane")
-                            .font(.system(size: 9))
-                        Text(steerOpen ? "Close" : "Steer")
+                HStack(spacing: EdithTokens.Space.xs) {
+                    if state != .recentContact {
+                        Button(steerOpen ? "Close" : "Steer", action: onToggleSteer)
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact, active: steerOpen))
+                    }
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
                     }
-                    .foregroundStyle(steerOpen ? Brand.accent : Brand.ink)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Brand.raised)
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(steerOpen ? Brand.accent.opacity(0.45) : Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
+                    .help("Dismiss session")
+                    .accessibilityLabel("Dismiss \(session.label) session")
                 }
-                .buttonStyle(.plain)
+            }
 
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 20, height: 20)
-                        .background(Brand.raised.opacity(hovered ? 1 : 0.45))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("Dismiss session")
+            if !metaLine.isEmpty {
+                Text(metaLine)
+                    .font(EdithTokens.Typography.code)
+                    .foregroundStyle(EdithBrand.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
             if siblingCount > 0 {
                 Button(action: onToggleGroup) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: EdithTokens.Space.xs) {
                         Image(systemName: isGroupExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                         Text(isGroupExpanded ? "Hide \(siblingCount)" : "+\(siblingCount) more in \(session.repoName)")
-                            .font(.system(size: 9.5, weight: .semibold))
                     }
-                    .foregroundStyle(Brand.muted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Brand.raised)
-                    .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithQuietButtonStyle(size: .compact))
             }
 
             if isAttentionState, let summary = session.lastSummary, !summary.isEmpty {
                 Button(action: onFocus) {
-                    HStack(alignment: .top, spacing: 6) {
+                    HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
                         Text(MarkdownFormatter.stripSyntax(summary))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Brand.ink.opacity(0.9))
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.ink)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if let host = session.hostAppLabel, !host.isEmpty {
-                            Text("Open in \(host) →")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(Brand.warning)
+                            Text("Open in \(host)")
+                                .font(EdithTokens.Typography.compact)
+                                .foregroundStyle(EdithBrand.warning)
                                 .fixedSize()
                         }
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(Brand.canvas.opacity(0.65))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.warning.opacity(0.22), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .padding(EdithTokens.Space.sm)
+                    .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                            .strokeBorder(EdithBrand.warning.opacity(0.28), lineWidth: hairline)
+                    )
                 }
                 .buttonStyle(.plain)
                 .help("Open in \(focusTarget)")
             }
 
             if steerOpen {
-                HStack(spacing: 5) {
-                    TextField(
-                        "Steer \(session.label) (e.g. run tests first)…",
-                        text: $noteText
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Brand.canvas)
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .onSubmit(onSendSteer)
+                HStack(spacing: EdithTokens.Space.xs) {
+                    EdithTextField(
+                        placeholder: "Steer \(session.label)…",
+                        text: $noteText,
+                        minHeight: EdithTokens.Size.compactControl,
+                        radius: EdithTokens.Radius.chip
+                    ) {
+                        onSendSteer()
+                    }
 
                     Button("Send", action: onSendSteer)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isBusy, loadingVariant: .dots))
                         .disabled(noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
                 }
 
-                Button(action: onToggleSaveRule) {
-                    HStack(spacing: 4) {
-                        Image(systemName: saveRule ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 10))
-                            .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
-                        Text("Also save as \(session.repoName) convention in memory")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.muted)
-                    }
+                Toggle(isOn: Binding(get: { saveRule }, set: { _ in onToggleSaveRule() })) {
+                    Text("Save as a \(session.repoName) convention in memory")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
                 }
-                .buttonStyle(.plain)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
             }
         }
-        .padding(8)
-        .background(hovered ? Brand.raised : Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(borderStrokeColor, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .onHover { hovered = $0 }
     }
 }
 
-private enum MarkdownFormatter {
-    static func attributed(_ raw: String, codeColor: Color = Brand.accent) -> AttributedString {
+enum MarkdownFormatter {
+    static func attributed(_ raw: String, codeColor: Color = EdithBrand.accent) -> AttributedString {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -5727,9 +5649,15 @@ private enum MarkdownFormatter {
         )
         if var parsed = try? AttributedString(markdown: normalized, options: options) {
             for run in parsed.runs {
-                if run.inlinePresentationIntent?.contains(.code) == true {
-                    parsed[run.range].foregroundColor = codeColor
-                    parsed[run.range].backgroundColor = Brand.canvas.opacity(0.85)
+                if var intent = run.inlinePresentationIntent {
+                    if intent.contains(.emphasized) {
+                        intent.remove(.emphasized)
+                        parsed[run.range].inlinePresentationIntent = intent.isEmpty ? nil : intent
+                    }
+                    if intent.contains(.code) {
+                        parsed[run.range].foregroundColor = codeColor
+                        parsed[run.range].backgroundColor = EdithBrand.raised
+                    }
                 }
             }
             return parsed
@@ -5883,27 +5811,18 @@ private struct QuietActionButton: View {
     var systemImage: String? = nil
     var active: Bool = false
     let action: () -> Void
-    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: EdithTokens.Space.xs) {
                 if let icon = systemImage {
                     Image(systemName: icon)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                 }
                 Text(title)
-                    .font(.system(size: 11, weight: .medium))
             }
-            .foregroundStyle(active ? Brand.accent : (hovered ? Brand.ink : Brand.muted))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(active ? Brand.accent.opacity(0.11) : (hovered ? Brand.raised : Color.clear))
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
+        .buttonStyle(EdithQuietButtonStyle(size: .compact, active: active))
     }
 }
 
@@ -5911,33 +5830,37 @@ private struct NativeOptionRowButton: View {
     let option: NativeOptionEntry
     let index: Int
     let action: () -> Void
+    @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.edithRenderContext) private var renderContext
     @State private var hovered = false
 
     private var tone: String { option.tone ?? "secondary" }
 
     var body: some View {
+        let hairline = 1 / max(1, scale)
         Button(action: action) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
                 Text("\(index + 1)")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(EdithTokens.Typography.count)
                     .foregroundStyle(
                         tone == "primary"
-                            ? Brand.accentInk.opacity(0.75)
+                            ? EdithBrand.accentInk.opacity(0.75)
                             : tone == "danger"
-                                ? Brand.danger.opacity(0.8)
-                                : Brand.muted
+                                ? EdithBrand.danger.opacity(0.85)
+                                : EdithBrand.muted
                     )
                     .frame(width: 14, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: 1.5) {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
                     Text(option.label)
-                        .font(.system(size: 11.5, weight: tone == "primary" ? .semibold : .medium))
+                        .font(tone == "primary" ? EdithTokens.Typography.actionStrong : EdithTokens.Typography.action)
                         .foregroundStyle(
                             tone == "primary"
-                                ? Brand.accentInk
+                                ? EdithBrand.accentInk
                                 : tone == "danger"
-                                    ? Brand.danger
-                                    : Brand.ink
+                                    ? EdithBrand.danger
+                                    : EdithBrand.ink
                         )
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -5945,33 +5868,32 @@ private struct NativeOptionRowButton: View {
 
                     if let desc = option.description, !desc.isEmpty, tone == "secondary" {
                         Text(desc)
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.muted)
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: EdithTokens.Space.xs)
 
-                if let desc = option.description, !desc.isEmpty, tone == "primary" {
+                if let desc = option.description, !desc.isEmpty, tone == "primary" || tone == "danger" {
                     Text(desc)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Brand.accentInk.opacity(0.78))
+                        .font(EdithTokens.Typography.compact)
+                        .foregroundStyle(tone == "primary" ? EdithBrand.accentInk.opacity(0.82) : EdithBrand.danger.opacity(0.78))
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(backgroundFill)
+            .padding(.horizontal, EdithTokens.Space.md)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: EdithTokens.Size.control, alignment: .leading)
+            .background(backgroundFill, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 1)
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: hairline)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
@@ -5980,22 +5902,22 @@ private struct NativeOptionRowButton: View {
     private var backgroundFill: Color {
         switch tone {
         case "primary":
-            return hovered ? Brand.accent.opacity(0.88) : Brand.accent
+            return hovered ? EdithBrand.accent.opacity(0.90) : EdithBrand.accent
         case "danger":
-            return hovered ? Brand.danger.opacity(0.18) : Brand.danger.opacity(0.10)
+            return hovered ? EdithBrand.dangerHover : EdithBrand.dangerTint
         default:
-            return hovered ? Brand.surface : Brand.raised
+            return hovered ? EdithBrand.hoverSurface : EdithBrand.raised
         }
     }
 
     private var borderColor: Color {
         switch tone {
         case "primary":
-            return Brand.accent
+            return EdithBrand.accent
         case "danger":
-            return hovered ? Brand.danger.opacity(0.55) : Brand.danger.opacity(0.32)
+            return EdithBrand.danger.opacity(hovered ? 0.55 : 0.35)
         default:
-            return hovered ? Brand.accent.opacity(0.42) : Brand.hairline
+            return hovered ? EdithBrand.hoverBorder : EdithBrand.hairline
         }
     }
 }
@@ -6014,14 +5936,12 @@ private struct RemoteAlertCard: View {
     let onSelectNativeOption: (NativeOptionEntry) -> Void
     let onToggleSaveRule: () -> Void
     let onResolve: (String) -> Void
-    @State private var dismissHover = false
+    @Environment(\.edithRenderContext) private var renderContext
+    @Environment(\.displayScale) private var scale
+    @State private var showContextDisclosure = false
 
     private var hasSteer: Bool {
         !steerNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var accentColor: Color {
-        item.isQuestion ? Brand.accent : Brand.warning
     }
 
     private var subtitleMeta: String {
@@ -6041,219 +5961,188 @@ private struct RemoteAlertCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header: Provider logo + Agent identity + quiet top-right dismiss/focus
-            HStack(alignment: .center, spacing: 9) {
+        let hairline = 1 / max(1, scale)
+        let now = renderContext.currentDate
+
+        EdithCard(
+            fill: .surface,
+            tone: item.isQuestion ? .accent : .warning,
+            padding: EdithTokens.Space.md,
+            spacing: EdithTokens.Space.sm
+        ) {
+            // Header: Static provider logo + Agent identity + static Waiting pill
+            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
                 ProviderLogoMark(
                     harness: item.harness,
                     label: item.agentLabel,
-                    size: 26,
-                    isLive: true,
+                    size: EdithTokens.Size.mark,
+                    isLive: false,
                     fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
                 )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                    HStack(spacing: EdithTokens.Space.xs) {
                         Text(item.agentLabel ?? item.harness ?? "Agent")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
+                            .font(EdithTokens.Typography.bodyMedium)
+                            .foregroundStyle(EdithBrand.ink)
                             .lineLimit(1)
-                        LiveSignalBadge(
-                            text: item.isQuestion ? "Waiting" : "Approval",
-                            color: accentColor
+                        EdithPill(
+                            item.isQuestion ? "Waiting" : "Approval",
+                            tone: item.isQuestion ? .accent : .warning,
+                            shape: .capsule,
+                            systemImage: item.isQuestion ? "clock" : "exclamationmark.shield"
                         )
                     }
-                    if !subtitleMeta.isEmpty {
-                        Text(subtitleMeta)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Brand.muted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 4)
-
-                HStack(spacing: 4) {
-                    if let age = item.relativeAge {
+                HStack(spacing: EdithTokens.Space.xs) {
+                    if let age = item.relativeAge(now: now) {
                         Text(age)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Brand.muted.opacity(0.85))
+                            .font(EdithTokens.Typography.count)
+                            .foregroundStyle(EdithBrand.muted)
                     }
                     if item.isQuestion {
                         Button {
                             onResolve("dismiss")
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(dismissHover ? Brand.ink : Brand.muted)
-                                .frame(width: 22, height: 22)
-                                .background(dismissHover ? Brand.raised : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .contentShape(Rectangle())
+                                .font(.system(size: 10, weight: .semibold))
                         }
-                        .buttonStyle(.plain)
-                        .onHover { dismissHover = $0 }
+                        .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
                         .help("Dismiss alert")
+                        .accessibilityLabel("Dismiss alert")
                     } else if item.isPermission {
                         Button(action: onFocusOnly) {
                             Image(systemName: "arrow.up.forward.app")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(dismissHover ? Brand.ink : Brand.muted)
-                                .frame(width: 22, height: 22)
-                                .background(dismissHover ? Brand.raised : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .contentShape(Rectangle())
+                                .font(.system(size: 11, weight: .medium))
                         }
-                        .buttonStyle(.plain)
-                        .onHover { dismissHover = $0 }
-                        .help("Jump to \(item.agentLabel ?? "agent") terminal tab or window")
+                        .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
+                        .help("Open \(item.agentLabel ?? "agent")")
+                        .accessibilityLabel("Open \(item.agentLabel ?? "agent")")
                     }
                 }
             }
 
-            // Body: Editorial Markdown prose for questions; crisp code well for shell permissions
+            if !subtitleMeta.isEmpty {
+                Text(subtitleMeta)
+                    .font(EdithTokens.Typography.code)
+                    .foregroundStyle(EdithBrand.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            // Body: Editorial prose for questions; full selectable command for permissions
             if item.isQuestion {
-                HStack(alignment: .top, spacing: 9) {
-                    Capsule(style: .continuous)
-                        .fill(Brand.accent.opacity(0.62))
-                        .frame(width: 2)
-                        .padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+                    Text(MarkdownFormatter.attributed(item.subtitle))
+                        .font(EdithTokens.Typography.body)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(MarkdownFormatter.attributed(item.subtitle))
-                            .font(.system(size: 12))
-                            .foregroundStyle(Brand.ink)
-                            .lineSpacing(2.5)
-                            .lineLimit(5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if !item.displayNativeOptions.isEmpty {
-                            VStack(spacing: 5) {
-                                ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
-                                    NativeOptionRowButton(option: opt, index: idx) {
-                                        if opt.interactive {
-                                            onSelectNativeOption(opt)
-                                        } else {
-                                            onSelectOption(opt.label)
-                                        }
+                    if !item.displayNativeOptions.isEmpty {
+                        VStack(spacing: EdithTokens.Space.xs) {
+                            ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                                NativeOptionRowButton(option: opt, index: idx) {
+                                    if opt.interactive {
+                                        onSelectNativeOption(opt)
+                                    } else {
+                                        onSelectOption(opt.label)
                                     }
                                 }
                             }
-                            .disabled(isBusy)
                         }
-
-                        if let note = item.cleanedContextNote, !note.isEmpty {
-                            Text(MarkdownFormatter.attributed(note, codeColor: Brand.muted))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Brand.muted)
-                                .lineSpacing(1.8)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        if !item.effectiveRecentTools.isEmpty {
-                            HStack(spacing: 4) {
-                                Image(systemName: "wrench.and.screwdriver")
-                                    .font(.system(size: 8.5))
-                                Text("Recent: \(item.effectiveRecentTools.prefix(3).joined(separator: ", "))")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            }
-                            .foregroundStyle(Brand.muted.opacity(0.8))
-                        }
+                        .disabled(isBusy)
                     }
                 }
             } else {
-                Text(item.command ?? item.subtitle)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Brand.ink)
-                    .lineSpacing(2)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(9)
-                    .background(Brand.canvas)
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-
-            if steerOpen {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField(
-                        item.isQuestion ? "Queue a reply or steering note for next step…" : "Tell agent what to do instead…",
-                        text: $steerNote
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(Brand.canvas)
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.accent.opacity(0.45), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .onSubmit {
-                        onResolve(item.isQuestion ? "steer" : "deny")
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                    if let tool = item.tool, !tool.isEmpty {
+                        Text(tool)
+                            .font(EdithTokens.Typography.compact)
+                            .foregroundStyle(EdithBrand.muted)
                     }
-
-                    Button(action: onToggleSaveRule) {
-                        HStack(spacing: 5) {
-                            Image(systemName: saveRule ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 10))
-                                .foregroundStyle(saveRule ? Brand.accent : Brand.muted)
-                            Text("Save steering instruction to project memory")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.muted)
-                        }
-                    }
-                    .buttonStyle(.plain)
+                    Text(item.command ?? item.subtitle)
+                        .font(EdithTokens.Typography.codeMedium)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(EdithTokens.Space.sm)
+                        .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                        )
                 }
             }
 
-            // Footer: Exact native options stack for permissions, single primary action for questions
+            if (item.cleanedContextNote?.isEmpty == false) || !item.effectiveRecentTools.isEmpty {
+                DisclosureGroup("Recent tools and context", isExpanded: $showContextDisclosure) {
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                        if let note = item.cleanedContextNote, !note.isEmpty {
+                            Text(MarkdownFormatter.attributed(note, codeColor: EdithBrand.muted))
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !item.effectiveRecentTools.isEmpty {
+                            Text(item.effectiveRecentTools.prefix(5).joined(separator: " · "))
+                                .font(EdithTokens.Typography.code)
+                                .foregroundStyle(EdithBrand.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.top, EdithTokens.Space.xs)
+                }
+                .font(EdithTokens.Typography.metadata)
+                .foregroundStyle(EdithBrand.muted)
+            }
+
+            if steerOpen {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+                    EdithTextField(
+                        placeholder: item.isQuestion ? "Reply…" : "Optional steering note…",
+                        text: $steerNote
+                    ) {
+                        // Return submits non-empty answers ONLY for questions; never decides permissions.
+                        if item.isQuestion && hasSteer {
+                            onResolve("steer")
+                        }
+                    }
+
+                    Toggle(isOn: Binding(get: { saveRule }, set: { _ in onToggleSaveRule() })) {
+                        Text("Save note to project memory")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                }
+            }
+
+            // Footer: Explicit named decisions for permissions; reply or open-and-dismiss for questions
             Group {
                 if item.isQuestion {
-                    HStack(spacing: 6) {
+                    HStack(spacing: EdithTokens.Space.sm) {
                         if hasSteer {
-                            Button {
+                            Button("Send reply") {
                                 onResolve("steer")
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.system(size: 9.5))
-                                    Text("Send steer")
-                                }
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Brand.accent)
-                                .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
                         } else {
-                            Button(action: onGoToAgent) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "arrow.up.forward.app")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text("Go to \(item.hostAppLabel ?? item.agentLabel ?? "Agent")")
-                                }
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Brand.accent)
-                                .foregroundStyle(Brand.accentInk)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .help("Jump straight to this agent’s tab and resolve this alert")
+                            Button("Open \(item.hostAppLabel ?? item.agentLabel ?? "Agent") and dismiss", action: onGoToAgent)
+                                .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
                         }
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: EdithTokens.Space.xs)
 
                         QuietActionButton(
-                            title: steerOpen ? "Hide" : "Steer",
+                            title: steerOpen ? "Hide" : "Reply",
                             systemImage: "arrow.triangle.turn.up.right.diamond",
                             active: steerOpen,
                             action: onToggleSteer
@@ -6262,11 +6151,10 @@ private struct RemoteAlertCard: View {
                             title: "Details",
                             action: onOpenDetails
                         )
-                        .help("Open full question details in Edith web app")
                     }
                 } else if item.isPermission && !hasSteer {
-                    VStack(spacing: 6) {
-                        VStack(spacing: 5) {
+                    VStack(spacing: EdithTokens.Space.sm) {
+                        VStack(spacing: EdithTokens.Space.xs) {
                             ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
                                 NativeOptionRowButton(option: opt, index: idx) {
                                     onSelectNativeOption(opt)
@@ -6274,20 +6162,15 @@ private struct RemoteAlertCard: View {
                             }
                         }
 
-                        HStack(spacing: 6) {
-                            Button(action: onFocusOnly) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.up.forward.app")
-                                        .font(.system(size: 9.5))
-                                    Text("Jump to \(item.hostAppLabel ?? "Agent")")
-                                }
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(Brand.muted)
-                            }
-                            .buttonStyle(.plain)
-                            Spacer(minLength: 4)
+                        HStack(spacing: EdithTokens.Space.sm) {
                             QuietActionButton(
-                                title: steerOpen ? "Hide" : "Steer",
+                                title: "Open \(item.hostAppLabel ?? "agent")",
+                                systemImage: "arrow.up.forward.app",
+                                action: onFocusOnly
+                            )
+                            Spacer(minLength: EdithTokens.Space.xs)
+                            QuietActionButton(
+                                title: steerOpen ? "Hide" : "Queue guidance",
                                 systemImage: "arrow.triangle.turn.up.right.diamond",
                                 active: steerOpen,
                                 action: onToggleSteer
@@ -6295,36 +6178,22 @@ private struct RemoteAlertCard: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 6) {
-                        Button(hasSteer ? "Approve + Note" : "Approve") {
+                    HStack(spacing: EdithTokens.Space.sm) {
+                        Button(hasSteer ? "Approve with note" : "Approve") {
                             onResolve("approve")
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
 
-                        Button(item.isPermission ? (hasSteer ? "Steer & Deny" : "Deny") : "Reject") {
+                        Button(item.isPermission ? (hasSteer ? "Deny with note" : "Deny") : "Reject") {
                             onResolve(item.isPermission ? "deny" : "reject")
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Brand.ink)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Brand.raised)
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .buttonStyle(EdithDangerButtonStyle(size: .compact))
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: EdithTokens.Space.xs)
 
                         if item.isPermission {
                             QuietActionButton(
-                                title: steerOpen ? "Hide" : "Steer",
-                                systemImage: "arrow.triangle.turn.up.right.diamond",
+                                title: steerOpen ? "Hide" : "Note",
                                 active: steerOpen,
                                 action: onToggleSteer
                             )
@@ -6334,13 +6203,6 @@ private struct RemoteAlertCard: View {
             }
             .disabled(isBusy)
         }
-        .padding(11)
-        .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(accentColor.opacity(0.28), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -6348,20 +6210,23 @@ private struct HostPill: View {
     let title: String
     let selected: Bool
     let action: () -> Void
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 10, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Brand.accent : Brand.muted)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(selected ? Brand.accent.opacity(0.12) : Brand.raised)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(selected ? Brand.accent.opacity(0.35) : Brand.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .font(selected ? EdithTokens.Typography.compact : EdithTokens.Typography.metadata)
+                .foregroundStyle(selected ? EdithBrand.ink : EdithBrand.muted)
+                .padding(.horizontal, EdithTokens.Space.sm)
+                .frame(maxWidth: .infinity, minHeight: EdithTokens.Size.compactControl)
+                .background(selected ? EdithBrand.surface : .clear, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: 1 / max(1, scale))
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -6371,26 +6236,25 @@ private struct SphereToggleChip: View {
     let label: String
     let selected: Bool
     let action: () -> Void
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: EdithTokens.Space.xs) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 9))
+                    .font(.system(size: 10, weight: .medium))
                 Text(label)
                     .lineLimit(1)
             }
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(selected ? Brand.accent : Brand.muted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? Brand.accent.opacity(0.12) : Brand.surface)
+            .font(EdithTokens.Typography.compact)
+            .foregroundStyle(selected ? EdithBrand.accent : EdithBrand.muted)
+            .padding(.horizontal, EdithTokens.Space.sm)
+            .frame(minHeight: EdithTokens.Size.compactControl)
+            .background(selected ? EdithBrand.accentTint : EdithBrand.surface, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(selected ? Brand.accent.opacity(0.35) : Brand.hairline, lineWidth: 1)
+                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                    .strokeBorder(selected ? EdithBrand.accent.opacity(0.35) : EdithBrand.hairline, lineWidth: 1 / max(1, scale))
             )
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -6400,30 +6264,22 @@ private struct QuickLinkButton: View {
     let title: String
     let systemImage: String
     let action: () -> Void
-    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: EdithTokens.Space.sm) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Brand.accent)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(EdithBrand.accent)
+                    .frame(width: 16, alignment: .center)
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Brand.ink)
-                Spacer()
+                    .font(EdithTokens.Typography.action)
+                    .foregroundStyle(EdithBrand.ink)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(hovered ? Brand.raised : Brand.surface)
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(hovered ? Brand.accent.opacity(0.35) : Brand.hairline, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
+        .buttonStyle(EdithSecondaryButtonStyle(size: .regular, fullWidth: true))
     }
 }
 
@@ -6468,6 +6324,7 @@ private struct MenuAnchorRepresentable: NSViewRepresentable {
 private struct NativeMenuButton<Label: View>: View {
     let entries: () -> [NativeMenuEntry]
     @ViewBuilder let label: () -> Label
+    @Environment(\.edithRenderContext) private var renderContext
     @State private var anchorView: NSView?
 
     var body: some View {
@@ -6477,14 +6334,18 @@ private struct NativeMenuButton<Label: View>: View {
             label()
         }
         .buttonStyle(.plain)
-        .background(MenuAnchorRepresentable(viewRef: $anchorView))
+        .background {
+            if !renderContext.frozen {
+                MenuAnchorRepresentable(viewRef: $anchorView)
+            }
+        }
     }
 
     @MainActor
     private func showMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.appearance = NSAppearance(named: .darkAqua)
+        menu.appearance = anchorView?.effectiveAppearance ?? NSApp?.effectiveAppearance
         var retainedBoxes: [MenuClosureBox] = []
 
         for entry in entries() {
@@ -6524,272 +6385,96 @@ private struct HubStartupCard: View {
     let phase: HubBootPhase
     let onStart: () -> Void
     let onCancel: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var ringOneExpanded: Bool = false
-    @State private var ringTwoExpanded: Bool = false
-    @State private var coreGlow: Bool = false
-    @State private var spinnerAngle: Double = 0
-    @State private var shimmerShift: CGFloat = -0.5
-    @State private var buttonHovered: Bool = false
-
-    private let bootSteps: [String] = [
-        "Locate local hub daemon",
-        "Bind local socket & Keychain",
-        "Load agents & live sessions",
-    ]
-
-    private func startAnimationsIfNeeded() {
-        guard phase.isActive, !reduceMotion else {
-            stopAnimations()
-            return
-        }
-        ringOneExpanded = false
-        ringTwoExpanded = false
-        coreGlow = false
-        spinnerAngle = 0
-        shimmerShift = -0.5
-
-        withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
-            ringOneExpanded = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            guard phase.isActive, !reduceMotion else { return }
-            withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
-                ringTwoExpanded = true
-            }
-        }
-        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-            coreGlow = true
-        }
-        withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
-            spinnerAngle = 360
-        }
-        withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
-            shimmerShift = 1.4
-        }
-    }
-
-    private func stopAnimations() {
-        withAnimation(.easeOut(duration: 0.15)) {
-            ringOneExpanded = false
-            ringTwoExpanded = false
-            coreGlow = false
-            spinnerAngle = 0
-            shimmerShift = -0.5
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                if phase.isActive && !reduceMotion {
-                    Circle()
-                        .stroke(Brand.accent.opacity(ringOneExpanded ? 0.0 : 0.45), lineWidth: 1.4)
-                        .frame(width: 44, height: 44)
-                        .scaleEffect(ringOneExpanded ? 2.15 : 1.0)
-                    Circle()
-                        .stroke(Brand.accent.opacity(ringTwoExpanded ? 0.0 : 0.34), lineWidth: 1.2)
-                        .frame(width: 44, height: 44)
-                        .scaleEffect(ringTwoExpanded ? 2.15 : 1.0)
-                }
-
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(iconBgColor)
-                    .frame(width: 48, height: 48)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .strokeBorder(iconBorderColor, lineWidth: 1)
-                    )
-                    .shadow(color: phase.isActive ? Brand.accent.opacity(coreGlow ? 0.32 : 0.10) : .clear, radius: 12)
-                    .scaleEffect(phase.isActive && coreGlow ? 1.04 : 1.0)
-
-                if isFailed {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(iconTint)
-                } else {
-                    EdithMarkShape()
-                        .fill(iconTint, style: FillStyle(eoFill: true))
-                        .frame(width: 24, height: 24)
-                }
-            }
-            .frame(height: 82)
-
-            VStack(spacing: 5) {
-                Text(phase.headline)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Brand.ink)
-                    .multilineTextAlignment(.center)
-
-                if case .failed(let reason) = phase {
-                    Text(reason)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Brand.warning)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if phase.isActive {
-                    HStack(spacing: 6) {
-                        LiveWaveformBars(color: Brand.accent, height: 9)
-                        Text("Keeping hooks & remote approvals ready")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Brand.muted)
-                    }
-                } else {
-                    Text("Starts 2–5ms local hooks, encrypted Keychain sync, and live agent detection on this Mac.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Brand.muted)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.horizontal, 8)
-
-            if phase.isActive {
-                GeometryReader { geo in
-                    let fillWidth = max(14, geo.size.width * CGFloat(phase.progress))
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Brand.canvas)
-                            .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Brand.accent.opacity(0.75), Brand.accent],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: fillWidth)
-                            .overlay(
-                                GeometryReader { barGeo in
-                                    if !reduceMotion {
-                                        LinearGradient(
-                                            colors: [.clear, Color.white.opacity(0.35), .clear],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                        .frame(width: max(28, barGeo.size.width * 0.45))
-                                        .offset(x: barGeo.size.width * shimmerShift)
-                                    }
-                                }
-                                .clipped()
-                            )
-                            .clipShape(Capsule())
-                            .animation(.spring(response: 0.42, dampingFraction: 0.85), value: phase.progress)
-                    }
-                }
-                .frame(height: 6)
-                .padding(.horizontal, 4)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(bootSteps.enumerated()), id: \.offset) { idx, label in
-                        let isDone = idx < phase.stepIndex
-                        let isCurrent = idx == phase.stepIndex
-                        HStack(spacing: 9) {
-                            ZStack {
-                                if isDone {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(Brand.accent)
-                                        .transition(.scale.combined(with: .opacity))
-                                } else if isCurrent {
-                                    Circle()
-                                        .stroke(Brand.accent.opacity(0.22), lineWidth: 1.6)
-                                        .frame(width: 12, height: 12)
-                                    Circle()
-                                        .trim(from: 0, to: 0.34)
-                                        .stroke(Brand.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                                        .frame(width: 12, height: 12)
-                                        .rotationEffect(.degrees(spinnerAngle))
-                                } else {
-                                    Circle()
-                                        .stroke(Brand.hairline, lineWidth: 1.4)
-                                        .frame(width: 10, height: 10)
-                                }
-                            }
-                            .frame(width: 14, height: 14)
-
-                            Text(label)
-                                .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
-                                .foregroundStyle(isDone || isCurrent ? Brand.ink : Brand.muted.opacity(0.72))
-
-                            Spacer()
-
-                            if isDone {
-                                Text("Done")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(Brand.accent)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                .background(Brand.canvas.opacity(0.65))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                Button(action: onCancel) {
-                    Text("Cancel")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Brand.muted)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button(action: onStart) {
-                    HStack(spacing: 6) {
-                        Image(systemName: isFailed ? "arrow.clockwise" : "play.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(isFailed ? "Retry Local Hub" : "Start Local Hub")
-                            .font(.system(size: 12.5, weight: .semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(buttonHovered ? Brand.accent.opacity(0.92) : Brand.accent)
-                    .foregroundStyle(Brand.accentInk)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .scaleEffect(buttonHovered ? 1.008 : 1.0)
-                    .animation(.easeOut(duration: 0.14), value: buttonHovered)
-                }
-                .buttonStyle(.plain)
-                .onHover { buttonHovered = $0 }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 18)
-        .frame(maxWidth: .infinity)
-        .background(Brand.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(phase.isActive ? Brand.accent.opacity(0.28) : Brand.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onAppear { startAnimationsIfNeeded() }
-        .onChange(of: phase.isActive) { _, _ in startAnimationsIfNeeded() }
-        .onDisappear { stopAnimations() }
-    }
+    @Environment(\.displayScale) private var scale
+    @State private var showDiagnostics = false
 
     private var isFailed: Bool {
         if case .failed = phase { return true }
         return false
     }
 
-    private var iconTint: Color {
-        if isFailed { return Brand.warning }
-        return phase.isActive ? Brand.accent : Brand.muted
-    }
+    var body: some View {
+        let hairline = 1 / max(1, scale)
+        EdithCard(
+            fill: .surface,
+            tone: isFailed ? .warning : (phase.isActive ? .accent : .neutral),
+            padding: EdithTokens.Space.lg,
+            spacing: EdithTokens.Space.md
+        ) {
+            VStack(spacing: EdithTokens.Space.md) {
+                if phase.isActive {
+                    EdithPixelLoader(
+                        variant: .drive,
+                        size: 24,
+                        label: phase.headline
+                    )
+                    .frame(height: 36)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
+                            .fill(isFailed ? EdithBrand.warningTint : EdithBrand.raised)
+                            .frame(width: 44, height: 44)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
+                                    .strokeBorder(isFailed ? EdithBrand.warning.opacity(0.38) : EdithBrand.hairline, lineWidth: hairline)
+                            )
+                        if isFailed {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(EdithBrand.warning)
+                        } else {
+                            EdithMarkShape()
+                                .fill(EdithBrand.muted, style: FillStyle(eoFill: true))
+                                .frame(width: 22, height: 22)
+                        }
+                    }
+                }
 
-    private var iconBgColor: Color {
-        if isFailed { return Brand.warning.opacity(0.14) }
-        return phase.isActive ? Brand.accent.opacity(0.16) : Brand.canvas
-    }
+                VStack(spacing: EdithTokens.Space.xs) {
+                    Text(phase.headline)
+                        .font(EdithTokens.Typography.title)
+                        .foregroundStyle(EdithBrand.ink)
+                        .multilineTextAlignment(.center)
 
-    private var iconBorderColor: Color {
-        if isFailed { return Brand.warning.opacity(0.36) }
-        return phase.isActive ? Brand.accent.opacity(0.45) : Brand.hairline
+                    if case .failed(let reason) = phase {
+                        Text(reason)
+                            .font(EdithTokens.Typography.body)
+                            .foregroundStyle(EdithBrand.warning)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !phase.isActive {
+                        Text("Start the hub to use local hooks and detect agents.")
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                if case .failed = phase {
+                    DisclosureGroup("Diagnostic details", isExpanded: $showDiagnostics) {
+                        Text("Log file: ~/.local/share/engram/engramd.log")
+                            .font(EdithTokens.Typography.code)
+                            .foregroundStyle(EdithBrand.muted)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, EdithTokens.Space.xs)
+                    }
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                }
+
+                if phase.isActive {
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(EdithQuietButtonStyle(size: .regular))
+                } else {
+                    Button(isFailed ? "Retry local hub" : "Start local hub", action: onStart)
+                        .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true))
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
     }
 }
 
@@ -6988,21 +6673,30 @@ final class AlertHUDController: ObservableObject {
     func submitSteer(for item: ApprovalEntry, decision: String) {
         let key = item.stableAlertKey
         let note = (draftNotes[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        dismiss(alertKey: key)
         switch decision {
-        case "approve": onApprove(item, note.isEmpty ? nil : note)
-        case "deny": onDeny(item, note.isEmpty ? nil : note)
+        case "approve":
+            onApprove(item, note.isEmpty ? nil : note)
+            dismiss(alertKey: key)
+        case "deny":
+            onDeny(item, note.isEmpty ? nil : note)
+            dismiss(alertKey: key)
         default:
-            if !note.isEmpty {
-                onReply(item, note)
-            }
+            guard !note.isEmpty else { return }
+            onReply(item, note)
+            dismiss(alertKey: key)
+        }
+    }
+
+    func handleEscape() {
+        if let openKey = expandedInputKey {
+            toggleInput(for: openKey)
         }
     }
 
     private func scheduleAutoHide(for item: ApprovalEntry) {
         let key = item.stableAlertKey
         autoHideTimers[key]?.invalidate()
-        guard !hoveredKeys.contains(key), expandedInputKey != key else { return }
+        guard !hoveredKeys.contains(key), expandedInputKey != key, !pendingPairBusy else { return }
         let timeout: TimeInterval = item.isQuestion ? 18 : 28
         autoHideTimers[key] = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -7047,12 +6741,15 @@ final class AlertHUDController: ObservableObject {
         case .light: panel.appearance = NSAppearance(named: .aqua)
         case .dark: panel.appearance = NSAppearance(named: .darkAqua)
         }
-        host.rootView = AlertHUDStackView(hud: self)
+        if expandedInputKey == nil {
+            host.rootView = AlertHUDStackView(hud: self)
+        }
         host.layoutSubtreeIfNeeded()
-        let fitted = host.fittingSize
-        let height = max(110, min(740, fitted.height))
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxHeight = min(740, max(220, visible.height - 24))
+        let fitted = host.fittingSize
+        let height = max(110, min(maxHeight, fitted.height))
         // Offset panel by the transparent shadow padding so the visible card stays 14pt from top-right.
         let frame = NSRect(
             x: visible.maxX - panelWidth + 10,
@@ -7067,19 +6764,42 @@ final class AlertHUDController: ObservableObject {
     }
 }
 
+private struct HUDSurfaceBackdrop: View {
+    var cornerRadius: CGFloat = EdithTokens.Radius.card
+    var opacity: Double = 0.88
+    @Environment(\.edithRenderContext) private var renderContext
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if renderContext.opaqueMaterials || reduceTransparency {
+            EdithBrand.surface
+        } else {
+            ZStack {
+                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: cornerRadius)
+                EdithBrand.surface.opacity(opacity)
+            }
+        }
+    }
+}
+
 private struct AlertHUDStackView: View {
     @ObservedObject var hud: AlertHUDController
     @AppStorage("edith.appearance") private var appearanceRaw: String = AppAppearance.system.rawValue
+    @Environment(\.edithRenderContext) private var renderContext
 
     private var appearance: AppAppearance {
         AppAppearance(rawValue: appearanceRaw) ?? .system
+    }
+
+    private var effectiveColorScheme: ColorScheme? {
+        renderContext.appearance ?? appearance.colorScheme
     }
 
     var body: some View {
         let visibleItems = Array(hud.items.prefix(hud.pendingPair != nil ? 1 : 2))
         let extraCount = max(0, hud.items.count - visibleItems.count)
 
-        VStack(alignment: .trailing, spacing: 10) {
+        let stack = VStack(alignment: .trailing, spacing: EdithTokens.Space.md) {
             if let pair = hud.pendingPair {
                 PairingHUDCardView(hud: hud, permissions: hud.pendingPairPermissions, device: pair)
             }
@@ -7087,26 +6807,24 @@ private struct AlertHUDStackView: View {
                 AlertHUDCardView(hud: hud, item: item)
             }
             if extraCount > 0 {
-                Text("+\(extraCount) more in Edith menu bar")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Brand.muted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        ZStack {
-                            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 999)
-                            Brand.surface.opacity(0.76)
-                        }
-                    )
-                    .clipShape(Capsule())
-                    .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 1))
+                EdithPill("\(extraCount) more in Edith", tone: .neutral, shape: .capsule, numeric: true)
             }
         }
         .padding(.top, 10)
         .padding(.horizontal, 24)
         .padding(.bottom, 28)
-        .frame(width: 432, alignment: .trailing)
-        .preferredColorScheme(appearance.colorScheme)
+        .frame(width: EdithTokens.Size.hud, alignment: .trailing)
+
+        Group {
+            if renderContext.frozen {
+                stack
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    stack
+                }
+            }
+        }
+        .preferredColorScheme(effectiveColorScheme)
     }
 }
 
@@ -7114,94 +6832,75 @@ private struct PairingHUDCardView: View {
     @ObservedObject var hud: AlertHUDController
     @ObservedObject var permissions: PendingPairPermissions
     let device: PendingRemoteDevice
+    @Environment(\.displayScale) private var scale
     private var busy: Bool { hud.pendingPairBusy || permissions.submitting }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Image(nsImage: EdithBrandIcon.menuBarTemplate(online: true))
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 22, height: 22)
-                    .padding(7)
-                    .background(Brand.accent.opacity(0.14))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(device.label) wants to pair")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Brand.ink)
-                        .lineLimit(1)
-                        .help(device.label)
-                    Text("Pairing request")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.muted)
+        let hairline = 1 / max(1, scale)
+        VStack(alignment: .leading, spacing: EdithTokens.Space.md) {
+            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                        .fill(EdithBrand.brandPlate)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                                .strokeBorder(EdithBrand.brandPlateBorder, lineWidth: hairline)
+                        )
+                    EdithMarkShape()
+                        .fill(EdithBrand.brandPlateInk, style: FillStyle(eoFill: true))
+                        .frame(width: 18, height: 18)
                 }
-                Spacer(minLength: 4)
+                .frame(width: EdithTokens.Size.control, height: EdithTokens.Size.control)
+
+                Text("\(device.label) wants to pair")
+                    .font(EdithTokens.Typography.title)
+                    .foregroundStyle(EdithBrand.ink)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(device.label)
+
                 Button {
                     hud.onCancelPair()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 22, height: 22)
-                        .background(Brand.raised.opacity(0.85))
-                        .clipShape(Circle())
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.control, radius: EdithTokens.Radius.control, quiet: true))
                 .disabled(busy)
+                .accessibilityLabel("Cancel pairing")
             }
 
-            Text("Confirm on this Mac to sign in and grant encrypted remote access.")
-                .font(.system(size: 12))
-                .foregroundStyle(Brand.ink.opacity(0.9))
+            Text("Confirm to sign in and grant remote access.")
+                .font(EdithTokens.Typography.body)
+                .foregroundStyle(EdithBrand.muted)
                 .fixedSize(horizontal: false, vertical: true)
 
             PendingPairControls(permissions: permissions, isDisabled: busy)
 
-            HStack(spacing: 8) {
-                Button {
+            HStack(spacing: EdithTokens.Space.sm) {
+                Button(busy ? "Confirming…" : "Confirm pairing") {
                     hud.onConfirmPair(permissions.selectedCapsMask)
-                } label: {
-                    Text(busy ? "Confirming…" : "Confirm & Connect")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Brand.accent)
-                        .foregroundStyle(Brand.accentInk)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: busy, loadingVariant: .drive))
                 .disabled(busy)
-                Button {
+
+                Button("Cancel") {
                     hud.onCancelPair()
-                } label: {
-                    Text("Cancel")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Brand.raised.opacity(0.9))
-                        .foregroundStyle(Brand.ink)
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(EdithSecondaryButtonStyle())
                 .disabled(busy)
             }
         }
-        .padding(14)
-        .frame(width: 384, alignment: .leading)
-        .background(
-            ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 18)
-                Brand.surface.opacity(0.86)
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(EdithTokens.Space.md)
+        .frame(width: EdithTokens.Size.hudCard, alignment: .leading)
+        .background(HUDSurfaceBackdrop(cornerRadius: EdithTokens.Radius.card, opacity: 0.90))
+        .clipShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Brand.hairline, lineWidth: 1)
+            RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
+                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
         )
-        .shadow(color: Color.black.opacity(0.28), radius: 18, x: 0, y: 10)
+        .shadow(color: Color.black.opacity(0.22), radius: 14, x: 0, y: 8)
     }
 }
 
@@ -7209,9 +6908,13 @@ private struct AlertHUDCardView: View {
     @ObservedObject var hud: AlertHUDController
     let item: ApprovalEntry
     @FocusState private var inputFocused: Bool
+    @Environment(\.displayScale) private var scale
 
     private var alertKey: String { item.stableAlertKey }
     private var inputOpen: Bool { hud.expandedInputKey == alertKey }
+    private var trimmedDraft: String {
+        (hud.draftNotes[alertKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var who: String {
         let label = item.agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !label.isEmpty { return label }
@@ -7228,70 +6931,61 @@ private struct AlertHUDCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .top, spacing: 10) {
-                ProviderLogoMark(harness: item.harness, label: item.agentLabel, size: 34, isLive: true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(who)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Brand.ink)
-                            .lineLimit(1)
-                        if let shortProject {
-                            Text(shortProject)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(Brand.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Brand.accent.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .lineLimit(1)
-                        }
-                    }
-                    Text(subtitleLine)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.muted)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
+        let hairline = 1 / max(1, scale)
+        VStack(alignment: .leading, spacing: EdithTokens.Space.md) {
+            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
+                Button {
                     hud.dismiss(alertKey: alertKey)
                     hud.onJump(item)
+                } label: {
+                    HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
+                        ProviderLogoMark(harness: item.harness, label: item.agentLabel, size: 32, isLive: false)
+                        VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                            HStack(spacing: EdithTokens.Space.xs) {
+                                Text(who)
+                                    .font(EdithTokens.Typography.title)
+                                    .foregroundStyle(EdithBrand.ink)
+                                    .lineLimit(1)
+                                if let shortProject {
+                                    EdithPill(shortProject, tone: .accent, shape: .chip)
+                                }
+                            }
+                            Text(subtitleLine)
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: 4)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open \(who)")
+
                 Button {
                     hud.dismiss(alertKey: alertKey)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(Brand.muted)
-                        .frame(width: 22, height: 22)
-                        .background(Brand.raised.opacity(0.85))
-                        .clipShape(Circle())
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .buttonStyle(.plain)
-                .help("Hide popup (stays in Notification Center)")
+                .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.control, radius: EdithTokens.Radius.control, quiet: true))
+                .help("Hide popup")
+                .accessibilityLabel("Hide popup")
             }
 
             if item.isQuestion {
                 let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: [], maxChars: 240)
                 if !cleaned.isEmpty {
                     Text(cleaned)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Brand.ink.opacity(0.92))
-                        .lineSpacing(3)
-                        .lineLimit(4)
+                        .font(EdithTokens.Typography.body)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineSpacing(2.5)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            hud.dismiss(alertKey: alertKey)
-                            hud.onJump(item)
-                        }
                 }
                 if !item.displayNativeOptions.isEmpty {
-                    VStack(spacing: 5) {
+                    VStack(spacing: EdithTokens.Space.xs) {
                         ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
                             NativeOptionRowButton(option: opt, index: idx) {
                                 if opt.interactive {
@@ -7309,79 +7003,52 @@ private struct AlertHUDCardView: View {
                 let cmd = (item.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cmd.isEmpty {
                     Text("$ \(cmd)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(Brand.ink)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
+                        .font(EdithTokens.Typography.codeMedium)
+                        .foregroundStyle(EdithBrand.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                        .background(Brand.canvas.opacity(0.85))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(EdithTokens.Space.sm)
+                        .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                        )
                 }
                 let reasonText = MarkdownFormatter.notificationBody(item.cleanedContextNote ?? item.subtitle, maxChars: 140)
                 if !reasonText.isEmpty && reasonText != cmd {
                     Text(reasonText)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Brand.muted)
-                        .lineLimit(2)
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            hud.dismiss(alertKey: alertKey)
-                            hud.onJump(item)
-                        }
                 }
             }
 
             if item.isQuestion {
-                HStack(spacing: 7) {
-                    Button {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
                         hud.dismiss(alertKey: alertKey)
                         hud.onJump(item)
-                    } label: {
-                        Text(item.hostAppLabel.map { "Jump to \($0)" } ?? "Jump to Agent")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
 
-                    Button {
+                    Button(inputOpen ? "Hide reply" : "Reply…") {
                         hud.toggleInput(for: alertKey)
-                    } label: {
-                        Text("Reply…")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Brand.raised)
-                            .foregroundStyle(Brand.ink)
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
 
                     Spacer()
 
-                    Button {
+                    Button("Dismiss") {
                         hud.dismiss(alertKey: alertKey)
                         hud.onDismiss(item)
-                    } label: {
-                        Text("Dismiss")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 5)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact))
                 }
-            } else {
-                VStack(spacing: 6) {
-                    VStack(spacing: 5) {
+            } else if !inputOpen || trimmedDraft.isEmpty {
+                VStack(spacing: EdithTokens.Space.sm) {
+                    VStack(spacing: EdithTokens.Space.xs) {
                         ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
                             NativeOptionRowButton(option: opt, index: idx) {
                                 hud.selectNativeOption(for: item, option: opt)
@@ -7389,100 +7056,153 @@ private struct AlertHUDCardView: View {
                         }
                     }
 
-                    HStack(spacing: 7) {
-                        Button {
+                    HStack(spacing: EdithTokens.Space.sm) {
+                        Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
                             hud.dismiss(alertKey: alertKey)
                             hud.onJump(item)
-                        } label: {
-                            Text(item.hostAppLabel.map { "Jump to \($0)" } ?? "Jump")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Brand.muted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
 
                         Spacer()
 
-                        Button {
+                        Button(inputOpen ? "Hide note" : "Add note…") {
                             hud.toggleInput(for: alertKey)
-                        } label: {
-                            Text("Steer…")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Brand.muted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact, active: inputOpen))
                     }
                 }
             }
 
             if inputOpen {
-                HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
                     TextField(
-                        item.isQuestion ? "Queue a reply for \(who)…" : "Optional steering note…",
+                        item.isQuestion ? "Reply to \(who)…" : "Optional steering note…",
                         text: Binding(
                             get: { hud.draftNotes[alertKey] ?? "" },
                             set: { hud.draftNotes[alertKey] = $0 }
                         )
                     )
                     .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Brand.ink)
+                    .font(EdithTokens.Typography.body)
+                    .foregroundStyle(EdithBrand.ink)
                     .focused($inputFocused)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(Brand.canvas)
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .padding(.horizontal, EdithTokens.Space.sm)
+                    .frame(minHeight: EdithTokens.Size.control)
+                    .background(EdithBrand.field, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                            .strokeBorder(EdithBrand.inputBorder.opacity(0.7), lineWidth: hairline)
+                    )
                     .onSubmit {
-                        hud.submitSteer(for: item, decision: item.isQuestion ? "dismiss" : "approve")
+                        // Return submits non-empty answer ONLY for questions; never decides permissions.
+                        if item.isQuestion && !trimmedDraft.isEmpty {
+                            hud.submitSteer(for: item, decision: "reply")
+                        }
                     }
 
-                    Button {
-                        hud.submitSteer(for: item, decision: item.isQuestion ? "dismiss" : "approve")
-                    } label: {
-                        Text(item.isQuestion ? "Send" : "Apply")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    if item.isQuestion {
+                        HStack {
+                            Spacer()
+                            Button("Send reply") {
+                                hud.submitSteer(for: item, decision: "reply")
+                            }
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                            .disabled(trimmedDraft.isEmpty)
+                        }
+                    } else if !trimmedDraft.isEmpty {
+                        HStack(spacing: EdithTokens.Space.sm) {
+                            Button("Approve with note") {
+                                hud.submitSteer(for: item, decision: "approve")
+                            }
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+
+                            Button("Deny with note") {
+                                hud.submitSteer(for: item, decision: "deny")
+                            }
+                            .buttonStyle(EdithDangerButtonStyle(size: .compact))
+
+                            Spacer()
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .onAppear {
                     inputFocused = true
                 }
             }
         }
-        .padding(14)
-        .frame(width: 384)
-        .background(
-            ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, cornerRadius: 20)
-                Brand.surface.opacity(0.76)
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(EdithTokens.Space.md)
+        .frame(width: EdithTokens.Size.hudCard)
+        .background(HUDSurfaceBackdrop(cornerRadius: EdithTokens.Radius.card, opacity: 0.88))
+        .clipShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Brand.hairline, lineWidth: 1)
+            RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
+                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
         )
         .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 7)
         .onHover { hovering in
             hud.setHovered(alertKey, hovered: hovering)
         }
+        .onExitCommand {
+            hud.handleEscape()
+        }
     }
 }
 
+#if DEBUG
+@MainActor
+enum EdithSnapshotViews {
+    static func pairing(
+        hud: AlertHUDController,
+        device: PendingRemoteDevice
+    ) -> some View {
+        PairingHUDCardView(
+            hud: hud,
+            permissions: hud.pendingPairPermissions,
+            device: device
+        )
+        .padding(.top, 10)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 28)
+        .frame(width: EdithTokens.Size.hud, alignment: .trailing)
+    }
+
+    static func alerts(
+        hud: AlertHUDController
+    ) -> some View {
+        AlertHUDStackView(hud: hud)
+    }
+
+    static func approval(
+        hud: AlertHUDController,
+        item: ApprovalEntry
+    ) -> some View {
+        AlertHUDCardView(hud: hud, item: item)
+            .padding(.top, 10)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 28)
+            .frame(width: EdithTokens.Size.hud, alignment: .trailing)
+    }
+
+    static func popover(
+        controller: DaemonController,
+        presentation: MenuBarPopoverView.PresentationConfig = .init()
+    ) -> some View {
+        MenuBarPopoverView(controller: controller, presentation: presentation)
+    }
+
+    static func components() -> some View {
+        EdithDesignSystemShowcase()
+    }
+}
+#endif
+
 private struct PairingQRCodeView: View {
     let payload: String
+    @Environment(\.displayScale) private var scale
     private static let context = CIContext()
 
     private var image: NSImage? {
+        guard !payload.isEmpty else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(payload.utf8)
         filter.correctionLevel = "M"
@@ -7493,24 +7213,37 @@ private struct PairingQRCodeView: View {
     }
 
     var body: some View {
+        let hairline = 1 / max(1, scale)
         Group {
             if let image {
                 Image(nsImage: image)
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
+                    .frame(width: 120, height: 120)
+                    .padding(EdithTokens.Space.sm)
+                    .background(Color.white)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+                    .accessibilityLabel("Pairing QR code")
             } else {
-                Image(systemName: "qrcode")
-                    .font(.system(size: 40))
-                    .foregroundStyle(.black.opacity(0.6))
+                Text("QR unavailable. Enter the code.")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(EdithTokens.Space.md)
+                    .frame(width: 136, height: 136)
+                    .background(EdithBrand.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
             }
         }
-        .frame(width: 120, height: 120)
-        .padding(8)
-        .background(Color.white)
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .accessibilityLabel("Pairing QR code")
     }
 }
 
@@ -7528,6 +7261,11 @@ struct EngramMenuBarApp: App {
             HStack(spacing: 3) {
                 Image(nsImage: EdithBrandIcon.menuBarTemplate(online: controller.overview?.ok == true))
                     .accessibilityLabel("Edith")
+                    .accessibilityValue(
+                        pendingCount > 0
+                            ? "\(pendingCount) \(pendingCount == 1 ? "request needs" : "requests need") attention"
+                            : ""
+                    )
                 if pendingCount > 0 {
                     Text("\(pendingCount)")
                 }
