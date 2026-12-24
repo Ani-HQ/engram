@@ -7,6 +7,7 @@ struct PairDeviceView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var scanningQR = false
+    @State private var focusCodeAfterScanner = false
     @State private var didSubmitInitial = false
     @State private var busy = false
     @State private var problem: String?
@@ -80,7 +81,12 @@ struct PairDeviceView: View {
                     }
                 }
             }
-            .sheet(isPresented: $scanningQR) {
+            .sheet(isPresented: $scanningQR, onDismiss: {
+                if focusCodeAfterScanner {
+                    focusCodeAfterScanner = false
+                    codeFocused = true
+                }
+            }) {
                 QRScannerSheet(
                     onCode: { scanned in
                         if let parsed = GatewayClient.parsePairingCode(scanned) {
@@ -91,7 +97,7 @@ struct PairDeviceView: View {
                         }
                     },
                     onManualEntry: {
-                        codeFocused = true
+                        focusCodeAfterScanner = true
                     }
                 )
             }
@@ -192,7 +198,7 @@ struct PairDeviceView: View {
                     .overlay {
                         RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                             .strokeBorder(
-                                codeFocused ? Theme.accent : Theme.line,
+                                codeFocused ? Theme.accent : Theme.inputBorder,
                                 lineWidth: codeFocused ? DS.focusWidth : DS.hairline
                             )
                     }
@@ -206,7 +212,7 @@ struct PairDeviceView: View {
                         if busy {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(Theme.accentInk)
+                                .tint(Theme.muted)
                             Text("Pairing…")
                         } else {
                             Text("Pair Mac")
@@ -366,6 +372,7 @@ struct GatewaySection: View {
                                         .autocorrectionDisabled()
                                         .focused($hostFocused)
                                         .onSubmit(save)
+                                        .accessibilityLabel("Gateway URL")
                                         .padding(.horizontal, DS.s3)
                                         .frame(minHeight: DS.minTap + 4)
                                         .background(
@@ -375,7 +382,7 @@ struct GatewaySection: View {
                                         .overlay {
                                             RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                                                 .strokeBorder(
-                                                    hostFocused ? Theme.accent : Theme.line,
+                                                    hostFocused ? Theme.accent : Theme.inputBorder,
                                                     lineWidth: hostFocused ? DS.focusWidth : DS.hairline
                                                 )
                                         }

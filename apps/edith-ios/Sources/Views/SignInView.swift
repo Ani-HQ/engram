@@ -14,24 +14,28 @@ struct FourDigitCodeField: View {
                     let isActive = isFocused && (index == code.count || (index == 3 && code.count == 4))
                     let hasDigit = digit != nil
 
-                    RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                        .fill(isActive ? Theme.surface : Theme.surfaceField)
+                    Text(digit ?? " ")
+                        .font(Theme.codeDisplay.monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                        .opacity(hasDigit ? 1 : 0)
+                        .transition(reduceMotion ? .identity : .scale(scale: 0.85).combined(with: .opacity))
+                        .padding(.vertical, DS.s2)
+                        .frame(maxWidth: .infinity, minHeight: 64)
+                        .background(
+                            isActive ? Theme.surface : Theme.surfaceField,
+                            in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                        )
                         .overlay {
                             RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
                                 .strokeBorder(
                                     isActive
                                         ? Theme.accent
-                                        : (hasDigit ? Theme.hairlineStrong : Theme.line),
+                                        : (hasDigit ? Theme.hairlineStrong : Theme.inputBorder),
                                     lineWidth: isActive ? DS.focusWidth : DS.hairline
                                 )
                         }
                         .overlay {
-                            if let digit {
-                                Text(digit)
-                                    .font(Theme.codeDisplay.monospacedDigit())
-                                    .foregroundStyle(Theme.ink)
-                                    .transition(reduceMotion ? .identity : .scale(scale: 0.85).combined(with: .opacity))
-                            } else if isActive {
+                            if !hasDigit && isActive {
                                 RoundedRectangle(cornerRadius: 1, style: .continuous)
                                     .fill(Theme.accent)
                                     .frame(width: 18, height: 2.5)
@@ -39,8 +43,6 @@ struct FourDigitCodeField: View {
                                     .opacity(reduceMotion ? 1 : (cursorVisible ? 1 : 0.25))
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 64)
                         .animation(reduceMotion ? nil : DS.fast, value: isActive)
                         .animation(reduceMotion ? nil : DS.springPress, value: digit)
                 }
@@ -132,6 +134,7 @@ struct SignInSection: View {
                             .submitLabel(code.isEmpty ? .send : .go)
                             .focused($emailFocused)
                             .onSubmit { handlePrimaryAction() }
+                            .accessibilityLabel("Email address")
                             .padding(.horizontal, DS.s3)
                             .frame(minHeight: DS.minTap + 4)
                             .background(
@@ -141,7 +144,7 @@ struct SignInSection: View {
                             .overlay {
                                 RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                                     .strokeBorder(
-                                        emailFocused ? Theme.accent : Theme.line,
+                                        emailFocused ? Theme.accent : Theme.inputBorder,
                                         lineWidth: emailFocused ? DS.focusWidth : DS.hairline
                                     )
                             }
@@ -178,12 +181,12 @@ struct SignInSection: View {
                     if busy == .email {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(Theme.accentInk)
+                            .tint(Theme.muted)
                         Text("Sending code…")
                     } else if busy == .code {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(Theme.accentInk)
+                            .tint(Theme.muted)
                         Text("Signing in…")
                     } else if !code.isEmpty {
                         Text("Sign in")
