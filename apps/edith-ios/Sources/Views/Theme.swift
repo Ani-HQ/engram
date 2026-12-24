@@ -24,6 +24,91 @@ enum Theme {
     static let mono = Font.system(.footnote, design: .monospaced)
 }
 
+enum BrandCatalog {
+    struct Match: Equatable {
+        let assetName: String
+        let isMono: Bool
+    }
+
+    private static let rules: [(tokens: [String], match: Match)] = [
+        (["grok-bot", "grokbot", "grok bot"], Match(assetName: "brand-grok-bot", isMono: true)),
+        (["grok"], Match(assetName: "brand-grok", isMono: true)),
+        (["claude-code", "claude code", "claude-desktop", "claude desktop", "claude"], Match(assetName: "brand-claude", isMono: false)),
+        (["antigravity", "agy"], Match(assetName: "brand-antigravity", isMono: false)),
+        (["codex"], Match(assetName: "brand-codex", isMono: false)),
+        (["cursor"], Match(assetName: "brand-cursor", isMono: true)),
+        (["gemini-cli", "gemini cli", "gemini"], Match(assetName: "brand-gemini", isMono: false)),
+        (["openclaw", "open-claw", "openclaw-gateway"], Match(assetName: "brand-openclaw", isMono: false)),
+        (["devin"], Match(assetName: "brand-devin", isMono: false)),
+        (["windsurf"], Match(assetName: "brand-windsurf", isMono: true)),
+        (["muse"], Match(assetName: "brand-muse", isMono: false)),
+        (["instinct"], Match(assetName: "brand-instinct", isMono: false)),
+        (["hermesagent", "hermes"], Match(assetName: "brand-hermesagent", isMono: true)),
+        (["opencode", "open-code"], Match(assetName: "brand-opencode", isMono: true)),
+        (["cline"], Match(assetName: "brand-cline", isMono: true)),
+        (["goose"], Match(assetName: "brand-goose", isMono: true)),
+        (["amp"], Match(assetName: "brand-amp", isMono: false)),
+        (["githubcopilot", "copilot"], Match(assetName: "brand-githubcopilot", isMono: true)),
+        (["vscode", "vs code", "vs-code"], Match(assetName: "brand-vscode", isMono: false)),
+        (["aider"], Match(assetName: "brand-aider", isMono: true)),
+        (["augment"], Match(assetName: "brand-augment", isMono: true)),
+        (["roo"], Match(assetName: "brand-roo", isMono: true)),
+        (["kilocode", "kilo"], Match(assetName: "brand-kilocode", isMono: true)),
+        (["qwen"], Match(assetName: "brand-qwen", isMono: false)),
+        (["kiro"], Match(assetName: "brand-kiro", isMono: false)),
+        (["zed"], Match(assetName: "brand-zed", isMono: true)),
+        (["warp"], Match(assetName: "brand-warp", isMono: false)),
+        (["junie"], Match(assetName: "brand-junie", isMono: false)),
+        (["trae"], Match(assetName: "brand-trae", isMono: false)),
+        (["openai", "chatgpt"], Match(assetName: "brand-openai", isMono: true)),
+    ]
+
+    static func resolve(_ raw: String?) -> Match? {
+        guard let normalized = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !normalized.isEmpty else { return nil }
+        for (tokens, match) in rules {
+            if tokens.contains(where: { normalized == $0 || normalized.hasPrefix($0) || normalized.contains($0) }) {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
+struct BrandMark: View {
+    let name: String?
+    var size: CGFloat = 40
+    var fallbackGlyph: String = "terminal"
+
+    var body: some View {
+        let radius = round(size * 0.28)
+        let inner = size * 0.56
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Theme.paper)
+            if let match = BrandCatalog.resolve(name) {
+                Image(match.assetName)
+                    .renderingMode(match.isMono ? .template : .original)
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: inner, height: inner)
+            } else {
+                Glyph(fallbackGlyph, size: size * 0.45)
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Theme.line, lineWidth: 0.75)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct Glyph: View {
     let name: String
     let size: CGFloat

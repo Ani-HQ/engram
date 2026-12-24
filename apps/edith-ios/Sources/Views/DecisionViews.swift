@@ -5,21 +5,32 @@ struct AttentionRow: View {
     let metadata: String
     var isCommand = false
     var actionable = true
+    var brand: String? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Circle()
-                        .fill(actionable ? Theme.accent : Theme.muted.opacity(0.6))
-                        .frame(width: 7, height: 7)
+            if let brand {
+                BrandMark(name: brand, size: 34)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    if brand == nil {
+                        Circle()
+                            .fill(actionable ? Theme.accent : Theme.muted.opacity(0.6))
+                            .frame(width: 7, height: 7)
+                    }
                     Text(headline)
                         .font(isCommand ? .callout.monospaced().weight(.medium) : .callout.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if brand != nil {
+                        Circle()
+                            .fill(actionable ? Theme.accent : Theme.muted.opacity(0.6))
+                            .frame(width: 6, height: 6)
+                    }
                     Text(metadata)
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
@@ -33,12 +44,12 @@ struct AttentionRow: View {
                             .background(Theme.sunken, in: Capsule())
                     }
                 }
-                .padding(.leading, 15)
+                .padding(.leading, brand == nil ? 14 : 0)
             }
             Spacer(minLength: 4)
-            Glyph("chevron-right", size: 16).foregroundStyle(Theme.muted)
+            Glyph("chevron-right", size: 15).foregroundStyle(Theme.muted.opacity(0.7))
         }
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
         .padding(.vertical, 6)
         .contentShape(Rectangle())
     }
@@ -109,10 +120,11 @@ struct AttentionInboxView: View {
                             if index > 0 { Divider().overlay(Theme.line) }
                             NavigationLink(value: Destination.session(item.session.id, item.session.epoch)) {
                                 AttentionRow(
-                                    headline: item.gate.summary,
-                                    metadata: [item.session.displayTitle, item.gate.repo].compactMap { $0 }.joined(separator: " · "),
-                                    isCommand: false,
-                                    actionable: true
+                                    headline: item.gate.parsedSummary.body,
+                                    metadata: [item.session.displayTitle, item.gate.shortRepoName].compactMap { $0 }.joined(separator: " · "),
+                                    isCommand: item.gate.bodyIsCode,
+                                    actionable: true,
+                                    brand: item.session.displayTitle
                                 )
                             }
                             .buttonStyle(.plain)
@@ -124,7 +136,8 @@ struct AttentionInboxView: View {
                                     headline: request.displayHeadline,
                                     metadata: request.metadataLine,
                                     isCommand: request.isCommandHeadline,
-                                    actionable: request.canDecide
+                                    actionable: request.canDecide,
+                                    brand: request.product
                                 )
                             }
                             .buttonStyle(.plain)

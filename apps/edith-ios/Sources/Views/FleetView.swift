@@ -164,10 +164,11 @@ struct FleetView: View {
                 case .gate(let gateItem):
                     NavigationLink(value: Destination.session(gateItem.session.id, gateItem.session.epoch)) {
                         AttentionRow(
-                            headline: gateItem.gate.summary,
-                            metadata: [gateItem.session.displayTitle, gateItem.gate.repo].compactMap { $0 }.joined(separator: " · "),
-                            isCommand: false,
-                            actionable: true
+                            headline: gateItem.gate.parsedSummary.body,
+                            metadata: [gateItem.session.displayTitle, gateItem.gate.shortRepoName].compactMap { $0 }.joined(separator: " · "),
+                            isCommand: gateItem.gate.bodyIsCode,
+                            actionable: true,
+                            brand: gateItem.session.displayTitle
                         )
                     }
                     .buttonStyle(.plain)
@@ -177,7 +178,8 @@ struct FleetView: View {
                             headline: request.displayHeadline,
                             metadata: request.metadataLine,
                             isCommand: request.isCommandHeadline,
-                            actionable: true
+                            actionable: true,
+                            brand: request.product
                         )
                     }
                     .buttonStyle(.plain)
@@ -232,7 +234,8 @@ struct FleetView: View {
 
     private func sessionDotColor(_ session: LiveSession) -> Color {
         if !session.gates.filter({ !$0.submitted && $0.expiresAt > .now }).isEmpty ||
-            session.statusText.localizedCaseInsensitiveContains("wait") {
+            session.statusText.localizedCaseInsensitiveContains("wait") ||
+            session.statusText.localizedCaseInsensitiveContains("needs") {
             return Theme.warning
         }
         if session.statusText == "Running" {
@@ -241,10 +244,24 @@ struct FleetView: View {
         return Theme.muted
     }
 
+    private var sortedSessions: [LiveSession] {
+        relay.sessions.enumerated().sorted { lhs, rhs in
+            func rank(_ session: LiveSession) -> Int {
+                switch sessionDotColor(session) {
+                case Theme.warning: 0
+                case Theme.accent: 1
+                default: 2
+                }
+            }
+            let lr = rank(lhs.element), rr = rank(rhs.element)
+            return lr != rr ? lr < rr : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     @ViewBuilder private func sessions(_ host: HostBinding) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Sessions").font(.largeTitle.bold())
+                Text("Sessions").font(.title.bold())
                 Spacer()
                 if relay.state == .connected || relay.state == .retrying {
                     Button("Disconnect") { relay.disconnect() }
@@ -253,7 +270,10 @@ struct FleetView: View {
                         .frame(minHeight: 36)
                 }
             }
-            Text(host.hostID).foregroundStyle(Theme.muted).textSelection(.enabled)
+            Text(relay.sessions.isEmpty ? host.hostID : "\(host.hostID) · \(relay.sessions.count) live")
+                .font(.subheadline)
+                .foregroundStyle(Theme.muted)
+                .textSelection(.enabled)
         }
         if relay.sessions.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -275,40 +295,80 @@ struct FleetView: View {
             }
             .panel()
         } else {
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 12) {
-                    ForEach(relay.sessions) { session in
-                        NavigationLink(value: Destination.session(session.id, session.epoch)) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    Glyph(session.tier == "ObservedHook" ? "eye" : "terminal", size: 18)
-                                    Text(session.tierName).font(.subheadline)
-                                    Spacer()
-                                    Glyph("chevron-right", size: 16)
+            VStack(spacing: 0) {
+                ForEach(Array(sortedSessions.enumerated()), id: \.element.id) { index, session in
+                    let dotColor = sessionDotColor(session)
+                    if index > 0 {
+                        Divider()
+                            .overlay(Theme.line)
+                            .padding(.leading, 68)
+                    }
+                    NavigationLink(value: Destination.session(session.id, session.epoch)) {
+                        HStack(spacing: 12) {
+                            BrandMark(
+                                name: session.displayTitle,
+                                size: 40,
+                                fallbackGlyph: session.tier == "ObservedHook" ? "eye" : "terminal"
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.displayTitle)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text(session.tierName)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            if dotColor == Theme.warning {
+                                HStack(spacing: 5) {
+                                    Circle().fill(Theme.warning).frame(width: 6, height: 6)
+                                    Text(session.statusText)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.warning)
                                 }
-                                .foregroundStyle(Theme.muted)
-                                Text(session.displayTitle).font(.headline).lineLimit(2).truncationMode(.middle)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Theme.warning.opacity(0.12), in: Capsule())
+                            } else {
                                 HStack(spacing: 6) {
-                                    Circle().fill(sessionDotColor(session)).frame(width: 7, height: 7)
-                                    Text(session.statusText).font(.callout)
-                                        .foregroundStyle(sessionDotColor(session) == Theme.warning ? Theme.warning : (sessionDotColor(session) == Theme.accent ? Theme.success : Theme.muted))
+                                    Circle().fill(dotColor).frame(width: 7, height: 7)
+                                    Text(session.statusText)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(dotColor == Theme.accent ? Theme.success : Theme.muted)
                                 }
                             }
-                            .panel().frame(width: 246)
+                            Glyph("chevron-right", size: 15)
+                                .foregroundStyle(Theme.muted.opacity(0.7))
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
+            }
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Theme.line)
             }
             if let target = steerable.first(where: { $0.id == selectedID }) ?? steerable.first {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Quick steer").font(.headline)
                     Menu {
                         ForEach(steerable) { session in
-                            Button(session.id) { selectedID = session.id }
+                            Button(session.displayTitle) { selectedID = session.id }
                         }
                     } label: {
-                        Text(target.id).lineLimit(1).truncationMode(.middle).frame(minHeight: 44)
+                        HStack(spacing: 8) {
+                            BrandMark(name: target.displayTitle, size: 22)
+                            Text(target.displayTitle).lineLimit(1).truncationMode(.tail)
+                        }
+                        .frame(minHeight: 44)
                     }
                     SteerBar(title: "Send instructions", enabled: true) { message in
                         await model.send(.steer(message), to: target)

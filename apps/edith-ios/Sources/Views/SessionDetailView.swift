@@ -52,6 +52,11 @@ struct SessionDetailView: View {
                     let dotColor = statusColor(for: session)
                     let entries = visibleOutput(for: session)
                     HStack(spacing: 10) {
+                        BrandMark(
+                            name: session.displayTitle,
+                            size: 28,
+                            fallbackGlyph: session.tier == "ObservedHook" ? "eye" : "terminal"
+                        )
                         HStack(spacing: 6) {
                             Circle().fill(dotColor).frame(width: 7, height: 7)
                             Text(session.statusText)

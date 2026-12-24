@@ -77,6 +77,15 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertTrue(fresh.metadataLine.contains("5m ago"))
     }
 
+    func testBrandCatalogResolvesVendoredAgentMarks() {
+        XCTAssertEqual(BrandCatalog.resolve("Claude Code"), .init(assetName: "brand-claude", isMono: false))
+        XCTAssertEqual(BrandCatalog.resolve("Antigravity"), .init(assetName: "brand-antigravity", isMono: false))
+        XCTAssertEqual(BrandCatalog.resolve("codex"), .init(assetName: "brand-codex", isMono: false))
+        XCTAssertEqual(BrandCatalog.resolve("Cursor"), .init(assetName: "brand-cursor", isMono: true))
+        XCTAssertEqual(BrandCatalog.resolve("Gemini CLI"), .init(assetName: "brand-gemini", isMono: false))
+        XCTAssertNil(BrandCatalog.resolve("unknown-agent-xyz"))
+    }
+
     private func decode(_ fields: [String: Any]) throws -> AttentionRequest {
         try JSONDecoder().decode(AttentionRequest.self, from: JSONSerialization.data(withJSONObject: fields))
     }

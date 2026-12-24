@@ -23,6 +23,7 @@ for icon in arrow-up bell check chevron-right circle-alert circle-check eye inbo
 {"images":[{"idiom":"universal","filename":"icon.svg"}],"info":{"author":"xcode","version":1},"properties":{"preserves-vector-representation":true,"template-rendering-intent":"template"}}
 JSON
 done
+bun ../../scripts/build-ios-brands.ts "$catalog"
 
 # Resolve the shared CSS palette at generation time. No web engine is
 # needed at runtime. The iOS accent is specified separately in Theme.swift.
