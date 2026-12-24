@@ -8,7 +8,8 @@ import { assertRuntimeSchema, isSchemaCurrent, markSchemaReady } from "../gatewa
 import { normalizeToken, type TokenRecord } from "../gateway/src/policies";
 import { handleWeb } from "../gateway/src/web";
 import { devFetch } from "../web/dev-server";
-import initProto, { compute_fan_out_json, compute_op_digest_hex } from "../web/vendor/edith-proto-wasm/edith_proto.js";
+import { createRemoteControlClient, encodeRelayMsg } from "../web/remote-control-client.js";
+import initProto, { compute_fan_out_json, compute_op_digest_hex, WasmNoiseInitiator } from "../web/vendor/edith-proto-wasm/edith_proto.js";
 
 const original = new Map(["EDITH_RELAY_SECRET", "EDITH_RELAY_AUD", "EDITH_RELAY_ADMIN_URL", "EDITH_RELAY_WS_ORIGIN"].map(key => [key, process.env[key]]));
 afterEach(() => {
@@ -69,17 +70,29 @@ function fixture(fetchImpl?: typeof fetch) {
     },
   }) as unknown as postgres.Sql;
 
-  async function call(path: string, body?: unknown, actor: TokenRecord = member, headers: Record<string, string> = {}) {
-    const method = path.startsWith("devices/") ? "DELETE" : body === undefined ? "GET" : "POST";
-    const response = await handleRemoteDevicesApi(request("/api/remote/" + path, method, body, headers), {
-      db: sql, authenticate: async () => actor, fetchImpl,
-    });
+  async function send(req: Request, actor: TokenRecord | null = member) {
+    const response = await handleRemoteDevicesApi(req, { db: sql, authenticate: async () => actor, fetchImpl });
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    return response;
+  }
+
+  async function call(path: string, body?: unknown, actor: TokenRecord = member, headers: Record<string, string> = {}) {
+    const method = path.startsWith("devices/") ? "DELETE" : body === undefined ? "GET" : "POST";
+    const response = await send(request("/api/remote/" + path, method, body, headers), actor);
     return { status: response.status, data: await response.json() };
   }
 
-  return { call, db, [Symbol.dispose]() { db.close(); } };
+  function patch(id: string, body: unknown, actor: TokenRecord = member) {
+    const req = request(`/api/remote/devices/${id}`, "PATCH", body);
+    if (actor.kind !== "session") {
+      req.headers.set("Authorization", "Bearer example");
+      req.headers.delete("X-Engram-Console");
+    }
+    return send(req, actor);
+  }
+
+  return { call, send, patch, db, [Symbol.dispose]() { db.close(); } };
 }
 
 describe("relay token compatibility", () => {
@@ -393,6 +406,165 @@ describe("remote device mirror", () => {
     expect(expired.status).toBe(200);
     expect(expired.data).toMatchObject({ status: "expired", device: null });
   });
+});
+
+describe("PATCH /api/remote/devices/:id", () => {
+  const daemon = normalizeToken({ name: "host", orgId: 7, kind: "token", canWrite: true, issuedByEmail: member.email });
+
+  async function pair(f: ReturnType<typeof fixture>) {
+    const { pairingCode } = (await f.call("pairing/offer", host)).data;
+    const { data, status } = await f.call("pairing/complete", { ...controller, pairingCode });
+    expect(status).toBe(201);
+    expect(data.device.capsMask).toBe(7);
+    return data.device;
+  }
+
+  for (const actor of [daemon, member]) {
+    test(`mirrors only the mask for the bound host's ${actor.kind} and persists it in the device list`, async () => {
+      using f = fixture();
+      const device = await pair(f);
+      for (const capsMask of [15, 23, 31, 7, 1]) {
+        const response = await f.patch(device.id, { capsMask, hostId: "ignored", label: "ignored" }, actor);
+        expect(response.status).toBe(200);
+        const expected = { ...device, capsMask };
+        expect(await response.json()).toEqual({ ok: true, device: expected });
+        expect((await f.call("devices")).data.devices).toEqual([expected]);
+      }
+    });
+  }
+
+  test("requires an integer with VIEW and no ADMIN or higher bits", async () => {
+    using f = fixture();
+    const device = await pair(f);
+    for (const capsMask of [0, 2, 30, 32, 39, 65, -1, 7.5, "15", null, undefined, true]) {
+      const response = await f.patch(device.id, { capsMask });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Invalid capsMask" });
+    }
+    expect((await f.call("devices")).data.devices).toEqual([device]);
+  });
+
+  test("requires authentication, console CSRF protection, workspace pinning and a scoped writer", async () => {
+    using f = fixture();
+    const device = await pair(f);
+    const path = `/api/remote/devices/${device.id}`;
+    expect((await f.send(request(path, "PATCH", { capsMask: 15 }), null)).status).toBe(401);
+    const noConsole = request(path, "PATCH", { capsMask: 15 });
+    noConsole.headers.delete("X-Engram-Console");
+    expect((await f.send(noConsole)).status).toBe(403);
+    const mismatch = request(path, "PATCH", { capsMask: 15 }, { "X-Engram-Workspace": "8" });
+    expect((await f.send(mismatch)).status).toBe(409);
+    expect((await f.patch(device.id, { capsMask: 15 }, { ...member, orgId: 9 })).status).toBe(503);
+    for (const actor of [
+      { ...member, kind: "oauth" as const },
+      { ...member, canWrite: false },
+      { ...daemon, canWrite: false },
+      { ...daemon, issuedByEmail: null },
+    ]) {
+      const response = await f.patch(device.id, { capsMask: 15 }, actor);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "forbidden" });
+    }
+    expect((await f.call("devices")).data.devices).toEqual([device]);
+  });
+
+  test("hides other hosts' devices even from workspace owners, and excludes missing or revoked rows", async () => {
+    using f = fixture();
+    const device = await pair(f);
+    const bob = { ...member, email: "bob@example.test" };
+    const owner = { ...member, role: "owner" as const, email: "owner@example.test" };
+    const otherDaemon = { ...daemon, issuedByEmail: bob.email };
+    async function expectMissing(id: string, actor: TokenRecord) {
+      const response = await f.patch(id, { capsMask: 31 }, actor);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: "Device not found" });
+    }
+    for (const actor of [bob, otherDaemon, owner, other]) await expectMissing(device.id, actor);
+    await expectMissing("missing", member);
+    expect((await f.call("devices")).data.devices).toEqual([device]);
+    expect((await f.call("devices/" + device.id, undefined, owner)).status).toBe(200);
+    await expectMissing(device.id, daemon);
+    expect((await f.call("devices")).data.devices[0].capsMask).toBe(7);
+  });
+
+  test("does not substitute the device user's email for a missing host binding", async () => {
+    using f = fixture();
+    const device = await pair(f);
+    f.db.exec("UPDATE remote_paired_devices SET host_bound_email = NULL");
+    expect((await f.patch(device.id, { capsMask: 15 }, daemon)).status).toBe(404);
+    expect((await f.patch(device.id, { capsMask: 15 }, member)).status).toBe(404);
+    expect((await f.call("devices")).data.devices).toEqual([device]);
+  });
+
+  test("advertises both methods on unsupported requests", async () => {
+    using f = fixture();
+    const response = await f.send(request("/api/remote/devices/example", "PUT"));
+    expect(response.status).toBe(405);
+    expect(response.headers.get("Allow")).toBe("DELETE, PATCH");
+  });
+});
+
+test("the web console consumes host records without creating sessions or displaying control JSON", async () => {
+  const wasm = await import("../web/vendor/edith-proto-wasm/edith_proto.js");
+  await initProto({ module_or_path: await Bun.file(new URL("../web/vendor/edith-proto-wasm/edith_proto_bg.wasm", import.meta.url)).arrayBuffer() });
+  // Exercise the real relay and envelope decoders with an in-memory transport.
+  const transport = spyOn(WasmNoiseInitiator, "from_static_secret").mockReturnValue({
+    start: () => new Uint8Array(96), finish() {}, static_public_key: () => new Uint8Array(32),
+    encrypt: bytes => Uint8Array.from(bytes), decrypt: bytes => Uint8Array.from(bytes),
+    free() {}, [Symbol.dispose]() {},
+  });
+  const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
+  const client = createRemoteControlClient({
+    wasmLoader: async () => wasm,
+    apiFetch: async () => Response.json({ token: "test-only" }),
+  });
+  let seq = 0n;
+  function packet(ciphertext: Uint8Array) {
+    const header = { routing_id: Buffer.from(routingId, "hex"), session_epoch: 1n, seq: ++seq, flags: 0 };
+    const data = encodeRelayMsg({ type: "Packet", header, ciphertext });
+    socket.dispatchEvent(new MessageEvent("message", { data }));
+  }
+  function send(session_id: string, event: object) {
+    const envelope = { session_id, session_epoch: "1", seq: String(seq), timestamp_ms: "1", body: { Event: event } };
+    packet(Buffer.from(wasm.encode_envelope_hex(JSON.stringify(envelope), "RichMobile"), "hex"));
+  }
+  const text = (id: string, Text: string) => send(id, { Output: { Text } });
+  try {
+    const connected = client.connectLive({
+      ...host, deviceId: "ab".repeat(16), routingId,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          socket.dispatchEvent(new Event("open"));
+          packet(new Uint8Array(48));
+          send("edith-host", { Status: { tier: "NativeRpc", status: "Running" } });
+        });
+        return socket as unknown as WebSocket;
+      },
+    });
+    expect((await connected).ok).toBe(true);
+    text("edith-host", "Host output");
+    text("edith-host", '\x1eedith-session:{"label":"Host"}');
+    const records = ['\x1eedith-host-catalog:{"agents":[]}', '\x1eedith-spawn-result:{"ok":true}', '\x1efuture:{"v":1}'];
+    for (const record of records) {
+      text("edith-host", record);
+      text("unseen", record);
+    }
+    expect(client.getState()).toMatchObject({ sessions: [], activeSessionId: null, error: "" });
+    send("real", { Status: { tier: "LivePty", status: "Running" } });
+    text("real", '\x1eedith-session:{"label":"Shell","agent":"codex","repo":"team/site"}');
+    for (const record of records) text("real", record);
+    text("real", "\x1e" + records[0]);
+    const state = client.getState();
+    expect(state.activeSessionId).toBe("real");
+    expect(state.sessions).toHaveLength(1);
+    expect(state.sessions[0]).toMatchObject({ id: "real", label: "Shell", agent: "codex", repo: "team/site" });
+    expect(state.sessions[0].items).toHaveLength(1);
+    expect(state.sessions[0].items[0]).toMatchObject({ kind: "text", text: records[0] });
+    expect(state.error).toBe("");
+  } finally {
+    client.dispose();
+    transport.mockRestore();
+  }
 });
 
 describe("app assets and offline preview", () => {
