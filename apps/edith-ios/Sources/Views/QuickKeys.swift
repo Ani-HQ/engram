@@ -9,12 +9,12 @@ struct QuickKeyPad: View {
 
     private static let regular: [[QuickKey]] = [
         [.escape, .up, .down, .yes, .no, .enter],
-        [.tab, .shiftTab, .left, .right, .controlC]
+        [.controlC, .tab, .shiftTab, .left, .right]
     ]
     private static let compact: [[QuickKey]] = [
         [.escape, .up, .down, .enter],
         [.tab, .shiftTab, .left, .right],
-        [.yes, .no, .controlC]
+        [.controlC, .yes, .no]
     ]
 
     var body: some View {
@@ -37,7 +37,7 @@ struct QuickKeyPad: View {
                         } label: {
                             Text(key.label)
                                 .font(Theme.mono.weight(.medium))
-                                .foregroundStyle(enabled ? Theme.ink : Theme.muted)
+                                .foregroundStyle(enabled ? (key == .controlC ? Theme.danger : Theme.ink) : Theme.muted)
                                 .lineLimit(1)
                                 .fixedSize()
                                 .padding(.horizontal, DS.s3)
@@ -92,16 +92,19 @@ struct TerminalLockStrip: View {
                 .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: DS.s2)
-            if refreshing {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Theme.accent)
-                    .frame(minWidth: DS.minTap, minHeight: DS.minTap)
-            } else {
-                Button("Refresh", action: onRefresh)
-                    .buttonStyle(QuietAction())
-                    .accessibilityHint("Checks your Mac for updated permissions.")
+            Button(action: onRefresh) {
+                ZStack {
+                    Text("Refresh")
+                        .opacity(refreshing ? 0 : 1)
+                        .accessibilityHidden(refreshing)
+                    EdithPixelLoader(variant: .dots, size: .md, tint: Theme.accent)
+                        .opacity(refreshing ? 1 : 0)
+                }
             }
+            .buttonStyle(QuietAction())
+            .disabled(refreshing)
+            .accessibilityLabel(refreshing ? "Refreshing permissions" : "Refresh")
+            .accessibilityHint("Checks your Mac for updated permissions.")
         }
         .padding(.horizontal, DS.s4)
         .padding(.vertical, DS.s1)
@@ -118,7 +121,7 @@ struct TerminalStatusStrip: View {
     var body: some View {
         HStack(spacing: DS.s2) {
             if loading {
-                ProgressView().controlSize(.small).tint(Theme.accent)
+                EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
             } else if let glyph {
                 Glyph(glyph, size: DS.iconSM).foregroundStyle(Theme.muted)
             }
@@ -146,7 +149,7 @@ struct TerminalControls: View {
 
     var body: some View {
         if session.status == "Exited" {
-            TerminalStatusStrip(text: "This session ended on your Mac.", glyph: "square")
+            TerminalStatusStrip(text: "Session ended on your Mac.", glyph: "square")
         } else if relay.state != .connected {
             TerminalStatusStrip(text: "Reconnecting to your Mac…", loading: true)
         } else if writable {

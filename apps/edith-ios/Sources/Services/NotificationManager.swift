@@ -41,6 +41,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private let center = UNUserNotificationCenter.current()
     private var scheduling: [String: UUID] = [:]
+    #if DEBUG
+    private var lockedForTesting = false
+    #endif
 
     override init() {
         super.init()
@@ -62,6 +65,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     }
 
     func refresh() async {
+        #if DEBUG
+        if lockedForTesting { return }
+        #endif
         authorizationStatus = await center.notificationSettings().authorizationStatus
         if [.authorized, .provisional, .ephemeral].contains(authorizationStatus) {
             UIApplication.shared.registerForRemoteNotifications()
@@ -184,4 +190,19 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         default: return nil
         }
     }
+
+    #if DEBUG
+    func installForTesting(
+        authorizationStatus: UNAuthorizationStatus,
+        pushRegistered: Bool = false,
+        pushStatusNote: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.lockedForTesting = true
+        self.authorizationStatus = authorizationStatus
+        self.pushRegistered = pushRegistered
+        self.pushStatusNote = pushStatusNote
+        self.errorMessage = errorMessage
+    }
+    #endif
 }

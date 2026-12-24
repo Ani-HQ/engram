@@ -28,18 +28,22 @@ struct TerminalView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var atBottom = true
-    @State private var copied = false
 
     private static let bottomID = "terminal-live-bottom"
     private var appearance: TerminalAppearance { TerminalAppearance(colorScheme) }
     private var contentVersion: String {
         "\(screen.revision.map(String.init) ?? "-"):\(screen.history.version):\(screen.styles.count)"
     }
+    private var fullScreenText: String {
+        (screen.history.lines.map(\.text) + screen.lines).joined(separator: "\n")
+    }
 
     var body: some View {
-        SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s3) {
-            VStack(alignment: .leading, spacing: DS.s2) {
-                header
+        SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                headerRow
+                    .padding(.horizontal, DS.s3)
+                InsetDivider(color: Theme.lineSoft)
                 if screen.revision != nil {
                     canvas
                 } else if recovering {
@@ -51,72 +55,46 @@ struct TerminalView: View {
                             .foregroundStyle(Theme.muted)
                     }
                 }
-                if recovering && screen.revision != nil {
-                    InlineLoader("Refreshing terminal…")
-                }
             }
+            .clipShape(RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: DS.s1) {
-            headerRow
-            if sizeLocked {
-                // Own row so the full label never truncates on narrow screens.
-                StatusPill(label: "Size controlled on Mac", tone: .neutral, icon: "lock", dot: false, compact: true)
-                    .accessibilityHint("A terminal on your Mac sets the size. Scroll sideways to see every column.")
-            }
-        }
-    }
-
+    /// Fixed 44pt header so toggling `sizeLocked` or `recovering` never changes
+    /// canvas height or triggers a resize loop.
     private var headerRow: some View {
         HStack(spacing: DS.s2) {
-            Glyph("terminal", size: DS.iconSM)
-                .foregroundStyle(Theme.muted)
-            Text("Terminal")
-                .font(Theme.meta.weight(.semibold))
-                .foregroundStyle(Theme.ink)
+            if sizeLocked {
+                StatusPill(label: "Size controlled on Mac", tone: .neutral, icon: "lock", dot: false, compact: true)
+                    .accessibilityHint("A terminal on your Mac sets the size. Scroll sideways to see every column.")
+            } else {
+                Glyph("terminal", size: DS.iconSM)
+                    .foregroundStyle(Theme.muted)
+                Text("Terminal")
+                    .font(Theme.meta.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+            }
             Spacer(minLength: DS.s2)
             if screen.revision != nil {
-                Text("\(screen.cols)×\(screen.rows)")
-                    .font(Theme.monoSmall)
-                    .foregroundStyle(Theme.muted)
-                    .accessibilityLabel("\(screen.cols) columns by \(screen.rows) rows")
-                Button(action: copyScreen) {
-                    HStack(spacing: 4) {
-                        if copied {
-                            Glyph("check", size: 12).foregroundStyle(Theme.success)
-                        }
-                        Text(copied ? "Copied" : "Copy")
-                            .font(Theme.micro)
-                            .foregroundStyle(copied ? Theme.success : Theme.muted)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
-                            .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                    }
-                    .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
-                    .contentShape(Rectangle())
+                if recovering {
+                    EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                } else if !sizeLocked {
+                    Text("\(screen.cols)×\(screen.rows)")
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityLabel("\(screen.cols) columns by \(screen.rows) rows")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copied ? "Copied terminal text" : "Copy terminal text")
+                CopyChip(text: fullScreenText, accessibilityLabel: "Copy terminal text")
             }
         }
-        .frame(minHeight: DS.minTap)
+        .frame(height: DS.minTap)
     }
 
     private func placeholder<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
             .padding(DS.s3)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                    .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-            }
+            .background(Theme.sunken)
     }
 
     private var canvas: some View {
@@ -125,9 +103,7 @@ struct TerminalView: View {
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if screen.supportsTerminalExt && screen.history.canPageOlder {
-                            Text("Loading earlier output…")
-                                .font(Theme.meta)
-                                .foregroundStyle(Theme.muted)
+                            InlineLoader("Loading earlier output…", size: .sm, font: Theme.meta)
                                 .padding(.bottom, DS.s1)
                                 .onAppear { onReachTop?() }
                         }
@@ -148,9 +124,12 @@ struct TerminalView: View {
                             .onDisappear { atBottom = false }
                     }
                     .font(Theme.mono)
-                    .padding(DS.s3)
+                    .padding(DS.s2)
                 }
                 .defaultScrollAnchor(.bottomLeading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Terminal screen")
+                .accessibilityValue(screen.lines.suffix(12).joined(separator: "\n"))
                 .background {
                     GeometryReader { geometry in
                         Color.clear
@@ -180,19 +159,11 @@ struct TerminalView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Terminal screen")
-        .accessibilityValue(screen.lines.suffix(12).joined(separator: "\n"))
+        .background(Theme.sunken)
     }
 
     private func report(_ size: CGSize) {
-        let inset = DS.s3 * 2
+        let inset = DS.s2 * 2
         onViewport?(CGSize(width: max(0, size.width - inset), height: max(0, size.height - inset)))
     }
 
@@ -230,17 +201,6 @@ struct TerminalView: View {
         }
         return result
     }
-
-    private func copyScreen() {
-        let history = screen.history.lines.map(\.text)
-        UIPasteboard.general.string = (history + screen.lines).joined(separator: "\n")
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        if reduceMotion { copied = true } else { withAnimation(DS.springContent) { copied = true } }
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if reduceMotion { copied = false } else { withAnimation(DS.fast) { copied = false } }
-        }
-    }
 }
 
 /// Floating pill shown while scrolled away from the live bottom of a stream.
@@ -250,8 +210,7 @@ struct JumpToLivePill: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: DS.s1) {
-                Glyph("arrow-up", size: DS.iconSM)
-                    .rotationEffect(.degrees(180))
+                Glyph("arrow-down", size: DS.iconSM)
                 Text("Jump to live")
                     .font(Theme.meta.weight(.semibold))
             }

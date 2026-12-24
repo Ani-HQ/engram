@@ -88,11 +88,13 @@ struct AttentionInboxView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s4) {
-                Picker("Filter", selection: $filter) {
-                    Text("Actionable (\(model.actionableCount))").tag(InboxFilter.actionable)
-                    Text("All (\(totalAllCount))").tag(InboxFilter.all)
-                }
-                .pickerStyle(.segmented)
+                EdithSegmented(
+                    selection: $filter,
+                    options: [
+                        EdithSegmentedOption(value: .actionable, label: "Actionable (\(model.actionableCount))"),
+                        EdithSegmentedOption(value: .all, label: "All (\(totalAllCount))")
+                    ]
+                )
 
                 if let error = model.refreshError {
                     Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
@@ -101,24 +103,30 @@ struct AttentionInboxView: View {
                 }
 
                 if filteredGates.isEmpty && filteredRequests.isEmpty {
-                    if trimmedQuery.isEmpty {
-                        EmptyStateCard(
-                            glyph: "inbox",
-                            title: "All caught up",
-                            message: filter == .actionable
-                                ? "No live approvals or questions need a response right now."
-                                : "Nothing waiting in your inbox right now.",
-                            centered: true
-                        )
-                    } else {
-                        EmptyStateCard(
-                            glyph: "terminal",
-                            title: "No matching requests",
-                            message: "Try a different command, agent, or project name.",
-                            actionTitle: "Clear search",
-                            action: { query = "" },
-                            centered: true
-                        )
+                    if !model.hasLoadedRequests && model.refreshError == nil {
+                        SurfaceCard(padding: DS.s5) {
+                            InlineLoader("Checking for requests…", centered: true)
+                        }
+                    } else if model.hasLoadedRequests && model.refreshError == nil {
+                        if trimmedQuery.isEmpty {
+                            EmptyStateCard(
+                                glyph: "inbox",
+                                title: "All caught up",
+                                message: filter == .actionable
+                                    ? "Nothing needs a response."
+                                    : "Your inbox is empty.",
+                                centered: true
+                            )
+                        } else {
+                            EmptyStateCard(
+                                glyph: "terminal",
+                                title: "No matching requests",
+                                message: "Try another command, agent or project.",
+                                actionTitle: "Clear search",
+                                action: { query = "" },
+                                centered: true
+                            )
+                        }
                     }
                 } else {
                     GroupedListCard {
@@ -186,11 +194,15 @@ struct AttentionDetailView: View {
                 }
                 if let request = model.requests.first(where: { $0.id == id }) {
                     NativeReview(request: request)
-                } else {
+                } else if !model.hasLoadedRequests && model.refreshError == nil {
+                    SurfaceCard(padding: DS.s5) {
+                        InlineLoader("Checking for requests…", centered: true)
+                    }
+                } else if model.hasLoadedRequests && model.refreshError == nil {
                     EmptyStateCard(
                         glyph: "inbox",
                         title: "Request no longer available",
-                        message: "This request is no longer in your inbox. Check its status in the agent.",
+                        message: "Check its status in the agent.",
                         actionTitle: "Go back",
                         action: { dismiss() },
                         centered: true
@@ -213,21 +225,23 @@ struct NativeReview: View {
     let request: AttentionRequest
     @EnvironmentObject private var model: AppModel
     @State private var note = ""
+    @State private var activeSubmissionKey: String?
     @FocusState private var noteFocused: Bool
 
-    private var busy: Bool { model.resolving != nil || model.refreshing }
+    private var resolvingAny: Bool { model.resolving != nil }
+    private var isResolvingThis: Bool { model.resolving == request.id }
     private var uncertain: Bool { model.uncertain.contains(request.id) }
     private var isPendingActionable: Bool { request.status == "pending" && request.canDecide }
     private var statusDisplay: (text: String, tone: StatusTone, pulsing: Bool) {
         switch request.status {
         case "decision_queued":
-            ("Decision queued. Waiting for the agent.", .accent, false)
+            ("Queued for the agent", .accent, false)
         case "decision_returned":
-            ("Decision returned to the agent.", .success, false)
+            ("Returned to the agent", .success, false)
         case "acknowledged":
-            ("The agent acknowledged the decision.", .success, false)
+            ("Acknowledged by the agent", .success, false)
         case "response_window_ended":
-            ("The response window ended.", .neutral, false)
+            ("Response window ended", .neutral, false)
         default:
             (request.status.replacingOccurrences(of: "_", with: " ").capitalized, .neutral, false)
         }
@@ -274,10 +288,6 @@ struct NativeReview: View {
                     Spacer(minLength: 0)
                 }
 
-                if request.status == "pending" && !request.canDecide {
-                    StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                }
-
                 if request.summary != request.title {
                     RichInlineText(request.summary)
                 }
@@ -290,41 +300,55 @@ struct NativeReview: View {
                 }
 
                 if let cmd = request.commandPreview {
-                    WrappedPayloadBlock(
+                    CodeBlock(
                         text: cmd,
                         label: "command preview",
                         copyText: request.operationText.isEmpty ? nil : request.operationText,
                         copyTitle: "Copy operation",
-                        copyAccessibilityLabel: "Copy verbatim operation details"
+                        copyAccessibilityLabel: "Copy verbatim operation details",
+                        inset: true,
+                        wrap: true
                     )
                     if !request.operationText.isEmpty {
-                        DisclosureGroup("Operation details") {
-                            WrappedPayloadBlock(
+                        DisclosureGroup {
+                            CodeBlock(
                                 text: request.operationText,
                                 label: "operation",
-                                copyText: request.operationText
+                                copyText: request.operationText,
+                                inset: true,
+                                wrap: true
                             )
                             .padding(.top, DS.s2)
+                        } label: {
+                            Text("Operation details")
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
-                        .font(Theme.meta)
-                        .foregroundStyle(Theme.muted)
                         .tint(Theme.muted)
                     }
                 } else if !request.operationText.isEmpty {
-                    WrappedPayloadBlock(
+                    CodeBlock(
                         text: request.operationText,
                         label: "operation",
-                        copyText: request.operationText
+                        copyText: request.operationText,
+                        inset: true,
+                        wrap: true
                     )
                 }
 
                 if let digest = request.operationDigest {
-                    DisclosureGroup("Operation digest") {
+                    DisclosureGroup {
                         KeyValueRow(label: "SHA-256", value: digest, monospaced: true)
                             .padding(.top, DS.s2)
+                    } label: {
+                        Text("Operation digest")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
                     .tint(Theme.muted)
                 }
 
@@ -333,9 +357,7 @@ struct NativeReview: View {
                 if uncertain || model.refreshError != nil {
                     Button("Check status") { Task { await model.refresh() } }
                         .buttonStyle(SecondaryAction())
-                        .disabled(busy)
-                } else if model.resolving == request.id {
-                    InlineLoader("Sending decision…")
+                        .disabled(resolvingAny)
                 } else if request.status != "pending" {
                     let info = statusDisplay
                     StatusPill(label: info.text, tone: info.tone, dot: true, pulsing: info.pulsing)
@@ -347,6 +369,7 @@ struct NativeReview: View {
                             focused: $noteFocused,
                             lineLimit: 1...6
                         )
+                        .disabled(resolvingAny)
                     }
 
                     if !request.nativeOptions.isEmpty {
@@ -358,11 +381,13 @@ struct NativeReview: View {
                     }
 
                     if !request.canDecide {
-                        Notice(
-                            text: request.decisionUnavailableReason ?? "Read-only. Review this request in the agent.",
-                            icon: "eye",
-                            tone: .neutral
-                        )
+                        HStack(alignment: .center, spacing: DS.s2) {
+                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                            Text(request.decisionUnavailableReason ?? "Review in the agent.")
+                                .font(Theme.secondary)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     } else if request.kind == "question" {
                         RecessedTextInput(
                             placeholder: "Write a custom answer",
@@ -370,35 +395,45 @@ struct NativeReview: View {
                             focused: $noteFocused,
                             lineLimit: 1...6
                         )
-                        Button("Send reply") { submit("approve", "custom") }
-                            .buttonStyle(PrimaryAction())
-                            .disabled(busy || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf16.count > 1000)
+                        .disabled(resolvingAny)
+                        let sendingReply = isResolvingThis && activeSubmissionKey == "custom"
+                        Button { submit("approve", "custom") } label: {
+                            LoadingLabel(title: "Send reply", loadingTitle: "Sending…", isLoading: sendingReply)
+                        }
+                        .buttonStyle(PrimaryAction(isLoading: sendingReply))
+                        .disabled(resolvingAny || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf16.count > 1000)
                     } else if request.interactiveOptions.isEmpty {
+                        let loadingSide: ApprovalActionPair.LoadingSide? = isResolvingThis
+                            ? (activeSubmissionKey == "deny" ? .deny : .approve)
+                            : nil
                         ApprovalActionPair(
                             denyTitle: "Deny",
                             approveTitle: "Approve once",
-                            approveDisabled: false,
+                            approveDisabled: note.utf16.count > 1000,
+                            loadingSide: loadingSide,
                             onDeny: { submit("deny") },
                             onApprove: { submit("approve") }
                         )
-                        .disabled(busy || note.utf16.count > 1000)
+                        .disabled(resolvingAny || note.utf16.count > 1000)
                     }
 
                     if note.utf16.count > 1000 {
-                        Notice(
-                            text: "Keep your message within 1,000 characters.",
-                            icon: "circle-alert",
-                            tone: .warning
-                        )
+                        Text("\(note.utf16.count)/1,000 characters")
+                            .font(Theme.meta.monospacedDigit())
+                            .foregroundStyle(Theme.danger)
                     }
                 }
             }
+        }
+        .onChange(of: model.resolving) { _, current in
+            if current == nil { activeSubmissionKey = nil }
         }
     }
 
     private func optionCard(_ option: NativeOption) -> some View {
         let tone: StatusTone = option.tone == "danger" ? .danger : option.tone == "primary" ? .accent : .neutral
-        let isDisabled = !option.interactive || !request.canDecide || busy || note.utf16.count > 1000
+        let isOptionLoading = isResolvingThis && activeSubmissionKey == option.id
+        let isDisabled = !option.interactive || !request.canDecide || resolvingAny || note.utf16.count > 1000
 
         return Button {
             submit(option.decision, option.id)
@@ -430,7 +465,9 @@ struct NativeReview: View {
                     }
                 }
                 Spacer(minLength: DS.s2)
-                if option.interactive {
+                if isOptionLoading {
+                    EdithPixelLoader(variant: .dots, size: .sm, tint: tone == .danger ? Theme.danger : Theme.accent)
+                } else if option.interactive {
                     Glyph("chevron-right", size: DS.iconSM)
                         .foregroundStyle(
                             isDisabled ? Theme.muted : (tone == .danger ? Theme.danger : tone == .accent ? Theme.accent : Theme.muted)
@@ -447,25 +484,34 @@ struct NativeReview: View {
     }
 
     private func submit(_ choice: String, _ option: String? = nil) {
+        guard !model.refreshing, !resolvingAny else { return }
+        activeSubmissionKey = option ?? choice
         let input = request.kind == "question" && option != "custom" ? nil : note
         Task { await model.resolve(request, choice: choice, option: option, note: input) }
     }
 }
 
 struct GateReview: View {
+    enum SendState: Equatable {
+        case idle
+        case sending
+        case sent
+        case failed(String)
+    }
+
     let session: LiveSession
     let gate: SessionGate
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @State private var reply = ""
-    @State private var sendState: SendState = .idle
+    @State private var sendState: SendState
+    @State private var sendingChoice: ApprovalActionPair.LoadingSide = .approve
     @FocusState private var replyFocused: Bool
 
-    private enum SendState: Equatable {
-        case idle
-        case sending
-        case sent
-        case failed(String)
+    init(session: LiveSession, gate: SessionGate, initialSendState: SendState = .idle) {
+        self.session = session
+        self.gate = gate
+        _sendState = State(initialValue: initialSendState)
     }
 
     var body: some View {
@@ -479,7 +525,6 @@ struct GateReview: View {
             let isSent = (sendState == .sent || gate.submitted) && !isSending && !isFailed
             let pending = !expired && !isSending && !isFailed && !isSent
             let urgent = pending && gate.expiresAt.timeIntervalSince(time.date) < 60
-            let dotColor = gate.kind == "Question" ? Theme.accent : Theme.warning
 
             SurfaceCard(
                 background: Theme.surface,
@@ -488,41 +533,41 @@ struct GateReview: View {
                 cornerRadius: DS.rPanel,
                 padding: DS.s4
             ) {
-                VStack(alignment: .leading, spacing: DS.s3 + 2) {
-                    VStack(alignment: .leading, spacing: DS.s1 + 2) {
-                        HStack(spacing: DS.s2) {
-                            StatusDot(color: isFailed ? Theme.danger : dotColor, size: 8, pulsing: false)
-                            Text(gate.displayKindTitle)
-                                .font(Theme.cardTitle)
-                                .foregroundStyle(Theme.ink)
-                            if let badge = gate.toolBadge {
-                                Text(badge)
-                                    .font(Theme.monoSmall.weight(.medium))
-                                    .foregroundStyle(Theme.muted)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Theme.sunken, in: Capsule())
-                                    .overlay {
-                                        Capsule().strokeBorder(Theme.line, lineWidth: DS.hairline)
-                                    }
+                VStack(alignment: .leading, spacing: DS.s3) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: DS.s2) {
+                                Text(gate.displayKindTitle)
+                                    .font(Theme.cardTitle)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if let badge = gate.toolBadge {
+                                    toolBadgeChip(badge)
+                                }
+                                Spacer(minLength: DS.s1)
+                                if pending {
+                                    timerChip(urgent: urgent)
+                                }
                             }
-                            Spacer(minLength: DS.s1)
-                            if pending {
-                                Text(gate.expiresAt, style: .timer)
-                                    .font(Theme.micro.monospacedDigit())
-                                    .foregroundStyle(urgent ? Theme.warning : Theme.muted)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(urgent ? Theme.warningTint : Theme.sunken, in: Capsule())
-                                    .overlay {
-                                        Capsule()
-                                            .strokeBorder(urgent ? Theme.warning.opacity(0.32) : Theme.line, lineWidth: DS.hairline)
+                            VStack(alignment: .leading, spacing: DS.s1) {
+                                HStack(spacing: DS.s2) {
+                                    Text(gate.displayKindTitle)
+                                        .font(Theme.cardTitle)
+                                        .foregroundStyle(Theme.ink)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: DS.s1)
+                                    if pending {
+                                        timerChip(urgent: urgent)
                                     }
+                                }
+                                if let badge = gate.toolBadge {
+                                    toolBadgeChip(badge)
+                                }
                             }
                         }
 
                         if let repoName = gate.shortRepoName {
-                            HStack(spacing: DS.s1 + 1) {
+                            HStack(spacing: DS.s1) {
                                 Glyph("terminal", size: DS.iconSM)
                                     .foregroundStyle(Theme.muted)
                                 Text(repoName)
@@ -533,7 +578,7 @@ struct GateReview: View {
                         }
                     }
 
-                    // Compact approval timeline indicator
+                    // Single authoritative state display for the gate
                     statusTimeline(expired: expired, sendState: sendState, submitted: gate.submitted)
 
                     if !gate.taint.isEmpty {
@@ -545,24 +590,21 @@ struct GateReview: View {
                     }
 
                     if gate.bodyIsCode {
-                        WrappedPayloadBlock(
+                        CodeBlock(
                             text: gate.parsedSummary.body,
                             label: gate.toolBadge,
-                            copyText: gate.parsedSummary.body
+                            copyText: gate.parsedSummary.body,
+                            inset: true,
+                            wrap: true
                         )
                     } else {
                         RichInlineText(gate.parsedSummary.body)
                     }
 
                     if expired {
-                        VStack(alignment: .leading, spacing: DS.s2) {
-                            StatusPill(label: "Response window ended", tone: .neutral, compact: true)
-                            if case .failed(let message) = sendState {
-                                Notice(text: message, icon: "circle-alert", tone: .danger)
-                            }
+                        if case .failed(let message) = sendState {
+                            Notice(text: message, icon: "circle-alert", tone: .danger)
                         }
-                    } else if isSending {
-                        InlineLoader("Sending decision…")
                     } else if case .failed(let message) = sendState {
                         if relay.permits(.decide(gate, .deny), in: session) {
                             Notice(
@@ -584,7 +626,7 @@ struct GateReview: View {
                             }
                         }
                     } else if isSent {
-                        InlineLoader("Waiting for confirmation on your Mac…")
+                        EmptyView()
                     } else if relay.permits(.decide(gate, .deny), in: session) {
                         VStack(alignment: .leading, spacing: DS.s3) {
                             if gate.kind == "Question" {
@@ -594,26 +636,29 @@ struct GateReview: View {
                                     focused: $replyFocused,
                                     lineLimit: 1...5
                                 )
+                                .disabled(isSending)
                             }
                             ApprovalActionPair(
                                 denyTitle: "Deny",
                                 approveTitle: gate.kind == "Question" ? "Reply" : "Approve once",
                                 approveDisabled: gate.kind == "Question" && reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                                onDeny: { submit(.deny) },
+                                loadingSide: isSending ? sendingChoice : nil,
+                                onDeny: { submit(.deny, side: .deny) },
                                 onApprove: {
                                     if gate.kind == "Question" {
-                                        submit(.reply(reply))
+                                        submit(.reply(reply), side: .approve)
                                     } else {
-                                        submit(.approve)
+                                        submit(.approve, side: .approve)
                                     }
                                 }
                             )
+                            .disabled(isSending)
                         }
                     } else {
                         HStack(spacing: DS.s2) {
                             Glyph("lock", size: DS.iconSM)
                                 .foregroundStyle(Theme.muted)
-                            Text("Review this request on your Mac.")
+                            Text("Review on your Mac.")
                                 .font(Theme.secondary)
                                 .foregroundStyle(Theme.muted)
                         }
@@ -621,7 +666,7 @@ struct GateReview: View {
 
                     InsetDivider()
 
-                    DisclosureGroup("Verification details") {
+                    DisclosureGroup {
                         VStack(alignment: .leading, spacing: DS.s3) {
                             if let repo = gate.repo, !repo.isEmpty {
                                 KeyValueRow(label: "Path", value: repo, monospaced: true)
@@ -633,39 +678,82 @@ struct GateReview: View {
                             )
                         }
                         .padding(.top, DS.s2)
+                    } label: {
+                        Text("Verification details")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .font(Theme.meta)
-                    .foregroundStyle(Theme.muted)
                     .tint(Theme.muted)
                 }
             }
         }
     }
 
+    private func toolBadgeChip(_ badge: String) -> some View {
+        Text(badge)
+            .font(Theme.monoSmall.weight(.medium))
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Theme.sunken, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Theme.line, lineWidth: DS.hairline)
+            }
+            .fixedSize()
+    }
+
+    private func timerChip(urgent: Bool) -> some View {
+        Text(gate.expiresAt, style: .timer)
+            .font(Theme.micro.monospacedDigit())
+            .foregroundStyle(urgent ? Theme.warning : Theme.muted)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(urgent ? Theme.warningTint : Theme.sunken, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(urgent ? Theme.warning.opacity(0.32) : Theme.line, lineWidth: DS.hairline)
+            }
+            .fixedSize()
+    }
+
     private func statusTimeline(expired: Bool, sendState: SendState, submitted: Bool) -> some View {
         let currentLabel: String
         let currentColor: Color
+        let activeLoading: Bool
         if expired {
-            currentLabel = "Expired"
+            currentLabel = "Response window ended"
             currentColor = Theme.muted
+            activeLoading = false
         } else if sendState == .sending {
             currentLabel = "Sending decision…"
             currentColor = Theme.accent
+            activeLoading = true
         } else if case .failed = sendState {
             currentLabel = "Send failed"
             currentColor = Theme.danger
+            activeLoading = false
         } else if sendState == .sent || submitted {
-            currentLabel = "Sent to Mac"
+            currentLabel = "Waiting for your Mac…"
             currentColor = Theme.accent
+            activeLoading = true
         } else {
             currentLabel = "Pending review"
             currentColor = Theme.warning
+            activeLoading = false
         }
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DS.s2) {
-                StatusDot(color: currentColor, size: 7, pulsing: false)
-                    .frame(width: 10)
+                Group {
+                    if activeLoading {
+                        EdithPixelLoader(variant: .dots, size: .sm, tint: currentColor)
+                    } else {
+                        StatusDot(color: currentColor, size: 7, pulsing: false)
+                    }
+                }
+                .frame(width: 14, alignment: .center)
                 Text(currentLabel)
                     .font(Theme.micro)
                     .foregroundStyle(currentColor)
@@ -673,13 +761,13 @@ struct GateReview: View {
             Rectangle()
                 .fill(Theme.line)
                 .frame(width: 1.5, height: 10)
-                .padding(.leading, 4.25)
+                .padding(.leading, 6.25)
                 .accessibilityHidden(true)
             HStack(spacing: DS.s2) {
                 Circle()
                     .fill(Theme.muted.opacity(0.55))
                     .frame(width: 6, height: 6)
-                    .frame(width: 10)
+                    .frame(width: 14, alignment: .center)
                 Text("Requested by \(session.displayTitle)")
                     .font(Theme.micro)
                     .foregroundStyle(Theme.muted)
@@ -689,27 +777,37 @@ struct GateReview: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func submit(_ choice: GateChoice) {
+    private func submit(_ choice: GateChoice, side: ApprovalActionPair.LoadingSide) {
+        sendingChoice = side
         sendState = .sending
         Task {
             let ok = await model.send(.decide(gate, choice), to: session)
             sendState = ok
                 ? .sent
-                : .failed("Could not confirm delivery. Check your connection and the session on your Mac.")
+                : .failed("Delivery unconfirmed. Check the session on your Mac.")
         }
     }
 }
 
 // MARK: - Shared Review Helpers
 
-private struct ApprovalActionPair: View {
+struct ApprovalActionPair: View {
+    enum LoadingSide {
+        case deny
+        case approve
+    }
+
     let denyTitle: String
     let approveTitle: String
     let approveDisabled: Bool
+    var loadingSide: LoadingSide? = nil
     let onDeny: () -> Void
     let onApprove: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var denyLoading: Bool { loadingSide == .deny }
+    private var approveLoading: Bool { loadingSide == .approve }
 
     var body: some View {
         if dynamicTypeSize.isAccessibilitySize {
@@ -717,114 +815,35 @@ private struct ApprovalActionPair: View {
         } else {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: DS.s3) {
-                    Button(denyTitle, action: onDeny)
-                        .buttonStyle(DestructiveAction())
+                    denyButton
                         .frame(minWidth: 108, maxWidth: 132)
-                    Button(approveTitle, action: onApprove)
-                        .buttonStyle(PrimaryAction())
-                        .disabled(approveDisabled)
+                    approveButton
                 }
                 stacked
             }
         }
     }
 
+    private var denyButton: some View {
+        Button(action: onDeny) {
+            LoadingLabel(title: denyTitle, loadingTitle: "Sending…", isLoading: denyLoading, tint: Theme.danger)
+        }
+        .buttonStyle(DestructiveAction(isLoading: denyLoading))
+        .disabled(loadingSide != nil)
+    }
+
+    private var approveButton: some View {
+        Button(action: onApprove) {
+            LoadingLabel(title: approveTitle, loadingTitle: "Sending…", isLoading: approveLoading, tint: Theme.accentInk)
+        }
+        .buttonStyle(PrimaryAction(isLoading: approveLoading))
+        .disabled(approveDisabled || loadingSide != nil)
+    }
+
     private var stacked: some View {
         VStack(spacing: DS.s2) {
-            Button(approveTitle, action: onApprove)
-                .buttonStyle(PrimaryAction())
-                .disabled(approveDisabled)
-            Button(denyTitle, action: onDeny)
-                .buttonStyle(DestructiveAction())
-        }
-    }
-}
-
-/// Recessed wrapped monospace payload container for approval commands and operation JSON.
-/// Never clips trailing text off-screen horizontally; copies verbatim `copyText`.
-private struct WrappedPayloadBlock: View {
-    let text: String
-    var label: String? = nil
-    var copyText: String? = nil
-    var copyTitle: String = "Copy"
-    var copyAccessibilityLabel: String? = nil
-
-    @State private var copied = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if label != nil || copyText != nil {
-                HStack(spacing: DS.s2) {
-                    if let label {
-                        Text(label)
-                            .font(Theme.monoSmall)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: DS.s2)
-                    if copyText != nil {
-                        Button(action: copy) {
-                            HStack(spacing: 4) {
-                                if copied {
-                                    Glyph("check", size: 12)
-                                        .foregroundStyle(Theme.success)
-                                }
-                                Text(copied ? "Copied" : copyTitle)
-                                    .font(Theme.micro)
-                                    .foregroundStyle(copied ? Theme.success : Theme.muted)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
-                                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                            }
-                            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copied ? "Copied to clipboard" : (copyAccessibilityLabel ?? "Copy \(label ?? "code")"))
-                    }
-                }
-                .padding(.horizontal, DS.s3)
-                InsetDivider(color: Theme.line)
-            }
-
-            Text(text)
-                .font(Theme.mono)
-                .foregroundStyle(Theme.ink)
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(DS.s3)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-        }
-    }
-
-    private func copy() {
-        guard let copyText else { return }
-        UIPasteboard.general.string = copyText
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        if reduceMotion {
-            copied = true
-        } else {
-            withAnimation(DS.springContent) { copied = true }
-        }
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if reduceMotion {
-                copied = false
-            } else {
-                withAnimation(DS.fast) { copied = false }
-            }
+            approveButton
+            denyButton
         }
     }
 }
@@ -837,7 +856,7 @@ private struct OptionCardButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed && !disabled
         let baseFill: Color = tone == .accent ? Theme.accentTint : tone == .danger ? Theme.dangerTint : Theme.surfaceInset
-        let pressedFill: Color = tone == .accent ? Theme.accent.opacity(0.18) : tone == .danger ? Theme.danger.opacity(0.18) : Theme.pressBg
+        let pressedFill: Color = tone == .accent ? Theme.accent.opacity(0.10) : tone == .danger ? Theme.danger.opacity(0.18) : Theme.pressBg
         let border: Color = tone == .accent ? Theme.accent.opacity(pressed ? 0.5 : 0.32) : tone == .danger ? Theme.danger.opacity(pressed ? 0.5 : 0.32) : (pressed ? Theme.hairlineStrong : Theme.line)
 
         configuration.label

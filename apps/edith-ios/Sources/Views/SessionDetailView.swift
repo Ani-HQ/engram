@@ -7,21 +7,10 @@ struct SessionDetailView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @State private var confirmInterrupt = false
+    @State private var showingReviews = false
 
     private var session: LiveSession? {
         relay.sessions.first { $0.id == id && $0.epoch == epoch }
-    }
-
-    private func statusTone(for session: LiveSession) -> StatusTone {
-        if !session.gates.filter({ !$0.submitted && $0.expiresAt > .now }).isEmpty ||
-            session.statusText.localizedCaseInsensitiveContains("wait") ||
-            session.statusText.localizedCaseInsensitiveContains("needs") {
-            return .warning
-        }
-        if session.statusText == "Running" {
-            return .accent
-        }
-        return .neutral
     }
 
     private func visibleOutput(for session: LiveSession) -> [LiveSession.Entry] {
@@ -85,7 +74,7 @@ struct SessionDetailView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This sends an interrupt signal to the running agent on your Mac.")
+                Text("Interrupts the running agent on your Mac.")
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let session, session.tier == "LivePty" || session.tier == "NativeRpc" {
@@ -122,26 +111,95 @@ struct SessionDetailView: View {
         let sessionRequests = model.requests.filter {
             $0.sessionId == id && $0.host == model.activeHost?.hostID
         }
+        let reviewCount = session.gates.count + sessionRequests.count
+        let firstHeadline = session.gates.first?.parsedSummary.body ?? sessionRequests.first?.displayHeadline ?? "Review request"
+
         return VStack(alignment: .leading, spacing: DS.s3) {
-            identityHeader(session)
+            compactTerminalStrip(session)
             if !session.taint.isEmpty {
                 Notice(text: "Untrusted input · \(session.taint)", icon: "triangle-alert", tone: .warning)
             }
-            if !session.gates.isEmpty || !sessionRequests.isEmpty {
-                ScrollView {
-                    VStack(spacing: DS.s3) {
-                        ForEach(session.gates) { gate in GateReview(session: session, gate: gate) }
-                        ForEach(sessionRequests) { request in NativeReview(request: request).id(request.id) }
+            if reviewCount > 0 {
+                Button { showingReviews = true } label: {
+                    HStack(spacing: DS.s3) {
+                        IconTile("inbox", size: DS.markSM, tone: .warning, iconSize: DS.iconSM)
+                        VStack(alignment: .leading, spacing: DS.s0_5) {
+                            Text(reviewCount == 1 ? "Request to review" : "\(reviewCount) requests to review")
+                                .font(Theme.rowTitle)
+                                .foregroundStyle(Theme.ink)
+                            Text(firstHeadline)
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: DS.s2)
+                        Glyph("chevron-right", size: DS.iconSM)
+                            .foregroundStyle(Theme.muted)
                     }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.vertical, DS.s2)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous)
+                            .strokeBorder(Theme.warning.opacity(0.35), lineWidth: DS.borderWidth)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
                 }
-                .frame(maxHeight: 280)
+                .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
+                .sheet(isPresented: $showingReviews) {
+                    NavigationStack {
+                        ScrollView {
+                            VStack(spacing: DS.s4) {
+                                ForEach(session.gates) { gate in GateReview(session: session, gate: gate) }
+                                ForEach(sessionRequests) { request in NativeReview(request: request).id(request.id) }
+                            }
+                            .padding(.horizontal, DS.s5)
+                            .padding(.vertical, DS.s4)
+                            .edithContentWidth()
+                        }
+                        .background(Theme.paper)
+                        .navigationTitle("Review")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showingReviews = false }
+                            }
+                        }
+                    }
+                    .tint(Theme.accent)
+                }
             }
             LiveTerminalPanel(session: session)
         }
-        .padding(.horizontal, DS.s4)
-        .padding(.top, DS.s3)
+        .padding(.horizontal, DS.s3)
+        .padding(.top, DS.s2)
         .padding(.bottom, DS.s2)
         .edithContentWidth()
+    }
+
+    private func compactTerminalStrip(_ session: LiveSession) -> some View {
+        let tone = session.statusTone
+        let isRunning = tone == .accent && session.statusText == "Running"
+        let isReadOnly = !relay.permits(.pty(Data()), in: session)
+
+        return HStack(spacing: DS.s2) {
+            StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
+            StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
+            if isReadOnly {
+                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+            }
+            Spacer(minLength: DS.s1)
+            if let subtitle = sessionSubtitle(for: session) {
+                Text(subtitle)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .frame(minHeight: 28)
+        .padding(.horizontal, DS.s1)
     }
 
     private var scrollLayout: some View {
@@ -181,7 +239,7 @@ struct SessionDetailView: View {
                         EmptyStateCard(
                             glyph: "terminal",
                             title: "No output yet",
-                            message: "Activity, diffs, and approval requests from this session will appear here.",
+                            message: "Output, diffs and approvals appear here.",
                             centered: true
                         )
                     }
@@ -203,22 +261,28 @@ struct SessionDetailView: View {
                     }
 
                     if session.tier == "ObservedHook" {
-                        HStack(alignment: .top, spacing: DS.s2) {
-                            Glyph("eye", size: DS.iconSM)
-                                .foregroundStyle(Theme.muted)
-                                .padding(.top, 2)
-                            Text("This session is read-only. Respond in the agent on your Mac.")
+                        HStack(alignment: .center, spacing: DS.s2) {
+                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                            Text("Respond in the agent on your Mac.")
                                 .font(Theme.secondary)
                                 .foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.horizontal, DS.s1)
                     }
+                } else if relay.state == .connecting || relay.state == .retrying {
+                    EmptyStateCard(
+                        glyph: "link",
+                        title: "Reconnecting to your Mac…",
+                        message: "Sessions return once the connection resumes.",
+                        centered: true,
+                        isLoading: true
+                    )
                 } else {
                     EmptyStateCard(
                         glyph: "terminal",
                         title: "Session disconnected",
-                        message: "This session is no longer connected. Return to Sessions to see the latest activity.",
+                        message: "Return to Sessions for the latest activity.",
                         actionTitle: "Back to Sessions",
                         action: { model.path.removeAll() },
                         centered: true
@@ -232,9 +296,10 @@ struct SessionDetailView: View {
     }
 
     private func identityHeader(_ session: LiveSession) -> some View {
-        let tone = statusTone(for: session)
+        let tone = session.statusTone
         let isRunning = tone == .accent && session.statusText == "Running"
         let provenanceIcon = session.tier == "ObservedHook" ? "eye" : "terminal"
+        let showReadOnly = session.tier == "LivePty" && !relay.permits(.pty(Data()), in: session)
 
         return SurfaceCard(
             background: Theme.surface,
@@ -280,6 +345,9 @@ struct SessionDetailView: View {
                             dot: false,
                             compact: true
                         )
+                        if showReadOnly {
+                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                        }
                     }
                     VStack(alignment: .leading, spacing: DS.s2) {
                         StatusPill(
@@ -296,6 +364,9 @@ struct SessionDetailView: View {
                             dot: false,
                             compact: true
                         )
+                        if showReadOnly {
+                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                        }
                     }
                 }
             }
@@ -332,8 +403,6 @@ struct SessionDetailView: View {
 
 private struct DiffView: View {
     let patch: String
-    @State private var copied = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var lines: [String] { patch.components(separatedBy: "\n") }
     private var addedCount: Int { lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count }
@@ -356,28 +425,7 @@ private struct DiffView: View {
                         .foregroundStyle(Theme.danger)
                 }
                 Spacer(minLength: DS.s2)
-                Button(action: copyPatch) {
-                    HStack(spacing: 4) {
-                        if copied {
-                            Glyph("check", size: 12)
-                                .foregroundStyle(Theme.success)
-                        }
-                        Text(copied ? "Copied" : "Copy")
-                            .font(Theme.micro)
-                            .foregroundStyle(copied ? Theme.success : Theme.muted)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
-                            .strokeBorder(Theme.line, lineWidth: DS.hairline)
-                    }
-                    .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copied ? "Copied diff to clipboard" : "Copy diff")
+                CopyChip(text: patch, accessibilityLabel: "Copy diff")
             }
             .padding(.horizontal, DS.s3)
 
@@ -415,24 +463,6 @@ private struct DiffView: View {
         .overlay {
             RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                 .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-        }
-    }
-
-    private func copyPatch() {
-        UIPasteboard.general.string = patch
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        if reduceMotion {
-            copied = true
-        } else {
-            withAnimation(DS.springContent) { copied = true }
-        }
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if reduceMotion {
-                copied = false
-            } else {
-                withAnimation(DS.fast) { copied = false }
-            }
         }
     }
 }
