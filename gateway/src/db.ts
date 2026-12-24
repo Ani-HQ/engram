@@ -399,6 +399,7 @@ export async function migrate(options: { force?: boolean } = {}) {
   await sql`ALTER TABLE action_events ADD COLUMN IF NOT EXISTS source_kind text CHECK (source_kind IS NULL OR source_kind IN ('registered', 'reported'))`;
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS action_events_org_agent_event_idx ON action_events (org_id, agent, event_id) WHERE event_id IS NOT NULL`;
   await sql`CREATE INDEX IF NOT EXISTS action_events_lifecycle_idx ON action_events (org_id, agent, action_key, occurred_at DESC, recorded_at DESC, id DESC) WHERE action_key IS NOT NULL`;
+  await sql`CREATE INDEX IF NOT EXISTS action_events_lifecycle_status_idx ON action_events (org_id, agent, action_key, occurred_at DESC, recorded_at DESC, (status <> 'running') DESC, id DESC) WHERE action_key IS NOT NULL`;
   await sql`CREATE INDEX IF NOT EXISTS action_events_org_recorded_idx ON action_events (org_id, recorded_at DESC, id DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS action_events_org_agent_harness_idx ON action_events (org_id, agent, recorded_at DESC, occurred_at DESC) WHERE harness IS NOT NULL`;
 

@@ -88,7 +88,9 @@ async function publishedSnapshot(slug: string, db: postgres.Sql, now?: Date, exp
   const sources = await profileSources(db, Number(published.org_id), profile.kind, profile.sourceTeams ?? [], published.source_owner_email);
   const binding = sourcePublicationKey(published, sources);
   if (expectedPublication && binding !== expectedPublication) return null;
-  const activity = await getOrgActivitySnapshot(profile, Number(published.org_id), db, now, false, published.photo_digest, published.source_owner_email, sources);
+  const snapshotKey = JSON.stringify([binding, sources]);
+  const loadActivity = () => getOrgActivitySnapshot(profile, Number(published.org_id), db, now, false, published.photo_digest, published.source_owner_email, sources);
+  const activity = now ? await loadActivity() : await coalescedOrgActivitySnapshot(snapshotKey, db, loadActivity);
   // Aggregation can outlive a publication change in another request/instance.
   // Do not return counts read after revocation or from a reassigned public slug.
   const current = await publishedProfile(slug, db);
@@ -110,6 +112,19 @@ const activeStreamManagers = new Set<ReturnType<typeof createShowcaseStreamManag
 const MAX_CONCURRENT_PUBLIC_SHOWCASE = 4;
 let activePublicShowcaseLoads = 0;
 const inFlightPublicActivity = new WeakMap<postgres.Sql, Map<string, Promise<PublicActivity | null>>>();
+const inFlightSnapshots = new WeakMap<postgres.Sql, Map<string, Promise<PublicActivity>>>();
+
+function coalescedOrgActivitySnapshot(key: string, db: postgres.Sql, load: () => Promise<PublicActivity>): Promise<PublicActivity> {
+  let map = inFlightSnapshots.get(db);
+  if (!map) { map = new Map(); inFlightSnapshots.set(db, map); }
+  const existing = map.get(key);
+  if (existing) return existing;
+  const promise = load().finally(() => {
+    if (map!.get(key) === promise) map!.delete(key);
+  });
+  map.set(key, promise);
+  return promise;
+}
 
 export function closeShowcaseStreams(): void {
   for (const manager of activeStreamManagers) manager.close();
@@ -152,7 +167,7 @@ function streams(db: postgres.Sql) {
         return sourcePublicationKey(published, sources);
       },
       snapshot: (slug, expected) => publishedSnapshot(slug, db, undefined, expected),
-    });
+    }, { pollMs: 15_000 });
     streamManagers.set(db, manager);
     activeStreamManagers.add(manager);
   }
