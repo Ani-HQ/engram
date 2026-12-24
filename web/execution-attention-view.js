@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { attachGlideHighlight, evidenceList, identityMark, liveSignal, mobileSheet, observeLoadingMotion, pixelLoader, shimmerText, slidingIndicator, statusPill, voiceSteerControl } from './design-system.js';
+import { attachGlideHighlight, evidenceList, identityMark, liveSignal, mobileSheet, observeLoadingMotion, pixelLoader, slidingIndicator, statusPill, voiceSteerControl } from './design-system.js';
 import { icon } from './icons.js';
 import { agentVisual, visualIcon } from './tooling.js';
 import { renderMarkdown } from './markdown.js';
@@ -60,6 +60,16 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
   const current = () => !disposed && isCurrent();
   const clock = () => now() + offset;
   const cache = new Map();
+  const captureResults = new Map();
+  const questionDrafts = new Map();
+  const scrollBehavior = () => {
+    if (typeof document !== 'undefined') {
+      const root = document.documentElement;
+      if (root?.getAttribute?.('data-motion') === 'reduced' || root?.getAttribute?.('data-input') === 'keyboard') return 'auto';
+    }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return 'auto';
+    return 'smooth';
+  };
   let decisionControls = null;
   const announce = h('p', { class: 'ds-sr-only', role: 'status', 'aria-live': 'polite' });
   const liveStripHost = h('div', { class: 'work-board-live-host', hidden: true });
@@ -76,7 +86,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     filterToggle.setAttribute('aria-expanded', String(filtersOpen));
   }, { class: 'small work-board-filters-toggle', 'aria-expanded': 'false', 'aria-controls': 'attention-filters' });
   const count = h('p', { class: 'field-hint' });
-  const coverage = h('p', { class: 'field-hint work-board-coverage' });
+  const coverage = h('div', { class: 'field-hint work-board-coverage' });
   const search = h('input', { type: 'search', placeholder: 'Search requests…', 'aria-label': 'Search attention requests', value: state.query, oninput: event => { state.query = event.target.value; renderList(); } });
   const tabs = [['pending', 'Pending'], ['history', 'History']].map(([value, label]) => button(label, () => { state.status = value; renderList(); }, { class: 'small', 'aria-pressed': String(state.status === value), 'data-status': value }));
   const kind = workSelect('Request type', value => { state.kind = value; renderList(); });
@@ -103,8 +113,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const body = h('div', { class: 'ds-stack' },
       voice.element,
       h('div', { class: 'ds-quick-chips', role: 'group', 'aria-label': 'Quick steering suggestions' }, ...chips),
-      h('label', { class: 'ds-option' }, rememberBox, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Records this guidance in workspace memory for future sessions.'))),
-      h('p', { class: 'field-hint' }, 'Delivers on the agent’s next check-in. Uses your browser’s speech recognition — Edith never stores audio.'),
+      h('label', { class: 'ds-option' }, rememberBox, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Request a memory save for future sessions.'))),
+      h('p', { class: 'field-hint' }, 'Queued for the next check-in. Voice uses browser speech recognition.'),
       statusBox);
     let busy = false;
     async function submit() {
@@ -123,12 +133,20 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       try {
         const rememberRule = Boolean(rememberBox.checked);
         await api.steerExecutionRuntime(runtime.id, { note: noteText, ...(rememberRule ? { rememberRule: true } : {}) });
+        let captureNote = '';
         if (rememberRule && typeof api.capture === 'function') {
-          api.capture({ title: `${label} steering rule`, text: `Operator steering rule: ${noteText}` }).catch(() => null);
+          try {
+            await api.capture({ title: `${label} steering rule`, text: `Operator steering rule: ${noteText}` });
+            captureNote = ' Memory saved.';
+          } catch {
+            captureNote = ' Memory save failed.';
+          }
+        } else if (rememberRule) {
+          captureNote = ' Memory save unconfirmed.';
         }
         if (current()) {
           announce.textContent = `Steering note queued for ${label}.`;
-          statusBox.replaceChildren(workNotice(`Queued for ${label}. Delivers on its next check-in.`));
+          statusBox.replaceChildren(workNotice(`Queued for ${label}’s next check-in.${captureNote}`));
           noteInput.value = '';
           rememberBox.checked = false;
           setTimeout(() => { sheet.close(); }, 650);
@@ -215,16 +233,29 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const filtered = filterAttention(rows, state), hasFilters = Boolean(state.query || state.kind || state.project || state.agent);
     count.textContent = data ? `${filtered.length} ${filtered.length === 1 ? 'request' : 'requests'}${hasFilters ? filtered.length === 1 ? ' matches your filters' : ' match your filters' : ''}` : '';
     const paired = data?.coverage?.paired;
-    coverage.textContent = data ? `${Number.isFinite(paired) ? `${paired} paired ${paired === 1 ? 'session' : 'sessions'}. ` : ''}Pair a supported local session below to answer prompts here. Unpaired agents still ask in their own window.${data.moreReported || data.moreRequests ? ' Showing a limited set of received requests. Open Jobs or the native sessions for additional work.' : ''}` : '';
+    if (data) {
+      const parts = [];
+      if (Number.isFinite(paired)) parts.push(`${paired} paired ${paired === 1 ? 'session' : 'sessions'}`);
+      if (data.moreReported || data.moreRequests) parts.push('Partial history · Check Jobs or native sessions for more');
+      coverage.replaceChildren(
+        parts.length ? h('span', {}, `${parts.join(' · ')}. `) : null,
+        h('details', { class: 'ds-disclosure-inline' },
+          h('summary', {}, 'Where to reply'),
+          h('p', { class: 'field-hint' }, 'Pair a supported session to reply here. Other prompts stay in the agent’s window.'))
+      );
+    } else {
+      coverage.replaceChildren();
+    }
     listMessage.replaceChildren();
-    if (listError) listMessage.append(workNotice(data ? `Could not refresh. Showing the last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
+    if (listError) listMessage.append(workNotice(data ? `Could not refresh · Last received requests. ${listError}` : listError, { tone: 'danger', action: button('Try again', () => load(), { class: 'small' }) }));
     if (!data && !listError) listMessage.append(pixelLoader({ variant: 'drive', label: 'Loading attention requests…' }));
-    if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try another filter or clear the current selection.' : state.status === 'history' ? 'Decided, cancelled and ended requests remain here with their history.' : 'Prompts from paired sessions appear here. Other sessions may still be waiting in their own window.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
-    keyedWorkRows(list, filtered, requestCard, cache);
+    if (data && !filtered.length) listMessage.append(workEmpty(hasFilters ? 'No matching requests' : state.status === 'history' ? 'No past requests received' : 'No pending requests received', hasFilters ? 'Try a different filter.' : state.status === 'history' ? 'Review earlier decisions and ended requests here.' : 'Check unpaired agents in their own windows.', hasFilters ? button('Clear filters', resetFilters, { class: 'small' }) : null));
+    keyedWorkRows(list, filtered, requestCard, cache, item => String(item.id === selectedId));
     refreshWorkTimes(list, clock());
   }
   function requestCard(item) {
     const open = () => openRequest(item.id);
+    const provenanceLabel = item.source === 'native' ? 'Native request' : item.source === 'reported' ? 'Agent-reported' : 'Unverified';
     return h('article', {
       class: 'ds-focus-row work-board-item ds-row-hover',
       role: 'listitem',
@@ -236,12 +267,12 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       },
     },
       h('div', { class: 'ds-focus-content' },
-        h('div', { class: 'ds-focus-meta' }, statusPill(attentionKinds[item.kind] || 'Needs attention', { tone: item.kind === 'permission' ? 'warning' : item.kind === 'question' ? 'accent' : 'neutral', live: item.status === 'pending' && item.source === 'native', dot: true }), item.project && h('span', {}, item.project)),
+        h('div', { class: 'ds-focus-meta' }, statusPill(attentionKinds[item.kind] || 'Needs attention', { tone: item.kind === 'permission' ? 'warning' : item.kind === 'question' ? 'accent' : 'neutral', live: false, dot: true }), item.project && h('span', {}, item.project)),
         h('h3', { class: 'ds-focus-title' }, item.title || 'Request details unavailable'),
         item.summary && (item.kind === 'question'
           ? markdownBlock(item.summary, 'ds-focus-description work-board-markdown work-board-markdown--compact')
           : h('p', { class: 'ds-focus-description' }, item.summary)),
-        h('div', { class: 'ds-focus-meta' }, workIdentity(item, { presence: item.status === 'pending' ? 'working' : '', liveLabel: item.status === 'pending' && item.source === 'native' ? 'Live' : '' }), h('span', {}, item.source === 'native' ? 'Native request' : 'Agent-reported')),
+        h('div', { class: 'ds-focus-meta' }, workIdentity(item, { presence: '', liveLabel: '' }), h('span', {}, provenanceLabel)),
         h('div', { class: 'ds-focus-meta' }, item.status !== 'pending' && h('span', {}, attentionStatus(item)), h('time', { datetime: item.createdAt, title: workTime(item.createdAt), 'data-work-relative': item.createdAt, 'data-work-prefix': item.status === 'pending' ? 'Waiting' : 'Received' }, item.status === 'pending' ? `Waiting ${workAgo(item.createdAt, clock()).replace(/ ago$/, '')}` : `Received ${workAgo(item.createdAt, clock())}`), item.source === 'native' && item.lastConfirmedAt && h('time', { datetime: item.lastConfirmedAt, title: workTime(item.lastConfirmedAt), 'data-work-relative': item.lastConfirmedAt, 'data-work-prefix': 'Confirmed' }, `Confirmed ${workAgo(item.lastConfirmedAt, clock())}`), item.kind === 'permission' && h('span', { title: item.expiresAt ? workTime(item.expiresAt) : undefined, 'data-work-deadline': item.expiresAt || '' }, workDeadline(item.expiresAt, clock()))),
         h('div', { class: 'work-board-actions' }, button(item.kind === 'permission' ? 'Review request' : 'View details', open, { class: 'small', 'data-work-focus': `request-${item.id}` }), item.taskId && jobLink(item.taskId))));
   }
@@ -265,7 +296,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       const rememberInput = canRespond && h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory', 'data-work-focus': `remember-request-${scopeFocus}` });
       const steerBox = canRespond && h('div', { class: 'work-board-steer' },
         h('label', { class: 'ds-field' }, h('span', {}, isInteractiveQuestion ? 'Custom answer (optional)' : 'Optional steering note'), steerVoice.element),
-        h('label', { class: 'ds-option' }, rememberInput, h('span', {}, h('strong', {}, 'Save steering note to memory'), h('small', {}, 'Records this instruction in workspace memory when your decision is saved.'))));
+        h('label', { class: 'ds-option' }, rememberInput, h('span', {}, h('strong', {}, 'Save steering note to memory'), h('small', {}, 'Request a memory save after this decision.'))));
       const element = h('div', { class: 'ds-action-bar work-board-decision' }, steerBox, note, buttons);
       const optionButtons = [];
       let deny = null, approve = null;
@@ -306,7 +337,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     if (decisionBusy) {
       if (note && note.dataset?.busy !== 'true') {
         if (note.dataset) note.dataset.busy = 'true';
-        note.replaceChildren(shimmerText('Sending your decision for this exact operation.', { active: true }));
+        note.replaceChildren(pixelLoader({ variant: 'dots', size: 'sm', label: 'Sending decision for this operation…' }));
       }
     } else {
       if (note?.dataset) delete note.dataset.busy;
@@ -331,7 +362,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     decisionBusy = pendingDecision?.state === 'sending'; uncertain = pendingDecision?.state === 'uncertain';
     const item = pendingDecision?.state === 'confirmed' && detailData.request.status === 'pending' ? { ...detailData.request, status: pendingDecision.status || 'decision_queued', decision: pendingDecision.choice, canDecide: false } : detailData.request;
     const availability = attentionAvailability(item, { now: clock(), stale: detailStale || uncertain });
-    const signature = JSON.stringify({ item: detailData, pendingDecision, linkedJob, availability, detailError, detailBusy, decisionBusy, uncertain });
+    const signature = JSON.stringify({ item: detailData, pendingDecision, capture: captureResults.get(selectedId) || null, linkedJob, availability, detailError, detailBusy, decisionBusy, uncertain });
     if (signature === renderedDetail) return;
     renderedDetail = signature;
     const stateLine = decisionBusy ? 'Sending decision…' : uncertain ? 'Decision delivery not confirmed' : attentionStatus(item);
@@ -367,11 +398,33 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     activeQuestionVoice?.dispose?.();
     activeQuestionVoice = null;
     if (canSteerQuestion) {
+      const draftKey = `${item.id}:${item.operationDigest || ''}`;
+      const savedDraft = questionDrafts.get(draftKey) || { note: '', remember: false };
       const qSteerStatus = h('div', {});
-      questionSteerInput = h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: 'Reply or speak a note…', 'aria-label': 'Steering note for this agent session' });
+      questionSteerInput = h('input', {
+        type: 'text',
+        maxlength: 1000,
+        autocomplete: 'off',
+        placeholder: 'Reply or speak a note…',
+        'aria-label': 'Steering note for this agent session',
+        value: savedDraft.note,
+        oninput: event => {
+          const prev = questionDrafts.get(draftKey) || { note: '', remember: false };
+          questionDrafts.set(draftKey, { ...prev, note: event.target.value });
+        },
+      });
+      questionSteerInput.value = savedDraft.note;
       const qVoice = voiceSteerControl({ input: questionSteerInput, label: 'Speak reply or steering note' });
       activeQuestionVoice = qVoice;
-      const qRemember = h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory' });
+      const qRemember = h('input', {
+        type: 'checkbox',
+        'aria-label': 'Save steering note to memory',
+        onchange: event => {
+          const prev = questionDrafts.get(draftKey) || { note: '', remember: false };
+          questionDrafts.set(draftKey, { ...prev, remember: Boolean(event.target.checked) });
+        },
+      });
+      qRemember.checked = Boolean(savedDraft.remember);
       const qSubmit = h('button', { type: 'submit', class: 'primary small' }, 'Queue steering note');
       const qForm = h('form', {
         class: 'ds-action-bar work-board-decision',
@@ -389,12 +442,21 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
               ...(item.project ? { project: item.project } : {}),
               ...(rememberRule ? { rememberRule: true } : {}),
             });
+            let captureNote = '';
             if (rememberRule && typeof api.capture === 'function') {
-              api.capture({ title: item.project ? `${item.project} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${noteText}` }).catch(() => null);
+              try {
+                await api.capture({ title: item.project ? `${item.project} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${noteText}` });
+                captureNote = ' Memory saved.';
+              } catch {
+                captureNote = ' Memory save failed.';
+              }
+            } else if (rememberRule) {
+              captureNote = ' Memory save unconfirmed.';
             }
             if (current()) {
               questionSteerInput.value = ''; qRemember.checked = false;
-              qSteerStatus.replaceChildren(workNotice('Steering note queued for this agent’s next hook or tool turn. Interactive terminal prompts still need an answer in the terminal.'));
+              questionDrafts.delete(draftKey);
+              qSteerStatus.replaceChildren(workNotice(`Queued for the next hook or tool turn. Answer terminal prompts in the terminal.${captureNote}`));
             }
           } catch (err) {
             if (current()) { fail(err); qSteerStatus.replaceChildren(workNotice(err.message || 'Could not queue the steering note.', { tone: 'danger' })); }
@@ -405,8 +467,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       },
       h('div', { class: 'work-board-steer' },
         h('label', { class: 'ds-field' }, h('span', {}, 'Queue steering note for this session'), qVoice.element),
-        h('label', { class: 'ds-option' }, qRemember, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Records this guidance in workspace memory for future sessions.')))),
-      h('p', { class: 'field-hint' }, 'Delivers guidance on the agent’s next check-in. Voice uses browser speech recognition — no audio stored.'),
+        h('label', { class: 'ds-option' }, qRemember, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Request a memory save for future sessions.')))),
+      h('p', { class: 'field-hint' }, 'Queue guidance for the next check-in. Voice uses browser speech recognition.'),
       h('div', { class: 'ds-action-bar-actions' }, qSubmit),
       qSteerStatus);
       questionSteerSection = qForm;
@@ -423,7 +485,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     const primaryScopeSection = isQuestionItem
       ? workSection(
           'What the agent asked',
-          questionText ? markdownBlock(questionText, 'work-board-question-body work-board-markdown') : h('p', { class: 'field-hint' }, 'No question text was supplied. Open the native session to reply.'),
+          questionText ? markdownBlock(questionText, 'work-board-question-body work-board-markdown') : h('p', { class: 'field-hint' }, 'Question unavailable. Reply in the native session.'),
           optionChips,
           questionMeta.length ? evidenceList(questionMeta, { label: 'Question context' }) : null,
         )
@@ -431,29 +493,43 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         ? workSection('Exact operation', evidenceList(opFields, { label: 'Operation scope' }), operation.command && codeScope('Command', operation.command), argumentText && codeScope('Arguments', argumentText), !operation.tool && !operation.command && !argumentText ? h('p', { class: 'field-hint' }, 'No operation details were supplied. Use the native session.') : null)
         : null;
     const cleanedQuestionReason = isQuestionItem && item.reason ? stripLegacyReasonMeta(item.reason) : '';
+    const captureState = captureResults.get(item.id);
+    const steeringMetaNote = item.rememberRule
+      ? (captureState === 'confirmed'
+        ? 'Saved with decision · Recorded in workspace memory.'
+        : captureState === 'failed'
+          ? 'Saved with decision · Memory save failed.'
+          : 'Saved with decision · Memory save unconfirmed.')
+      : 'Saved with decision for the paired adapter.';
+    const contextProvenance = item.source === 'native'
+      ? 'Native adapter context'
+      : item.source === 'reported'
+        ? 'Agent-reported context · Read-only'
+        : 'Unverified context · Read-only';
+    const sessionSourceNote = item.source === 'native' ? 'Native request' : item.source === 'reported' ? 'Agent-reported' : 'Unverified';
     const content = [
-      h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, status), h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item, { presence: item.status === 'pending' ? 'working' : '', liveLabel: item.status === 'pending' && item.source === 'native' ? 'Live' : '' })),
+      h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, status), h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item, { presence: '', liveLabel: '' })),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
       item.scopeRedacted ? workNotice('Review this request in the native agent.', { tone: 'warning' }) : null,
       primaryScopeSection,
       questionSteerSection || actions,
-      item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, item.rememberRule ? 'Saved with this decision and recorded for workspace memory.' : 'Saved with this decision for the paired adapter.')) : null,
+      item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, steeringMetaNote)) : (captureState === 'failed' ? workNotice('Decision saved, but memory save failed.', { tone: 'warning' }) : null),
       (isQuestionItem ? cleanedQuestionReason : item.reason) ? workSection(
         isQuestionItem ? 'Recent context' : 'Why it stopped',
         isQuestionItem ? markdownBlock(cleanedQuestionReason, 'work-board-markdown work-board-reason-body') : h('p', {}, item.reason),
-        h('p', { class: 'field-hint' }, item.source === 'native' ? 'Context supplied by the native adapter.' : 'Observed from the active agent session.'),
+        h('p', { class: 'field-hint' }, contextProvenance),
       ) : null,
-      item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'Open the linked job for its saved context and contributors.'), jobLink(item.taskId)) : null,
+      item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'View saved context and contributors.'), jobLink(item.taskId)) : null,
       workSection('Native session', item.handoff?.instructions ? h('p', {}, item.handoff.instructions) : null, h('div', { tabindex: '-1', 'data-native-session': '' }, evidenceList([
-        { label: 'Agent', value: productName(item), note: item.source === 'native' ? 'Native request' : 'Agent-reported' },
+        { label: 'Agent', value: productName(item), note: sessionSourceNote },
         { label: 'Machine', value: item.host || 'Not supplied' }, { label: 'Runtime profile', value: item.profile || 'Not supplied' },
         { label: 'Session', value: item.sessionId || 'Not supplied' }, { label: 'Connection', value: detailData.runtime?.status || 'Not confirmed', note: detailData.runtime?.lastSeenAt ? `Last contact ${workTime(detailData.runtime.lastSeenAt)}` : undefined },
         { label: 'Native deadline', value: item.expiresAt ? workTime(item.expiresAt) : 'Deadline not supplied' },
         ...(item.responseWindowEndsAt ? [{ label: 'Edith response window', value: workTime(item.responseWindowEndsAt) }] : []),
-      ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Open this session on the named machine for controls Edith cannot provide.')),
-      workSection('History', timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
+      ], { label: 'Where the agent is waiting' })), h('p', { class: 'field-hint' }, 'Use the named machine for native controls.')),
+      h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': 'request-history' }, h('summary', {}, `History (${timeline.childElementCount})`), timeline.childElementCount ? timeline : h('p', { class: 'field-hint' }, 'No history received.')),
       h('details', { class: 'ds-disclosure-inline', 'data-work-disclosure': 'request-identity' }, h('summary', {}, 'Request identity'), evidenceList([{ label: 'Request', value: item.id }, { label: 'Native request', value: item.nativeRequestId || 'Not supplied' }, { label: 'Runtime', value: item.runtimeId || 'Not supplied' }, { label: 'Operation digest', value: item.operationDigest || 'Not supplied' }], { label: 'Exact request binding' })),
-      h('p', { class: 'field-hint' }, 'A delivered decision does not establish that the operation ran or the job completed.')].filter(Boolean);
+      h('p', { class: 'field-hint' }, 'Delivery alone confirms neither execution nor job completion.')].filter(Boolean);
     preserveWorkFocus(detail, () => {
       if (![...detail.children].includes(actions)) { detail.replaceChildren(...content); return; }
       // Contact/timeline polls must not detach a button between pointerdown and
@@ -468,7 +544,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       const voiceCtrl = activeQuestionVoice || decisionControls?.steerVoice || null;
       if (voiceCtrl) {
         voiceCtrl.pulseAttention?.();
-        voiceCtrl.button?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+        voiceCtrl.button?.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
       }
     }
   }
@@ -544,8 +620,17 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       const result = await api.decideAttention(id, decisionBody);
       if (!result?.request || result.request.id !== id || result.request.operationDigest !== digest || result.request.status === 'pending' || attentionStatus(result.request) === 'Status unconfirmed') throw new Error('The decision result was not confirmed.');
       if (decisionStates.get(id) === pendingDecision) { pendingDecision.state = 'confirmed'; pendingDecision.status = result.request.status; }
-      if (rememberRule && typeof api.capture === 'function') {
-        api.capture({ title: projectHint ? `${projectHint} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${rawSteer}` }).catch(() => null);
+      if (rememberRule) {
+        if (typeof api.capture === 'function') {
+          try {
+            await api.capture({ title: projectHint ? `${projectHint} steering rule` : 'Agent steering rule', text: `Operator steering rule: ${rawSteer}` });
+            captureResults.set(id, 'confirmed');
+          } catch {
+            captureResults.set(id, 'failed');
+          }
+        } else {
+          captureResults.set(id, 'unconfirmed');
+        }
       }
       if (!current() || id !== selectedId || version !== detailVersion) return;
       detailData = result; announce.textContent = attentionStatus(result.request);
@@ -553,7 +638,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     } catch (error) {
       if (decisionStates.get(id) === pendingDecision) pendingDecision.state = 'uncertain';
       if (!current() || id !== selectedId || version !== detailVersion) return;
-      fail(error); uncertain = true; detailError = 'Decision delivery was not confirmed. Check status before trying another decision.';
+      fail(error); uncertain = true; detailError = 'Decision delivery not confirmed. Check status before trying another decision.';
     } finally { if (current() && id === selectedId && version === detailVersion) { decisionBusy = false; renderDetail(); renderList(); } }
   }
   function openRequest(id, { notify = true, voice = false } = {}) {
@@ -563,14 +648,14 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       if (voice) {
         const voiceCtrl = activeQuestionVoice || decisionControls?.steerVoice || null;
         voiceCtrl?.pulseAttention?.();
-        voiceCtrl?.button?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+        voiceCtrl?.button?.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
         pendingVoicePulse = false;
       }
       return;
     }
     selectedId = id; detailVersion++; detailBusy = false; decisionBusy = decisionStates.get(id)?.state === 'sending'; detailData = null; linkedJob = null; detailError = ''; uncertain = decisionStates.get(id)?.state === 'uncertain'; detailStale = true; selectedDigest = null; renderedDetail = '';
     renderDetail(); if (notify) onSelectRequest(id);
-    if (typeof window !== 'undefined' && window.innerWidth <= 1000) detail.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    if (typeof window !== 'undefined' && window.innerWidth <= 1000) detail.scrollIntoView?.({ block: 'start', behavior: scrollBehavior() });
     loadDetail({ force: true }).then(() => { if (current() && selectedId === id) detail.querySelector('[data-work-heading]')?.focus({ preventScroll: true }); });
   }
   function closeDetail({ notify = true } = {}) {

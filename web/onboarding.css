@@ -24,7 +24,6 @@
 .setup-prompt h3 { margin: 0; }
 .setup-guide .connection-guide > summary { width: fit-content; }
 .setup-check > button { flex-shrink: 0; }
-.setup-check > button > .icon { margin-right: var(--ds-space-2); }
 .setup-check > p { flex: 1 1 260px; max-width: 65ch; margin: 0; }
 .setup-options { gap: var(--ds-space-2); }
 .setup-secondary { min-width: 0; }
@@ -79,7 +78,6 @@
 .signup-auth .auth-links { margin: 0; padding: 0; border: 0; font-size: var(--ds-text-xs); }
 .signup-auth .auth-links a { min-height: 32px; display: inline-flex; align-items: center; }
 .signup-auth .signup-workspace-name > summary { color: var(--ds-muted); font-size: var(--ds-text-sm); }
-.signup-auth button[type='submit'] > .icon { margin-right: var(--ds-space-2); }
 
 /* "Connect an agent" dialog (connection-setup-view.js): client tabs in a
    .ds-window, numbered .ds-steps, and the access key as a settings card. */
@@ -90,17 +88,15 @@
 .connection-setup .ds-window-panel > .ds-steps { min-width: 0; }
 .connection-setup .ds-steps .ds-command { margin-top: var(--ds-space-1); }
 .connection-setup .ds-steps .connection-setup-endpoint { gap: var(--ds-space-3); margin-top: var(--ds-space-1); }
-.connection-setup .ds-steps .connection-setup-disclosure > summary, .setup-secondary > summary { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; color: var(--ds-muted); border-radius: var(--ds-radius-control); font-size: var(--ds-text-sm); cursor: pointer; transition: color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
+.connection-setup .ds-steps .connection-setup-disclosure > summary, .setup-secondary > summary { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 32px; padding: 4px 8px; color: var(--ds-muted); border-radius: var(--ds-radius-control); font-size: var(--ds-text-sm); cursor: pointer; transition: color var(--ds-duration-fast) var(--ds-ease-out-strong), background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
 @media (hover: hover) { .connection-setup .ds-steps .connection-setup-disclosure > summary:hover, .setup-secondary > summary:hover { color: var(--ds-ink); background: var(--ds-hover-bg); } }
 .connection-setup .ds-steps .connection-setup-disclosure > pre { margin-top: var(--ds-space-3); }
-.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; min-height: 32px; padding: 4px 8px; margin-left: -8px; border-radius: var(--ds-radius-control); cursor: pointer; transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
+.connection-setup .connection-key > summary { display: inline-flex; align-items: center; gap: var(--ds-space-2); width: fit-content; min-height: 32px; padding: 4px 8px; border-radius: var(--ds-radius-control); cursor: pointer; transition: background-color var(--ds-duration-fast) var(--ds-ease-out-strong); }
 @media (hover: hover) { .connection-setup .connection-key > summary:hover { background: var(--ds-hover-bg); } }
 .connection-setup .connection-key > summary > .icon { color: var(--ds-accent); }
 .connection-setup .connection-create-form { display: block; margin: 0; }
 .connection-setup .connection-create-form .ds-settings-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.connection-setup .connection-create-form button > .icon { margin-right: var(--ds-space-2); }
 .connection-setup-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-space-3); padding-top: var(--ds-space-4); border-top: 1px solid var(--ds-line-soft); }
-.connection-setup-foot > button > .icon { margin-right: var(--ds-space-2); }
 @media (max-width: 600px) {
   .connection-setup .connection-create-form .ds-settings-row { grid-template-columns: minmax(0, 1fr); }
   .connection-setup-foot > button { width: 100%; justify-content: center; }

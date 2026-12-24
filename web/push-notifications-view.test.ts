@@ -259,8 +259,44 @@ describe("PWA & Web Push environment detection and UI", () => {
     await installBtn!.fire("click");
     await tick();
     expect(prompted).toBe(1);
-    expect(root.textContent).toContain("installed on your Home Screen");
+    expect(root.textContent).toContain("Installation requested.");
+    expect(root.textContent).not.toContain("installed on your Home Screen");
     expect(findButton(root, "Install app")).toBeUndefined();
+    view.dispose();
+  });
+
+  test("distinguishes confirmed installation and avoids claiming active status for unrelated device subscriptions", async () => {
+    let installed = false;
+    let notifyInstall: (() => void) | null = null;
+    const view = pushNotificationsView({
+      api: {
+        attentionPush: async () => ({
+          supported: true,
+          publicKey: "BKey",
+          subscriptions: [{ id: "eps_other", deviceLabel: "Other laptop", createdAt: "2026-12-18T00:00:00Z", lastUsedAt: null }],
+        }),
+      },
+      browser: {
+        env: () => ({ state: "capable", isIos: false, isAndroid: false, standalone: false, permission: "granted", reason: "" }),
+        deviceLabel: () => "Mac browser",
+        currentEndpoint: async () => "https://push.example/local-unmatched",
+      },
+      install: {
+        canInstall: () => false,
+        isInstalled: () => installed,
+        onChange: (fn: () => void) => { notifyInstall = fn; return () => {}; },
+      },
+      defaultOpen: true,
+    });
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(root.textContent).toContain("This device · Unverified");
+    expect(root.textContent).not.toContain("Active on this device");
+
+    installed = true;
+    notifyInstall?.();
+    await tick();
+    expect(root.textContent).toContain("Edith app installed on your Home Screen.");
     view.dispose();
   });
 

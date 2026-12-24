@@ -82,7 +82,7 @@ test('guided setup handles native files and keeps provider-managed workflows exp
   expect(grok.textContent).not.toContain('SKILL.md');
   expect(grok.textContent).not.toContain('npx');
   expect(grok.textContent).toContain('cannot enable hooks in a cloud agent');
-  expect(grok.textContent).toContain('read only');
+  expect(grok.textContent).toContain('Read-only');
   expect(memorySetupGuide({ harness: 'codex' }, options).textContent).toContain('setup codex');
   expect(memorySetupGuide({ harness: 'codex' }, options).textContent).toContain('Review and trust');
   expect(memorySetupGuide({ harness: 'codex' }, options).textContent).toContain('Existing agent-managed sign-in is preserved');

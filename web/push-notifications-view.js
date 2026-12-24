@@ -1,5 +1,5 @@
 import { h } from "./profile.js";
-import { banner, evidenceList, loadingState } from "./design-system.js";
+import { banner, evidenceList, pixelLoader } from "./design-system.js";
 import { icon } from "./icons.js";
 import { workTime } from "./work-board-model.js";
 
@@ -77,7 +77,7 @@ export function detectPushEnvironment(rawEnv) {
       isIos,
       isAndroid,
       standalone,
-      reason: "Web Push notifications require HTTPS (or localhost during development).",
+      reason: "Web Push requires HTTPS or localhost.",
     };
   }
   if (isIos && !standalone && !hasPushManager) {
@@ -87,7 +87,7 @@ export function detectPushEnvironment(rawEnv) {
       isAndroid,
       standalone,
       reason:
-        "On iPhone or iPad, tap Share in Safari and choose Add to Home Screen first. iOS enables lock-screen Web Push alerts inside Home Screen apps.",
+        "In Safari, tap Share → Add to Home Screen. Open Edith from its icon to enable alerts.",
     };
   }
   if (!hasServiceWorker || !hasPushManager || !hasNotification) {
@@ -97,7 +97,7 @@ export function detectPushEnvironment(rawEnv) {
       isAndroid,
       standalone,
       reason:
-        "This browser does not expose Web Push notifications. Open Edith in Safari 16.4+, Chrome, Edge, or Firefox, or add it to your phone’s Home Screen.",
+        "Web Push unavailable. Try a supported browser.",
     };
   }
   if (permission === "denied") {
@@ -107,8 +107,8 @@ export function detectPushEnvironment(rawEnv) {
       isAndroid,
       standalone,
       reason: isIos
-        ? "Notifications are blocked for Edith. Open iPhone Settings → Notifications → Edith, turn on Allow Notifications, then reopen Edith."
-        : "Notifications are blocked for this site in your browser settings. Allow notifications in site settings, then refresh.",
+        ? "Open iPhone Settings → Notifications → Edith. Allow notifications, then reopen Edith."
+        : "Allow notifications in browser settings, then refresh.",
     };
   }
   return { state: "capable", isIos, isAndroid, standalone, permission, reason: "" };
@@ -211,6 +211,8 @@ export function pushNotificationsView({
     publicKey = "",
     subscriptions = [],
     localEndpoint = null,
+    localSubscriptionId = null,
+    localDeviceVerified = false,
     promptDismissed = Boolean(initialPromptDismissed),
     promptError = "";
 
@@ -239,7 +241,9 @@ export function pushNotificationsView({
       h(
         "p",
         {},
-        "Get a lock-screen alert when a paired agent pauses. Android and desktop notifications include inline Approve once / Deny actions; iPhone and iPad Home Screen alerts open straight into the one-thumb quick action & voice steer bar.",
+        initialEnv.isIos
+          ? "Get alerts for paired agent requests. iPhone and iPad Home Screen alerts open directly into quick actions and voice steer."
+          : "Get alerts for paired agent requests. Supported desktop and Android notifications include inline Approve once and Deny actions.",
       ),
       feedback,
       controls,
@@ -249,16 +253,23 @@ export function pushNotificationsView({
   );
 
   const stopInstallListener = install?.onChange?.(() => {
-    if (live()) renderControls();
+    if (live()) {
+      if (install?.isInstalled?.()) {
+        feedback.replaceChildren(notice("Edith app installed on your Home Screen."));
+      }
+      renderControls();
+    }
   });
 
   function syncSummary() {
     const count = subscriptions.length;
-    summaryText.textContent = localEndpoint
+    summaryText.textContent = localDeviceVerified
       ? "Mobile & browser push alerts · Active on this device"
-      : count > 0
-        ? `Mobile & browser push alerts · ${count} ${count === 1 ? "device" : "devices"}`
-        : "Mobile & browser push alerts";
+      : localEndpoint && count > 0
+        ? `Mobile & browser push alerts · This device · Unverified (${count} ${count === 1 ? "device" : "devices"})`
+        : count > 0
+          ? `Mobile & browser push alerts · ${count} ${count === 1 ? "device" : "devices"}`
+          : "Mobile & browser push alerts";
   }
 
   function dismissPrompt() {
@@ -270,7 +281,7 @@ export function pushNotificationsView({
   function renderPrompt() {
     promptHost.replaceChildren();
     const env = browser.env();
-    if (!canSubscribe || promptDismissed || localEndpoint) {
+    if (!canSubscribe || promptDismissed || localDeviceVerified) {
       promptHost.hidden = true;
       promptHost.setAttribute("hidden", "");
       return;
@@ -283,7 +294,7 @@ export function pushNotificationsView({
           glyph: icon("bell", { size: 18 }),
           title: "Add Edith to your Home Screen for push alerts",
           description:
-            "Tap Share in Safari → Add to Home Screen, then open Edith from the icon to enable lock-screen alerts.",
+            "In Safari, tap Share → Add to Home Screen. Open Edith from its icon to enable alerts.",
           onDismiss: dismissPrompt,
         }),
       );
@@ -317,7 +328,7 @@ export function pushNotificationsView({
           title: promptError ? "Could not enable push alerts" : "Turn on lock-screen alerts on this device",
           description:
             promptError ||
-            "Get notified the moment an agent asks a question or pauses for permission.",
+            "Get alerts for questions and permission requests.",
           action: enableBtn,
           tone: promptError ? "danger" : "neutral",
           onDismiss: dismissPrompt,
@@ -345,7 +356,7 @@ export function pushNotificationsView({
       controls.append(
         notice(env.reason, env.state === "permission_denied" ? "warning" : "neutral"),
       );
-    } else if (localEndpoint) {
+    } else if (localDeviceVerified) {
       const testBtn = button(
         busy ? "Working…" : "Send test alert",
         () => sendTest(),
@@ -381,7 +392,7 @@ export function pushNotificationsView({
         h(
           "p",
           { class: "field-hint" },
-          "Tip: In Chrome on Android, tap ⋮ → Install app for a Home Screen icon.",
+          "Android Chrome · Menu → Install app.",
         ),
       );
     }
@@ -403,7 +414,7 @@ export function pushNotificationsView({
       if (!live()) return;
       if (choice?.outcome === "accepted") {
         feedback.replaceChildren(
-          notice("Edith app installed on your Home Screen."),
+          notice("Installation requested."),
         );
       }
     } finally {
@@ -416,7 +427,7 @@ export function pushNotificationsView({
 
   function renderInventory() {
     if (!loaded && loading) {
-      inventory.replaceChildren(loadingState({ label: "Loading push alert devices…", compact: true }));
+      inventory.replaceChildren(pixelLoader({ variant: "dots", size: "sm", label: "Loading push alert devices…" }));
       return;
     }
     if (!loaded) return;
@@ -425,7 +436,7 @@ export function pushNotificationsView({
         h(
           "p",
           { class: "field-hint" },
-          "No devices subscribed for push alerts in this workspace yet.",
+          "No devices subscribed yet.",
         ),
       );
       return;
@@ -475,18 +486,22 @@ export function pushNotificationsView({
       subscriptions = Array.isArray(result?.subscriptions) ? result.subscriptions : [];
       const endpoint = await Promise.resolve(browser.currentEndpoint?.(publicKey)).catch(() => null);
       if (!live() || own !== request) return;
-      localEndpoint = subscriptions.length ? endpoint : null;
+      localEndpoint = endpoint || null;
+      const matchedById = Boolean(localSubscriptionId && subscriptions.some(sub => sub?.id === localSubscriptionId));
+      const matchedByEndpoint = Boolean(localEndpoint && subscriptions.some(sub => sub?.endpoint && sub.endpoint === localEndpoint));
+      localDeviceVerified = Boolean(localEndpoint && (matchedById || matchedByEndpoint));
+      if (!matchedById && !matchedByEndpoint) localSubscriptionId = null;
       loaded = true;
     } catch (error) {
       if (live() && own === request) {
         fail(error);
         if (!loaded) {
           inventory.replaceChildren(
-            notice("Push alert settings could not be loaded. Try refreshing.", "danger"),
+            notice("Couldn’t load push settings. Refresh to retry.", "danger"),
           );
         } else {
           feedback.replaceChildren(
-            notice("Could not refresh push devices. Showing the last confirmed list.", "danger"),
+            notice("Refresh failed · Last confirmed list.", "danger"),
           );
         }
       }
@@ -508,15 +523,17 @@ export function pushNotificationsView({
     try {
       const sub = await browser.subscribe(publicKey);
       if (!live()) return;
-      await api.subscribeAttentionPush({
+      const saved = await api.subscribeAttentionPush({
         ...sub,
         deviceLabel: browser.deviceLabel?.() || "Browser device",
       });
       if (!live()) return;
       localEndpoint = sub.endpoint;
+      localSubscriptionId = saved?.subscription?.id || null;
+      localDeviceVerified = Boolean(localSubscriptionId);
       promptError = "";
       feedback.replaceChildren(
-        notice("Push alerts enabled on this device for your paired agent requests."),
+        notice("Push alerts enabled on this device."),
       );
       await load();
     } catch (error) {
@@ -549,6 +566,8 @@ export function pushNotificationsView({
       }
       if (!live()) return;
       localEndpoint = null;
+      localSubscriptionId = null;
+      localDeviceVerified = false;
       feedback.replaceChildren(notice("Push alerts turned off on this device."));
       await load();
     } catch (error) {
@@ -577,12 +596,12 @@ export function pushNotificationsView({
       if (!live()) return;
       if (res?.sent > 0) {
         feedback.replaceChildren(
-          notice("Test push alert sent. Check your device notifications."),
+          notice("Test push alert sent. Check notifications."),
         );
       } else {
         feedback.replaceChildren(
           notice(
-            "The push subscription expired or could not be reached. Enable push alerts again on this device.",
+            "Subscription expired or unreachable. Enable alerts again.",
             "warning",
           ),
         );
@@ -612,6 +631,10 @@ export function pushNotificationsView({
     try {
       await api.unsubscribeAttentionPush({ id: sub.id });
       if (!live()) return;
+      if (sub.id && sub.id === localSubscriptionId) {
+        localSubscriptionId = null;
+        localDeviceVerified = false;
+      }
       feedback.replaceChildren(notice(`Removed ${sub.deviceLabel || "device"} from push alerts.`));
       await load();
     } catch (error) {

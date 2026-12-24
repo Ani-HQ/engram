@@ -346,4 +346,71 @@ describe('live fleet quick-steer strip and pending badge callback', () => {
     view.refreshQuietly(); await tick();
     expect(root.textContent).toContain('Could not refresh');
   });
+
+  test('separates native, agent-reported, and unverified evidence labels and keeps waiting rows static', async () => {
+    const reported = { ...request, id: 'ear_rep', source: 'reported', canDecide: false };
+    const unknown = { ...request, id: 'ear_unk', source: 'unknown', canDecide: false };
+    const view = executionAttentionView({
+      api: {
+        attention: async () => listResult([request, reported, unknown]),
+        attentionRequest: async (id: string) => payload([request, reported, unknown].find(r => r.id === id) as any),
+      },
+      requestId: request.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    expect(root.textContent).toContain('Native adapter context');
+    expect(root.textContent).not.toContain('Agent-reported context · Read-only');
+    // Waiting rows must not use pulsing live dots or working presence.
+    const pulsing = nodes(root).filter(el => (el.attrs.class || '').includes('ds-pulse-dot') || el.attrs['data-presence'] === 'working');
+    expect(pulsing).toHaveLength(0);
+
+    const repBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_rep')!;
+    await repBtn.fire('click'); await tick();
+    expect(root.textContent).toContain('Agent-reported context · Read-only');
+
+    const unkBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_unk')!;
+    await unkBtn.fire('click'); await tick();
+    expect(root.textContent).toContain('Unverified context · Read-only');
+  });
+
+  test('reports rejected memory capture separately when decision succeeds and preserves question drafts across refresh', async () => {
+    const question = { ...request, id: 'ear_q', kind: 'question', title: 'Which rollout mode?', operation: {} };
+    const view = executionAttentionView({
+      api: {
+        attention: async () => ({ ...listResult([request, question]), runtimes: [{ id: 'ert_1', product: 'claude-code', host: 'Example Lenovo', profile: 'Default', status: 'online', canReview: true }] }),
+        attentionRequest: async (id: string) => ({ ...payload(id === question.id ? question : request), runtime: { id: 'ert_1', status: 'online', canReview: true, lastSeenAt: request.updatedAt } }),
+        decideAttention: async (_id: string, body: any) => payload({ ...request, status: 'decision_queued', canDecide: false, decision: body.choice, steeringNote: body.steeringNote, rememberRule: body.rememberRule } as any),
+        steerExecutionRuntime: async () => ({ ok: true }),
+        capture: async () => { throw new Error('disk full'); },
+      },
+      requestId: request.id,
+      now: () => now,
+      pollMs: 0,
+    });
+    mounted.push(view);
+    const root = view.element as unknown as Element;
+    await tick();
+    const note = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    note.value = 'Always run bun test first';
+    note.fire('input');
+    const saveToggle = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'checkbox')! as Element & { checked?: boolean };
+    saveToggle.checked = true;
+    saveToggle.fire('change');
+    const approve = find(root, 'Approve once');
+    await approve.fire('click'); await tick();
+    expect(root.textContent).toContain('Memory save failed.');
+
+    const qBtn = nodes(root).find(n => n.tag === 'button' && n.attrs['data-work-focus'] === 'request-ear_q')!;
+    await qBtn.fire('click'); await tick();
+    const answer = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    answer.value = 'Canary 10% first';
+    answer.fire('input');
+    view.refreshQuietly(); await tick();
+    const answerAfter = nodes(root).find(n => n.tag === 'input' && n.attrs.type === 'text')!;
+    expect(answerAfter.value).toBe('Canary 10% first');
+  });
 });

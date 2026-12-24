@@ -1,5 +1,5 @@
 import { h } from './profile.js';
-import { evidenceList, loadingState } from './design-system.js';
+import { evidenceList, pixelLoader } from './design-system.js';
 import { statusLabel } from './status-label.js';
 import { relativeTime } from './activity-view.js';
 import { managedSetupCommand, memoryRuntimeProfile } from './memory-runtime-options.js';
@@ -59,16 +59,16 @@ export function memoryUsePresentation(connection = {}) {
 }
 
 export function memoryUsagePanel(connection = {}, { loading = false, error = false } = {}) {
-  if (loading) return loadingState({ label: 'Checking memory use…', compact: true });
+  if (loading) return pixelLoader({ variant: 'dots', size: 'sm', label: 'Checking memory use…' });
   const value = memoryUsePresentation(connection);
   const integration = integrationUsePresentation(connection);
   return h('section', { class: 'connection-memory-use ds-stack', 'aria-label': 'Memory use' },
     h('div', { class: 'ds-toolbar' }, h('h3', {}, 'Memory use'), statusLabel(error ? 'Unavailable' : value.label, { tone: error ? 'danger' : 'neutral' })),
     error ? h('p', { class: 'ds-hint' }, 'Memory use could not load. Refresh Connections to try again.') : value.measured ? evidenceList(value.rows, { label: 'Recorded memory use and estimated context size' })
-      : h('p', { class: 'ds-hint' }, 'No measurements yet. The next memory call starts tracking. A connection alone does not prove memory use.'),
-    !error && h('details', { class: 'connection-workflow-checks' }, h('summary', {}, 'Integration checks'), evidenceList(integration.rows, { label: 'Connection and workflow verification' })),
-    h('p', { class: 'ds-hint' }, 'Estimates cover returned content, not model bills. They exclude tool definitions, inputs and caching.'),
-    h('details', {}, h('summary', {}, 'Keep context small'), h('p', { class: 'ds-hint' }, 'Replies default to 4 KB. Reads carrying the same task ID share a cumulative budget and skip duplicates. Other calls have a per-response limit. Explicit detail reads can request up to 16 KB. Jev processing has its own permission and budget.')));
+      : h('p', { class: 'ds-hint' }, 'Tracking starts with a memory call. Access alone doesn’t confirm use.'),
+    !error && h('details', { class: 'connection-workflow-checks ds-disclosure-inline' }, h('summary', {}, 'Integration checks'), evidenceList(integration.rows, { label: 'Connection and workflow verification' })),
+    h('p', { class: 'ds-hint' }, 'Returned content only · Inputs, definitions and caching excluded. An estimate, not a bill.'),
+    h('details', { class: 'ds-disclosure-inline' }, h('summary', {}, 'Keep context small'), h('p', { class: 'ds-hint' }, 'Replies default to 4 KB. Reads carrying the same task ID share a cumulative budget and skip duplicates. Other calls have a per-response limit. Explicit detail reads can request up to 16 KB. Jev processing has its own permission and budget.')));
 }
 
 export function memorySetupGuide(connection = {}, { copyControl, endpoint, open = false, onCreateKey } = {}) {
@@ -99,6 +99,6 @@ export function memorySetupGuide(connection = {}, { copyControl, endpoint, open 
         h('p', { class: 'ds-hint' }, 'A local installer cannot enable hooks in a cloud agent. Persistent memory use depends on the provider’s supported workflow; MCP access alone does not enable it.'),
         h('p', { class: 'ds-hint' }, 'No documented automatic workflow installer is available for this client. Agent guidance remains model-chosen, and ordinary MCP reads have a per-response limit.')),
     connection.canWrite === false && h('p', { class: 'ds-notice', 'data-tone': 'warning' }, connection.kind === 'oauth'
-      ? 'This sign-in is read only, so the agent cannot save memories or report work. Delete this connection, then sign in again from the agent to allow saving.'
-      : 'This connection is read only. Saving memories and reporting work require write access.'));
+      ? 'Read-only · Saving and reporting require write access. Delete this connection, then sign in again to allow saving.'
+      : 'Read-only · Saving and reporting require write access.'));
 }

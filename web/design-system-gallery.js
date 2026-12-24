@@ -1,6 +1,6 @@
 import {
   resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard,
-  uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill,
+  uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill, busyButtonContent,
   glideMenu, pixelLoader, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence,
 } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
@@ -195,10 +195,14 @@ document.querySelector('#sample-form').addEventListener('submit', async event =>
   const save = document.querySelector('#sample-save'), feedback = document.querySelector('#form-feedback');
   if (save.disabled) return;
   save.disabled = true;
-  const spinner = document.createElement('span'); spinner.className = 'ds-spinner'; spinner.setAttribute('aria-hidden', 'true');
-  save.replaceChildren(spinner, 'Saving example…'); feedback.textContent = 'Showing the busy state. No server request is being made.';
+  save.setAttribute('aria-busy', 'true');
+  save.replaceChildren(busyButtonContent({ idleLabel: 'Try saving again', busyLabel: 'Saving example…', busy: true }));
+  feedback.textContent = 'Showing the busy state. No server request is being made.';
   await new Promise(resolve => setTimeout(resolve, 700));
-  save.disabled = false; save.textContent = 'Try saving again'; feedback.textContent = 'Saved state preview. Your text is still here; no memory was written.';
+  save.disabled = false;
+  save.removeAttribute('aria-busy');
+  save.replaceChildren(busyButtonContent({ idleLabel: 'Try saving again', busyLabel: 'Saving example…', busy: false }));
+  feedback.textContent = 'Saved state preview. Your text is still here; no memory was written.';
 });
 document.querySelector('#loading-replay').addEventListener('click', async () => {
   const button = document.querySelector('#loading-replay'), example = document.querySelector('#loading-example'), feedback = document.querySelector('#loading-feedback');
@@ -929,14 +933,30 @@ if (buiButtons) {
 
 const buiStates = document.getElementById('bui-atoms-states');
 if (buiStates) {
+  const sampleBusyBtn = document.createElement('button');
+  sampleBusyBtn.type = 'button';
+  sampleBusyBtn.className = 'ds-button';
+  sampleBusyBtn.replaceChildren(busyButtonContent({ idleLabel: 'Save changes', busyLabel: 'Saving…', busy: false }));
+  let busyDemo = false;
+  sampleBusyBtn.addEventListener('click', () => {
+    busyDemo = !busyDemo;
+    sampleBusyBtn.setAttribute('aria-busy', String(busyDemo));
+    sampleBusyBtn.replaceChildren(busyButtonContent({ idleLabel: 'Save changes', busyLabel: 'Saving…', busy: busyDemo }));
+  });
   buiStates.append(
     rowWrap(
       progressRing({ value: 72, max: 100, size: 28, center: '72', label: 'Quota remaining' }),
       progressRing({ indeterminate: true, size: 24, label: 'Loading session' }),
       shimmerText('Indexing workspace memory…', { active: true }),
     ),
+    rowWrap(sampleBusyBtn),
     segmentedControl({ items: ['All', 'Live', 'Needs input'], value: 'Live', label: 'Example filter' }),
-    toggleSwitch({ checked: true, label: 'Require approval for shell commands' }),
+    rowWrap(
+      toggleSwitch({ checked: false, label: 'Off' }),
+      toggleSwitch({ checked: true, label: 'Require approval for shell commands' }),
+      toggleSwitch({ checked: false, disabled: true, label: 'Disabled off' }),
+      toggleSwitch({ checked: true, disabled: true, label: 'Disabled on' }),
+    ),
     streamText({ text: 'Memory synced across Claude Code, Codex, and Antigravity (example).', streaming: false }),
     textRow({ label: 'Relay latency', value: '38 ms', mono: true }),
     textRow({ label: 'Observed source', value: 'Local session log', muted: true }),
@@ -945,11 +965,36 @@ if (buiStates) {
 
 const buiLiveGrid = document.getElementById('bui-primitives-live-grid');
 if (buiLiveGrid) {
+  const reducedPixelBox = document.createElement('div');
+  reducedPixelBox.className = 'ds-row';
+  reducedPixelBox.setAttribute('data-motion', 'reduced');
+  reducedPixelBox.append(
+    pixelLoader({ variant: 'drive', size: 'sm', label: 'Reduced motion (static)' }),
+    pixelLoader({ variant: 'surfer', size: 'sm', label: 'Static crest' }),
+  );
   buiLiveGrid.append(
-    panelCard('Pixel loader & rolling counter', [
-      pixelLoader({ variant: 'drive', label: 'Connecting session…', elapsedMs: 4200 }),
-      pixelLoader({ variant: 'dots', label: 'Checking policies…', elapsedMs: 1800 }),
-      pixelLoader({ variant: 'orbit', label: 'Watching stream…', elapsedMs: 12400 }),
+    panelCard('Pixel loader (4 variants × 3 sizes, examples)', [
+      rowWrap(
+        pixelLoader({ variant: 'drive', size: 'sm', label: 'Drive sm' }),
+        pixelLoader({ variant: 'drive', size: 'md', label: 'Drive md', elapsedMs: 4200 }),
+        pixelLoader({ variant: 'drive', size: 'lg', label: 'Drive lg' }),
+      ),
+      rowWrap(
+        pixelLoader({ variant: 'dots', size: 'sm', label: 'Dots sm' }),
+        pixelLoader({ variant: 'dots', size: 'md', label: 'Dots md', elapsedMs: 1800 }),
+        pixelLoader({ variant: 'dots', size: 'lg', label: 'Dots lg' }),
+      ),
+      rowWrap(
+        pixelLoader({ variant: 'orbit', size: 'sm', label: 'Orbit sm' }),
+        pixelLoader({ variant: 'orbit', size: 'md', label: 'Orbit md', elapsedMs: 12400 }),
+        pixelLoader({ variant: 'orbit', size: 'lg', label: 'Orbit lg' }),
+      ),
+      rowWrap(
+        pixelLoader({ variant: 'surfer', size: 'sm', label: 'Surfer sm' }),
+        pixelLoader({ variant: 'surfer', size: 'md', label: 'Surfer md', elapsedMs: 6500 }),
+        pixelLoader({ variant: 'surfer', size: 'lg', label: 'Surfer lg' }),
+      ),
+      reducedPixelBox,
       rowWrap(document.createTextNode('Step '), rollingDigits('03'), document.createTextNode(' / 05')),
     ]),
     panelCard('Thinking trace & tool chips', [

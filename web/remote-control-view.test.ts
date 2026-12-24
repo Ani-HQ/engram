@@ -1406,4 +1406,18 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     expect(res.binding?.routingId).toBe(expectedRoutingId);
     client.dispose();
   });
+
+  test('startSession and handoffSession refuse local preview creation outside demoMode', async () => {
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    expect(client.getState().demoMode).toBe(false);
+    expect(client.startSession({ agent: 'codex', cwd: '~/repo' })).toEqual({ ok: false, reason: 'example_only' });
+    expect(client.handoffSession('missing', 'claude')).toEqual({ ok: false, reason: 'example_only' });
+    await client.loadDemoSessions();
+    const created = client.startSession({ harness: 'codex', repo: '~/repo' });
+    expect(created.ok).toBe(true);
+    expect(created.exampleOnly).toBe(true);
+    expect(created.session?.example).toBe(true);
+    expect(created.session?.label).toBe('Codex');
+    client.dispose();
+  });
 });

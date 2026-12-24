@@ -8,10 +8,11 @@ import {
   diffView,
   emptyState,
   identityMark,
-  loadingState,
   pill,
+  pixelLoader,
   qrPairCard,
   showToast,
+  slidingIndicator,
   taintBanner,
   terminalGrid,
 } from './design-system.js';
@@ -286,10 +287,10 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
         glyph: icon('eye', { size: 16 }),
         title: `${tier.label} is read-only`,
         description: session.status === 'Exited'
-          ? 'This session has ended.'
+          ? 'Session ended.'
           : session.readOnly
-          ? 'Direct PTY input is disabled for this read-only session.'
-          : 'Direct PTY input and quick keys are available only on writable Live PTY sessions.',
+          ? 'PTY input disabled for this session.'
+          : 'Input and quick keys require writable Live PTY.',
       }),
     );
   }
@@ -436,7 +437,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
   let voiceState = 'idle';
-  let voiceStatusText = 'Local push-to-talk preview. Audio is not uploaded to cloud servers.';
+  let voiceStatusText = 'Local microphone preview · Audio stays here.';
   let mediaRecorder = null;
   let mediaStream = null;
   let voiceRequestSeq = 0;
@@ -444,6 +445,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   let pairingDialog = null;
   let startDialog = null;
   let lastPairedBinding = null;
+  let hostRevocationWarning = '';
+  let disposeViewSwitchIndicator = null;
   let disposed = false;
 
   function safeToast(msg, tone = 'success') {
@@ -454,8 +457,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     for (const track of stream?.getTracks?.() || []) track.stop?.();
   }
 
-  function stopRecording() {
-    voiceRequestSeq += 1;
+  function stopRecording({ cancel = true } = {}) {
+    if (cancel) voiceRequestSeq += 1;
     clearTimeout(voiceMaxTimer);
     voiceMaxTimer = null;
     try { mediaRecorder?.stop?.(); } catch { /* ignore */ }
@@ -468,16 +471,16 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
   async function toggleVoice() {
     if (voiceState === 'recording' || voiceState === 'requesting') {
-      stopRecording();
+      stopRecording({ cancel: true });
       voiceState = 'idle';
-      voiceStatusText = 'Recording stopped locally. Zero cloud upload.';
+      voiceStatusText = 'Recording stopped locally.';
       render();
       return;
     }
     const mediaDevices = globalThis.navigator?.mediaDevices;
     if (!mediaDevices?.getUserMedia || typeof globalThis.MediaRecorder === 'undefined') {
       voiceState = 'error';
-      voiceStatusText = 'Microphone recording is unavailable in this browser. Type your note instead.';
+      voiceStatusText = 'Microphone unavailable. Type a note.';
       render();
       return;
     }
@@ -512,22 +515,22 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         if (disposed || seq !== voiceRequestSeq) return;
         voiceState = 'idle';
         voiceStatusText = totalBytes > 0
-          ? `Captured ${Math.max(1, Math.round(totalBytes / 1024))} KB locally (not sent — connect a paired host to transcribe).`
-          : 'No audio captured. Zero cloud upload.';
+          ? `${Math.max(1, Math.round(totalBytes / 1024))} KB captured locally. Nothing sent.`
+          : 'No audio captured.';
         render();
       });
       recorder.start();
       voiceMaxTimer = setTimeout(() => {
-        if (mediaRecorder === recorder) stopRecording();
+        if (mediaRecorder === recorder) stopRecording({ cancel: false });
       }, 60_000);
       voiceState = 'recording';
-      voiceStatusText = 'Listening locally (max 60s)… Tap Stop when finished. Zero cloud upload.';
+      voiceStatusText = 'Recording locally · Up to 60s · Tap Stop to finish.';
       render();
     } catch {
       if (stream) stopTracks(stream);
       if (disposed || seq !== voiceRequestSeq) return;
       voiceState = 'error';
-      voiceStatusText = 'Microphone permission denied. Enable microphone access to use push-to-talk.';
+      voiceStatusText = 'Check microphone permission or type a note.';
       render();
     }
   }
@@ -591,14 +594,13 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                       if (lastPairedBinding?.deviceId && String(lastPairedBinding.deviceId).toLowerCase() === String(id).toLowerCase()) {
                         lastPairedBinding = null;
                       }
+                      hostRevocationWarning = res.hostRevocationPending
+                        ? 'Host revocation pending. Revoke offline with engramd.'
+                        : '';
                       safeToast(
-                        res.relayRevoked === true && res.hostRevocationPending
-                          ? 'Revoked in account and disconnected from relay. Also revoke on the host with engramd if offline.'
-                          : res.relayRevoked === true
-                            ? 'Device revoked in account and disconnected from relay.'
-                            : res.hostRevocationPending
-                              ? 'Removed from account list. Also revoke on the host with engramd if offline.'
-                              : 'Device revoked',
+                        res.relayRevoked === true
+                          ? 'Revoked in account · Relay disconnected.'
+                          : 'Removed from account.',
                       );
                     } else {
                       safeToast(res.error || 'Could not revoke device', 'danger');
@@ -709,8 +711,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         'div',
         { class: 'ds-heading-group' },
         h('h2', { id: 'rc-pair-title' }, 'Pair a device'),
-        h('p', {}, 'Keys stay non-extractable inside WebCrypto. Nothing leaves your browser unencrypted.'),
+        h('p', {}, 'Use the pairing code from your host. Compare the host fingerprint.'),
       ),
+      hostRevocationWarning ? banner({ tone: 'warning', glyph: icon('circle-alert', { size: 16 }), title: 'Host revocation pending', description: hostRevocationWarning }) : null,
       qrPairCard({
         workspaceLabel: offer?.workspaceLabel || offer?.workspace_id || offer?.hostId || '',
         pairingCode: offer?.pairingCode || offer?.pairing_code || (state.error ? 'Unavailable' : 'Host offer required'),
@@ -746,6 +749,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   }
 
   function openStartHandoffDialog(activeSession) {
+    if (!client.getState().demoMode) return;
     startDialog?.remove();
     const harnessSelect = h(
       'select',
@@ -772,8 +776,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       h(
         'div',
         { class: 'ds-heading-group' },
-        h('h2', { id: 'rc-start-title' }, activeSession ? 'Start or hand off session' : 'Start remote session'),
-        h('p', {}, activeSession ? `Launch a new session or hand off context from ${activeSession.label}.` : 'Start a new supervised agent session.'),
+        h('h2', { id: 'rc-start-title' }, activeSession ? 'Preview handoff' : 'Preview session'),
+        h('p', {}, activeSession ? `Create a local example handoff from ${activeSession.label}. No host command runs.` : 'Create a local example session. No host command runs.'),
       ),
       h(
         'form',
@@ -784,10 +788,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
             const harness = harnessSelect.value || 'claude-code';
             const repo = repoInput.value || '';
             const prompt = promptInput.value || '';
-            if (activeSession) client.handoffSession({ fromSessionId: activeSession.id, targetHarness: harness, note: prompt });
-            else client.startSession({ harness, repo, prompt });
+            const res = activeSession
+              ? client.handoffSession({ fromSessionId: activeSession.id, targetHarness: harness, note: prompt })
+              : client.startSession({ harness, repo, prompt });
             dialog.close?.();
-            safeToast(activeSession ? 'Handoff session queued' : 'Session started');
+            if (res?.ok) safeToast('Example session created locally.');
           },
         },
         h('label', { class: 'ds-field', for: 'rc-start-harness' }, 'Agent runtime', harnessSelect),
@@ -797,7 +802,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           'div',
           { class: 'ds-rc-dialog-actions' },
           h('button', { type: 'button', class: 'ds-button', onclick: () => dialog.close?.() }, 'Cancel'),
-          h('button', { type: 'submit', class: 'ds-button primary' }, activeSession ? 'Hand off' : 'Start session'),
+          h('button', { type: 'submit', class: 'ds-button primary' }, activeSession ? 'Preview handoff' : 'Preview session'),
         ),
       ),
     );
@@ -808,6 +813,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
   function render() {
     if (disposed) return;
+    disposeViewSwitchIndicator?.();
+    disposeViewSwitchIndicator = null;
     const state = client.getState();
     const active = state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0] || null;
     const nodes = [];
@@ -818,13 +825,24 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           tone: 'neutral',
           glyph: icon('info', { size: 16 }),
           title: 'Example remote sessions',
-          description: 'Previewing local sample sessions across all three control tiers. Connect a paired daemon to control live agents.',
+          description: 'Local examples · Pair a host for live sessions.',
+        }),
+      );
+    }
+
+    if (hostRevocationWarning) {
+      nodes.push(
+        banner({
+          tone: 'warning',
+          glyph: icon('circle-alert', { size: 16 }),
+          title: 'Host revocation pending',
+          description: hostRevocationWarning,
         }),
       );
     }
 
     if (state.connectionState === 'loading' && state.sessions.length === 0) {
-      nodes.push(loadingState({ label: 'Connecting to remote sessions…', lines: 3 }));
+      nodes.push(pixelLoader({ variant: 'orbit', label: 'Connecting to remote sessions…' }));
       root.replaceChildren(...nodes);
       return;
     }
@@ -845,13 +863,17 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
     if (!active) {
       draftValues.clear();
+      const emptyCopy = state.connectionState === 'connected'
+        ? 'Connected · No sessions yet.'
+        : state.connectionState === 'connecting'
+          ? 'Connecting to host…'
+          : 'Pair a device to view sessions.';
       nodes.push(
         emptyState({
           glyph: icon('radio', { size: 22 }),
           title: 'No remote sessions yet',
-          description: state.liveDeviceId
-            ? 'Connected to the host. Sessions will appear here when they start.'
-            : 'Pair a computer or start a remote session to monitor agents and approve gated actions.',
+          description: emptyCopy,
+          variant: 'dashed',
           action: h('button', { type: 'button', class: 'ds-button primary', onclick: openPairingDialog },
             state.liveDeviceId ? 'Manage connection' : 'Pair a device'),
         }),
@@ -920,7 +942,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           icon(voiceState === 'recording' ? 'mic-off' : 'mic', { size: 14 }),
           voiceState === 'recording' ? 'Stop voice' : 'Push to talk',
         ),
-        !active.hubSession && h(
+        state.demoMode && !active.hubSession && h(
           'button',
           {
             type: 'button',
@@ -930,7 +952,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
             onclick: () => openStartHandoffDialog(active),
           },
           icon('route', { size: 14 }),
-          'Start / Handoff',
+          'Preview handoff',
         ),
         h(
           'button',
@@ -1049,6 +1071,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     const focusedKey = keyOf(activeEl);
     const scrollTop = root.querySelector('.ds-rc-sessions')?.scrollTop;
     root.replaceChildren(...nodes);
+    disposeViewSwitchIndicator = slidingIndicator(viewSwitch, { key: 'remote-view-mode' });
     if (scrollTop) root.querySelector('.ds-rc-sessions').scrollTop = scrollTop;
     for (const el of root.querySelectorAll('[data-draft-key], [data-focus-key]')) {
       const key = keyOf(el);
@@ -1084,9 +1107,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     refreshQuietly: () => client.loadDevices(),
     dispose() {
       disposed = true;
+      disposeViewSwitchIndicator?.();
+      disposeViewSwitchIndicator = null;
       draftValues.clear();
       lastPairedBinding = null;
-      stopRecording();
+      stopRecording({ cancel: true });
       unsubscribe();
       pairingDialog?.remove();
       startDialog?.remove();

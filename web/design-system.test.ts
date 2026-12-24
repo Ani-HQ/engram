@@ -462,4 +462,100 @@ describe('Beautiful UI atoms and primitives (repurposed for Edith)', () => {
     expect(marble.attrs.role).toBe('img');
     expect(all(marble).some(el => el.tag === 'svg')).toBe(true);
   });
+
+  test('pixelLoader validates variants and sizes with closed data-phase attributes and zero inline styles', async () => {
+    const ds = await import('./design-system.js');
+    for (const variant of ['drive', 'dots', 'orbit', 'surfer']) {
+      for (const size of ['sm', 'md', 'lg']) {
+        const loader = ds.pixelLoader({ variant, size, label: 'Checking…' }) as unknown as Element;
+        const grid = all(loader).find(el => hasClass(el, 'ds-pixel-grid'))!;
+        expect(grid.attrs['data-variant']).toBe(variant);
+        expect(loader.attrs['data-size']).toBe(size);
+        expect(loader.attrs['data-motion-paused']).toBe('true');
+        expect(loader.attrs.role).toBe('status');
+        expect(loader.attrs['aria-busy']).toBe('true');
+        const cells = all(loader).filter(el => hasClass(el, 'ds-pixel-cell'));
+        expect(cells).toHaveLength(9);
+        for (const cell of cells) {
+          if (cell.attrs['data-off'] === 'true') expect(cell.attrs['data-phase']).toBeUndefined();
+          else expect(cell.attrs['data-phase']).toMatch(/^[0-7]$/);
+          expect(cell.attrs.style).toBeUndefined();
+          expect(cell.style.animationDelay).toBeUndefined();
+        }
+      }
+    }
+    const fallback = ds.pixelLoader({ variant: 'bogus', size: 'huge' }) as unknown as Element;
+    const fallbackGrid = all(fallback).find(el => hasClass(el, 'ds-pixel-grid'))!;
+    expect(fallbackGrid.attrs['data-variant']).toBe('drive');
+    expect(fallback.attrs['data-size']).toBe('md');
+  });
+
+  test('toggleSwitch renders native input.ds-switch with role=switch, change handling, disabled guard, and ariaLabel', async () => {
+    const ds = await import('./design-system.js');
+    const seen: boolean[] = [];
+    const wrap = ds.toggleSwitch({ checked: false, ariaLabel: 'Auto-approve reads', onChange: val => seen.push(val) }) as unknown as Element;
+    const input = all(wrap).find(el => el.tag === 'input')! as Element & { checked?: boolean };
+    expect(input.attrs.type).toBe('checkbox');
+    expect(input.attrs.class).toBe('ds-switch');
+    expect(input.attrs.role).toBe('switch');
+    expect(input.attrs['aria-label']).toBe('Auto-approve reads');
+    input.checked = true;
+    input.dispatch('change');
+    expect(seen).toEqual([true]);
+
+    const locked: boolean[] = [];
+    const disabledWrap = ds.toggleSwitch({ checked: true, disabled: true, label: 'Locked', onChange: val => locked.push(val) }) as unknown as Element;
+    const disabledInput = all(disabledWrap).find(el => el.tag === 'input')! as Element & { checked?: boolean; disabled?: boolean };
+    expect(disabledInput.disabled).toBe(true);
+    disabledInput.checked = false;
+    disabledInput.dispatch('change');
+    expect(locked).toEqual([]);
+  });
+
+  test('busyButtonContent preserves ds-spinner and toggles idle/busy labels without shift', async () => {
+    const ds = await import('./design-system.js');
+    const idle = ds.busyButtonContent({ idleLabel: 'Save', busyLabel: 'Saving…', busy: false }) as unknown as Element;
+    const idleLabels = all(idle).find(el => hasClass(el, 'ds-button-label-slot'))!;
+    expect(idleLabels.attrs['data-idle-label']).toBe('Save');
+    expect(idleLabels.attrs['data-busy-label']).toBe('Saving…');
+    expect(all(idle).some(el => hasClass(el, 'ds-spinner'))).toBe(false);
+    const active = ds.busyButtonContent({ idleLabel: 'Save', busyLabel: 'Saving…', busy: true }) as unknown as Element;
+    expect(all(active).some(el => hasClass(el, 'ds-spinner'))).toBe(true);
+    expect(active.textContent).toContain('Saving…');
+  });
+
+  test('observeLoadingMotion tracks pixelLoader and skeleton-row elements and pauses offscreen', async () => {
+    const ds = await import('./design-system.js');
+    const saved = { IntersectionObserver: globalThis.IntersectionObserver, MutationObserver: globalThis.MutationObserver };
+    const loader = ds.pixelLoader({ variant: 'dots', label: 'Loading…' }) as unknown as Element;
+    const skeleton = new Element('div');
+    skeleton.setAttribute('class', 'ds-skeleton-row');
+    const observed = new Set<Element>();
+    let intersection: Function;
+    const doc = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} };
+    const root = { querySelectorAll: (selector: string) => {
+      expect(selector).toContain('.ds-pixel-loader');
+      expect(selector).toContain('.ds-skeleton-row');
+      return [loader, skeleton];
+    } };
+    try {
+      Object.assign(globalThis, {
+        document: doc,
+        IntersectionObserver: class { constructor(cb: Function) { intersection = cb; } observe(t: Element) { observed.add(t); } unobserve(t: Element) { observed.delete(t); } disconnect() { observed.clear(); } },
+        MutationObserver: class { observe() {} disconnect() {} },
+      });
+      const dispose = observeLoadingMotion(root as any);
+      expect(observed.has(loader)).toBe(true);
+      expect(observed.has(skeleton)).toBe(true);
+      expect(loader.attrs['data-motion-paused']).toBe('true');
+      intersection!([{ target: loader, isIntersecting: true }, { target: skeleton, isIntersecting: true }]);
+      expect(loader.attrs['data-motion-paused']).toBe('false');
+      expect(skeleton.attrs['data-motion-paused']).toBe('false');
+      intersection!([{ target: loader, isIntersecting: false }]);
+      expect(loader.attrs['data-motion-paused']).toBe('true');
+      dispose();
+      expect(loader.attrs['data-motion-paused']).toBeUndefined();
+      expect(skeleton.attrs['data-motion-paused']).toBeUndefined();
+    } finally { Object.assign(globalThis, saved); }
+  });
 });

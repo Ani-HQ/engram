@@ -23,13 +23,13 @@ const step = (title, ...body) => h("li", {}, h("h3", {}, title), ...body);
 export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgentId = "", keyExpanded = false, busy = false, error = "", onHelpChoose, onKeyToggle, onDraft, onSubmit, onDone, copyControl } = {}) {
   const view = h("div", { class: "connection-setup ds-stack", "aria-busy": String(busy) },
     h("div", { class: "ds-heading-group" }, h("h2", { id: "detail-title" }, "Connect an agent"),
-      h("p", { class: "ds-hint" }, "Copy this setup prompt into your agent to connect it to Edith, or pick your client for its own steps.")));
+      h("p", { class: "ds-hint" }, "Copy this setup prompt into your agent or choose a client.")));
   // Reuse endpoint validation without selecting a product or generating an
   // installer command. Invalid endpoints cannot be copied or receive a key.
   const connection = agentConnectionGuide("other", endpoint);
   const prompt = connectionSetupPrompt(endpoint, workspace);
   if (!connection || !prompt) {
-    view.append(h("p", { class: "ds-notice", "data-tone": "warning", role: "status" }, "Connection instructions are unavailable. Refresh Connections to check the workspace endpoint."));
+    view.append(h("p", { class: "ds-notice", "data-tone": "warning", role: "status" }, "Connection instructions are unavailable. Refresh Connections."));
     return view;
   }
 
@@ -60,30 +60,31 @@ export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgent
   if (!agent) {
     steps.append(
       step("Copy the setup prompt",
-        h("p", {}, "It holds this workspace’s endpoint and tells your agent how to connect safely."),
+        h("p", {}, "Includes this workspace’s endpoint."),
         h("div", { class: "connection-setup-endpoint ds-stack" }, endpointBlock(),
           h("div", { class: "ds-row" }, copyControl?.("Copy setup prompt", prompt, { class: "primary small", "data-connection-focus": "prompt" })),
-          h("details", { class: "connection-setup-disclosure" },
+          h("details", { class: "connection-setup-disclosure ds-disclosure-inline" },
             h("summary", { "data-connection-focus": "prompt-toggle" }, "Review setup prompt"),
             h("pre", { tabindex: "0", role: "region", "aria-label": "Connection setup prompt" }, prompt)))),
-      step("Paste it into your agent", h("p", {}, "Sign-in is available when your client and this Edith installation support OAuth.")),
-      step("Need a bearer token?", h("p", {}, "If your client asks for a bearer token, create an access key below.")));
+      step("Paste it into your agent", h("p", {}, "Sign-in needs OAuth on both sides.")),
+      step("Need a bearer token?", h("p", {}, "Create an access key below.")));
   } else if (agent.oauth) {
     steps.append(
       step("Copy the endpoint", endpointBlock(true)),
-      step(`Add a connector in ${agent.label}`, h("p", {}, `In ${agent.label}, add Edith as a custom MCP connector with the endpoint above, then sign in to your Edith workspace when prompted.`)),
-      step("Sign in", h("p", {}, "Sign-in is available when your client and this Edith installation support OAuth. If it doesn’t, use an access key below.")));
+      step(`Add a connector in ${agent.label}`, h("p", {}, `In ${agent.label}, add Edith as a custom MCP connector with the endpoint above.`)),
+      step("Sign in", h("p", {}, "If your client and this Edith installation support OAuth, sign in to your Edith workspace. Otherwise use an access key.")));
   } else if (agent.personal) {
     steps.append(
-      step("Create a scoped access key", h("p", {}, `Create an Edith access key below for ${agent.label}. Keep its scope limited to your personal sphere so work and client notes stay separated.`)),
+      step("Create a scoped access key", h("p", {}, `Create an access key below for ${agent.label}. Limit this key to your personal sphere.`)),
       step(`Paste the endpoint or setup prompt into ${agent.label}`,
-        h("p", {}, "Copy the endpoint above (or the setup prompt under Any agent) into the agent’s MCP or connector settings, and store the key only in its secure credential vault.")),
-      step("Verify with whoami", h("p", {}, `Ask ${agent.label} to call Edith’s whoami tool to confirm it connected to the right workspace.`)));
+        endpointBlock(),
+        h("p", {}, "Use MCP settings. Store the key only in the secure credential vault.")),
+      step("Verify with whoami", h("p", {}, `Ask ${agent.label} to check the workspace returned by whoami.`)));
   } else {
     steps.append(
-      step("Create an access key", h("p", {}, `In ${agent.label}, use the endpoint below and an Edith access key as the bearer token. Create the key below; it is shown once.`)),
+      step("Create an access key", h("p", {}, `Use the key as ${agent.label}’s bearer token. It’s shown once.`)),
       step("Add the configuration",
-        h("p", {}, "Configuration example. Replace <access-token> with your key. Configuration file formats vary by client."),
+        h("p", {}, "Replace <access-token> in this client-specific example."),
         h("pre", { tabindex: "0", role: "region", "aria-label": `${agent.label} MCP configuration example` }, accessKeyConfiguration(agent.id, connection.endpoint)),
         endpointBlock()),
       step("Reload the agent", h("p", {}, "Restart or reload its MCP connections so Edith’s tools appear.")));
@@ -116,25 +117,25 @@ export function connectionSetupView({ endpoint, workspace, draft = {}, helpAgent
     onSubmit?.(input());
   } },
   h("div", { class: "ds-settings-row" },
-    h("div", { class: "ds-settings-label" }, h("label", { for: "connection-key-name" }, "Connection name"), h("p", { id: "connection-key-note", class: "ds-settings-help" }, "Use a name that helps you recognize this connection or computer.")),
+    h("div", { class: "ds-settings-label" }, h("label", { for: "connection-key-name" }, "Connection name"), h("p", { id: "connection-key-note", class: "ds-settings-help" }, "Name the agent or computer.")),
     h("div", { class: "ds-settings-control" }, name)),
   h("div", { class: "ds-settings-row" },
-    h("div", { class: "ds-settings-label" }, h("label", { for: "connection-key-permission" }, "Permission"), h("p", { id: "connection-permission-note", class: "ds-settings-help" }, "Read and write allows this connection to save memory and report work. Workspace policy and hosted plan access also apply.")),
+    h("div", { class: "ds-settings-label" }, h("label", { for: "connection-key-permission" }, "Permission"), h("p", { id: "connection-permission-note", class: "ds-settings-help" }, "Writing enables memory saves and task reports, subject to workspace policy and plan.")),
     h("div", { class: "ds-settings-control" }, permission)),
   h("div", { class: "ds-settings-foot" },
-    h("p", { class: "ds-settings-note" }, "The key is shown once. Keep it out of shell history and screenshots."),
-    h("button", { type: "submit", class: "primary small", disabled: busy, "aria-busy": String(busy), "data-connection-focus": "submit" }, busy ? [icon("loader-circle", { size: 14, class: "ds-spin" }), "Creating key…"] : "Create access key")));
+    h("p", { class: "ds-settings-note" }, "Shown once. Keep out of shell history and screenshots."),
+    h("button", { type: "submit", class: "primary small", disabled: busy, "aria-busy": String(busy), "data-connection-focus": "submit" }, busy ? [h("span", { class: "ds-spinner", "aria-hidden": "true" }), "Creating key…"] : "Create access key")));
   view.append(h("details", { class: "connection-setup-disclosure connection-key", open: Boolean(keyExpanded || busy || error), ontoggle: event => {
     if (event.currentTarget.isConnected !== false) onKeyToggle?.(event.currentTarget.open);
   } },
     h("summary", { "data-connection-focus": "key-toggle" }, icon("key-round", { size: 14 }), "Need an access key?"),
     h("div", { class: "ds-stack" },
       error && h("p", { id: "connection-create-feedback", class: "ds-notice", "data-tone": "danger", role: "alert" }, error),
-      busy && h("p", { class: "ds-hint", role: "status" }, h("span", { class: "ds-spinner", "aria-hidden": "true" }), "Creating access key…"),
+      busy && h("p", { class: "ds-sr-only", role: "status" }, "Creating access key…"),
       form)));
 
   view.append(h("div", { class: "connection-setup-foot" },
-    h("p", { class: "ds-hint" }, "After your agent connects, refresh Connections to see its client name when available."),
+    h("p", { class: "ds-hint" }, "After connecting, refresh Connections to see its client name when available."),
     onDone && h("button", { type: "button", class: "small", onclick: () => { if (!busy) onDone(); }, disabled: busy, "data-connection-focus": "refresh" }, icon("refresh-cw", { size: 14 }), "Refresh connections")));
   return view;
 }

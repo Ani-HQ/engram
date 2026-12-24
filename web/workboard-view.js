@@ -92,7 +92,7 @@ export function workboardView({
 
   const element = h("div", { class: "work-board workboard-view" },
     layout,
-    h("p", { class: "field-hint work-board-coverage" }, "Parallel edits merge automatically. When two agents edit the same field at once, both versions stay selectable here."),
+    h("p", { class: "field-hint work-board-coverage" }, "Different fields merge. Choose a version for same-field conflicts."),
     announce,
   );
   const motion = observeLoadingMotion(element);
@@ -228,10 +228,10 @@ export function workboardView({
         h("h3", { class: "ds-focus-title" }, c.title),
         h("p", { class: "ds-focus-description" }, nextVal),
         h("div", { class: "ds-focus-meta" },
-          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts > 0 ? "warning" : "accent", live: c.status === "open" && conflicts > 0, dot: true }),
+          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts > 0 ? "warning" : "accent", live: false, dot: true }),
           pill(c.sphere || "work", { tone: c.sphere === "personal" ? "warning" : "neutral" }),
           c.project && pill(c.project, { tone: "neutral" }),
-          conflicts > 0 && statusPill(`${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}`, { tone: "warning", live: true, dot: true }),
+          conflicts > 0 && statusPill(`${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}`, { tone: "warning", live: false, dot: true }),
           ...signals.slice(0, 3).map(sig => pill(sig, { tone: "success" }))),
         h("p", { class: "ds-focus-meta", title: workTime(c.updatedAt) },
           `${facetKeys.length} ${facetKeys.length === 1 ? "contribution" : "contributions"} · Updated ${workAgo(c.updatedAt)}`),
@@ -249,7 +249,7 @@ export function workboardView({
       ? ""
       : `${visible.length} ${visible.length === 1 ? "canvas" : "canvases"}`;
     if (error) {
-      messages.append(workNotice(canvases.length ? `Could not refresh. Showing last received canvases. ${error}` : error, {
+      messages.append(workNotice(canvases.length ? `Could not refresh · Last received canvases. ${error}` : error, {
         tone: "danger",
         action: button("Try again", () => load(), { class: "small" }),
       }));
@@ -259,7 +259,7 @@ export function workboardView({
     } else if (!visible.length && !error) {
       messages.append(workEmpty(
         hasFilter ? "No matching canvases" : "No shared canvases yet",
-        hasFilter ? "Try clearing your search or status filter." : "Create a shared canvas so Claude Code, Codex, ChatGPT, and Antigravity can track progress, signal handoffs, and work in parallel.",
+        hasFilter ? "Try clearing your search or status filter." : canWrite ? "Create a canvas to coordinate work and handoffs." : "Ask a writer to create a shared canvas.",
         hasFilter
           ? button("Clear filters", () => { filters.status = "all"; filters.sphere = ""; filters.query = ""; search.value = ""; renderList(); }, { class: "small" })
           : (canWrite ? button([icon("plus", { size: 14 }), "Create first canvas"], () => { composerOpen = true; renderComposer(); }, { class: "primary small" }) : null),
@@ -297,7 +297,7 @@ export function workboardView({
     const conflictCards = conflicts.length
       ? workSection(
           "Resolve concurrent edits",
-          workNotice(`${conflicts.length} concurrent ${conflicts.length === 1 ? "edit needs" : "edits need"} a decision. Neither branch was overwritten.`, { tone: "warning" }),
+          workNotice(`${conflicts.length} ${conflicts.length === 1 ? "conflict" : "conflicts"} · All versions retained.`, { tone: "warning" }),
           conflicts.map(conflict => conflictChoiceCard({
             field: conflict.field,
             branches: conflict.branches,
@@ -342,7 +342,7 @@ export function workboardView({
               h("p", { class: "workboard-facet-copy" }, top?.value || ""),
               top?.updated_at_ms && h("span", { class: "ds-hint" }, workAgo(new Date(top.updated_at_ms).toISOString()))));
         }))
-      : h("p", { class: "field-hint" }, "No agent facets yet. Use the update form below or ask an agent to write a facet (architecture, copy, deploy, qa).");
+      : h("p", { class: "field-hint" }, canWrite ? "Add a facet below or ask an agent." : "Ask an agent to add a facet.");
 
     const handoffEditor = canWrite ? (() => {
       const objInput = h("input", { value: objectiveBranch?.value || "", maxlength: 500, placeholder: "Shared objective…" });
@@ -452,8 +452,18 @@ export function workboardView({
             }
           }, { class: "small", disabled: promoting });
 
+          const promoteSummary = h("p", { class: "field-hint" });
+          const updatePromoteSummary = () => {
+            const teamName = teamWorkspaces.find(org => String(org.id) === String(teamSelect.value))?.name || "team";
+            promoteSummary.textContent = `Review what goes to ${teamName}: ${chosen.size} ${chosen.size === 1 ? "facet" : "facets"} · Objective ${includeObjective.checked ? "on" : "off"} · Plan ${includePlan.checked ? "on" : "off"}. Secrets are redacted automatically and personal-only notes stay excluded unless selected.`;
+          };
+          teamSelect.addEventListener("change", updatePromoteSummary);
+          includeObjective.addEventListener("change", updatePromoteSummary);
+          includePlan.addEventListener("change", updatePromoteSummary);
+          updatePromoteSummary();
+
           return workSection("Promote to team",
-            h("p", { class: "field-hint" }, "Promote only selected facets into a team workspace. Secrets are redacted automatically and personal-only notes stay excluded unless explicitly chosen."),
+            promoteSummary,
             h("div", { class: "ds-panel" },
               h("div", { class: "ds-panel-body ds-stack" },
                 h("label", { class: "field" }, h("span", {}, "Target team workspace"), teamSelect),
@@ -461,7 +471,7 @@ export function workboardView({
                   const cb = h("input", {
                     type: "checkbox",
                     checked: chosen.has(key),
-                    onchange: () => { if (cb.checked) chosen.add(key); else chosen.delete(key); },
+                    onchange: () => { if (cb.checked) chosen.add(key); else chosen.delete(key); updatePromoteSummary(); },
                   });
                   return h("label", { class: "ds-choice-chip" }, cb, h("span", {}, key));
                 })),
@@ -477,7 +487,7 @@ export function workboardView({
         h("div", { class: "ds-heading-label" }, back, h("span", { class: "field-hint" }, [c.project || "Shared canvas", c.promotedFromOrg ? "Promoted from personal workspace" : null].filter(Boolean).join(" · "))),
         h("h2", { tabindex: "-1", "data-work-heading": "" }, c.title),
         h("div", { class: "ds-focus-meta" },
-          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts.length > 0 ? "warning" : "accent", live: c.status === "open" && conflicts.length > 0, dot: true }),
+          statusPill(c.status === "closed" ? "Closed" : "Open", { tone: c.status === "closed" ? "neutral" : conflicts.length > 0 ? "warning" : "accent", live: false, dot: true }),
           pill(c.sphere || "work", { tone: "neutral" }),
           ...signals.map(sig => pill(sig, { tone: "success" })))),
       detailError && workNotice(detailError, { tone: "danger", action: button("Try again", () => loadCanvas(c.id), { class: "small" }) }),

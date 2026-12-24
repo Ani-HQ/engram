@@ -33,14 +33,13 @@
 
 .ds-rc .ds-rc-session-chip[aria-pressed='true'] {
   background: var(--ds-accent-tint);
-  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ds-accent) 56%, transparent),
-    var(--ds-shadow-card-elevated);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ds-accent) 56%, transparent);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .ds-rc .ds-rc-session-chip:hover:not([aria-pressed='true']) {
     background: var(--ds-hover-bg);
-    box-shadow: 0 0 0 1px var(--ds-line-strong), var(--ds-shadow-card-elevated);
+    box-shadow: 0 0 0 1px var(--ds-line-strong);
   }
 }
 
@@ -60,7 +59,7 @@
   border: 0;
   border-radius: var(--ds-radius-card);
   background: var(--ds-surface);
-  box-shadow: var(--ds-shadow-card-elevated);
+  box-shadow: var(--ds-shadow-hairline);
 }
 
 .ds-rc .ds-rc-fanout-note {
@@ -71,7 +70,7 @@
   border: 0;
   border-radius: var(--ds-radius-card);
   background: var(--ds-surface);
-  box-shadow: var(--ds-shadow-card-elevated);
+  box-shadow: var(--ds-shadow-hairline);
   transition: box-shadow var(--ds-duration-base) var(--ds-ease-out-strong),
     background-color var(--ds-duration-fast) var(--ds-ease-out-strong);
 }
@@ -79,19 +78,17 @@
 .ds-rc .ds-rc-card[data-kind='gate'] {
   background: color-mix(in srgb, var(--ds-warning-tint) 60%, var(--ds-surface));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-warning) 38%, var(--ds-line)),
-    var(--ds-shadow-raised);
+    var(--ds-shadow-card-elevated);
 }
 
 .ds-rc .ds-rc-card[data-kind='gate'][data-state='approved'] {
   background: color-mix(in srgb, var(--ds-success-tint) 55%, var(--ds-surface));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-success) 38%, var(--ds-line)),
-    var(--ds-shadow-card-elevated);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-success) 38%, var(--ds-line));
 }
 
 .ds-rc .ds-rc-card[data-kind='gate'][data-state='denied'] {
   background: color-mix(in srgb, var(--ds-danger-tint) 55%, var(--ds-surface));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-danger) 38%, var(--ds-line)),
-    var(--ds-shadow-card-elevated);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ds-danger) 38%, var(--ds-line));
 }
 
 .ds-rc .ds-rc-card-time {
@@ -144,8 +141,9 @@
 }
 
 .ds-rc :is(.ds-rc-pty-input, .ds-rc-gate-reply) > input:focus-visible {
-  outline: none;
-  box-shadow: var(--ds-focus-ring);
+  outline: 2px solid var(--ds-accent);
+  outline-offset: 2px;
+  box-shadow: var(--ds-shadow-inset-field);
 }
 
 .ds-rc .ds-rc-key-btn {
