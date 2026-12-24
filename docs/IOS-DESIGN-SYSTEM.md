@@ -88,6 +88,38 @@ All `ds-*` asset tokens come from `apps/edith-ios/prepare-assets.sh`. Extended t
 
 Every semantic pair passes WCAG AA (`>= 4.5:1`) in both Light and Dark mode.
 
+### Terminal ANSI Palette (`TerminalPalette.swift`)
+
+`TerminalView` renders the host's SGR-free text with color runs from `TerminalExt::Style` (wire: `0` default, `1…16` ANSI index + 1, `0x01000000 | idx` xterm-256, `0x02000000 | rrggbb` truecolor; attrs `1` bold, `2` dim, `4` underline, `8` inverse, `16` strikethrough). The canvas is `Theme.sunken`; default text is `Theme.ink`. The 16 ANSI tokens are tuned per appearance; every value below is ≥ 4.5:1 on `Theme.sunken` (verified in `TerminalPaletteTests`).
+
+| Index | Name | Light | Dark |
+| ---: | --- | --- | --- |
+| 0 | Black | `#111615` | `#808b86` |
+| 1 | Red | `#99211d` | `#ea8580` |
+| 2 | Green | `#146143` | `#62bf94` |
+| 3 | Yellow | `#805000` | `#d6ad5e` |
+| 4 | Blue | `#214e9c` | `#729deb` |
+| 5 | Magenta | `#74378c` | `#c791dd` |
+| 6 | Cyan | `#00636a` | `#57b6be` |
+| 7 | White | `#505c58` | `#c6ceca` |
+| 8 | Bright black | `#3b4642` | `#a1aaa6` |
+| 9 | Bright red | `#b92b27` | `#f0aaa5` |
+| 10 | Bright green | `#0f7a53` | `#77d9ad` |
+| 11 | Bright yellow | `#8a5900` | `#edc686` |
+| 12 | Bright blue | `#295dbc` | `#9dbafa` |
+| 13 | Bright magenta | `#923799` | `#e7b0fb` |
+| 14 | Bright cyan | `#006f77` | `#85dce2` |
+| 15 | Bright white | `#606b66` | `#ededed` |
+
+Rules:
+
+- **Contrast clamping.** 16–231 use the xterm 6×6×6 cube, 232–255 the gray ramp, truecolor is literal. Then inverse swaps foreground/background, dim blends the foreground 25% toward its background (never `.opacity()`), and the final pair is clamped to 4.5:1 by the smallest blend toward black or white.
+- **Italic is never rendered** (rule 5). Bold uses `Theme.mono.weight(.semibold)`.
+- **Sanitized text only.** C0/C1 controls and BiDi overrides (`U+202A–202E`, `U+2066–2069`, `U+061C`, `U+200E/200F`) become `U+FFFD` so cell offsets stay aligned; raw `PtyChunk` output is plain text in `CodeBlock`, never Markdown.
+- **Cursor.** Writable: `Theme.accent` block with `Theme.accentInk` glyph. Read-only: `Theme.pressBg` with a `Theme.muted` underline. Hidden while recovering, reconnecting or exited. Static (no blink).
+- **Scrollback.** Up to 500 lines / 1 MiB. The view follows the live bottom until the user scrolls up, then shows the floating `JumpToLivePill` (`Theme.surface` capsule, `Theme.accent` text, `.cardElevation(.floating)`, 44pt).
+- **Size lock.** When a terminal on the Mac controls the size, show `StatusPill("Size controlled on Mac", icon: "lock")` and scroll horizontally at the host's columns.
+
 ## Typography Scale (Dynamic Type Friendly)
 
 All text uses semantic SwiftUI styles so it scales cleanly with Dynamic Type.
@@ -236,6 +268,32 @@ EmptyStateCard(
     message: "No live approvals or questions need a response right now.",
     centered: true
 )
+```
+
+### Inputs, Terminal & Spawn
+
+```swift
+// Recessed input (shared; was private to DecisionViews). Monospaced for paths/commands.
+RecessedTextInput(placeholder: "Optional first instruction…", text: $prompt, focused: $focused)
+RecessedTextInput(placeholder: "/Users/you/repos/project", text: $path, focused: $pathFocused,
+                  lineLimit: 1...3, monospaced: true, invalid: issue != nil)
+
+// Styled terminal + scrollback; reports its text viewport for auto-resize.
+TerminalView(screen: session.screen, recovering: false, cursor: .writable, sizeLocked: false,
+             onViewport: { size in resize.update(...) }, onReachTop: pageOlder)
+JumpToLivePill { proxy.scrollTo(bottomID) }
+
+// 11 terminal keys (Esc, Tab, ⇧Tab, Ctrl-C, arrows, Enter, raw y/n), 2 rows or 3 on compact widths.
+QuickKeyPad(enabled: true) { key in send(key.bytes) }
+KeycapButtonStyle(writable: true)
+
+// Without Terminal keyboard (PTY_WRITE): a compact lock strip, never a dead key wall.
+TerminalLockStrip { Task { await model.refreshCapabilities() } }
+TerminalStatusStrip(text: "Reconnecting to your Mac…", loading: true)
+
+// + New session: agent rows (BrandMark), recent repos + Custom path, optional first instruction.
+SpawnSessionForm(catalog: catalog, catalogTimedOut: false, allowed: true, canTypePrompt: true, phase: .idle,
+                 agentID: $agent, directory: $directory, customPath: $path, prompt: $prompt)
 ```
 
 ## Wave 2 Adoption Checklist

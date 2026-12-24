@@ -32,7 +32,7 @@ struct SessionDetailView: View {
         )
         return session.output.filter { entry in
             switch entry.kind {
-            case .diff, .resolution:
+            case .diff, .resolution, .terminal:
                 return true
             case .text:
                 let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -60,6 +60,91 @@ struct SessionDetailView: View {
     }
 
     var body: some View {
+        content
+            .background(Theme.paper)
+            .foregroundStyle(Theme.ink)
+            .navigationTitle(session?.displayTitle ?? id)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let session, relay.permits(.interrupt, in: session) {
+                    Button("Interrupt", role: .destructive) {
+                        confirmInterrupt = true
+                    }
+                    .tint(Theme.danger)
+                }
+            }
+            .confirmationDialog(
+                "Interrupt this session?",
+                isPresented: $confirmInterrupt,
+                titleVisibility: .visible
+            ) {
+                if let session {
+                    Button("Interrupt session", role: .destructive) {
+                        Task { await model.send(.interrupt, to: session) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This sends an interrupt signal to the running agent on your Mac.")
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let session, session.tier == "LivePty" || session.tier == "NativeRpc" {
+                    VStack(spacing: 0) {
+                        InsetDivider(color: Theme.line)
+                        Group {
+                            if session.tier == "LivePty" {
+                                TerminalControls(session: session)
+                            } else if session.tier == "NativeRpc" {
+                                SteerBar(title: "Send instructions", enabled: relay.permits(.steer(""), in: session)) { text in
+                                    await model.send(.steer(text), to: session)
+                                }
+                            }
+                        }
+                        .edithContentWidth()
+                    }
+                    .background(.regularMaterial)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let session, session.tier == "LivePty" {
+            terminalLayout(session)
+        } else {
+            scrollLayout.refreshable { await model.refresh() }
+        }
+    }
+
+    /// Full-height terminal: no outer scroll view, so the terminal's own
+    /// scrolling never fights a parent.
+    private func terminalLayout(_ session: LiveSession) -> some View {
+        let sessionRequests = model.requests.filter {
+            $0.sessionId == id && $0.host == model.activeHost?.hostID
+        }
+        return VStack(alignment: .leading, spacing: DS.s3) {
+            identityHeader(session)
+            if !session.taint.isEmpty {
+                Notice(text: "Untrusted input · \(session.taint)", icon: "triangle-alert", tone: .warning)
+            }
+            if !session.gates.isEmpty || !sessionRequests.isEmpty {
+                ScrollView {
+                    VStack(spacing: DS.s3) {
+                        ForEach(session.gates) { gate in GateReview(session: session, gate: gate) }
+                        ForEach(sessionRequests) { request in NativeReview(request: request).id(request.id) }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+            LiveTerminalPanel(session: session)
+        }
+        .padding(.horizontal, DS.s4)
+        .padding(.top, DS.s3)
+        .padding(.bottom, DS.s2)
+        .edithContentWidth()
+    }
+
+    private var scrollLayout: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s5) {
                 if let session {
@@ -87,7 +172,8 @@ struct SessionDetailView: View {
                     }
 
                     if session.tier == "LivePty" || session.screen.revision != nil {
-                        TerminalView(screen: session.screen, recovering: session.awaitingSnapshot)
+                        TerminalView(screen: session.screen, recovering: session.awaitingSnapshot, cursor: .hidden)
+                            .frame(height: 320)
                     }
 
                     if entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
@@ -143,51 +229,6 @@ struct SessionDetailView: View {
             .padding(.vertical, DS.s4)
             .edithContentWidth()
         }
-        .background(Theme.paper)
-        .foregroundStyle(Theme.ink)
-        .navigationTitle(session?.displayTitle ?? id)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let session, relay.permits(.interrupt, in: session) {
-                Button("Interrupt", role: .destructive) {
-                    confirmInterrupt = true
-                }
-                .tint(Theme.danger)
-            }
-        }
-        .confirmationDialog(
-            "Interrupt this session?",
-            isPresented: $confirmInterrupt,
-            titleVisibility: .visible
-        ) {
-            if let session {
-                Button("Interrupt session", role: .destructive) {
-                    Task { await model.send(.interrupt, to: session) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This sends an interrupt signal to the running agent on your Mac.")
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let session, session.tier == "LivePty" || session.tier == "NativeRpc" {
-                VStack(spacing: 0) {
-                    InsetDivider(color: Theme.line)
-                    Group {
-                        if session.tier == "LivePty" {
-                            QuickKeys(session: session)
-                        } else if session.tier == "NativeRpc" {
-                            SteerBar(title: "Send instructions", enabled: relay.permits(.steer(""), in: session)) { text in
-                                await model.send(.steer(text), to: session)
-                            }
-                        }
-                    }
-                    .edithContentWidth()
-                }
-                .background(.regularMaterial)
-            }
-        }
-        .refreshable { await model.refresh() }
     }
 
     private func identityHeader(_ session: LiveSession) -> some View {
@@ -272,6 +313,9 @@ struct SessionDetailView: View {
             } else {
                 RichInlineText(entry.text)
             }
+        case .terminal:
+            // Raw PTY output is never interpreted as Markdown.
+            CodeBlock(text: entry.text, copyable: true, maxHeight: 280, inset: true)
         case .resolution:
             HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
                 Glyph("circle-check", size: DS.iconMD)
@@ -283,166 +327,6 @@ struct SessionDetailView: View {
             }
             .accessibilityElement(children: .combine)
         }
-    }
-}
-
-private struct QuickKeys: View {
-    let session: LiveSession
-    @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var relay: EdithRelaySession
-    private let keys = [
-        ("Ctrl-C", "\u{03}"), ("Tab", "\t"), ("Esc", "\u{1b}"),
-        ("Up", "\u{1b}[A"), ("Down", "\u{1b}[B"), ("Enter", "\r")
-    ]
-    private var writable: Bool { relay.permits(.pty(Data()), in: session) }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DS.s2) {
-                    ForEach(keys, id: \.0) { label, value in
-                        Button {
-                            Task { await model.send(.pty(Data(value.utf8)), to: session) }
-                        } label: {
-                            Text(label)
-                                .font(Theme.mono.weight(.medium))
-                                .foregroundStyle(writable ? Theme.ink : Theme.muted)
-                                .padding(.horizontal, DS.s3)
-                                .frame(minWidth: DS.minTap, minHeight: DS.minTap)
-                                .contentShape(RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-                        }
-                        .buttonStyle(KeycapButtonStyle(writable: writable))
-                    }
-                }
-                .padding(.horizontal, DS.s4)
-                .padding(.top, DS.s2)
-                .padding(.bottom, writable ? DS.s1 : DS.s2)
-            }
-            .disabled(!writable)
-
-            if writable {
-                SteerBar(title: "Type in terminal", enabled: true, terminal: true) { text in
-                    await model.send(.pty(Data(text.utf8)), to: session)
-                }
-            } else {
-                HStack(spacing: DS.s2) {
-                    Glyph("lock", size: DS.iconSM)
-                        .foregroundStyle(Theme.muted)
-                    Text("Read-only terminal. Your Mac hasn’t granted keyboard access.")
-                        .font(Theme.meta)
-                        .foregroundStyle(Theme.muted)
-                }
-                .padding(.horizontal, DS.s4)
-                .padding(.bottom, DS.s3)
-            }
-        }
-    }
-}
-
-private struct KeycapButtonStyle: ButtonStyle {
-    let writable: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed && writable
-        configuration.label
-            .background(
-                writable ? (pressed ? Theme.pressBg : Theme.surface) : Theme.surfaceInset,
-                in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                    .strokeBorder(
-                        writable ? (pressed ? Theme.hairlineStrong : Theme.line) : Theme.lineSoft,
-                        lineWidth: DS.hairline
-                    )
-            }
-            .tactilePress(isPressed: pressed)
-            .animation(reduceMotion ? nil : DS.fast, value: pressed)
-    }
-}
-
-private struct TerminalView: View {
-    let screen: TerminalScreen
-    let recovering: Bool
-
-    var body: some View {
-        SurfaceCard(
-            background: Theme.surface,
-            borderColor: Theme.line,
-            cornerRadius: DS.rPanel,
-            padding: DS.s3
-        ) {
-            VStack(alignment: .leading, spacing: DS.s3) {
-                HStack(spacing: DS.s2) {
-                    Glyph("terminal", size: DS.iconSM)
-                        .foregroundStyle(Theme.muted)
-                    Text("Terminal")
-                        .font(Theme.meta.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                    Spacer(minLength: DS.s2)
-                    if let revision = screen.revision {
-                        Text("\(screen.cols)×\(screen.lines.count)")
-                            .font(Theme.monoSmall)
-                            .foregroundStyle(Theme.muted)
-                        Text("rev \(String(revision))")
-                            .font(Theme.monoSmall)
-                            .foregroundStyle(Theme.muted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
-                    }
-                }
-
-                if screen.revision != nil {
-                    ScrollView(.horizontal, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(screen.lines.indices, id: \.self) { row in
-                                Text(line(row)).fixedSize()
-                            }
-                        }
-                        .font(Theme.mono)
-                        .foregroundStyle(Theme.ink)
-                        .textSelection(.enabled)
-                        .padding(DS.s3)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                            .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-                    }
-                    .accessibilityLabel("Terminal screen")
-                } else if !recovering {
-                    Text("Waiting for terminal output…")
-                        .font(Theme.secondary)
-                        .foregroundStyle(Theme.muted)
-                        .padding(DS.s3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                                .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-                        }
-                }
-
-                if recovering {
-                    InlineLoader("Refreshing terminal…")
-                }
-            }
-        }
-    }
-
-    private func line(_ row: Int) -> AttributedString {
-        let value = screen.lines[row]
-        guard row == screen.cursorRow else { return AttributedString(value.isEmpty ? " " : value) }
-        let padded = value + String(repeating: " ", count: max(0, screen.cursorCol + 1 - value.count))
-        let column = padded.index(padded.startIndex, offsetBy: screen.cursorCol)
-        var cursor = AttributedString(String(padded[column]))
-        cursor.backgroundColor = Theme.accent
-        cursor.foregroundColor = Theme.accentInk
-        return AttributedString(String(padded[..<column])) + cursor +
-            AttributedString(String(padded[padded.index(after: column)...]))
     }
 }
 
@@ -550,5 +434,77 @@ private struct DiffView: View {
                 withAnimation(DS.fast) { copied = false }
             }
         }
+    }
+}
+
+/// Live terminal wired to the relay: fits the host PTY to the viewport,
+/// pages older scrollback on demand and reflects read-only/size-lock states.
+private struct LiveTerminalPanel: View {
+    let session: LiveSession
+    @EnvironmentObject private var relay: EdithRelaySession
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @StateObject private var resize = TerminalResizeCoordinator()
+    @State private var viewport: CGSize = .zero
+    @State private var lastPage = ContinuousClock.now - .seconds(10)
+
+    private var key: String { "\(session.id):\(session.epoch):\(relay.connectionGeneration)" }
+    private var canResize: Bool { relay.permits(.resize(cols: 80, rows: 24), in: session) }
+
+    private var cursor: TerminalCursorStyle {
+        if session.awaitingSnapshot || session.status == "Exited" || relay.state != .connected { return .hidden }
+        return relay.permits(.pty(Data()), in: session) ? .writable : .readOnly
+    }
+
+    var body: some View {
+        TerminalView(
+            screen: session.screen,
+            recovering: session.awaitingSnapshot,
+            cursor: cursor,
+            sizeLocked: resize.sizeLocked,
+            onViewport: { size in
+                viewport = size
+                fit()
+            },
+            onReachTop: pageOlder
+        )
+        .frame(maxHeight: .infinity)
+        .onAppear {
+            let target = session
+            resize.send = { [weak relay] grid in
+                guard let relay else { return false }
+                do {
+                    try await relay.send(.resize(cols: grid.cols, rows: grid.rows), to: target)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            if session.screen.revision != nil {
+                resize.hostReported(cols: session.screen.cols, rows: session.screen.rows)
+            }
+        }
+        .onChange(of: session.screen.revision) {
+            resize.hostReported(cols: session.screen.cols, rows: session.screen.rows)
+        }
+        .onChange(of: relay.caps) { fit() }
+        .onChange(of: relay.connectionGeneration) { fit() }
+        .onChange(of: dynamicTypeSize) { fit() }
+        .onDisappear { resize.cancel() }
+    }
+
+    private func fit() {
+        resize.update(viewport: viewport, metrics: .resolve(dynamicTypeSize.uiCategory), key: key, enabled: canResize)
+    }
+
+    /// Only after a Style frame proved the host speaks msg_type 8; at most one
+    /// request per second. Losing a page is harmless.
+    private func pageOlder() {
+        let now = ContinuousClock.now
+        let history = session.screen.history
+        guard history.canPageOlder, lastPage.duration(to: now) > .seconds(1),
+              relay.permits(.requestScrollback(beforeSeq: history.oldestSeq, limit: 100), in: session) else { return }
+        lastPage = now
+        let target = session
+        Task { try? await relay.send(.requestScrollback(beforeSeq: history.oldestSeq, limit: 100), to: target) }
     }
 }
