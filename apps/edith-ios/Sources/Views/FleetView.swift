@@ -7,6 +7,7 @@ struct FleetView: View {
     @State private var scanningQR = false
     @State private var signingIn = false
     @State private var settings = false
+    @State private var spawning = false
     @State private var selectedID: String?
 
     private var steerable: [LiveSession] {
@@ -56,7 +57,10 @@ struct FleetView: View {
             .background(Theme.paper)
             .foregroundStyle(Theme.ink)
             .toolbar(.hidden, for: .navigationBar)
-            .refreshable { await model.refresh() }
+            .refreshable {
+                await model.refresh()
+                await model.refreshCapabilities()
+            }
             .navigationDestination(for: Destination.self) { destination in
                 switch destination {
                 case .request(let id): AttentionDetailView(id: id)
@@ -68,6 +72,11 @@ struct FleetView: View {
             .sheet(isPresented: $scanningQR) { QRPairFlowSheet() }
             .sheet(isPresented: $signingIn) { SignInSheetView() }
             .sheet(isPresented: $settings) { SettingsView() }
+            .sheet(isPresented: $spawning, onDismiss: {
+                if let destination = model.spawner.consumeDestination() { model.path.append(destination) }
+            }) {
+                SpawnSessionSheet(spawner: model.spawner)
+            }
         }
         .onChange(of: notifications.authorizationStatus) { model.syncNotifications() }
         .alert("Check your session", isPresented: Binding(get: { model.problem != nil },
@@ -403,18 +412,35 @@ struct FleetView: View {
         VStack(alignment: .leading, spacing: DS.s3) {
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 SectionHeader("Sessions", count: relay.sessions.isEmpty ? nil : relay.sessions.count) {
+                    if relay.canSpawn {
+                        Button { spawning = true } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: DS.s1) {
+                                    Glyph("plus", size: DS.iconSM)
+                                    Text("New session")
+                                }
+                                Glyph("plus", size: DS.iconMD)
+                            }
+                        }
+                        .buttonStyle(QuietAction())
+                        .padding(.trailing, -DS.s3)
+                        .accessibilityLabel("New session")
+                    }
+                }
+                HStack(spacing: DS.s2) {
+                    Text(relay.sessions.isEmpty ? host.hostID : "\(host.hostID) · \(relay.sessions.count) live")
+                        .font(Theme.secondary)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: DS.s2)
                     if relay.state == .connected || relay.state == .retrying {
                         Button("Disconnect") { relay.disconnect() }
                             .buttonStyle(QuietAction(foreground: Theme.muted))
                             .padding(.trailing, -DS.s3)
                     }
                 }
-                Text(relay.sessions.isEmpty ? host.hostID : "\(host.hostID) · \(relay.sessions.count) live")
-                    .font(Theme.secondary)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
             }
 
             if relay.sessions.isEmpty {
@@ -498,11 +524,21 @@ struct FleetView: View {
     private func emptySessionsCard(_ host: HostBinding) -> some View {
         switch relay.state {
         case .connected:
-            EmptyStateCard(
-                glyph: "terminal",
-                title: "No sessions yet",
-                message: "The relay is connected. Sessions appear here when your Mac sends activity."
-            )
+            if relay.canSpawn {
+                EmptyStateCard(
+                    glyph: "terminal",
+                    title: "No sessions yet",
+                    message: "Start an agent on your Mac or create a session from this iPhone.",
+                    actionTitle: "New session",
+                    action: { spawning = true }
+                )
+            } else {
+                EmptyStateCard(
+                    glyph: "terminal",
+                    title: "No sessions yet",
+                    message: "The relay is connected. Sessions appear here when your Mac sends activity. To start sessions from this iPhone, enable Start sessions in the Edith menu bar on your Mac."
+                )
+            }
         case .connecting:
             SurfaceCard(background: Theme.surface, borderColor: Theme.line, cornerRadius: DS.rPanel, padding: DS.s5) {
                 InlineLoader("Waiting for your Mac…")

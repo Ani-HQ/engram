@@ -740,34 +740,6 @@ private struct ApprovalActionPair: View {
     }
 }
 
-private struct RecessedTextInput: View {
-    let placeholder: String
-    @Binding var text: String
-    var focused: FocusState<Bool>.Binding
-    var lineLimit: ClosedRange<Int> = 1...5
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        TextField(placeholder, text: $text, axis: .vertical)
-            .font(Theme.body)
-            .foregroundStyle(Theme.ink)
-            .lineLimit(lineLimit)
-            .focused(focused)
-            .padding(DS.s3)
-            .frame(minHeight: DS.minTap)
-            .background(Theme.surfaceField, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                    .strokeBorder(
-                        focused.wrappedValue ? Theme.accent : Theme.inputBorder,
-                        lineWidth: focused.wrappedValue ? DS.focusWidth : DS.hairline
-                    )
-                    .allowsHitTesting(false)
-            }
-            .animation(reduceMotion ? nil : DS.fast, value: focused.wrappedValue)
-    }
-}
-
 /// Recessed wrapped monospace payload container for approval commands and operation JSON.
 /// Never clips trailing text off-screen horizontally; copies verbatim `copyText`.
 private struct WrappedPayloadBlock: View {

@@ -1056,3 +1056,40 @@ struct EmptyStateCard: View {
         }
     }
 }
+
+// MARK: - Inputs
+
+/// Recessed text input (`Theme.surfaceField`, `DS.rControl`, `Theme.inputBorder`
+/// at rest, `Theme.accent` + `DS.focusWidth` when focused). `monospaced` is for
+/// paths, commands and other literal input.
+struct RecessedTextInput: View {
+    let placeholder: String
+    @Binding var text: String
+    var focused: FocusState<Bool>.Binding
+    var lineLimit: ClosedRange<Int> = 1...5
+    var monospaced = false
+    var invalid = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TextField(placeholder, text: $text, axis: .vertical)
+            .font(monospaced ? Theme.mono : Theme.body)
+            .foregroundStyle(Theme.ink)
+            .lineLimit(lineLimit)
+            .textInputAutocapitalization(monospaced ? .never : .sentences)
+            .autocorrectionDisabled(monospaced)
+            .focused(focused)
+            .padding(DS.s3)
+            .frame(minHeight: DS.minTap)
+            .background(Theme.surfaceField, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
+                    .strokeBorder(
+                        invalid ? Theme.danger : (focused.wrappedValue ? Theme.accent : Theme.inputBorder),
+                        lineWidth: focused.wrappedValue || invalid ? DS.focusWidth : DS.hairline
+                    )
+                    .allowsHitTesting(false)
+            }
+            .animation(reduceMotion ? nil : DS.fast, value: focused.wrappedValue)
+    }
+}

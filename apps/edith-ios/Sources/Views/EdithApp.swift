@@ -59,6 +59,7 @@ struct EdithApp: App {
                     model.syncNotifications()
                     while !Task.isCancelled {
                         await model.refresh()
+                        await model.refreshCapabilities()
                         do { try await Task.sleep(for: .seconds(15)) } catch { return }
                     }
                 }

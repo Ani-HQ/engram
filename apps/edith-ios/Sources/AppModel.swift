@@ -25,6 +25,8 @@ struct LiveGateItem: Identifiable {
 final class AppModel: ObservableObject {
     let relay = EdithRelaySession()
     let notifications = NotificationManager()
+    let spawner = SpawnSessionCoordinator()
+    private var spawnObservation: AnyCancellable?
     @Published private(set) var gateway: GatewayClient?
     @Published private(set) var hosts: [HostBinding] = []
     @Published private(set) var activeHost: HostBinding?
@@ -61,6 +63,9 @@ final class AppModel: ObservableObject {
 
     init() {
         relay.onGatesChanged = { [weak self] in self?.syncNotifications() }
+        relay.onHostCaps = { [weak self] binding in self?.applyCaps(binding.capsMask, for: binding, source: .host) }
+        relay.onSpawnResult = { [weak self] result in self?.spawner.handle(result) }
+        configureSpawner()
         notifications.onAction = { [weak self] id, action in await self?.handle(id, action) }
         notifications.onDeviceToken = { [weak self] _, _ in await self?.syncAPNsRegistration() }
         notifications.onRemoteAction = { [weak self] id, kind, action in await self?.handleRemote(id, kind, action) }
@@ -126,7 +131,7 @@ final class AppModel: ObservableObject {
         guard confirmed else { return false }
         guard self.gateway === gateway else { throw CancellationError() }
         try activate(gateway)
-        if activeHost?.id != claim.binding.id, hosts.contains(claim.binding) {
+        if activeHost?.id != claim.binding.id, hosts.contains(where: { $0.matchesPinnedIdentity(claim.binding) }) {
             select(claim.binding)
         }
         await syncAPNsRegistration()
@@ -142,11 +147,67 @@ final class AppModel: ObservableObject {
     }
 
     func select(_ binding: HostBinding) {
-        guard let gateway, hosts.contains(binding) else { return }
+        guard let gateway, let current = hosts.first(where: { $0.matchesPinnedIdentity(binding) }) else { return }
         path = []
         approval = nil
-        activeHost = binding
-        relay.connect(binding, gateway: gateway)
+        activeHost = current
+        relay.connect(current, gateway: gateway)
+    }
+
+    // MARK: - Capabilities
+
+    /// Mirrors a grant change into Keychain, `hosts`, `activeHost` and the live
+    /// relay binding in place. Never reconnects or re-pairs.
+    func applyCaps(_ mask: Int, for binding: HostBinding, source: CapabilitySource) {
+        guard DeviceCapabilities.isValidReported(mask),
+              let stored = hosts.first(where: { $0.matchesPinnedIdentity(binding) }) else { return }
+        let isActive = activeHost?.matchesPinnedIdentity(stored) == true
+        guard CapabilityReconciler.shouldApply(source, hostReportedOnActiveConnection: isActive && relay.hostReportedCaps)
+        else { return }
+        let updated = stored.withCaps(mask)
+        // Keychain persistence is best-effort; the in-memory grant still updates.
+        _ = try? gateway?.updateCaps(mask, for: stored)
+        if stored.capsMask != updated.capsMask {
+            hosts = CapabilityReconciler.replacing(updated, in: hosts)
+        }
+        if isActive {
+            activeHost = updated
+            relay.refreshCaps(updated)
+        }
+    }
+
+    /// Pulls the gateway's mirrored grants (e.g. after the Mac changed them).
+    func refreshCapabilities() async {
+        guard let gateway, gateway.workspaceID != nil else { return }
+        let original = scope
+        guard let devices = try? await gateway.devices(), original == scope else { return }
+        for updated in CapabilityReconciler.changes(for: hosts, devices: devices) {
+            applyCaps(updated.capsMask, for: updated, source: .gateway)
+        }
+    }
+
+    private func configureSpawner() {
+        spawner.send = { [weak self] operation in
+            guard let self else { throw RelayFailure.disconnected }
+            try await self.relay.spawn(operation)
+        }
+        spawner.deliver = { [weak self] session, bytes in
+            guard let self, self.relay.permits(.pty(bytes), in: session) else { return false }
+            do {
+                try await self.relay.send(.pty(bytes), to: session)
+                return true
+            } catch {
+                return false
+            }
+        }
+        spawner.canDeliverPrompt = { [weak self] in self?.relay.caps.contains(.ptyWrite) ?? false }
+        spawner.onCheckStatus = { [weak self] in
+            await self?.relay.refreshHostCatalog()
+            await self?.refreshCapabilities()
+        }
+        spawnObservation = relay.$sessions.sink { [weak self] sessions in
+            self?.spawner.observe(sessions)
+        }
     }
 
     func revoke(_ deviceID: String) async throws -> Revocation {

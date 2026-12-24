@@ -2,13 +2,22 @@ import Foundation
 
 /// One authenticated session epoch. A missing base revision requires a fresh
 /// snapshot. Neither failed deltas nor partial snapshots change visible rows.
+/// Plain-text validation is unchanged; colors arrive separately as
+/// `TerminalExt::Style` runs for the matching revision and are best-effort.
 struct TerminalScreen {
     private(set) var lines: [String] = []
+    /// Style runs per visible row, reset whenever the row's text changes.
+    private(set) var styles: [[TerminalRun]] = []
     private(set) var cols = 0
     private(set) var cursorRow = 0
     private(set) var cursorCol = 0
     private(set) var revision: UInt64?
+    /// The host has proven it speaks msg_type 8 by sending a Style frame.
+    private(set) var supportsTerminalExt = false
+    private(set) var history = TerminalHistory()
     private var pending: [UInt64: Pending] = [:]
+
+    var rows: Int { lines.count }
 
     private struct Pending {
         let rev: UInt64
@@ -20,6 +29,24 @@ struct TerminalScreen {
     init() {}
 
     mutating func discardPartialSnapshots() { pending.removeAll() }
+
+    /// Applies a Style part. Scrolled lines always join history (they are keyed
+    /// by seq); row runs apply only to the exact revision they overlay.
+    @discardableResult
+    mutating func apply(style: TerminalStylePart) -> Bool {
+        supportsTerminalExt = true
+        if !style.scrolled.isEmpty { history.append(contentsOf: style.scrolled) }
+        guard let revision, style.rev == revision else { return false }
+        for (row, runs) in style.rows where styles.indices.contains(row) {
+            styles[row] = runs
+        }
+        return true
+    }
+
+    mutating func merge(page: TerminalScrollbackPage) {
+        supportsTerminalExt = true
+        history.merge(page)
+    }
 
     mutating func apply(patch: [String: Any]) throws {
         let rev = try decimal(patch["rev"])
@@ -47,14 +74,18 @@ struct TerminalScreen {
               (0..<rows).contains(cursorRow), (0..<cols).contains(cursorCol) else { throw ScreenError.invalid }
         if delta, cols != self.cols || rows != lines.count { throw ScreenError.gap }
         var updated = delta ? lines : Array(repeating: "", count: rows)
+        var updatedStyles = delta ? styles : Array(repeating: [], count: rows)
         var seen = Set<Int>()
         for (row, text) in changes {
             guard updated.indices.contains(row), seen.insert(row).inserted, text.utf8.count <= 4 * cols else {
                 throw ScreenError.invalid
             }
-            updated[row] = text
+            // Same scalar count, so style offsets still line up.
+            updated[row] = TerminalSanitizer.clean(text)
+            updatedStyles[row] = []
         }
         lines = updated
+        styles = updatedStyles
         self.cols = cols
         self.cursorRow = cursorRow
         self.cursorCol = cursorCol

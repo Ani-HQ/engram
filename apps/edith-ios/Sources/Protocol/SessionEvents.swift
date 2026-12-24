@@ -161,7 +161,8 @@ struct SessionGate: Identifiable, Equatable {
 
 struct LiveSession: Identifiable {
     struct Entry: Identifiable {
-        enum Kind { case text, diff, resolution }
+        /// `terminal` is raw PTY output: sanitized plain text, never Markdown.
+        enum Kind { case text, diff, resolution, terminal }
         let id: UInt64
         let kind: Kind
         let text: String
@@ -179,6 +180,10 @@ struct LiveSession: Identifiable {
     var gates: [SessionGate] = []
     var taint = ""
     var awaitingSnapshot = false
+    /// Device caps the host reported in this session's descriptor.
+    var reportedCaps: Int?
+    /// Sequence of the envelope that carried `reportedCaps`.
+    var reportedCapsSequence: UInt64?
 
     var displayTitle: String {
         if let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -222,13 +227,57 @@ struct LiveSession: Identifiable {
         }
     }
 
+    /// Raw PTY bytes as display text: escape sequences and controls are
+    /// dropped (newlines and tabs kept), BiDi overrides neutralized.
+    static func plainTerminalText(_ bytes: [UInt8]) -> String {
+        let decoded = String(decoding: bytes, as: UTF8.self)
+        var scalars = String.UnicodeScalarView()
+        var escape = false
+        var csi = false
+        var string = false // OSC, DCS, APC, PM and SOS bodies run until BEL or ST.
+        for scalar in decoded.unicodeScalars {
+            let value = scalar.value
+            if string {
+                if value == 0x07 { string = false }
+                else if value == 0x1b { string = false; escape = true }
+                continue
+            }
+            if csi {
+                if (0x40...0x7e).contains(value) { csi = false; escape = false }
+                continue
+            }
+            if escape {
+                escape = false
+                if value == 0x5b { csi = true }
+                else if [0x5d, 0x50, 0x5f, 0x5e, 0x58].contains(value) { string = true }
+                continue
+            }
+            if value == 0x1b { escape = true; continue }
+            if value == 0x0a || value == 0x09 { scalars.append(scalar); continue }
+            if TerminalSanitizer.isUnsafe(scalar) { continue }
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+
     /// Returns a recovery command only if the screen needs a fresh base.
     mutating func apply(_ envelope: SessionEnvelope) throws -> WireObject? {
         guard id == envelope.id, epoch == envelope.epoch else { throw RelayFailure.malformed }
         let seq = envelope.sequence
         if let lastSequence, seq <= lastSequence { return nil }
         lastSequence = seq
-        guard let body = envelope.body as? WireObject, let event = body["Event"] as? WireObject else { return nil }
+        guard let body = envelope.body as? WireObject else { return nil }
+        if let ext = body["Terminal"] {
+            // Styling is best-effort: a bad frame never corrupts text or
+            // forces a snapshot.
+            switch try? TerminalExtDecoder.decode(ext) {
+            case .style(let style): screen.apply(style: style)
+            case .scrollbackPage(let page): screen.merge(page: page)
+            case nil: break
+            }
+            return nil
+        }
+        guard let event = body["Event"] as? WireObject else { return nil }
         if let update = event["Status"] as? WireObject {
             tier = update["tier"] as? String
             status = update["status"] as? String
@@ -245,6 +294,11 @@ struct LiveSession: Identifiable {
                     if let ro = meta["readOnly"] as? Bool {
                         readOnly = ro
                     }
+                    if let caps = meta["caps"] as? NSNumber, CFGetTypeID(caps) != CFBooleanGetTypeID(),
+                       let mask = Int(exactly: caps), DeviceCapabilities.isValidReported(mask) {
+                        reportedCaps = mask
+                        reportedCapsSequence = seq
+                    }
                 } else if text.hasPrefix("\u{1e}\u{1e}") {
                     append(String(text.dropFirst()), kind: .text, sequence: seq)
                 } else {
@@ -253,7 +307,7 @@ struct LiveSession: Identifiable {
             } else if let diff = payload["Diff"] as? String {
                 append(diff, kind: .diff, sequence: seq)
             } else if let bytes = payload["PtyChunk"] as? [UInt8] {
-                append(String(decoding: bytes, as: UTF8.self), kind: .text, sequence: seq)
+                append(Self.plainTerminalText(bytes), kind: .terminal, sequence: seq)
             } else {
                 // A single-session bridge can emit a patch before its first Status.
                 if tier == nil { tier = "LivePty" }
