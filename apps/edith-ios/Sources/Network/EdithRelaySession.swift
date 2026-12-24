@@ -387,8 +387,10 @@ final class EdithRelaySession: ObservableObject {
         let caps = binding.caps
         switch command {
         case .decide(let gate, _):
+            let key = Self.gateKey(session: live, gate: gate)
             return live.tier == "NativeRpc" && caps.contains(.decide) && live.gates.contains(gate)
-                && !gate.submitted && gate.expiresAt > .now && !gate.summary.isEmpty
+                && !gate.submitted && !unconfirmedGateKeys.contains(key)
+                && gate.expiresAt > .now && !gate.summary.isEmpty
         case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps.contains(.steer)
         case .pty: return live.tier == "LivePty" && caps.contains(.ptyWrite) && !live.readOnly
         case .interrupt:
@@ -471,6 +473,7 @@ final class EdithRelaySession: ObservableObject {
             if let decideKey {
                 sendingGateKeys.remove(decideKey)
                 unconfirmedGateKeys.insert(decideKey)
+                onGatesChanged?()
             }
             throw error
         }

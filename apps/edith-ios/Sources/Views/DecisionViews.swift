@@ -112,7 +112,17 @@ struct AttentionInboxView: View {
     }
 
     var body: some View {
-        let suffix = model.isPartialInbox ? "+" : ""
+        let suffix = model.moreRequests ? "+" : ""
+        let partialNotice: String? = {
+            if model.moreRequests && model.moreReported {
+                return "Showing latest 200 requests. Older open tasks were not checked."
+            } else if model.moreRequests {
+                return "Showing latest 200 requests. Older requests may not be listed."
+            } else if model.moreReported {
+                return "Older open tasks were not checked."
+            }
+            return nil
+        }()
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s4) {
                 EdithSegmented(
@@ -123,9 +133,9 @@ struct AttentionInboxView: View {
                     ]
                 )
 
-                if model.isPartialInbox {
+                if let partialNotice {
                     Notice(
-                        text: "Showing the first page of requests. Some older items may not be listed.",
+                        text: partialNotice,
                         icon: "circle-alert",
                         tone: .warning
                     )
@@ -155,8 +165,10 @@ struct AttentionInboxView: View {
                         } else if model.isPartialInbox {
                             EmptyStateCard(
                                 glyph: "inbox",
-                                title: "Nothing on this page",
-                                message: "Additional requests exist beyond the first page.",
+                                title: model.moreRequests ? "Nothing on this page" : "No requests listed",
+                                message: model.moreRequests && model.moreReported
+                                    ? "Showing latest 200 requests. Older open tasks were not checked."
+                                    : (model.moreRequests ? "Showing latest 200 requests. Pull down to refresh." : "Older open tasks were not checked."),
                                 actionTitle: "Refresh",
                                 action: { Task { await model.refresh() } },
                                 centered: true
@@ -251,13 +263,21 @@ struct AttentionDetailView: View {
                     SurfaceCard(padding: DS.s5) {
                         InlineLoader("Checking request…", centered: true)
                     }
-                } else if lookupError == nil && model.refreshError == nil && (lookupState == .notFound || !model.isPartialInbox) {
+                } else if lookupError == nil && model.refreshError == nil {
                     EmptyStateCard(
                         glyph: "inbox",
                         title: "Request no longer available",
-                        message: "Check its status in the agent.",
-                        actionTitle: "Go back",
-                        action: { dismiss() },
+                        message: model.isPartialInbox && lookupState != .notFound
+                            ? "It isn’t on this page. Refresh to check again."
+                            : "Check its status in the agent.",
+                        actionTitle: model.isPartialInbox && lookupState != .notFound ? "Refresh" : "Go back",
+                        action: {
+                            if model.isPartialInbox && lookupState != .notFound {
+                                Task { await loadDetail() }
+                            } else {
+                                dismiss()
+                            }
+                        },
                         centered: true
                     )
                 }
@@ -271,9 +291,9 @@ struct AttentionDetailView: View {
         .navigationTitle("Review request")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await loadDetail() }
-        .task(id: id) {
+        .task(id: "\(id):\(model.hasLoadedRequests)") {
             if model.requests.first(where: { $0.id == id }) == nil,
-               model.hasLoadedRequests, model.isPartialInbox {
+               model.hasLoadedRequests, model.isPartialInbox, lookupState == .idle {
                 await fetchByID()
             }
         }
@@ -309,8 +329,8 @@ struct NativeReview: View {
     @State private var activeSubmissionKey: String?
     @FocusState private var noteFocused: Bool
 
-    private var resolvingAny: Bool { model.resolving != nil }
-    private var isResolvingThis: Bool { model.resolving == request.id }
+    private var resolvingAny: Bool { model.resolving != nil || activeSubmissionKey != nil }
+    private var isResolvingThis: Bool { model.resolving == request.id || activeSubmissionKey != nil }
     private var uncertain: Bool { model.uncertain.contains(request.id) }
     private var isPendingActionable: Bool { request.status == "pending" && request.canDecide }
     private var statusDisplay: (text: String, tone: StatusTone, pulsing: Bool) {
@@ -485,6 +505,7 @@ struct NativeReview: View {
                         }
                         .buttonStyle(PrimaryAction(isLoading: sendingReply))
                         .disabled(resolvingAny || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf16.count > 1000)
+                        .accessibilityValue(sendingReply ? "Submitting…" : "")
                     } else if request.interactiveOptions.isEmpty {
                         let loadingSide: ApprovalActionPair.LoadingSide? = isResolvingThis
                             ? (activeSubmissionKey == "deny" ? .deny : .approve)
@@ -514,8 +535,8 @@ struct NativeReview: View {
                 }
             }
         }
-        .onChange(of: model.resolving) { _, current in
-            if current == nil { activeSubmissionKey = nil }
+        .onChange(of: model.resolving) { old, current in
+            if old != nil && current == nil { activeSubmissionKey = nil }
         }
     }
 
@@ -572,7 +593,7 @@ struct NativeReview: View {
         }
         .buttonStyle(OptionCardButtonStyle(tone: option.interactive ? tone : .neutral, disabled: isDisabled))
         .disabled(isDisabled)
-        .accessibilityValue(isOptionLoading ? "Sending" : "")
+        .accessibilityValue(isOptionLoading ? "Submitting…" : "")
     }
 
     private func submit(_ choice: String, _ option: String? = nil) {
@@ -602,6 +623,9 @@ struct GateReview: View {
     @State private var reply = ""
     @State private var sendState: SendState
     @State private var sendingChoice: ApprovalActionPair.LoadingSide = .approve
+    @State private var checkingHost = false
+    @State private var checkHostMessage: String?
+    @State private var checkHostIsError = false
     @FocusState private var replyFocused: Bool
 
     init(session: LiveSession, gate: SessionGate, initialSendState: SendState = .idle) {
@@ -717,9 +741,16 @@ struct GateReview: View {
                             text: message,
                             icon: "triangle-alert",
                             tone: .warning,
-                            actionTitle: "Check host"
+                            actionTitle: checkingHost ? "Checking…" : "Check host"
                         ) {
-                            Task { try? await relay.refreshHostCatalog() }
+                            checkHost()
+                        }
+                        if let checkHostMessage {
+                            Notice(
+                                text: checkHostMessage,
+                                icon: checkHostIsError ? "circle-alert" : "info",
+                                tone: checkHostIsError ? .danger : .neutral
+                            )
                         }
                     } else if case .failed(let message) = sendState {
                         if relay.permits(.decide(gate, .deny), in: session) {
@@ -730,15 +761,24 @@ struct GateReview: View {
                                 actionTitle: "Try again"
                             ) {
                                 sendState = .idle
+                                checkHostMessage = nil
+                                checkHostIsError = false
                             }
                         } else {
                             Notice(
                                 text: message,
                                 icon: "circle-alert",
                                 tone: .danger,
-                                actionTitle: "Check host"
+                                actionTitle: checkingHost ? "Checking…" : "Check host"
                             ) {
-                                Task { try? await relay.refreshHostCatalog() }
+                                checkHost()
+                            }
+                            if let checkHostMessage {
+                                Notice(
+                                    text: checkHostMessage,
+                                    icon: checkHostIsError ? "circle-alert" : "info",
+                                    tone: checkHostIsError ? .danger : .neutral
+                                )
                             }
                         }
                     } else if isSent {
@@ -897,14 +937,38 @@ struct GateReview: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func checkHost() {
+        guard !checkingHost else { return }
+        checkingHost = true
+        checkHostMessage = nil
+        checkHostIsError = false
+        Task {
+            defer { checkingHost = false }
+            do {
+                try await relay.refreshHostCatalog()
+                checkHostMessage = "Requested a live session refresh. If this prompt stays unconfirmed, check the session on your Mac."
+            } catch {
+                checkHostIsError = true
+                checkHostMessage = "Couldn’t reach your Mac to refresh session state. Check the session on your Mac."
+            }
+        }
+    }
+
     private func submit(_ choice: GateChoice, side: ApprovalActionPair.LoadingSide) {
         sendingChoice = side
         sendState = .sending
+        checkHostMessage = nil
+        checkHostIsError = false
+        let gateKey = EdithRelaySession.gateKey(session: session, gate: gate)
         Task {
             let ok = await model.send(.decide(gate, choice), to: session)
-            sendState = ok
-                ? .sent
-                : .unconfirmed("Delivery unconfirmed. Check the session on your Mac before responding again.")
+            if ok {
+                sendState = .sent
+            } else if relay.unconfirmedGateKeys.contains(gateKey) {
+                sendState = .unconfirmed("Delivery unconfirmed. Check the session on your Mac before responding again.")
+            } else {
+                sendState = .failed("Couldn’t send decision. Check your reply and try again.")
+            }
         }
     }
 }
@@ -950,6 +1014,7 @@ struct ApprovalActionPair: View {
         }
         .buttonStyle(DestructiveAction(isLoading: denyLoading))
         .disabled(loadingSide != nil)
+        .accessibilityValue(denyLoading ? "Submitting…" : "")
     }
 
     private var approveButton: some View {
@@ -958,6 +1023,7 @@ struct ApprovalActionPair: View {
         }
         .buttonStyle(PrimaryAction(isLoading: approveLoading))
         .disabled(approveDisabled || loadingSide != nil)
+        .accessibilityValue(approveLoading ? "Submitting…" : "")
     }
 
     private var stacked: some View {

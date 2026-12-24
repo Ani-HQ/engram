@@ -6,6 +6,7 @@ struct SessionDetailView: View {
     let epoch: UInt64
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var confirmInterrupt = false
     @State private var showingReviews = false
 
@@ -160,7 +161,7 @@ struct SessionDetailView: View {
                     NavigationStack {
                         ScrollView {
                             VStack(spacing: DS.s4) {
-                                ForEach(session.gates) { gate in GateReview(session: session, gate: gate) }
+                                ForEach(activeGates) { gate in GateReview(session: session, gate: gate) }
                                 ForEach(sessionRequests) { request in NativeReview(request: request).id(request.id) }
                             }
                             .padding(.horizontal, DS.s5)
@@ -192,36 +193,57 @@ struct SessionDetailView: View {
         let isRunning = tone == .accent && session.statusText == "Running"
         let isReadOnly = !relay.permits(.pty(Data()), in: session)
 
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: DS.s2) {
-                StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
-                StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
-                if isReadOnly {
-                    StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                }
-                Spacer(minLength: DS.s1)
-                if let subtitle = sessionSubtitle(for: session) {
-                    Text(subtitle)
-                        .font(Theme.meta)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            VStack(alignment: .leading, spacing: DS.s1) {
-                HStack(spacing: DS.s2) {
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DS.s1) {
                     StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
                     StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
                     if isReadOnly {
                         StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
                     }
+                    if let subtitle = sessionSubtitle(for: session) {
+                        Text(subtitle)
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
                 }
-                if let subtitle = sessionSubtitle(for: session) {
-                    Text(subtitle)
-                        .font(Theme.meta)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: DS.s2) {
+                        StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
+                        StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
+                        if isReadOnly {
+                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                        }
+                        Spacer(minLength: DS.s1)
+                        if let subtitle = sessionSubtitle(for: session) {
+                            Text(subtitle)
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: DS.s1) {
+                        HStack(spacing: DS.s2) {
+                            StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
+                            StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
+                        }
+                        HStack(spacing: DS.s2) {
+                            if isReadOnly {
+                                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                            }
+                            if let subtitle = sessionSubtitle(for: session) {
+                                Text(subtitle)
+                                    .font(Theme.meta)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -505,7 +527,7 @@ private struct LiveTerminalPanel: View {
     @State private var lastPage = ContinuousClock.now - .seconds(10)
     @State private var scrollbackState: TerminalScrollbackState = .idle
     @State private var scrollbackTimeout: Task<Void, Never>?
-    @State private var requestedHistoryVersion: UInt64?
+    @State private var requestedResponseCount: UInt64?
 
     private var key: String { "\(session.id):\(session.epoch):\(relay.connectionGeneration)" }
     private var canResize: Bool { relay.permits(.resize(cols: 80, rows: 24), in: session) }
@@ -522,6 +544,7 @@ private struct LiveTerminalPanel: View {
             cursor: cursor,
             sizeLocked: resize.sizeLocked,
             resizeUnconfirmed: resize.resizeUnconfirmed,
+            resizeSendFailed: resize.resizeStatus == .sendFailed,
             scrollbackState: session.screen.history.exhausted ? .exhausted : scrollbackState,
             onViewport: { size in
                 viewport = size
@@ -549,11 +572,11 @@ private struct LiveTerminalPanel: View {
         .onChange(of: session.screen.revision) {
             resize.hostReported(cols: session.screen.cols, rows: session.screen.rows)
         }
-        .onChange(of: session.screen.history.version) { _, nextVersion in
-            if let requested = requestedHistoryVersion, nextVersion != requested {
+        .onChange(of: session.screen.history.scrollbackResponseCount) { _, nextCount in
+            if let requested = requestedResponseCount, nextCount != requested {
                 scrollbackTimeout?.cancel()
                 scrollbackTimeout = nil
-                requestedHistoryVersion = nil
+                requestedResponseCount = nil
                 scrollbackState = session.screen.history.exhausted ? .exhausted : .idle
             }
         }
@@ -587,17 +610,17 @@ private struct LiveTerminalPanel: View {
             return
         }
         lastPage = now
-        let startVersion = history.version
-        requestedHistoryVersion = startVersion
+        let startCount = history.scrollbackResponseCount
+        requestedResponseCount = startCount
         scrollbackState = .loading
         let target = session
         scrollbackTimeout?.cancel()
         scrollbackTimeout = Task {
             try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled, scrollbackState == .loading,
-                  session.screen.history.version == startVersion else { return }
+                  session.screen.history.scrollbackResponseCount == startCount else { return }
             scrollbackState = .failed("Timed out loading earlier output.")
-            requestedHistoryVersion = nil
+            requestedResponseCount = nil
         }
         Task {
             do {
@@ -605,7 +628,7 @@ private struct LiveTerminalPanel: View {
             } catch {
                 scrollbackTimeout?.cancel()
                 scrollbackTimeout = nil
-                requestedHistoryVersion = nil
+                requestedResponseCount = nil
                 scrollbackState = .failed("Couldn’t load earlier output.")
             }
         }

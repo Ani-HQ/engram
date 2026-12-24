@@ -131,4 +131,23 @@ final class TerminalResizeTests: XCTestCase {
         resize.hostReported(cols: 45, rows: 20)
         XCTAssertEqual(resize.resizeStatus, .idle, "exact cols and rows clears state")
     }
+
+    func testSameGridViewportUpdateDoesNotCancelActiveConfirmation() async throws {
+        let resize = TerminalResizeCoordinator(debounce: .milliseconds(10), confirmWindow: .milliseconds(60))
+        var sent = 0
+        resize.send = { _ in sent += 1; return true }
+        resize.hostReported(cols: 120, rows: 40)
+
+        // 351x310 -> 45x20
+        resize.update(viewport: CGSize(width: 351, height: 310), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(resize.resizeStatus, .pending)
+
+        // 354x312 also resolves to 45x20 — must NOT cancel the active confirmation timer.
+        resize.update(viewport: CGSize(width: 354, height: 312), metrics: metrics, key: "a:1:1", enabled: true)
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(resize.resizeStatus, .unconfirmed, "confirmation timer must survive same-grid updates")
+    }
 }

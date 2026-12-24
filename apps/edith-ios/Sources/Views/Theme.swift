@@ -861,7 +861,11 @@ struct StatusPill: View {
         .foregroundStyle(tone.foreground)
         .padding(.horizontal, compact ? 8 : 10)
         .padding(.vertical, compact ? 3 : 5)
-        .background(tone.background, in: Capsule())
+        .background {
+            // Opaque backing keeps pill label contrast >= 4.5:1 even inside pressed rows.
+            Capsule().fill(Theme.surface)
+            Capsule().fill(tone.background)
+        }
         .overlay {
             Capsule()
                 .strokeBorder(tone.border, lineWidth: DS.hairline)
