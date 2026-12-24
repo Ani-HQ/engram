@@ -33,6 +33,23 @@ final class EdithDesignSystemTests: XCTestCase {
         let darkThumbContrast = contrastRatio(EdithBrand.accentInkHex.dark, EdithBrand.accentHex.dark)
         XCTAssertGreaterThan(lightThumbContrast, 5.3)
         XCTAssertGreaterThan(darkThumbContrast, 9.3)
+
+        // M-7: Light-mode accent text on raised and opaque white-blended accent tint must meet WCAG AA (>= 4.5:1).
+        XCTAssertEqual(EdithBrand.accentTextHex.light, 0x0C6B48)
+        XCTAssertEqual(EdithBrand.accentTintHex.light, 0xE9F3F0)
+        XCTAssertEqual(EdithBrand.accentTintHex.lightAlpha, 1)
+        let accentTextOnRaised = contrastRatio(EdithBrand.accentTextHex.light, EdithBrand.raisedHex.light)
+        let accentTextOnTint = contrastRatio(EdithBrand.accentTextHex.light, EdithBrand.accentTintHex.light)
+        let primaryAccentOnOpaqueTint = contrastRatio(EdithBrand.accentHex.light, EdithBrand.accentTintHex.light)
+        let darkAccentTextOnRaised = contrastRatio(EdithBrand.accentTextHex.dark, EdithBrand.raisedHex.dark)
+        XCTAssertGreaterThanOrEqual(accentTextOnRaised, 4.5)
+        XCTAssertGreaterThanOrEqual(accentTextOnTint, 4.5)
+        XCTAssertGreaterThanOrEqual(primaryAccentOnOpaqueTint, 4.5)
+        XCTAssertGreaterThanOrEqual(darkAccentTextOnRaised, 4.5)
+
+        // M-8: Full-opacity primary and danger approval option text meets WCAG AA.
+        let dangerOnLightSurface = contrastRatio(EdithBrand.dangerHex.light, EdithBrand.surfaceHex.light)
+        XCTAssertGreaterThanOrEqual(dangerOnLightSurface, 4.5)
     }
 
     func testPixelLoaderPhaseMapsAndStaticFallback() {
@@ -160,13 +177,23 @@ final class EdithDesignSystemTests: XCTestCase {
         XCTAssertTrue(replied.isEmpty)
         XCTAssertEqual(hud.items.count, 1)
 
-        // Non-empty answer dispatches and dismisses.
+        // Non-empty answer marks pending and dispatches without prematurely dismissing (M-5).
         hud.draftNotes[question.stableAlertKey] = "Choose A"
         hud.submitSteer(for: question, decision: "reply")
         XCTAssertEqual(replied, ["Choose A"])
-        XCTAssertTrue(hud.items.isEmpty)
+        XCTAssertEqual(hud.items.count, 1)
+        XCTAssertTrue(hud.pendingAlertKeys.contains(question.stableAlertKey))
 
-        // Explicit approve/deny on permission dispatch cleanly.
+        // Duplicate submit while pending is ignored.
+        hud.submitSteer(for: question, decision: "reply")
+        XCTAssertEqual(replied, ["Choose A"])
+
+        // Dismiss runs only after confirmation.
+        hud.dismiss(alertKey: question.stableAlertKey)
+        XCTAssertTrue(hud.items.isEmpty)
+        XCTAssertFalse(hud.pendingAlertKeys.contains(question.stableAlertKey))
+
+        // Explicit approve/deny on permission stays pending until confirmed or restored on error.
         let perm = try JSONDecoder().decode(ApprovalEntry.self, from: Data("""
         {"kind":"permission","id":"p1","title":"Run bash","subtitle":"ls"}
         """.utf8))
@@ -175,7 +202,376 @@ final class EdithDesignSystemTests: XCTestCase {
         hud.submitSteer(for: perm, decision: "deny")
         XCTAssertEqual(denied, ["Use --dry-run"])
         XCTAssertTrue(approved.isEmpty)
+        XCTAssertEqual(hud.items.count, 1)
+        XCTAssertTrue(hud.pendingAlertKeys.contains(perm.stableAlertKey))
+
+        hud.restore(item: perm, alertKey: perm.stableAlertKey, error: "Could not apply decision (HTTP 0).")
+        XCTAssertFalse(hud.pendingAlertKeys.contains(perm.stableAlertKey))
+        XCTAssertEqual(hud.alertErrors[perm.stableAlertKey], "Could not apply decision (HTTP 0).")
+        XCTAssertEqual(hud.items.count, 1)
+    }
+
+    @MainActor
+    func testScopeSaveErrorIsSeparateFromHintAndRetriesOriginalPayload() async throws {
+        // M-1: Failed permission save stores original mode/spheres in scopeSaveErrors, never scopeHints.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        controller.updateScope(connectionId: "conn_1", tokenName: "tok_a", accessMode: "read", spheres: ["work"])
+        XCTAssertTrue(controller.savingScopeConnectionIds.contains("conn_1"))
+        let firstReply = try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_1",
+            "tokenName": "tok_a",
+            "accessMode": "read",
+            "spheres": ["work"],
+        ])
+        firstReply(0, nil, nil)
+
+        XCTAssertFalse(controller.savingScopeConnectionIds.contains("conn_1"))
+        XCTAssertNil(controller.scopeHints["conn_1"])
+        let savedError = try XCTUnwrap(controller.scopeSaveErrors["conn_1"])
+        XCTAssertEqual(savedError.accessMode, "read")
+        XCTAssertEqual(savedError.spheres, ["work"])
+        XCTAssertEqual(savedError.tokenName, "tok_a")
+        XCTAssertEqual(controller.actionFeedback?.tone, .danger)
+
+        // Retry resends the exact original restriction, never ["all"].
+        controller.retryScopeSave(connectionId: "conn_1")
+        XCTAssertTrue(controller.savingScopeConnectionIds.contains("conn_1"))
+        XCTAssertNil(controller.scopeSaveErrors["conn_1"])
+        let retryReply = try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_1",
+            "tokenName": "tok_a",
+            "accessMode": "read",
+            "spheres": ["work"],
+        ])
+        retryReply(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertFalse(controller.savingScopeConnectionIds.contains("conn_1"))
+        XCTAssertNil(controller.scopeSaveErrors["conn_1"])
+        XCTAssertEqual(controller.actionFeedback?.message, "Permissions updated")
+        _ = try admin.take("GET", "/admin/overview")
+    }
+
+    @MainActor
+    func testScopeSaveGuardBlocksConcurrentTogglesPerConnection() async throws {
+        // M-2: While a save for conn_1 is in-flight, rapid toggles on conn_1 are ignored; conn_2 remains independent.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        controller.toggleCompartmentScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read_write",
+            currentSpheres: ["work", "projects", "personal"],
+            toggling: "work"
+        )
+        let conn1Reply = try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_1",
+            "accessMode": "read_write",
+            "spheres": ["projects", "personal"],
+        ])
+
+        // Rapid second toggle and mode change on conn_1 must be dropped while in-flight.
+        controller.toggleCompartmentScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read_write",
+            currentSpheres: ["work", "projects", "personal"],
+            toggling: "projects"
+        )
+        controller.updateScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read",
+            spheres: ["projects", "personal"]
+        )
+        XCTAssertTrue(admin.isEmpty, "Concurrent toggles on the same connection must be blocked while saving")
+
+        // A different connection can still save independently.
+        controller.updateScope(
+            connectionId: "conn_2",
+            tokenName: nil,
+            accessMode: "read",
+            spheres: ["clients"]
+        )
+        let conn2Reply = try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_2",
+            "accessMode": "read",
+            "spheres": ["clients"],
+        ])
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_1", "conn_2"])
+
+        conn1Reply(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_2"])
+        let ov1 = try admin.take("GET", "/admin/overview")
+        ov1(500, nil, nil)
+        conn2Reply(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertTrue(controller.savingScopeConnectionIds.isEmpty)
+        XCTAssertTrue(admin.isEmpty)
+    }
+
+    @MainActor
+    func testQuickDelegateGuardsKeyboardGrantAndDuplicateLaunches() async throws {
+        // M-3: Return key must NOT grant a sphere; launchQuickDelegate checks !isLaunchingHandoff and valid target.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        let ov = try JSONDecoder().decode(AdminOverview.self, from: Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "localAgents": [
+            {
+              "harness": "cursor", "label": "Cursor", "category": "ide", "configPath": "/tmp/cursor.json",
+              "installed": true, "connected": true,
+              "connectionMode": "hub", "connectionId": "conn_c", "accessMode": "read_write",
+              "spheres": ["work"], "canManageScope": true, "launchMode": "desktop_app",
+              "promptAutoInjected": false, "iconSymbol": "terminal"
+            }
+          ]
+        }
+        """.utf8))
+
+        controller.delegatePrompt = "Audit personal notes"
+        controller.delegateSphere = "personal"
+        controller.delegateTargetId = "local:cursor"
+
+        // Keyboard Return when needsGrant == true must be blocked.
+        controller.launchQuickDelegate(ov: ov, viaKeyboard: true)
+        XCTAssertTrue(admin.isEmpty, "Return key must not auto-grant access")
+        XCTAssertFalse(controller.isLaunchingHandoff)
+
+        // Switching to a cleared sphere allows keyboard submit once; second submit while in-flight is blocked.
+        controller.delegateSphere = "work"
+        controller.launchQuickDelegate(ov: ov, viaKeyboard: true)
+        XCTAssertTrue(controller.isLaunchingHandoff)
+        let launchReply = try admin.take("POST", "/admin/handoffs/launch", [
+            "sphere": "work",
+            "grantSphere": false,
+            "objective": "Audit personal notes",
+            "targetHarness": "cursor",
+            "targetLabel": "Cursor",
+            "connectionId": "conn_c",
+        ])
+
+        controller.launchQuickDelegate(ov: ov, viaKeyboard: false)
+        XCTAssertTrue(admin.isEmpty, "Duplicate launch while in-flight must be blocked")
+
+        launchReply(200, Data(#"{"ok":true,"status":"draining","message":"Queued","prompt":"","cwd":"/tmp/work","displayCwd":"~/work","launchMethod":"clipboard_only","promptAutoInjected":false,"copiedToClipboard":false}"#.utf8), nil)
+        XCTAssertFalse(controller.isLaunchingHandoff)
+        XCTAssertEqual(controller.actionFeedback?.message, "Queued")
+        _ = try admin.take("GET", "/admin/overview")
+
+        // No connected targets must not dispatch a launch.
+        let emptyOv = try JSONDecoder().decode(AdminOverview.self, from: Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "localAgents": []
+        }
+        """.utf8))
+        controller.delegatePrompt = "Do work"
+        controller.launchQuickDelegate(ov: emptyOv, viaKeyboard: false)
+        XCTAssertTrue(admin.isEmpty)
+        XCTAssertFalse(controller.isLaunchingHandoff)
+    }
+
+    @MainActor
+    func testActionFeedbackSurvivesOverviewRefresh() async throws {
+        // M-4: Failed decision error stays in actionFeedback after a successful overview refresh updates lastMessage.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        let item = try JSONDecoder().decode(ApprovalEntry.self, from: Data("""
+        {"kind":"permission","id":"p1","title":"Run rm","subtitle":"rm -rf tmp"}
+        """.utf8))
+
+        controller.resolveApproval(item, decision: "deny")
+        try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission",
+            "id": "p1",
+            "decision": "deny",
+        ])(0, nil, nil)
+
+        XCTAssertEqual(controller.actionFeedback?.tone, .danger)
+        XCTAssertEqual(controller.actionFeedback?.message, "Could not apply decision (HTTP 0).")
+
+        let overviewReply = try admin.take("GET", "/admin/overview")
+        overviewReply(200, Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Edith Studio"}
+        }
+        """.utf8), nil)
+
+        // Overview refresh may overwrite lastMessage (which is asynchronous via Task), but actionFeedback stays intact.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(controller.lastMessage, "Edith Studio · Linked")
+        XCTAssertEqual(controller.actionFeedback?.tone, .danger)
+        XCTAssertEqual(controller.actionFeedback?.message, "Could not apply decision (HTTP 0).")
+    }
+
+    @MainActor
+    func testResolveApprovalAndHUDRestoreOnFailure() async throws {
+        // M-5: HUD stays open while resolving and restores with inline error on HTTP 0.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        let hud = AlertHUDController(
+            pendingPairPermissions: PendingPairPermissions(),
+            onApprove: { _, _ in }, onDeny: { _, _ in }, onSelectOption: { _, _ in },
+            onReply: { _, _ in }, onJump: { _ in }, onDismiss: { _ in }
+        )
+        controller.attachHUDControllerForTesting(hud)
+
+        let item = try JSONDecoder().decode(ApprovalEntry.self, from: Data("""
+        {"kind":"permission","id":"p_hud","title":"Push branch","subtitle":"git push"}
+        """.utf8))
+        hud.items = [item]
+
+        controller.resolveApproval(item, decision: "approve")
+        XCTAssertEqual(hud.items.count, 1)
+        XCTAssertTrue(hud.pendingAlertKeys.contains(item.stableAlertKey))
+
+        try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission",
+            "id": "p_hud",
+            "decision": "approve",
+        ])(0, nil, nil)
+        XCTAssertEqual(hud.items.count, 1)
+        XCTAssertFalse(hud.pendingAlertKeys.contains(item.stableAlertKey))
+        XCTAssertEqual(hud.alertErrors[item.stableAlertKey], "Could not apply decision (HTTP 0).")
+        let ovReply = try admin.take("GET", "/admin/overview")
+        ovReply(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // Second attempt succeeds and dismisses the HUD card.
+        controller.resolveApproval(item, decision: "approve")
+        XCTAssertTrue(hud.pendingAlertKeys.contains(item.stableAlertKey))
+        try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission",
+            "id": "p_hud",
+            "decision": "approve",
+        ])(200, Data(#"{"ok":true}"#.utf8), nil)
         XCTAssertTrue(hud.items.isEmpty)
+        XCTAssertFalse(hud.pendingAlertKeys.contains(item.stableAlertKey))
+        _ = try admin.take("GET", "/admin/overview")
+    }
+
+    @MainActor
+    func testBusySetsIsolateConcurrentApprovalsSessionsAndAgents() async throws {
+        // M-6: Acting on B must not unlock A while A is still in-flight.
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        // Approvals
+        let a = try JSONDecoder().decode(ApprovalEntry.self, from: Data("""
+        {"kind":"permission","id":"a","title":"A","subtitle":"cmd a"}
+        """.utf8))
+        let b = try JSONDecoder().decode(ApprovalEntry.self, from: Data("""
+        {"kind":"permission","id":"b","title":"B","subtitle":"cmd b"}
+        """.utf8))
+        controller.resolveApproval(a, decision: "approve")
+        let replyA = try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission", "id": "a", "decision": "approve",
+        ])
+        controller.resolveApproval(b, decision: "deny")
+        let replyB = try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission", "id": "b", "decision": "deny",
+        ])
+        XCTAssertEqual(controller.busyApprovalIds, [a.id, b.id])
+        replyB(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.busyApprovalIds, [a.id])
+        let ovA = try admin.take("GET", "/admin/overview")
+        ovA(500, nil, nil)
+        replyA(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertTrue(controller.busyApprovalIds.isEmpty)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // Sessions
+        let s1 = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data("""
+        {"repoKey":"r1","cwd":"/tmp/r1","runtime":"cursor","label":"Cursor","lastEvent":"Stop","lastSeenMs":1000,"recentTools":[]}
+        """.utf8))
+        let s2 = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data("""
+        {"repoKey":"r2","cwd":"/tmp/r2","runtime":"codex","label":"Codex","lastEvent":"Stop","lastSeenMs":1000,"recentTools":[]}
+        """.utf8))
+        controller.sessionSteerNotes[s1.id] = "First note"
+        controller.sessionSteerNotes[s2.id] = "Second note"
+        controller.steerActiveSession(s1)
+        let steerReply1 = try admin.take("POST", "/admin/sessions/steer", [
+            "runtime": "cursor", "repoKey": "r1", "project": "r1", "note": "First note", "rememberRule": false,
+        ])
+        controller.steerActiveSession(s2)
+        let steerReply2 = try admin.take("POST", "/admin/sessions/steer", [
+            "runtime": "codex", "repoKey": "r2", "project": "r2", "note": "Second note", "rememberRule": false,
+        ])
+        XCTAssertEqual(controller.busySessionSteerIds, [s1.id, s2.id])
+        steerReply1(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.busySessionSteerIds, [s2.id])
+        let ovS = try admin.take("GET", "/admin/overview")
+        ovS(500, nil, nil)
+        steerReply2(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertTrue(controller.busySessionSteerIds.isEmpty)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // Agents
+        controller.connectAgent("cursor")
+        let agentReply1 = try admin.take("POST", "/admin/agents/connect", ["harness": "cursor"])
+        controller.disconnectAgent("codex")
+        let agentReply2 = try admin.take("POST", "/admin/agents/disconnect", ["harness": "codex", "revokeToken": true])
+        XCTAssertEqual(controller.busyHarnesses, ["cursor", "codex"])
+        agentReply2(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.busyHarnesses, ["cursor"])
+        let ovAg = try admin.take("GET", "/admin/overview")
+        ovAg(500, nil, nil)
+        agentReply1(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertTrue(controller.busyHarnesses.isEmpty)
+    }
+
+    @MainActor
+    func testRemoteActionErrorsDrainGuardAndUnlinkFeedback() async throws {
+        // M-10, M-12, M-13
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        // M-10: pair failure sets action-specific title and retry resends pair request.
+        controller.startRemotePairing()
+        try admin.take("POST", "/admin/remote/pair", [:])(500, Data(#"{"error":"gateway_down"}"#.utf8), nil)
+        XCTAssertEqual(controller.remoteActionError?.title, "Couldn’t start pairing")
+        controller.retryRemoteAction()
+        try admin.take("POST", "/admin/remote/pair", [:])(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertNil(controller.remoteActionError)
+        _ = try admin.take("GET", "/admin/remote/status")
+
+        // M-12: forceLaunchDrain guards double-click by drain ID.
+        controller.forceLaunchDrain("drain_1")
+        XCTAssertEqual(controller.busyDrainIds, ["drain_1"])
+        let drainReply = try admin.take("POST", "/admin/handoffs/drain/force", ["drainId": "drain_1"])
+        controller.forceLaunchDrain("drain_1")
+        XCTAssertTrue(admin.isEmpty)
+        drainReply(500, nil, nil)
+        XCTAssertTrue(controller.busyDrainIds.isEmpty)
+        let ovDrain = try admin.take("GET", "/admin/overview")
+        ovDrain(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // M-13: unlinkMac checks response and surfaces error on failure.
+        controller.unlinkMac()
+        try admin.take("POST", "/admin/auth/unlink", [:])(500, nil, nil)
+        XCTAssertEqual(controller.actionFeedback?.tone, .danger)
+        XCTAssertEqual(controller.actionFeedback?.message, "Could not unlink Mac (HTTP 500)")
+        _ = try admin.take("GET", "/admin/overview")
     }
 
     @MainActor

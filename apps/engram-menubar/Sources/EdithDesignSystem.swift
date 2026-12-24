@@ -80,6 +80,8 @@ enum EdithBrand {
     static let inkHex = PaletteHex(light: 0x111615, dark: 0xEDEDED, lightAlpha: 1, darkAlpha: 1)
     static let mutedHex = PaletteHex(light: 0x525E5A, dark: 0xA1AAA6, lightAlpha: 1, darkAlpha: 1)
     static let accentHex = PaletteHex(light: 0x0F7A53, dark: 0x77D9AD, lightAlpha: 1, darkAlpha: 1)
+    static let accentTextHex = PaletteHex(light: 0x0C6B48, dark: 0x77D9AD, lightAlpha: 1, darkAlpha: 1)
+    static let accentTintHex = PaletteHex(light: 0xE9F3F0, dark: 0x77D9AD, lightAlpha: 1, darkAlpha: 0.14)
     static let accentInkHex = PaletteHex(light: 0xFFFFFF, dark: 0x10261B, lightAlpha: 1, darkAlpha: 1)
     static let hairlineHex = PaletteHex(light: 0xE3E8E5, dark: 0x222826, lightAlpha: 1, darkAlpha: 1)
     static let dangerHex = PaletteHex(light: 0xB92B27, dark: 0xF0AAA5, lightAlpha: 1, darkAlpha: 1)
@@ -97,6 +99,7 @@ enum EdithBrand {
     static let tertiary = adaptive(0x5B6762, 0x89948F)
 
     static let accent = adaptive(0x0F7A53, 0x77D9AD)
+    static let accentText = adaptive(0x0C6B48, 0x77D9AD)
     static let accentInk = adaptive(0xFFFFFF, 0x10261B)
     static let accentPress = adaptive(0x085036, 0x6BC89E)
 
@@ -105,14 +108,14 @@ enum EdithBrand {
     static let hairlineStrong = adaptive(0xCDD5D1, 0x343C39)
     static let hoverBorder = adaptive(0x5F6C66, 0x85918B)
 
-    static let success = adaptive(0x0F7A53, 0x83DCB0)
+    static let success = adaptive(0x0C6B48, 0x83DCB0)
     static let warning = adaptive(0x9A5B06, 0xEDC686)
     static let danger = adaptive(0xB92B27, 0xF0AAA5)
 
     static let hover = adaptive(0x111615, 0xEDEDED, lightAlpha: 0.045, darkAlpha: 0.06)
     static let press = adaptive(0x111615, 0xEDEDED, lightAlpha: 0.085, darkAlpha: 0.10)
     static let selected = adaptive(0x0F7A53, 0xEDEDED, lightAlpha: 0.09, darkAlpha: 0.08)
-    static let accentTint = adaptive(0x0F7A53, 0x77D9AD, lightAlpha: 0.09, darkAlpha: 0.14)
+    static let accentTint = adaptive(0xE9F3F0, 0x77D9AD, lightAlpha: 1, darkAlpha: 0.14)
     static let dangerHover = adaptive(0xB92B27, 0xF0AAA5, lightAlpha: 0.08, darkAlpha: 0.10)
     static let warningTint = adaptive(0x9A5B06, 0xEDC686, lightAlpha: 0.10, darkAlpha: 0.13)
     static let dangerTint = adaptive(0xB92B27, 0xF0AAA5, lightAlpha: 0.09, darkAlpha: 0.13)
@@ -186,6 +189,14 @@ enum EdithTokens {
                 if !isPointer { return nil }
             }
             return animation
+        }
+
+        static func resolveSystem(
+            _ animation: Animation,
+            context: EdithRenderContext = .live
+        ) -> Animation? {
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            return resolve(animation, reduceMotion: reduceMotion, context: context)
         }
     }
 }
@@ -532,7 +543,7 @@ struct EdithPill: View {
     private var foreground: Color {
         switch tone {
         case .neutral, .readOnly, .unverified: return EdithBrand.muted
-        case .accent, .observed: return EdithBrand.accent
+        case .accent, .observed: return EdithBrand.accentText
         case .success: return EdithBrand.success
         case .warning: return EdithBrand.warning
         case .danger: return EdithBrand.danger
@@ -866,7 +877,7 @@ private struct EdithStyledButtonBody: View {
         case .secondary:
             return EdithBrand.ink
         case .quiet:
-            if active { return EdithBrand.accent }
+            if active { return EdithBrand.accentText }
             return hovering ? EdithBrand.ink : EdithBrand.muted
         case .danger:
             return EdithBrand.danger
@@ -998,7 +1009,7 @@ private struct EdithIconButtonBody: View {
         }()
 
         configuration.label
-            .foregroundStyle(active ? EdithBrand.accent : (hovering ? EdithBrand.ink : EdithBrand.muted))
+            .foregroundStyle(active ? EdithBrand.accentText : (hovering ? EdithBrand.ink : EdithBrand.muted))
             .frame(width: size, height: size)
             .background(bg, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay {
@@ -1031,9 +1042,12 @@ struct EdithTextField: View {
 
     @Environment(\.edithRenderContext) private var renderContext
     @Environment(\.displayScale) private var scale
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         let hairline = 1 / max(1, scale)
+        let focused = isFocused && isEnabled && !renderContext.frozen
         Group {
             if renderContext.frozen {
                 Text(text.isEmpty ? placeholder : text)
@@ -1048,6 +1062,7 @@ struct EdithTextField: View {
                     .font(EdithTokens.Typography.body)
                     .foregroundStyle(EdithBrand.ink)
                     .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+                    .focused($isFocused)
                     .onSubmit {
                         onSubmit?()
                     }
@@ -1057,8 +1072,12 @@ struct EdithTextField: View {
         .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(EdithBrand.inputBorder.opacity(0.65), lineWidth: hairline)
+                .strokeBorder(
+                    focused ? EdithBrand.accent : EdithBrand.inputBorder.opacity(0.65),
+                    lineWidth: focused ? max(1.5, hairline) : hairline
+                )
         )
+        .opacity(isEnabled ? 1 : 0.55)
     }
 }
 
