@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var signingIn = false
     @State private var pairing = false
     @State private var devices: [RemoteDevice] = []
+    @State private var hasLoadedDevices = false
     @State private var selected: RemoteDevice?
     @State private var confirming = false
     @State private var revoking = false
@@ -58,6 +59,7 @@ struct SettingsView: View {
             .refreshable { await reload() }
             .task(id: workspace) {
                 devices = []
+                hasLoadedDevices = false
                 selected = nil
                 await reload()
             }
@@ -188,6 +190,8 @@ struct SettingsView: View {
             SectionHeader("Workspace devices", count: devices.isEmpty ? nil : devices.count, uppercase: true) {
                 if revoking || loadID != nil {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                        .accessibilityHidden(false)
+                        .accessibilityLabel(revoking ? "Revoking device" : "Loading devices")
                 }
             }
             .padding(.horizontal, DS.s1)
@@ -195,6 +199,10 @@ struct SettingsView: View {
             if let issue, !revoking, loadID == nil {
                 Notice(text: issue, icon: "circle-alert", tone: .warning, actionTitle: "Try again") {
                     Task { await reload() }
+                }
+            } else if !hasLoadedDevices && !revoking {
+                SurfaceCard(padding: DS.s4) {
+                    InlineLoader("Checking devices…")
                 }
             } else if devices.isEmpty && !revoking && loadID == nil {
                 SurfaceCard(padding: DS.s4) {
@@ -312,6 +320,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                     .disabled(requestingAlerts)
+                    .accessibilityLabel(requestingAlerts ? "Requesting notification permission" : "Allow notifications")
                 } else if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                     Button { openURL(url) } label: {
                         HStack {
@@ -329,7 +338,7 @@ struct SettingsView: View {
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                 }
 
-                if model.gateway?.workspaceID != nil, notifications.pushRegistered {
+                if model.gateway?.workspaceID != nil, notifications.isPushActive {
                     InsetDivider(inset: DS.s4)
 
                     Button {
@@ -365,6 +374,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                     .disabled(sendingTestAlert)
+                    .accessibilityLabel(sendingTestAlert ? "Sending test alert" : "Send test alert")
                 } else if let note = notifications.pushStatusNote {
                     InsetDivider(inset: DS.s4)
                     Text(note)
@@ -440,11 +450,14 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private var pushAlertsSubtitle: String? {
-        if model.gateway?.workspaceID != nil, notifications.pushRegistered {
+        if model.gateway?.workspaceID != nil, notifications.isPushActive {
             return "Active on this iPhone"
         }
         if notifications.authorizationStatus == .notDetermined {
             return "Get alerts for decisions and questions."
+        }
+        if notifications.authorizationStatus == .denied && notifications.pushRegistered {
+            return "Notifications are turned off in iOS Settings."
         }
         return nil
     }
@@ -471,6 +484,7 @@ struct SettingsView: View {
             let latest = try await gateway.devices()
             guard ticket == loadID, gateway === model.gateway, gateway.workspaceID == id else { return }
             devices = latest
+            hasLoadedDevices = true
         } catch {
             guard !Task.isCancelled, ticket == loadID, gateway === model.gateway, gateway.workspaceID == id else { return }
             issue = gatewayProblem(error)

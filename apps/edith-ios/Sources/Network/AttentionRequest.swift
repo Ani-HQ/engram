@@ -6,6 +6,28 @@ struct NativeOption: Decodable, Identifiable, Equatable {
     let interactive: Bool
 }
 
+enum EvidenceProvenance: Equatable {
+    case native
+    case reported
+    case unverified
+
+    var detailLabel: String {
+        switch self {
+        case .native: "Native request"
+        case .reported: "Agent report"
+        case .unverified: "Unverified context"
+        }
+    }
+
+    var metadataPrefix: String? {
+        switch self {
+        case .native: nil
+        case .reported: "Agent report"
+        case .unverified: "Unverified"
+        }
+    }
+}
+
 struct AttentionRequest: Decodable, Identifiable, Equatable {
     let id, title, summary, source, kind, product, status: String
     let sessionId, host, reason, operationDigest, decisionUnavailableReason, project: String?
@@ -71,13 +93,47 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
         createdAt.flatMap(Self.parseISO8601)
     }
 
+    var provenance: EvidenceProvenance {
+        switch source {
+        case "native": .native
+        case "reported": .reported
+        default: .unverified
+        }
+    }
+
+    var isActionable: Bool { canDecide }
+
+    var isAwaitingConfirmation: Bool {
+        ["decision_queued", "decision_returned", "acknowledged"].contains(status)
+    }
+
+    var isPendingReadOnly: Bool {
+        status == "pending" && !canDecide && !isExpired
+    }
+
+    var needsReview: Bool {
+        isActionable || isPendingReadOnly
+    }
+
+    var includedInAllInbox: Bool {
+        isActionable || isPendingReadOnly || isAwaitingConfirmation
+    }
+
     var isExpired: Bool {
-        if status == "expired" { return true }
-        let now = Date()
+        isExpired(relativeTo: Date())
+    }
+
+    func isExpired(relativeTo now: Date) -> Bool {
+        if status == "expired" || status == "superseded" || status == "response_window_ended" { return true }
         for deadline in [expiresAt, responseWindowEndsAt].compactMap({ $0 }) {
             if let date = Self.parseISO8601(deadline), date <= now { return true }
         }
-        if expiresAt == nil, let createdDate, now.timeIntervalSince(createdDate) >= 86_400 {
+        // Only legacy execution requests without an explicit expiry time out after 24h.
+        // Open checkpoint reports (source == "reported" / id prefix "erp_") stay current until superseded.
+        if source == "native", !id.hasPrefix("erp_"),
+           ["pending", "decision_queued"].contains(status),
+           expiresAt == nil, let createdDate,
+           now.timeIntervalSince(createdDate) >= 86_400 {
             return true
         }
         return false
@@ -93,7 +149,12 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     }
 
     var metadataLine: String {
-        let origin = source == "native" ? productDisplayName : "Agent report · \(productDisplayName)"
+        let origin: String
+        if let prefix = provenance.metadataPrefix {
+            origin = "\(prefix) · \(productDisplayName)"
+        } else {
+            origin = productDisplayName
+        }
         return [origin, project, relativeAgeText()]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {

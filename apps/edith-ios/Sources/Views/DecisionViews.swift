@@ -6,6 +6,8 @@ struct AttentionRow: View {
     let metadata: String
     var isCommand = false
     var actionable = true
+    var statusLabel: String? = nil
+    var statusTone: StatusTone = .neutral
     var brand: String? = nil
 
     var body: some View {
@@ -24,14 +26,16 @@ struct AttentionRow: View {
 
                 HStack(spacing: DS.s2) {
                     StatusDot(
-                        color: actionable ? Theme.accent : Theme.muted.opacity(0.65),
+                        color: actionable ? Theme.accent : statusTone.dotColor.opacity(0.75),
                         size: 6
                     )
                     Text(metadata)
                         .font(Theme.meta)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
-                    if !actionable {
+                    if let statusLabel {
+                        StatusPill(label: statusLabel, tone: statusTone, dot: false, compact: true)
+                    } else if !actionable {
                         StatusPill(label: "Read-only", tone: .neutral, dot: false, compact: true)
                     }
                 }
@@ -48,6 +52,7 @@ struct AttentionRow: View {
 
 struct AttentionInboxView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var relay: EdithRelaySession
     @State private var filter: InboxFilter
     @State private var query = ""
 
@@ -64,37 +69,67 @@ struct AttentionInboxView: View {
         return values.compactMap { $0?.lowercased() }.contains { $0.contains(trimmedQuery) }
     }
 
+    private var liveGates: [LiveGateItem] {
+        relay.sessions.flatMap { session in
+            session.gates
+                .filter { relay.permits(.decide($0, .approve), in: session) }
+                .map { LiveGateItem(session: session, gate: $0) }
+        }
+    }
+
     private var filteredGates: [LiveGateItem] {
-        model.liveGates.filter { matches($0.gate.summary, $0.session.displayTitle, $0.session.id, $0.gate.repo) }
+        liveGates.filter { matches($0.gate.summary, $0.session.displayTitle, $0.session.id, $0.gate.repo) }
     }
 
     private var filteredRequests: [AttentionRequest] {
         let source: [AttentionRequest] = filter == .actionable
             ? model.actionableRequests
-            : model.actionableRequests + model.passiveRequests
+            : model.allInboxRequests
         return source.filter {
             matches($0.displayHeadline, $0.title, $0.summary, $0.commandPreview, $0.productDisplayName, $0.product, $0.project)
         }
     }
 
+    private var actionableCount: Int {
+        liveGates.count + model.actionableRequests.count
+    }
+
     private var totalAllCount: Int {
-        model.actionableCount + model.passiveRequests.count
+        liveGates.count + model.allInboxRequests.count
     }
 
     private var rowDividerInset: CGFloat {
         DS.s4 + DS.markMD + DS.s3
     }
 
+    private func rowStatus(for request: AttentionRequest) -> (label: String?, tone: StatusTone) {
+        switch request.status {
+        case "decision_queued": ("Queued", .accent)
+        case "decision_returned": ("Returned", .success)
+        case "acknowledged": ("Acknowledged", .success)
+        default: request.canDecide ? (nil, .accent) : ("Read-only", .neutral)
+        }
+    }
+
     var body: some View {
+        let suffix = model.isPartialInbox ? "+" : ""
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s4) {
                 EdithSegmented(
                     selection: $filter,
                     options: [
-                        EdithSegmentedOption(value: .actionable, label: "Actionable (\(model.actionableCount))"),
-                        EdithSegmentedOption(value: .all, label: "All (\(totalAllCount))")
+                        EdithSegmentedOption(value: .actionable, label: "Actionable (\(actionableCount)\(suffix))"),
+                        EdithSegmentedOption(value: .all, label: "All (\(totalAllCount)\(suffix))")
                     ]
                 )
+
+                if model.isPartialInbox {
+                    Notice(
+                        text: "Showing the first page of requests. Some older items may not be listed.",
+                        icon: "circle-alert",
+                        tone: .warning
+                    )
+                }
 
                 if let error = model.refreshError {
                     Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
@@ -108,22 +143,31 @@ struct AttentionInboxView: View {
                             InlineLoader("Checking for requests…", centered: true)
                         }
                     } else if model.hasLoadedRequests && model.refreshError == nil {
-                        if trimmedQuery.isEmpty {
-                            EmptyStateCard(
-                                glyph: "inbox",
-                                title: "All caught up",
-                                message: filter == .actionable
-                                    ? "Nothing needs a response."
-                                    : "Your inbox is empty.",
-                                centered: true
-                            )
-                        } else {
+                        if !trimmedQuery.isEmpty {
                             EmptyStateCard(
                                 glyph: "terminal",
                                 title: "No matching requests",
                                 message: "Try another command, agent or project.",
                                 actionTitle: "Clear search",
                                 action: { query = "" },
+                                centered: true
+                            )
+                        } else if model.isPartialInbox {
+                            EmptyStateCard(
+                                glyph: "inbox",
+                                title: "Nothing on this page",
+                                message: "Additional requests exist beyond the first page.",
+                                actionTitle: "Refresh",
+                                action: { Task { await model.refresh() } },
+                                centered: true
+                            )
+                        } else {
+                            EmptyStateCard(
+                                glyph: "inbox",
+                                title: "All caught up",
+                                message: filter == .actionable
+                                    ? "Nothing needs a response."
+                                    : "Your inbox is empty.",
                                 centered: true
                             )
                         }
@@ -151,12 +195,15 @@ struct AttentionInboxView: View {
                             if index > 0 || !filteredGates.isEmpty {
                                 InsetDivider(inset: rowDividerInset)
                             }
+                            let badge = rowStatus(for: request)
                             NavigationLink(value: Destination.request(request.id)) {
                                 AttentionRow(
                                     headline: request.displayHeadline,
                                     metadata: request.metadataLine,
                                     isCommand: request.isCommandHeadline,
                                     actionable: request.canDecide,
+                                    statusLabel: badge.label,
+                                    statusTone: badge.tone,
                                     brand: request.product
                                 )
                                 .padding(.horizontal, DS.s4)
@@ -183,22 +230,28 @@ struct AttentionDetailView: View {
     let id: String
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var lookupState: LookupState = .idle
+    @State private var lookupError: String?
+
+    private enum LookupState: Equatable {
+        case idle, loading, notFound
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s4) {
-                if let error = model.refreshError {
+                if let error = lookupError ?? model.refreshError {
                     Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
-                        Task { await model.refresh() }
+                        Task { await loadDetail() }
                     }
                 }
                 if let request = model.requests.first(where: { $0.id == id }) {
                     NativeReview(request: request)
-                } else if !model.hasLoadedRequests && model.refreshError == nil {
+                } else if lookupState == .loading || (!model.hasLoadedRequests && model.refreshError == nil) {
                     SurfaceCard(padding: DS.s5) {
-                        InlineLoader("Checking for requests…", centered: true)
+                        InlineLoader("Checking request…", centered: true)
                     }
-                } else if model.hasLoadedRequests && model.refreshError == nil {
+                } else if lookupError == nil && model.refreshError == nil && (lookupState == .notFound || !model.isPartialInbox) {
                     EmptyStateCard(
                         glyph: "inbox",
                         title: "Request no longer available",
@@ -217,7 +270,35 @@ struct AttentionDetailView: View {
         .foregroundStyle(Theme.ink)
         .navigationTitle("Review request")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await model.refresh() }
+        .refreshable { await loadDetail() }
+        .task(id: id) {
+            if model.requests.first(where: { $0.id == id }) == nil,
+               model.hasLoadedRequests, model.isPartialInbox {
+                await fetchByID()
+            }
+        }
+    }
+
+    private func loadDetail() async {
+        lookupError = nil
+        await model.refresh()
+        if model.requests.first(where: { $0.id == id }) == nil && model.refreshError == nil {
+            await fetchByID()
+        }
+    }
+
+    private func fetchByID() async {
+        lookupState = .loading
+        lookupError = nil
+        let result = await model.fetchRequest(id: id)
+        if let error = result.error {
+            lookupError = error
+            lookupState = .idle
+        } else if result.request != nil {
+            lookupState = .idle
+        } else {
+            lookupState = .notFound
+        }
     }
 }
 
@@ -248,7 +329,7 @@ struct NativeReview: View {
     }
 
     private var headerMetadata: String {
-        let prefix = request.source == "native" ? "Native request" : "Agent report"
+        let prefix = request.provenance.detailLabel
         return [prefix, request.productDisplayName, request.project, request.relativeAgeText()]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -354,15 +435,25 @@ struct NativeReview: View {
 
                 InsetDivider()
 
+                if request.status != "pending" {
+                    let info = statusDisplay
+                    StatusPill(label: info.text, tone: info.tone, dot: true, pulsing: info.pulsing)
+                } else if !request.canDecide {
+                    HStack(alignment: .center, spacing: DS.s2) {
+                        StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                        Text(request.decisionUnavailableReason ?? "Review in the agent.")
+                            .font(Theme.secondary)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 if uncertain || model.refreshError != nil {
                     Button("Check status") { Task { await model.refresh() } }
                         .buttonStyle(SecondaryAction())
                         .disabled(resolvingAny)
-                } else if request.status != "pending" {
-                    let info = statusDisplay
-                    StatusPill(label: info.text, tone: info.tone, dot: true, pulsing: info.pulsing)
-                } else {
-                    if request.canDecide && request.kind == "permission" {
+                } else if request.status == "pending" && request.canDecide {
+                    if request.kind == "permission" {
                         RecessedTextInput(
                             placeholder: "Optional instructions",
                             text: $note,
@@ -380,15 +471,7 @@ struct NativeReview: View {
                         }
                     }
 
-                    if !request.canDecide {
-                        HStack(alignment: .center, spacing: DS.s2) {
-                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                            Text(request.decisionUnavailableReason ?? "Review in the agent.")
-                                .font(Theme.secondary)
-                                .foregroundStyle(Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } else if request.kind == "question" {
+                    if request.kind == "question" {
                         RecessedTextInput(
                             placeholder: "Write a custom answer",
                             text: $note,
@@ -421,6 +504,12 @@ struct NativeReview: View {
                         Text("\(note.utf16.count)/1,000 characters")
                             .font(Theme.meta.monospacedDigit())
                             .foregroundStyle(Theme.danger)
+                    }
+                } else if request.status == "pending" && !request.nativeOptions.isEmpty {
+                    VStack(spacing: DS.s2) {
+                        ForEach(request.nativeOptions) { option in
+                            optionCard(option)
+                        }
                     }
                 }
             }
@@ -467,6 +556,8 @@ struct NativeReview: View {
                 Spacer(minLength: DS.s2)
                 if isOptionLoading {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: tone == .danger ? Theme.danger : Theme.accent)
+                        .accessibilityHidden(false)
+                        .accessibilityLabel("Sending selection")
                 } else if option.interactive {
                     Glyph("chevron-right", size: DS.iconSM)
                         .foregroundStyle(
@@ -481,13 +572,17 @@ struct NativeReview: View {
         }
         .buttonStyle(OptionCardButtonStyle(tone: option.interactive ? tone : .neutral, disabled: isDisabled))
         .disabled(isDisabled)
+        .accessibilityValue(isOptionLoading ? "Sending" : "")
     }
 
     private func submit(_ choice: String, _ option: String? = nil) {
-        guard !model.refreshing, !resolvingAny else { return }
+        guard !resolvingAny, activeSubmissionKey == nil else { return }
         activeSubmissionKey = option ?? choice
         let input = request.kind == "question" && option != "custom" ? nil : note
-        Task { await model.resolve(request, choice: choice, option: option, note: input) }
+        Task {
+            defer { activeSubmissionKey = nil }
+            await model.resolve(request, choice: choice, option: option, note: input)
+        }
     }
 }
 
@@ -496,6 +591,7 @@ struct GateReview: View {
         case idle
         case sending
         case sent
+        case unconfirmed(String)
         case failed(String)
     }
 
@@ -517,13 +613,18 @@ struct GateReview: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { time in
             let expired = time.date >= gate.expiresAt
-            let isSending = sendState == .sending
+            let gateKey = EdithRelaySession.gateKey(session: session, gate: gate)
+            let isSending = sendState == .sending || relay.sendingGateKeys.contains(gateKey)
+            let isUnconfirmed: Bool = {
+                if case .unconfirmed = sendState { return true }
+                return relay.unconfirmedGateKeys.contains(gateKey)
+            }()
             let isFailed: Bool = {
                 if case .failed = sendState { return true }
                 return false
             }()
-            let isSent = (sendState == .sent || gate.submitted) && !isSending && !isFailed
-            let pending = !expired && !isSending && !isFailed && !isSent
+            let isSent = (sendState == .sent || gate.submitted) && !isSending && !isUnconfirmed && !isFailed
+            let pending = !expired && !isSending && !isUnconfirmed && !isFailed && !isSent
             let urgent = pending && gate.expiresAt.timeIntervalSince(time.date) < 60
 
             SurfaceCard(
@@ -602,8 +703,23 @@ struct GateReview: View {
                     }
 
                     if expired {
-                        if case .failed(let message) = sendState {
+                        if case .unconfirmed(let message) = sendState {
+                            Notice(text: message, icon: "triangle-alert", tone: .warning)
+                        } else if case .failed(let message) = sendState {
                             Notice(text: message, icon: "circle-alert", tone: .danger)
+                        }
+                    } else if isUnconfirmed {
+                        let message: String = {
+                            if case .unconfirmed(let text) = sendState { return text }
+                            return "Delivery unconfirmed. Check the session on your Mac before responding again."
+                        }()
+                        Notice(
+                            text: message,
+                            icon: "triangle-alert",
+                            tone: .warning,
+                            actionTitle: "Check host"
+                        ) {
+                            Task { try? await relay.refreshHostCatalog() }
                         }
                     } else if case .failed(let message) = sendState {
                         if relay.permits(.decide(gate, .deny), in: session) {
@@ -620,14 +736,14 @@ struct GateReview: View {
                                 text: message,
                                 icon: "circle-alert",
                                 tone: .danger,
-                                actionTitle: "Refresh"
+                                actionTitle: "Check host"
                             ) {
-                                Task { await model.refresh() }
+                                Task { try? await relay.refreshHostCatalog() }
                             }
                         }
                     } else if isSent {
                         EmptyView()
-                    } else if relay.permits(.decide(gate, .deny), in: session) {
+                    } else if isSending || relay.permits(.decide(gate, .deny), in: session) {
                         VStack(alignment: .leading, spacing: DS.s3) {
                             if gate.kind == "Question" {
                                 RecessedTextInput(
@@ -730,6 +846,10 @@ struct GateReview: View {
             currentLabel = "Sending decision…"
             currentColor = Theme.accent
             activeLoading = true
+        } else if case .unconfirmed = sendState {
+            currentLabel = "Delivery unconfirmed"
+            currentColor = Theme.warning
+            activeLoading = false
         } else if case .failed = sendState {
             currentLabel = "Send failed"
             currentColor = Theme.danger
@@ -784,7 +904,7 @@ struct GateReview: View {
             let ok = await model.send(.decide(gate, choice), to: session)
             sendState = ok
                 ? .sent
-                : .failed("Delivery unconfirmed. Check the session on your Mac.")
+                : .unconfirmed("Delivery unconfirmed. Check the session on your Mac before responding again.")
         }
     }
 }

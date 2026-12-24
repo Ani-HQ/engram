@@ -8,19 +8,31 @@ struct SteerBar: View {
     /// typed automatically). Never sent without the user tapping Send.
     var initialDraft: String? = nil
     var onConsumeInitialDraft: (() -> Void)? = nil
+    var externalDraft: Binding<String>? = nil
     var previewSending: Bool = false
     let onSend: (String) async -> Bool
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var voice = VoiceSteerService()
-    @State private var draft = ""
+    @State private var localDraft = ""
     @State private var prefix = ""
     @State private var sending = false
     @State private var starting: Task<Void, Never>?
     @GestureState private var holding = false
     @FocusState private var editing: Bool
     @FocusState private var micFocused: Bool
+
+    private var draftBinding: Binding<String> {
+        externalDraft ?? $localDraft
+    }
+    private var draft: String {
+        get { externalDraft?.wrappedValue ?? localDraft }
+        nonmutating set {
+            if let externalDraft { externalDraft.wrappedValue = newValue }
+            else { localDraft = newValue }
+        }
+    }
 
     private var isSending: Bool { sending || previewSending }
     private var dictating: Bool { voice.isRecording || voice.isStarting }
@@ -46,6 +58,14 @@ struct SteerBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
+            if let error = voice.errorMessage, !error.isEmpty {
+                statusRow(
+                    text: error,
+                    tone: .danger,
+                    icon: "circle-alert"
+                )
+            }
+
             if overLimit {
                 statusRow(
                     text: "\(draft.count - 1000) characters over the limit",
@@ -59,16 +79,10 @@ struct SteerBar: View {
                     .padding(.horizontal, DS.s1)
             } else if let issue = terminalIssue, !dictating {
                 terminalIssueRow(issue)
-            } else if let error = voice.errorMessage, !error.isEmpty {
-                statusRow(
-                    text: error,
-                    tone: .danger,
-                    icon: "circle-alert"
-                )
             }
 
             HStack(alignment: .bottom, spacing: DS.s1) {
-                TextField(fieldPlaceholder, text: $draft, axis: .vertical)
+                TextField(fieldPlaceholder, text: draftBinding, axis: .vertical)
                     .font(terminal ? Theme.mono : Theme.body)
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1...5)
@@ -106,7 +120,7 @@ struct SteerBar: View {
                 }
                 .buttonStyle(IconTactileButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel(isSending ? "Sending message" : "Send message")
+                .accessibilityLabel(sendAccessibilityLabel)
                 .disabled(!canSend)
                 .animation(reduceMotion ? nil : DS.fast, value: canSend)
                 .animation(reduceMotion ? nil : DS.fast, value: isSending)
@@ -188,6 +202,17 @@ struct SteerBar: View {
         .padding(.horizontal, DS.s1)
     }
 
+    private var sendAccessibilityLabel: String {
+        if isSending { return "Sending message" }
+        if voice.isFinishing { return "Finishing dictation" }
+        return "Send message"
+    }
+
+    private var micAccessibilityLabel: String {
+        if voice.isFinishing { return "Finishing dictation" }
+        return dictating ? "Stop dictation" : "Start dictation"
+    }
+
     private var microphone: some View {
         Glyph(voice.isRecording ? "square" : "mic", size: DS.iconMD)
             .foregroundStyle(dictating ? Theme.accentInk : Theme.muted)
@@ -213,7 +238,7 @@ struct SteerBar: View {
                 return .handled
             }
             .accessibilityRepresentation {
-                Button(dictating ? "Stop dictation" : "Start dictation", action: toggle)
+                Button(micAccessibilityLabel, action: toggle)
                     .accessibilityHint("Review the draft before sending.")
                     .disabled(!canRecord)
             }

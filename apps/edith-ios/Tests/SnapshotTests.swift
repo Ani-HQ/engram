@@ -730,7 +730,7 @@ final class SnapshotTests: XCTestCase {
     func testRenderGateReview() async throws {
         let host = CapabilityTests.binding(caps: 31)
         let session = try makeNativeRpcSession()
-        let gate = try makeGate()
+        let gate = try XCTUnwrap(session.gates.first)
         let expiredGate = try makeGate(expired: true)
         let model = AppModel()
         model.installForTesting(gateway: try await makeSignedInGateway(), hosts: [host], activeHost: host, hasLoadedRequests: true)
@@ -754,7 +754,7 @@ final class SnapshotTests: XCTestCase {
         try await renderPair(wrap(GateReview(session: session, gate: gate, initialSendState: .idle)), baseName: "gate-pending")
         try await renderPair(wrap(GateReview(session: session, gate: gate, initialSendState: .sending)), baseName: "gate-sending")
         try await renderPair(
-            wrap(GateReview(session: session, gate: gate, initialSendState: .failed("Delivery unconfirmed. Check the session on your Mac."))),
+            wrap(GateReview(session: session, gate: gate, initialSendState: .unconfirmed("Delivery unconfirmed. Check the session on your Mac before responding again."))),
             baseName: "gate-failed"
         )
         try await renderPair(wrap(GateReview(session: session, gate: expiredGate, initialSendState: .idle)), baseName: "gate-expired")
@@ -789,7 +789,7 @@ final class SnapshotTests: XCTestCase {
     func testRenderDecisionLargeType() async throws {
         let host = CapabilityTests.binding(caps: 31)
         let session = try makeNativeRpcSession()
-        let gate = try makeGate()
+        let gate = try XCTUnwrap(session.gates.first)
         let model = AppModel()
         model.installForTesting(gateway: try await makeSignedInGateway(), hosts: [host], activeHost: host, hasLoadedRequests: true)
         model.relay.installForTesting(binding: host, state: .connected, sessions: [session])
@@ -912,7 +912,14 @@ final class SnapshotTests: XCTestCase {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.s5) {
-                        SignInForm(step: step, email: $email, code: $code, busy: nil, problem: problem)
+                        SignInForm(
+                            step: step,
+                            sentToEmail: step == .code ? email : nil,
+                            email: $email,
+                            code: $code,
+                            busy: nil,
+                            problem: problem
+                        )
                     }
                     .padding(.horizontal, DS.s5)
                     .padding(.vertical, DS.s4)

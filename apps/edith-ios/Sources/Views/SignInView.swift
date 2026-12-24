@@ -13,6 +13,7 @@ struct SignInForm: View {
     }
 
     let step: Step
+    let sentToEmail: String?
     @Binding var email: String
     @Binding var code: String
     let busy: BusyState?
@@ -81,10 +82,11 @@ struct SignInForm: View {
                         .keyboardType(.emailAddress)
                         .submitLabel(.send)
                         .focused($emailFocused)
+                        .disabled(busy != nil)
                         .onSubmit(onSendCode)
                         .accessibilityLabel("Email address")
                         .recessedField(focused: emailFocused)
-                        .onTapGesture { emailFocused = true }
+                        .onTapGesture { if busy == nil { emailFocused = true } }
                 }
             }
 
@@ -114,7 +116,7 @@ struct SignInForm: View {
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("Code sent to \(trimmedEmail)")
+                Text(sentToEmail.map { "Code sent to \($0)" } ?? "Enter the 4-digit code from your email.")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -138,6 +140,7 @@ struct SignInForm: View {
                             .disabled(busy != nil)
                     }
                     FourDigitCodeField(code: $code, isFocused: $codeFocused)
+                        .disabled(busy != nil)
                 }
             }
 
@@ -175,13 +178,18 @@ struct SignInSection: View {
 
     @State private var step: SignInForm.Step = .email
     @State private var email = ""
+    @State private var sentToEmail: String?
     @State private var code = ""
     @State private var busy: SignInForm.BusyState?
     @State private var lastAutoSubmittedCode: String?
+    @State private var sendTask: Task<Void, Never>?
+    @State private var verifyTask: Task<Void, Never>?
+    @State private var attemptID: UUID?
 
     var body: some View {
         SignInForm(
             step: step,
+            sentToEmail: sentToEmail,
             email: $email,
             code: $code,
             busy: busy,
@@ -189,11 +197,14 @@ struct SignInSection: View {
             onSendCode: sendCode,
             onHaveCode: {
                 problem = nil
+                sentToEmail = nil
                 step = .code
             },
             onVerifyCode: verifyCode,
             onChangeEmail: {
+                cancelTasks()
                 problem = nil
+                sentToEmail = nil
                 code = ""
                 lastAutoSubmittedCode = nil
                 step = .email
@@ -216,11 +227,25 @@ struct SignInSection: View {
         .onChange(of: model.gatewayURL) {
             clearFields()
         }
+        .onDisappear {
+            cancelTasks()
+        }
+    }
+
+    private func cancelTasks() {
+        sendTask?.cancel()
+        sendTask = nil
+        verifyTask?.cancel()
+        verifyTask = nil
+        attemptID = nil
+        busy = nil
     }
 
     private func clearFields() {
+        cancelTasks()
         step = .email
         email = ""
+        sentToEmail = nil
         code = ""
         lastAutoSubmittedCode = nil
         problem = nil
@@ -229,21 +254,39 @@ struct SignInSection: View {
     private func sendCode() {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard busy == nil, !trimmedEmail.isEmpty else { return }
+        let id = UUID()
+        let wasOnCodeStep = step == .code
+        let gatewaySnapshot = model.gateway
+        attemptID = id
         busy = .sendingCode
         problem = nil
-        Task {
-            defer { busy = nil }
+        sendTask = Task {
+            defer {
+                if attemptID == id {
+                    busy = nil
+                    sendTask = nil
+                }
+            }
             do {
-                guard let gateway = model.gateway else {
-                    problem = "Unlock your iPhone and try again."
+                guard let gateway = gatewaySnapshot else {
+                    if attemptID == id { problem = "Unlock your iPhone and try again." }
                     return
                 }
                 try await gateway.requestSignInLink(email: trimmedEmail)
+                guard !Task.isCancelled, attemptID == id, model.gateway === gateway else { return }
+                sentToEmail = trimmedEmail
                 step = .code
                 lastAutoSubmittedCode = nil
+                if wasOnCodeStep {
+                    code = ""
+                }
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(404) {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = "No Edith account found for this email."
             } catch {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = gatewayProblem(error)
             }
         }
@@ -253,19 +296,32 @@ struct SignInSection: View {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard busy == nil, !trimmedEmail.isEmpty,
               let cleanCode = GatewayClient.normalizeSignInCode(code) else { return }
+        let id = UUID()
+        let gatewaySnapshot = model.gateway
+        attemptID = id
         busy = .signingIn
         problem = nil
-        Task {
-            defer { busy = nil }
+        verifyTask = Task {
+            defer {
+                if attemptID == id {
+                    busy = nil
+                    verifyTask = nil
+                }
+            }
             do {
                 try await model.signIn(email: trimmedEmail, code: cleanCode)
+                guard !Task.isCancelled, attemptID == id, model.gateway === gatewaySnapshot else { return }
                 clearFields()
                 onSignedIn()
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(401) {
+                guard !Task.isCancelled, attemptID == id else { return }
                 code = ""
                 lastAutoSubmittedCode = nil
                 problem = "Code invalid or expired. Resend for a new one."
             } catch {
+                guard !Task.isCancelled, attemptID == id else { return }
                 problem = gatewayProblem(error)
             }
         }

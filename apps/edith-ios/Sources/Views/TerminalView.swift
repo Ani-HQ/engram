@@ -5,10 +5,18 @@ import UIKit
 enum TerminalCursorStyle: Equatable {
     /// Writable: solid `Theme.accent` block with `Theme.accentInk` glyph.
     case writable
-    /// Read-only: quiet muted underline on a pressed tint.
+    /// Read-only: quiet muted underline preserving resolved ANSI text contrast.
     case readOnly
     /// Recovering, exited or reconnecting.
     case hidden
+}
+
+/// Explicit state for paging older scrollback lines from the host.
+enum TerminalScrollbackState: Equatable {
+    case idle
+    case loading
+    case failed(String)
+    case exhausted
 }
 
 /// Styled terminal screen plus scrollback. Text is the host's SGR-free plain
@@ -20,12 +28,17 @@ struct TerminalView: View {
     var recovering = false
     var cursor: TerminalCursorStyle = .writable
     var sizeLocked = false
+    var resizeUnconfirmed = false
+    var scrollbackState: TerminalScrollbackState = .idle
     /// Reports the usable text viewport (inside padding) for auto-resize.
     var onViewport: ((CGSize) -> Void)?
     /// The oldest loaded line became visible; page older scrollback.
     var onReachTop: (() -> Void)?
+    /// Retry loading older scrollback after a failure or timeout.
+    var onRetryScrollback: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var atBottom = true
 
@@ -34,8 +47,13 @@ struct TerminalView: View {
     private var contentVersion: String {
         "\(screen.revision.map(String.init) ?? "-"):\(screen.history.version):\(screen.styles.count)"
     }
-    private var fullScreenText: String {
+    private func buildFullScreenText() -> String {
         (screen.history.lines.map(\.text) + screen.lines).joined(separator: "\n")
+    }
+
+    /// Stable header height per content-size category, independent of lock/recovery state.
+    private var headerHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? max(DS.minTap, 56) : DS.minTap
     }
 
     var body: some View {
@@ -60,34 +78,53 @@ struct TerminalView: View {
         }
     }
 
-    /// Fixed 44pt header so toggling `sizeLocked` or `recovering` never changes
-    /// canvas height or triggers a resize loop.
+    /// Stable height per Dynamic Type size so toggling `sizeLocked`,
+    /// `resizeUnconfirmed`, or `recovering` never changes canvas height.
     private var headerRow: some View {
         HStack(spacing: DS.s2) {
             if sizeLocked {
-                StatusPill(label: "Size controlled on Mac", tone: .neutral, icon: "lock", dot: false, compact: true)
-                    .accessibilityHint("A terminal on your Mac sets the size. Scroll sideways to see every column.")
+                if dynamicTypeSize.isAccessibilitySize {
+                    StatusPill(label: "Mac size", tone: .neutral, icon: "lock", dot: false, compact: true)
+                        .accessibilityLabel("Size controlled on Mac")
+                        .accessibilityHint("A terminal on your Mac sets the size. Scroll sideways to see every column.")
+                } else {
+                    StatusPill(label: "Size controlled on Mac", tone: .neutral, icon: "lock", dot: false, compact: true)
+                        .accessibilityHint("A terminal on your Mac sets the size. Scroll sideways to see every column.")
+                }
+            } else if resizeUnconfirmed {
+                if dynamicTypeSize.isAccessibilitySize {
+                    StatusPill(label: "Unconfirmed", tone: .warning, icon: "triangle-alert", dot: false, compact: true)
+                        .accessibilityLabel("Resize unconfirmed")
+                        .accessibilityHint("The Mac has not confirmed the new terminal dimensions yet.")
+                } else {
+                    StatusPill(label: "Resize unconfirmed", tone: .warning, icon: "triangle-alert", dot: false, compact: true)
+                        .accessibilityHint("The Mac has not confirmed the new terminal dimensions yet.")
+                }
             } else {
                 Glyph("terminal", size: DS.iconSM)
                     .foregroundStyle(Theme.muted)
                 Text("Terminal")
                     .font(Theme.meta.weight(.semibold))
                     .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
             }
             Spacer(minLength: DS.s2)
             if screen.revision != nil {
                 if recovering {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
-                } else if !sizeLocked {
+                        .accessibilityHidden(false)
+                        .accessibilityLabel("Refreshing terminal")
+                } else if !sizeLocked && !resizeUnconfirmed {
                     Text("\(screen.cols)×\(screen.rows)")
                         .font(Theme.monoSmall)
                         .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
                         .accessibilityLabel("\(screen.cols) columns by \(screen.rows) rows")
                 }
-                CopyChip(text: fullScreenText, accessibilityLabel: "Copy terminal text")
+                CopyChip(textProvider: buildFullScreenText, accessibilityLabel: "Copy terminal text")
             }
         }
-        .frame(height: DS.minTap)
+        .frame(height: headerHeight)
     }
 
     private func placeholder<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -98,24 +135,25 @@ struct TerminalView: View {
     }
 
     private var canvas: some View {
-        ZStack(alignment: .bottom) {
+        let historyLines = screen.history.lines
+        return ZStack(alignment: .bottom) {
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if screen.supportsTerminalExt && screen.history.canPageOlder {
-                            InlineLoader("Loading earlier output…", size: .sm, font: Theme.meta)
+                        if screen.supportsTerminalExt && !screen.history.exhausted && screen.history.canPageOlder {
+                            scrollbackHeader
                                 .padding(.bottom, DS.s1)
-                                .onAppear { onReachTop?() }
                         }
-                        ForEach(0..<screen.history.count, id: \.self) { index in
-                            let line = screen.history[index]
+                        ForEach(historyLines, id: \.seq) { line in
                             row(line.text, runs: line.runs, cursorCell: nil)
                                 .id("h\(line.seq)")
+                                .accessibilityLabel(line.text.isEmpty ? "Blank line" : line.text)
                         }
                         ForEach(0..<screen.rows, id: \.self) { index in
                             row(screen.lines[index], runs: screen.styles[index],
                                 cursorCell: cursor != .hidden && index == screen.cursorRow ? screen.cursorCol : nil)
                                 .id("s\(index)")
+                                .accessibilityLabel(screen.lines[index].isEmpty ? "Blank line" : screen.lines[index])
                         }
                         Color.clear
                             .frame(width: 1, height: 1)
@@ -127,9 +165,8 @@ struct TerminalView: View {
                     .padding(DS.s2)
                 }
                 .defaultScrollAnchor(.bottomLeading)
-                .accessibilityElement(children: .ignore)
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel("Terminal screen")
-                .accessibilityValue(screen.lines.suffix(12).joined(separator: "\n"))
                 .background {
                     GeometryReader { geometry in
                         Color.clear
@@ -162,6 +199,35 @@ struct TerminalView: View {
         .background(Theme.sunken)
     }
 
+    @ViewBuilder
+    private var scrollbackHeader: some View {
+        switch scrollbackState {
+        case .loading:
+            InlineLoader("Loading earlier output…", size: .sm, font: Theme.meta)
+        case .failed(let message):
+            HStack(spacing: DS.s2) {
+                Glyph("circle-alert", size: DS.iconSM)
+                    .foregroundStyle(Theme.warning)
+                Text(message)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+                if let onRetryScrollback {
+                    Button("Retry", action: onRetryScrollback)
+                        .buttonStyle(QuietAction())
+                }
+            }
+            .accessibilityElement(children: .contain)
+        case .exhausted:
+            EmptyView()
+        case .idle:
+            Color.clear
+                .frame(width: 1, height: 1)
+                .onAppear { onReachTop?() }
+                .accessibilityHidden(true)
+        }
+    }
+
     private func report(_ size: CGSize) {
         let inset = DS.s2 * 2
         onViewport?(CGSize(width: max(0, size.width - inset), height: max(0, size.height - inset)))
@@ -191,8 +257,9 @@ struct TerminalView: View {
                     piece.backgroundColor = Theme.accent
                     piece.foregroundColor = Theme.accentInk
                 case .readOnly:
-                    piece.backgroundColor = Theme.pressBg
-                    piece.underlineStyle = Text.LineStyle(pattern: .solid, color: Theme.muted)
+                    // Preserve the resolved contrast-clamped foreground/background pair;
+                    // indicate cursor position via a solid underline rather than replacing background.
+                    piece.underlineStyle = Text.LineStyle(pattern: .solid, color: style.foreground.color)
                 case .hidden:
                     break
                 }

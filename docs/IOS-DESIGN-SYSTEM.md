@@ -82,9 +82,10 @@ All `ds-*` asset tokens come from `apps/edith-ios/prepare-assets.sh`. Extended t
 | `accentInk` on `accent` | **5.34:1** | **9.36:1** |
 | `accent` on `paper` | **5.15:1** | **10.93:1** |
 | `accent` on `surface` | **5.34:1** | **10.17:1** |
-| `accent` / `success` on `accentTint` (`surface`) | **4.72:1** | **7.79:1** |
-| `accent` on `accentTint` (`paper`) | **4.55:1** | — |
-| `warning` on `warningTint` (`surface`) | **4.79:1** | **7.83:1** |
+| `accent` on `accentTint` (`surface`) | **4.92:1** | **7.51:1** |
+| `accent` on `accentTint` (`paper`) | **4.75:1** | **8.08:1** |
+| `success` on `successTint` (`surface`) | **4.92:1** | **7.75:1** |
+| `warning` on `warningTint` (`surface`) | **5.00:1** | **7.83:1** |
 | `danger` on `dangerTint` (`surface`) | **5.31:1** | **6.87:1** |
 
 Every semantic pair passes WCAG AA (`>= 4.5:1`) in both Light and Dark mode.
@@ -117,7 +118,7 @@ Rules:
 - **Contrast clamping.** 16–231 use the xterm 6×6×6 cube, 232–255 the gray ramp, truecolor is literal. Then inverse swaps foreground/background, dim blends the foreground 25% toward its background (never `.opacity()`), and the final pair is clamped to 4.5:1 by the smallest blend toward black or white.
 - **Italic is never rendered** (rule 5). Bold uses `Theme.mono.weight(.semibold)`.
 - **Sanitized text only.** C0/C1 controls and BiDi overrides (`U+202A–202E`, `U+2066–2069`, `U+061C`, `U+200E/200F`) become `U+FFFD` so cell offsets stay aligned; raw `PtyChunk` output is plain text in `CodeBlock`, never Markdown.
-- **Cursor.** Writable: `Theme.accent` block with `Theme.accentInk` glyph. Read-only: `Theme.pressBg` with a `Theme.muted` underline. Hidden while recovering, reconnecting or exited. Static (no blink).
+- **Cursor.** Writable: `Theme.accent` block with `Theme.accentInk` glyph. Read-only: preserves resolved contrast-clamped foreground/background pair with a solid underline. Hidden while recovering, reconnecting or exited. Static (no blink).
 - **Scrollback.** Up to 500 lines / 1 MiB. The view follows the live bottom until the user scrolls up, then shows the floating `JumpToLivePill` (`Theme.surface` capsule, `Theme.accent` text, `.cardElevation(.floating)`, 44pt).
 - **Size lock.** When a terminal on the Mac controls the size, show `StatusPill("Size controlled on Mac", icon: "lock")` inside the fixed 44pt terminal header (replacing the `Terminal` label and dimensions so canvas height never changes) and scroll horizontally at the host's columns.
 

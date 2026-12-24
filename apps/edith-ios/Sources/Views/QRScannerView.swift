@@ -126,7 +126,6 @@ struct QRPairFlowSheet: View {
                         authorization: $authorization,
                         cameraUnavailable: $cameraUnavailable,
                         onCode: { value in
-                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             handleScanned(value)
                         },
                         onManualEntry: {
@@ -242,9 +241,11 @@ struct QRPairFlowSheet: View {
 
     private func handleScanned(_ raw: String) {
         guard let parsed = GatewayClient.parsePairingCode(raw) else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
             stage = .failed("That QR code isn’t an Edith pairing code.")
             return
         }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         code = parsed
         submit(parsed)
     }
@@ -273,8 +274,9 @@ struct QRPairFlowSheet: View {
                     stage = .confirming(offerId: claim.offerId, hostID: claim.binding.hostID)
                 }
             } catch GatewayError.status(401) {
-                try? model.signOut()
-                stage = .failed("Session expired. Scan a new code or sign in.")
+                var signOutIssue: String?
+                do { try model.signOut() } catch { signOutIssue = gatewayProblem(error) }
+                stage = .failed(signOutIssue ?? "Session expired. Scan a new code or sign in.")
             } catch GatewayError.status(409) {
                 stage = .failed("Code expired or used. Open Pair Phone for a new one.")
             } catch {
@@ -284,25 +286,41 @@ struct QRPairFlowSheet: View {
     }
 
     private func pollClaim(_ claim: PendingPairingClaim) async {
+        var transientFailures = 0
         while !Task.isCancelled, pendingClaim?.offerId == claim.offerId {
             do {
                 let confirmed = try await model.completePairingExchange(claim)
+                transientFailures = 0
                 if confirmed {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     pendingClaim = nil
                     dismiss()
                     return
                 }
+            } catch is CancellationError {
+                return
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
                     stage = .failed("Code expired or used. Open Pair Phone for a new one.")
                 }
                 return
+            } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {
+                transientFailures += 1
+            } catch let error as URLError where error.code == .cancelled {
+                return
             } catch {
-                // Retry transient network errors while waiting for Mac confirmation.
+                if pendingClaim?.offerId == claim.offerId {
+                    pendingClaim = nil
+                    stage = .failed(gatewayProblem(error))
+                }
+                return
             }
-            try? await Task.sleep(for: .milliseconds(1000))
+            do {
+                try await Task.sleep(for: .milliseconds(1000))
+            } catch {
+                return
+            }
         }
     }
 }
@@ -325,7 +343,11 @@ struct QRScannerSheet: View {
                 authorization: $authorization,
                 cameraUnavailable: $cameraUnavailable,
                 onCode: { value in
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    if GatewayClient.parsePairingCode(value) != nil {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    } else {
+                        UINotificationFeedbackGenerator().notificationOccurred(.error)
+                    }
                     onCode(value)
                     dismiss()
                 },
@@ -585,6 +607,7 @@ private struct QRCameraBody: View {
     let onCode: (String) -> Void
     var onManualEntry: (() -> Void)?
     let onClose: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -627,6 +650,14 @@ private struct QRCameraBody: View {
                     message: "Enter the code shown on your Mac.",
                     onManualEntry: onManualEntry
                 )
+            }
+        }
+        .onChange(of: scenePhase) { _, next in
+            guard next == .active else { return }
+            let latest = AVCaptureDevice.authorizationStatus(for: .video)
+            if latest != authorization {
+                authorization = latest
+                if latest == .authorized { cameraUnavailable = false }
             }
         }
     }

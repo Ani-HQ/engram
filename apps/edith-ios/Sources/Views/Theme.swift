@@ -206,7 +206,7 @@ enum StatusTone: Equatable {
         switch self {
         case .neutral: Theme.muted
         case .accent: Theme.accent
-        case .success: Theme.accent
+        case .success: Theme.success
         case .warning: Theme.warning
         case .danger: Theme.danger
         }
@@ -785,7 +785,7 @@ struct LoadingLabel: View {
             .accessibilityHidden(isLoading)
 
             HStack(spacing: DS.s2) {
-                EdithPixelLoader(tint: tint, pose: loaderPose)
+                EdithPixelLoader(tint: tint, pose: isLoading ? loaderPose : .still)
                 Text(loadingTitle)
             }
             .opacity(isLoading ? 1 : 0)
@@ -1002,19 +1002,21 @@ struct DestructiveAction: ButtonStyle {
     }
 }
 
-/// Quiet borderless action for secondary inline links and icon buttons (minimum 44pt target).
+/// Quiet borderless action for secondary inline links and icon buttons (minimum 44×44pt target).
 struct QuietAction: ButtonStyle {
     var foreground: Color = Theme.accent
+    var pressedForeground: Color? = nil
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed && enabled
+        let activeColor = pressed ? (pressedForeground ?? (foreground == Theme.accent ? Theme.accentPress : foreground)) : foreground
         configuration.label
             .font(.subheadline.weight(.medium))
-            .foregroundStyle(enabled ? foreground : Theme.muted)
+            .foregroundStyle(enabled ? activeColor : Theme.muted)
             .padding(.horizontal, DS.s3)
-            .frame(minHeight: DS.minTap)
+            .frame(minWidth: DS.minTap, minHeight: DS.minTap)
             .background(
                 pressed ? Theme.pressBg : Color.clear,
                 in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
@@ -1061,13 +1063,25 @@ struct RichInlineText: View {
 
 /// Shared copy chip with 44pt hit area and `.task(id:)` timer reset on rapid taps.
 struct CopyChip: View {
-    let text: String
+    private let textProvider: () -> String
     var title: String = "Copy"
     var accessibilityLabel: String? = nil
 
     @State private var copied = false
     @State private var copyCount = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(text: String, title: String = "Copy", accessibilityLabel: String? = nil) {
+        self.textProvider = { text }
+        self.title = title
+        self.accessibilityLabel = accessibilityLabel
+    }
+
+    init(textProvider: @escaping () -> String, title: String = "Copy", accessibilityLabel: String? = nil) {
+        self.textProvider = textProvider
+        self.title = title
+        self.accessibilityLabel = accessibilityLabel
+    }
 
     var body: some View {
         Button(action: copy) {
@@ -1105,7 +1119,7 @@ struct CopyChip: View {
     }
 
     private func copy() {
-        UIPasteboard.general.string = text
+        UIPasteboard.general.string = textProvider()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         if reduceMotion {
             copied = true
@@ -1420,19 +1434,13 @@ struct EdithSegmented<Selection: Hashable>: View {
     @Namespace private var thumbNamespace
 
     var body: some View {
-        HStack(spacing: DS.s1) {
+        HStack(spacing: 0) {
             ForEach(options) { option in
                 let selected = option.value == selection
                 Button {
                     guard selection != option.value else { return }
                     UISelectionFeedbackGenerator().selectionChanged()
-                    if reduceMotion {
-                        selection = option.value
-                    } else {
-                        withAnimation(DS.springContent) {
-                            selection = option.value
-                        }
-                    }
+                    selection = option.value
                 } label: {
                     Text(option.label)
                         .font(Theme.secondary.weight(selected ? .semibold : .medium))
@@ -1452,13 +1460,15 @@ struct EdithSegmented<Selection: Hashable>: View {
                                     .matchedGeometryEffect(id: "edith-segmented-thumb", in: thumbNamespace)
                             }
                         }
+                        .padding(3)
+                        .frame(maxWidth: .infinity, minHeight: DS.minTap)
                         .contentShape(Rectangle())
+                        .animation(reduceMotion ? nil : DS.springContent, value: selection)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
-        .padding(3)
         .frame(minHeight: DS.minTap)
         .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
         .overlay {
@@ -1602,6 +1612,7 @@ struct FourDigitCodeField: View {
                         .animation(reduceMotion ? nil : DS.springPress, value: digit)
                 }
             }
+            .accessibilityHidden(true)
             TextField("", text: $code)
                 .keyboardType(.numberPad)
                 .textContentType(.oneTimeCode)
