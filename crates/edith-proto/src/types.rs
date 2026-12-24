@@ -101,6 +101,95 @@ pub enum MessageBody {
     },
     Ping,
     Pong,
+    /// Appended in Phase 1 (outer tag 8). Old decoders skip it via `Ok(None)`.
+    /// Hosts send it only to RichMobile controllers, never to e-paper.
+    Terminal(TerminalExt),
+}
+
+/// Structured terminal extensions layered on top of `TerminalPatch`.
+/// `TerminalPatch` text stays SGR-free; color arrives only as runs here.
+/// Append-only: never reorder variants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalExt {
+    /// Host to controller: style overlay for the `TerminalPatch` with `rev`.
+    Style(TerminalStyle),
+    /// Host to controller: answer to `RequestScrollback`.
+    ScrollbackPage(ScrollbackPage),
+    /// Controller to host: page of scrollback lines older than `before_seq`.
+    RequestScrollback {
+        command_id: [u8; 16],
+        #[serde(default, with = "crate::wire::decimal::option")]
+        before_seq: Option<u64>,
+        limit: u16,
+    },
+}
+
+/// Style color encoding: `0` default, `1..=16` ANSI index + 1,
+/// `0x0100_0000 | idx` 256-color, `0x0200_0000 | rgb` truecolor.
+pub const STYLE_COLOR_DEFAULT: u32 = 0;
+pub const STYLE_COLOR_INDEXED: u32 = 0x0100_0000;
+pub const STYLE_COLOR_RGB: u32 = 0x0200_0000;
+pub const STYLE_ATTR_BOLD: u8 = 1;
+pub const STYLE_ATTR_DIM: u8 = 2;
+pub const STYLE_ATTR_UNDERLINE: u8 = 4;
+pub const STYLE_ATTR_INVERSE: u8 = 8;
+pub const STYLE_ATTR_STRIKE: u8 = 16;
+pub const STYLE_ATTR_MASK: u8 = 0x1f;
+pub const MAX_STYLE_RUNS: usize = 128;
+pub const MAX_STYLE_ROWS: usize = 200;
+pub const MAX_STYLE_PARTS: u16 = 64;
+pub const MAX_SCROLL_LINES: usize = 200;
+pub const MAX_SCROLL_LINE_BYTES: usize = 1600;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalStyle {
+    /// Equals the `TerminalPatch.rev` this overlays.
+    #[serde(with = "crate::wire::decimal")]
+    pub rev: u64,
+    /// Zero-based part index of `total` (1..=64) parts for this rev.
+    pub part: u16,
+    pub total: u16,
+    #[serde(deserialize_with = "crate::wire::bounded_vec::<_, _, 200>")]
+    pub rows: Vec<RowStyle>,
+    /// Lines pushed into scrollback since the previous patch (part 0 only).
+    #[serde(default, deserialize_with = "crate::wire::bounded_vec::<_, _, 200>")]
+    pub scrolled: Vec<ScrollLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowStyle {
+    pub row: u16,
+    #[serde(deserialize_with = "crate::wire::bounded_vec::<_, _, 128>")]
+    pub runs: Vec<StyleRun>,
+}
+
+/// Offsets are Unicode-scalar (cell) indexes; runs may extend past the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleRun {
+    pub start: u16,
+    pub len: u16,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollLine {
+    #[serde(with = "crate::wire::decimal")]
+    pub seq: u64,
+    pub text: String,
+    #[serde(deserialize_with = "crate::wire::bounded_vec::<_, _, 128>")]
+    pub runs: Vec<StyleRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollbackPage {
+    /// Exclusive upper bound the page was taken from.
+    #[serde(with = "crate::wire::decimal")]
+    pub before_seq: u64,
+    pub has_more: bool,
+    #[serde(deserialize_with = "crate::wire::bounded_vec::<_, _, 200>")]
+    pub lines: Vec<ScrollLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

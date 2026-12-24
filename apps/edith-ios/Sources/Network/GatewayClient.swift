@@ -352,12 +352,28 @@ final class GatewayClient {
 
     func relayToken(for binding: HostBinding) async throws -> String {
         struct Token: Decodable { let token: String }
-        guard try bindings().contains(binding) else { throw GatewayError.unavailable }
+        guard try bindings().contains(where: { $0.matchesPinnedIdentity(binding) }) else { throw GatewayError.unavailable }
         let result: Token = try await request("/api/remote/relay-token", method: "POST", body: [
             "deviceId": binding.deviceID, "routingId": binding.routingID.gatewayHex, "role": "controller"
         ])
-        guard !result.token.isEmpty, try bindings().contains(binding) else { throw GatewayError.unavailable }
+        guard !result.token.isEmpty, try bindings().contains(where: { $0.matchesPinnedIdentity(binding) }) else {
+            throw GatewayError.unavailable
+        }
         return result.token
+    }
+
+    /// Persists a new grant mirror for one pinned binding. Returns the updated
+    /// binding, or nil when nothing changed or the binding is no longer stored.
+    @discardableResult
+    func updateCaps(_ mask: Int, for binding: HostBinding) throws -> HostBinding? {
+        guard let session, DeviceCapabilities.isValidReported(mask) else { return nil }
+        var hosts = try bindings()
+        guard let index = hosts.firstIndex(where: { $0.matchesPinnedIdentity(binding) }) else { return nil }
+        let updated = hosts[index].withCaps(mask)
+        guard updated.capsMask != hosts[index].capsMask else { return nil }
+        hosts[index] = updated
+        try store.setBindings(hosts, for: baseURL, session: session)
+        return updated
     }
 
     func devices() async throws -> [RemoteDevice] {

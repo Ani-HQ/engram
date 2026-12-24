@@ -915,6 +915,7 @@ export function buildDemoSessions(nowMs = Date.now()) {
 // to change a session ID, tier or gate. A read-only hint may disable input.
 // Device grants are enforced independently by the host.
 const SESSION_RECORD = '\x1eedith-session:';
+const HOST_SESSION_ID = 'edith-host';
 
 function sessionDisplay(raw) {
   const clean = value => typeof value === 'string' ? value.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim() : '';
@@ -1495,6 +1496,7 @@ export function createRemoteControlClient({
       return;
     }
     if (body === 'Pong') return;
+    if (sessionId === HOST_SESSION_ID) return;
     if (!body || typeof body !== 'object' || !body.Event) return;
     const event = body.Event;
     const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
@@ -1566,6 +1568,8 @@ export function createRemoteControlClient({
           updateSession(s => ({ ...s, ...display, hubSession: true, updatedAt: timestamp }));
           return;
         }
+        // Single record separators introduce control records, including future ones.
+        if (!diff && out.Text.startsWith('\x1e') && !out.Text.startsWith('\x1e\x1e')) return;
         const item = diff
           ? { kind: 'diff', filePath: 'patch.diff', patch: out.Diff }
           : { kind: 'text', role: 'assistant', text: out.Text.replace(/^\x1e\x1e/, '\x1e') };

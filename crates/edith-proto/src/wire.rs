@@ -12,6 +12,8 @@ use serde::{
 use crate::types::*;
 
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Highest outer tag this build decodes. Higher tags are skipped as `Ok(None)`.
+pub const MAX_KNOWN_MSG_TYPE: u16 = 8;
 pub const MAX_NOISE_PLAINTEXT: usize = 65_519;
 pub const MAX_RICH_FRAME_BYTES: usize = 48 * 1024;
 pub const MAX_EPAPER_FRAME_BYTES: usize = 4 * 1024;
@@ -65,6 +67,7 @@ impl MessageBody {
             Self::Ack { .. } => 5,
             Self::Ping => 6,
             Self::Pong => 7,
+            Self::Terminal(_) => 8,
         }
     }
 }
@@ -104,7 +107,7 @@ pub fn decode_envelope(
         return Err(WireError::LengthMismatch);
     }
     let tag = u16::from_le_bytes([t0, t1]);
-    if !(1..=7).contains(&tag) {
+    if !(1..=MAX_KNOWN_MSG_TYPE).contains(&tag) {
         return Ok(None);
     }
     let (envelope, rest) =
@@ -161,7 +164,103 @@ impl Envelope {
             {
                 Err(WireError::InvalidOperation)
             }
+            Terminal(ext) => ext.validate(),
             _ => Ok(()),
+        }
+    }
+}
+
+/// `0` default, `1..=16` ANSI index + 1, `0x01_0000xx` indexed, `0x02rrggbb` RGB.
+pub const fn valid_style_color(color: u32) -> bool {
+    match color >> 24 {
+        0 => color <= 16,
+        1 => color & 0x00ff_ffff <= 0xff,
+        2 => true,
+        _ => false,
+    }
+}
+
+fn validate_runs(runs: &[StyleRun]) -> Result<(), WireError> {
+    if runs.len() > MAX_STYLE_RUNS {
+        return Err(WireError::InvalidPatch);
+    }
+    let mut next_free = 0u32;
+    for run in runs {
+        let start = u32::from(run.start);
+        let end = start + u32::from(run.len);
+        if run.len == 0
+            || start < next_free
+            || end > 400
+            || run.attrs & !STYLE_ATTR_MASK != 0
+            || !valid_style_color(run.fg)
+            || !valid_style_color(run.bg)
+        {
+            return Err(WireError::InvalidPatch);
+        }
+        next_free = end;
+    }
+    Ok(())
+}
+
+/// Scrollback text is rendered verbatim by clients, so it must be plain text:
+/// no C0, DEL, or C1 controls (and therefore no escape sequences).
+pub fn valid_scroll_text(text: &str) -> bool {
+    text.len() <= MAX_SCROLL_LINE_BYTES
+        && !text
+            .chars()
+            .any(|c| (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)))
+}
+
+fn validate_scroll_lines(lines: &[ScrollLine]) -> Result<(), WireError> {
+    if lines.len() > MAX_SCROLL_LINES {
+        return Err(WireError::InvalidPatch);
+    }
+    let mut previous: Option<u64> = None;
+    for line in lines {
+        if !valid_scroll_text(&line.text) || previous.is_some_and(|p| line.seq <= p) {
+            return Err(WireError::InvalidPatch);
+        }
+        validate_runs(&line.runs)?;
+        previous = Some(line.seq);
+    }
+    Ok(())
+}
+
+impl TerminalExt {
+    pub fn validate(&self) -> Result<(), WireError> {
+        match self {
+            Self::Style(style) => {
+                if !(1..=MAX_STYLE_PARTS).contains(&style.total)
+                    || style.part >= style.total
+                    || (style.part != 0 && !style.scrolled.is_empty())
+                    || style.rows.len() > MAX_STYLE_ROWS
+                {
+                    return Err(WireError::InvalidPatch);
+                }
+                let mut seen = [false; MAX_STYLE_ROWS];
+                for row in &style.rows {
+                    let idx = usize::from(row.row);
+                    if idx >= MAX_STYLE_ROWS || core::mem::replace(&mut seen[idx], true) {
+                        return Err(WireError::InvalidPatch);
+                    }
+                    validate_runs(&row.runs)?;
+                }
+                validate_scroll_lines(&style.scrolled)
+            }
+            Self::ScrollbackPage(page) => {
+                validate_scroll_lines(&page.lines)?;
+                if page.lines.last().is_some_and(|l| l.seq >= page.before_seq) {
+                    return Err(WireError::InvalidPatch);
+                }
+                Ok(())
+            }
+            Self::RequestScrollback { limit, .. } => {
+                if (1..=MAX_SCROLL_LINES as u16).contains(limit) {
+                    Ok(())
+                } else {
+                    Err(WireError::InvalidPatch)
+                }
+            }
         }
     }
 }
@@ -419,6 +518,214 @@ mod tests {
         assert!(!patch.needs_snapshot(None));
         patch.cursor_col = 1;
         assert_eq!(receive(&patch), Err(InvalidPatch));
+    }
+
+    fn run(start: u16, len: u16, fg: u32) -> StyleRun {
+        StyleRun {
+            start,
+            len,
+            fg,
+            bg: 0,
+            attrs: STYLE_ATTR_BOLD | STYLE_ATTR_STRIKE,
+        }
+    }
+
+    fn style_msg() -> Envelope {
+        envelope(MessageBody::Terminal(TerminalExt::Style(TerminalStyle {
+            rev: u64::MAX - 1,
+            part: 0,
+            total: 1,
+            rows: vec![RowStyle {
+                row: 3,
+                runs: vec![
+                    run(0, 5, 2),
+                    run(5, 3, 0x0100_00c4),
+                    run(10, 390, 0x02ff_8000),
+                ],
+            }],
+            scrolled: vec![ScrollLine {
+                seq: 41,
+                text: "error: 🦀 failed".into(),
+                runs: vec![run(0, 6, 2)],
+            }],
+        })))
+    }
+
+    #[test]
+    fn terminal_ext_is_tag_8_and_round_trips_on_both_profiles() {
+        let msg = style_msg();
+        for profile in [RichMobile, Epaper296x128] {
+            let frame = encode_envelope(&msg, profile).unwrap();
+            assert_eq!(&frame[2..4], &[8, 0]);
+            assert_eq!(decode_envelope(&frame, profile), Ok(Some(msg.clone())));
+        }
+        let page = envelope(MessageBody::Terminal(TerminalExt::ScrollbackPage(
+            ScrollbackPage {
+                before_seq: 100,
+                has_more: true,
+                lines: vec![
+                    ScrollLine {
+                        seq: 98,
+                        text: "a".into(),
+                        runs: vec![],
+                    },
+                    ScrollLine {
+                        seq: 99,
+                        text: "b".into(),
+                        runs: vec![run(0, 1, 9)],
+                    },
+                ],
+            },
+        )));
+        let request = envelope(MessageBody::Terminal(TerminalExt::RequestScrollback {
+            command_id: [7; 16],
+            before_seq: Some(98),
+            limit: 200,
+        }));
+        for m in [page, request] {
+            let frame = encode_envelope(&m, RichMobile).unwrap();
+            assert_eq!(decode_envelope(&frame, RichMobile), Ok(Some(m)));
+        }
+    }
+
+    #[test]
+    fn decoders_skip_tags_beyond_their_schema() {
+        // A tag-9 frame from a future host is skipped, exactly as an old
+        // (1..=7) decoder skips our tag-8 frames.
+        let mut frame = encode_envelope(&style_msg(), RichMobile).unwrap();
+        frame[2] = 9;
+        assert_eq!(decode_envelope(&frame, RichMobile), Ok(None));
+        let old_decoder_accepts = |tag: u16| (1..=7).contains(&tag);
+        assert!(!old_decoder_accepts(style_msg().body.msg_type()));
+    }
+
+    #[cfg(feature = "serde_json")]
+    #[test]
+    fn terminal_ext_json_matches_locked_contract() {
+        let json = serde_json::to_value(&style_msg().body).unwrap();
+        let style = &json["Terminal"]["Style"];
+        assert_eq!(style["rev"], "18446744073709551614");
+        assert_eq!(style["rows"][0]["runs"][1]["fg"], 0x0100_00c4);
+        assert_eq!(style["scrolled"][0]["seq"], 41);
+        let request: MessageBody = serde_json::from_str(
+            r#"{"Terminal":{"RequestScrollback":{"command_id":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"before_seq":"12","limit":100}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            request,
+            MessageBody::Terminal(TerminalExt::RequestScrollback {
+                command_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                before_seq: Some(12),
+                limit: 100,
+            })
+        );
+        let null_before: MessageBody = serde_json::from_str(
+            r#"{"Terminal":{"RequestScrollback":{"command_id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"before_seq":null,"limit":1}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            null_before,
+            MessageBody::Terminal(TerminalExt::RequestScrollback {
+                before_seq: None,
+                ..
+            })
+        ));
+        let page: MessageBody = serde_json::from_str(
+            r#"{"Terminal":{"ScrollbackPage":{"before_seq":"5","has_more":false,"lines":[{"seq":"4","text":"x","runs":[]}]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            page,
+            MessageBody::Terminal(TerminalExt::ScrollbackPage(_))
+        ));
+        // `scrolled` may be omitted by JSON producers.
+        let style: MessageBody = serde_json::from_str(
+            r#"{"Terminal":{"Style":{"rev":1,"part":0,"total":1,"rows":[]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            style,
+            MessageBody::Terminal(TerminalExt::Style(_))
+        ));
+    }
+
+    #[test]
+    fn terminal_ext_validation_rejects_bad_runs_parts_and_control_text() {
+        let check = |ext: TerminalExt| {
+            let msg = envelope(MessageBody::Terminal(ext));
+            assert_eq!(encode_envelope(&msg, RichMobile), Err(InvalidPatch));
+            // Over-long sequences already fail in the bounded decoder.
+            assert!(matches!(
+                decode_envelope(&unchecked(&msg), RichMobile),
+                Err(InvalidPatch | InvalidBody)
+            ));
+        };
+        let MessageBody::Terminal(TerminalExt::Style(base)) = style_msg().body else {
+            unreachable!()
+        };
+        let mutate = |f: &dyn Fn(&mut TerminalStyle)| {
+            let mut s = base.clone();
+            f(&mut s);
+            TerminalExt::Style(s)
+        };
+        check(mutate(&|s| s.total = 0));
+        check(mutate(&|s| s.total = 65));
+        check(mutate(&|s| {
+            s.total = 2;
+            s.part = 2
+        }));
+        check(mutate(&|s| {
+            s.total = 2;
+            s.part = 1
+        })); // scrolled only in part 0
+        check(mutate(&|s| s.rows.push(s.rows[0].clone()))); // duplicate row
+        check(mutate(&|s| s.rows[0].row = 200));
+        check(mutate(&|s| s.rows[0].runs[0].len = 0));
+        check(mutate(&|s| s.rows[0].runs[1].start = 4)); // overlap
+        check(mutate(&|s| s.rows[0].runs[2].len = 391)); // past 400
+        check(mutate(&|s| s.rows[0].runs[0].attrs = 0x20));
+        check(mutate(&|s| s.rows[0].runs[0].fg = 17));
+        check(mutate(&|s| s.rows[0].runs[0].bg = 0x0100_0100));
+        check(mutate(&|s| s.rows[0].runs[0].fg = 0x0300_0000));
+        check(mutate(&|s| {
+            s.rows[0].runs = (0..129).map(|i| run(i, 1, 1)).collect()
+        }));
+        for bad in [
+            "\x1b[31mred",
+            "tab\there",
+            "del\x7f",
+            "c1\u{9b}31m",
+            &"x".repeat(1601),
+        ] {
+            check(mutate(&|s| s.scrolled[0].text = bad.into()));
+        }
+        check(mutate(&|s| s.scrolled.push(s.scrolled[0].clone()))); // seq must increase
+        check(TerminalExt::RequestScrollback {
+            command_id: [0; 16],
+            before_seq: None,
+            limit: 0,
+        });
+        check(TerminalExt::RequestScrollback {
+            command_id: [0; 16],
+            before_seq: None,
+            limit: 201,
+        });
+        check(TerminalExt::ScrollbackPage(ScrollbackPage {
+            before_seq: 4,
+            has_more: false,
+            lines: vec![ScrollLine {
+                seq: 4,
+                text: "x".into(),
+                runs: vec![],
+            }],
+        }));
+        // Unicode text with wide glyphs and the full RGB range stays valid.
+        assert!(valid_scroll_text("日本語 ✓ — ok"));
+        assert!(
+            valid_style_color(0x02ff_ffff)
+                && valid_style_color(16)
+                && !valid_style_color(0x0100_0100)
+        );
     }
 
     #[test]

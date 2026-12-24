@@ -3,6 +3,7 @@ mod catalog;
 mod cloud;
 mod config_patch;
 mod handoff;
+mod host_catalog;
 mod hub;
 mod keychain;
 pub mod live_control;
@@ -11,6 +12,7 @@ mod remote_control;
 mod store;
 mod usage;
 pub mod voice;
+mod wrap;
 #[cfg(test)]
 mod e2e_live_loop;
 
@@ -90,6 +92,10 @@ fn print_usage() {
            engramd remote-bridge --relay <ws_url> --token <token> --routing-id <hex> --session <id>\n    \
              Connect a running PTY to a ws:// or wss:// relay until Ctrl-C\n  \
            engramd remote-status                  Show host public keys and remote session counts\n  \
+           engramd wrap install [--agents a,b] [--shell-rc]\n    \
+             Install ~/.edith/bin shims so interactive agent runs are visible on paired devices\n  \
+           engramd wrap uninstall [--agents a,b] [--shell-rc]  Remove managed shims\n  \
+           engramd wrap status                    Show shim and PATH status as JSON\n  \
            engramd auth set --host URL --token T  Save single root credential in OS Keychain\n  \
            engramd auth status                    Show configured host & Keychain backend\n  \
            engramd auth logout                    Remove root credential from OS Keychain\n  \
@@ -140,6 +146,7 @@ fn main() {
         "run" | "__pty-holder" | "attach" | "pair" | "enroll" | "remote-bridge" | "remote-status" => {
             live_control::cli(&default_data_dir(), &args).map_err(|err| err.to_string())
         }
+        "wrap" => wrap::cli(&default_data_dir(), &args).map_err(|err| err.to_string()),
         "serve" => {
             let mut port: Option<u16> = Some(41937);
             let mut i = 1;

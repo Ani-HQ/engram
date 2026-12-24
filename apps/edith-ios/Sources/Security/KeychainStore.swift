@@ -13,7 +13,25 @@ struct HostBinding: Codable, Identifiable, Equatable {
     let hostX25519: Data
     let relayURL: URL?
     let lanURL: URL?
-    let capsMask: Int
+    /// Mutable grant mirror. Never part of the pinned identity; update it
+    /// through `withCaps(_:)` so it stays masked to grantable bits.
+    var capsMask: Int
+
+    /// Same paired device, host keys and endpoints, ignoring `capsMask`.
+    /// Use this (not `==`) wherever a stored binding authorizes a connection,
+    /// so a live capability change never breaks token issuance.
+    func matchesPinnedIdentity(_ other: HostBinding) -> Bool {
+        deviceBytes == other.deviceBytes && hostID == other.hostID && label == other.label
+            && routingID == other.routingID && hostEd25519 == other.hostEd25519
+            && hostX25519 == other.hostX25519 && relayURL == other.relayURL && lanURL == other.lanURL
+    }
+
+    /// A copy with a new grant mirror, masked to remotely grantable bits.
+    func withCaps(_ mask: Int) -> HostBinding {
+        var copy = self
+        copy.capsMask = DeviceCapabilities(mask: mask).rawValue
+        return copy
+    }
 }
 
 struct GatewaySession: Codable, Equatable {

@@ -442,15 +442,18 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const approveOfferId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})\/approve$/)?.[1];
     const offerId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})$/)?.[1];
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
-    const method = approveOfferId ? "POST" : offerId ? "GET" : id ? "DELETE" : METHODS.get(path);
-    if (!method) return reply({ error: "not found" }, 404);
-    if (req.method !== method) return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: method } });
+    const method = approveOfferId ? "POST" : offerId ? "GET" : METHODS.get(path);
+    const allowed = id ? ["DELETE", "PATCH"] : method ? [method] : [];
+    if (!allowed.length) return reply({ error: "not found" }, 404);
+    if (!allowed.includes(req.method)) {
+      return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: allowed.join(", ") } });
+    }
 
     const writer = isHuman(actor) || (actor.kind === "token" && actor.role === "agent");
-    if (method !== "GET" && (!writer || actor.canWrite !== true)) return reply({ error: "forbidden" }, 403);
+    if (req.method !== "GET" && (!writer || actor.canWrite !== true)) return reply({ error: "forbidden" }, 403);
     const org = await getOrg(actor.orgId, db);
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
-    if (method === "GET") {
+    if (req.method === "GET") {
       if (offerId) {
         const email = actorEmail(actor);
         if (!email) return reply({ error: "forbidden" }, 403);
@@ -525,6 +528,28 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
         RETURNING id, host_approved_at`;
       if (!approved) return reply({ error: "Pairing offer cannot be approved" }, 409);
       return reply({ ok: true, id: approved.id, approvedAt: approved.host_approved_at });
+    }
+    if (id && req.method === "PATCH") {
+      // Only the host's account can mirror its grants, even for workspace owners.
+      const email = actorEmail(actor);
+      if (!email) return reply({ error: "forbidden" }, 403);
+      const { capsMask } = await readBody(req);
+      if (typeof capsMask !== "number" || !Number.isInteger(capsMask) ||
+          capsMask < 1 || capsMask > 31 || (capsMask & 1) !== 1) {
+        throw new RemoteError("Invalid capsMask", 400);
+      }
+      const [existing] = await db`SELECT id, display_profile FROM remote_paired_devices
+        WHERE org_id = ${actor.orgId} AND id = ${id} AND revoked_at IS NULL AND host_bound_email = ${email}`;
+      if (!existing) return reply({ error: "Device not found" }, 404);
+      if (existing.display_profile === "Epaper296x128" && (capsMask & ~0x07) !== 0) {
+        throw new RemoteError("Invalid capsMask", 400);
+      }
+      const [row] = await db`UPDATE remote_paired_devices SET caps_mask = ${capsMask}
+        WHERE org_id = ${actor.orgId} AND id = ${id} AND revoked_at IS NULL AND host_bound_email = ${email}
+          AND (display_profile != 'Epaper296x128' OR ${capsMask} <= 7)
+        RETURNING id, label, kind, display_profile, sig_alg, host_id, caps_mask, created_at, revoked_at, last_seen_at`;
+      if (!row) return reply({ error: "Device not found" }, 404);
+      return reply({ ok: true, device: displayDevice(row) });
     }
     if (id) {
       if (!isHuman(actor) || !canDelete(actor, org.policies)) return reply({ error: "forbidden" }, 403);

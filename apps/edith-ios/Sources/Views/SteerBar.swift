@@ -4,6 +4,10 @@ struct SteerBar: View {
     let title: String
     let enabled: Bool
     var terminal = false
+    /// Prefills an empty draft once (e.g. a first instruction that could not be
+    /// typed automatically). Never sent without the user tapping Send.
+    var initialDraft: String? = nil
+    var onConsumeInitialDraft: (() -> Void)? = nil
     let onSend: (String) async -> Bool
 
     @Environment(\.scenePhase) private var scenePhase
@@ -21,8 +25,15 @@ struct SteerBar: View {
     private var focused: Bool { editing || micFocused || dictating }
     private var canRecord: Bool { enabled && !sending && !voice.isFinishing }
     private var overLimit: Bool { !terminal && draft.count > 1000 }
+    /// Terminal drafts are framed by `PTYInputEncoder`; explain why Send is off.
+    private var terminalIssue: PTYInputEncoder.InputError? {
+        guard terminal else { return nil }
+        let issue = PTYInputEncoder.issue(for: draft)
+        return issue == .empty ? nil : issue
+    }
     private var canSend: Bool {
-        canRecord && !dictating && !overLimit && !(terminal ? draft : draft.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
+        canRecord && !dictating && !overLimit && terminalIssue == nil
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -38,6 +49,8 @@ struct SteerBar: View {
                     .font(Theme.meta.monospacedDigit())
                     .foregroundStyle(Theme.muted)
                     .padding(.horizontal, DS.s1)
+            } else if let issue = terminalIssue, !dictating {
+                terminalIssueRow(issue)
             } else if let status {
                 statusRow(
                     text: status.text,
@@ -106,7 +119,41 @@ struct SteerBar: View {
         }
         .onChange(of: enabled) { if !enabled { cancel() } }
         .onChange(of: scenePhase) { if scenePhase != .active { cancel() } }
+        .onAppear(perform: adoptInitialDraft)
+        .onChange(of: initialDraft) { adoptInitialDraft() }
         .onDisappear(perform: cancel)
+    }
+
+    private func adoptInitialDraft() {
+        guard draft.isEmpty, let initialDraft, !initialDraft.isEmpty else { return }
+        draft = initialDraft
+        onConsumeInitialDraft?()
+    }
+
+    @ViewBuilder
+    private func terminalIssueRow(_ issue: PTYInputEncoder.InputError) -> some View {
+        switch issue {
+        case .multiline:
+            HStack(spacing: DS.s2) {
+                Glyph("circle-alert", size: DS.iconSM)
+                    .foregroundStyle(Theme.warning)
+                Text("This terminal can’t safely paste multiple lines.")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: DS.s1)
+                Button("Convert to one line") { draft = PTYInputEncoder.singleLine(draft) }
+                    .buttonStyle(QuietAction())
+            }
+            .padding(.horizontal, DS.s1)
+        case .tooLarge:
+            statusRow(text: "Too long for one terminal input (4,095 bytes).", tone: .danger, icon: "circle-alert")
+        case .disallowedCharacters:
+            statusRow(text: "Remove control or text-direction characters before sending.", tone: .danger,
+                      icon: "circle-alert")
+        case .empty:
+            EmptyView()
+        }
     }
 
     private struct StatusDisplay {

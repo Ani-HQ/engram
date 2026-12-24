@@ -1141,7 +1141,7 @@ mod tests {
     fn account_revocation_denies_gates_once_and_ignores_malformed_ids() {
         let dir = Dir::new();
         let mut stale = dir.store();
-        let secret = dir.enroll(ID, DeviceCaps::DECIDE);
+        let secret = dir.enroll(ID, DeviceCaps::VIEW | DeviceCaps::DECIDE);
         let mut store = dir.store();
         let session = LiveSessionEngine::native("thread", Harness::Codex, io::sink()).unwrap();
         let gate = store.request_clear_taint(&session, ID).unwrap();
@@ -1316,7 +1316,7 @@ mod tests {
     fn replacement_requires_confirmation_and_revocation_stops_unsolicited_output() {
         let dir = Dir::new();
         let viewer = dir.enroll(ID, DeviceCaps::VIEW);
-        let writer = dir.enroll([2; 16], DeviceCaps::PTY_WRITE);
+        let writer = dir.enroll([2; 16], DeviceCaps::VIEW | DeviceCaps::PTY_WRITE);
         let mut host = Host {
             bridge: LiveRelayBridge::new("ws://localhost", "test", ROUTE).unwrap(),
             store: dir.store(),
@@ -1364,7 +1364,9 @@ mod tests {
             display_profile: PROFILE,
         };
         let frame = encrypt(&id, epoch, 2, resume, &mut second);
-        assert!(host.packet(&mut peers, header(epoch, 3), &frame).is_empty());
+        // Every grant includes VIEW, so the replacement gets a fresh snapshot
+        // (plus its style overlay) and then nothing unsolicited.
+        assert!(!host.packet(&mut peers, header(epoch, 3), &frame).is_empty());
         assert!(
             host.session
                 .encrypted_patch(&mut host.store, peers.active.as_mut().unwrap())
@@ -1519,6 +1521,9 @@ mod tests {
                             break;
                         }
                         rev = Some(patch.rev);
+                    }
+                    MessageBody::Terminal(proto::TerminalExt::Style(style)) => {
+                        assert!(style.total >= 1 && Some(style.rev) >= rev);
                     }
                     _ => panic!("unexpected response"),
                 }

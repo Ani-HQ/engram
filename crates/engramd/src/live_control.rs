@@ -27,6 +27,88 @@ pub type LiveResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type DeviceId = [u8; 16];
 const DEFAULT_AUTONOMY: AutonomyLevel = AutonomyLevel::Guarded;
 const TRUST_FILE: &str = "remote-devices.json";
+/// Reserved envelope session id for host-level records (catalog, spawn
+/// results) and commands. Never a provider session and never given a Status.
+pub const HOST_SESSION_ID: &str = "edith-host";
+
+/// Everything a remote device may ever hold. ADMIN (32) is never grantable:
+/// administration happens only through the local daemon and CLI.
+pub const REMOTE_GRANTABLE: DeviceCaps = DeviceCaps::VIEW
+    .union(DeviceCaps::DECIDE)
+    .union(DeviceCaps::STEER)
+    .union(DeviceCaps::PTY_WRITE)
+    .union(DeviceCaps::SPAWN);
+pub const DEFAULT_REMOTE_CAPS: DeviceCaps = DeviceCaps::VIEW
+    .union(DeviceCaps::DECIDE)
+    .union(DeviceCaps::STEER);
+pub const EPAPER_MAX_CAPS: DeviceCaps = DEFAULT_REMOTE_CAPS;
+/// Display order for `caps[]` in admin JSON.
+pub const CAP_NAMES: [(DeviceCaps, &str); 5] = [
+    (DeviceCaps::VIEW, "VIEW"),
+    (DeviceCaps::DECIDE, "DECIDE"),
+    (DeviceCaps::STEER, "STEER"),
+    (DeviceCaps::PTY_WRITE, "PTY_WRITE"),
+    (DeviceCaps::SPAWN, "SPAWN"),
+];
+
+/// Fixed admin error codes for a grant that may not be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantError {
+    InvalidCapsMask,
+    UnsupportedCaps,
+    ViewRequired,
+    ProfileDisallowsCaps,
+}
+
+impl GrantError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InvalidCapsMask => "invalid_caps_mask",
+            Self::UnsupportedCaps => "unsupported_caps",
+            Self::ViewRequired => "view_required",
+            Self::ProfileDisallowsCaps => "profile_disallows_caps",
+        }
+    }
+}
+
+impl std::fmt::Display for GrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for GrantError {}
+
+/// Parse an untrusted JSON mask. Unknown bits are rejected, never truncated.
+pub fn caps_from_mask(mask: &Value) -> Result<DeviceCaps, GrantError> {
+    let n = mask
+        .as_u64()
+        .filter(|n| *n <= u64::from(u16::MAX))
+        .ok_or(GrantError::InvalidCapsMask)?;
+    DeviceCaps::from_bits(n as u16).ok_or(GrantError::UnsupportedCaps)
+}
+
+/// The single rule for every stored grant (enrollment and later changes).
+pub fn validate_grant(caps: DeviceCaps, profile: DisplayProfile) -> Result<(), GrantError> {
+    if caps.bits() & !REMOTE_GRANTABLE.bits() != 0 {
+        return Err(GrantError::UnsupportedCaps);
+    }
+    if !caps.contains(DeviceCaps::VIEW) {
+        return Err(GrantError::ViewRequired);
+    }
+    if profile == DisplayProfile::Epaper296x128 && !EPAPER_MAX_CAPS.contains(caps) {
+        return Err(GrantError::ProfileDisallowsCaps);
+    }
+    Ok(())
+}
+
+pub fn cap_names(caps: DeviceCaps) -> Vec<&'static str> {
+    CAP_NAMES
+        .iter()
+        .filter(|(cap, _)| caps.contains(*cap))
+        .map(|(_, name)| *name)
+        .collect()
+}
 
 fn random_id() -> String {
     let mut bytes = [0; 16];
@@ -270,6 +352,12 @@ impl DeviceTrustStore {
         for device in &data.devices {
             if device.revoked {
                 self.gates.revoke(device.device.device_id);
+            } else if !device.device.caps.contains(DeviceCaps::DECIDE) {
+                // A grant downgraded by another process expires this
+                // process's pending gates for the device too.
+                let id = device.device.device_id;
+                self.gates
+                    .invalidate(GateState::Expired, |g| g.device_id == id);
             }
         }
         self.data = data;
@@ -351,6 +439,7 @@ impl DeviceTrustStore {
         {
             return Err("pairing requires a live invitation and host confirmation".into());
         }
+        validate_grant(device.caps, device.display_profile)?;
         device.key()?;
         if !proto::StaticSecret::from(self.data.x25519_secret)
             .diffie_hellman(&proto::PublicKey::from(device.x25519_pub))
@@ -375,6 +464,27 @@ impl DeviceTrustStore {
     pub fn revoke_device(&mut self, id: DeviceId) -> LiveResult<bool> {
         let _lock = self.refresh_locked()?;
         self.revoke_locked(id)
+    }
+
+    /// Local-only grant change (hub-token admin API). Returns the previous
+    /// grant. Removing DECIDE expires that device's pending gates now.
+    pub fn set_device_caps(&mut self, id: DeviceId, caps: DeviceCaps) -> LiveResult<DeviceCaps> {
+        let _lock = self.refresh_locked()?;
+        let device = self
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| d.device.device_id == id && !d.revoked)
+            .ok_or("unknown device")?;
+        validate_grant(caps, device.device.display_profile)?;
+        let previous = device.device.caps;
+        device.device.caps = caps;
+        if previous.contains(DeviceCaps::DECIDE) && !caps.contains(DeviceCaps::DECIDE) {
+            self.gates
+                .invalidate(GateState::Expired, |g| g.device_id == id);
+        }
+        self.data.save(&self.dir)?;
+        Ok(previous)
     }
 
     fn revoke_locked(&mut self, id: DeviceId) -> LiveResult<bool> {
@@ -801,18 +911,6 @@ struct PendingGate {
 const MAX_GATES: usize = 1024;
 const MAX_COMMANDS_PER_DEVICE: usize = 4096;
 
-const ALLOWED_SPAWN_BINARIES: &[&str] = &[
-    "claude",
-    "codex",
-    "gemini",
-    "agy",
-    "opencode",
-    "muse",
-    "aider",
-    "grokbot",
-    "engramd",
-];
-
 fn is_dangerous_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.starts_with("LD_")
@@ -833,42 +931,11 @@ fn is_dangerous_env_key(key: &str) -> bool {
         )
 }
 
+/// Session-tier Spawn uses the same fixed agent table and exact shape as the
+/// host channel: argv is exactly `[agent id]`, no environment, no paths in
+/// argv. The id is matched exactly, never by `file_name`.
 fn validate_spawn_operation(op: &OperationSpec) -> LiveResult<()> {
-    let Some(first) = op.argv.first() else {
-        return Err("spawn operation requires a command".into());
-    };
-    if op
-        .argv
-        .iter()
-        .any(|a| a.contains('\0') || a.chars().any(char::is_control))
-    {
-        return Err("spawn arguments contain invalid control characters".into());
-    }
-    let bin_name = Path::new(first)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if !ALLOWED_SPAWN_BINARIES.contains(&bin_name) {
-        return Err(format!("spawn binary '{bin_name}' is not in the allowlist").into());
-    }
-    if let Some(cwd) = &op.cwd {
-        if cwd.contains('\0') || cwd.chars().any(char::is_control) {
-            return Err("spawn cwd contains invalid control characters".into());
-        }
-        let path = Path::new(cwd);
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err("spawn cwd must be an absolute path without '..'".into());
-        }
-    }
-    for (k, v) in &op.env_delta {
-        if k.contains('\0') || v.contains('\0') || is_dangerous_env_key(k) {
-            return Err(format!("disallowed environment variable '{k}'").into());
-        }
-    }
+    crate::host_catalog::validate_spawn_shape(op)?;
     Ok(())
 }
 
@@ -888,7 +955,7 @@ fn is_spoofing_char(c: char) -> bool {
         )
 }
 
-fn sanitize_summary(text: &str) -> String {
+pub(crate) fn sanitize_summary(text: &str) -> String {
     text.chars()
         .map(|c| if is_spoofing_char(c) { '\u{FFFD}' } else { c })
         .collect()
@@ -1260,8 +1327,103 @@ pub fn authorize_command(caps: DeviceCaps, tier: ControlTier, cmd: &ControlCmd) 
     Ok(())
 }
 
-pub fn terminal_patch(diff: pty::TerminalDiff) -> proto::TerminalPatch {
-    proto::TerminalPatch {
+/// Style overlay for one `TerminalPatch`. Sent only to RichMobile devices as
+/// `MessageBody::Terminal(TerminalExt::Style)`; e-paper never receives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StyleData {
+    pub rows: Vec<proto::RowStyle>,
+    pub scrolled: Vec<proto::ScrollLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalFrame {
+    pub patch: proto::TerminalPatch,
+    pub style: StyleData,
+}
+
+/// Drop (rather than forward) any run a holder should never have produced.
+fn proto_runs(runs: &[pty::StyleRun]) -> Vec<proto::StyleRun> {
+    let mut out = Vec::with_capacity(runs.len().min(proto::MAX_STYLE_RUNS));
+    let mut next_free = 0u32;
+    for r in runs {
+        let start = u32::from(r.start);
+        let end = start + u32::from(r.len);
+        if out.len() == proto::MAX_STYLE_RUNS {
+            break;
+        }
+        if r.len == 0
+            || start < next_free
+            || end > 400
+            || r.attrs & !proto::STYLE_ATTR_MASK != 0
+            || !proto::valid_style_color(r.fg)
+            || !proto::valid_style_color(r.bg)
+        {
+            continue;
+        }
+        next_free = end;
+        out.push(proto::StyleRun {
+            start: r.start,
+            len: r.len,
+            fg: r.fg,
+            bg: r.bg,
+            attrs: r.attrs,
+        });
+    }
+    out
+}
+
+/// Scrollback text must be plain: replace any control character and bound it.
+fn scroll_text(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| {
+            if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    out.truncate(out.floor_char_boundary(proto::MAX_SCROLL_LINE_BYTES));
+    out
+}
+
+fn proto_scroll_lines(lines: &[pty::ScrollLine]) -> Vec<proto::ScrollLine> {
+    let mut out: Vec<proto::ScrollLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if out.last().is_some_and(|l| l.seq >= line.seq) {
+            continue;
+        }
+        out.push(proto::ScrollLine {
+            seq: line.seq,
+            text: scroll_text(&line.text),
+            runs: proto_runs(&line.runs),
+        });
+    }
+    out
+}
+
+pub fn terminal_frame(diff: pty::TerminalDiff) -> TerminalFrame {
+    let rows = diff.rows;
+    let style = StyleData {
+        rows: diff
+            .styles
+            .iter()
+            .filter(|s| s.row < rows && usize::from(s.row) < proto::MAX_STYLE_ROWS)
+            .map(|s| proto::RowStyle {
+                row: s.row,
+                runs: proto_runs(&s.runs),
+            })
+            .filter(|s| !s.runs.is_empty())
+            .fold(Vec::new(), |mut acc: Vec<proto::RowStyle>, row| {
+                if !acc.iter().any(|r| r.row == row.row) {
+                    acc.push(row);
+                }
+                acc
+            }),
+        scrolled: proto_scroll_lines(&diff.scrolled),
+    };
+    let patch = proto::TerminalPatch {
         rev: diff.rev,
         base_rev: diff.base_rev,
         cols: diff.cols,
@@ -1276,7 +1438,93 @@ pub fn terminal_patch(diff: pty::TerminalDiff) -> proto::TerminalPatch {
                 text: d.text,
             })
             .collect(),
+    };
+    TerminalFrame { patch, style }
+}
+
+pub fn terminal_patch(diff: pty::TerminalDiff) -> proto::TerminalPatch {
+    terminal_frame(diff).patch
+}
+
+// Conservative postcard sizes (varints at their maximum width).
+const STYLE_RUN_COST: usize = 20;
+const STYLE_BUDGET: usize = proto::MAX_RICH_FRAME_BYTES - 1024;
+
+fn row_cost(row: &proto::RowStyle) -> usize {
+    8 + row.runs.len() * STYLE_RUN_COST
+}
+
+fn line_cost(line: &proto::ScrollLine) -> usize {
+    16 + line.text.len() + line.runs.len() * STYLE_RUN_COST
+}
+
+/// Split a style overlay into `Terminal(Style)` parts that each fit one rich
+/// frame. A full snapshot always gets at least one (possibly empty) part,
+/// which also tells the controller this host speaks tag 8.
+pub(crate) fn style_bodies(rev: u64, style: &StyleData, full: bool) -> Vec<MessageBody> {
+    if style.rows.is_empty() && style.scrolled.is_empty() && !full {
+        return Vec::new();
     }
+    let mut scrolled = Vec::new();
+    let mut used = 0;
+    for line in style.scrolled.iter().rev().take(proto::MAX_SCROLL_LINES) {
+        let cost = line_cost(line);
+        if used + cost > STYLE_BUDGET / 2 {
+            break; // The controller sees the seq gap and pages instead.
+        }
+        used += cost;
+        scrolled.push(line.clone());
+    }
+    scrolled.reverse();
+    let mut parts: Vec<Vec<proto::RowStyle>> = vec![Vec::new()];
+    for row in &style.rows {
+        let cost = row_cost(row);
+        if used + cost > STYLE_BUDGET && !parts.last().is_some_and(Vec::is_empty) {
+            if parts.len() == usize::from(proto::MAX_STYLE_PARTS) {
+                break;
+            }
+            parts.push(Vec::new());
+            used = 0;
+        }
+        used += cost;
+        if let Some(last) = parts.last_mut() {
+            last.push(row.clone());
+        }
+    }
+    let total = parts.len() as u16;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, rows)| {
+            MessageBody::Terminal(proto::TerminalExt::Style(proto::TerminalStyle {
+                rev,
+                part: i as u16,
+                total,
+                rows,
+                scrolled: if i == 0 { std::mem::take(&mut scrolled) } else { Vec::new() },
+            }))
+        })
+        .collect()
+}
+
+/// Convert a holder page, dropping the oldest lines until it fits one frame.
+pub(crate) fn scrollback_body(page: &pty::ScrollbackPage) -> MessageBody {
+    let mut lines = proto_scroll_lines(&page.lines);
+    lines.retain(|l| l.seq < page.before_seq);
+    let mut has_more = page.has_more;
+    if lines.len() > proto::MAX_SCROLL_LINES {
+        lines.drain(..lines.len() - proto::MAX_SCROLL_LINES);
+        has_more = true;
+    }
+    while lines.iter().map(line_cost).sum::<usize>() > STYLE_BUDGET && !lines.is_empty() {
+        lines.remove(0);
+        has_more = true;
+    }
+    MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(proto::ScrollbackPage {
+        before_seq: page.before_seq,
+        has_more,
+        lines,
+    }))
 }
 
 fn patch_body(patch: proto::TerminalPatch) -> MessageBody {
@@ -1285,12 +1533,37 @@ fn patch_body(patch: proto::TerminalPatch) -> MessageBody {
     ))
 }
 
+/// Truthful session origin for descriptors: started on this Mac (`local`),
+/// started through an `engramd wrap` shim (`wrapped`), or started from a
+/// paired device (`remote`).
+pub const ORIGINS: [&str; 3] = ["local", "wrapped", "remote"];
+
+fn legacy_holder_proto() -> u16 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LivePtyMeta {
     pub session_id: String,
     pub command: String,
     pub cwd: String,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Hex device id for remote spawns. Counts toward the remote limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
+    /// Absent in old sidecars, which means protocol 1 (no AttachRaw or
+    /// RequestScrollback frames).
+    #[serde(default = "legacy_holder_proto")]
+    pub holder_proto: u16,
+}
+
+impl LivePtyMeta {
+    pub fn origin(&self) -> &'static str {
+        let origin = self.origin.as_deref().unwrap_or("local");
+        ORIGINS.into_iter().find(|o| *o == origin).unwrap_or("local")
+    }
 }
 
 struct PtySidecar(PathBuf);
@@ -1307,9 +1580,18 @@ struct PtyHolder {
 }
 
 impl PtyHolder {
-    fn spawn(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<Self> {
+    fn spawn(
+        dir: &Path,
+        id: &str,
+        config: PtyConfig,
+        origin: &str,
+        spawned_by: Option<String>,
+    ) -> LiveResult<Self> {
         use std::os::unix::fs::PermissionsExt;
 
+        if !ORIGINS.contains(&origin) {
+            return Err("invalid session origin".into());
+        }
         let meta = LivePtyMeta {
             session_id: id.into(),
             // Arguments and environment can contain credentials.
@@ -1318,6 +1600,9 @@ impl PtyHolder {
                 .to_string_lossy()
                 .into_owned(),
             started_at_ms: now_ms(),
+            origin: Some(origin.into()),
+            spawned_by,
+            holder_proto: pty::HOLDER_PROTO_VERSION,
         };
         let session = PtySession::spawn(dir, id, config)?;
         let path = session.socket_path().with_extension("meta.json");
@@ -1390,7 +1675,8 @@ pub fn discover_live_pty_sessions(dir: &Path) -> Vec<LivePtyMeta> {
 /// relay loop, and bound the number of queued screen updates.
 struct AttachedPty {
     socket: UnixStream,
-    updates: std::sync::mpsc::Receiver<pty::Result<proto::TerminalPatch>>,
+    updates: std::sync::mpsc::Receiver<pty::Result<TerminalFrame>>,
+    pages: std::sync::mpsc::Receiver<pty::ScrollbackPage>,
     resync: Arc<AtomicBool>,
     lease: Option<(DeviceId, Instant)>,
 }
@@ -1407,6 +1693,7 @@ impl AttachedPty {
         pty::write_frame(&mut socket, &pty::ControlMessage::Attach)?;
         let mut reader = socket.try_clone()?;
         let (tx, updates) = std::sync::mpsc::sync_channel(Self::QUEUE_SIZE);
+        let (page_tx, pages) = std::sync::mpsc::sync_channel(2);
         let resync = Arc::new(AtomicBool::new(false));
         let overflow = Arc::clone(&resync);
         std::thread::Builder::new()
@@ -1424,10 +1711,18 @@ impl AttachedPty {
                             Err(err) => Err(err),
                         },
                         Ok(Some(Exited { .. }) | None) => break,
-                        Ok(Some(Error { .. })) => {
-                            // The holder may rate-limit a resize or reject a write.
-                            // Never retry uncertain input or forward local diagnostics.
-                            eprintln!("engramd: PTY holder rejected a control request");
+                        Ok(Some(Scrollback { page })) => {
+                            // Answers go only to the requester; a stale page is dropped.
+                            let _ = page_tx.try_send(page);
+                            continue;
+                        }
+                        Ok(Some(Error { message })) => {
+                            // The holder may rate-limit a resize, hold a local size
+                            // lock, or reject a write. Never retry uncertain input
+                            // or forward local diagnostics.
+                            if message != pty::SIZE_LOCKED {
+                                eprintln!("engramd: PTY holder rejected a control request");
+                            }
                             continue;
                         }
                         Ok(_) => Err(pty::PtyError::InvalidFrame(
@@ -1438,7 +1733,7 @@ impl AttachedPty {
                     let failed = result.is_err();
                     // Keep draining the holder even while the relay is offline.
                     // A lost delta (including the last one) requires a full view.
-                    match tx.try_send(result.map(terminal_patch)) {
+                    match tx.try_send(result.map(terminal_frame)) {
                         Err(TrySendError::Full(_)) => overflow.store(true, Ordering::Release),
                         Err(TrySendError::Disconnected(_)) => break,
                         Ok(()) => {}
@@ -1451,12 +1746,13 @@ impl AttachedPty {
         Ok(Self {
             socket,
             updates,
+            pages,
             resync,
             lease: None,
         })
     }
 
-    fn take_patch(&self) -> LiveResult<Option<proto::TerminalPatch>> {
+    fn take_frame(&self) -> LiveResult<Option<TerminalFrame>> {
         use std::sync::mpsc::TryRecvError;
         if self.resync.swap(false, Ordering::AcqRel) {
             return Ok(Some(self.snapshot()?));
@@ -1468,7 +1764,7 @@ impl AttachedPty {
         }
     }
 
-    fn snapshot(&self) -> LiveResult<proto::TerminalPatch> {
+    fn snapshot(&self) -> LiveResult<TerminalFrame> {
         // Discard queued initial/resize frames before requesting a fresh view.
         for update in self.updates.try_iter().take(Self::QUEUE_SIZE) {
             update?;
@@ -1476,14 +1772,25 @@ impl AttachedPty {
         pty::write_frame(&mut &self.socket, &pty::ControlMessage::RequestSnapshot)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let patch = self
+            let frame = self
                 .updates
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
-            if patch.base_rev.is_none() {
-                return Ok(patch);
+            if frame.patch.base_rev.is_none() {
+                return Ok(frame);
             }
         }
         Err("PTY snapshot timed out".into())
+    }
+
+    /// Only call for holders whose sidecar reports `holder_proto >= 2`; an
+    /// older holder would reject the frame and drop this subscriber.
+    fn scrollback(&self, before_seq: Option<u64>, limit: u16) -> LiveResult<pty::ScrollbackPage> {
+        for _ in self.pages.try_iter() {}
+        pty::write_frame(
+            &mut &self.socket,
+            &pty::ControlMessage::RequestScrollback { before_seq, limit },
+        )?;
+        Ok(self.pages.recv_timeout(Duration::from_secs(2))?)
     }
 
     fn write(&mut self, id: DeviceId, cmd: &ControlCmd) -> LiveResult<()> {
@@ -1631,7 +1938,7 @@ impl LiveSessionEngine {
 
     pub fn run_wrapped_session(dir: &Path, config: PtyConfig) -> LiveResult<Self> {
         let id = random_id();
-        let pty = PtyHolder::spawn(dir, &id, config)?;
+        let pty = PtyHolder::spawn(dir, &id, config, "local", None)?;
         Self::new(id, Adapter::Pty(pty))
     }
 
@@ -1716,16 +2023,31 @@ impl LiveSessionEngine {
     }
 
     pub fn take_patch(&self) -> LiveResult<Option<proto::TerminalPatch>> {
+        Ok(self.take_frame()?.map(|f| f.patch))
+    }
+
+    fn take_frame(&self) -> LiveResult<Option<TerminalFrame>> {
         match &self.adapter {
-            Adapter::Attached(pty) => pty.take_patch(),
-            _ => Ok(self.pty()?.take_diff().map(terminal_patch)),
+            Adapter::Attached(pty) => pty.take_frame(),
+            _ => Ok(self.pty()?.take_diff().map(terminal_frame)),
         }
     }
 
     fn full_snapshot(&self) -> LiveResult<proto::TerminalPatch> {
+        Ok(self.full_frame()?.patch)
+    }
+
+    fn full_frame(&self) -> LiveResult<TerminalFrame> {
         match &self.adapter {
             Adapter::Attached(pty) => pty.snapshot(),
-            _ => Ok(terminal_patch(self.pty()?.take_full_snapshot())),
+            _ => Ok(terminal_frame(self.pty()?.take_full_snapshot())),
+        }
+    }
+
+    fn scrollback(&self, before_seq: Option<u64>, limit: u16) -> LiveResult<pty::ScrollbackPage> {
+        match &self.adapter {
+            Adapter::Attached(pty) => pty.scrollback(before_seq, limit),
+            _ => Err("scrollback requires an attached PTY".into()),
         }
     }
 
@@ -1839,7 +2161,7 @@ impl LiveSessionEngine {
         let update_seen = store.mark_seen(id)?;
         let mut effect = None;
         let mut durable = false;
-        let mut body = match request.body {
+        let body = match request.body {
             MessageBody::Ping => MessageBody::Pong,
             MessageBody::ResumeFrom { .. } => {
                 if self.tier() == ControlTier::LivePty {
@@ -1889,9 +2211,15 @@ impl LiveSessionEngine {
             }
             Some(Effect::PtyWrite(id, cmd)) => self.write_pty(id, &cmd)?,
             Some(Effect::Snapshot) => {
-                let patch = self.full_snapshot()?;
-                peer.last_patch_rev = Some(patch.rev);
-                body = patch_body(patch);
+                let frame = self.full_frame()?;
+                peer.last_patch_rev = Some(frame.patch.rev);
+                let mut frames = self.encrypt_response(transport, profile, patch_body(frame.patch.clone()))?;
+                if profile == DisplayProfile::RichMobile {
+                    for body in style_bodies(frame.patch.rev, &frame.style, true) {
+                        frames.extend(self.encrypt_response(transport, profile, body)?);
+                    }
+                }
+                return Ok(frames);
             }
             None => {}
         }
@@ -1938,6 +2266,11 @@ impl LiveSessionEngine {
                 ack
             }
             PtyInput { .. } | Resize { .. } | Interrupt { .. } => {
+                if matches!(cmd, Resize { .. })
+                    && !crate::host_catalog::RESIZE_LIMITER.try_acquire(device.device_id)
+                {
+                    return Err("resize rate limited".into());
+                }
                 effect = Some(Effect::PtyWrite(device.device_id, cmd));
                 ack
             }
@@ -1983,11 +2316,11 @@ impl LiveSessionEngine {
         Ok((body, effect))
     }
 
-    fn patch_after(&self, previous: Option<u64>) -> LiveResult<Option<proto::TerminalPatch>> {
-        match self.take_patch()? {
-            Some(patch) if !patch.needs_snapshot(previous) => Ok(Some(patch)),
+    fn frame_after(&self, previous: Option<u64>) -> LiveResult<Option<TerminalFrame>> {
+        match self.take_frame()? {
+            Some(frame) if !frame.patch.needs_snapshot(previous) => Ok(Some(frame)),
             None if previous.is_some() => Ok(None),
-            _ => Ok(Some(self.full_snapshot()?)),
+            _ => Ok(Some(self.full_frame()?)),
         }
     }
 
@@ -2004,7 +2337,7 @@ impl LiveSessionEngine {
         if !peer.can_view || self.tier() != ControlTier::LivePty {
             return Ok(Vec::new());
         }
-        let Some(patch) = self.patch_after(peer.last_patch_rev)? else {
+        let Some(frame) = self.frame_after(peer.last_patch_rev)? else {
             return Ok(Vec::new());
         };
         store.refresh()?;
@@ -2016,8 +2349,18 @@ impl LiveSessionEngine {
             peer.connection = Connection::Closed;
             return Ok(Vec::new());
         };
-        peer.last_patch_rev = Some(patch.rev);
-        self.encrypt_response(transport, device.device.display_profile, patch_body(patch))
+        let profile = device.device.display_profile;
+        let rev = frame.patch.rev;
+        let full = frame.patch.base_rev.is_none();
+        peer.last_patch_rev = Some(rev);
+        let mut frames = self.encrypt_response(transport, profile, patch_body(frame.patch))?;
+        // e-paper never receives Terminal(*): its text stays SGR-free and small.
+        if profile == DisplayProfile::RichMobile {
+            for body in style_bodies(rev, &frame.style, full) {
+                frames.extend(self.encrypt_response(transport, profile, body)?);
+            }
+        }
+        Ok(frames)
     }
 
     fn encrypt_response(
@@ -2094,6 +2437,7 @@ pub(crate) use hub_mux::HubMux;
 mod hub_mux {
     use super::*;
     use crate::handoff::{normalize_runtime_id, runtime_display_label};
+    use crate::host_catalog::{self, SpawnError, SpawnPlan};
     use crate::hub::{ActiveSessionInfo, HubState};
     use crate::live_relay::{OperationExecutor, RelaySource};
     use crate::remote_control::{self, LocalPermissionTicket};
@@ -2122,6 +2466,8 @@ mod hub_mux {
         status: SessionStatus,
         descriptor: String,
         text: Option<String>,
+        /// PTY holders only: >= 2 understands RequestScrollback.
+        holder_proto: u16,
     }
 
     struct Session {
@@ -2134,6 +2480,10 @@ mod hub_mux {
         session_id: String,
         gate: proto::DecisionGate,
     }
+
+    /// Launches an already-planned remote spawn and returns the new session id.
+    pub(crate) type SpawnLauncher =
+        Arc<dyn Fn(&Path, &SpawnPlan, &DeviceId) -> LiveResult<String> + Send + Sync>;
 
     pub(crate) struct HubMux {
         hub: Arc<HubState>,
@@ -2148,11 +2498,25 @@ mod hub_mux {
         last_scan: Option<Instant>,
         // A holder can keep its socket open briefly after reporting child exit.
         exited: HashMap<String, i64>,
+        // Reserved `edith-host` channel: never a session, never a Status.
+        host: LiveSessionEngine,
+        last_caps: Option<DeviceCaps>,
+        catalog_hash: Option<[u8; 32]>,
+        catalog_checked: Option<Instant>,
+        home: Option<PathBuf>,
+        spawn_launcher: SpawnLauncher,
     }
 
     // Status has no display fields. A record separator distinguishes this
     // display-only Text event from provider output without a new wire tag.
-    fn descriptor(label: &str, agent: &str, repo: &str, read_only: bool) -> String {
+    fn descriptor(
+        label: &str,
+        agent: &str,
+        repo: &str,
+        read_only: bool,
+        origin: Option<&str>,
+        caps: DeviceCaps,
+    ) -> String {
         let clean = |s: &str| {
             sanitize_summary(&redact_secrets(s))
                 .chars()
@@ -2168,7 +2532,10 @@ mod hub_mux {
         } else {
             clean(label)
         };
-        let data = json!({"label": label, "agent": clean(agent), "repo": clean(repo), "readOnly": read_only});
+        let mut data = json!({"label": label, "agent": clean(agent), "repo": clean(repo), "readOnly": read_only, "caps": caps.bits()});
+        if let Some(origin) = origin {
+            data["origin"] = json!(origin);
+        }
         format!("\u{1e}edith-session:{data}")
     }
 
@@ -2235,6 +2602,8 @@ mod hub_mux {
     struct Snapshot {
         views: HashMap<String, View>,
         tickets: Vec<(String, String, LocalPermissionTicket)>,
+        /// Directories seen in use, as catalog repository candidates.
+        cwds: Vec<(String, i64)>,
     }
 
     fn snapshot(
@@ -2261,18 +2630,25 @@ mod hub_mux {
             .map(|(key, t)| (key.clone(), t.clone()))
             .collect();
 
+        let mut cwds: Vec<(String, i64)> = active_sessions
+            .iter()
+            .map(|(_, s)| (s.cwd.clone(), s.last_seen_ms))
+            .collect();
+        let metas = discover_live_pty_sessions(&hub.data_dir);
+        cwds.extend(metas.iter().map(|m| (m.cwd.clone(), m.started_at_ms)));
         if device
             .caps
             .intersects(DeviceCaps::VIEW | DeviceCaps::PTY_WRITE)
         {
-            for meta in discover_live_pty_sessions(&hub.data_dir) {
+            for meta in metas {
                 let command = Path::new(&meta.command)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Terminal");
                 ids.owners.insert(meta.session_id.clone(), None);
+                let origin = meta.origin();
                 views.insert(
-                    meta.session_id,
+                    meta.session_id.clone(),
                     View {
                         source: Source::Pty(meta.started_at_ms),
                         tier: ControlTier::LivePty,
@@ -2282,8 +2658,11 @@ mod hub_mux {
                             "terminal",
                             &meta.cwd,
                             !device.caps.contains(DeviceCaps::PTY_WRITE),
+                            Some(origin),
+                            device.caps,
                         ),
                         text: None,
+                        holder_proto: meta.holder_proto,
                     },
                 );
             }
@@ -2328,8 +2707,11 @@ mod hub_mux {
                         &runtime,
                         &info.repo_key,
                         sid.is_empty() || !device.caps.contains(DeviceCaps::STEER),
+                        None,
+                        device.caps,
                     ),
                     text: (!text.is_empty()).then_some(text),
+                    holder_proto: 0,
                     source: Source::Mac {
                         key: Some(key),
                         runtime,
@@ -2385,8 +2767,11 @@ mod hub_mux {
                     &runtime,
                     t.repo_key.as_deref().unwrap_or(""),
                     true,
+                    None,
+                    device.caps,
                 ),
                 text: None,
+                holder_proto: 0,
             });
             view.tier = ControlTier::NativeRpc;
             view.status = status;
@@ -2395,6 +2780,7 @@ mod hub_mux {
         Ok(Snapshot {
             views,
             tickets: pending,
+            cwds,
         })
     }
 
@@ -2602,30 +2988,342 @@ mod hub_mux {
 
     impl Output<'_> {
         fn event(&mut self, engine: &LiveSessionEngine, event: Event) -> LiveResult<()> {
+            self.body(engine, MessageBody::Event(event))
+        }
+
+        fn body(&mut self, engine: &LiveSessionEngine, body: MessageBody) -> LiveResult<()> {
             let frames = engine.encrypt_sequenced(
                 self.transport,
                 self.device.display_profile,
-                MessageBody::Event(event),
+                body,
                 &mut self.sent,
             )?;
             self.frames.extend(frames);
             Ok(())
         }
+
+        /// Style overlays go only to RichMobile viewers, never to e-paper.
+        fn styles(&mut self, engine: &LiveSessionEngine, frame: &TerminalFrame) -> LiveResult<()> {
+            if self.device.display_profile != DisplayProfile::RichMobile
+                || !self.device.caps.contains(DeviceCaps::VIEW)
+            {
+                return Ok(());
+            }
+            for body in style_bodies(frame.patch.rev, &frame.style, frame.patch.base_rev.is_none()) {
+                self.body(engine, body)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn catalog_eligible(device: &DeviceEnrollment) -> bool {
+        device.display_profile == DisplayProfile::RichMobile
+            && device.caps.contains(DeviceCaps::VIEW | DeviceCaps::SPAWN)
+    }
+
+    /// Process-wide gate serializing remote session count checks with holder launch
+    /// so concurrent `Spawn` commands cannot exceed `MAX_TOTAL_SESSIONS` / `MAX_REMOTE_SESSIONS`.
+    static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
+    /// Production launcher: a detached `__pty-holder` running the vetted
+    /// absolute binary in the canonical cwd. No shell, no inherited loader or
+    /// interpreter hooks, and never `~/.edith/bin` on PATH.
+    pub(crate) fn launch_remote_holder(
+        data_dir: &Path,
+        plan: &SpawnPlan,
+        device_id: &DeviceId,
+    ) -> LiveResult<String> {
+        let home = host_catalog::home_dir().ok_or("HOME is not set")?;
+        let id = random_id();
+        let mut holder = Command::new(std::env::current_exe()?);
+        holder
+            .args([
+                "__pty-holder",
+                &id,
+                "--origin",
+                "remote",
+                "--spawned-by",
+                &hex::encode(device_id),
+                "--",
+            ])
+            .arg(&plan.binary)
+            .current_dir(&plan.cwd)
+            .env("EDITH_WRAPPED", "1")
+            .env("EDITH_SESSION_ID", &id)
+            .env("PATH", host_catalog::sanitized_path(&home, &plan.binary));
+        for (key, _) in std::env::vars_os() {
+            if let Some(key) = key.to_str()
+                && key != "PATH"
+                && is_dangerous_env_key(key)
+            {
+                holder.env_remove(key);
+            }
+        }
+        let (mut child, _) = spawn_detached_holder(data_dir, &id, holder)?;
+        // Reap the detached holder when it eventually exits so `engramd` never
+        // accumulates zombie children across remote spawns.
+        let _ = std::thread::Builder::new()
+            .name("edith-holder-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(id)
     }
 
     impl HubMux {
         pub(crate) fn new(hub: Arc<HubState>, expected_device: Option<DeviceId>) -> Self {
+            Self::with_launcher(hub, expected_device, Arc::new(launch_remote_holder))
+        }
+
+        pub(crate) fn with_launcher(
+            hub: Arc<HubState>,
+            expected_device: Option<DeviceId>,
+            spawn_launcher: SpawnLauncher,
+        ) -> Self {
+            let epoch = OsRng.next_u64();
+            let mut ids = WireIds::default();
+            // No provider session can ever be assigned the host channel id.
+            ids.owners.insert(HOST_SESSION_ID.into(), None);
+            let mut host = LiveSessionEngine::new(
+                HOST_SESSION_ID.into(),
+                Adapter::Hub(ControlTier::NativeRpc),
+            )
+            .expect("valid host channel id");
+            host.epoch = epoch;
             Self {
                 hub,
                 expected_device,
-                epoch: OsRng.next_u64(),
+                epoch,
                 sent: 0,
                 sessions: HashMap::new(),
-                ids: WireIds::default(),
+                ids,
                 gates: HashMap::new(),
                 last_scan: None,
                 exited: HashMap::new(),
+                host,
+                last_caps: None,
+                catalog_hash: None,
+                catalog_checked: None,
+                home: host_catalog::home_dir(),
+                spawn_launcher,
             }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_home(&mut self, home: PathBuf) {
+            self.home = Some(home);
+        }
+
+        /// Emit the host catalog on `edith-host` when it is new, changed
+        /// (checked at most every 5 s) or explicitly requested.
+        /// For `RichMobile + VIEW` devices without `SPAWN`, emits a stripped
+        /// catalog carrying only `caps` (empty `agents`/`repos`) so live cap
+        /// revocations propagate even when zero sessions are active.
+        fn emit_catalog(
+            &mut self,
+            output: &mut Output<'_>,
+            cwds: &[(String, i64)],
+            force: bool,
+        ) -> LiveResult<()> {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
+                self.catalog_hash = None;
+                return Ok(());
+            }
+            if !force
+                && self
+                    .catalog_checked
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return Ok(());
+            }
+            self.catalog_checked = Some(Instant::now());
+            if !catalog_eligible(output.device) {
+                let record = host_catalog::catalog_record(
+                    &crate::admin::computer_name(),
+                    output.device.caps.bits(),
+                    &[],
+                    Vec::new(),
+                    proto::MAX_RICH_FRAME_BYTES - 512,
+                );
+                let hash: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+                if force || self.catalog_hash != Some(hash) {
+                    output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
+                    self.catalog_hash = Some(hash);
+                }
+                return Ok(());
+            }
+            let Some(home) = self.home.clone() else {
+                return Ok(());
+            };
+            let data_dir = &self.hub.data_dir;
+            for (cwd, ms) in cwds {
+                if let Some(path) = host_catalog::check_repo_dir(Path::new(cwd), &home, data_dir) {
+                    let _ = host_catalog::touch_repo(data_dir, &path, *ms);
+                }
+            }
+            let repos = host_catalog::collect_repos(&home, data_dir, cwds.iter().cloned());
+            let agents = host_catalog::catalog_agents(&home);
+            let record = host_catalog::catalog_record(
+                &crate::admin::computer_name(),
+                output.device.caps.bits(),
+                &agents,
+                repos,
+                proto::MAX_RICH_FRAME_BYTES - 512,
+            );
+            let hash: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+            if force || self.catalog_hash != Some(hash) {
+                output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
+                self.catalog_hash = Some(hash);
+            }
+            Ok(())
+        }
+
+        fn repo_candidates(&self) -> Vec<(String, i64)> {
+            let mut cwds: Vec<(String, i64)> = self
+                .hub
+                .active_sessions
+                .lock()
+                .map(|m| m.values().map(|s| (s.cwd.clone(), s.last_seen_ms)).collect())
+                .unwrap_or_default();
+            cwds.extend(
+                discover_live_pty_sessions(&self.hub.data_dir)
+                    .into_iter()
+                    .map(|m| (m.cwd, m.started_at_ms)),
+            );
+            cwds
+        }
+
+        /// Plan, cap-check under `SPAWN_GATE`, and launch. Caller has already
+        /// validated `validate_spawn_shape` and acquired `SPAWN_LIMITER`.
+        fn run_spawn(
+            &mut self,
+            device: &DeviceEnrollment,
+            op: &OperationSpec,
+        ) -> Result<(String, SpawnPlan), SpawnError> {
+            let home = self.home.clone().ok_or(SpawnError::SpawnFailed)?;
+            let data_dir = self.hub.data_dir.clone();
+            let repos: Vec<_> =
+                host_catalog::collect_repos(&home, &data_dir, self.repo_candidates())
+                    .into_iter()
+                    .map(|r| host_catalog::RepoEntry {
+                        path: r.path,
+                        last_active_ms: r.last_active_ms,
+                    })
+                    .collect();
+            let plan = host_catalog::plan_remote_spawn(
+                op,
+                &host_catalog::SpawnContext::new(&home, &data_dir, &repos),
+            )?;
+            let session = {
+                let _gate = SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                let live = discover_live_pty_sessions(&data_dir);
+                if live.len() >= host_catalog::MAX_TOTAL_SESSIONS
+                    || live.iter().filter(|m| m.spawned_by.is_some()).count()
+                        >= host_catalog::MAX_REMOTE_SESSIONS
+                {
+                    return Err(SpawnError::LimitReached);
+                }
+                (self.spawn_launcher)(&data_dir, &plan, &device.device_id)
+                    .map_err(|_| SpawnError::SpawnFailed)?
+            };
+            let _ = host_catalog::touch_repo(&data_dir, &plan.cwd, now_ms());
+            // Surface the new PTY on the next update without a full re-sync.
+            self.last_scan = self
+                .last_scan
+                .and_then(|t| t.checked_sub(POLL))
+                .or(self.last_scan);
+            self.catalog_checked = None;
+            Ok((session, plan))
+        }
+
+        /// Commands addressed to the reserved `edith-host` channel.
+        fn host_command(
+            &mut self,
+            store: &mut DeviceTrustStore,
+            lock: File,
+            device: &DeviceEnrollment,
+            transport: &mut proto::Transport,
+            seq: u64,
+            body: MessageBody,
+        ) -> LiveResult<Vec<Vec<u8>>> {
+            let id = device.device_id;
+            let mut output = Output {
+                transport,
+                device,
+                frames: Vec::new(),
+                sent: self.sent,
+            };
+            match body {
+                MessageBody::Control(ControlCmd::Spawn {
+                    command_id,
+                    operation,
+                }) => {
+                    // A duplicate gets no result record: no replay oracle.
+                    if store.data.receipts.contains(&(id, command_id))
+                        || !self.host.record_command(Some(id), command_id)
+                    {
+                        return Err("duplicate host command".into());
+                    }
+                    let result = if !catalog_eligible(device) {
+                        drop(lock);
+                        Err(SpawnError::NotPermitted)
+                    } else if let Err(err) = host_catalog::validate_spawn_shape(&operation) {
+                        drop(lock);
+                        Err(err)
+                    } else if !host_catalog::SPAWN_LIMITER.try_acquire(id) {
+                        drop(lock);
+                        Err(SpawnError::RateLimited)
+                    } else {
+                        // Persist the receipt BEFORE anything can run.
+                        store.data.record_receipt((id, command_id));
+                        store.data.save(&store.dir)?;
+                        drop(lock);
+                        self.run_spawn(device, &operation)
+                    };
+                    let (agent, repo_id, session) = match &result {
+                        Ok((session, plan)) => (
+                            Some(plan.agent.id),
+                            plan.repo_id.as_deref(),
+                            Some(session.as_str()),
+                        ),
+                        Err(_) => (
+                            host_catalog::spawn_agent(&operation.harness).map(|a| a.id),
+                            None,
+                            None,
+                        ),
+                    };
+                    host_catalog::audit(
+                        &self.hub.data_dir,
+                        &id,
+                        agent,
+                        repo_id,
+                        session,
+                        result.as_ref().map(|_| "ok").unwrap_or_else(|e| e.code()),
+                    );
+                    let record = host_catalog::spawn_result_record(
+                        &command_id,
+                        result.as_ref().map(|(s, _)| s.as_str()).map_err(|e| *e),
+                    );
+                    output.body(&self.host, MessageBody::Ack { seq })?;
+                    output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
+                }
+                MessageBody::Control(ControlCmd::RequestSnapshot { command_id }) => {
+                    if !device.caps.contains(DeviceCaps::VIEW)
+                        || !self.host.record_command(Some(id), command_id)
+                    {
+                        return Err("host snapshot not permitted".into());
+                    }
+                    drop(lock);
+                    output.body(&self.host, MessageBody::Ack { seq })?;
+                    let cwds = self.repo_candidates();
+                    self.emit_catalog(&mut output, &cwds, true)?;
+                }
+                _ => return Err("unsupported host command".into()),
+            }
+            self.sent = output.sent;
+            Ok(output.frames)
         }
 
         fn external_decision(&self, key: &str, binding: &Binding) -> Option<GateDecision> {
@@ -2664,6 +3362,7 @@ mod hub_mux {
             store: &mut DeviceTrustStore,
             output: &mut Output<'_>,
             mut snapshot: Snapshot,
+            caps_changed: bool,
         ) -> LiveResult<()> {
             self.exited.retain(|id, started| {
                 if snapshot
@@ -2716,9 +3415,10 @@ mod hub_mux {
                     if previous.as_ref().is_none_or(|v| v.status != view.status) {
                         output.event(&engine, engine.status(view.status))?;
                     }
-                    if previous
-                        .as_ref()
-                        .is_none_or(|v| v.descriptor != view.descriptor)
+                    if caps_changed
+                        || previous
+                            .as_ref()
+                            .is_none_or(|v| v.descriptor != view.descriptor)
                     {
                         output.event(
                             &engine,
@@ -2811,6 +3511,7 @@ mod hub_mux {
                 }
                 store.expire_ticket(&binding);
             }
+            self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
             Ok(())
         }
@@ -2833,8 +3534,8 @@ mod hub_mux {
                     let Source::Pty(started) = s.view.source else {
                         continue;
                     };
-                    match s.engine.patch_after(s.revision) {
-                        Ok(Some(patch)) => patches.push((id.clone(), started, patch)),
+                    match s.engine.frame_after(s.revision) {
+                        Ok(Some(frame)) => patches.push((id.clone(), started, frame)),
                         Err(err)
                             if matches!(err.downcast_ref(), Some(pty::PtyError::SessionClosed)) =>
                         {
@@ -2852,6 +3553,21 @@ mod hub_mux {
             // Refresh once for the entire batch, after all blocking PTY I/O.
             store.refresh()?;
             let device = store.peer_device(peer)?;
+            // Grants change without a reconnect: commands re-read them per
+            // frame; pushed views re-emit descriptors and catalog here without
+            // resetting `last_scan` (which would hide session exits or duplicate
+            // unchanged text).
+            peer.can_view = device.caps.contains(DeviceCaps::VIEW);
+            let mut caps_changed = false;
+            if self.last_caps != Some(device.caps) {
+                if self.last_caps.is_some() {
+                    caps_changed = true;
+                    self.catalog_hash = None;
+                    self.catalog_checked = None;
+                    due = true;
+                }
+                self.last_caps = Some(device.caps);
+            }
             let Connection::Active(transport) = &mut peer.connection else {
                 unreachable!()
             };
@@ -2864,25 +3580,29 @@ mod hub_mux {
             if due {
                 store.gates.observe_clock(now_ms())?;
                 let state = snapshot(&self.hub, &device, &mut self.ids)?;
-                self.scan(store, &mut output, state)?;
+                self.scan(store, &mut output, state, caps_changed)?;
             }
             if device.caps.contains(DeviceCaps::VIEW) {
-                for (id, started, patch) in patches {
+                for (id, started, frame) in patches {
                     let Some(s) = self.sessions.get_mut(&id) else {
                         continue;
                     };
-                    if s.view.source != Source::Pty(started) || patch.needs_snapshot(s.revision) {
+                    if s.view.source != Source::Pty(started)
+                        || frame.patch.needs_snapshot(s.revision)
+                    {
                         continue;
                     }
-                    let rev = patch.rev;
+                    let rev = frame.patch.rev;
                     if output
                         .event(
                             &s.engine,
-                            Event::Output(OutputPayload::TerminalPatch(patch)),
+                            Event::Output(OutputPayload::TerminalPatch(frame.patch.clone())),
                         )
                         .is_ok()
                     {
                         s.revision = Some(rev);
+                        // Best effort: a lost overlay never corrupts the text.
+                        let _ = output.styles(&s.engine, &frame);
                     } else {
                         s.revision = None;
                     }
@@ -2947,12 +3667,75 @@ mod hub_mux {
                 peer.can_view = device.caps.contains(DeviceCaps::VIEW);
                 return Ok(vec![response]);
             }
-            let MessageBody::Control(cmd) = env.body else {
-                return Err("expected a controller command".into());
-            };
             if peer.last_received_seq == 0 || self.last_scan.is_none() {
                 return Err("hub session list not confirmed".into());
             }
+            if env.session_id == HOST_SESSION_ID {
+                peer.last_received_seq = env.seq;
+                return self.host_command(store, lock, &device, transport, env.seq, env.body);
+            }
+            if let MessageBody::Terminal(proto::TerminalExt::RequestScrollback {
+                command_id,
+                before_seq,
+                limit,
+            }) = env.body
+            {
+                let session = self
+                    .sessions
+                    .get_mut(&env.session_id)
+                    .ok_or("unknown hub session")?;
+                peer.last_received_seq = env.seq;
+                if !device.caps.contains(DeviceCaps::VIEW)
+                    || profile != DisplayProfile::RichMobile
+                    || session.engine.tier() != ControlTier::LivePty
+                {
+                    return Err("scrollback not permitted".into());
+                }
+                if !session
+                    .engine
+                    .record_command(Some(device.device_id), command_id)
+                {
+                    return Err("duplicate hub command".into());
+                }
+                drop(lock);
+                // Reply with an empty page on legacy holders (`has_more: false`)
+                // or rate-limit (`has_more: true`) so iOS never hangs on
+                // "Loading earlier output…".
+                if session.view.holder_proto < 2 {
+                    let empty = MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(
+                        proto::ScrollbackPage {
+                            before_seq: before_seq.unwrap_or(0),
+                            has_more: false,
+                            lines: Vec::new(),
+                        },
+                    ));
+                    return session
+                        .engine
+                        .encrypt_sequenced(transport, profile, empty, &mut self.sent);
+                }
+                if !host_catalog::SCROLLBACK_LIMITER.try_acquire(device.device_id) {
+                    let empty = MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(
+                        proto::ScrollbackPage {
+                            before_seq: before_seq.unwrap_or(0),
+                            has_more: true,
+                            lines: Vec::new(),
+                        },
+                    ));
+                    return session
+                        .engine
+                        .encrypt_sequenced(transport, profile, empty, &mut self.sent);
+                }
+                let page = session.engine.scrollback(before_seq, limit)?;
+                return session.engine.encrypt_sequenced(
+                    transport,
+                    profile,
+                    scrollback_body(&page),
+                    &mut self.sent,
+                );
+            }
+            let MessageBody::Control(cmd) = env.body else {
+                return Err("expected a controller command".into());
+            };
             let session = self
                 .sessions
                 .get_mut(&env.session_id)
@@ -2971,6 +3754,7 @@ mod hub_mux {
                 return Err("duplicate hub command".into());
             }
             let ack = MessageBody::Ack { seq: env.seq };
+            let mut style = None;
             let response = match cmd {
                 ControlCmd::Decide { decision, .. } => {
                     let key = self
@@ -3025,9 +3809,18 @@ mod hub_mux {
                 }
                 ControlCmd::RequestSnapshot { .. } => {
                     drop(lock);
-                    let patch = session.engine.full_snapshot()?;
-                    session.revision = Some(patch.rev);
-                    patch_body(patch)
+                    let frame = session.engine.full_frame()?;
+                    session.revision = Some(frame.patch.rev);
+                    let body = patch_body(frame.patch.clone());
+                    style = Some(frame);
+                    body
+                }
+                ControlCmd::Resize { .. }
+                    if session.engine.tier() == ControlTier::LivePty
+                        && !host_catalog::RESIZE_LIMITER.try_acquire(device.device_id) =>
+                {
+                    // Excess resizes are dropped; clients debounce >= 250 ms.
+                    return Err("resize rate limited".into());
                 }
                 ControlCmd::PtyInput { .. }
                 | ControlCmd::Resize { .. }
@@ -3040,9 +3833,24 @@ mod hub_mux {
                 }
                 _ => return Err("unsupported hub command".into()),
             };
-            session
-                .engine
-                .encrypt_sequenced(transport, profile, response, &mut self.sent)
+            let mut frames =
+                session
+                    .engine
+                    .encrypt_sequenced(transport, profile, response, &mut self.sent)?;
+            if let Some(frame) = style
+                && profile == DisplayProfile::RichMobile
+                && device.caps.contains(DeviceCaps::VIEW)
+            {
+                for body in style_bodies(frame.patch.rev, &frame.style, true) {
+                    frames.extend(session.engine.encrypt_sequenced(
+                        transport,
+                        profile,
+                        body,
+                        &mut self.sent,
+                    )?);
+                }
+            }
+            Ok(frames)
         }
     }
 }
@@ -3186,7 +3994,7 @@ fn active_pty_sessions(dir: &Path) -> LiveResult<usize> {
     Ok(count)
 }
 
-struct TerminalMode {
+pub(crate) struct TerminalMode {
     stty: &'static str,
     state: String,
 }
@@ -3309,7 +4117,150 @@ pub(crate) fn validate_pty_session_id(id: &str) -> LiveResult<()> {
     Ok(())
 }
 
-fn run_pty_holder(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<()> {
+/// Where `wrap_and_attach` failed: before the holder owns the agent (so the
+/// caller can safely exec the real binary instead) or after.
+#[derive(Debug)]
+pub enum WrapAttachError {
+    BeforeAttach(String),
+    AfterAttach(String),
+}
+
+static WRAP_WINCH: AtomicBool = AtomicBool::new(false);
+static WRAP_HANGUP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn wrap_on_winch(_: libc::c_int) {
+    WRAP_WINCH.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn wrap_on_hangup(_: libc::c_int) {
+    WRAP_HANGUP.store(true, Ordering::Relaxed);
+}
+
+fn local_window_size() -> Option<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ fills the provided winsize.
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } != 0 {
+        return None;
+    }
+    Some(crate::wrap::clamp_size((ws.ws_col, ws.ws_row)))
+}
+
+/// `engramd wrap exec`: start the real agent in a detached holder (so a
+/// paired phone can see it) and connect this terminal to it with a raw,
+/// UID-verified local attach. Raw bytes never leave the local socket.
+pub fn wrap_and_attach(
+    dir: &Path,
+    real: &str,
+    args: &[String],
+    (cols, rows): (u16, u16),
+) -> Result<i32, WrapAttachError> {
+    let before = |e: &dyn std::fmt::Display| WrapAttachError::BeforeAttach(e.to_string());
+    let id = random_id();
+    let exe = std::env::current_exe().map_err(|e| before(&e))?;
+    let size = format!("{cols}x{rows}");
+    let mut holder = Command::new(exe);
+    holder
+        .args(["__pty-holder", &id, "--size", &size, "--origin", "wrapped", "--", real])
+        .args(args)
+        .env("EDITH_SESSION_ID", &id);
+    if let Ok(cwd) = std::env::current_dir() {
+        holder.current_dir(cwd);
+    }
+    let (mut child, _) = spawn_detached_holder(dir, &id, holder).map_err(|e| before(&e))?;
+    let client = match PtyAttachClient::connect_raw(dir, &id) {
+        Ok(client) => client,
+        Err(err) => {
+            // Never leave a second copy of the agent running unattended.
+            // SAFETY: signalling the holder child we just spawned.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let _ = child.wait();
+            return Err(before(&err));
+        }
+    };
+    let after = |e: &dyn std::fmt::Display| WrapAttachError::AfterAttach(e.to_string());
+    let mode = TerminalMode::raw().map_err(|e| after(&e))?;
+    // SAFETY: async-signal-safe handlers that only store to atomics.
+    unsafe {
+        libc::signal(libc::SIGWINCH, wrap_on_winch as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, wrap_on_hangup as *const () as libc::sighandler_t);
+    }
+    let writer = Arc::new(Mutex::new(Some(client.try_clone().map_err(|e| after(&e))?)));
+    let stdin_writer = Arc::clone(&writer);
+    let stdin_eof = Arc::new(AtomicBool::new(false));
+    let eof_flag = Arc::clone(&stdin_eof);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0; pty::MAX_INPUT_BYTES];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut guard = stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(w) = guard.as_mut() else { break };
+                    if w.send_input(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        eof_flag.store(true, Ordering::Relaxed);
+    });
+    let mut client = client;
+    let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut out = io::stdout().lock();
+    let mut pending_size: Option<(u16, u16)> = None;
+    let mut last_resize = Instant::now() - Duration::from_secs(1);
+    let detach = |writer: &Mutex<Option<PtyAttachClient>>| {
+        if let Some(w) = writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = w.detach();
+        }
+    };
+    let code = loop {
+        if WRAP_HANGUP.load(Ordering::Relaxed) || stdin_eof.load(Ordering::Relaxed) {
+            // The terminal went away; the holder keeps the agent running.
+            detach(&writer);
+            break 129;
+        }
+        if WRAP_WINCH.swap(false, Ordering::Relaxed) {
+            pending_size = local_window_size();
+        }
+        // The holder rate-limits resizes, so debounce and send the final size.
+        if let Some((c, r)) = pending_size
+            && last_resize.elapsed() >= Duration::from_millis(60)
+        {
+            if let Some(w) = writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _ = w.resize(c, r);
+            }
+            last_resize = Instant::now();
+            pending_size = None;
+        }
+        match client.read_message() {
+            Ok(Some(pty::ControlMessage::RawOutput { bytes })) => {
+                if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
+                    detach(&writer);
+                    break 1;
+                }
+            }
+            Ok(Some(pty::ControlMessage::Exited { code })) => break code.unwrap_or(1),
+            Ok(Some(_)) => {}
+            Ok(None) => break 1,
+            Err(pty::PtyError::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => break 1,
+        }
+    };
+    let _ = out.flush();
+    drop(mode);
+    Ok(code)
+}
+
+fn run_pty_holder(
+    dir: &Path,
+    id: &str,
+    config: PtyConfig,
+    origin: &str,
+    spawned_by: Option<String>,
+) -> LiveResult<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -3320,7 +4271,7 @@ fn run_pty_holder(dir: &Path, id: &str, config: PtyConfig) -> LiveResult<()> {
         .block_on(async {
             let mut terminate = signal(SignalKind::terminate())?;
             let mut interrupt = signal(SignalKind::interrupt())?;
-            let mut holder = PtyHolder::spawn(dir, id, config)?;
+            let mut holder = PtyHolder::spawn(dir, id, config, origin, spawned_by)?;
             // edith-pty binds with 0600 before spawning the command. Publish
             // the detached socket as 0700 only after startup succeeds.
             fs::set_permissions(
@@ -3376,7 +4327,7 @@ fn wait_for_holder(child: &mut std::process::Child, path: &Path) -> LiveResult<(
     Err("timed out waiting for the detached PTY holder".into())
 }
 
-fn spawn_detached_holder(
+pub(crate) fn spawn_detached_holder(
     dir: &Path,
     id: &str,
     mut holder: Command,
@@ -3420,6 +4371,73 @@ fn spawn_detached_holder(
         return Err(err);
     }
     Ok((child, path))
+}
+
+struct HolderOpts {
+    size: Option<(u16, u16)>,
+    origin: &'static str,
+    spawned_by: Option<String>,
+}
+
+/// `__pty-holder <id> [--size CxR] [--origin local|wrapped|remote]
+/// [--spawned-by <32hex>] -- <cmd> [args...]`. Each flag at most once; the
+/// legacy `__pty-holder <id> -- <cmd>` form still parses.
+fn parse_holder_args(args: &[String]) -> LiveResult<(&str, HolderOpts, &String, &[String])> {
+    const INVALID: &str = "invalid PTY holder arguments";
+    let [id, rest @ ..] = args else {
+        return Err(INVALID.into());
+    };
+    let mut opts = HolderOpts {
+        size: None,
+        origin: "local",
+        spawned_by: None,
+    };
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    loop {
+        let flag = rest.get(i).ok_or(INVALID)?;
+        if flag == "--" {
+            i += 1;
+            break;
+        }
+        if !seen.insert(flag.as_str()) {
+            return Err(format!("duplicate {flag}").into());
+        }
+        let value = rest.get(i + 1).ok_or(INVALID)?;
+        match flag.as_str() {
+            "--size" => {
+                let (c, r) = value.split_once('x').ok_or(INVALID)?;
+                let (cols, rows): (u16, u16) = (c.parse()?, r.parse()?);
+                pty::validate_dimensions(cols, rows)?;
+                opts.size = Some((cols, rows));
+            }
+            "--origin" => {
+                opts.origin = ORIGINS
+                    .into_iter()
+                    .find(|o| o == value)
+                    .ok_or("invalid session origin")?;
+            }
+            "--spawned-by" => {
+                if value.len() != 32
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("invalid --spawned-by".into());
+                }
+                opts.spawned_by = Some(value.clone());
+            }
+            _ => return Err(INVALID.into()),
+        }
+        i += 2;
+    }
+    let [cmd, cmd_args @ ..] = &rest[i..] else {
+        return Err(INVALID.into());
+    };
+    if cmd.is_empty() {
+        return Err(INVALID.into());
+    }
+    Ok((id, opts, cmd, cmd_args))
 }
 
 fn required_flags<'a, const N: usize>(
@@ -3501,21 +4519,27 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
             );
         }
         "__pty-holder" => {
-            let [_, id, sep, cmd, rest @ ..] = args else {
-                return Err("invalid PTY holder arguments".into());
+            let (id, opts, cmd, rest) = parse_holder_args(&args[1..])?;
+            let mut config = PtyConfig {
+                program: cmd.clone(),
+                args: rest.to_vec(),
+                ..PtyConfig::default()
             };
-            if sep != "--" || cmd.is_empty() {
-                return Err("invalid PTY holder arguments".into());
+            if let Some((cols, rows)) = opts.size {
+                config.cols = cols;
+                config.rows = rows;
             }
-            run_pty_holder(
-                dir,
-                id,
-                PtyConfig {
-                    program: cmd.clone(),
-                    args: rest.to_vec(),
-                    ..PtyConfig::default()
-                },
-            )?;
+            // A wrapped session keeps the user's terminal type.
+            if let Ok(term) = std::env::var("TERM")
+                && !term.is_empty()
+                && term.len() <= 64
+                && term
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            {
+                config.term = term;
+            }
+            run_pty_holder(dir, id, config, opts.origin, opts.spawned_by)?;
         }
         "run" => {
             let [_, sep, cmd, rest @ ..] = args else {
@@ -3756,7 +4780,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        let patch = attached.take_patch().unwrap().unwrap();
+        let patch = attached.take_frame().unwrap().unwrap().patch;
         patch.validate().unwrap();
         assert_eq!(patch.base_rev, None);
         assert!(!attached.resync.load(Ordering::Acquire));
@@ -3790,7 +4814,7 @@ mod tests {
             sig_alg: alg,
             verify_key_bytes,
             x25519_pub: proto::PublicKey::from(secret).to_bytes(),
-            caps: DeviceCaps::all(),
+            caps: REMOTE_GRANTABLE,
         }
     }
 
@@ -3809,6 +4833,19 @@ mod tests {
             argv: vec!["codex".into(), "app-server".into()],
             cwd: None,
             repo: Some("project".into()),
+            target_path: None,
+            content_sha256: None,
+            env_delta: vec![],
+        }
+    }
+
+    fn spawn_op() -> OperationSpec {
+        OperationSpec {
+            harness: "codex".into(),
+            tool_name: "Spawn".into(),
+            argv: vec!["codex".into()],
+            cwd: Some("/Users/dev/project".into()),
+            repo: None,
             target_path: None,
             content_sha256: None,
             env_delta: vec![],
@@ -3861,7 +4898,7 @@ mod tests {
             Self::pair(
                 store,
                 Ed25519,
-                DeviceCaps::all(),
+                REMOTE_GRANTABLE,
                 DisplayProfile::RichMobile,
             )
         }
@@ -3946,8 +4983,15 @@ mod tests {
                     self.executed.push(action);
                     Ok(())
                 })?;
-            assert_eq!(responses.len(), 1);
+            // RichMobile snapshots are followed by Terminal(Style) overlays.
+            assert!(!responses.is_empty());
             let plain = self.transport.decrypt(&responses[0])?;
+            for extra in &responses[1..] {
+                let plain = self.transport.decrypt(extra)?;
+                let env = proto::decode_envelope(&plain, self.device.display_profile)?.unwrap();
+                assert!(matches!(env.body, MessageBody::Terminal(proto::TerminalExt::Style(_))));
+                assert_eq!(self.device.display_profile, DisplayProfile::RichMobile);
+            }
             let reply = proto::decode_envelope(&plain, self.device.display_profile)?.unwrap();
             assert_eq!((&reply.session_id, reply.session_epoch), (&s.id, s.epoch));
             Ok(reply.body)
@@ -4128,7 +5172,7 @@ mod tests {
         let mut c = Controller::pair(
             &mut store,
             EcdsaP256,
-            DeviceCaps::DECIDE,
+            DeviceCaps::VIEW | DeviceCaps::DECIDE,
             DisplayProfile::Epaper296x128,
         );
         let mut s = native();
@@ -4193,15 +5237,19 @@ mod tests {
         let mut store = dir.store();
         let mut c = Controller::phone(&mut store);
         let mut s = native();
-        c.send(
-            &mut store,
-            &mut s,
-            ControlCmd::SetAutonomy {
-                command_id: [1; 16],
-                level: AutonomyLevel::Autopilot,
-            },
-        )
-        .unwrap();
+        // ADMIN is never grantable, so autonomy can only change locally.
+        assert!(
+            c.send(
+                &mut store,
+                &mut s,
+                ControlCmd::SetAutonomy {
+                    command_id: [1; 16],
+                    level: AutonomyLevel::Autopilot,
+                },
+            )
+            .is_err()
+        );
+        s.autonomy = AutonomyLevel::Autopilot;
         assert_eq!(s.evaluate(OperationClass::Exec, true), Allow);
         s.observe_taint(TaintFlags::UNTRUSTED_FILE);
         s.observe_taint(TaintFlags::UNTRUSTED_NETWORK);
@@ -4289,7 +5337,11 @@ mod tests {
         );
         let patch = s.take_patch().unwrap().unwrap();
         patch.validate().unwrap();
-        assert_eq!(patch.base_rev, Some(first.rev));
+        // A resize always yields a full frame at a fresh revision, so a
+        // viewer never drops it as stale or applies a cols-changing delta.
+        assert_eq!(patch.base_rev, None);
+        assert!(patch.rev > first.rev);
+        assert_eq!(patch.cols, 100);
         assert!(
             patch
                 .dirty_rows
@@ -4308,7 +5360,7 @@ mod tests {
             &s,
             ControlCmd::Spawn {
                 command_id: [1; 16],
-                operation: op(),
+                operation: spawn_op(),
             },
         );
         let response = s
@@ -4329,23 +5381,39 @@ mod tests {
         );
         let decision = c.sign(&s, &gate, GateDecision::Approve, None);
         c.send(&mut store, &mut s, decide(&decision)).unwrap();
-        assert_eq!(c.executed, vec![Operation::Spawn(op())]);
+        assert_eq!(c.executed, vec![Operation::Spawn(spawn_op())]);
     }
 
     #[test]
     fn spawn_rejects_shell_traversal_and_dangerous_env() {
+        let engramd = |argv: Vec<String>| OperationSpec {
+            harness: argv[0].clone(),
+            argv,
+            ..spawn_op()
+        };
         let bad_cases = [
-            OperationSpec { argv: vec!["sh".into(), "-c".into(), "id".into()], ..op() },
-            OperationSpec { cwd: Some("/tmp/../etc".into()), ..op() },
-            OperationSpec { cwd: Some("relative/dir".into()), ..op() },
-            OperationSpec { env_delta: vec![("DYLD_INSERT_LIBRARIES".into(), "/tmp/x.dylib".into())], ..op() },
-            OperationSpec { env_delta: vec![("LD_PRELOAD".into(), "/tmp/x.so".into())], ..op() },
-            OperationSpec { env_delta: vec![("NODE_OPTIONS".into(), "--require x".into())], ..op() },
+            OperationSpec { argv: vec!["sh".into(), "-c".into(), "id".into()], ..spawn_op() },
+            // The daemon itself can never be spawned remotely (enroll/auth/pair).
+            engramd(vec!["engramd".into()]),
+            engramd(vec!["engramd".into(), "enroll".into(), "--confirm".into()]),
+            engramd(vec!["/tmp/x/engramd".into()]),
+            engramd(vec!["muse".into()]),
+            engramd(vec!["grokbot".into()]),
+            // Paths are not agent ids, even with an allowlisted file name.
+            engramd(vec!["/tmp/x/claude".into()]),
+            OperationSpec { argv: vec!["codex".into(), "--dangerously-bypass-approvals-and-sandbox".into()], ..spawn_op() },
+            OperationSpec { cwd: Some("/tmp/../etc".into()), ..spawn_op() },
+            OperationSpec { cwd: Some("relative/dir".into()), ..spawn_op() },
+            OperationSpec { env_delta: vec![("DYLD_INSERT_LIBRARIES".into(), "/tmp/x.dylib".into())], ..spawn_op() },
+            OperationSpec { env_delta: vec![("LD_PRELOAD".into(), "/tmp/x.so".into())], ..spawn_op() },
+            OperationSpec { env_delta: vec![("NODE_OPTIONS".into(), "--require x".into())], ..spawn_op() },
+            op(),
         ];
         for bad in bad_cases {
             assert!(validate_spawn_operation(&bad).is_err(), "expected reject: {:?}", bad);
         }
-        assert!(validate_spawn_operation(&op()).is_ok());
+        assert!(validate_spawn_operation(&spawn_op()).is_ok());
+        assert!(is_dangerous_env_key("DYLD_INSERT_LIBRARIES") && is_dangerous_env_key("PYTHONPATH"));
         assert_eq!(
             sanitize_summary("git \u{202E}status\u{200B} ok"),
             "git \u{FFFD}status\u{FFFD} ok"
@@ -4500,6 +5568,297 @@ mod tests {
             tracker.should_interrupt(80, true, proto::UserAttentionState::DoNotDisturb, 5),
             proto::AlertRoute::QuietInbox
         );
+    }
+
+    #[test]
+    fn grant_validation_rejects_admin_missing_view_and_epaper_escalation_and_expires_gates() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        // ADMIN bit (32) can never be enrolled or set.
+        assert_eq!(
+            validate_grant(DeviceCaps::all(), DisplayProfile::RichMobile),
+            Err(GrantError::UnsupportedCaps)
+        );
+        assert_eq!(
+            validate_grant(DeviceCaps::VIEW | DeviceCaps::ADMIN, DisplayProfile::RichMobile),
+            Err(GrantError::UnsupportedCaps)
+        );
+        assert_eq!(
+            validate_grant(DeviceCaps::DECIDE, DisplayProfile::RichMobile),
+            Err(GrantError::ViewRequired)
+        );
+        assert_eq!(
+            validate_grant(
+                DeviceCaps::VIEW | DeviceCaps::PTY_WRITE,
+                DisplayProfile::Epaper296x128
+            ),
+            Err(GrantError::ProfileDisallowsCaps)
+        );
+        assert_eq!(
+            validate_grant(
+                DeviceCaps::VIEW | DeviceCaps::SPAWN,
+                DisplayProfile::Epaper296x128
+            ),
+            Err(GrantError::ProfileDisallowsCaps)
+        );
+        assert!(validate_grant(REMOTE_GRANTABLE, DisplayProfile::RichMobile).is_ok());
+        assert!(validate_grant(EPAPER_MAX_CAPS, DisplayProfile::Epaper296x128).is_ok());
+
+        // enroll_device refuses ADMIN even if deserialized from JSON.
+        let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+        let mut admin_dev = enrollment(&secret, Ed25519);
+        admin_dev.caps = DeviceCaps::all();
+        let code = offer(&mut store);
+        assert!(store.enroll_device(&code, admin_dev, true).is_err());
+
+        // set_device_caps expires pending gates immediately when DECIDE is removed.
+        let mut phone = Controller::phone(&mut store);
+        let s = native();
+        let gate = phone.gate(&mut store, &s, None);
+        assert_eq!(store.gate_state(&gate.gate_id).unwrap(), Some(GateState::Pending));
+        assert!(
+            store
+                .set_device_caps(phone.device.device_id, DeviceCaps::all())
+                .is_err()
+        );
+        let prev = store
+            .set_device_caps(phone.device.device_id, DeviceCaps::VIEW | DeviceCaps::STEER)
+            .unwrap();
+        assert_eq!(prev, REMOTE_GRANTABLE);
+        assert_eq!(store.gate_state(&gate.gate_id).unwrap(), Some(GateState::Expired));
+
+        // Another store process also expires its pending gates on refresh_locked.
+        let mut s2 = native();
+        store
+            .set_device_caps(phone.device.device_id, REMOTE_GRANTABLE)
+            .unwrap();
+        let gate2 = phone.gate(&mut store, &s2, None);
+        let mut other_proc = dir.store();
+        other_proc
+            .set_device_caps(phone.device.device_id, DeviceCaps::VIEW)
+            .unwrap();
+        let decision = phone.sign(&s2, &gate2, GateDecision::Approve, None);
+        assert!(phone.send(&mut store, &mut s2, decide(&decision)).is_err());
+        assert_eq!(store.gate_state(&gate2.gate_id).unwrap(), Some(GateState::Expired));
+    }
+
+    #[test]
+    fn holder_args_grammar_supports_legacy_and_validates_new_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let id = "0123456789abcdef0123456789abcdef";
+        let dev = "fedcba9876543210fedcba9876543210";
+
+        // Legacy form still parses.
+        let legacy = s(&[id, "--", "/bin/sh", "-c", "echo hi"]);
+        let (pid, opts, cmd, rest) = parse_holder_args(&legacy).unwrap();
+        assert_eq!(pid, id);
+        assert_eq!(opts.origin, "local");
+        assert_eq!(opts.size, None);
+        assert_eq!(opts.spawned_by, None);
+        assert_eq!(cmd, "/bin/sh");
+        assert_eq!(rest, &["-c", "echo hi"]);
+
+        // Full new form.
+        let full = s(&[
+            id,
+            "--size",
+            "120x40",
+            "--origin",
+            "remote",
+            "--spawned-by",
+            dev,
+            "--",
+            "/opt/bin/claude",
+        ]);
+        let (_, opts, cmd, rest) = parse_holder_args(&full).unwrap();
+        assert_eq!(opts.size, Some((120, 40)));
+        assert_eq!(opts.origin, "remote");
+        assert_eq!(opts.spawned_by.as_deref(), Some(dev));
+        assert_eq!(cmd, "/opt/bin/claude");
+        assert!(rest.is_empty());
+
+        // Invalid cases: duplicate flag, bad size, bad origin, uppercase hex, missing --.
+        for bad in [
+            s(&[id, "--origin", "local", "--origin", "remote", "--", "/bin/sh"]),
+            s(&[id, "--size", "10x24", "--", "/bin/sh"]),
+            s(&[id, "--size", "80x999", "--", "/bin/sh"]),
+            s(&[id, "--origin", "cloud", "--", "/bin/sh"]),
+            s(&[id, "--spawned-by", &dev.to_uppercase(), "--", "/bin/sh"]),
+            s(&[id, "--spawned-by", "short", "--", "/bin/sh"]),
+            s(&[id, "--", ""]),
+            s(&[id, "/bin/sh"]),
+        ] {
+            assert!(parse_holder_args(&bad).is_err(), "expected reject: {bad:?}");
+        }
+
+        // Legacy sidecar without origin/spawned_by/holder_proto parses cleanly.
+        let legacy_meta: LivePtyMeta = serde_json::from_str(
+            r#"{"session_id":"0123456789abcdef0123456789abcdef","command":"/bin/sh","cwd":"/tmp","started_at_ms":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_meta.holder_proto, 1);
+        assert_eq!(legacy_meta.origin(), "local");
+        assert_eq!(legacy_meta.spawned_by, None);
+    }
+
+    #[test]
+    fn epaper_never_receives_style_overlay_and_stays_sgr_free() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut epaper = Controller::pair(
+            &mut store,
+            Ed25519,
+            EPAPER_MAX_CAPS,
+            DisplayProfile::Epaper296x128,
+        );
+        let mut phone = Controller::phone(&mut store);
+        let mut s = LiveSessionEngine::run_wrapped_session(
+            &dir.0,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf '\\033[1;31mCOLORED\\033[0m\\r\\n'; sleep 10".into(),
+                ],
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        // Wait for shell output to reach the grid.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !s
+            .pty()
+            .unwrap()
+            .take_full_snapshot()
+            .dirty_rows
+            .iter()
+            .any(|r| r.text.contains("COLORED"))
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // E-paper snapshot: strictly SGR-free TerminalPatch and ZERO TerminalExt frames.
+        let epaper_req = epaper.frame(
+            &s,
+            ControlCmd::RequestSnapshot {
+                command_id: [10; 16],
+            },
+        );
+        let epaper_frames = s
+            .handle_encrypted_command(&mut store, &mut epaper.peer, &epaper_req, |_| Ok(()))
+            .unwrap();
+        assert_eq!(epaper_frames.len(), 1);
+        let plain = epaper.transport.decrypt(&epaper_frames[0]).unwrap();
+        let env = proto::decode_envelope(&plain, DisplayProfile::Epaper296x128)
+            .unwrap()
+            .unwrap();
+        let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::TerminalPatch(p))) =
+            env.body
+        else {
+            panic!("expected TerminalPatch for e-paper");
+        };
+        assert!(p.dirty_rows.iter().all(|r| !r.text.contains('\x1b')));
+        assert!(p.dirty_rows.iter().any(|r| r.text == "COLORED"));
+
+        // RichMobile snapshot: SGR-free TerminalPatch + TerminalExt::Style with red+bold run.
+        let phone_req = phone.frame(
+            &s,
+            ControlCmd::RequestSnapshot {
+                command_id: [11; 16],
+            },
+        );
+        let phone_frames = s
+            .handle_encrypted_command(&mut store, &mut phone.peer, &phone_req, |_| Ok(()))
+            .unwrap();
+        assert_eq!(phone_frames.len(), 2);
+        let patch_env = proto::decode_envelope(
+            &phone.transport.decrypt(&phone_frames[0]).unwrap(),
+            DisplayProfile::RichMobile,
+        )
+        .unwrap()
+        .unwrap();
+        let style_env = proto::decode_envelope(
+            &phone.transport.decrypt(&phone_frames[1]).unwrap(),
+            DisplayProfile::RichMobile,
+        )
+        .unwrap()
+        .unwrap();
+        let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::TerminalPatch(p))) =
+            patch_env.body
+        else {
+            panic!("expected patch");
+        };
+        assert!(p.dirty_rows.iter().all(|r| !r.text.contains('\x1b')));
+        let MessageBody::Terminal(proto::TerminalExt::Style(st)) = style_env.body else {
+            panic!("expected Style overlay");
+        };
+        assert_eq!(st.rev, p.rev);
+        assert!(st.rows.iter().any(|r| {
+            r.runs
+                .iter()
+                .any(|run| run.fg == 2 && (run.attrs & proto::STYLE_ATTR_BOLD) != 0)
+        }));
+    }
+
+    #[test]
+    fn attach_raw_locks_size_against_remote_resize() {
+        let dir = TestDir::new();
+        let id = random_id();
+        let _holder = PtySession::spawn(
+            &dir.0,
+            &id,
+            PtyConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo READY; sleep 10".into()],
+                cols: 80,
+                rows: 24,
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let mut raw = PtyAttachClient::connect_raw(&dir.0, &id).unwrap();
+        // Consume initial raw repaint so AttachRaw is registered on the holder.
+        assert!(matches!(
+            raw.read_message().unwrap(),
+            Some(pty::ControlMessage::RawOutput { .. })
+        ));
+        let mut attached = AttachedPty::connect(&dir.0, &id).unwrap();
+        attached
+            .write(
+                [0x55; 16],
+                &ControlCmd::Resize {
+                    command_id: [1; 16],
+                    cols: 120,
+                    rows: 40,
+                },
+            )
+            .unwrap();
+        // Holder rejects remote resize with size_locked; snapshot stays 80x24.
+        let snap = attached.snapshot().unwrap();
+        assert_eq!((snap.patch.cols, snap.patch.rows), (80, 24));
+        // Once the local raw client detaches, remote resize succeeds.
+        raw.detach().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        attached
+            .write(
+                [0x55; 16],
+                &ControlCmd::Resize {
+                    command_id: [2; 16],
+                    cols: 120,
+                    rows: 40,
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = attached.snapshot().unwrap();
+            if (snap.patch.cols, snap.patch.rows) == (120, 40) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "resize did not apply after detach");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

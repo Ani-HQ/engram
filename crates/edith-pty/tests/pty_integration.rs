@@ -254,3 +254,285 @@ fn writer_lease_and_queue_limit_enforced() {
 
     let _ = raw.terminate(Duration::from_millis(500)).unwrap();
 }
+
+fn is_timeout(err: &PtyError) -> bool {
+    matches!(err, PtyError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        || e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Accumulate `RawOutput` bytes until `needle` appears. Raw clients must never
+/// receive `Output` diffs or snapshot chunks.
+fn read_raw_until(client: &mut PtyAttachClient, needle: &[u8], timeout: Duration) -> Vec<u8> {
+    client
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    while Instant::now() < deadline {
+        match client.read_message() {
+            Ok(Some(ControlMessage::RawOutput { bytes })) => {
+                assert!(bytes.len() <= edith_pty::MAX_RAW_OUTPUT_BYTES);
+                buf.extend_from_slice(&bytes);
+                if contains_bytes(&buf, needle) {
+                    return buf;
+                }
+            }
+            Ok(Some(ControlMessage::Output { .. } | ControlMessage::SnapshotChunk { .. })) => {
+                panic!("raw client received a diff frame")
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(err) if is_timeout(&err) => continue,
+            Err(err) => panic!("unexpected raw read error: {err}"),
+        }
+    }
+    panic!(
+        "timed out waiting for {:?} in raw stream:\n{}",
+        String::from_utf8_lossy(needle),
+        String::from_utf8_lossy(&buf)
+    );
+}
+
+/// Read frames until `pred` matches one (returning it), skipping others.
+fn read_until_msg(
+    client: &mut PtyAttachClient,
+    timeout: Duration,
+    mut pred: impl FnMut(&ControlMessage) -> bool,
+) -> Option<ControlMessage> {
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match client.read_message() {
+            Ok(Some(msg)) if pred(&msg) => return Some(msg),
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(err) if is_timeout(&err) => continue,
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+    None
+}
+
+fn snapshot_text(session: &PtySession) -> String {
+    session
+        .take_full_snapshot()
+        .dirty_rows
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn attach_raw_replays_prelude_then_streams_live_bytes() {
+    let state = unique_state_dir("raw");
+    let mut session = PtySession::spawn(
+        &state,
+        "sess-raw",
+        PtyConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'PRE\\033[?2004hLUDE\\n'; read line; echo LIVE_$line; sleep 5".to_string(),
+            ],
+            ..PtyConfig::default()
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !snapshot_text(&session).contains("PRELUDE") {
+        assert!(Instant::now() < deadline, "child never printed prelude");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut raw = PtyAttachClient::connect_raw(&state, "sess-raw").unwrap();
+    // First raw attach replays the exact PTY bytes (mode toggles preserved).
+    let prelude = read_raw_until(&mut raw, b"PRE\x1b[?2004hLUDE", Duration::from_secs(5));
+    assert!(!prelude.starts_with(b"\x1b[0m"), "expected prelude, got repaint");
+
+    raw.send_input(b"xyz\n").unwrap();
+    read_raw_until(&mut raw, b"LIVE_xyz", Duration::from_secs(5));
+
+    // Later raw attaches get a render_ansi repaint of the grid.
+    let mut raw2 = PtyAttachClient::connect_raw(&state, "sess-raw").unwrap();
+    let repaint = read_raw_until(&mut raw2, b"LIVE_xyz", Duration::from_secs(5));
+    assert!(repaint.starts_with(b"\x1b[0m"));
+    assert!(contains_bytes(&repaint, b"\x1b[H\x1b[2J"));
+    assert!(contains_bytes(&repaint, b"PRELUDE"));
+
+    raw.detach().unwrap();
+    raw2.detach().unwrap();
+    let _ = session.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
+fn raw_attach_locks_size_for_non_raw_clients() {
+    let state = unique_state_dir("lock");
+    let mut session = PtySession::spawn(&state, "sess-lock", sh_config(80, 24)).unwrap();
+    let mut viewer = PtyAttachClient::connect(&state, "sess-lock").unwrap();
+    let _ = viewer.read_message().unwrap().unwrap();
+    let mut raw = PtyAttachClient::connect_raw(&state, "sess-lock").unwrap();
+    // Round-trip through the raw client so AttachRaw is known to be processed
+    // (the first raw attach replays the prelude rather than a repaint).
+    raw.send_input(b"echo LOCK$((1+1))SYNC\n").unwrap();
+    read_raw_until(&mut raw, b"LOCK2SYNC", Duration::from_secs(5));
+
+    viewer.resize(100, 30).unwrap();
+    let err = read_until_msg(&mut viewer, Duration::from_secs(3), |m| {
+        matches!(m, ControlMessage::Error { .. })
+    });
+    assert_eq!(
+        err,
+        Some(ControlMessage::Error {
+            message: edith_pty::SIZE_LOCKED.to_string()
+        })
+    );
+    let snap = session.take_full_snapshot();
+    assert_eq!((snap.cols, snap.rows), (80, 24));
+    let rev_before = snap.rev;
+
+    // The raw (local) client controls the size; viewers get a full frame at once.
+    raw.resize(120, 40).unwrap();
+    let full = read_until_msg(&mut viewer, Duration::from_secs(3), |m| {
+        matches!(m, ControlMessage::Output { diff } if diff.cols == 120)
+    });
+    match full {
+        Some(ControlMessage::Output { diff }) => {
+            assert_eq!(diff.base_rev, None);
+            assert_eq!(diff.rows, 40);
+            assert!(diff.rev > rev_before);
+            assert_eq!(diff.dirty_rows.len(), 40);
+        }
+        other => panic!("expected full frame after raw resize, got {other:?}"),
+    }
+    let snap = session.take_full_snapshot();
+    assert_eq!((snap.cols, snap.rows), (120, 40));
+
+    // Detaching the raw client lifts the lock.
+    raw.detach().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        std::thread::sleep(Duration::from_millis(60));
+        viewer.resize(90, 25).unwrap();
+        let reply = read_until_msg(&mut viewer, Duration::from_millis(400), |m| {
+            matches!(m, ControlMessage::Error { .. })
+                || matches!(m, ControlMessage::Output { diff } if diff.cols == 90)
+        });
+        if matches!(reply, Some(ControlMessage::Output { .. })) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "size lock never released: {reply:?}");
+    }
+
+    viewer.detach().unwrap();
+    let _ = session.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
+fn raw_client_input_bypasses_writer_lease() {
+    let state = unique_state_dir("lease");
+    let mut session = PtySession::spawn(&state, "sess-lease", sh_config(80, 24)).unwrap();
+    let _token = session
+        .acquire_lease("remote-phone", Duration::from_secs(30))
+        .unwrap();
+
+    let mut viewer = PtyAttachClient::connect(&state, "sess-lease").unwrap();
+    let _ = viewer.read_message().unwrap().unwrap();
+    viewer.send_input(b"echo VIEWER_SHOULD_FAIL\n").unwrap();
+    let err = read_until_msg(&mut viewer, Duration::from_secs(3), |m| {
+        matches!(m, ControlMessage::Error { .. })
+    });
+    assert!(
+        matches!(&err, Some(ControlMessage::Error { message }) if message.contains("remote-phone")),
+        "{err:?}"
+    );
+
+    let mut raw = PtyAttachClient::connect_raw(&state, "sess-lease").unwrap();
+    raw.send_input(b"echo RAWIN_$((40+2))\n").unwrap();
+    read_raw_until(&mut raw, b"RAWIN_42", Duration::from_secs(5));
+    raw.interrupt().unwrap();
+
+    raw.detach().unwrap();
+    viewer.detach().unwrap();
+    let _ = session.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[test]
+fn request_scrollback_answers_only_requester() {
+    let state = unique_state_dir("sb");
+    let mut session = PtySession::spawn(
+        &state,
+        "sess-sb",
+        PtyConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "i=0; while [ $i -lt 60 ]; do printf '\\033[3%dmSBLINE_%d\\033[0m\\n' $((i % 8)) $i; i=$((i+1)); done; sleep 5"
+                    .to_string(),
+            ],
+            cols: 80,
+            rows: 24,
+            ..PtyConfig::default()
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !snapshot_text(&session).contains("SBLINE_59") {
+        assert!(Instant::now() < deadline, "child never finished printing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut requester = PtyAttachClient::connect(&state, "sess-sb").unwrap();
+    let mut other = PtyAttachClient::connect(&state, "sess-sb").unwrap();
+    let _ = requester.read_message().unwrap().unwrap();
+    let _ = other.read_message().unwrap().unwrap();
+
+    requester.request_scrollback(None, 10).unwrap();
+    let page = match read_until_msg(&mut requester, Duration::from_secs(3), |m| {
+        matches!(m, ControlMessage::Scrollback { .. })
+    }) {
+        Some(ControlMessage::Scrollback { page }) => page,
+        other => panic!("expected scrollback page, got {other:?}"),
+    };
+    assert_eq!(page.lines.len(), 10);
+    assert!(page.has_more);
+    assert!(page.lines.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
+    assert!(page.lines.iter().all(|l| l.text.starts_with("SBLINE_") && !l.text.contains('\x1b')));
+    assert!(page.lines.iter().all(|l| l.runs.len() == 1 || l.text.ends_with(['0', '8'])));
+
+    requester
+        .request_scrollback(Some(page.lines[0].seq), 200)
+        .unwrap();
+    let older = match read_until_msg(&mut requester, Duration::from_secs(3), |m| {
+        matches!(m, ControlMessage::Scrollback { .. })
+    }) {
+        Some(ControlMessage::Scrollback { page }) => page,
+        other => panic!("expected older page, got {other:?}"),
+    };
+    assert_eq!(older.before_seq, page.lines[0].seq);
+    assert!(!older.has_more);
+    assert_eq!(older.lines.first().map(|l| l.seq), Some(0));
+    assert_eq!(older.lines.last().unwrap().seq + 1, page.lines[0].seq);
+
+    assert!(
+        read_until_msg(&mut other, Duration::from_millis(400), |m| {
+            matches!(m, ControlMessage::Scrollback { .. })
+        })
+        .is_none(),
+        "scrollback page leaked to a non-requesting client"
+    );
+
+    requester.detach().unwrap();
+    other.detach().unwrap();
+    let _ = session.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&state);
+}

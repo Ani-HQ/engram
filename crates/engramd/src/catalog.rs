@@ -984,6 +984,28 @@ pub fn find_binary(name: &str, home: &Path) -> Option<PathBuf> {
     if !valid_launch_binary(name) {
         return None;
     }
+    for dir in binary_search_dirs(home) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&candidate) {
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return Some(candidate);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Ordered directories `find_binary` searches: `$PATH`, then common install
+/// locations under Homebrew and the user's home.
+pub fn binary_search_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path_var));
@@ -1011,24 +1033,7 @@ pub fn find_binary(name: &str, home: &Path) -> Option<PathBuf> {
         &["installation", "bin"],
     );
     push_versioned_bins(&mut dirs, home.join(".nvm/versions/node"), &["bin"]);
-
-    for dir in dirs {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&candidate) {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return Some(candidate);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            return Some(candidate);
-        }
-    }
-    None
+    dirs
 }
 
 pub fn resolve_installed_app(app: &str, home: &Path) -> Option<PathBuf> {

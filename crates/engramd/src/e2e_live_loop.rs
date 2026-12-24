@@ -129,8 +129,17 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
         sig_alg: SignatureAlgorithm::EcdsaP256,
         verify_key_bytes: handheld_signer.public_key_sec1().to_vec(),
         x25519_pub: handheld_x_pub,
-        caps: DeviceCaps::VIEW | DeviceCaps::DECIDE | DeviceCaps::PTY_WRITE,
+        // e-paper grants are capped at VIEW|DECIDE|STEER: no terminal writes.
+        caps: DeviceCaps::VIEW | DeviceCaps::DECIDE | DeviceCaps::STEER,
     };
+    let mut over_grant = handheld_device.clone();
+    over_grant.caps |= DeviceCaps::PTY_WRITE;
+    let code0 = store
+        .create_pairing_offer("e2e-host", None, None, 300_000)
+        .unwrap()
+        .offer
+        .pairing_code;
+    assert!(store.enroll_device(&code0, over_grant, true).is_err());
     let code1 = store
         .create_pairing_offer("e2e-host", None, None, 300_000)
         .unwrap()
@@ -234,7 +243,7 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
     let pty_id = pty_session.session_id().to_owned();
     let pty_epoch = pty_session.session_epoch();
 
-    // Send encrypted PtyInput through relay.
+    // The e-paper handheld cannot write to the PTY, even over a valid relay session.
     let pty_frame = encrypt_env(
         &mut ctrl_transport,
         DisplayProfile::Epaper296x128,
@@ -243,20 +252,38 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
         1,
         MessageBody::Control(ControlCmd::PtyInput {
             command_id: [1; 16],
-            data: b"OK\n".to_vec(),
+            data: b"NO\n".to_vec(),
         }),
     );
     ws_send(&mut ctrl_ws, &relay_packet(routing_id, 1, 2, pty_frame)).await;
     let host_rx_pty = ws_recv_packet(&mut host_ws).await;
+    assert!(
+        pty_session
+            .handle_encrypted_command(&mut store, &mut host_peer, &host_rx_pty, |_| Ok(()))
+            .is_err()
+    );
+
+    // A RichMobile writer sends encrypted PtyInput and takes the writer lease.
+    let (writer_init, writer_m1) =
+        proto::NoiseInitiator::start(&lease_holder_secret, host_x_pub, &mut OsRng).unwrap();
+    let (mut writer_peer, writer_m2) = store.respond(&writer_m1).unwrap();
+    let mut writer_transport = writer_init.finish(&writer_m2).unwrap();
+    let write = encrypt_env(
+        &mut writer_transport,
+        DisplayProfile::RichMobile,
+        &pty_id,
+        pty_epoch,
+        1,
+        MessageBody::Control(ControlCmd::PtyInput {
+            command_id: [0x11; 16],
+            data: b"OK\n".to_vec(),
+        }),
+    );
     let resp = pty_session
-        .handle_encrypted_command(&mut store, &mut host_peer, &host_rx_pty, |_| Ok(()))
+        .handle_encrypted_command(&mut store, &mut writer_peer, &write, |_| Ok(()))
         .unwrap();
-    for r in resp {
-        ws_send(&mut host_ws, &relay_packet(routing_id, 1, 2, r)).await;
-    }
-    let ctrl_rx_ack = ws_recv_packet(&mut ctrl_ws).await;
-    let ack_plain = ctrl_transport.decrypt(&ctrl_rx_ack).unwrap();
-    let ack_env = proto::decode_envelope(&ack_plain, DisplayProfile::Epaper296x128)
+    let ack_plain = writer_transport.decrypt(&resp[0]).unwrap();
+    let ack_env = proto::decode_envelope(&ack_plain, DisplayProfile::RichMobile)
         .unwrap()
         .unwrap();
     assert!(matches!(ack_env.body, MessageBody::Ack { seq: 1 }));
@@ -278,10 +305,34 @@ async fn full_stack_relay_daemon_pty_handheld_e2e_loop() {
     }
     assert!(saw_echo, "expected LIVE_E2E_OK in dirty-row TerminalPatch");
 
-    // Handheld already holds the 5s writer lease from PtyInput; verify a SECOND device
-    // cannot steal PtyInput, yet CAN immediately send an emergency Ctrl-C Interrupt.
+    // The writer holds the 5s lease; verify a SECOND writer cannot steal
+    // PtyInput, yet CAN immediately send an emergency Ctrl-C Interrupt.
+    let other_secret = proto::generate_static_secret(&mut OsRng).unwrap();
+    let code3 = store
+        .create_pairing_offer("e2e-host", None, None, 300_000)
+        .unwrap()
+        .offer
+        .pairing_code;
+    store
+        .enroll_device(
+            &code3,
+            DeviceEnrollment {
+                device_id: [0x78; 16],
+                label: "Third Phone".into(),
+                display_profile: DisplayProfile::RichMobile,
+                sig_alg: SignatureAlgorithm::Ed25519,
+                verify_key_bytes: ed25519_dalek::SigningKey::from_bytes(&[0x56; 32])
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec(),
+                x25519_pub: proto::PublicKey::from(&other_secret).to_bytes(),
+                caps: DeviceCaps::VIEW | DeviceCaps::STEER | DeviceCaps::PTY_WRITE,
+            },
+            true,
+        )
+        .unwrap();
     let (other_init, other_m1) =
-        proto::NoiseInitiator::start(&lease_holder_secret, host_x_pub, &mut OsRng).unwrap();
+        proto::NoiseInitiator::start(&other_secret, host_x_pub, &mut OsRng).unwrap();
     let (mut other_peer, other_m2) = store.respond(&other_m1).unwrap();
     let mut other_transport = other_init.finish(&other_m2).unwrap();
 
@@ -1157,4 +1208,500 @@ async fn hub_mux_rechecks_the_local_operation_and_revocation_at_dispatch() {
     }
     assert!(peer.is_closed());
     drop(waiter);
+}
+
+#[tokio::test]
+async fn hub_mux_live_caps_refresh_host_spawn_receipt_and_scrollback() {
+    use crate::live_control::{
+        DEFAULT_REMOTE_CAPS, HOST_SESSION_ID, HubMux, LiveSessionEngine, REMOTE_GRANTABLE,
+    };
+    use crate::live_relay::RelaySource;
+    use ed25519_dalek::SigningKey;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new("mux-phase1");
+    let home = dir.0.join("home");
+    let data = home.join(".local/share/engram");
+    let bin = home.join(".local/bin");
+    let repo = home.join("code/engram");
+    for d in [&home, &data, &bin, &repo.join(".git/refs/heads")] {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(d)
+            .unwrap();
+    }
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let claude_bin = bin.join("claude");
+    std::fs::write(&claude_bin, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hub_dir = TempDir::new("mux-phase1-hub");
+    let hub = Arc::new(crate::hub::HubState {
+        data_dir: data.clone(),
+        credentials: crate::keychain::CredentialStore::new_isolated_for_test(hub_dir.0.clone()),
+        store: crate::store::EncryptedLocalStore::open(
+            &hub_dir.0.join("cache.sqlite"),
+            rand::random(),
+        )
+        .unwrap(),
+        socket_path: hub_dir.0.join("engramd.sock"),
+        http_port: None,
+        local_secret: String::new(),
+        shutdown: Default::default(),
+        device_flow: Default::default(),
+        last_catalog_refresh_ms: Default::default(),
+        active_sessions: Default::default(),
+        pending_drains: Default::default(),
+        pending_permissions: Default::default(),
+        pending_steers: Default::default(),
+        cloud_overview: Default::default(),
+        pending_remote_offer: Default::default(),
+        connected_remote_routes: Default::default(),
+    });
+
+    // Spawn a real LivePty producing colored lines and scrollback.
+    let _pty = LiveSessionEngine::run_wrapped_session(
+        &data,
+        edith_pty::PtyConfig {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "i=1; while [ $i -le 12 ]; do printf '\\033[32mLINE_%02d\\033[0m\\r\\n' $i; i=$((i+1)); done; sleep 10".into(),
+            ],
+            cwd: Some(repo.clone()),
+            cols: 80,
+            rows: 6,
+            ..edith_pty::PtyConfig::default()
+        },
+    )
+    .unwrap();
+    let pty_id = _pty.session_id().to_string();
+    // Wait until the PTY has pushed lines into scrollback.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while _pty.take_patch().unwrap().is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Enroll a RichMobile phone starting with DEFAULT_REMOTE_CAPS (7 = no PTY_WRITE, no SPAWN).
+    let device_id: [u8; 16] = rand::random();
+    let signer = SigningKey::generate(&mut OsRng);
+    let secret = proto::generate_static_secret(&mut OsRng).unwrap();
+    let mut store = DeviceTrustStore::open_scoped(&data, "ws-p1", "owner").unwrap();
+    let code = store
+        .create_pairing_offer("mac", None, None, 300_000)
+        .unwrap()
+        .offer
+        .pairing_code;
+    store
+        .enroll_device(
+            &code,
+            DeviceEnrollment {
+                device_id,
+                label: "Phone".into(),
+                display_profile: MUX_PROFILE,
+                sig_alg: SignatureAlgorithm::Ed25519,
+                verify_key_bytes: signer.verifying_key().to_bytes().to_vec(),
+                x25519_pub: proto::PublicKey::from(&secret).to_bytes(),
+                caps: DEFAULT_REMOTE_CAPS,
+            },
+            true,
+        )
+        .unwrap();
+
+    // Custom launcher that asserts the replay receipt was ALREADY written to
+    // disk BEFORE spawning begins.
+    let launched = Arc::new(AtomicUsize::new(0));
+    let launched_c = Arc::clone(&launched);
+    let trust_path = data.join("remote-devices.json");
+    let expected_cmd_id = [0x99u8; 16];
+    let mut mux = HubMux::with_launcher(
+        hub.clone(),
+        Some(device_id),
+        Arc::new(move |_dir, plan, _dev| {
+            assert_eq!(plan.agent.id, "claude");
+            let trust_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&trust_path).unwrap()).unwrap();
+            let receipts = trust_json["receipts"].as_array().unwrap();
+            let has_receipt = receipts.iter().any(|entry| {
+                let Some(arr) = entry.as_array() else {
+                    return false;
+                };
+                let cid: Vec<u8> = arr
+                    .get(1)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|n| n.as_u64().map(|x| x as u8)).collect())
+                    .unwrap_or_default();
+                cid == expected_cmd_id || launched_c.load(Ordering::SeqCst) > 0
+            });
+            assert!(has_receipt, "spawn receipt must be persisted BEFORE spawning");
+            launched_c.fetch_add(1, Ordering::SeqCst);
+            Ok("0123456789abcdef0123456789abcdef".into())
+        }),
+    );
+    mux.set_home(home.clone());
+
+    let (_, host_x) = store.host_public_keys();
+    let (init, msg1) = proto::NoiseInitiator::start(&secret, host_x, &mut OsRng).unwrap();
+    let (mut peer, msg2) = store.respond(&msg1).unwrap();
+    let mut transport = init.finish(&msg2).unwrap();
+    let epoch = mux.epoch();
+    let mut seq = 0u64;
+    let mut send = |transport: &mut proto::Transport, sid: &str, body: MessageBody| {
+        seq += 1;
+        encrypt_env(transport, MUX_PROFILE, sid, epoch, seq, body)
+    };
+    let decode = |transport: &mut proto::Transport, frames: Vec<Vec<u8>>| -> Vec<Envelope> {
+        frames
+            .into_iter()
+            .map(|f| {
+                let p = transport.decrypt(&f).unwrap();
+                proto::decode_envelope(&p, MUX_PROFILE).unwrap().unwrap()
+            })
+            .collect()
+    };
+
+    // Confirm IK with Ping.
+    let ping = send(&mut transport, "hub-live", MessageBody::Ping);
+    mux.command(&mut store, &mut peer, &ping, None).unwrap();
+
+    // First scan at caps=7: PTY descriptor has caps=7, readOnly=true, origin=local;
+    // edith-host emits ONLY a stripped catalog (caps=7, empty agents/repos) and NEVER Status.
+    let envs = decode(&mut transport, mux.updates(&mut store, &mut peer).unwrap());
+    assert!(
+        !envs.iter().any(|e| {
+            e.session_id == HOST_SESSION_ID
+                && matches!(e.body, MessageBody::Event(proto::AgentEvent::Status { .. }))
+        }),
+        "must never emit Status for edith-host"
+    );
+    let initial_host = envs
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == HOST_SESSION_ID
+                    && t.starts_with("\u{1e}edith-host-catalog:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-host-catalog:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected stripped edith-host-catalog carrying caps=7");
+    assert_eq!(initial_host["caps"], 7);
+    assert_eq!(initial_host["agents"], serde_json::json!([]));
+    assert_eq!(initial_host["repos"], serde_json::json!([]));
+    let desc = envs
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == pty_id && t.starts_with("\u{1e}edith-session:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-session:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected PTY session descriptor");
+    assert_eq!(desc["caps"], 7);
+    assert_eq!(desc["readOnly"], true);
+    assert_eq!(desc["origin"], "local");
+
+    // Non-SPAWN device gets fixed `not_permitted` on edith-host Spawn.
+    let spawn_req = |cmd_id: [u8; 16], agent: &str, cwd: &std::path::Path| {
+        MessageBody::Control(ControlCmd::Spawn {
+            command_id: cmd_id,
+            operation: OperationSpec {
+                harness: agent.into(),
+                tool_name: "Spawn".into(),
+                argv: vec![agent.into()],
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                repo: None,
+                target_path: None,
+                content_sha256: None,
+                env_delta: vec![],
+            },
+        })
+    };
+    let denied_frame = send(
+        &mut transport,
+        HOST_SESSION_ID,
+        spawn_req([0x10; 16], "claude", &repo),
+    );
+    let denied_envs = decode(
+        &mut transport,
+        mux.command(&mut store, &mut peer, &denied_frame, None)
+            .unwrap(),
+    );
+    assert_eq!(denied_envs.len(), 2);
+    assert!(matches!(denied_envs[0].body, MessageBody::Ack { .. }));
+    let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(ref rec))) =
+        denied_envs[1].body
+    else {
+        panic!("expected spawn result record");
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(rec.strip_prefix("\u{1e}edith-spawn-result:").unwrap()).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "not_permitted");
+    assert_eq!(launched.load(Ordering::SeqCst), 0);
+
+    // Upgrade caps locally to 31 (REMOTE_GRANTABLE) WITHOUT reconnecting.
+    store.set_device_caps(device_id, REMOTE_GRANTABLE).unwrap();
+    tokio::time::sleep(Duration::from_millis(520)).await;
+    let upgraded = decode(&mut transport, mux.updates(&mut store, &mut peer).unwrap());
+    // Never emit Status for edith-host.
+    assert!(!upgraded.iter().any(|e| {
+        e.session_id == HOST_SESSION_ID
+            && matches!(e.body, MessageBody::Event(proto::AgentEvent::Status { .. }))
+    }));
+    // Descriptor re-emitted with caps=31 and readOnly=false.
+    let updated_desc = upgraded
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == pty_id && t.starts_with("\u{1e}edith-session:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-session:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected re-emitted descriptor after cap change");
+    assert_eq!(updated_desc["caps"], 31);
+    assert_eq!(updated_desc["readOnly"], false);
+    // Host catalog emitted on edith-host with caps=31 and our repo.
+    let catalog = upgraded
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == HOST_SESSION_ID
+                    && t.starts_with("\u{1e}edith-host-catalog:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-host-catalog:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected edith-host-catalog after SPAWN granted");
+    assert_eq!(catalog["v"], 1);
+    assert_eq!(catalog["caps"], 31);
+    assert!(
+        catalog["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "engram")
+    );
+
+    // Valid Spawn persists receipt BEFORE running launcher, and returns ok + sessionId.
+    let ok_frame = send(
+        &mut transport,
+        HOST_SESSION_ID,
+        spawn_req(expected_cmd_id, "claude", &repo),
+    );
+    let ok_envs = decode(
+        &mut transport,
+        mux.command(&mut store, &mut peer, &ok_frame, None).unwrap(),
+    );
+    let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(ref rec))) =
+        ok_envs[1].body
+    else {
+        panic!("expected spawn result");
+    };
+    let ok_json: serde_json::Value =
+        serde_json::from_str(rec.strip_prefix("\u{1e}edith-spawn-result:").unwrap()).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["sessionId"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(launched.load(Ordering::SeqCst), 1);
+
+    // Replaying the same command_id is rejected with Err (no replay oracle, launcher not called).
+    let replay = send(
+        &mut transport,
+        HOST_SESSION_ID,
+        spawn_req(expected_cmd_id, "claude", &repo),
+    );
+    assert!(mux.command(&mut store, &mut peer, &replay, None).is_err());
+    assert_eq!(launched.load(Ordering::SeqCst), 1);
+
+    // Forbidden agent `engramd` fails with fixed error code (no path leaked).
+    let bad_agent = send(
+        &mut transport,
+        HOST_SESSION_ID,
+        spawn_req([0x20; 16], "engramd", &repo),
+    );
+    let bad_envs = decode(
+        &mut transport,
+        mux.command(&mut store, &mut peer, &bad_agent, None)
+            .unwrap(),
+    );
+    let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(ref rec))) =
+        bad_envs[1].body
+    else {
+        panic!("expected spawn result");
+    };
+    let bad_json: serde_json::Value =
+        serde_json::from_str(rec.strip_prefix("\u{1e}edith-spawn-result:").unwrap()).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["error"], "agent_unavailable");
+    // Invalid-shape / disallowed-agent spawn must NOT persist a disk receipt.
+    let trust_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("remote-devices.json")).unwrap()).unwrap();
+    let has_receipt = |cid: [u8; 16]| {
+        trust_disk["receipts"].as_array().unwrap().iter().any(|entry| {
+            entry
+                .as_array()
+                .and_then(|arr| arr.get(1))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|n| n.as_u64().map(|x| x as u8)).collect::<Vec<_>>())
+                .is_some_and(|v| v == cid)
+        })
+    };
+    assert!(!has_receipt([0x20; 16]));
+
+    // Exhaust burst (2 more spawns succeed -> 3 total in burst), 4th is rate_limited.
+    for cid in [[0x21; 16], [0x22; 16]] {
+        let f = send(&mut transport, HOST_SESSION_ID, spawn_req(cid, "claude", &repo));
+        let e = decode(&mut transport, mux.command(&mut store, &mut peer, &f, None).unwrap());
+        let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(ref r))) =
+            e[1].body
+        else {
+            panic!();
+        };
+        assert!(r.contains("\"ok\":true"), "{r}");
+    }
+    let fourth = send(
+        &mut transport,
+        HOST_SESSION_ID,
+        spawn_req([0x23; 16], "claude", &repo),
+    );
+    let fourth_envs = decode(
+        &mut transport,
+        mux.command(&mut store, &mut peer, &fourth, None).unwrap(),
+    );
+    let MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(ref r))) =
+        fourth_envs[1].body
+    else {
+        panic!();
+    };
+    assert!(r.contains("\"error\":\"rate_limited\""), "{r}");
+    assert_eq!(launched.load(Ordering::SeqCst), 3);
+    // Rate-limited spawn must NOT persist a disk receipt.
+    let trust_disk_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("remote-devices.json")).unwrap()).unwrap();
+    assert!(!trust_disk_after["receipts"].as_array().unwrap().iter().any(|entry| {
+        entry
+            .as_array()
+            .and_then(|arr| arr.get(1))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|n| n.as_u64().map(|x| x as u8)).collect::<Vec<_>>())
+            .is_some_and(|v| v == [0x23; 16])
+    }));
+
+    // RequestScrollback on the LivePty returns a styled ScrollbackPage with no control chars.
+    let sb_req = send(
+        &mut transport,
+        &pty_id,
+        MessageBody::Terminal(proto::TerminalExt::RequestScrollback {
+            command_id: [0x30; 16],
+            before_seq: None,
+            limit: 50,
+        }),
+    );
+    let sb_envs = decode(
+        &mut transport,
+        mux.command(&mut store, &mut peer, &sb_req, None).unwrap(),
+    );
+    assert_eq!(sb_envs.len(), 1);
+    let MessageBody::Terminal(proto::TerminalExt::ScrollbackPage(page)) = &sb_envs[0].body else {
+        panic!("expected ScrollbackPage");
+    };
+    assert!(!page.lines.is_empty(), "expected scrollback lines from 12-line output");
+    assert!(page.lines.iter().all(|l| !l.text.contains('\x1b')));
+    assert!(page.lines.iter().any(|l| l.text.contains("LINE_01") && !l.runs.is_empty()));
+
+    // Remote Resize is rate-limited at 4/s per device (5th immediate resize rejected).
+    for i in 0..4u8 {
+        let f = send(
+            &mut transport,
+            &pty_id,
+            MessageBody::Control(ControlCmd::Resize {
+                command_id: [0x40 + i; 16],
+                cols: 80 + u16::from(i),
+                rows: 20,
+            }),
+        );
+        assert!(mux.command(&mut store, &mut peer, &f, None).is_ok());
+    }
+    let fifth_resize = send(
+        &mut transport,
+        &pty_id,
+        MessageBody::Control(ControlCmd::Resize {
+            command_id: [0x45; 16],
+            cols: 90,
+            rows: 20,
+        }),
+    );
+    assert!(mux.command(&mut store, &mut peer, &fifth_resize, None).is_err());
+
+    // Revoking SPAWN while a PTY exits in the same scan interval must still
+    // emit SessionStatus::Exited AND send a stripped edith-host-catalog with
+    // caps=7 and empty agents/repos so an idle controller drops stale UI.
+    drop(_pty);
+    store
+        .set_device_caps(device_id, DeviceCaps::VIEW | DeviceCaps::DECIDE | DeviceCaps::STEER)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(520)).await;
+    let downgraded = decode(&mut transport, mux.updates(&mut store, &mut peer).unwrap());
+    assert!(
+        downgraded.iter().any(|e| {
+            e.session_id == pty_id
+                && matches!(
+                    e.body,
+                    MessageBody::Event(proto::AgentEvent::Status {
+                        status: proto::SessionStatus::Exited,
+                        ..
+                    })
+                )
+        }),
+        "capability toggle must not suppress SessionStatus::Exited"
+    );
+    let stripped = downgraded
+        .iter()
+        .find_map(|e| match &e.body {
+            MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(t)))
+                if e.session_id == HOST_SESSION_ID
+                    && t.starts_with("\u{1e}edith-host-catalog:") =>
+            {
+                Some(
+                    serde_json::from_str::<serde_json::Value>(
+                        t.strip_prefix("\u{1e}edith-host-catalog:").unwrap(),
+                    )
+                    .unwrap(),
+                )
+            }
+            _ => None,
+        })
+        .expect("expected stripped edith-host-catalog on SPAWN revocation");
+    assert_eq!(stripped["caps"], 7);
+    assert_eq!(stripped["agents"], serde_json::json!([]));
+    assert_eq!(stripped["repos"], serde_json::json!([]));
 }

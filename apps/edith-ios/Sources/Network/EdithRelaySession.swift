@@ -169,10 +169,25 @@ final class EdithRelaySession: ObservableObject {
 
     @Published private(set) var state: State = .offline
     @Published private(set) var sessions: [LiveSession] = []
+    /// The pinned binding for the current connection. Its `capsMask` is updated
+    /// in place when the host reports new grants; the connection is kept.
+    @Published private(set) var binding: HostBinding?
+    /// Latest catalog from the reserved `edith-host` channel (SPAWN devices).
+    @Published private(set) var hostCatalog: HostCatalog?
+    /// Increments each time a fresh secure channel is confirmed.
+    @Published private(set) var connectionGeneration = 0
+    /// The host itself reported caps on this connection. Host reports win over
+    /// the gateway's display mirror.
+    private(set) var hostReportedCaps = false
     var onGatesChanged: (() -> Void)?
-    private var binding: HostBinding?
+    /// Host-reported grants differ from the stored binding. Persist them.
+    var onHostCaps: ((HostBinding) -> Void)?
+    var onSpawnResult: ((SpawnResult) -> Void)?
     private var connection: RelayConnection?
     private var worker: Task<Void, Never>?
+
+    var caps: DeviceCapabilities { binding?.caps ?? [] }
+    var canSpawn: Bool { state == .connected && caps.contains(.spawn) }
 
     func disconnect() {
         worker?.cancel()
@@ -180,9 +195,63 @@ final class EdithRelaySession: ObservableObject {
         connection?.close()
         connection = nil
         binding = nil
+        hostCatalog = nil
+        hostReportedCaps = false
         state = .offline
         sessions = []
         onGatesChanged?()
+    }
+
+    /// Applies a grant change to the live binding without reconnecting.
+    func refreshCaps(_ updated: HostBinding) {
+        guard let current = binding, current.matchesPinnedIdentity(updated),
+              current.capsMask != updated.capsMask else { return }
+        applyBindingCaps(current.withCaps(updated.capsMask))
+    }
+
+    private func applyHostCaps(_ mask: Int) {
+        guard DeviceCapabilities.isValidReported(mask), let current = binding else { return }
+        hostReportedCaps = true
+        guard current.capsMask != mask else { return }
+        let updated = current.withCaps(mask)
+        applyBindingCaps(updated)
+        onHostCaps?(updated)
+    }
+
+    private func applyBindingCaps(_ updated: HostBinding) {
+        binding = updated
+        if !updated.caps.contains(.spawn) {
+            hostCatalog = nil
+        }
+        if !updated.caps.contains(.decide) {
+            for index in sessions.indices where !sessions[index].gates.isEmpty {
+                sessions[index].gates = []
+            }
+        }
+        onGatesChanged?()
+    }
+
+    enum Route: Equatable { case host, session, ignore }
+
+    /// Decides where an authenticated envelope goes. `edith-host` is consumed
+    /// before session creation; only Event and Terminal bodies reach sessions.
+    nonisolated static func route(_ envelope: SessionEnvelope) -> Route {
+        if envelope.id == HostEvents.sessionID { return .host }
+        let body = envelope.body as? WireObject
+        return body?["Event"] != nil || body?["Terminal"] != nil ? .session : .ignore
+    }
+
+    private func handleHost(_ envelope: SessionEnvelope) {
+        switch HostEvents.parse(envelope.body) {
+        case .catalog(let catalog):
+            if let caps = catalog.caps { applyHostCaps(caps) }
+            let nextCatalog: HostCatalog? = caps.contains(.spawn) ? catalog : nil
+            if nextCatalog != hostCatalog { hostCatalog = nextCatalog }
+        case .spawnResult(let result):
+            onSpawnResult?(result)
+        case .ignored:
+            break
+        }
     }
 
     func connect(_ host: HostBinding, gateway: GatewayClient) {
@@ -206,6 +275,7 @@ final class EdithRelaySession: ObservableObject {
                         guard let self, self.connection === channel, !Task.isCancelled else { return }
                         if self.state != .connected {
                             self.state = .connected
+                            self.connectionGeneration &+= 1
                             // Old ciphertext is unusable under fresh IK keys. Ask
                             // the host for updates inside the new secure channel.
                             for previous in resume.values where previous.epoch == channel.hostEpoch {
@@ -214,8 +284,17 @@ final class EdithRelaySession: ObservableObject {
                         }
                         try Task.checkCancellation()
                         delay = 1
-                        // A heartbeat or command receipt is not an observed session.
-                        guard (envelope.body as? WireObject)?["Event"] != nil else { continue }
+                        switch Self.route(envelope) {
+                        case .host:
+                            // The reserved host channel is never a session card.
+                            self.handleHost(envelope)
+                            continue
+                        case .ignore:
+                            // A heartbeat or command receipt is not an observed session.
+                            continue
+                        case .session:
+                            break
+                        }
                         try await self.receive(envelope, via: channel, previous: resume[envelope.id])
                         if self.sessions.contains(where: { $0.id == envelope.id }) {
                             resume[envelope.id] = nil
@@ -236,6 +315,8 @@ final class EdithRelaySession: ObservableObject {
                         }
                     }
                     self.sessions = []
+                    self.hostCatalog = nil
+                    self.hostReportedCaps = false
                     self.onGatesChanged?()
                     if let failure = error as? GatewayError,
                        [.signInRequired, .unavailable, .status(401), .status(403), .status(404), .status(409)].contains(failure) {
@@ -252,6 +333,8 @@ final class EdithRelaySession: ObservableObject {
 
     private func receive(_ envelope: SessionEnvelope, via channel: RelayConnection, previous: LiveSession?) async throws {
         let index = sessions.firstIndex { $0.id == envelope.id }
+        // Styling for a session we have not seen yet has nothing to overlay.
+        if index == nil, (envelope.body as? WireObject)?["Terminal"] != nil { return }
         let current = index.map { sessions[$0] }
         var session = (current ?? previous).flatMap { $0.epoch == envelope.epoch ? $0 : nil }
             ?? LiveSession(id: envelope.id, epoch: envelope.epoch)
@@ -262,28 +345,55 @@ final class EdithRelaySession: ObservableObject {
             guard sessions.count < 100 else { throw RelayFailure.malformed }
             sessions.append(session)
         }
+        if session.reportedCapsSequence == envelope.sequence, let caps = session.reportedCaps {
+            applyHostCaps(caps)
+        }
         if current?.gates != session.gates || current?.tier != session.tier { onGatesChanged?() }
         if let recovery { try await channel.send(recovery, id: session.id, epoch: session.epoch) }
     }
 
     enum Command {
         case decide(SessionGate, GateChoice), pty(Data), interrupt, steer(String)
+        case resize(cols: Int, rows: Int)
+        case requestScrollback(beforeSeq: UInt64?, limit: Int)
     }
 
     func permits(_ command: Command, in session: LiveSession) -> Bool {
         guard let binding, state == .connected, session.status != "Exited",
               let live = sessions.first(where: { $0.id == session.id && $0.epoch == session.epoch }),
               live.tier == session.tier, live.status != "Exited" else { return false }
-        let caps = binding.capsMask
+        let caps = binding.caps
         switch command {
         case .decide(let gate, _):
-            return live.tier == "NativeRpc" && caps & 2 != 0 && live.gates.contains(gate)
+            return live.tier == "NativeRpc" && caps.contains(.decide) && live.gates.contains(gate)
                 && !gate.submitted && gate.expiresAt > .now && !gate.summary.isEmpty
-        case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps & 4 != 0
-        case .pty: return live.tier == "LivePty" && caps & 8 != 0
+        case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps.contains(.steer)
+        case .pty: return live.tier == "LivePty" && caps.contains(.ptyWrite) && !live.readOnly
         case .interrupt:
-            return live.tier == "LivePty" && caps & 8 != 0
+            // The host requires STEER and PTY_WRITE for Interrupt on a LivePty.
+            return live.tier == "LivePty" && caps.isSuperset(of: .interruptTerminal) && !live.readOnly
+        case .resize(let cols, let rows):
+            return live.tier == "LivePty" && caps.contains(.ptyWrite) && !live.readOnly
+                && (20...400).contains(cols) && (5...200).contains(rows)
+        case .requestScrollback(_, let limit):
+            return live.tier == "LivePty" && caps.contains(.view) && live.screen.supportsTerminalExt
+                && (1...200).contains(limit)
         }
+    }
+
+    /// Starts an agent on the Mac via the reserved host channel. Delivery is
+    /// never retried: an uncertain send must be checked, not repeated.
+    func spawn(_ operation: SpawnOperation) async throws {
+        guard let connection, canSpawn else { throw RelayFailure.denied }
+        try await connection.send(operation.wireBody, id: HostEvents.sessionID, epoch: connection.hostEpoch)
+        guard self.connection === connection else { throw RelayFailure.disconnected }
+    }
+
+    /// Asks the host to re-send its catalog (host `RequestSnapshot`).
+    func refreshHostCatalog() async {
+        guard let connection, canSpawn else { return }
+        try? await connection.send(SessionEnvelope.control("RequestSnapshot"), id: HostEvents.sessionID,
+                                   epoch: connection.hostEpoch)
     }
 
     func send(_ command: Command, to session: LiveSession) async throws {
@@ -305,10 +415,43 @@ final class EdithRelaySession: ObservableObject {
         case .steer(let text):
             guard !text.isEmpty, text.count <= 1000, text.utf8.count <= 32_768 else { throw RelayFailure.malformed }
             body = SessionEnvelope.control("Steer", ["text": text])
+        case .resize(let cols, let rows):
+            body = SessionEnvelope.control("Resize", ["cols": cols, "rows": rows])
+        case .requestScrollback(let before, let limit):
+            body = ["Terminal": ["RequestScrollback": [
+                "command_id": SessionEnvelope.randomID(),
+                "before_seq": before.map { String($0) as Any } ?? NSNull(),
+                "limit": limit
+            ] as WireObject]]
         }
         try await connection.send(body, id: session.id, epoch: session.epoch)
         guard self.connection === connection else { throw RelayFailure.disconnected }
     }
 
     deinit { worker?.cancel() }
+
+    #if DEBUG
+    /// Test seam: install a connected binding and host records without a socket.
+    func installForTesting(binding: HostBinding, state: State = .connected, sessions: [LiveSession] = []) {
+        self.binding = binding
+        self.state = state
+        self.sessions = sessions
+    }
+
+    func ingestHostForTesting(_ envelope: SessionEnvelope) {
+        handleHost(envelope)
+    }
+
+    func ingestSessionForTesting(_ envelope: SessionEnvelope) throws {
+        guard Self.route(envelope) == .session else { return }
+        let index = sessions.firstIndex { $0.id == envelope.id }
+        if index == nil, (envelope.body as? WireObject)?["Terminal"] != nil { return }
+        var session = index.map { sessions[$0] } ?? LiveSession(id: envelope.id, epoch: envelope.epoch)
+        _ = try session.apply(envelope)
+        if let index { sessions[index] = session } else { sessions.append(session) }
+        if session.reportedCapsSequence == envelope.sequence, let caps = session.reportedCaps {
+            applyHostCaps(caps)
+        }
+    }
+    #endif
 }

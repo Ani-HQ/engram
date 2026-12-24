@@ -11,13 +11,20 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::grid::{SnapshotChunk, TerminalDiff, validate_dimensions};
+use crate::grid::{
+    MAX_SCROLLBACK_PAGE_LINES, ScrollbackPage, SnapshotChunk, TerminalDiff, validate_dimensions,
+};
 use crate::{PtyError, Result};
 
 /// Maximum length of a JSON control frame on the local Unix socket (`64 KiB`).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum raw input payload size per [`ControlMessage::Input`] frame.
 pub const MAX_INPUT_BYTES: usize = 4096;
+/// Maximum raw PTY byte payload per [`ControlMessage::RawOutput`] frame.
+pub const MAX_RAW_OUTPUT_BYTES: usize = 8192;
+/// `Error.message` returned when a non-raw client resizes while a local raw
+/// terminal controls the size.
+pub const SIZE_LOCKED: &str = "size_locked";
 /// Number of lowercase hex characters in the socket filename hash prefix.
 pub const SOCKET_HASH_HEX_LEN: usize = 16;
 /// Conservative macOS/BSD `sun_path` limit including trailing NUL byte.
@@ -59,6 +66,15 @@ pub enum ControlMessage {
     SnapshotChunk { chunk: SnapshotChunk },
     Exited { code: Option<i32> },
     Error { message: String },
+    /// Local-only: subscribe to the raw PTY byte stream (with ANSI repaint).
+    /// Never forwarded to remote viewers.
+    AttachRaw,
+    /// Local-only: raw PTY output bytes (`<= MAX_RAW_OUTPUT_BYTES`).
+    RawOutput { bytes: Vec<u8> },
+    /// Request a page of scrollback lines older than `before_seq` (`None` = newest).
+    RequestScrollback { before_seq: Option<u64>, limit: u16 },
+    /// Reply to [`ControlMessage::RequestScrollback`], sent only to the requester.
+    Scrollback { page: ScrollbackPage },
 }
 
 impl ControlMessage {
@@ -72,6 +88,19 @@ impl ControlMessage {
                 )))
             }
             Self::Resize { cols, rows } => validate_dimensions(*cols, *rows),
+            Self::RawOutput { bytes } if bytes.len() > MAX_RAW_OUTPUT_BYTES => {
+                Err(PtyError::InvalidFrame(format!(
+                    "raw output payload {} bytes exceeds max {MAX_RAW_OUTPUT_BYTES}",
+                    bytes.len()
+                )))
+            }
+            Self::RequestScrollback { limit, .. }
+                if !(1..=MAX_SCROLLBACK_PAGE_LINES).contains(limit) =>
+            {
+                Err(PtyError::InvalidFrame(format!(
+                    "scrollback limit {limit} outside 1..={MAX_SCROLLBACK_PAGE_LINES}"
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -319,43 +348,95 @@ pub fn write_frame<W: Write>(writer: &mut W, msg: &ControlMessage) -> Result<()>
     Ok(())
 }
 
+/// Stateful bounded length-prefixed JSON control frame reader.
+/// Preserves partial 4-byte length prefixes and payloads across `TimedOut` /
+/// `WouldBlock` errors so callers using short socket read timeouts never lose
+/// frame boundaries.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read the next complete frame. Returns `Ok(None)` on clean EOF at a frame
+    /// boundary. On `TimedOut` / `WouldBlock`, any already-read bytes stay
+    /// buffered for the next call.
+    pub fn read_frame<R: Read>(&mut self, reader: &mut R) -> Result<Option<ControlMessage>> {
+        while self.len_read < 4 {
+            match reader.read(&mut self.len_buf[self.len_read..]) {
+                Ok(0) if self.len_read == 0 => return Ok(None),
+                Ok(0) => {
+                    self.reset();
+                    return Err(PtyError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated frame length prefix",
+                    )));
+                }
+                Ok(n) => self.len_read += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(PtyError::Io(err)),
+            }
+        }
+
+        if self.payload.is_empty() {
+            let len = u32::from_be_bytes(self.len_buf) as usize;
+            if len == 0 {
+                self.reset();
+                return Err(PtyError::InvalidFrame("zero-length frame".into()));
+            }
+            if len > MAX_CONTROL_FRAME_BYTES {
+                self.reset();
+                return Err(PtyError::FrameTooLarge {
+                    len,
+                    max: MAX_CONTROL_FRAME_BYTES,
+                });
+            }
+            self.payload = vec![0u8; len];
+            self.payload_read = 0;
+        }
+
+        while self.payload_read < self.payload.len() {
+            match reader.read(&mut self.payload[self.payload_read..]) {
+                Ok(0) => {
+                    self.reset();
+                    return Err(PtyError::Io(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated frame payload",
+                    )));
+                }
+                Ok(n) => self.payload_read += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(PtyError::Io(err)),
+            }
+        }
+
+        let payload = std::mem::take(&mut self.payload);
+        self.len_read = 0;
+        self.payload_read = 0;
+        let msg: ControlMessage = serde_json::from_slice(&payload)?;
+        msg.validate()?;
+        Ok(Some(msg))
+    }
+
+    fn reset(&mut self) {
+        self.len_read = 0;
+        self.payload.clear();
+        self.payload_read = 0;
+    }
+}
+
 /// Read a bounded length-prefixed JSON control frame.
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<ControlMessage>> {
-    let mut len_buf = [0u8; 4];
-    let mut read_so_far = 0usize;
-    while read_so_far < 4 {
-        match reader.read(&mut len_buf[read_so_far..]) {
-            Ok(0) if read_so_far == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(PtyError::Io(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "truncated frame length prefix",
-                )));
-            }
-            Ok(n) => read_so_far += n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(PtyError::Io(err)),
-        }
-    }
-
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        return Err(PtyError::InvalidFrame("zero-length frame".into()));
-    }
-    if len > MAX_CONTROL_FRAME_BYTES {
-        return Err(PtyError::FrameTooLarge {
-            len,
-            max: MAX_CONTROL_FRAME_BYTES,
-        });
-    }
-
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
-    let msg: ControlMessage = serde_json::from_slice(&payload)?;
-    msg.validate()?;
-    Ok(Some(msg))
+    FrameReader::new().read_frame(reader)
 }
 
 #[cfg(test)]
@@ -479,5 +560,134 @@ mod tests {
             read_frame(&mut Cursor::new(bad_len)),
             Err(PtyError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn raw_and_scrollback_variants_roundtrip_and_validate() {
+        use crate::grid::{ScrollLine, StyleRun};
+        let page = ScrollbackPage {
+            before_seq: 42,
+            has_more: true,
+            lines: vec![ScrollLine {
+                seq: 41,
+                text: "hello".into(),
+                runs: vec![StyleRun {
+                    start: 0,
+                    len: 5,
+                    fg: 2,
+                    bg: 0,
+                    attrs: 1,
+                }],
+            }],
+        };
+        let msgs = [
+            ControlMessage::AttachRaw,
+            ControlMessage::RawOutput {
+                bytes: vec![0x1b, b'[', b'H', 0xff],
+            },
+            ControlMessage::RawOutput {
+                bytes: vec![0xff; MAX_RAW_OUTPUT_BYTES],
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 1,
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: Some(7),
+                limit: 200,
+            },
+            ControlMessage::Scrollback { page },
+        ];
+        for msg in msgs {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).unwrap();
+            assert_eq!(read_frame(&mut Cursor::new(&buf)).unwrap().unwrap(), msg);
+        }
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::AttachRaw).unwrap(),
+            r#"{"type":"attach_raw"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 5
+            })
+            .unwrap(),
+            r#"{"type":"request_scrollback","before_seq":null,"limit":5}"#
+        );
+
+        for bad in [
+            ControlMessage::RawOutput {
+                bytes: vec![0; MAX_RAW_OUTPUT_BYTES + 1],
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: None,
+                limit: 0,
+            },
+            ControlMessage::RequestScrollback {
+                before_seq: Some(1),
+                limit: 201,
+            },
+        ] {
+            assert!(bad.validate().is_err());
+            assert!(write_frame(&mut Vec::new(), &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn frame_reader_preserves_partial_header_and_payload_across_timeouts() {
+        struct ChunkedTimeoutReader {
+            data: Vec<u8>,
+            pos: usize,
+            yield_timeout: bool,
+        }
+        impl Read for ChunkedTimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                if self.yield_timeout {
+                    self.yield_timeout = false;
+                    return Err(io::Error::new(ErrorKind::TimedOut, "simulated timeout"));
+                }
+                self.yield_timeout = true;
+                // Deliver 2 bytes at a time so timeouts hit mid-header and mid-payload.
+                let n = buf.len().min(2).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let first = ControlMessage::RawOutput {
+            bytes: b"\x1b[32mhello world\x1b[0m".to_vec(),
+        };
+        let second = ControlMessage::Exited { code: Some(0) };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &first).unwrap();
+        write_frame(&mut wire, &second).unwrap();
+
+        let mut source = ChunkedTimeoutReader {
+            data: wire,
+            pos: 0,
+            yield_timeout: false,
+        };
+        let mut reader = FrameReader::new();
+        let mut decoded = Vec::new();
+        let mut timeouts = 0usize;
+        loop {
+            match reader.read_frame(&mut source) {
+                Ok(Some(msg)) => decoded.push(msg),
+                Ok(None) => break,
+                Err(PtyError::Io(err))
+                    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    timeouts += 1;
+                }
+                Err(err) => panic!("unexpected framing error after {timeouts} timeouts: {err}"),
+            }
+        }
+        assert!(timeouts >= 5, "expected multiple timeouts mid-frame");
+        assert_eq!(decoded, vec![first, second]);
     }
 }

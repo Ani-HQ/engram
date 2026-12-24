@@ -452,7 +452,7 @@ impl RawPty {
         self.clear_expired_lease();
         let expires_at = Instant::now()
             .checked_add(ttl)
-            .ok_or_else(|| PtyError::InvalidLease)?;
+            .ok_or(PtyError::InvalidLease)?;
         let holder = holder_id.into();
         if let Some(active) = &mut self.lease {
             if active.holder_id == holder {
@@ -478,7 +478,7 @@ impl RawPty {
         self.clear_expired_lease();
         let expires_at = Instant::now()
             .checked_add(ttl)
-            .ok_or_else(|| PtyError::InvalidLease)?;
+            .ok_or(PtyError::InvalidLease)?;
         let Some(active) = &mut self.lease else {
             return Err(PtyError::InvalidLease);
         };

@@ -210,6 +210,36 @@ final class GatewayClientTests: XCTestCase {
         try restored.signOut()
         XCTAssertTrue(try store.session(for: baseURL) == nil)
     }
+
+    @MainActor func testLiveCapsUpdatePersistsWithoutBreakingRelayTokens() async throws {
+        let service = "computer.ani.edith.ios.tests." + UUID().uuidString
+        defer {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        let store = KeychainStore(service: service)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [GatewayFixture.self]
+        let baseURL = try GatewayClient.baseURL("https://example.invalid")
+        let gateway = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        try await gateway.signIn(token: baseURL.absoluteString + "/app#join=inv_" + String(repeating: "a", count: 32))
+        let host = try await gateway.pair(code: "caps example")
+        XCTAssertEqual(host.capsMask, 7)
+
+        let upgraded = try XCTUnwrap(try gateway.updateCaps(31, for: host))
+        XCTAssertEqual(upgraded.capsMask, 31)
+        XCTAssertEqual(try gateway.bindings().map(\.capsMask), [31])
+        XCTAssertNil(try gateway.updateCaps(31, for: host), "unchanged")
+        XCTAssertNil(try gateway.updateCaps(63, for: host), "ADMIN is never stored")
+        XCTAssertNil(try gateway.updateCaps(30, for: host), "VIEW is required")
+        // The connection worker still holds the original (caps 7) binding.
+        let stale = try await gateway.relayToken(for: host)
+        XCTAssertFalse(stale.isEmpty)
+        let fresh = try await gateway.relayToken(for: upgraded)
+        XCTAssertFalse(fresh.isEmpty)
+        let restored = try GatewayClient(baseURL: baseURL, store: store, configuration: config)
+        XCTAssertEqual(try restored.bindings().first?.capsMask, 31, "persisted in the Keychain")
+        try gateway.signOut()
+    }
 }
 
 private enum InboxFixture {

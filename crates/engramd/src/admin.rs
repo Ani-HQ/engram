@@ -321,9 +321,20 @@ pub fn handle_admin_request(
         ("POST", "/admin/auth/unlink") => handle_auth_unlink(state),
         ("GET", "/admin/remote/status") => handle_remote_status(state),
         ("POST", "/admin/remote/pair") => handle_remote_pair(state, &parsed_body),
-        ("POST", "/admin/remote/confirm") => handle_remote_confirm(state),
+        ("POST", "/admin/remote/confirm") => handle_remote_confirm(state, &parsed_body),
         ("POST", "/admin/remote/cancel") => handle_remote_cancel(state),
         ("POST", "/admin/remote/revoke") => handle_remote_revoke(state, &parsed_body),
+        ("POST", "/admin/remote/caps") => handle_remote_caps(state, body_bytes.len(), &parsed_body),
+        // Local admin only (hub token, no Origin). No ControlCmd or relay frame
+        // can reach these: installing shims is a persistence vector.
+        ("GET", "/admin/remote/wrap") => match crate::host_catalog::home_dir() {
+            Some(home) => (200, crate::wrap::status(&home, std::env::var("PATH").ok().as_deref())),
+            None => (500, json!({ "error": "home_unavailable" })),
+        },
+        ("POST", "/admin/remote/wrap") => match crate::host_catalog::home_dir() {
+            Some(home) => crate::wrap::handle_admin_post(&home, &parsed_body),
+            None => (500, json!({ "error": "home_unavailable" })),
+        },
         _ => (404, json!({ "error": "not_found" })),
     };
 
@@ -1985,11 +1996,18 @@ fn handle_remote_status(state: &HubState) -> (u16, Value) {
         match crate::live_control::DeviceTrustStore::open_readonly(&state.data_dir) {
             Ok(Some(store)) => {
                 let (ed, x) = store.host_public_keys();
-                let list: Vec<(String, String, bool)> = store
+                let list: Vec<(String, String, edith_proto::DeviceCaps, edith_proto::DisplayProfile)> = store
                     .devices()
                     .iter()
                     .filter(|d| !d.revoked)
-                    .map(|d| (hex::encode(d.device.device_id), d.device.label.clone(), d.revoked))
+                    .map(|d| {
+                        (
+                            hex::encode(d.device.device_id),
+                            d.device.label.clone(),
+                            d.device.caps,
+                            d.device.display_profile,
+                        )
+                    })
                     .collect();
                 (Some(hex::encode(ed)), Some(hex::encode(x)), list)
             }
@@ -2004,14 +2022,21 @@ fn handle_remote_status(state: &HubState) -> (u16, Value) {
     let stored_routes = crate::live_relay::load_remote_routes(&state.data_dir);
     let devices: Vec<Value> = trust_devices
         .into_iter()
-        .map(|(id, label, _)| {
+        .map(|(id, label, caps, profile)| {
             let route = stored_routes.iter().find(|r| r.device_id == id);
+            let display_profile = match profile {
+                edith_proto::DisplayProfile::Epaper296x128 => "Epaper296x128",
+                edith_proto::DisplayProfile::RichMobile => "RichMobile",
+            };
             json!({
                 "id": id,
                 "label": label,
+                "displayProfile": display_profile,
                 "connected": connected_ids.contains(&id),
                 "hasRoute": route.is_some(),
                 "relayUrl": route.map(|r| r.relay_url.as_str()).unwrap_or(""),
+                "capsMask": caps.bits(),
+                "caps": crate::live_control::cap_names(caps),
             })
         })
         .collect();
@@ -2176,7 +2201,23 @@ fn handle_remote_pair(state: &HubState, body: &Value) -> (u16, Value) {
     )
 }
 
-fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
+fn handle_remote_confirm(state: &HubState, body: &Value) -> (u16, Value) {
+    // Optional grant chosen on the Mac; absent keeps the safe default (7).
+    let requested_caps = match body.get("capsMask") {
+        None | Some(Value::Null) => None,
+        Some(mask) => match crate::live_control::caps_from_mask(mask) {
+            Ok(caps) => {
+                if let Err(e) = crate::live_control::validate_grant(
+                    caps,
+                    edith_proto::DisplayProfile::RichMobile,
+                ) {
+                    return (400, json!({ "error": e.code() }));
+                }
+                Some(caps)
+            }
+            Err(e) => return (400, json!({ "error": e.code() })),
+        },
+    };
     let Some(cred) = state.credentials.load().ok().flatten() else {
         return (401, json!({ "error": "Link this Mac to your Edith account first." }));
     };
@@ -2249,6 +2290,10 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
         return (502, json!({ "error": "Invalid x25519PubHex length" }));
     };
 
+    let caps = requested_caps.unwrap_or(crate::live_control::DEFAULT_REMOTE_CAPS);
+    if let Err(e) = crate::live_control::validate_grant(caps, display_profile) {
+        return (400, json!({ "error": e.code() }));
+    }
     let enrollment = crate::live_control::DeviceEnrollment {
         device_id,
         label: label.clone(),
@@ -2256,9 +2301,7 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
         sig_alg,
         verify_key_bytes,
         x25519_pub,
-        caps: edith_proto::DeviceCaps::VIEW
-            | edith_proto::DeviceCaps::DECIDE
-            | edith_proto::DeviceCaps::STEER,
+        caps,
     };
     let mut store = match crate::live_control::DeviceTrustStore::open(&state.data_dir) {
         Ok(s) => s,
@@ -2310,6 +2353,7 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
     if let Ok(mut guard) = state.pending_remote_offer.lock() {
         *guard = None;
     }
+    let mirrored = mirror_device_caps(&cred, device_id_hex, caps);
 
     (
         200,
@@ -2318,6 +2362,81 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
             "deviceId": device_id_hex,
             "label": label,
             "gatewayApproved": gateway_approved,
+            "capsMask": caps.bits(),
+            "caps": crate::live_control::cap_names(caps),
+            "mirrored": mirrored,
+        }),
+    )
+}
+
+/// Best-effort display mirror to the gateway. Never read back for authority,
+/// and a failure never rolls back the local grant.
+fn mirror_device_caps(cred: &RootCredential, device_id_hex: &str, caps: edith_proto::DeviceCaps) -> bool {
+    let path = format!("/api/remote/devices/{device_id_hex}");
+    matches!(
+        remote_gateway_request(cred, "PATCH", &path, Some(&json!({ "capsMask": caps.bits() }))),
+        Ok(resp) if resp.status < 300
+    )
+}
+
+/// `POST /admin/remote/caps {deviceId, capsMask}`: the only way to change a
+/// paired device's grant. Local admin API only (hub token, no Origin).
+fn handle_remote_caps(state: &HubState, body_len: usize, body: &Value) -> (u16, Value) {
+    if body_len > 1024 {
+        return (400, json!({ "error": "invalid_caps_mask" }));
+    }
+    let device_id_hex = body.get("deviceId").and_then(Value::as_str).unwrap_or("");
+    if device_id_hex.len() != 32
+        || !device_id_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return (400, json!({ "error": "invalid_device_id" }));
+    }
+    let mut device_id = [0u8; 16];
+    if hex::decode_to_slice(device_id_hex, &mut device_id).is_err() {
+        return (400, json!({ "error": "invalid_device_id" }));
+    }
+    let caps = match body
+        .get("capsMask")
+        .ok_or(crate::live_control::GrantError::InvalidCapsMask)
+        .and_then(crate::live_control::caps_from_mask)
+    {
+        Ok(caps) => caps,
+        Err(e) => return (400, json!({ "error": e.code() })),
+    };
+    let mut store = match crate::live_control::DeviceTrustStore::open_readonly(&state.data_dir) {
+        Ok(Some(store)) => store,
+        Ok(None) => return (404, json!({ "error": "unknown_device" })),
+        Err(_) => return (500, json!({ "error": "trust_store_unavailable" })),
+    };
+    let previous = match store.set_device_caps(device_id, caps) {
+        Ok(previous) => previous,
+        Err(err) => {
+            if let Some(grant) = err.downcast_ref::<crate::live_control::GrantError>() {
+                return (400, json!({ "error": grant.code() }));
+            }
+            if err.to_string() == "unknown device" {
+                return (404, json!({ "error": "unknown_device" }));
+            }
+            return (500, json!({ "error": "trust_store_unavailable" }));
+        }
+    };
+    let mirrored = state
+        .credentials
+        .load()
+        .ok()
+        .flatten()
+        .is_some_and(|cred| mirror_device_caps(&cred, device_id_hex, caps));
+    (
+        200,
+        json!({
+            "ok": true,
+            "deviceId": device_id_hex,
+            "capsMask": caps.bits(),
+            "previousCapsMask": previous.bits(),
+            "caps": crate::live_control::cap_names(caps),
+            "mirrored": mirrored,
         }),
     )
 }
@@ -2409,6 +2528,223 @@ mod voice_admin_tests {
             handle_session_voice_steer(&state, &json!({ "audioBase64": "!!!", "ext": "wav" })).0,
             400
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_remote_caps_status_and_confirm_validation() {
+        use edith_proto::{DeviceCaps, DisplayProfile, SignatureAlgorithm};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "engram-caps-admin-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let state = Arc::new(HubState {
+            data_dir: dir.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.join("cache.sqlite"),
+                [4u8; 32],
+            )
+            .unwrap(),
+            socket_path: dir.join("engramd.sock"),
+            http_port: None,
+            local_secret: "s".into(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            device_flow: std::sync::Mutex::new(None),
+            last_catalog_refresh_ms: std::sync::atomic::AtomicI64::new(0),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_steers: std::sync::Mutex::new(Vec::new()),
+            cloud_overview: std::sync::Mutex::new(Default::default()),
+            pending_remote_offer: std::sync::Mutex::new(None),
+            connected_remote_routes: std::sync::Mutex::new(std::collections::HashSet::new()),
+        });
+
+        let post = |path: &str, body: Value| {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            handle_admin_request(&state, "POST", path, &bytes)
+        };
+
+        // No trust store yet -> 404 unknown_device (must not create store).
+        let phone_id = [0xaa; 16];
+        let phone_hex = hex::encode(phone_id);
+        assert_eq!(
+            post(
+                "/admin/remote/caps",
+                json!({ "deviceId": phone_hex, "capsMask": 15 })
+            ),
+            (404, json!({ "error": "unknown_device" }))
+        );
+        assert!(!dir.join("remote-devices.json").exists());
+
+        // Confirm rejects invalid/ADMIN capsMask before touching gateway.
+        assert_eq!(
+            post("/admin/remote/confirm", json!({ "capsMask": 32 })),
+            (400, json!({ "error": "unsupported_caps" }))
+        );
+        assert_eq!(
+            post("/admin/remote/confirm", json!({ "capsMask": "7" })),
+            (400, json!({ "error": "invalid_caps_mask" }))
+        );
+
+        // Enroll a RichMobile phone and an Epaper handheld.
+        let mut trust = crate::live_control::DeviceTrustStore::open(&dir).unwrap();
+        let enroll = |trust: &mut crate::live_control::DeviceTrustStore,
+                      id: [u8; 16],
+                      label: &str,
+                      profile: DisplayProfile,
+                      seed: u8| {
+            let secret = edith_proto::generate_static_secret(&mut rand::rngs::OsRng).unwrap();
+            let vk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes()
+                .to_vec();
+            let code = trust
+                .create_pairing_offer("mac", None, None, 300_000)
+                .unwrap()
+                .offer
+                .pairing_code;
+            trust
+                .enroll_device(
+                    &code,
+                    crate::live_control::DeviceEnrollment {
+                        device_id: id,
+                        label: label.into(),
+                        display_profile: profile,
+                        sig_alg: SignatureAlgorithm::Ed25519,
+                        verify_key_bytes: vk,
+                        x25519_pub: edith_proto::PublicKey::from(&secret).to_bytes(),
+                        caps: crate::live_control::DEFAULT_REMOTE_CAPS,
+                    },
+                    true,
+                )
+                .unwrap();
+        };
+        let epaper_id = [0xbb; 16];
+        let epaper_hex = hex::encode(epaper_id);
+        enroll(&mut trust, phone_id, "iPhone", DisplayProfile::RichMobile, 21);
+        enroll(
+            &mut trust,
+            epaper_id,
+            "Epaper",
+            DisplayProfile::Epaper296x128,
+            22,
+        );
+
+        // Validation errors on POST /admin/remote/caps.
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": "BAD", "capsMask": 7 })),
+            (400, json!({ "error": "invalid_device_id" }))
+        );
+        assert_eq!(
+            post(
+                "/admin/remote/caps",
+                json!({ "deviceId": phone_hex.to_uppercase(), "capsMask": 7 })
+            ),
+            (400, json!({ "error": "invalid_device_id" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": -1 })),
+            (400, json!({ "error": "invalid_caps_mask" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 70000 })),
+            (400, json!({ "error": "invalid_caps_mask" }))
+        );
+        // ADMIN bit (32) and unknown bit (64) rejected.
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 32 })),
+            (400, json!({ "error": "unsupported_caps" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 63 })),
+            (400, json!({ "error": "unsupported_caps" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 65 })),
+            (400, json!({ "error": "unsupported_caps" }))
+        );
+        // VIEW required.
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 0 })),
+            (400, json!({ "error": "view_required" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": phone_hex, "capsMask": 2 })),
+            (400, json!({ "error": "view_required" }))
+        );
+        // E-paper cannot receive PTY_WRITE (8) or SPAWN (16).
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": epaper_hex, "capsMask": 15 })),
+            (400, json!({ "error": "profile_disallows_caps" }))
+        );
+        assert_eq!(
+            post("/admin/remote/caps", json!({ "deviceId": epaper_hex, "capsMask": 23 })),
+            (400, json!({ "error": "profile_disallows_caps" }))
+        );
+        // Oversized body (> 1 KiB) rejected.
+        let huge = format!(
+            "{{\"deviceId\":\"{phone_hex}\",\"capsMask\":7,\"pad\":\"{}\"}}",
+            "x".repeat(1024)
+        );
+        assert_eq!(
+            handle_admin_request(&state, "POST", "/admin/remote/caps", huge.as_bytes()).0,
+            400
+        );
+
+        // Valid grant update 7 -> 31 persists locally even without gateway credentials.
+        let (code, body) = post(
+            "/admin/remote/caps",
+            json!({ "deviceId": phone_hex, "capsMask": 31 }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["deviceId"], phone_hex);
+        assert_eq!(body["capsMask"], 31);
+        assert_eq!(body["previousCapsMask"], 7);
+        assert_eq!(
+            body["caps"],
+            json!(["VIEW", "DECIDE", "STEER", "PTY_WRITE", "SPAWN"])
+        );
+        assert_eq!(body["mirrored"], false);
+
+        // GET /admin/remote/status reports capsMask, caps[], and displayProfile.
+        let (status_code, status_body) =
+            handle_admin_request(&state, "GET", "/admin/remote/status", &[]);
+        assert_eq!(status_code, 200);
+        let devs = status_body["devices"].as_array().unwrap();
+        let phone = devs.iter().find(|d| d["id"] == phone_hex).unwrap();
+        assert_eq!(phone["capsMask"], 31);
+        assert_eq!(
+            phone["caps"],
+            json!(["VIEW", "DECIDE", "STEER", "PTY_WRITE", "SPAWN"])
+        );
+        assert_eq!(phone["displayProfile"], "RichMobile");
+        let epaper = devs.iter().find(|d| d["id"] == epaper_hex).unwrap();
+        assert_eq!(epaper["capsMask"], 7);
+        assert_eq!(epaper["caps"], json!(["VIEW", "DECIDE", "STEER"]));
+        assert_eq!(epaper["displayProfile"], "Epaper296x128");
+
+        // Revoked device returns 404 unknown_device.
+        assert!(trust.revoke_device(phone_id).unwrap());
+        assert_eq!(
+            post(
+                "/admin/remote/caps",
+                json!({ "deviceId": phone_hex, "capsMask": 7 })
+            ),
+            (404, json!({ "error": "unknown_device" }))
+        );
+        assert_eq!(DeviceCaps::from_bits(31), Some(crate::live_control::REMOTE_GRANTABLE));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
