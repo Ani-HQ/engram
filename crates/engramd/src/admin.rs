@@ -302,7 +302,7 @@ pub fn handle_admin_request(
         ("GET", "/admin/overview") => handle_overview(state),
         ("POST", "/admin/device/start") => handle_device_start(state, &parsed_body),
         ("POST", "/admin/agents/connect") => handle_agents_connect(state, &parsed_body),
-        ("POST", "/admin/agents/disconnect") => handle_agents_disconnect(state, &parsed_body),
+        ("POST", "/admin/agents/disconnect") => handle_agents_disconnect(state, &parsed_body, &home_dir()),
         ("POST", "/admin/permissions/scope") => handle_permissions_scope(state, &parsed_body),
         ("POST", "/admin/policies/compile") => handle_policies_compile(state, &parsed_body),
         ("POST", "/admin/policies/save") => handle_policies_save(state, &parsed_body),
@@ -1521,7 +1521,7 @@ fn handle_agents_connect(state: &HubState, body: &Value) -> (u16, Value) {
     (200, json!({ "ok": true, "patched": results }))
 }
 
-fn handle_agents_disconnect(state: &HubState, body: &Value) -> (u16, Value) {
+fn handle_agents_disconnect(state: &HubState, body: &Value, home: &std::path::Path) -> (u16, Value) {
     let Some(harness) = body
         .get("harness")
         .and_then(Value::as_str)
@@ -1531,30 +1531,44 @@ fn handle_agents_disconnect(state: &HubState, body: &Value) -> (u16, Value) {
         return (400, json!({ "error": "Provide harness." }));
     };
     let catalog = load_catalog(&state.data_dir);
-    let home = home_dir();
-    let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
+    let effective_harnesses = catalog_with_dynamic_agents(home, &catalog.harnesses);
     let Some(entry) = find_catalog_entry(&effective_harnesses, harness) else {
         return (400, json!({ "error": format!("Unsupported harness '{harness}'") }));
     };
-    let plan = match unpatch_harness_with_entry(&home, entry, true) {
-        Ok(p) => p,
-        Err(err) => return (500, json!({ "error": err })),
-    };
-
     let revoke = body.get("revokeToken").and_then(Value::as_bool).unwrap_or(true);
     if revoke {
-        if let Ok(Some(mut cred)) = state.credentials.load() {
+        let credential = match state.credentials.load() {
+            Ok(credential) => credential,
+            Err(err) => return (500, json!({ "error": err })),
+        };
+        if let Some(mut cred) = credential {
+            // Keep the local connection and its Disconnect action until retirement is acknowledged.
+            if let Some(token) = cred.harness_tokens.get(&entry.harness) {
+                if let Err(err) = retire_token(&cred.host, token) {
+                    return (502, json!({ "error": err }));
+                }
+            }
             revoke_runtime_approval_if_paired(&mut cred, &entry.harness, state);
             if let Some(old_token) = cred.harness_tokens.remove(&entry.harness) {
-                let _ = retire_token(&cred.host, &old_token);
                 cred.updated_at_ms = now_ms() as u64;
                 if cred.token == old_token {
                     cred.token = cred.harness_tokens.values().next().cloned().unwrap_or_default();
                 }
-                let _ = state.credentials.save(&cred);
+                let saved = if cred.token.is_empty() && cred.harness_tokens.is_empty() && cred.companion_session.is_none() {
+                    state.credentials.delete()
+                } else {
+                    state.credentials.save(&cred)
+                };
+                if let Err(err) = saved {
+                    return (500, json!({ "error": err }));
+                }
             }
         }
     }
+    let plan = match unpatch_harness_with_entry(home, entry, true) {
+        Ok(p) => p,
+        Err(err) => return (500, json!({ "error": err })),
+    };
     let _ = state.store.clear_cache();
     (200, json!({ "ok": true, "unpatched": plan }))
 }
@@ -2374,15 +2388,13 @@ fn handle_remote_revoke(state: &HubState, body: &Value) -> (u16, Value) {
 }
 
 #[cfg(test)]
-mod voice_admin_tests {
+mod admin_tests {
     use super::*;
 
-    #[test]
-    fn voice_steer_validates_audio_and_extension_before_transcribing() {
-        let dir = std::env::temp_dir().join(format!("engram-voice-admin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn isolated_admin_state(name: &str) -> HubState {
+        let dir = std::env::temp_dir().join(format!("engram-{name}-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = HubState {
+        HubState {
             data_dir: dir.clone(),
             credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.clone()),
             store: crate::store::EncryptedLocalStore::open(&dir.join("cache.sqlite"), [3u8; 32]).unwrap(),
@@ -2399,7 +2411,12 @@ mod voice_admin_tests {
             cloud_overview: std::sync::Mutex::new(Default::default()),
             pending_remote_offer: std::sync::Mutex::new(None),
             connected_remote_routes: std::sync::Mutex::new(std::collections::HashSet::new()),
-        };
+        }
+    }
+
+    #[test]
+    fn voice_steer_validates_audio_and_extension_before_transcribing() {
+        let state = isolated_admin_state("voice-admin");
         assert_eq!(handle_session_voice_steer(&state, &json!({})).0, 400);
         assert_eq!(
             handle_session_voice_steer(&state, &json!({ "audioBase64": "AAAA", "ext": "exe" })).0,
@@ -2409,6 +2426,48 @@ mod voice_admin_tests {
             handle_session_voice_steer(&state, &json!({ "audioBase64": "!!!", "ext": "wav" })).0,
             400
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn disconnect_preserves_token_and_config_until_retirement_is_confirmed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let state = isolated_admin_state("disconnect");
+        let home = &state.data_dir;
+        let config = home.join(".codex/config.toml");
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        let connected = "[mcp_servers.engram]\nurl = 'http://localhost:8800/mcp/codex'\n";
+        std::fs::write(&config, connected).unwrap();
+        let token = "eng_test_device_credential";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        state.credentials.save(&RootCredential {
+            host: format!("http://{}", listener.local_addr().unwrap()),
+            token: token.into(),
+            harness_tokens: [("codex".into(), token.into())].into(),
+            ..Default::default()
+        }).unwrap();
+        let server = thread::spawn(move || {
+            for (status, body) in [("503 Unavailable", "{}"), ("200 OK", "{}"), ("200 OK", r#"{"ok":true}"#)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers: Vec<_> = BufReader::new(&socket).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect();
+                assert_eq!(headers[0], "POST /api/device/retire HTTP/1.1");
+                assert!(headers.iter().any(|line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))));
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let request = json!({ "harness": "codex", "revokeToken": true });
+        for _ in 0..2 {
+            assert_eq!(handle_agents_disconnect(&state, &request, home).0, 502);
+            assert_eq!(state.credentials.load().unwrap().unwrap().harness_tokens["codex"], token);
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), connected);
+        }
+        assert_eq!(handle_agents_disconnect(&state, &request, home).0, 200);
+        assert!(state.credentials.load().unwrap().is_none());
+        assert!(!std::fs::read_to_string(config).unwrap().contains("mcp_servers.engram"));
+        server.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

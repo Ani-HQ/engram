@@ -120,13 +120,12 @@ pub fn post_public_json(host: &str, path: &str, body: &Value) -> Result<HttpJson
 }
 
 pub fn retire_token(host: &str, token: &str) -> Result<(), String> {
-    let url = format!("{}/api/device/retire", host.trim_end_matches('/'));
-    let _ = agent()
-        .post(&url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Accept", "application/json")
-        .call();
-    Ok(())
+    let response = bearer_request(host, token, None, "POST", "/api/device/retire", None)?;
+    if (200..300).contains(&response.status) && response.body["ok"] == true {
+        Ok(())
+    } else {
+        Err(format!("Token retirement was not confirmed (HTTP {}).", response.status))
+    }
 }
 
 pub fn console_request(
