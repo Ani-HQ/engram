@@ -114,11 +114,6 @@ struct FleetView: View {
     private var onboarding: some View {
         VStack(alignment: .leading, spacing: DS.s5) {
             VStack(alignment: .leading, spacing: DS.s3) {
-                Image("engram-mark")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 48, height: 48)
-                    .accessibilityHidden(true)
                 Text("Connect your Mac")
                     .font(Theme.display)
                     .foregroundStyle(Theme.ink)
@@ -241,13 +236,25 @@ struct FleetView: View {
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: DS.s2)
-                StatusPill(
-                    label: "\(model.actionableCount) live",
-                    tone: .accent,
-                    dot: true,
-                    pulsing: true,
-                    compact: true
-                )
+                HStack(spacing: 5) {
+                    StatusDot(
+                        color: Theme.accent,
+                        size: 6,
+                        pulsing: model.refreshError == nil
+                    )
+                    Text("\(model.actionableCount) live")
+                        .font(Theme.micro.monospacedDigit())
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Theme.surface, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Theme.accent.opacity(0.28), lineWidth: DS.hairline)
+                }
+                .accessibilityElement(children: .combine)
             }
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)
