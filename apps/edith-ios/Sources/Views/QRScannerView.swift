@@ -168,7 +168,7 @@ struct QRPairFlowSheet: View {
                     }
                 }
             case .notDetermined:
-                ProgressView("Requesting camera access…")
+                InlineLoader("Requesting camera access…", centered: true)
                     .task {
                         let granted = await AVCaptureDevice.requestAccess(for: .video)
                         authorization = granted ? .authorized : .denied
@@ -404,7 +404,7 @@ struct QRScannerSheet: View {
                         }
                     }
                 case .notDetermined:
-                    ProgressView("Requesting camera access…")
+                    InlineLoader("Requesting camera access…", centered: true)
                         .task {
                             let granted = await AVCaptureDevice.requestAccess(for: .video)
                             authorization = granted ? .authorized : .denied

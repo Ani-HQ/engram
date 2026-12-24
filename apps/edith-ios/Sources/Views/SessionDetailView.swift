@@ -144,7 +144,7 @@ private struct TerminalView: View {
                 }
                 .accessibilityLabel("Terminal screen")
             }
-            if recovering { ProgressView("Refreshing terminal…") }
+            if recovering { InlineLoader("Refreshing terminal…") }
             else if screen.revision == nil { Text("Waiting for terminal output…").foregroundStyle(Theme.muted) }
         }
         .panel(Theme.sunken)

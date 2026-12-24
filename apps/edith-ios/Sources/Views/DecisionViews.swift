@@ -58,7 +58,7 @@ struct NativeReview: View {
             if uncertain || model.refreshError != nil {
                 Button("Check status") { Task { await model.refresh() } }.disabled(busy)
             } else if model.resolving == request.id {
-                ProgressView("Sending decision…")
+                InlineLoader("Sending decision…")
             } else if request.status != "pending" {
                 Text(status).font(.headline)
             } else {

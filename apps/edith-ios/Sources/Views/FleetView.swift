@@ -19,8 +19,7 @@ struct FleetView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     header
                     if let error = model.refreshError {
-                        Notice(text: error)
-                        Button("Check again") { Task { await model.refresh() } }
+                        Notice(text: error, actionTitle: "Retry") { Task { await model.refresh() } }
                     }
                     if model.pendingCount > 0 { attention }
                     if let host = model.activeHost {
@@ -28,7 +27,9 @@ struct FleetView: View {
                     } else {
                         onboarding
                     }
-                    if model.refreshing && model.requests.isEmpty { ProgressView("Checking for requests…") }
+                    if model.refreshing && model.requests.isEmpty && model.refreshError == nil {
+                        InlineLoader("Checking for requests…")
+                    }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
                 .frame(maxWidth: 720, alignment: .leading).frame(maxWidth: .infinity)
@@ -170,7 +171,7 @@ struct FleetView: View {
                 case .connected:
                     Text("No sessions yet").font(.headline)
                     Text("The relay is connected. Sessions appear when your Mac sends activity.")
-                case .connecting: ProgressView("Waiting for your Mac…")
+                case .connecting: InlineLoader("Waiting for your Mac…")
                 case .retrying:
                     Text("Trying to reconnect").font(.headline)
                     Text("Confirm this phone in the Edith menu bar and keep your Mac online.")

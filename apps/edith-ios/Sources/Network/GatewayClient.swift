@@ -43,7 +43,12 @@ enum GatewayError: LocalizedError, Equatable {
 
 func gatewayProblem(_ error: Error) -> String {
     if let error = error as? GatewayError { return error.localizedDescription }
-    if error is URLError { return "Couldn’t reach the gateway. Check the address and your connection." }
+    if let urlError = error as? URLError {
+        if urlError.code == .timedOut {
+            return "The gateway is taking longer than usual. Pull down to retry."
+        }
+        return "Couldn’t reach the gateway. Check the address and your connection."
+    }
     if error is DecodingError { return GatewayError.invalidResponse.localizedDescription }
     return "Couldn’t complete the request. Unlock your device and check the gateway settings."
 }
@@ -82,7 +87,7 @@ final class GatewayClient {
     private var session: GatewaySession?
     var workspaceID: Int? { session?.workspaceID }
     var workspaceName: String? { session?.workspaceName }
-    private var attentionPath = "/api/execution-attention"
+    private var attentionPath = "/api/attention"
     private var requests: [AttentionRequest] = []
 
     init(baseURL: URL = GatewayClient.defaultBaseURL, store: KeychainStore = .init(),
@@ -94,7 +99,7 @@ final class GatewayClient {
         configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForRequest = 30
         self.http = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
     }
 
@@ -380,10 +385,10 @@ final class GatewayClient {
         let inbox: Inbox
         do {
             inbox = try await request(attentionPath)
-        } catch GatewayError.status(404) where attentionPath == "/api/execution-attention" {
-            // gateway/src/org-api.ts currently mounts execution-attention.ts
-            // here. Discover on GET only. Never replay a decision POST.
-            attentionPath = "/api/attention"
+        } catch GatewayError.status(404) where attentionPath == "/api/attention" {
+            // Older gateways mounted execution-attention.ts at /api/execution-attention.
+            // Discover on GET only. Never replay a decision POST.
+            attentionPath = "/api/execution-attention"
             inbox = try await request(attentionPath)
         }
         requests = inbox.requests

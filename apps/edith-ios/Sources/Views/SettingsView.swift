@@ -138,8 +138,8 @@ struct SettingsView: View {
 
     private var deviceList: some View {
         Section("Workspace devices") {
-            if revoking { ProgressView("Revoking device…") }
-            else if loadID != nil { ProgressView("Checking devices…") }
+            if revoking { InlineLoader("Revoking device…") }
+            else if loadID != nil { InlineLoader("Checking devices…") }
             else if let issue {
                 Text(issue).foregroundStyle(Theme.muted)
                 Button("Try again") { Task { await reload() } }

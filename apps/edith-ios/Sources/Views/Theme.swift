@@ -84,13 +84,48 @@ extension View {
     }
 }
 
+struct InlineLoader: View {
+    let text: String
+    var centered = false
+
+    init(_ text: String, centered: Bool = false) {
+        self.text = text
+        self.centered = centered
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(Theme.accent)
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(Theme.muted)
+        }
+        .frame(maxWidth: centered ? .infinity : nil, alignment: centered ? .center : .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct Notice: View {
     let text: String
     var icon = "circle-alert"
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Glyph(icon, size: 18).foregroundStyle(Theme.warning)
-            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let actionTitle, let action {
+                    Button(actionTitle, action: action)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
+                }
+            }
         }
         .panel(Theme.warning.opacity(0.08))
     }
