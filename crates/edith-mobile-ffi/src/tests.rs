@@ -286,6 +286,37 @@ fn envelope_profiles_round_trip_and_skip_unknown_tags() {
 }
 
 #[test]
+fn terminal_ext_json_from_ios_round_trips_as_tag_8() {
+    let encode = |input: &[u8], profile, out: &mut EdithBytes| unsafe {
+        edith_encode_envelope(input.as_ptr(), input.len(), profile, out)
+    };
+    let decode = |frame: &[u8], profile, out: &mut EdithBytes| unsafe {
+        edith_decode_envelope(frame.as_ptr(), frame.len(), profile, out)
+    };
+    let bodies = [
+        r#"{"Terminal":{"Style":{"rev":"9007199254740993","part":0,"total":1,"rows":[{"row":0,"runs":[{"start":0,"len":5,"fg":2,"bg":0,"attrs":1}]}],"scrolled":[{"seq":"7","text":"done","runs":[{"start":0,"len":4,"fg":50331647,"bg":16777412,"attrs":24}]}]}}}"#,
+        r#"{"Terminal":{"ScrollbackPage":{"before_seq":"7","has_more":true,"lines":[{"seq":"6","text":"older","runs":[]}]}}}"#,
+        r#"{"Terminal":{"RequestScrollback":{"command_id":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"before_seq":"7","limit":100}}}"#,
+        r#"{"Terminal":{"RequestScrollback":{"command_id":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"before_seq":null,"limit":100}}}"#,
+    ];
+    for body in bodies {
+        let input = format!(
+            r#"{{"session_id":"s1","session_epoch":1,"seq":2,"timestamp_ms":3,"body":{body}}}"#
+        );
+        let frame = owned_bytes(|out| encode(input.as_bytes(), 0, out));
+        assert_eq!(&frame[2..4], &[8, 0]);
+        let json = owned_bytes(|out| decode(&frame, 0, out));
+        let decoded: proto::Envelope = serde_json::from_slice(&json).unwrap();
+        let expected: proto::Envelope = serde_json::from_str(&input).unwrap();
+        assert_eq!(decoded, expected);
+    }
+    // Escape bytes in scrollback text never cross the FFI boundary.
+    let bad = r#"{"session_id":"s1","session_epoch":1,"seq":2,"timestamp_ms":3,"body":{"Terminal":{"ScrollbackPage":{"before_seq":7,"has_more":false,"lines":[{"seq":6,"text":"\u001b[31mred","runs":[]}]}}}}"#;
+    let mut out = EdithBytes::default();
+    assert_eq!(encode(bad.as_bytes(), 0, &mut out), EDITH_ERR_PROTO);
+}
+
+#[test]
 fn failed_noise_handshake_releases_pending_handle_without_a_transport() {
     let secret = [7; 32];
     let pinned = proto::PublicKey::from(&proto::StaticSecret::from([9; 32])).to_bytes();
