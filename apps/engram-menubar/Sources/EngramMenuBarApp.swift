@@ -2763,9 +2763,25 @@ final class DaemonController: ObservableObject {
                           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                           let msg = obj["error"] as? String {
                     self.remoteError = msg
+                    if code == 409 {
+                        self.refreshRemoteStatus()
+                    }
                 } else {
                     self.remoteError = "Could not confirm device (HTTP \(code))"
                 }
+            }
+        }
+    }
+
+    func cancelRemotePairing() {
+        guard !isRemoteBusy else { return }
+        isRemoteBusy = true
+        remoteError = nil
+        sendAdmin(method: "POST", path: "/admin/remote/cancel", body: [:]) { [weak self] _, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRemoteBusy = false
+                self.refreshRemoteStatus()
             }
         }
     }
@@ -3062,19 +3078,35 @@ struct MenuBarPopoverView: View {
                     Text("Confirm on this Mac to grant encrypted remote access.")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.muted)
-                    Button {
-                        controller.confirmRemotePairing()
-                    } label: {
-                        Text(controller.isRemoteBusy ? "Confirming..." : "Confirm & Connect")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Brand.accent)
-                            .foregroundStyle(Brand.accentInk)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    HStack(spacing: 6) {
+                        Button {
+                            controller.confirmRemotePairing()
+                        } label: {
+                            Text(controller.isRemoteBusy ? "Confirming..." : "Confirm & Connect")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(Brand.accent)
+                                .foregroundStyle(Brand.accentInk)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.isRemoteBusy)
+                        Button {
+                            controller.cancelRemotePairing()
+                        } label: {
+                            Text("Cancel")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Brand.raised)
+                                .foregroundStyle(Brand.ink)
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.isRemoteBusy)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isRemoteBusy)
                 }
             } else if let offer = status?.activeOffer {
                 VStack(alignment: .leading, spacing: 6) {
@@ -3120,6 +3152,13 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(Brand.muted)
                         Spacer()
+                        Button("Cancel") {
+                            controller.cancelRemotePairing()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Brand.muted)
+                        .padding(.trailing, 8)
                         Button("Open Web") {
                             controller.openConsole(hash: "remote")
                         }

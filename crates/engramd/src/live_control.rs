@@ -325,6 +325,14 @@ impl DeviceTrustStore {
         })
     }
 
+    pub fn has_live_pending_offer(&self, pairing_code: &str) -> bool {
+        let now = now_ms();
+        let hash: [u8; 32] = Sha256::digest(pairing_code.as_bytes()).into();
+        self.data.pending.as_ref().is_some_and(|p| {
+            (p.issued_at_ms..p.expires_at_ms).contains(&now) && hash == p.code_hash
+        })
+    }
+
     /// Only a local host confirmation of this exact key pair and grants may
     /// set confirm_pair. This API is deliberately absent from ControlCmd.
     pub fn enroll_device(

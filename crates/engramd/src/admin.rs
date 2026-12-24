@@ -322,6 +322,7 @@ pub fn handle_admin_request(
         ("GET", "/admin/remote/status") => handle_remote_status(state),
         ("POST", "/admin/remote/pair") => handle_remote_pair(state, &parsed_body),
         ("POST", "/admin/remote/confirm") => handle_remote_confirm(state),
+        ("POST", "/admin/remote/cancel") => handle_remote_cancel(state),
         ("POST", "/admin/remote/revoke") => handle_remote_revoke(state, &parsed_body),
         _ => (404, json!({ "error": "not_found" })),
     };
@@ -2026,32 +2027,37 @@ fn handle_remote_status(state: &HubState) -> (u16, Value) {
     let mut poll_error = Value::Null;
 
     if let Some(offer) = offer_snapshot {
-        let mut keep_offer = true;
-        if let Some(ref c) = cred {
-            let path = format!("/api/remote/pairing/offer/{}", offer.offer_id);
-            match remote_gateway_request(c, "GET", &path, None) {
-                Ok(resp) if resp.status == 200 => {
-                    let status = resp
-                        .body
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("pending");
-                    if status == "expired" {
-                        keep_offer = false;
-                    } else if status == "redeemed" {
-                        if let Some(dev) = resp.body.get("device").filter(|v| v.is_object()) {
-                            pending_device_json = dev.clone();
+        let mut keep_offer = crate::live_control::DeviceTrustStore::open_readonly(&state.data_dir)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.has_live_pending_offer(&offer.pairing_code));
+        if keep_offer {
+            if let Some(ref c) = cred {
+                let path = format!("/api/remote/pairing/offer/{}", offer.offer_id);
+                match remote_gateway_request(c, "GET", &path, None) {
+                    Ok(resp) if resp.status == 200 => {
+                        let status = resp
+                            .body
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending");
+                        if status == "expired" {
+                            keep_offer = false;
+                        } else if status == "redeemed" {
+                            if let Some(dev) = resp.body.get("device").filter(|v| v.is_object()) {
+                                pending_device_json = dev.clone();
+                            }
                         }
                     }
-                }
-                Ok(resp) if resp.status == 404 => {
-                    keep_offer = false;
-                }
-                Ok(resp) => {
-                    poll_error = json!(format!("Pairing check failed (HTTP {})", resp.status));
-                }
-                Err(err) => {
-                    poll_error = json!(err);
+                    Ok(resp) if resp.status == 404 => {
+                        keep_offer = false;
+                    }
+                    Ok(resp) => {
+                        poll_error = json!(format!("Pairing check failed (HTTP {})", resp.status));
+                    }
+                    Err(err) => {
+                        poll_error = json!(err);
+                    }
                 }
             }
         }
@@ -2259,6 +2265,15 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
         Err(e) => return (500, json!({ "error": format!("Trust store unavailable: {e}") })),
     };
     if let Err(e) = store.enroll_device(&offer.pairing_code, enrollment, true) {
+        if !store.has_live_pending_offer(&offer.pairing_code) {
+            if let Ok(mut guard) = state.pending_remote_offer.lock() {
+                *guard = None;
+            }
+            return (
+                409,
+                json!({ "error": "That pairing code expired. Click Pair Phone to generate a fresh QR code." }),
+            );
+        }
         return (409, json!({ "error": format!("Enrollment failed: {e}") }));
     }
     let route = crate::live_relay::RemoteRouteEntry {
@@ -2305,6 +2320,13 @@ fn handle_remote_confirm(state: &HubState) -> (u16, Value) {
             "gatewayApproved": gateway_approved,
         }),
     )
+}
+
+fn handle_remote_cancel(state: &HubState) -> (u16, Value) {
+    if let Ok(mut guard) = state.pending_remote_offer.lock() {
+        *guard = None;
+    }
+    (200, json!({ "ok": true }))
 }
 
 fn handle_remote_revoke(state: &HubState, body: &Value) -> (u16, Value) {
