@@ -1196,14 +1196,16 @@ final class DaemonController: ObservableObject {
     private var remotePollTimer: Timer?
     private var tickCount: Int = 0
     private var isRefreshingOverview: Bool = false
+    private var overviewRefreshGeneration: UInt64 = 0
+    private var pendingOverviewCompletions: [@MainActor () -> Void] = []
     private var consecutiveOverviewFailures: Int = 0
     private var bootGeneration: Int = 0
     private var seenLaunchedDrainIds = Set<String>()
     private var notificationBridge: AlertNotificationBridge?
     private var hudController: AlertHUDController?
     private var notifiedPendingDeviceId: String?
-    private var seenRemoteAlertKeys = Set<String>()
-    private var activeNotifiedKeys = Set<String>()
+    private(set) var seenRemoteAlertKeys = Set<String>()
+    private(set) var activeNotifiedKeys = Set<String>()
     private var recentRemoteAlertsByKey: [String: ApprovalEntry] = [:]
     private var hasSeededInitialAlerts = false
     private let port: Int = 41937
@@ -1571,12 +1573,17 @@ final class DaemonController: ObservableObject {
         }.resume()
     }
 
-    func refreshOverview(force: Bool = false, bootGen: Int? = nil) {
+    func refreshOverview(force: Bool = false, bootGen: Int? = nil, completion: (@MainActor () -> Void)? = nil) {
         if isRefreshingOverview && !force { return }
+        if let completion {
+            pendingOverviewCompletions.append(completion)
+        }
+        overviewRefreshGeneration &+= 1
+        let refreshGen = overviewRefreshGeneration
         isRefreshingOverview = true
         sendAdmin(method: "GET", path: "/admin/overview") { [weak self] code, data, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, refreshGen == self.overviewRefreshGeneration else { return }
                 self.isRefreshingOverview = false
                 if code == 200, let data, let decoded = try? JSONDecoder().decode(AdminOverview.self, from: data) {
                     self.consecutiveOverviewFailures = 0
@@ -1630,6 +1637,11 @@ final class DaemonController: ObservableObject {
                         }
                         self.lastMessage = "Hub offline: \(detail)"
                     }
+                }
+                let completions = self.pendingOverviewCompletions
+                self.pendingOverviewCompletions.removeAll()
+                for done in completions {
+                    done()
                 }
             }
         }
@@ -1747,11 +1759,13 @@ final class DaemonController: ObservableObject {
         }
         remoteAdmin("POST", "/admin/permissions/scope", payload) { [weak self] code, _, error in
             guard let self else { return }
-            self.savingScopeConnectionIds.remove(connectionId)
             if Self.isHTTPSuccess(code, error: error) {
                 self.setActionFeedback("Permissions updated", tone: .accent, ttl: 4)
-                self.refreshOverview()
+                self.refreshOverview(force: true) { [weak self] in
+                    self?.savingScopeConnectionIds.remove(connectionId)
+                }
             } else {
+                self.savingScopeConnectionIds.remove(connectionId)
                 let message = "Could not save permissions (HTTP \(code))."
                 self.scopeSaveErrors[connectionId] = ScopeSaveError(
                     message: message,
@@ -1828,7 +1842,7 @@ final class DaemonController: ObservableObject {
                 if Self.isHTTPSuccess(code, error: error) {
                     self.compiledRule = nil
                     self.ruleInput = ""
-                    self.lastMessage = "Scoping rule enabled"
+                    self.setActionFeedback("Scoping rule enabled", tone: .accent, ttl: 4)
                     self.refreshOverview()
                 } else {
                     self.ruleError = "Could not enable rule (HTTP \(code))"
@@ -2323,6 +2337,9 @@ final class DaemonController: ObservableObject {
                         hudController?.present(item)
                         NSSound(named: NSSound.Name("Pop"))?.play()
                     }
+                    // Mark seen once presented in the floating HUD so a denied macOS notification
+                    // center permission cannot re-pop and chime on every subsequent refresh.
+                    seenRemoteAlertKeys.insert(key)
                 }
 
                 let content = UNMutableNotificationContent()
@@ -2390,10 +2407,8 @@ final class DaemonController: ObservableObject {
 
                 let req = UNNotificationRequest(identifier: key, content: content, trigger: nil)
                 center.add(req) { [weak self] error in
-                    guard error == nil else { return }
                     Task { @MainActor in
-                        self?.activeNotifiedKeys.insert(key)
-                        self?.seenRemoteAlertKeys.insert(key)
+                        self?.handleNotificationAddResult(key: key, presentedHUD: useHUD, error: error)
                     }
                 }
             }
@@ -2406,6 +2421,15 @@ final class DaemonController: ObservableObject {
             seenRemoteAlertKeys = seenRemoteAlertKeys.intersection(liveKeys)
         }
         recentRemoteAlertsByKey = recentRemoteAlertsByKey.filter { liveKeys.contains($0.key) || activeNotifiedKeys.contains($0.key) }
+    }
+
+    func handleNotificationAddResult(key: String, presentedHUD: Bool, error: Error?) {
+        if error == nil {
+            activeNotifiedKeys.insert(key)
+            seenRemoteAlertKeys.insert(key)
+        } else if presentedHUD {
+            seenRemoteAlertKeys.insert(key)
+        }
     }
 
     func syncNow() {
@@ -3066,6 +3090,11 @@ final class DaemonController: ObservableObject {
                     draft.error = message
                 } else {
                     self.remoteError = message
+                    self.remoteActionError = RemoteActionError(
+                        action: .pair,
+                        title: "Couldn’t confirm pairing",
+                        message: message
+                    )
                     if sameDraft { self.clearPendingPair() }
                     self.refreshRemoteStatus()
                 }

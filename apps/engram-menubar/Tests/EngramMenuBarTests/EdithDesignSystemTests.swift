@@ -246,10 +246,13 @@ final class EdithDesignSystemTests: XCTestCase {
             "spheres": ["work"],
         ])
         retryReply(200, Data(#"{"ok":true}"#.utf8), nil)
-        XCTAssertFalse(controller.savingScopeConnectionIds.contains("conn_1"))
+        XCTAssertTrue(controller.savingScopeConnectionIds.contains("conn_1"))
         XCTAssertNil(controller.scopeSaveErrors["conn_1"])
         XCTAssertEqual(controller.actionFeedback?.message, "Permissions updated")
-        _ = try admin.take("GET", "/admin/overview")
+        let overviewReply = try admin.take("GET", "/admin/overview")
+        overviewReply(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(controller.savingScopeConnectionIds.contains("conn_1"))
     }
 
     @MainActor
@@ -302,12 +305,175 @@ final class EdithDesignSystemTests: XCTestCase {
         XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_1", "conn_2"])
 
         conn1Reply(200, Data(#"{"ok":true}"#.utf8), nil)
-        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_2"])
+        // M-2: conn_1 stays locked until its forced overview refresh completes.
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_1", "conn_2"])
         let ov1 = try admin.take("GET", "/admin/overview")
+        // Toggling conn_1 while forced refresh is still pending must stay blocked.
+        controller.toggleCompartmentScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read_write",
+            currentSpheres: ["work", "projects", "personal"],
+            toggling: "projects"
+        )
+        XCTAssertTrue(admin.isEmpty)
+
         ov1(500, nil, nil)
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_2"])
+
         conn2Reply(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_2"])
+        let ov2 = try admin.take("GET", "/admin/overview")
+        ov2(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(controller.savingScopeConnectionIds.isEmpty)
         XCTAssertTrue(admin.isEmpty)
+    }
+
+    @MainActor
+    func testScopeSaveForcedRefreshIgnoresStalePollAndUnlocksAfterFreshOverview() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        // Start a periodic poll that will return stale pre-save data later.
+        controller.refreshOverview()
+        let stalePoll = try admin.take("GET", "/admin/overview")
+
+        // Save updated scope for conn_1 (removing "work").
+        controller.updateScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read_write",
+            spheres: ["projects", "personal"]
+        )
+        let saveReply = try admin.take("POST", "/admin/permissions/scope", [
+            "connectionId": "conn_1",
+            "accessMode": "read_write",
+            "spheres": ["projects", "personal"],
+        ])
+        saveReply(200, Data(#"{"ok":true}"#.utf8), nil)
+
+        // Must force a fresh GET /admin/overview even though stalePoll is still in flight.
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_1"])
+        let forcedRefresh = try admin.take("GET", "/admin/overview")
+
+        let staleOverview = Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Stale Snapshot"}
+        }
+        """.utf8)
+        stalePoll(200, staleOverview, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // Stale poll must NOT unlock the editor or overwrite overview.
+        XCTAssertEqual(controller.savingScopeConnectionIds, ["conn_1"])
+        XCTAssertNil(controller.overview)
+
+        // Toggling again while waiting for forcedRefresh is still blocked.
+        controller.toggleCompartmentScope(
+            connectionId: "conn_1",
+            tokenName: nil,
+            accessMode: "read_write",
+            currentSpheres: ["work", "projects", "personal"],
+            toggling: "projects"
+        )
+        XCTAssertTrue(admin.isEmpty)
+
+        let freshOverview = Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Fresh Snapshot"}
+        }
+        """.utf8)
+        forcedRefresh(200, freshOverview, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertEqual(controller.overview?.workspace?.name, "Fresh Snapshot")
+        XCTAssertTrue(controller.savingScopeConnectionIds.isEmpty)
+        XCTAssertEqual(controller.actionFeedback?.tone, .accent)
+        XCTAssertEqual(controller.actionFeedback?.message, "Permissions updated")
+    }
+
+    @MainActor
+    func testSaveCompiledRuleRoutesSuccessThroughActionFeedback() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        controller.ruleInput = "Never let Cursor read personal notes"
+        controller.previewRule()
+        let compileReply = try admin.take("POST", "/admin/policies/compile", [
+            "nl": "Never let Cursor read personal notes",
+        ])
+        compileReply(200, Data("""
+        {
+          "ok": true,
+          "backTranslation": "Block Cursor from personal.",
+          "ir": {
+            "subject": {"type": "harness", "value": "cursor"},
+            "effect": "deny",
+            "target": {"sphere": "personal"},
+            "operations": ["read"]
+          },
+          "toggles": {
+            "read": true, "write": false, "export": false,
+            "autoCapture": false, "share": false
+          }
+        }
+        """.utf8), nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertNotNil(controller.compiledRule)
+
+        controller.saveCompiledRule()
+        let saveReply = try admin.take("POST", "/admin/policies/save", [
+            "sourceNl": "Never let Cursor read personal notes",
+            "ir": [
+                "subject": ["type": "harness", "value": "cursor"],
+                "effect": "deny",
+                "target": ["sphere": "personal"],
+                "operations": ["read"],
+            ],
+            "toggles": [
+                "read": true, "write": false, "export": false,
+                "autoCapture": false, "share": false,
+            ],
+            "backTranslation": "Block Cursor from personal.",
+            "confirmed": true,
+            "enabled": true,
+        ])
+        saveReply(200, Data(#"{"ok":true}"#.utf8), nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertEqual(controller.actionFeedback?.tone, .accent)
+        XCTAssertEqual(controller.actionFeedback?.message, "Scoping rule enabled")
+        XCTAssertNil(controller.compiledRule)
+        XCTAssertEqual(controller.ruleInput, "")
+        let ovReply = try admin.take("GET", "/admin/overview")
+        ovReply(200, Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "workspace": {"id": 1, "name": "Edith Studio"}
+        }
+        """.utf8), nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(controller.lastMessage, "Edith Studio · Linked")
+        XCTAssertEqual(controller.actionFeedback?.message, "Scoping rule enabled")
     }
 
     @MainActor
@@ -572,6 +738,54 @@ final class EdithDesignSystemTests: XCTestCase {
         XCTAssertEqual(controller.actionFeedback?.tone, .danger)
         XCTAssertEqual(controller.actionFeedback?.message, "Could not unlink Mac (HTTP 500)")
         _ = try admin.take("GET", "/admin/overview")
+    }
+
+    @MainActor
+    func testConfirmRemotePairing409SetsVisibleRemoteActionError() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        let pending = Data("""
+        {"relayUrl":"","hasCredentials":true,"devices":[],"pendingDevice":{"id":"a","label":"Phone"},
+         "activeOffer":{"offerId":"offer","pairingCode":"code","hostId":"mac","relayUrl":"","expiresAt":"later"}}
+        """.utf8)
+        controller.refreshRemoteStatus()
+        try admin.take("GET", "/admin/remote/status")(200, pending, nil)
+
+        controller.confirmRemotePairing()
+        try admin.take("POST", "/admin/remote/confirm", ["capsMask": 7])(
+            409,
+            Data(#"{"error":"offer_not_redeemed"}"#.utf8),
+            nil
+        )
+
+        XCTAssertEqual(controller.remoteActionError?.action, .pair)
+        XCTAssertEqual(controller.remoteActionError?.title, "Couldn’t confirm pairing")
+        XCTAssertEqual(controller.remoteActionError?.message, RemoteCapabilities.friendlyErrorMessage(for: "offer_not_redeemed"))
+        XCTAssertNil(controller.remoteStatus?.pendingDevice)
+        XCTAssertNil(controller.pendingPairPermissions.deviceID)
+        _ = try admin.take("GET", "/admin/remote/status")
+
+        controller.retryRemoteAction()
+        _ = try admin.take("POST", "/admin/remote/pair", [:])
+    }
+
+    @MainActor
+    func testNotificationAddFailureStillMarksPresentedHUDAlertSeen() {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        let denied = NSError(domain: "UNErrorDomain", code: 1, userInfo: [NSLocalizedDescriptionKey: "Notifications not allowed"])
+
+        controller.handleNotificationAddResult(key: "hud-alert", presentedHUD: true, error: denied)
+        XCTAssertTrue(controller.seenRemoteAlertKeys.contains("hud-alert"))
+        XCTAssertFalse(controller.activeNotifiedKeys.contains("hud-alert"))
+
+        controller.handleNotificationAddResult(key: "system-only-fail", presentedHUD: false, error: denied)
+        XCTAssertFalse(controller.seenRemoteAlertKeys.contains("system-only-fail"))
+        XCTAssertFalse(controller.activeNotifiedKeys.contains("system-only-fail"))
+
+        controller.handleNotificationAddResult(key: "system-only-ok", presentedHUD: false, error: nil)
+        XCTAssertTrue(controller.seenRemoteAlertKeys.contains("system-only-ok"))
+        XCTAssertTrue(controller.activeNotifiedKeys.contains("system-only-ok"))
     }
 
     @MainActor

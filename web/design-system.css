@@ -1771,7 +1771,7 @@ html[data-design-system] input.ds-switch:checked {
   }
 }
 @media (hover: hover) and (pointer: fine) and (prefers-color-scheme: dark) {
-  html[data-design-system]:not([data-theme='light']) input.ds-switch:hover:enabled:not([aria-disabled='true']) {
+  html[data-design-system]:not([data-theme='light']) input.ds-switch:not(:checked):hover:enabled:not([aria-disabled='true']) {
     --ds-switch-track: color-mix(in srgb, var(--ds-ink) 24%, var(--ds-surface-sunken));
     --ds-switch-edge: var(--ds-hover-border);
   }
