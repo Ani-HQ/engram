@@ -3254,6 +3254,7 @@ struct MenuBarPopoverView: View {
     @State private var showMemoryReview: Bool = false
     @State private var showAllAgentUsage: Bool = false
     @State private var showAllLocalAgents: Bool = false
+    @State private var confirmDiscardFailedSync: Bool = false
     private let unscrolled: Bool
     private let appearanceOverride: ColorScheme?
     private let notificationStyleOverride: String?
@@ -5340,13 +5341,25 @@ struct MenuBarPopoverView: View {
             .help("Retry syncing failed events")
             .accessibilityLabel("Retry syncing failed events")
 
-            Button("Dismiss") {
-                controller.dismissFailedSync()
+            Button("Discard…") {
+                confirmDiscardFailedSync = true
             }
             .buttonStyle(EdithQuietButtonStyle(size: .compact))
             .disabled(controller.isBusy)
-            .help("Dismiss failed sync events")
-            .accessibilityLabel("Dismiss failed sync events")
+            .help("Discard failed sync events")
+            .accessibilityLabel("Discard failed sync events")
+            .confirmationDialog(
+                "Discard \(failedCount) failed \(failedCount == 1 ? "event" : "events")?",
+                isPresented: $confirmDiscardFailedSync,
+                titleVisibility: .visible
+            ) {
+                Button("Discard failed events", role: .destructive) {
+                    controller.dismissFailedSync()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("These unsynced events will be permanently removed from this Mac.")
+            }
         }
         .padding(.horizontal, EdithTokens.Space.sm)
         .padding(.vertical, 6)
@@ -5451,7 +5464,11 @@ struct MenuBarPopoverView: View {
         _ agents: [LocalAgentEntry],
         activeSessions: [ActiveSessionEntry]
     ) -> [LocalAgentEntry] {
-        let activeRuntimes = Set(activeSessions.map { $0.runtime.lowercased() })
+        let activeRuntimes = Set(
+            activeSessions
+                .filter { $0.lastEvent != "CloudMcpContact" }
+                .map { $0.runtime.lowercased() }
+        )
         func isActive(_ agent: LocalAgentEntry) -> Bool {
             let h = agent.harness.lowercased()
             if activeRuntimes.contains(h) { return true }

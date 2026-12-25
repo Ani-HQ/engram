@@ -387,10 +387,13 @@ struct AttentionDetailView: View {
     }
 
     private func loadDetail() async {
+        lookupState = .loading
         lookupError = nil
         await model.refresh()
         if (model.requests.first(where: { $0.id == id }) == nil || model.uncertain.contains(id)) && model.refreshError == nil {
             await fetchByID()
+        } else {
+            lookupState = .idle
         }
     }
 
@@ -549,7 +552,7 @@ struct NativeReview: View {
                                 title: "Copy",
                                 glyph: "copy",
                                 alignment: .leading,
-                                accessibilityLabel: "Copy agent report"
+                                accessibilityLabel: "Copy request details"
                             )
                             if let taskURL = request.webTaskURL(baseURL: model.gateway?.baseURL ?? GatewayClient.defaultBaseURL) {
                                 Link(destination: taskURL) {

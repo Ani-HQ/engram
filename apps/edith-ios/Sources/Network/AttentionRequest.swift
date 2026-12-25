@@ -145,13 +145,12 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
 
     func webTaskURL(baseURL: URL) -> URL? {
         guard let taskId = taskId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !taskId.isEmpty,
-              let encoded = taskId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+              taskId.range(of: "^task_[a-f0-9]{32}$", options: .regularExpression) != nil else {
             return nil
         }
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         components?.path = "/app"
-        components?.percentEncodedFragment = "jobs?job=\(encoded)"
+        components?.percentEncodedFragment = "jobs?job=\(taskId)"
         return components?.url
     }
 
@@ -219,13 +218,18 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     }
 
     func rowMetadataSegments(relativeTo now: Date = .now) -> [String] {
-        [productDisplayName, project, relativeAgeText(relativeTo: now)]
+        var segments: [String] = []
+        if provenance == .unverified {
+            segments.append("Unverified")
+        }
+        segments.append(contentsOf: [productDisplayName, project, relativeAgeText(relativeTo: now)]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
                     return nil
                 }
                 return trimmed
-            }
+            })
+        return segments
     }
 
     func detailMetadataSegments(relativeTo now: Date = .now) -> [String] {

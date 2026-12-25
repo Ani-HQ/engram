@@ -224,6 +224,9 @@ pub struct HubState {
 
 impl HubState {
     pub fn drain_wal(&self, limit: i64) -> (usize, usize) {
+        let Some(_drain_guard) = self.store.try_lock_wal_drain() else {
+            return (0, 0);
+        };
         if self.store.wal_cooldown_remaining_ms() > 0 {
             return (0, 0);
         }

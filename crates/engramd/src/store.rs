@@ -53,6 +53,7 @@ pub struct EncryptedLocalStore {
     key: [u8; 32],
     sent_since_prune: AtomicU64,
     wal_cooldown_until_ms: AtomicI64,
+    wal_drain_lock: Mutex<()>,
 }
 
 impl EncryptedLocalStore {
@@ -108,6 +109,7 @@ impl EncryptedLocalStore {
             key,
             sent_since_prune: AtomicU64::new(0),
             wal_cooldown_until_ms: AtomicI64::new(0),
+            wal_drain_lock: Mutex::new(()),
         })
     }
 
@@ -303,6 +305,10 @@ impl EncryptedLocalStore {
     pub fn prune_sent_wal(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "store lock poisoned".to_string())?;
         prune_sent_wal_conn(&conn)
+    }
+
+    pub fn try_lock_wal_drain(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.wal_drain_lock.try_lock().ok()
     }
 
     pub fn wal_cooldown_remaining_ms(&self) -> i64 {
@@ -556,11 +562,13 @@ fn prune_sent_wal_conn(conn: &Connection) -> Result<usize, String> {
 /// service unavailability (503) where backoff must be at least 30s.
 pub fn is_wal_rate_limit_or_overload_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("429")
+    lower.contains("status code 429")
+        || lower.contains("http 429")
         || lower.contains("too many requests")
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
-        || lower.contains("503")
+        || lower.contains("status code 503")
+        || lower.contains("http 503")
         || lower.contains("service unavailable")
 }
 
@@ -580,15 +588,11 @@ pub fn is_permanent_wal_error(msg: &str) -> bool {
     if lower.contains("cloud_unreachable")
         || lower.contains("timed out")
         || lower.contains("timeout")
-        || lower.contains("429")
-        || lower.contains("rate_limit")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests")
+        || is_wal_rate_limit_or_overload_error(&lower)
         || lower.contains("temporarily")
         || lower.contains("unavailable")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
+        || lower.contains("status code 502")
+        || lower.contains("status code 504")
     {
         return false;
     }

@@ -42,8 +42,14 @@ struct RemoteDevice: Decodable, Equatable, Identifiable {
         if caps.contains(.ptyWrite) || caps.contains(.spawn) {
             return "Live control"
         }
-        if caps.contains(.decide) || caps.contains(.steer) {
+        if caps.contains(.decide) && caps.contains(.steer) {
+            return "Approve & steer"
+        }
+        if caps.contains(.decide) {
             return "View & approve"
+        }
+        if caps.contains(.steer) {
+            return "View & steer"
         }
         return "View only"
     }
