@@ -197,7 +197,7 @@ fn sanitize_surface_doc(mut doc: SurfaceDoc) -> SurfaceDoc {
         }
     }
     for action in &mut doc.actions {
-        action.label = sanitize_line(&action.label, MAX_SURFACE_LABEL_BYTES);
+        action.label = sanitize_line(&action.label, edith_proto::surface::MAX_SURFACE_ACTION_LABEL_BYTES);
     }
     doc
 }
@@ -740,6 +740,7 @@ pub fn handle_http_request(
                         "sessionId": snap.session_id,
                         "ide": snap.ide,
                         "heartbeatTtlMs": HEARTBEAT_TTL_MS,
+                        "ttlMs": HEARTBEAT_TTL_MS,
                         "lastHeartbeatMs": snap.last_heartbeat_ms,
                     }),
                 )

@@ -234,7 +234,7 @@ describe("EdithIdeBridgeClient lifecycle", () => {
       title: "Build IDE Bridge SDK",
       capabilities: ["transcript", "surface", "steer"],
     });
-    expect(reg).toEqual({ ok: true, sessionId: "sess-1", ttlMs: 30_000 });
+    expect(reg).toEqual({ ok: true, sessionId: "sess-1", ttlMs: 30_000, heartbeatTtlMs: 30_000 });
 
     const hb = await client.heartbeat("sess-1");
     expect(hb).toEqual({ ok: true, lastHeartbeatMs: 1_735_000_000_000 });
@@ -302,7 +302,7 @@ describe("EdithIdeBridgeClient lifecycle", () => {
         cwd: "/tmp/repo",
         title: "Encoded ID test",
       }),
-    ).toEqual({ ok: true, sessionId: specialId, ttlMs: 30_000 });
+    ).toEqual({ ok: true, sessionId: specialId, ttlMs: 30_000, heartbeatTtlMs: 30_000 });
 
     await client.heartbeat(specialId);
     await client.pushEvents(specialId, { status: "idle" });
@@ -651,7 +651,7 @@ describe("extension scaffold", () => {
       { commandId: "ext-1", kind: "Steer", payload: { note: "ping" } },
     ]);
 
-    await adapter.pushStatus("busy");
+    await adapter.pushStatus("running");
     await deactivate();
 
     expect(adapter.isConnected).toBe(false);
@@ -661,7 +661,7 @@ describe("extension scaffold", () => {
         (r) =>
           r.method === "POST" &&
           r.url === "/ide/sessions/ext-session-1/events" &&
-          (r.body as { status?: string })?.status === "busy",
+          (r.body as { status?: string })?.status === "running",
       ),
     ).toBe(true);
     expect(

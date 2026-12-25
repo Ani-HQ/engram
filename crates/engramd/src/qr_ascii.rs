@@ -3,8 +3,8 @@
 
 use std::fmt;
 
-/// Quiet zone width (in modules) on every side of the QR matrix.
-pub const QUIET_ZONE: usize = 2;
+/// Quiet zone width (in modules) on every side of the QR matrix (ISO 4-module spec).
+pub const QUIET_ZONE: usize = 4;
 /// Maximum supported QR version.
 pub const MAX_VERSION: u8 = 10;
 

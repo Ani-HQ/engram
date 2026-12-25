@@ -13,6 +13,7 @@ COPY crates/engram-core crates/engram-core
 COPY crates/engram-core-ffi crates/engram-core-ffi
 COPY crates/engram-hook crates/engram-hook
 COPY crates/engramd crates/engramd
+COPY shim/skills/engram-portable/SKILL.md shim/skills/engram-portable/SKILL.md
 
 RUN cargo build --release --locked -p engramd
 

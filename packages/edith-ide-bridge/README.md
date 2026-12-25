@@ -8,7 +8,7 @@ Uses Node built-ins only (`node:http`, `node:https`, `node:fs`, `node:os`, `node
 
 - **Default transport:** Unix domain socket `~/.local/share/engram/engramd.sock`.
 - **Optional HTTP transport:** Loopback URL (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`). Non-loopback URLs are rejected with `BridgeValidationError` unless `allowNonLoopback: true` is passed explicitly.
-- **Auth header:** `X-Engram-Local-Token: <token>`, read from `~/.local/share/engram/hub-token` by default (or overridden with `token` / `tokenPath`).
+- **Auth header:** `X-Engram-Local-Token: <token>`, read from `~/.local/share/engram/hub.token` by default (or overridden with `token` / `tokenPath`).
 
 ## Quick Start
 

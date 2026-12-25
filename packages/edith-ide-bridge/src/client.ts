@@ -8,7 +8,7 @@ export const SUPPORTED_IDES = ["antigravity", "cursor", "vscode", "windsurf"] as
 export type IdeKind = (typeof SUPPORTED_IDES)[number];
 
 export const DEFAULT_SOCKET_PATH = path.join(os.homedir(), ".local", "share", "engram", "engramd.sock");
-export const DEFAULT_TOKEN_PATH = path.join(os.homedir(), ".local", "share", "engram", "hub-token");
+export const DEFAULT_TOKEN_PATH = path.join(os.homedir(), ".local", "share", "engram", "hub.token");
 export const DEFAULT_HEARTBEAT_TTL_MS = 30_000;
 export const DEFAULT_COMMAND_INTERVAL_MS = 1_500;
 export const DEFAULT_TIMEOUT_MS = 10_000;
@@ -115,6 +115,7 @@ export interface RegisterSessionResponse {
   ok: boolean;
   sessionId: string;
   ttlMs: number;
+  heartbeatTtlMs?: number;
 }
 
 export interface HeartbeatResponse {
@@ -132,7 +133,14 @@ export interface PushEventsResponse {
   ok: boolean;
 }
 
-export type BridgeCommandKind = "Steer" | "Interrupt" | "SurfaceInteraction" | (string & {});
+export type BridgeCommandKind =
+  | "Steer"
+  | "Interrupt"
+  | "SurfaceInteraction"
+  | "steer"
+  | "interrupt"
+  | "surfaceInteraction"
+  | (string & {});
 
 export interface BridgeCommand {
   commandId: string;
@@ -645,7 +653,8 @@ export class EdithIdeBridgeClient {
       options,
     );
     this.lastSessionId = resp.sessionId || sessionId;
-    return resp;
+    const ttlMs = resp.ttlMs ?? resp.heartbeatTtlMs ?? DEFAULT_HEARTBEAT_TTL_MS;
+    return { ...resp, ttlMs, heartbeatTtlMs: resp.heartbeatTtlMs ?? ttlMs };
   }
 
   /**
@@ -677,7 +686,28 @@ export class EdithIdeBridgeClient {
    */
   async pollCommands(sessionId: string, options?: RequestOptions): Promise<PollCommandsResponse> {
     const seg = this.sessionSegment(sessionId);
-    return this.request<PollCommandsResponse>("GET", `/ide/sessions/${seg}/commands`, undefined, options);
+    const resp = await this.request<{ ok: boolean; commands?: Array<Record<string, unknown>> }>(
+      "GET",
+      `/ide/sessions/${seg}/commands`,
+      undefined,
+      options,
+    );
+    const commands: BridgeCommand[] = (resp.commands ?? []).map((raw) => {
+      if (raw && typeof raw.payload === "object" && raw.payload !== null && typeof raw.commandId === "string") {
+        return {
+          commandId: raw.commandId,
+          kind: String(raw.kind ?? "unknown") as BridgeCommandKind,
+          payload: raw.payload as Record<string, unknown>,
+        };
+      }
+      const { commandId, command_id, kind, ...rest } = raw ?? {};
+      return {
+        commandId: String(commandId ?? command_id ?? ""),
+        kind: String(kind ?? "unknown") as BridgeCommandKind,
+        payload: rest,
+      };
+    });
+    return { ok: Boolean(resp.ok), commands };
   }
 
   /**

@@ -2844,7 +2844,10 @@ mod hub_mux {
                 text: None,
                 holder_proto: 0,
             });
-            view.tier = ControlTier::NativeRpc;
+            // Preserve freshness-derived ObservedHook tier on stale/unregistered IDE sessions.
+            if !crate::ide_bridge::is_allowed_ide(&runtime) {
+                view.tier = ControlTier::NativeRpc;
+            }
             view.status = status;
             pending.push((key, id, t));
         }
@@ -3199,6 +3202,22 @@ mod hub_mux {
         /// For `RichMobile + VIEW` devices without `SPAWN`, emits a stripped
         /// catalog carrying only `caps` (empty `agents`/`repos`) so live cap
         /// revocations propagate even when zero sessions are active.
+        fn strip_uptime_sec(record: &str) -> String {
+            let Some(pos) = record.find("\"uptimeSec\":") else {
+                return record.to_owned();
+            };
+            let after = &record[pos + "\"uptimeSec\":".len()..];
+            let digits = after
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let mut out = String::with_capacity(record.len());
+            out.push_str(&record[..pos + "\"uptimeSec\":".len()]);
+            out.push('0');
+            out.push_str(&after[digits..]);
+            out
+        }
+
         fn emit_catalog(
             &mut self,
             output: &mut Output<'_>,
@@ -3252,7 +3271,8 @@ mod hub_mux {
                 repos,
                 proto::MAX_RICH_FRAME_BYTES - 512,
             );
-            let hash: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+            let stable_for_hash = Self::strip_uptime_sec(&record);
+            let hash: [u8; 32] = Sha256::digest(stable_for_hash.as_bytes()).into();
             if force || self.catalog_hash != Some(hash) {
                 output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
                 self.catalog_hash = Some(hash);
@@ -4070,38 +4090,42 @@ mod hub_mux {
                 if can_steer
                     && let Some((runtime, repo, sid)) = provider_target
                 {
-                    if crate::ide_bridge::is_allowed_ide(&runtime)
-                        && let Ok(mut bridge) = crate::ide_bridge::global_ide_bridge().lock()
-                    {
-                        let _ = bridge.queue_surface_interaction(&sid, &inter, now_ms());
+                    if crate::ide_bridge::is_allowed_ide(&runtime) {
+                        // Mutually exclusive routing for IDE-bridged sessions: queue ONLY
+                        // in IdeBridgeStore (never double-enqueue into generic pending_steers).
+                        let _queued = crate::ide_bridge::global_ide_bridge()
+                            .lock()
+                            .map_err(|_| "ide bridge unavailable")?
+                            .queue_surface_interaction(&sid, &inter, now_ms())?;
+                    } else {
+                        let mut steer_note = format!(
+                            "surface:{} action:{}",
+                            inter.surface_id, inter.action_id
+                        );
+                        if !inter.selected_ids.is_empty() {
+                            steer_note.push_str(" selected:");
+                            steer_note.push_str(&inter.selected_ids.join(","));
+                        }
+                        if let Some(extra) = inter
+                            .note
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            steer_note.push_str(" note:");
+                            steer_note.push_str(extra);
+                        }
+                        let _ = remote_control::enqueue_steer_note_with_taint(
+                            &self.hub,
+                            Some(&runtime),
+                            Some(&sid),
+                            Some(&repo),
+                            None,
+                            &steer_note,
+                            false,
+                            false,
+                        );
                     }
-                    let mut steer_note = format!(
-                        "surface:{} action:{}",
-                        inter.surface_id, inter.action_id
-                    );
-                    if !inter.selected_ids.is_empty() {
-                        steer_note.push_str(" selected:");
-                        steer_note.push_str(&inter.selected_ids.join(","));
-                    }
-                    if let Some(extra) = inter
-                        .note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        steer_note.push_str(" note:");
-                        steer_note.push_str(extra);
-                    }
-                    let _ = remote_control::enqueue_steer_note_with_taint(
-                        &self.hub,
-                        Some(&runtime),
-                        Some(&sid),
-                        Some(&repo),
-                        None,
-                        &steer_note,
-                        false,
-                        false,
-                    );
                 }
                 return Ok(frames);
             }

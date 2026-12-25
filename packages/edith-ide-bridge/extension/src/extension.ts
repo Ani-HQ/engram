@@ -278,7 +278,7 @@ export async function activate(
     api.commands.registerCommand("edithBridge.connect", () => adapter.connect()),
     api.commands.registerCommand("edithBridge.disconnect", () => adapter.disconnect()),
     api.commands.registerCommand("edithBridge.pushStatus", (status?: unknown) =>
-      adapter.pushStatus(typeof status === "string" && status.trim() ? status : "active"),
+      adapter.pushStatus(typeof status === "string" && status.trim() ? status : "running"),
     ),
   );
 
