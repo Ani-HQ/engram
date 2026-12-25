@@ -1250,6 +1250,7 @@ struct EdithNotice<Action: View>: View {
                             .font(.system(size: 9.5, weight: .semibold))
                     }
                     .buttonStyle(EdithIconButtonStyle(size: 22, radius: EdithTokens.Radius.chip, quiet: true))
+                    .help("Dismiss notice")
                     .accessibilityLabel("Dismiss notice")
                 }
             }
