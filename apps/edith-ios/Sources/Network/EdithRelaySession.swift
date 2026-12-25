@@ -247,11 +247,11 @@ final class EdithRelaySession: ObservableObject {
     enum Route: Equatable { case host, session, ignore }
 
     /// Decides where an authenticated envelope goes. `edith-host` is consumed
-    /// before session creation; only Event and Terminal bodies reach sessions.
+    /// before session creation; only Event, Terminal and Transcript bodies reach sessions.
     nonisolated static func route(_ envelope: SessionEnvelope) -> Route {
         if envelope.id == HostEvents.sessionID { return .host }
         let body = envelope.body as? WireObject
-        return body?["Event"] != nil || body?["Terminal"] != nil ? .session : .ignore
+        return body?["Event"] != nil || body?["Terminal"] != nil || body?["Transcript"] != nil ? .session : .ignore
     }
 
     private func handleHost(_ envelope: SessionEnvelope) {

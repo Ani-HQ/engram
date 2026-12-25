@@ -9,6 +9,9 @@ typealias WireObject = [String: Any]
 
 // Rust emits JSON numbers through 2^53 - 1 and decimal strings beyond it.
 private func integer<T: FixedWidthInteger>(_ value: Any?) throws -> T {
+    if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        throw RelayFailure.malformed
+    }
     if let text = (value as? String) ?? (value as? NSNumber)?.stringValue,
        let number = T(text) { return number }
     throw RelayFailure.malformed
@@ -159,7 +162,73 @@ struct SessionGate: Identifiable, Equatable {
     }
 }
 
+enum TranscriptRole: String, Equatable, Sendable {
+    case user = "User"
+    case assistant = "Assistant"
+    case toolUse = "ToolUse"
+    case toolResult = "ToolResult"
+    case thinking = "Thinking"
+    case diff = "Diff"
+    case system = "System"
+}
+
+struct TranscriptItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let role: TranscriptRole
+    let title: String?
+    let body: String
+    let isError: Bool
+    let timestampMS: Int64
+
+    init(
+        id: String,
+        role: TranscriptRole,
+        title: String? = nil,
+        body: String,
+        isError: Bool = false,
+        timestampMS: Int64
+    ) {
+        self.id = id
+        self.role = role
+        self.title = title
+        self.body = body
+        self.isError = isError
+        self.timestampMS = timestampMS
+    }
+
+    static func decode(_ object: WireObject) -> Self? {
+        guard let rawID = object["id"] as? String, !rawID.isEmpty,
+              let rawRole = object["role"] as? String,
+              let role = TranscriptRole(rawValue: rawRole),
+              let body = object["body"] as? String,
+              let timestampMS: Int64 = try? integer(object["timestamp_ms"]),
+              let isError = strictBool(object["is_error"]) else {
+            return nil
+        }
+        let title: String?
+        if let rawTitle = object["title"] as? String {
+            let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            title = trimmed.isEmpty ? nil : trimmed
+        } else if object["title"] == nil || object["title"] is NSNull {
+            title = nil
+        } else {
+            return nil
+        }
+        return Self(id: rawID, role: role, title: title, body: body, isError: isError, timestampMS: timestampMS)
+    }
+
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
+    }
+}
+
 struct LiveSession: Identifiable {
+    static let maxTranscriptItems = 200
+
     struct Entry: Identifiable {
         /// `terminal` is raw PTY output: sanitized plain text, never Markdown.
         enum Kind { case text, diff, resolution, terminal }
@@ -177,6 +246,8 @@ struct LiveSession: Identifiable {
     var readOnly = false
     var lastSequence: UInt64?
     var output: [Entry] = []
+    var transcript: [TranscriptItem] = []
+    var transcriptCursor: UInt64 = 0
     var screen = TerminalScreen()
     var gates: [SessionGate] = []
     var taint = ""
@@ -278,6 +349,10 @@ struct LiveSession: Identifiable {
             }
             return nil
         }
+        if let transcriptExt = body["Transcript"] {
+            applyTranscript(transcriptExt)
+            return nil
+        }
         guard let event = body["Event"] as? WireObject else { return nil }
         if let update = event["Status"] as? WireObject {
             tier = update["tier"] as? String
@@ -359,5 +434,47 @@ struct LiveSession: Identifiable {
             taint = flags
         }
         return nil
+    }
+
+    private mutating func applyTranscript(_ payload: Any) {
+        guard let ext = payload as? WireObject,
+              let batch = ext["Batch"] as? WireObject,
+              let cursor: UInt64 = try? integer(batch["cursor"]),
+              let rawEntries = batch["entries"] as? [Any] else {
+            return
+        }
+        var decoded: [TranscriptItem] = []
+        decoded.reserveCapacity(rawEntries.count)
+        for raw in rawEntries {
+            guard let object = raw as? WireObject,
+                  let item = TranscriptItem.decode(object) else {
+                continue
+            }
+            decoded.append(item)
+        }
+        if !rawEntries.isEmpty && decoded.isEmpty {
+            return
+        }
+        for item in decoded {
+            if let existingIndex = transcript.firstIndex(where: { $0.id == item.id }) {
+                transcript[existingIndex] = item
+            } else {
+                transcript.append(item)
+            }
+        }
+        transcript = transcript.enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.timestampMS != rhs.element.timestampMS {
+                    return lhs.element.timestampMS < rhs.element.timestampMS
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        if transcript.count > Self.maxTranscriptItems {
+            transcript.removeFirst(transcript.count - Self.maxTranscriptItems)
+        }
+        if cursor > transcriptCursor {
+            transcriptCursor = cursor
+        }
     }
 }
