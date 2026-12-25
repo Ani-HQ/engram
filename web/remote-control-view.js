@@ -574,14 +574,36 @@ export function renderSurfacesStream(session, {
 
   for (const doc of surfaces) {
     const key = `${session?.id || ''}:${doc.surface_id}`;
-    const existingSel = surfaceSelections?.get(key) || initialSurfaceSelections(doc);
-    if (surfaceSelections && !surfaceSelections.has(key)) surfaceSelections.set(key, existingSel);
+    const docRev = String(doc.rev ?? '0');
+    const cached = surfaceSelections?.get(key);
+    // Reconcile cached selections against the current surface revision so
+    // replaced or removed options are never submitted under a newer rev.
+    const validIds = new Set();
+    for (const block of doc?.blocks || []) {
+      for (const opt of block?.Choices?.options || []) validIds.add(opt.id);
+      for (const item of block?.Checklist?.items || []) validIds.add(item.id);
+    }
+    let existingSel;
+    if (cached instanceof Map && cached.__surfaceRev === docRev) {
+      existingSel = cached;
+    } else {
+      existingSel = initialSurfaceSelections(doc);
+      if (cached instanceof Map) {
+        for (const [groupId, idSet] of cached.entries()) {
+          const kept = new Set([...idSet].filter(id => validIds.has(id)));
+          if (kept.size > 0 && existingSel.has(groupId)) existingSel.set(groupId, kept);
+        }
+      }
+      existingSel.__surfaceRev = docRev;
+      surfaceSelections?.set(key, existingSel);
+    }
     const note = surfaceNotes?.get(key) || '';
     const feedback = doc.lastInteraction?.feedback || surfaceFeedback?.get(key) || '';
     const feedbackTone = doc.lastInteraction ? 'accent' : 'neutral';
 
     wrap.append(
       surfaceCard(doc, {
+        draftScope: session?.id || '',
         selectedByGroup: existingSel,
         note,
         disabled: !canInteract,
@@ -589,6 +611,7 @@ export function renderSurfacesStream(session, {
         feedbackTone,
         onSelect: (groupId, ids) => {
           const map = surfaceSelections?.get(key) || new Map(existingSel);
+          map.__surfaceRev = docRev;
           map.set(groupId, new Set(ids));
           surfaceSelections?.set(key, map);
           onSelect?.(doc.surface_id, groupId, ids);

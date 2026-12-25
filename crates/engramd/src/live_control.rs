@@ -3421,9 +3421,21 @@ mod hub_mux {
                 self.sent_surfaces.clear();
             }
             let mut active_keys: HashSet<(String, String)> = HashSet::new();
+            // Count raw provider sids across active sessions so a bare `sid` lookup
+            // is only allowed when strictly unique (never leaking across repos).
+            let mut sid_counts: HashMap<String, usize> = HashMap::new();
+            for session in self.sessions.values() {
+                if let Source::Mac { sid: Some(sid), .. } = &session.view.source {
+                    *sid_counts.entry(sid.clone()).or_insert(0) += 1;
+                }
+            }
             for (wire_id, session) in &self.sessions {
                 let provider_sid = match &session.view.source {
-                    Source::Mac { sid: Some(sid), .. } => Some(sid.as_str()),
+                    Source::Mac { sid: Some(sid), .. }
+                        if sid_counts.get(sid).copied().unwrap_or(0) == 1 =>
+                    {
+                        Some(sid.as_str())
+                    }
                     _ => None,
                 };
                 let docs = crate::surface::global_surface_store()
@@ -3433,20 +3445,9 @@ mod hub_mux {
                 for doc in docs {
                     let key = (wire_id.clone(), doc.surface_id.clone());
                     active_keys.insert(key.clone());
-                    if self.sent_surfaces.get(&key) != Some(&doc.rev) {
-                        let rev = doc.rev;
-                        if output
-                            .body(
-                                &session.engine,
-                                MessageBody::Surface(proto::SurfaceExt::Update(doc)),
-                            )
-                            .is_ok()
-                        {
-                            self.sent_surfaces.insert(key, rev);
-                        }
-                    }
                 }
             }
+            // Emit dismissals BEFORE updates so a 16-surface cap never evicts a live card.
             let removed: Vec<(String, String)> = self
                 .sent_surfaces
                 .keys()
@@ -3461,6 +3462,35 @@ mod hub_mux {
                         &session.engine,
                         MessageBody::Surface(proto::SurfaceExt::Dismiss { surface_id }),
                     );
+                }
+            }
+            for (wire_id, session) in &self.sessions {
+                let provider_sid = match &session.view.source {
+                    Source::Mac { sid: Some(sid), .. }
+                        if sid_counts.get(sid).copied().unwrap_or(0) == 1 =>
+                    {
+                        Some(sid.as_str())
+                    }
+                    _ => None,
+                };
+                let docs = crate::surface::global_surface_store()
+                    .lock()
+                    .map(|s| s.snapshot_merged(wire_id, provider_sid).docs)
+                    .unwrap_or_default();
+                for doc in docs {
+                    let key = (wire_id.clone(), doc.surface_id.clone());
+                    if self.sent_surfaces.get(&key) != Some(&doc.rev) {
+                        let rev = doc.rev;
+                        if output
+                            .body(
+                                &session.engine,
+                                MessageBody::Surface(proto::SurfaceExt::Update(doc)),
+                            )
+                            .is_ok()
+                        {
+                            self.sent_surfaces.insert(key, rev);
+                        }
+                    }
                 }
             }
         }
@@ -3856,6 +3886,22 @@ mod hub_mux {
                 {
                     return Err("surface interaction not permitted".into());
                 }
+                let target_sid = self.sessions.get(&env.session_id).and_then(|s| match &s.view.source {
+                    Source::Mac { sid: Some(sid), .. } => Some(sid.clone()),
+                    _ => None,
+                });
+                let provider_sid_unique = target_sid.filter(|sid| {
+                    self.sessions
+                        .values()
+                        .filter(|other| {
+                            matches!(
+                                &other.view.source,
+                                Source::Mac { sid: Some(osid), .. } if osid == sid
+                            )
+                        })
+                        .count()
+                        == 1
+                });
                 let session = self
                     .sessions
                     .get_mut(&env.session_id)
@@ -3872,27 +3918,37 @@ mod hub_mux {
                 }
                 let provider_target = match &session.view.source {
                     Source::Mac {
+                        key: Some(mac_key),
                         runtime,
                         repo,
                         sid: Some(sid),
-                        ..
-                    } => Some((runtime.clone(), repo.clone(), sid.clone())),
+                    } => {
+                        let active_now = self
+                            .hub
+                            .active_sessions
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| {
+                                g.get(mac_key).is_some_and(|info| active(info, now_ms()))
+                            });
+                        active_now.then(|| (runtime.clone(), repo.clone(), sid.clone()))
+                    }
                     _ => None,
                 };
-                let store_key = provider_target
-                    .as_ref()
-                    .and_then(|(_, _, sid)| {
+                let store_key = provider_sid_unique
+                    .as_deref()
+                    .and_then(|sid| {
                         crate::surface::global_surface_store()
                             .lock()
                             .ok()
                             .filter(|s| s.has_surface(sid, &inter.surface_id))
-                            .map(|_| sid.clone())
+                            .map(|_| sid.to_string())
                     })
                     .unwrap_or_else(|| env.session_id.clone());
                 let recorded = crate::surface::global_surface_store()
                     .lock()
                     .map_err(|_| "surface store unavailable")?
-                    .record_interaction(&store_key, inter.clone())?;
+                    .record_device_interaction(&store_key, device.device_id, inter.clone())?;
                 if !recorded {
                     return Ok(Vec::new());
                 }
@@ -6300,10 +6356,22 @@ mod tests {
             title: "Plan Ready".into(),
             subtitle: None,
             kind: proto::SurfaceKind::Decision,
-            blocks: vec![proto::SurfaceBlock::Notice {
-                tone: proto::SurfaceTone::Accent,
-                text: "Choose strategy".into(),
-            }],
+            blocks: vec![
+                proto::SurfaceBlock::Notice {
+                    tone: proto::SurfaceTone::Accent,
+                    text: "Choose strategy".into(),
+                },
+                proto::SurfaceBlock::Choices {
+                    group_id: "strategy".into(),
+                    prompt: "Strategy".into(),
+                    multi: false,
+                    options: vec![proto::SurfaceChoice {
+                        id: "opt-1".into(),
+                        label: "Option 1".into(),
+                        description: None,
+                    }],
+                },
+            ],
             actions: vec![proto::SurfaceAction {
                 id: "pick".into(),
                 label: "Pick".into(),

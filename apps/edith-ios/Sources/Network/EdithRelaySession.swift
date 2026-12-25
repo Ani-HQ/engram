@@ -322,8 +322,9 @@ final class EdithRelaySession: ObservableObject {
                         resume.removeAll()
                         for var session in self.sessions where session.status != "Exited" {
                             // Keep output and the terminal base, never stale
-                            // approval controls or unfinished snapshot parts.
+                            // approval controls, surfaces, or unfinished snapshot parts.
                             session.gates = []
+                            session.surfaces = []
                             session.screen.discardPartialSnapshots()
                             session.awaitingSnapshot = false
                             resume[session.id] = session

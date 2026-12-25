@@ -2368,6 +2368,7 @@ function renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSel
  */
 export function surfaceCard(doc = {}, {
   selectedByGroup = null,
+  draftScope = '',
   note = '',
   disabled = false,
   feedback = '',
@@ -2447,7 +2448,7 @@ export function surfaceCard(doc = {}, {
         noteInput.setAttribute('class', 'ds-surface-note');
         noteInput.setAttribute('placeholder', 'Optional note for this response…');
         noteInput.setAttribute('aria-label', `Note for ${String(doc.title || 'surface')}`);
-        noteInput.setAttribute('data-draft-key', `surface-note:${surfaceId}`);
+        noteInput.setAttribute('data-draft-key', `surface-note:${draftScope ? `${draftScope}:` : ''}${surfaceId}`);
         noteInput.value = String(note || '');
         noteInput.disabled = Boolean(disabled);
         noteInput.addEventListener('input', () => onNoteChange(noteInput.value));

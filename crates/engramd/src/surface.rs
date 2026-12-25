@@ -439,8 +439,8 @@ struct SessionSurfaces {
     history: VecDeque<TranscriptEntry>,
     history_ids: HashSet<String>,
     interactions: VecDeque<SurfaceInteraction>,
-    seen_commands: HashSet<[u8; 16]>,
-    seen_command_order: VecDeque<[u8; 16]>,
+    seen_commands: HashSet<([u8; 16], [u8; 16])>,
+    seen_command_order: VecDeque<([u8; 16], [u8; 16])>,
 }
 
 impl SessionSurfaces {
@@ -590,6 +590,22 @@ impl SurfaceStore {
             doc.timestamp_ms = now_ms();
         }
         SurfaceExt::Update(doc.clone()).validate()?;
+        // Preflight exact encoded envelope size against MAX_RICH_FRAME_BYTES so
+        // undeliverable documents (e.g. 12x 4 KiB Code blocks) are rejected at POST.
+        let probe = edith_proto::Envelope {
+            session_id: if session_id.len() <= 96 && session_id.is_ascii() && !session_id.is_empty() {
+                session_id.to_string()
+            } else {
+                "surface-probe".to_string()
+            },
+            session_epoch: u64::MAX,
+            seq: u64::MAX,
+            timestamp_ms: doc.timestamp_ms,
+            body: edith_proto::MessageBody::Surface(SurfaceExt::Update(doc.clone())),
+        };
+        if edith_proto::encode_envelope(&probe, edith_proto::DisplayProfile::RichMobile).is_err() {
+            return Err(WireError::FrameTooLarge);
+        }
         let hash = content_hash(&doc);
         session.explicit.insert(
             doc.surface_id.clone(),
@@ -719,6 +735,7 @@ impl SurfaceStore {
         }
         let mut docs: Vec<SurfaceDoc> = by_id.into_values().collect();
         docs.sort_by(|a, b| a.surface_id.cmp(&b.surface_id));
+        docs.truncate(MAX_SURFACES_PER_SESSION);
         SurfaceSnapshot { docs }
     }
 
@@ -730,11 +747,13 @@ impl SurfaceStore {
         })
     }
 
-    /// Queue a validated `SurfaceInteraction` for `session_id`.
-    /// Returns `Ok(false)` when `command_id` was already seen (idempotent drop).
-    pub fn record_interaction(
+    /// Queue a validated `SurfaceInteraction` for `session_id` scoped by `device_id`.
+    /// Validates the active surface document, exact revision, action ID, and selected IDs
+    /// atomically before enqueuing. Returns `Ok(false)` on duplicate `(device_id, command_id)`.
+    pub fn record_device_interaction(
         &mut self,
         session_id: &str,
+        device_id: [u8; 16],
         inter: SurfaceInteraction,
     ) -> Result<bool, WireError> {
         if !is_valid_session_id(session_id) {
@@ -743,10 +762,50 @@ impl SurfaceStore {
         SurfaceExt::Interact(inter.clone()).validate()?;
 
         let session = self.ensure_session_mut(session_id);
-        if !session.seen_commands.insert(inter.command_id) {
+        let active_doc = session
+            .explicit
+            .get(&inter.surface_id)
+            .or_else(|| session.auto.get(&inter.surface_id))
+            .filter(|_| !session.dismissed.contains(&inter.surface_id))
+            .map(|s| &s.doc)
+            .ok_or(WireError::InvalidSurface)?;
+        if active_doc.rev != inter.rev {
+            return Err(WireError::InvalidSurface);
+        }
+        if !active_doc.actions.iter().any(|a| a.id == inter.action_id) {
+            return Err(WireError::InvalidSurface);
+        }
+        if !inter.selected_ids.is_empty() {
+            let mut valid_ids = HashSet::new();
+            for block in &active_doc.blocks {
+                match block {
+                    SurfaceBlock::Choices { options, .. } => {
+                        for opt in options {
+                            valid_ids.insert(opt.id.as_str());
+                        }
+                    }
+                    SurfaceBlock::Checklist { items, .. } => {
+                        for item in items {
+                            valid_ids.insert(item.id.as_str());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if inter
+                .selected_ids
+                .iter()
+                .any(|id| !valid_ids.contains(id.as_str()))
+            {
+                return Err(WireError::InvalidSurface);
+            }
+        }
+
+        let dedup_key = (device_id, inter.command_id);
+        if !session.seen_commands.insert(dedup_key) {
             return Ok(false);
         }
-        session.seen_command_order.push_back(inter.command_id);
+        session.seen_command_order.push_back(dedup_key);
         while session.seen_command_order.len() > MAX_COMMAND_IDS_PER_SESSION {
             if let Some(old_id) = session.seen_command_order.pop_front() {
                 session.seen_commands.remove(&old_id);
@@ -758,6 +817,16 @@ impl SurfaceStore {
         }
         session.interactions.push_back(inter);
         Ok(true)
+    }
+
+    /// Back-compat helper keyed under the local device ID (`[0; 16]`).
+    #[allow(dead_code)]
+    pub fn record_interaction(
+        &mut self,
+        session_id: &str,
+        inter: SurfaceInteraction,
+    ) -> Result<bool, WireError> {
+        self.record_device_interaction(session_id, [0u8; 16], inter)
     }
 
     /// Drain and return all queued interactions for `session_id` in FIFO order.
@@ -1098,6 +1167,19 @@ mod tests {
     #[test]
     fn interaction_idempotency_and_bounds() {
         let mut store = SurfaceStore::new();
+        let mut doc = make_doc("card-1", 1, "Choice card");
+        doc.blocks.push(SurfaceBlock::Choices {
+            group_id: "g1".to_string(),
+            prompt: "Pick".to_string(),
+            multi: false,
+            options: vec![edith_proto::SurfaceChoice {
+                id: "opt-a".to_string(),
+                label: "Option A".to_string(),
+                description: None,
+            }],
+        });
+        store.publish_surface("s1", doc).unwrap();
+
         let inter = SurfaceInteraction {
             command_id: [7; 16],
             surface_id: "card-1".to_string(),
@@ -1106,11 +1188,32 @@ mod tests {
             selected_ids: vec!["opt-a".to_string()],
             note: Some("note".to_string()),
         };
-        assert!(store.record_interaction("s1", inter.clone()).unwrap());
-        assert!(!store.record_interaction("s1", inter).unwrap());
+        assert!(store.record_device_interaction("s1", [1; 16], inter.clone()).unwrap());
+        assert!(!store.record_device_interaction("s1", [1; 16], inter.clone()).unwrap());
+        // Distinct device with same command_id is accepted independently.
+        assert!(store.record_device_interaction("s1", [2; 16], inter.clone()).unwrap());
+        // Stale rev / unknown action / invalid selection rejected.
+        let mut bad_rev = inter.clone();
+        bad_rev.command_id = [8; 16];
+        bad_rev.rev = 99;
+        assert!(store.record_device_interaction("s1", [1; 16], bad_rev).is_err());
+        let mut bad_sel = inter.clone();
+        bad_sel.command_id = [9; 16];
+        bad_sel.selected_ids = vec!["nonexistent".to_string()];
+        assert!(store.record_device_interaction("s1", [1; 16], bad_sel).is_err());
         let drained = store.drain_interactions("s1");
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.len(), 2);
         assert!(store.drain_interactions("s1").is_empty());
+
+        // Oversized document exceeding MAX_RICH_FRAME_BYTES rejected at publish.
+        let mut huge = make_doc("huge", 1, "Too big");
+        huge.blocks = (0..14)
+            .map(|_| SurfaceBlock::Code {
+                language: Some("txt".to_string()),
+                text: "a".repeat(4000),
+            })
+            .collect();
+        assert_eq!(store.publish_surface("s1", huge), Err(WireError::FrameTooLarge));
 
         // Cap at MAX_INTERACTIONS_PER_SESSION
         for i in 0..(MAX_INTERACTIONS_PER_SESSION + 10) {
