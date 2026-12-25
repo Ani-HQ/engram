@@ -16,6 +16,18 @@ For changes to any app view, public page, interaction, graphic or loading state:
   truthful distinctions between observed activity and agent reports.
 - Check the local result in a browser at desktop and mobile widths. Update the
   design-system documentation/gallery when the shared pattern changes.
+- **iOS (`apps/edith-ios/`) pass gate:** Before shipping, boot the iOS Simulator,
+  build/install/launch `Edith`, walk signed-out and populated/signed-in flows
+  interactively with `axe` + `xcrun simctl` in Light and Dark modes (never
+  mutating real user items or bypassing auth/OTP), and visually inspect every
+  captured PNG for collisions, truncation, real-data scanability, and retry/error UX.
+- **macOS Menu Bar (`apps/engram-menubar/`) pass gate:** Before shipping, run
+  `swift build` (0 warnings) and `ENGRAM_SNAPSHOT_DIR=... swift test` to render
+  2× Light and Dark `ImageRenderer` snapshots of every affected popover/HUD state
+  (adding a regression fixture for newly reported live UI bugs), inspect PNGs
+  visually for single-line button heights, alignment, clipping, and contrast,
+  then rebuild/sign/install/restart `/Applications/Edith.app` and verify
+  `engramd.sock` `/status`.
 
 Public copy uses `.agents/product-marketing-context.md`. Do not invent product
 capabilities, customer proof, pricing, privacy guarantees or security claims.
