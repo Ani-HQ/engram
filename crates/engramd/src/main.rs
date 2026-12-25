@@ -10,6 +10,7 @@ pub mod live_control;
 pub mod live_relay;
 mod remote_control;
 mod store;
+pub mod surface;
 mod transcript_watch;
 mod usage;
 pub mod voice;
