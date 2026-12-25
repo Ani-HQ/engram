@@ -3494,7 +3494,14 @@ struct MenuBarPopoverView: View {
                         Button {
                             controller.startRemotePairing()
                         } label: {
-                            Label(controller.isRemoteBusy ? "Pairing…" : "Pair", systemImage: "plus")
+                            HStack(spacing: EdithTokens.Space.xs) {
+                                if !controller.isRemoteBusy {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                Text(controller.isRemoteBusy ? "Pairing…" : "Pair")
+                                    .lineLimit(1)
+                            }
                         }
                         .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
                         .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
@@ -3622,7 +3629,14 @@ struct MenuBarPopoverView: View {
                     Button {
                         controller.startRemotePairing()
                     } label: {
-                        Label(controller.isRemoteBusy ? "Generating code…" : "Pair device", systemImage: "qrcode")
+                        HStack(spacing: EdithTokens.Space.xs) {
+                            if !controller.isRemoteBusy {
+                                Image(systemName: "qrcode")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            Text(controller.isRemoteBusy ? "Generating code…" : "Pair device")
+                                .lineLimit(1)
+                        }
                     }
                     .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
                     .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))

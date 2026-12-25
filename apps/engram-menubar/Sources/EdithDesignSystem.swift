@@ -460,8 +460,8 @@ struct EdithSectionHeader<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: EdithTokens.Space.sm) {
-            HStack(alignment: .firstTextBaseline, spacing: EdithTokens.Space.xs) {
+        HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
+            HStack(alignment: .center, spacing: EdithTokens.Space.xs) {
                 if let systemImage {
                     Image(systemName: systemImage)
                         .font(.system(size: 12, weight: .medium))
@@ -472,12 +472,14 @@ struct EdithSectionHeader<Trailing: View>: View {
                     .font(EdithTokens.Typography.section)
                     .foregroundStyle(tone)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 if let count {
                     EdithPill("\(count)", tone: .neutral, shape: .chip, numeric: true)
                 }
             }
             Spacer(minLength: EdithTokens.Space.sm)
             trailing()
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -934,12 +936,14 @@ private struct EdithStyledButtonBody: View {
                 )
             }
             configuration.label
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1)
         }
         .font(variant == .primary ? EdithTokens.Typography.actionStrong : size.font)
         .foregroundStyle(foregroundColor)
         .padding(.horizontal, size.horizontalPadding)
-        .padding(.vertical, 6)
-        .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: size.minHeight)
+        .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: size.minHeight, maxHeight: size.minHeight)
+        .fixedSize(horizontal: !fullWidth, vertical: true)
         .background(backgroundColor, in: RoundedRectangle(cornerRadius: size.radius, style: .continuous))
         .overlay {
             if borderColor != .clear {

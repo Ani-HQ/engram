@@ -499,8 +499,57 @@ enum EdithSnapshotFixtures {
         ]
     }
 
+    static func remoteConnectedOnlyStatus() -> RemoteStatusResponse {
+        decode(RemoteStatusResponse.self, """
+        {
+          "relayUrl": "wss://relay.example.test",
+          "hasCredentials": true,
+          "supportsDeviceCaps": true,
+          "devices": [
+            {
+              "id": "dev_phone",
+              "label": "iPhone",
+              "connected": true,
+              "hasRoute": true,
+              "relayUrl": "wss://relay.example.test",
+              "capsMask": 31,
+              "caps": ["VIEW", "DECIDE", "STEER", "PTY_WRITE", "SPAWN"],
+              "displayProfile": "RichMobile",
+              "capsRevision": 2,
+              "capsSyncPending": false
+            }
+          ],
+          "wrap": {
+            "ok": true,
+            "dir": "~/.edith/bin",
+            "agents": [
+              { "id": "claude", "installed": true, "modified": false, "realBinary": true },
+              { "id": "codex", "installed": true, "modified": false, "realBinary": true },
+              { "id": "gemini", "installed": true, "modified": false, "realBinary": true },
+              { "id": "antigravity", "installed": true, "modified": false, "realBinary": true }
+            ],
+            "shellRc": true,
+            "onPath": true
+          }
+        }
+        """)
+    }
+
     static func extraStates() -> [EdithSnapshotFixture] {
         [
+            EdithSnapshotFixture(
+                name: "popover-remote-open",
+                size: CGSize(width: 392, height: 636),
+                makeView: {
+                    let controller = makePopulatedController(showRemotePairing: false)
+                    controller.showRemotePairingCard = true
+                    let remote = remoteConnectedOnlyStatus()
+                    controller.remoteStatus = remote
+                    controller.remoteWrapStatus = remote.wrap
+                    controller.remoteCapsStore.reconcilePolledDevices(remote.devices, pollStartedGeneration: 0)
+                    return AnyView(EdithSnapshotViews.popover(controller: controller))
+                }
+            ),
             EdithSnapshotFixture(
                 name: "popover-starting",
                 size: CGSize(width: 392, height: 636),
