@@ -541,13 +541,33 @@ struct FleetView: View {
                         .accessibilityLabel("New session")
                     }
                 }
-                HStack(spacing: DS.s2) {
-                    Text(host.hostID)
-                        .font(Theme.secondary)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
+                HStack(alignment: .center, spacing: DS.s2) {
+                    VStack(alignment: .leading, spacing: DS.s0_5) {
+                        HStack(spacing: DS.s2) {
+                            Text(host.hostID)
+                                .font(Theme.secondary)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            if let kind = relay.hostCatalog?.hostKind {
+                                StatusPill(
+                                    label: kind.label,
+                                    tone: kind == .cloud ? .accent : .neutral,
+                                    icon: kind.glyph,
+                                    dot: false,
+                                    compact: true
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        if let caption = relay.hostCatalog?.metadataCaption {
+                            Text(caption)
+                                .font(Theme.micro.monospacedDigit())
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer(minLength: DS.s2)
                     if relay.state == .connected || relay.state == .retrying {
                         Button("Disconnect") { relay.disconnect() }

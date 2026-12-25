@@ -5,9 +5,11 @@ mod config_patch;
 mod handoff;
 mod host_catalog;
 mod hub;
+pub mod ide_bridge;
 mod keychain;
 pub mod live_control;
 pub mod live_relay;
+pub mod qr_ascii;
 mod remote_control;
 mod store;
 pub mod surface;
@@ -83,12 +85,15 @@ fn print_usage() {
         "engramd {} — Engram local companion hub\n\n\
          USAGE:\n  \
            engramd serve [--port <port>]          Start Unix-socket (+ optional loopback HTTP) hub\n  \
+           engramd host-serve [--port <port>] [--health-port <port>]\n    \
+             Run headless Cloud/Linux hub without Keychain + optional /healthz\n  \
            engramd stdio                          Bridge stdin/stdout MCP JSON-RPC through engramd\n  \
            engramd status                         Print daemon, Keychain, cache, and WAL status\n  \
            engramd run -- <cmd> [args...]         Run a command in a local PTY holder\n  \
            engramd run --detach -- <cmd> [args...]  Keep the PTY running after this terminal closes\n  \
            engramd attach <session-id>            Attach to a running PTY\n  \
-           engramd pair [--label NAME]            Print a five-minute QR pairing invitation\n  \
+           engramd pair [--label NAME] [--qr-ascii]\n    \
+             Print a five-minute QR pairing invitation (optional UTF-8 terminal QR)\n  \
            engramd enroll --code <code> --device-json <json> --confirm\n    \
              Confirm the device keys and permissions for a pairing invitation\n  \
            engramd remote-bridge --relay <ws_url> --token <token> --routing-id <hex> --session <id>\n    \
@@ -127,7 +132,52 @@ fn run_stdio_bridge(state: Arc<HubState>, harness: Option<String>) -> Result<(),
     Ok(())
 }
 
+#[cfg(unix)]
+static SIGNAL_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SIGNAL_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers(state: Arc<HubState>) {
+    SIGNAL_SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+    std::thread::spawn(move || {
+        while !state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            if SIGNAL_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                state.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                hub::wake_unix_socket(&state.socket_path);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+}
+
+fn parse_health_bind(health_port: Option<u16>) -> Result<Option<std::net::SocketAddr>, String> {
+    if let Ok(explicit) = std::env::var("EDITH_HEALTH_BIND") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<std::net::SocketAddr>()
+                .map(Some)
+                .map_err(|_| format!("Invalid EDITH_HEALTH_BIND address: {trimmed}"));
+        }
+    }
+    Ok(health_port.map(|p| std::net::SocketAddr::from(([127, 0, 0, 1], p))))
+}
+
 fn main() {
+    host_catalog::init_daemon_uptime();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
@@ -175,6 +225,67 @@ fn main() {
                 i += 1;
             }
             open_state(port).and_then(run_hub)
+        }
+        "host-serve" => {
+            let mut port: Option<u16> = Some(41937);
+            let mut health_port: Option<u16> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("Missing port value")
+                            .and_then(|v| v.parse::<u16>().map_err(|_| "Invalid port"));
+                        match parsed {
+                            Ok(0) => port = None,
+                            Ok(p) => port = Some(p),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                    "--health-port" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("Missing health-port value")
+                            .and_then(|v| v.parse::<u16>().map_err(|_| "Invalid health-port"));
+                        match parsed {
+                            Ok(0) => health_port = None,
+                            Ok(p) => health_port = Some(p),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                    "--no-http" => port = None,
+                    other => {
+                        eprintln!("error: unknown flag for host-serve: {other}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let health_addr = parse_health_bind(health_port);
+            open_state(port).and_then(|state| {
+                #[cfg(unix)]
+                install_signal_handlers(Arc::clone(&state));
+                if let Some(addr) = health_addr? {
+                    hub::spawn_healthz_listener(Arc::clone(&state), addr)?;
+                }
+                eprintln!(
+                    "[engramd] host-serve starting (kind={}, os={}, arch={}, backend={})",
+                    host_catalog::host_kind(),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    state.credentials.backend().as_str()
+                );
+                run_hub(state)
+            })
         }
         "stdio" => {
             let mut harness: Option<String> = None;

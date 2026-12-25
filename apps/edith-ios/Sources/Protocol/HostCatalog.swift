@@ -3,6 +3,29 @@ import Foundation
 /// The host's catalog of agents and recent repositories, received on the
 /// reserved `edith-host` channel only by RichMobile devices with VIEW|SPAWN.
 /// Binary paths are never sent. Unknown keys are ignored; `v != 1` is ignored.
+enum HostKind: String, Equatable, Sendable {
+    case mac
+    case linux
+    case cloud
+
+    var label: String {
+        switch self {
+        case .mac: "Mac"
+        case .linux: "Linux"
+        case .cloud: "Cloud"
+        }
+    }
+
+    /// Vendored Lucide icon name bundled via `prepare-assets.sh`.
+    var glyph: String {
+        switch self {
+        case .mac: "command"
+        case .linux: "terminal"
+        case .cloud: "cloud"
+        }
+    }
+}
+
 struct HostCatalog: Equatable, Sendable {
     struct Agent: Equatable, Identifiable, Sendable {
         let id: String
@@ -19,11 +42,58 @@ struct HostCatalog: Equatable, Sendable {
     }
 
     let host: String
+    let hostKind: HostKind?
+    let hostOs: String?
+    let hostArch: String?
+    let uptimeSec: UInt64?
     let caps: Int?
     let features: [String]
     let maxRemoteSessions: Int?
     let agents: [Agent]
     let repos: [Repo]
+
+    init(
+        host: String,
+        hostKind: HostKind? = nil,
+        hostOs: String? = nil,
+        hostArch: String? = nil,
+        uptimeSec: UInt64? = nil,
+        caps: Int?,
+        features: [String],
+        maxRemoteSessions: Int?,
+        agents: [Agent],
+        repos: [Repo]
+    ) {
+        self.host = host
+        self.hostKind = hostKind
+        self.hostOs = hostOs
+        self.hostArch = hostArch
+        self.uptimeSec = uptimeSec
+        self.caps = caps
+        self.features = features
+        self.maxRemoteSessions = maxRemoteSessions
+        self.agents = agents
+        self.repos = repos
+    }
+
+    var hostKindLabel: String? { hostKind?.label }
+
+    var formattedUptime: String? { Self.formatUptime(uptimeSec) }
+
+    var metadataCaption: String? {
+        let parts = [hostArch, formattedUptime].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func formatUptime(_ seconds: UInt64?) -> String? {
+        guard let seconds else { return nil }
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3_600 { return "\(seconds / 60)m" }
+        if seconds < 86_400 { return "\(seconds / 3_600)h" }
+        let days = seconds / 86_400
+        let hours = (seconds % 86_400) / 3_600
+        return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+    }
 
     var installedAgents: [Agent] { agents.filter(\.installed) }
 
@@ -46,6 +116,10 @@ struct HostCatalog: Equatable, Sendable {
         guard data.count <= 64 * 1024,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? WireObject,
               (object["v"] as? NSNumber)?.intValue == 1, !isBool(object["v"]) else { return nil }
+        let hostKind = (object["hostKind"] as? String).flatMap { HostKind(rawValue: $0) }
+        let hostOs = cleanNonEmpty(object["hostOs"] as? String, limit: 32)
+        let hostArch = cleanNonEmpty(object["hostArch"] as? String, limit: 32)
+        let uptimeSec = (object["uptimeSec"] as? NSNumber).flatMap { isBool($0) ? nil : UInt64(exactly: $0) }
         let caps = (object["caps"] as? NSNumber).flatMap { isBool($0) ? nil : Int(exactly: $0) }
         let features = ((object["features"] as? [Any]) ?? []).compactMap { $0 as? String }.prefix(32)
         let limits = object["limits"] as? WireObject
@@ -76,6 +150,10 @@ struct HostCatalog: Equatable, Sendable {
 
         return HostCatalog(
             host: clean(object["host"] as? String, limit: 160) ?? "",
+            hostKind: hostKind,
+            hostOs: hostOs,
+            hostArch: hostArch,
+            uptimeSec: uptimeSec,
             caps: caps, features: Array(features), maxRemoteSessions: maxRemote,
             agents: agents, repos: repos
         )
@@ -90,6 +168,11 @@ struct HostCatalog: Equatable, Sendable {
         guard let text else { return nil }
         let cleaned = TerminalSanitizer.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
         return String(cleaned.prefix(limit))
+    }
+
+    private static func cleanNonEmpty(_ text: String?, limit: Int) -> String? {
+        guard let cleaned = clean(text, limit: limit), !cleaned.isEmpty else { return nil }
+        return cleaned
     }
 
     private static func isBool(_ value: Any?) -> Bool {

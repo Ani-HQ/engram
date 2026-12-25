@@ -2507,6 +2507,7 @@ mod hub_mux {
         spawn_launcher: SpawnLauncher,
         transcript_watcher: crate::transcript_watch::TranscriptWatcher,
         sent_surfaces: HashMap<(String, String), u64>,
+        ide_transcript_cursors: HashMap<String, u64>,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -2669,6 +2670,17 @@ mod hub_mux {
                 );
             }
         }
+        let ide_fresh: HashMap<String, crate::ide_bridge::IdeSessionSnapshot> =
+            crate::ide_bridge::global_ide_bridge()
+                .lock()
+                .map(|s| {
+                    s.list_fresh(now)
+                        .into_iter()
+                        .map(|snap| (snap.session_id.clone(), snap))
+                        .collect()
+                })
+                .unwrap_or_default();
+        let mut seen_ide_sids: HashSet<String> = HashSet::new();
         active_sessions.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, info) in active_sessions {
             let sid = info.session_id.as_deref().unwrap_or("");
@@ -2676,6 +2688,15 @@ mod hub_mux {
             let id = ids.mac(sid, &runtime, &info.repo_key, &views)?;
             let tier = if !sid.is_empty() && matches!(runtime.as_str(), "claude-code" | "codex") {
                 ControlTier::NativeRpc
+            } else if !sid.is_empty() && crate::ide_bridge::is_allowed_ide(&runtime) {
+                seen_ide_sids.insert(sid.to_owned());
+                // Truthfulness invariant: IDE sessions upgrade from ObservedHook to NativeRpc
+                // ONLY while the bridge heartbeat is fresh (<= 30 s TTL).
+                if ide_fresh.contains_key(sid) {
+                    ControlTier::NativeRpc
+                } else {
+                    ControlTier::ObservedHook
+                }
             } else {
                 ControlTier::ObservedHook
             };
@@ -2699,6 +2720,8 @@ mod hub_mux {
                     proto::max_frame_for_profile(device.display_profile) - 256,
                 ),
             );
+            let read_only =
+                tier != ControlTier::NativeRpc || sid.is_empty() || !device.caps.contains(DeviceCaps::STEER);
             views.insert(
                 id,
                 View {
@@ -2708,7 +2731,7 @@ mod hub_mux {
                         &info.label,
                         &runtime,
                         &info.repo_key,
-                        sid.is_empty() || !device.caps.contains(DeviceCaps::STEER),
+                        read_only,
                         None,
                         device.caps,
                     ),
@@ -2719,6 +2742,52 @@ mod hub_mux {
                         runtime,
                         repo: info.repo_key,
                         sid: info.session_id,
+                    },
+                },
+            );
+        }
+        // Surface any fresh IDE-bridged sessions not yet mirrored into active_sessions.
+        for (sid, snap) in ide_fresh {
+            if seen_ide_sids.contains(&sid) {
+                continue;
+            }
+            let repo_key = if snap.repo.is_empty() {
+                snap.cwd.clone()
+            } else {
+                snap.repo.clone()
+            };
+            let id = ids.mac(&sid, &snap.ide, &repo_key, &views)?;
+            let status = match snap.status.as_str() {
+                "blocked" => SessionStatus::WaitingPermission,
+                "waiting" | "idle" | "completed" => SessionStatus::Idle,
+                "error" | "failed" => SessionStatus::Error,
+                _ => SessionStatus::Running,
+            };
+            let label = if snap.title.is_empty() {
+                snap.ide.clone()
+            } else {
+                snap.title.clone()
+            };
+            views.insert(
+                id,
+                View {
+                    tier: ControlTier::NativeRpc,
+                    status,
+                    descriptor: descriptor(
+                        &label,
+                        &snap.ide,
+                        &repo_key,
+                        !device.caps.contains(DeviceCaps::STEER),
+                        None,
+                        device.caps,
+                    ),
+                    text: (!snap.title.is_empty()).then_some(snap.title),
+                    holder_proto: 0,
+                    source: Source::Mac {
+                        key: None,
+                        runtime: snap.ide,
+                        repo: repo_key,
+                        sid: Some(sid),
                     },
                 },
             );
@@ -2775,7 +2844,10 @@ mod hub_mux {
                 text: None,
                 holder_proto: 0,
             });
-            view.tier = ControlTier::NativeRpc;
+            // Preserve freshness-derived ObservedHook tier on stale/unregistered IDE sessions.
+            if !crate::ide_bridge::is_allowed_ide(&runtime) {
+                view.tier = ControlTier::NativeRpc;
+            }
             view.status = status;
             pending.push((key, id, t));
         }
@@ -3111,6 +3183,7 @@ mod hub_mux {
                 spawn_launcher,
                 transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
                 sent_surfaces: HashMap::new(),
+                ide_transcript_cursors: HashMap::new(),
             }
         }
 
@@ -3119,11 +3192,32 @@ mod hub_mux {
             self.home = Some(home);
         }
 
+        #[cfg(test)]
+        pub(crate) fn session_tier(&self, id: &str) -> Option<ControlTier> {
+            self.sessions.get(id).map(|s| s.engine.tier())
+        }
+
         /// Emit the host catalog on `edith-host` when it is new, changed
         /// (checked at most every 5 s) or explicitly requested.
         /// For `RichMobile + VIEW` devices without `SPAWN`, emits a stripped
         /// catalog carrying only `caps` (empty `agents`/`repos`) so live cap
         /// revocations propagate even when zero sessions are active.
+        fn strip_uptime_sec(record: &str) -> String {
+            let Some(pos) = record.find("\"uptimeSec\":") else {
+                return record.to_owned();
+            };
+            let after = &record[pos + "\"uptimeSec\":".len()..];
+            let digits = after
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let mut out = String::with_capacity(record.len());
+            out.push_str(&record[..pos + "\"uptimeSec\":".len()]);
+            out.push('0');
+            out.push_str(&after[digits..]);
+            out
+        }
+
         fn emit_catalog(
             &mut self,
             output: &mut Output<'_>,
@@ -3177,7 +3271,8 @@ mod hub_mux {
                 repos,
                 proto::MAX_RICH_FRAME_BYTES - 512,
             );
-            let hash: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+            let stable_for_hash = Self::strip_uptime_sec(&record);
+            let hash: [u8; 32] = Sha256::digest(stable_for_hash.as_bytes()).into();
             if force || self.catalog_hash != Some(hash) {
                 output.event(&self.host, Event::Output(OutputPayload::Text(record)))?;
                 self.catalog_hash = Some(hash);
@@ -3373,11 +3468,11 @@ mod hub_mux {
             {
                 return;
             }
-            let Some(home) = self.home.clone() else {
-                return;
-            };
             let active_ids: HashSet<String> = self.sessions.keys().cloned().collect();
             self.transcript_watcher.retain_sessions(&active_ids);
+            self.ide_transcript_cursors
+                .retain(|k, _| active_ids.contains(k));
+            let home = self.home.clone();
             for (id, session) in &self.sessions {
                 let Source::Mac {
                     runtime,
@@ -3388,17 +3483,39 @@ mod hub_mux {
                 else {
                     continue;
                 };
-                let initial = fresh || new_ids.contains(id);
-                let batches =
-                    self.transcript_watcher
-                        .poll(&home, id, runtime, repo, sid, initial);
                 let mut synth_entries = Vec::new();
-                for batch in batches {
-                    synth_entries.extend(batch.entries.iter().cloned());
-                    let _ = output.body(
-                        &session.engine,
-                        MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
-                    );
+                if let Some(ref home) = home {
+                    let initial = fresh || new_ids.contains(id);
+                    let batches =
+                        self.transcript_watcher
+                            .poll(home, id, runtime, repo, sid, initial);
+                    for batch in batches {
+                        synth_entries.extend(batch.entries.iter().cloned());
+                        let _ = output.body(
+                            &session.engine,
+                            MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                        );
+                    }
+                }
+                if crate::ide_bridge::is_allowed_ide(runtime) {
+                    let prev_cursor = self.ide_transcript_cursors.get(id).copied().unwrap_or(0);
+                    let (new_cursor, ide_entries) = crate::ide_bridge::global_ide_bridge()
+                        .lock()
+                        .map(|s| s.transcripts_after(sid, prev_cursor))
+                        .unwrap_or((prev_cursor, Vec::new()));
+                    if !ide_entries.is_empty() {
+                        self.ide_transcript_cursors.insert(id.clone(), new_cursor);
+                        synth_entries.extend(ide_entries.iter().cloned());
+                        for batch in crate::transcript_watch::split_into_batches(
+                            new_cursor,
+                            ide_entries,
+                        ) {
+                            let _ = output.body(
+                                &session.engine,
+                                MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                            );
+                        }
+                    }
                 }
                 if !synth_entries.is_empty()
                     && let Ok(mut store) = crate::surface::global_surface_store().lock()
@@ -3973,33 +4090,42 @@ mod hub_mux {
                 if can_steer
                     && let Some((runtime, repo, sid)) = provider_target
                 {
-                    let mut steer_note = format!(
-                        "surface:{} action:{}",
-                        inter.surface_id, inter.action_id
-                    );
-                    if !inter.selected_ids.is_empty() {
-                        steer_note.push_str(" selected:");
-                        steer_note.push_str(&inter.selected_ids.join(","));
+                    if crate::ide_bridge::is_allowed_ide(&runtime) {
+                        // Mutually exclusive routing for IDE-bridged sessions: queue ONLY
+                        // in IdeBridgeStore (never double-enqueue into generic pending_steers).
+                        let _queued = crate::ide_bridge::global_ide_bridge()
+                            .lock()
+                            .map_err(|_| "ide bridge unavailable")?
+                            .queue_surface_interaction(&sid, &inter, now_ms())?;
+                    } else {
+                        let mut steer_note = format!(
+                            "surface:{} action:{}",
+                            inter.surface_id, inter.action_id
+                        );
+                        if !inter.selected_ids.is_empty() {
+                            steer_note.push_str(" selected:");
+                            steer_note.push_str(&inter.selected_ids.join(","));
+                        }
+                        if let Some(extra) = inter
+                            .note
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            steer_note.push_str(" note:");
+                            steer_note.push_str(extra);
+                        }
+                        let _ = remote_control::enqueue_steer_note_with_taint(
+                            &self.hub,
+                            Some(&runtime),
+                            Some(&sid),
+                            Some(&repo),
+                            None,
+                            &steer_note,
+                            false,
+                            false,
+                        );
                     }
-                    if let Some(extra) = inter
-                        .note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        steer_note.push_str(" note:");
-                        steer_note.push_str(extra);
-                    }
-                    let _ = remote_control::enqueue_steer_note_with_taint(
-                        &self.hub,
-                        Some(&runtime),
-                        Some(&sid),
-                        Some(&repo),
-                        None,
-                        &steer_note,
-                        false,
-                        false,
-                    );
                 }
                 return Ok(frames);
             }
@@ -4072,9 +4198,42 @@ mod hub_mux {
                         decision: decision.decision,
                     })
                 }
-                ControlCmd::Steer { text, .. } => {
+                ControlCmd::Steer { text, command_id } => {
                     drop(lock);
-                    session.steer(&self.hub, &text)?;
+                    if let Source::Mac {
+                        runtime,
+                        sid: Some(sid),
+                        ..
+                    } = &session.view.source
+                        && crate::ide_bridge::is_allowed_ide(runtime)
+                    {
+                        crate::ide_bridge::global_ide_bridge()
+                            .lock()
+                            .map_err(|_| "ide bridge unavailable")?
+                            .queue_steer(sid, command_id, &text, now_ms())
+                            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                    } else {
+                        session.steer(&self.hub, &text)?;
+                    }
+                    ack
+                }
+                ControlCmd::Interrupt { command_id, .. }
+                    if session.engine.tier() == ControlTier::NativeRpc
+                        && matches!(
+                            &session.view.source,
+                            Source::Mac { runtime, sid: Some(_), .. }
+                                if crate::ide_bridge::is_allowed_ide(runtime)
+                        ) =>
+                {
+                    drop(lock);
+                    let Source::Mac { sid: Some(sid), .. } = &session.view.source else {
+                        unreachable!()
+                    };
+                    crate::ide_bridge::global_ide_bridge()
+                        .lock()
+                        .map_err(|_| "ide bridge unavailable")?
+                        .queue_interrupt(sid, command_id, now_ms())
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                     ack
                 }
                 ControlCmd::RequestSnapshot { .. } => {
@@ -4770,6 +4929,34 @@ fn remote_bridge(dir: &Path, args: &[String]) -> LiveResult<()> {
         })
 }
 
+fn pct_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn format_pairing_url(inv: &PairingInvitation) -> String {
+    let mut url = format!(
+        "edith://pair?code={}&host={}",
+        pct_encode_query(&inv.offer.pairing_code),
+        hex::encode(inv.offer.host_x25519_pub),
+    );
+    if let Some(relay) = inv.relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&relay=");
+        url.push_str(&pct_encode_query(relay));
+    } else if let Some(lan) = inv.lan_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        url.push_str("&lan=");
+        url.push_str(&pct_encode_query(lan));
+    }
+    url
+}
+
 pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
     match args[0].as_str() {
         "run" if args.get(1).is_some_and(|arg| arg == "--detach") => {
@@ -4855,18 +5042,40 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
             println!("{}", json!({"device_id": id, "enrolled": true}));
         }
         "pair" => {
-            let label = match &args[1..] {
-                [] => "engramd",
-                [opt, label] if opt == "--label" && !label.trim().is_empty() => label,
-                _ => return Err("usage: engramd pair [--label NAME]".into()),
-            };
+            let mut label = "engramd".to_string();
+            let mut qr_ascii = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--label" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .map(String::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or("usage: engramd pair [--label NAME] [--qr-ascii]")?;
+                        label = val.to_string();
+                    }
+                    "--qr-ascii" => qr_ascii = true,
+                    _ => return Err("usage: engramd pair [--label NAME] [--qr-ascii]".into()),
+                }
+                i += 1;
+            }
             let invitation = DeviceTrustStore::open(dir)?.create_pairing_offer(
-                label,
+                &label,
                 std::env::var("ENGRAMD_RELAY_URL").ok(),
                 std::env::var("ENGRAMD_LAN_URL").ok(),
                 300_000,
             )?;
             println!("{}", serde_json::to_string(&invitation)?);
+            if qr_ascii {
+                let pairing_url = format_pairing_url(&invitation);
+                let qr = crate::qr_ascii::render_qr_utf8(&pairing_url)
+                    .map_err(|e| e.to_string())?;
+                println!("\n{qr}\n");
+                println!("Pairing URL:  {pairing_url}");
+                println!("Pairing Code: {}", invitation.offer.pairing_code);
+            }
         }
         "remote-status" if args.len() == 1 => {
             let trust = DeviceTrustStore::open_readonly(dir)?;
@@ -6551,6 +6760,320 @@ mod tests {
             })
             .collect();
         assert_eq!(dismissed, vec!["surf-1".to_string()]);
+    }
+
+    #[test]
+    fn ide_bridge_register_upgrade_events_command_drain_and_stale_downgrade() {
+        use crate::hub::{ActiveSessionInfo, HubState};
+        use crate::live_relay::RelaySource;
+        let dir = TestDir::new();
+        let unique_sid = format!("ide-mux-{}", random_id());
+        let repo = dir.0.join("repo-ide");
+        std::fs::create_dir_all(&repo).unwrap();
+        let now = now_ms();
+
+        let hub = Arc::new(HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                [9u8; 32],
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: "secret".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: std::sync::atomic::AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::from([(
+                format!("cursor:{unique_sid}"),
+                ActiveSessionInfo {
+                    repo_key: repo.to_string_lossy().into_owned(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    runtime: "cursor".into(),
+                    label: "Cursor".into(),
+                    session_id: Some(unique_sid.clone()),
+                    last_event: "PostToolUse".into(),
+                    last_seen_ms: now,
+                    recent_tools: vec![],
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: "working".into(),
+                    last_summary: Some("editing".into()),
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                },
+            )])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let mut store = dir.store();
+        let mut phone = Controller::phone(&mut store);
+        let mut epaper = Controller::pair(
+            &mut store,
+            Ed25519,
+            EPAPER_MAX_CAPS,
+            DisplayProfile::Epaper296x128,
+        );
+
+        let confirm = |mux: &mut HubMux,
+                       store: &mut DeviceTrustStore,
+                       ctrl: &mut Controller,
+                       profile: DisplayProfile| {
+            let ping_env = proto::Envelope {
+                session_id: "control".into(),
+                session_epoch: mux.epoch(),
+                seq: 1,
+                timestamp_ms: now_ms(),
+                body: MessageBody::Ping,
+            };
+            let ping_ct = ctrl
+                .transport
+                .encrypt(&proto::encode_envelope(&ping_env, profile).unwrap())
+                .unwrap();
+            mux.command(store, &mut ctrl.peer, &ping_ct, None).unwrap();
+        };
+
+        // 1. Without a bridge registration, "cursor" is ObservedHook and rejects Steer.
+        let mut mux = HubMux::new(hub.clone(), Some(phone.device.device_id));
+        confirm(&mut mux, &mut store, &mut phone, DisplayProfile::RichMobile);
+        let _ = mux.updates(&mut store, &mut phone.peer).unwrap();
+        assert_eq!(
+            mux.session_tier(&unique_sid),
+            Some(ControlTier::ObservedHook)
+        );
+        let steer_env = proto::Envelope {
+            session_id: unique_sid.clone(),
+            session_epoch: mux.epoch(),
+            seq: 2,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Control(ControlCmd::Steer {
+                command_id: [1; 16],
+                text: "should fail".into(),
+            }),
+        };
+        let steer_ct = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&steer_env, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(
+            mux.command(&mut store, &mut phone.peer, &steer_ct, None)
+                .is_err(),
+            "ObservedHook IDE session must reject remote steer"
+        );
+
+        // 2. Register IDE bridge session -> truthfully upgrades to NativeRpc.
+        let reg_body = json!({
+            "ide": "cursor",
+            "sessionId": unique_sid,
+            "repo": repo.to_string_lossy(),
+            "cwd": repo.to_string_lossy(),
+            "title": "Bridge Active",
+            "capabilities": ["steer", "interrupt", "surface", "transcript"]
+        })
+        .to_string();
+        let (code, _) = crate::ide_bridge::handle_http_request(
+            &hub,
+            "POST",
+            "/ide/sessions/register",
+            reg_body.as_bytes(),
+        );
+        assert_eq!(code, 200);
+
+        std::thread::sleep(Duration::from_millis(550));
+        let _ = mux.updates(&mut store, &mut phone.peer).unwrap();
+        assert_eq!(
+            mux.session_tier(&unique_sid),
+            Some(ControlTier::NativeRpc)
+        );
+
+        // 3. Push redacted transcript + surface event -> streams to RichMobile, never Epaper.
+        let ev_body = json!({
+            "status": "working",
+            "transcript": [{
+                "id": "ide-t1",
+                "role": "Assistant",
+                "title": "Summary",
+                "body": "Token sk-1234567890abcdefghijklmnop applied",
+                "is_error": false,
+                "timestamp_ms": now_ms()
+            }],
+            "surface": {
+                "surface_id": "ide-card-1",
+                "rev": 1,
+                "title": "IDE Status",
+                "subtitle": null,
+                "kind": "Summary",
+                "blocks": [{ "Notice": { "tone": "Accent", "text": "Ready" } }],
+                "actions": [],
+                "timestamp_ms": now_ms()
+            }
+        })
+        .to_string();
+        let (code, ev_res) = crate::ide_bridge::handle_http_request(
+            &hub,
+            "POST",
+            &format!("/ide/sessions/{unique_sid}/events"),
+            ev_body.as_bytes(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(ev_res["transcriptAccepted"], 1);
+        assert_eq!(ev_res["surfaceRev"], 1);
+
+        let mut epaper_mux = HubMux::new(hub.clone(), Some(epaper.device.device_id));
+        confirm(
+            &mut epaper_mux,
+            &mut store,
+            &mut epaper,
+            DisplayProfile::Epaper296x128,
+        );
+        for ct in epaper_mux.updates(&mut store, &mut epaper.peer).unwrap() {
+            let plain = epaper.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::Epaper296x128)
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(
+                env.body,
+                MessageBody::Transcript(_) | MessageBody::Surface(_)
+            ));
+        }
+
+        std::thread::sleep(Duration::from_millis(550));
+        let frames = mux.updates(&mut store, &mut phone.peer).unwrap();
+        let mut got_transcript = false;
+        let mut got_surface = false;
+        for ct in frames {
+            let plain = phone.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                .unwrap()
+                .unwrap();
+            match env.body {
+                MessageBody::Transcript(proto::TranscriptExt::Batch(b)) => {
+                    assert!(b.entries.iter().any(|e| {
+                        e.id == "ide-t1" && !e.body.contains("sk-1234567890abcdefghijklmnop")
+                    }));
+                    got_transcript = true;
+                }
+                MessageBody::Surface(proto::SurfaceExt::Update(d)) => {
+                    if d.surface_id == "ide-card-1" {
+                        got_surface = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(got_transcript, "RichMobile should receive IDE transcript");
+        assert!(got_surface, "RichMobile should receive IDE surface");
+
+        // 4. Steer + duplicate Steer + Interrupt -> drained once each.
+        let steer_ok = proto::Envelope {
+            session_id: unique_sid.clone(),
+            session_epoch: mux.epoch(),
+            seq: 3,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Control(ControlCmd::Steer {
+                command_id: [10; 16],
+                text: "run tests".into(),
+            }),
+        };
+        let ct_ok = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&steer_ok, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(mux.command(&mut store, &mut phone.peer, &ct_ok, None).is_ok());
+
+        let steer_dup = proto::Envelope {
+            session_id: unique_sid.clone(),
+            session_epoch: mux.epoch(),
+            seq: 4,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Control(ControlCmd::Steer {
+                command_id: [10; 16],
+                text: "run tests".into(),
+            }),
+        };
+        let ct_dup = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&steer_dup, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(
+            mux.command(&mut store, &mut phone.peer, &ct_dup, None)
+                .is_err(),
+            "duplicate command_id must be rejected"
+        );
+
+        let interrupt = proto::Envelope {
+            session_id: unique_sid.clone(),
+            session_epoch: mux.epoch(),
+            seq: 5,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Control(ControlCmd::Interrupt {
+                command_id: [11; 16],
+            }),
+        };
+        let ct_int = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&interrupt, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(mux.command(&mut store, &mut phone.peer, &ct_int, None).is_ok());
+
+        let (code, drained) = crate::ide_bridge::handle_http_request(
+            &hub,
+            "GET",
+            &format!("/ide/sessions/{unique_sid}/commands"),
+            &[],
+        );
+        assert_eq!(code, 200);
+        let cmds = drained["commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0]["kind"], "steer");
+        assert_eq!(cmds[0]["text"], "run tests");
+        assert_eq!(cmds[1]["kind"], "interrupt");
+
+        // 5. Backdate heartbeat past 30s TTL -> truthful downgrade back to ObservedHook.
+        crate::ide_bridge::global_ide_bridge()
+            .lock()
+            .unwrap()
+            .set_last_heartbeat_for_test(&unique_sid, now_ms() - 31_000);
+        std::thread::sleep(Duration::from_millis(550));
+        let _ = mux.updates(&mut store, &mut phone.peer).unwrap();
+        assert_eq!(
+            mux.session_tier(&unique_sid),
+            Some(ControlTier::ObservedHook)
+        );
+        let steer_stale = proto::Envelope {
+            session_id: unique_sid.clone(),
+            session_epoch: mux.epoch(),
+            seq: 6,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Control(ControlCmd::Steer {
+                command_id: [12; 16],
+                text: "must be rejected".into(),
+            }),
+        };
+        let ct_stale = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&steer_stale, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(
+            mux.command(&mut store, &mut phone.peer, &ct_stale, None)
+                .is_err(),
+            "stale IDE session must reject steer after downgrade"
+        );
+
+        // Clean up global store entry.
+        let _ = crate::ide_bridge::handle_http_request(
+            &hub,
+            "POST",
+            &format!("/ide/sessions/{unique_sid}/unregister"),
+            &[],
+        );
     }
 }
 

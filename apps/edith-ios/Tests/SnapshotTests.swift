@@ -484,6 +484,50 @@ final class SnapshotTests: XCTestCase {
         try await renderPair(view, baseName: "fleet-populated-375", size: Self.phone375)
     }
 
+    func testRenderFleetCloudHost() async throws {
+        let gateway = try await makeSignedInGateway()
+        let host = HostBinding(
+            deviceBytes: Data(repeating: 0xef, count: 16),
+            hostID: "ani-cloud-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 9, count: 32),
+            hostEd25519: Data(repeating: 8, count: 32),
+            hostX25519: Data(repeating: 7, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [host],
+            activeHost: host,
+            hasLoadedRequests: true
+        )
+        model.relay.installForTesting(
+            binding: host,
+            state: .connected,
+            sessions: [
+                try makeNativeRpcSession(withGate: false),
+                try makeLivePtySession()
+            ]
+        )
+        let cloudCatalogJSON = """
+        {"v":1,"host":"ani-cloud-1","hostKind":"cloud","hostOs":"linux","hostArch":"aarch64","uptimeSec":187200,"caps":31,"features":[],"agents":[{"id":"claude","label":"Claude Code","installed":true,"wrapped":true}],"repos":[]}
+        """
+        model.relay.ingestHostForTesting(SessionEnvelope(
+            id: HostEvents.sessionID,
+            epoch: 1,
+            sequence: 1,
+            body: ["Event": ["Output": ["Text": HostEvents.catalogPrefix + cloudCatalogJSON]]]
+        ))
+        let view = FleetView()
+            .environmentObject(model)
+            .environmentObject(model.relay)
+            .environmentObject(model.notifications)
+        try await renderPair(view, baseName: "fleet-cloud-host")
+    }
+
     func testRenderFleetStates() async throws {
         let host = CapabilityTests.binding(caps: 31)
 

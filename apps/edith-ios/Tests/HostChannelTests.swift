@@ -92,6 +92,79 @@ final class HostChannelTests: XCTestCase {
         XCTAssertEqual(HostEvents.parse(["Event": ["Output": ["Text": HostEvents.catalogPrefix + "{\"v\":3}"]]]), .ignored)
     }
 
+    func testHostCatalogDecodesCloudHostMetadataAndFormatsUptime() throws {
+        // Older host omits all optional metadata fields cleanly.
+        let legacy = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON().utf8)))
+        XCTAssertNil(legacy.hostKind)
+        XCTAssertNil(legacy.hostKindLabel)
+        XCTAssertNil(legacy.hostOs)
+        XCTAssertNil(legacy.hostArch)
+        XCTAssertNil(legacy.uptimeSec)
+        XCTAssertNil(legacy.formattedUptime)
+        XCTAssertNil(legacy.metadataCaption)
+
+        // Mac, Linux, and Cloud kinds decode with exact allowlist + captions.
+        let cloud = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
+            ",\"hostKind\":\"cloud\",\"hostOs\":\"linux\",\"hostArch\":\"aarch64\",\"uptimeSec\":187200"
+        ).utf8)))
+        XCTAssertEqual(cloud.hostKind, .cloud)
+        XCTAssertEqual(cloud.hostKindLabel, "Cloud")
+        XCTAssertEqual(cloud.hostKind?.glyph, "cloud")
+        XCTAssertEqual(cloud.hostOs, "linux")
+        XCTAssertEqual(cloud.hostArch, "aarch64")
+        XCTAssertEqual(cloud.uptimeSec, 187_200)
+        XCTAssertEqual(cloud.formattedUptime, "2d 4h")
+        XCTAssertEqual(cloud.metadataCaption, "aarch64 · 2d 4h")
+
+        let mac = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
+            ",\"hostKind\":\"mac\",\"hostOs\":\"macos\",\"hostArch\":\"arm64\",\"uptimeSec\":10800"
+        ).utf8)))
+        XCTAssertEqual(mac.hostKind, .mac)
+        XCTAssertEqual(mac.hostKindLabel, "Mac")
+        XCTAssertEqual(mac.hostKind?.glyph, "command")
+        XCTAssertEqual(mac.formattedUptime, "3h")
+        XCTAssertEqual(mac.metadataCaption, "arm64 · 3h")
+
+        let linux = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
+            ",\"hostKind\":\"linux\",\"hostArch\":\"x86_64\""
+        ).utf8)))
+        XCTAssertEqual(linux.hostKind, .linux)
+        XCTAssertEqual(linux.hostKindLabel, "Linux")
+        XCTAssertEqual(linux.hostKind?.glyph, "terminal")
+        XCTAssertEqual(linux.metadataCaption, "x86_64")
+
+        // Unknown hostKind and invalid uptimeSec values are ignored safely.
+        let unknown = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
+            ",\"hostKind\":\"windows\",\"hostOs\":\"  \",\"hostArch\":\"  \",\"uptimeSec\":-5"
+        ).utf8)))
+        XCTAssertNil(unknown.hostKind)
+        XCTAssertNil(unknown.hostOs)
+        XCTAssertNil(unknown.hostArch)
+        XCTAssertNil(unknown.uptimeSec)
+        XCTAssertNil(unknown.metadataCaption)
+
+        let boolUptime = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(",\"uptimeSec\":true").utf8)))
+        XCTAssertNil(boolUptime.uptimeSec)
+
+        let floatUptime = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(",\"uptimeSec\":12.5").utf8)))
+        XCTAssertNil(floatUptime.uptimeSec)
+
+        let uptimeOnly = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(",\"uptimeSec\":720").utf8)))
+        XCTAssertEqual(uptimeOnly.formattedUptime, "12m")
+        XCTAssertEqual(uptimeOnly.metadataCaption, "12m")
+
+        // Uptime formatting boundaries.
+        XCTAssertNil(HostCatalog.formatUptime(nil))
+        XCTAssertEqual(HostCatalog.formatUptime(0), "0s")
+        XCTAssertEqual(HostCatalog.formatUptime(45), "45s")
+        XCTAssertEqual(HostCatalog.formatUptime(59), "59s")
+        XCTAssertEqual(HostCatalog.formatUptime(60), "1m")
+        XCTAssertEqual(HostCatalog.formatUptime(720), "12m")
+        XCTAssertEqual(HostCatalog.formatUptime(10_800), "3h")
+        XCTAssertEqual(HostCatalog.formatUptime(86_400), "1d")
+        XCTAssertEqual(HostCatalog.formatUptime(187_200), "2d 4h")
+    }
+
     func testSpawnResultDecodingUsesFixedCodes() {
         let command = String(repeating: "0f", count: 16)
         XCTAssertEqual(spawnResult(command.uppercased(), ok: true, session: "abc").commandID, command)

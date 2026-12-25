@@ -23,6 +23,7 @@ dev
 sdks
 scripts
 **/*.md
+!shim/skills/engram-portable/SKILL.md
 web/fixtures
 web/dev-*.ts
 web/*.test.ts

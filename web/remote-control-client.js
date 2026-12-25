@@ -1372,6 +1372,125 @@ export function buildDemoSessions(nowMs = Date.now()) {
 // Device grants are enforced independently by the host.
 const SESSION_RECORD = '\x1eedith-session:';
 const HOST_SESSION_ID = 'edith-host';
+const HOST_CATALOG_PREFIX = '\x1eedith-host-catalog:';
+
+export const HOST_KINDS = Object.freeze({
+  mac: Object.freeze({ id: 'mac', label: 'Mac', glyph: 'command', tone: 'neutral' }),
+  linux: Object.freeze({ id: 'linux', label: 'Linux', glyph: 'terminal', tone: 'neutral' }),
+  cloud: Object.freeze({ id: 'cloud', label: 'Cloud', glyph: 'cloud', tone: 'accent' }),
+});
+
+/** Returns display metadata for an allowlisted hostKind (`mac` | `linux` | `cloud`), or null. */
+export function hostKindMeta(kind) {
+  if (typeof kind !== 'string' || !Object.hasOwn(HOST_KINDS, kind)) return null;
+  return HOST_KINDS[kind];
+}
+
+/** Formats host uptime seconds compactly (`45s`, `12m`, `3h`, `1d`, `2d 4h`). */
+export function formatHostUptime(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  const total = Math.floor(sec);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m`;
+  if (total < 86400) return `${Math.floor(total / 3600)}h`;
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+function cleanHostText(value, maxLen = 160) {
+  if (typeof value !== 'string') return '';
+  let cleaned = '';
+  for (let i = 0; i < value.length; i++) {
+    const cp = value.charCodeAt(i);
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) {
+      cleaned += ' ';
+    } else {
+      cleaned += value[i];
+    }
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+/**
+ * Validates and normalizes an `edith-host-catalog:` v1 payload.
+ * Preserves optional Cloud Host metadata (`hostKind`, `hostOs`, `hostArch`, `uptimeSec`).
+ * Returns null if `v !== 1` or malformed.
+ */
+export function normalizeHostCatalog(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.v !== 'number' || raw.v !== 1) return null;
+
+  const hostKind = typeof raw.hostKind === 'string' && Object.hasOwn(HOST_KINDS, raw.hostKind)
+    ? raw.hostKind
+    : null;
+  const hostOs = cleanHostText(raw.hostOs, 32) || null;
+  const hostArch = cleanHostText(raw.hostArch, 32) || null;
+  const uptimeSec = typeof raw.uptimeSec === 'number' && Number.isSafeInteger(raw.uptimeSec) && raw.uptimeSec >= 0
+    ? raw.uptimeSec
+    : null;
+  const caps = typeof raw.caps === 'number' && Number.isSafeInteger(raw.caps) && raw.caps >= 0
+    ? raw.caps
+    : null;
+  const features = Array.isArray(raw.features)
+    ? raw.features.filter(f => typeof f === 'string').slice(0, 32)
+    : [];
+  const maxRemoteSessions = typeof raw.limits?.maxRemoteSessions === 'number'
+    && Number.isSafeInteger(raw.limits.maxRemoteSessions)
+    && raw.limits.maxRemoteSessions >= 0
+    ? raw.limits.maxRemoteSessions
+    : null;
+
+  const seenAgents = new Set();
+  const agents = [];
+  if (Array.isArray(raw.agents)) {
+    for (const item of raw.agents.slice(0, 32)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const id = typeof item.id === 'string' ? item.id : '';
+      if (!/^[a-z0-9_-]{1,32}$/.test(id) || seenAgents.has(id)) continue;
+      seenAgents.add(id);
+      const label = cleanHostText(item.label, 160) || id;
+      agents.push({
+        id,
+        label,
+        installed: item.installed === true,
+        wrapped: item.wrapped === true,
+      });
+    }
+  }
+
+  const seenRepos = new Set();
+  const repos = [];
+  if (Array.isArray(raw.repos)) {
+    for (const item of raw.repos.slice(0, 50)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const id = typeof item.id === 'string' ? item.id : '';
+      const path = typeof item.path === 'string' ? item.path : '';
+      if (!/^[0-9a-f]{16}$/i.test(id) || !path.startsWith('/') || seenRepos.has(id)) continue;
+      if (hasDisallowedTitleControlChar(path) || UTF8_ENCODER.encode(path).byteLength > 1024) continue;
+      seenRepos.add(id);
+      const fallback = path.split('/').filter(Boolean).pop() || path;
+      const name = cleanHostText(item.name, 160) || fallback;
+      const lastActiveMs = typeof item.lastActiveMs === 'number' && Number.isSafeInteger(item.lastActiveMs)
+        ? item.lastActiveMs
+        : 0;
+      repos.push({ id, name, path, lastActiveMs });
+    }
+  }
+
+  return {
+    host: cleanHostText(raw.host, 160),
+    hostKind,
+    hostOs,
+    hostArch,
+    uptimeSec,
+    caps,
+    features,
+    maxRemoteSessions,
+    agents,
+    repos,
+  };
+}
 
 function sessionDisplay(raw) {
   const clean = value => typeof value === 'string' ? value.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim() : '';
@@ -1467,6 +1586,7 @@ export function createRemoteControlClient({
     devices: [],
     bindings: readStoredBindings(keyScope),
     liveDeviceId: null,
+    hostCatalog: null,
     pairingOffer: null,
     relayToken: null,
     connectionState: 'idle',
@@ -1822,6 +1942,7 @@ export function createRemoteControlClient({
       commit(prev => ({
         ...prev,
         liveDeviceId: null,
+        hostCatalog: null,
         connectionState: prev.connectionState === 'connected' || prev.connectionState === 'connecting'
           ? 'disconnected'
           : prev.connectionState,
@@ -1960,7 +2081,17 @@ export function createRemoteControlClient({
       return;
     }
     if (body === 'Pong') return;
-    if (sessionId === HOST_SESSION_ID) return;
+    if (sessionId === HOST_SESSION_ID) {
+      const text = body?.Event?.Output?.Text;
+      if (typeof text === 'string' && text.startsWith(HOST_CATALOG_PREFIX)) {
+        try {
+          const parsed = JSON.parse(text.slice(HOST_CATALOG_PREFIX.length));
+          const catalog = normalizeHostCatalog(parsed);
+          if (catalog) commit({ hostCatalog: catalog });
+        } catch { /* ignore malformed host catalog */ }
+      }
+      return;
+    }
     if (!body || typeof body !== 'object') return;
     const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
 
@@ -2473,7 +2604,7 @@ export function createRemoteControlClient({
               // and gate IDs can recur on another host or a replacement holder.
               commit({
                 connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '',
-                sessions: [], activeSessionId: null, pendingSnapshotSessions: [], viewMode: 'cards',
+                hostCatalog: null, sessions: [], activeSessionId: null, pendingSnapshotSessions: [], viewMode: 'cards',
               });
               settle({ ok: true, deviceId: cleanDeviceId });
             }
@@ -3107,6 +3238,13 @@ export function createRemoteControlClient({
     return { ok: true, exampleOnly: true, feedback };
   }
 
+  function applyHostCatalog(rawCatalog) {
+    const catalog = normalizeHostCatalog(rawCatalog);
+    if (!catalog) return { ok: false, reason: 'invalid_host_catalog' };
+    commit({ hostCatalog: catalog });
+    return { ok: true, hostCatalog: catalog };
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -3126,6 +3264,7 @@ export function createRemoteControlClient({
     selectSession,
     setViewMode,
     setAutonomy,
+    applyHostCatalog,
     applyPatch,
     applyTranscriptBatch,
     applySurfaceUpdate,
