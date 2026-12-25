@@ -247,11 +247,12 @@ final class EdithRelaySession: ObservableObject {
     enum Route: Equatable { case host, session, ignore }
 
     /// Decides where an authenticated envelope goes. `edith-host` is consumed
-    /// before session creation; only Event, Terminal and Transcript bodies reach sessions.
+    /// before session creation; only Event, Terminal, Transcript and Surface bodies reach sessions.
     nonisolated static func route(_ envelope: SessionEnvelope) -> Route {
         if envelope.id == HostEvents.sessionID { return .host }
         let body = envelope.body as? WireObject
-        return body?["Event"] != nil || body?["Terminal"] != nil || body?["Transcript"] != nil ? .session : .ignore
+        return body?["Event"] != nil || body?["Terminal"] != nil || body?["Transcript"] != nil || body?["Surface"] != nil
+            ? .session : .ignore
     }
 
     private func handleHost(_ envelope: SessionEnvelope) {
@@ -378,6 +379,7 @@ final class EdithRelaySession: ObservableObject {
         case decide(SessionGate, GateChoice), pty(Data), interrupt, steer(String)
         case resize(cols: Int, rows: Int)
         case requestScrollback(beforeSeq: UInt64?, limit: Int)
+        case surfaceInteract(surfaceID: String, rev: UInt64, actionID: String, selectedIDs: [String], note: String?)
     }
 
     func permits(_ command: Command, in session: LiveSession) -> Bool {
@@ -402,7 +404,43 @@ final class EdithRelaySession: ObservableObject {
         case .requestScrollback(_, let limit):
             return live.tier == "LivePty" && caps.contains(.view) && live.screen.supportsTerminalExt
                 && (1...200).contains(limit)
+        case .surfaceInteract(let surfaceID, let rev, let actionID, let selectedIDs, let note):
+            let interaction = SurfaceInteraction(
+                commandID: Array(repeating: 0, count: 16),
+                surfaceID: surfaceID,
+                rev: rev,
+                actionID: actionID,
+                selectedIDs: selectedIDs,
+                note: note
+            )
+            guard !live.readOnly, caps.contains(.steer), interaction.isValid,
+                  let surface = live.surfaces.first(where: { $0.surfaceID == surfaceID }),
+                  surface.rev == rev,
+                  surface.actions.contains(where: { $0.id == actionID }) else {
+                return false
+            }
+            return true
         }
+    }
+
+    func sendSurfaceInteraction(
+        surfaceID: String,
+        rev: UInt64,
+        actionID: String,
+        selectedIDs: [String] = [],
+        note: String? = nil,
+        to session: LiveSession
+    ) async throws {
+        try await send(
+            .surfaceInteract(
+                surfaceID: surfaceID,
+                rev: rev,
+                actionID: actionID,
+                selectedIDs: selectedIDs,
+                note: note
+            ),
+            to: session
+        )
     }
 
     /// Starts an agent on the Mac via the reserved host channel. Delivery is
@@ -456,6 +494,17 @@ final class EdithRelaySession: ObservableObject {
                 "before_seq": before.map { String($0) as Any } ?? NSNull(),
                 "limit": limit
             ] as WireObject]]
+        case .surfaceInteract(let surfaceID, let rev, let actionID, let selectedIDs, let note):
+            let interaction = SurfaceInteraction(
+                commandID: SessionEnvelope.randomID(),
+                surfaceID: surfaceID,
+                rev: rev,
+                actionID: actionID,
+                selectedIDs: selectedIDs,
+                note: note
+            )
+            guard interaction.isValid else { throw RelayFailure.malformed }
+            body = interaction.wireBody
         }
         do {
             try await connection.send(body, id: session.id, epoch: session.epoch)

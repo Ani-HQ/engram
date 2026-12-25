@@ -1128,4 +1128,121 @@ final class SnapshotTests: XCTestCase {
         // Taller canvas so the full mix of cards including the diff renders cleanly in one visual pass.
         try await renderPair(view, baseName: "transcript-native-rpc", size: CGSize(width: 393, height: 1860))
     }
+
+    // MARK: Phase 3 — Visual Surfaces (Tag 10)
+
+    func testRenderSurfaceDiffReview() async throws {
+        let host = CapabilityTests.binding(caps: 31)
+        var session = try makeLivePtySession(id: "pty-surf", label: "Claude Code")
+        session.repo = "engram"
+        session.surfaces = [
+            SurfaceDoc(
+                surfaceID: "diff-review-1",
+                rev: 4,
+                title: "Review visual surface patch",
+                subtitle: "Adds declarative tag-10 rendering on iOS",
+                kind: .diffReview,
+                blocks: [
+                    .markdown(text: "Implemented `SurfaceView` with **native** Edith primitives and zero HTML execution."),
+                    .metrics(items: [
+                        SurfaceMetric(label: "Files", value: "5", tone: .neutral),
+                        SurfaceMetric(label: "Added", value: "+418", tone: .success),
+                        SurfaceMetric(label: "Warnings", value: "0", tone: .accent)
+                    ]),
+                    .keyValue(rows: [
+                        SurfaceKeyValue(key: "Branch", value: "feat/phase3-visual-surfaces"),
+                        SurfaceKeyValue(key: "Profile", value: "RichMobile · tag 10")
+                    ]),
+                    .diff(
+                        path: "Sources/Network/EdithRelaySession.swift",
+                        additions: 2,
+                        deletions: 1,
+                        hunk: """
+                        @@ -234,3 +234,4 @@
+                        -return body?["Event"] != nil || body?["Terminal"] != nil ? .session : .ignore
+                        +return body?["Event"] != nil || body?["Terminal"] != nil
+                        +    || body?["Transcript"] != nil || body?["Surface"] != nil ? .session : .ignore
+                        """
+                    ),
+                    .code(language: "swift", text: "relay.permits(.surfaceInteract(...), in: session)"),
+                    .progress(label: "Verification", current: 3, total: 4)
+                ],
+                actions: [
+                    SurfaceAction(id: "revise", label: "Request changes", style: .secondary, requiresConfirm: false),
+                    SurfaceAction(id: "apply", label: "Approve patch", style: .primary, requiresConfirm: false)
+                ],
+                timestampMS: 1_700_000_000_500
+            )
+        ]
+
+        let model = AppModel()
+        model.installForTesting(gateway: try await makeSignedInGateway(), hosts: [host], activeHost: host, hasLoadedRequests: true)
+        model.relay.installForTesting(binding: host, state: .connected, sessions: [session])
+
+        let view = NavigationStack {
+            SessionDetailView(id: session.id, epoch: session.epoch, initialTerminalPane: .surface)
+        }
+        .environmentObject(model)
+        .environmentObject(model.relay)
+        .environmentObject(model.notifications)
+
+        try await renderPair(view, baseName: "surface-diff-review", size: CGSize(width: 393, height: 1080))
+    }
+
+    func testRenderSurfaceDecision() async throws {
+        let decisionDoc = SurfaceDoc(
+            surfaceID: "decision-1",
+            rev: 2,
+            title: "Choose rollout strategy",
+            subtitle: "Applies to gateway and relay workers",
+            kind: .decision,
+            blocks: [
+                .notice(tone: .warning, text: "Staging rollout is recommended before promoting to production."),
+                .choices(
+                    groupID: "rollout",
+                    prompt: "Target environment",
+                    multi: false,
+                    options: [
+                        SurfaceChoice(id: "staging", label: "Staging first", description: "Canary 10% traffic for 30 minutes"),
+                        SurfaceChoice(id: "prod", label: "Direct to production", description: "Skips staging soak window")
+                    ]
+                ),
+                .checklist(
+                    groupID: "preflight",
+                    items: [
+                        SurfaceChecklistItem(id: "tests", label: "Swift unit tests green", checked: true),
+                        SurfaceChecklistItem(id: "snapshots", label: "Light & Dark snapshots inspected", checked: true),
+                        SurfaceChecklistItem(id: "rollback", label: "Rollback tag recorded", checked: false)
+                    ]
+                ),
+                .timeline(steps: [
+                    SurfaceTimelineStep(label: "Build EdithMobileFFI", detail: "arm64 + simulator", status: .done),
+                    SurfaceTimelineStep(label: "Awaiting rollout choice", detail: "Requires decision", status: .active),
+                    SurfaceTimelineStep(label: "Publish release", detail: nil, status: .pending)
+                ])
+            ],
+            actions: [
+                SurfaceAction(id: "abort", label: "Abort", style: .destructive, requiresConfirm: true),
+                SurfaceAction(id: "confirm", label: "Confirm rollout", style: .primary, requiresConfirm: false)
+            ],
+            timestampMS: 1_700_000_000_600
+        )
+
+        let view = NavigationStack {
+            ScrollView {
+                SurfaceView(
+                    doc: decisionDoc,
+                    canInteract: true,
+                    initialChoices: ["rollout": ["staging"]]
+                ) { _, _, _ in true }
+                .padding(.horizontal, DS.s4)
+                .padding(.vertical, DS.s4)
+            }
+            .background(Theme.paper)
+            .navigationTitle("Claude Code")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+
+        try await renderPair(view, baseName: "surface-decision", size: CGSize(width: 393, height: 960))
+    }
 }
