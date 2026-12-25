@@ -86,6 +86,116 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertNil(BrandCatalog.resolve("unknown-agent-xyz"))
     }
 
+    func testGenericReportedHeadlinesMetadataAndEdithCopyNormalization() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let formatter = ISO8601DateFormatter()
+        let twentyOneHoursAgo = formatter.string(from: now.addingTimeInterval(-21 * 3600))
+
+        for (title, kind, expectedLabel) in [
+            ("Work is blocked", "blocked", "Blocked"),
+            ("An agent has a question", "question", "Question"),
+            ("An agent reported a failure", "failed", "Failed")
+        ] {
+            var json = InboxFixture.question
+            json["id"] = "erp_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210_b_0"
+            json["source"] = "reported"
+            json["title"] = title
+            json["kind"] = kind
+            json["product"] = "claude-code"
+            json["project"] = "inference"
+            json["taskId"] = "task_0123456789abcdef0123456789abcdef"
+            json["summary"] = "Waiting on CI credentials for deploy"
+            json["reason"] = "Retry after secret rotation."
+            json["canDecide"] = false
+            json["operation"] = [:] as [String: String]
+            json["operationDigest"] = NSNull()
+            json["nativeOptions"] = nil
+            json["createdAt"] = twentyOneHoursAgo
+            json["decisionUnavailableReason"] = "This is an agent report. Engram has no verified response channel for it."
+
+            let item = try decode(json)
+            XCTAssertTrue(item.isGenericReportedTitle)
+            XCTAssertEqual(item.displayHeadline, "Waiting on CI credentials for deploy")
+            XCTAssertEqual(item.kindBadgeLabel, expectedLabel)
+            XCTAssertEqual(item.rowMetadataSegments(relativeTo: now), ["Claude Code", "inference", "21h ago"])
+            XCTAssertEqual(item.detailMetadataSegments(relativeTo: now), ["Agent report", "Claude Code", "inference", "21h ago"])
+            XCTAssertEqual(item.displayUnavailableReason, "This is an agent report. Edith has no verified response channel for it.")
+            XCTAssertFalse(item.displayUnavailableReason.contains("Engram"))
+            XCTAssertEqual(item.reportCopyText, "Waiting on CI credentials for deploy\n\nRetry after secret rotation.")
+            XCTAssertEqual(
+                item.webTaskURL(baseURL: URL(string: "https://engram.ani.computer")!)?.absoluteString,
+                "https://engram.ani.computer/app#jobs?job=task_0123456789abcdef0123456789abcdef"
+            )
+        }
+
+        XCTAssertEqual(gatewayProblem(URLError(.timedOut)), "The gateway is taking longer than usual.")
+    }
+
+    func testGatewaySessionOptionalEmailDecoding() throws {
+        let legacyData = Data(#"{"token":"ens_legacy","workspaceID":7,"workspaceName":"Ani HQ"}"#.utf8)
+        let legacy = try JSONDecoder().decode(GatewaySession.self, from: legacyData)
+        XCTAssertNil(legacy.email)
+        XCTAssertEqual(legacy.workspaceID, 7)
+        XCTAssertEqual(legacy.workspaceName, "Ani HQ")
+
+        let modernData = Data(#"{"token":"ens_modern","email":"ani@example.invalid","workspaceID":7,"workspaceName":"Ani HQ"}"#.utf8)
+        let modern = try JSONDecoder().decode(GatewaySession.self, from: modernData)
+        XCTAssertEqual(modern.email, "ani@example.invalid")
+    }
+
+    func testRemoteDeviceOptionalMetadataDecoding() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let formatter = ISO8601DateFormatter()
+        let fiveMinutesAgo = formatter.string(from: now.addingTimeInterval(-300))
+
+        let minimalData = Data(#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","label":"iPhone","kind":"ios","hostId":"Mac Studio"}"#.utf8)
+        let minimal = try JSONDecoder().decode(RemoteDevice.self, from: minimalData)
+        XCTAssertNil(minimal.displayProfile)
+        XCTAssertNil(minimal.capsMask)
+        XCTAssertNil(minimal.connected)
+        XCTAssertNil(minimal.capabilitySummary)
+        XCTAssertEqual(minimal.metadataSegments(includeShortID: true, relativeTo: now), ["Mac Studio", "#aaaaaa"])
+
+        let liveJSON: [String: Any] = [
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "label": "iPhone",
+            "kind": "ios",
+            "displayProfile": "RichMobile",
+            "sigAlg": "EcdsaP256",
+            "hostId": "Mac Studio",
+            "capsMask": 31,
+            "connected": true,
+            "lastSeenAt": fiveMinutesAgo
+        ]
+        let live = try JSONDecoder().decode(RemoteDevice.self, from: JSONSerialization.data(withJSONObject: liveJSON))
+        XCTAssertEqual(live.capabilitySummary, "Live control")
+        XCTAssertEqual(live.relativeStatusText(relativeTo: now), "Connected")
+
+        let approveJSON: [String: Any] = [
+            "id": "cccccccccccccccccccccccccccccccc",
+            "label": "iPhone",
+            "kind": "ios",
+            "hostId": "Mac Studio",
+            "capsMask": 3,
+            "lastSeenAt": fiveMinutesAgo
+        ]
+        let approve = try JSONDecoder().decode(RemoteDevice.self, from: JSONSerialization.data(withJSONObject: approveJSON))
+        XCTAssertEqual(approve.capabilitySummary, "View & approve")
+        XCTAssertEqual(approve.relativeStatusText(relativeTo: now), "Seen 5m ago")
+
+        let viewOnlyJSON: [String: Any] = [
+            "id": "dddddddddddddddddddddddddddddddd",
+            "label": "iPhone",
+            "kind": "ios",
+            "hostId": "Mac Studio",
+            "capsMask": 1,
+            "createdAt": fiveMinutesAgo
+        ]
+        let viewOnly = try JSONDecoder().decode(RemoteDevice.self, from: JSONSerialization.data(withJSONObject: viewOnlyJSON))
+        XCTAssertEqual(viewOnly.capabilitySummary, "View only")
+        XCTAssertEqual(viewOnly.relativeStatusText(relativeTo: now), "Added 5m ago")
+    }
+
     private func decode(_ fields: [String: Any]) throws -> AttentionRequest {
         try JSONDecoder().decode(AttentionRequest.self, from: JSONSerialization.data(withJSONObject: fields))
     }

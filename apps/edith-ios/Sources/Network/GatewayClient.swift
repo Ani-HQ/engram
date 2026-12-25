@@ -2,9 +2,74 @@ import CryptoKit
 import Foundation
 
 struct RemoteDevice: Decodable, Equatable, Identifiable {
-    let id, label, kind, displayProfile, sigAlg, hostId: String
-    let capsMask: Int
+    let id, label, kind: String
+    let displayProfile: String?
+    let sigAlg: String?
+    let hostId: String
+    let capsMask: Int?
     let createdAt, revokedAt, lastSeenAt: String?
+    let connected: Bool?
+
+    init(
+        id: String,
+        label: String,
+        kind: String,
+        displayProfile: String? = nil,
+        sigAlg: String? = nil,
+        hostId: String,
+        capsMask: Int? = nil,
+        createdAt: String? = nil,
+        revokedAt: String? = nil,
+        lastSeenAt: String? = nil,
+        connected: Bool? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.displayProfile = displayProfile
+        self.sigAlg = sigAlg
+        self.hostId = hostId
+        self.capsMask = capsMask
+        self.createdAt = createdAt
+        self.revokedAt = revokedAt
+        self.lastSeenAt = lastSeenAt
+        self.connected = connected
+    }
+
+    var capabilitySummary: String? {
+        guard let capsMask, DeviceCapabilities.isValidReported(capsMask) else { return nil }
+        let caps = DeviceCapabilities(mask: capsMask)
+        if caps.contains(.ptyWrite) || caps.contains(.spawn) {
+            return "Live control"
+        }
+        if caps.contains(.decide) || caps.contains(.steer) {
+            return "View & approve"
+        }
+        return "View only"
+    }
+
+    var shortID: String {
+        String(id.prefix(6)).lowercased()
+    }
+
+    func relativeStatusText(relativeTo now: Date = .now) -> String? {
+        if connected == true { return "Connected" }
+        if let lastSeenAt, let date = AttentionRequest.parseISO8601(lastSeenAt) {
+            return "Seen " + AttentionRequest.relativeAge(from: date, relativeTo: now)
+        }
+        if let createdAt, let date = AttentionRequest.parseISO8601(createdAt) {
+            return "Added " + AttentionRequest.relativeAge(from: date, relativeTo: now)
+        }
+        return nil
+    }
+
+    func metadataSegments(includeShortID: Bool = false, relativeTo now: Date = .now) -> [String] {
+        var parts = [hostId]
+        if let capabilitySummary { parts.append(capabilitySummary) }
+        if let status = relativeStatusText(relativeTo: now) { parts.append(status) }
+        if includeShortID { parts.append("#\(shortID)") }
+        return parts
+    }
 }
 
 struct Revocation: Decodable {
@@ -45,7 +110,7 @@ func gatewayProblem(_ error: Error) -> String {
     if let error = error as? GatewayError { return error.localizedDescription }
     if let urlError = error as? URLError {
         if urlError.code == .timedOut {
-            return "The gateway is taking longer than usual. Pull down to retry."
+            return "The gateway is taking longer than usual."
         }
         return "Couldn’t reach the gateway. Check the address and your connection."
     }
@@ -87,6 +152,7 @@ final class GatewayClient {
     private var session: GatewaySession?
     var workspaceID: Int? { session?.workspaceID }
     var workspaceName: String? { session?.workspaceName }
+    var email: String? { session?.email }
     private var attentionPath = "/api/attention"
     private var requests: [AttentionRequest] = []
     private var fetchedRequests: [String: AttentionRequest] = [:]
@@ -263,6 +329,7 @@ final class GatewayClient {
     ) throws -> HostBinding {
         guard let id = Data(gatewayHex: device.id, count: 16), device.revokedAt == nil,
               device.displayProfile == "RichMobile", device.sigAlg == "EcdsaP256", !device.hostId.isEmpty,
+              let capsMask = device.capsMask,
               let ed = Data(gatewayHex: hostEd25519PubHex, count: 32),
               let x = Data(gatewayHex: hostX25519PubHex, count: 32) else { throw GatewayError.invalidResponse }
         return HostBinding(
@@ -270,7 +337,7 @@ final class GatewayClient {
             hostEd25519: ed, hostX25519: x,
             relayURL: try relayUrl.map { try Self.checkedURL($0, socket: true) },
             lanURL: try lanUrl.map { try Self.checkedURL($0, socket: true) },
-            capsMask: device.capsMask
+            capsMask: capsMask
         )
     }
 
