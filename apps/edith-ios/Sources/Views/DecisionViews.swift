@@ -4,11 +4,22 @@ import UIKit
 struct AttentionRow: View {
     let headline: String
     let metadata: String
+    var metadataSegments: [String]? = nil
+    var kindLabel: String? = nil
+    var kindTone: StatusTone = .neutral
     var isCommand = false
     var actionable = true
+    var isReadOnly = false
     var statusLabel: String? = nil
     var statusTone: StatusTone = .neutral
     var brand: String? = nil
+
+    private var resolvedSegments: [String] {
+        if let metadataSegments, !metadataSegments.isEmpty {
+            return metadataSegments
+        }
+        return metadata.components(separatedBy: " · ")
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: DS.s3) {
@@ -18,35 +29,68 @@ struct AttentionRow: View {
                 fallbackGlyph: isCommand ? "terminal" : "inbox"
             )
             VStack(alignment: .leading, spacing: DS.s1) {
+                if let kindLabel {
+                    HStack(spacing: DS.s1) {
+                        StatusDot(
+                            color: actionable ? Theme.accent : kindTone.dotColor,
+                            size: 6
+                        )
+                        Text(kindLabel)
+                            .font(Theme.micro)
+                            .foregroundStyle(actionable ? Theme.accent : kindTone.foreground)
+                    }
+                }
+
                 Text(headline)
                     .font(isCommand ? Theme.mono.weight(.medium) : Theme.rowTitle)
                     .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                HStack(spacing: DS.s2) {
-                    StatusDot(
-                        color: actionable ? Theme.accent : statusTone.dotColor.opacity(0.75),
-                        size: 6
-                    )
-                    Text(metadata)
-                        .font(Theme.meta)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+                HStack(alignment: .center, spacing: DS.s2) {
+                    if kindLabel == nil {
+                        StatusDot(
+                            color: actionable ? Theme.accent : statusTone.dotColor.opacity(0.75),
+                            size: 6
+                        )
+                    }
+                    MetadataFlow(segments: resolvedSegments, font: Theme.meta, color: Theme.muted)
                     if let statusLabel {
                         StatusPill(label: statusLabel, tone: statusTone, dot: false, compact: true)
-                    } else if !actionable {
-                        StatusPill(label: "Read-only", tone: .neutral, dot: false, compact: true)
                     }
                 }
             }
             Spacer(minLength: DS.s1)
-            Glyph("chevron-right", size: DS.iconSM)
-                .foregroundStyle(Theme.muted)
+            HStack(spacing: DS.s2) {
+                if statusLabel == nil && (isReadOnly || !actionable) {
+                    Glyph("eye", size: 13)
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityLabel("Read-only")
+                }
+                Glyph("chevron-right", size: DS.iconSM)
+                    .foregroundStyle(Theme.muted)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         .padding(.vertical, DS.s2)
         .contentShape(Rectangle())
+    }
+}
+
+private struct ConditionalSearchable: ViewModifier {
+    let isEnabled: Bool
+    @Binding var text: String
+    let prompt: String
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .searchable(text: $text, prompt: prompt)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } else {
+            content
+        }
     }
 }
 
@@ -86,7 +130,7 @@ struct AttentionInboxView: View {
             ? model.actionableRequests
             : model.allInboxRequests
         return source.filter {
-            matches($0.displayHeadline, $0.title, $0.summary, $0.commandPreview, $0.productDisplayName, $0.product, $0.project)
+            matches($0.displayHeadline, $0.title, $0.summary, $0.commandPreview, $0.productDisplayName, $0.product, $0.project, $0.kindBadgeLabel)
         }
     }
 
@@ -107,7 +151,16 @@ struct AttentionInboxView: View {
         case "decision_queued": ("Queued", .accent)
         case "decision_returned": ("Returned", .success)
         case "acknowledged": ("Acknowledged", .success)
-        default: request.canDecide ? (nil, .accent) : ("Read-only", .neutral)
+        default: request.canDecide ? (nil, .accent) : (nil, .neutral)
+        }
+    }
+
+    private func kindTone(for request: AttentionRequest) -> StatusTone {
+        switch request.kind.lowercased() {
+        case "failed": .danger
+        case "blocked": .warning
+        case "question": .accent
+        default: .neutral
         }
     }
 
@@ -142,7 +195,13 @@ struct AttentionInboxView: View {
                 }
 
                 if let error = model.refreshError {
-                    Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
+                    Notice(
+                        text: error,
+                        icon: "circle-alert",
+                        tone: model.refreshErrorTone,
+                        actionTitle: "Retry",
+                        isActionLoading: model.refreshing
+                    ) {
                         Task { await model.refresh() }
                     }
                 }
@@ -162,13 +221,24 @@ struct AttentionInboxView: View {
                                 action: { query = "" },
                                 centered: true
                             )
+                        } else if filter == .actionable && totalAllCount > 0 {
+                            let allReadOnly = model.awaitingConfirmationRequests.isEmpty
+                            let itemWord = totalAllCount == 1 ? "item" : "items"
+                            EmptyStateCard(
+                                glyph: "inbox",
+                                title: "No actionable requests",
+                                message: allReadOnly
+                                    ? "\(totalAllCount) read-only \(itemWord) in All"
+                                    : "\(totalAllCount) \(itemWord) in All",
+                                actionTitle: "View All",
+                                action: { filter = .all },
+                                centered: true
+                            )
                         } else if model.isPartialInbox {
                             EmptyStateCard(
                                 glyph: "inbox",
                                 title: model.moreRequests ? "Nothing on this page" : "No requests listed",
-                                message: model.moreRequests && model.moreReported
-                                    ? "Showing latest 200 requests. Older open tasks were not checked."
-                                    : (model.moreRequests ? "Showing latest 200 requests. Pull down to refresh." : "Older open tasks were not checked."),
+                                message: "Pull down to check again.",
                                 actionTitle: "Refresh",
                                 action: { Task { await model.refresh() } },
                                 centered: true
@@ -190,10 +260,12 @@ struct AttentionInboxView: View {
                             if index > 0 {
                                 InsetDivider(inset: rowDividerInset)
                             }
+                            let segments = [item.session.displayTitle, item.gate.shortRepoName].compactMap { $0 }
                             NavigationLink(value: Destination.session(item.session.id, item.session.epoch)) {
                                 AttentionRow(
                                     headline: item.gate.parsedSummary.body,
-                                    metadata: [item.session.displayTitle, item.gate.shortRepoName].compactMap { $0 }.joined(separator: " · "),
+                                    metadata: segments.joined(separator: " · "),
+                                    metadataSegments: segments,
                                     isCommand: item.gate.bodyIsCode,
                                     actionable: true,
                                     brand: item.session.displayTitle
@@ -208,12 +280,17 @@ struct AttentionInboxView: View {
                                 InsetDivider(inset: rowDividerInset)
                             }
                             let badge = rowStatus(for: request)
+                            let segments = request.rowMetadataSegments()
                             NavigationLink(value: Destination.request(request.id)) {
                                 AttentionRow(
                                     headline: request.displayHeadline,
                                     metadata: request.metadataLine,
+                                    metadataSegments: segments,
+                                    kindLabel: request.kindBadgeLabel,
+                                    kindTone: kindTone(for: request),
                                     isCommand: request.isCommandHeadline,
                                     actionable: request.canDecide,
+                                    isReadOnly: !request.canDecide && request.status == "pending",
                                     statusLabel: badge.label,
                                     statusTone: badge.tone,
                                     brand: request.product
@@ -233,7 +310,11 @@ struct AttentionInboxView: View {
         .foregroundStyle(Theme.ink)
         .navigationTitle("Requests")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Search commands, agents, or projects")
+        .modifier(ConditionalSearchable(
+            isEnabled: !filteredGates.isEmpty || !filteredRequests.isEmpty || !trimmedQuery.isEmpty,
+            text: $query,
+            prompt: "Search requests, agents, repos"
+        ))
         .refreshable { await model.refresh() }
     }
 }
@@ -253,7 +334,13 @@ struct AttentionDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s4) {
                 if let error = lookupError ?? model.refreshError {
-                    Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
+                    Notice(
+                        text: error,
+                        icon: "circle-alert",
+                        tone: lookupError != nil ? .danger : model.refreshErrorTone,
+                        actionTitle: "Retry",
+                        isActionLoading: model.refreshing || lookupState == .loading
+                    ) {
                         Task { await loadDetail() }
                     }
                 }
@@ -348,18 +435,6 @@ struct NativeReview: View {
         }
     }
 
-    private var headerMetadata: String {
-        let prefix = request.provenance.detailLabel
-        return [prefix, request.productDisplayName, request.project, request.relativeAgeText()]
-            .compactMap { value -> String? in
-                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-                    return nil
-                }
-                return trimmed
-            }
-            .joined(separator: " · ")
-    }
-
     var body: some View {
         SurfaceCard(
             background: Theme.surface,
@@ -376,9 +451,11 @@ struct NativeReview: View {
                             .font(Theme.sectionTitle)
                             .foregroundStyle(Theme.ink)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(headerMetadata)
-                            .font(Theme.meta)
-                            .foregroundStyle(Theme.muted)
+                        MetadataFlow(
+                            segments: request.detailMetadataSegments(),
+                            font: Theme.meta,
+                            color: Theme.muted
+                        )
                         if let host = request.host, !host.isEmpty {
                             Text(host)
                                 .font(Theme.monoSmall)
@@ -459,12 +536,43 @@ struct NativeReview: View {
                     let info = statusDisplay
                     StatusPill(label: info.text, tone: info.tone, dot: true, pulsing: info.pulsing)
                 } else if !request.canDecide {
-                    HStack(alignment: .center, spacing: DS.s2) {
+                    VStack(alignment: .leading, spacing: DS.s2) {
                         StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                        Text(request.decisionUnavailableReason ?? "Review in the agent.")
+                        Text(request.displayUnavailableReason)
                             .font(Theme.secondary)
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: DS.s2) {
+                            CopyChip(
+                                text: request.reportCopyText,
+                                title: "Copy",
+                                glyph: "copy",
+                                alignment: .leading,
+                                accessibilityLabel: "Copy agent report"
+                            )
+                            if let taskURL = request.webTaskURL(baseURL: model.gateway?.baseURL ?? GatewayClient.defaultBaseURL) {
+                                Link(destination: taskURL) {
+                                    HStack(spacing: 4) {
+                                        Glyph("external-link", size: 12)
+                                            .foregroundStyle(Theme.accent)
+                                        Text("Open on Web")
+                                            .font(Theme.micro)
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.accentTint, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
+                                            .strokeBorder(Theme.accent.opacity(0.28), lineWidth: DS.hairline)
+                                    }
+                                    .frame(minHeight: DS.minTap, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
 

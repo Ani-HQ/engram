@@ -75,7 +75,7 @@ struct SignInForm: View {
                     Text("Email address")
                         .font(Theme.micro)
                         .foregroundStyle(Theme.muted)
-                    TextField("name@company.com", text: $email)
+                    TextField("", text: $email, prompt: Text(verbatim: "name@company.com").foregroundStyle(Theme.muted))
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
                         .textContentType(.emailAddress)

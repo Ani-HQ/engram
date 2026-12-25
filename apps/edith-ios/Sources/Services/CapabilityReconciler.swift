@@ -13,8 +13,8 @@ enum CapabilityReconciler {
     static func gatewayMask(for binding: HostBinding, in devices: [RemoteDevice]) -> Int? {
         guard let device = devices.first(where: {
             $0.id.lowercased() == binding.deviceID && $0.hostId == binding.hostID && $0.revokedAt == nil
-        }), DeviceCapabilities.isValidReported(device.capsMask) else { return nil }
-        return device.capsMask
+        }), let mask = device.capsMask, DeviceCapabilities.isValidReported(mask) else { return nil }
+        return mask
     }
 
     /// A gateway mirror never overrides what the host reported on this

@@ -133,7 +133,7 @@ struct PairDeviceView: View {
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("On your Mac: Edith menu bar › Pair Phone")
+                Text("On your Mac: Edith menu bar › Remote devices › + Pair")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -266,7 +266,7 @@ struct PairDeviceView: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    problem = "Code expired. Open Pair Phone for a new one."
+                    problem = "Code expired. Open Remote devices › + Pair for a new one."
                 }
                 return
             } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {
@@ -359,13 +359,15 @@ struct GatewaySection: View {
                                         .onTapGesture { hostFocused = true }
                                 }
 
-                                InsetDivider()
+                                if !isDefaultGateway {
+                                    InsetDivider()
 
-                                Button("Use default gateway") {
-                                    draft = GatewayClient.defaultBaseURL.absoluteString
+                                    Button("Use default gateway") {
+                                        draft = GatewayClient.defaultBaseURL.absoluteString
+                                    }
+                                    .buttonStyle(QuietAction())
+                                    .padding(.horizontal, -DS.s3)
                                 }
-                                .buttonStyle(QuietAction())
-                                .padding(.horizontal, -DS.s3)
                             }
                         }
 
@@ -391,12 +393,20 @@ struct GatewaySection: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save", action: save).disabled(!canSave)
+                        Button("Save", action: save)
+                            .foregroundStyle(canSave ? Theme.accent : Theme.muted.opacity(0.5))
+                            .disabled(!canSave)
                     }
                 }
             }
             .tint(Theme.accent)
         }
+    }
+
+    private var isDefaultGateway: Bool {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = try? GatewayClient.baseURL(trimmed) else { return false }
+        return url == GatewayClient.defaultBaseURL
     }
 
     private var canSave: Bool {

@@ -278,7 +278,7 @@ struct QRPairFlowSheet: View {
                 do { try model.signOut() } catch { signOutIssue = gatewayProblem(error) }
                 stage = .failed(signOutIssue ?? "Session expired. Scan a new code or sign in.")
             } catch GatewayError.status(409) {
-                stage = .failed("Code expired or used. Open Pair Phone for a new one.")
+                stage = .failed("Code expired or used. Open Remote devices › + Pair for a new one.")
             } catch {
                 stage = .failed(gatewayProblem(error))
             }
@@ -302,7 +302,7 @@ struct QRPairFlowSheet: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    stage = .failed("Code expired or used. Open Pair Phone for a new one.")
+                    stage = .failed("Code expired or used. Open Remote devices › + Pair for a new one.")
                 }
                 return
             } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {
@@ -384,7 +384,7 @@ struct QRManualEntryView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s5) {
-                Text("On your Mac: Edith menu bar › Pair Phone")
+                Text("On your Mac: Edith menu bar › Remote devices › + Pair")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -632,7 +632,8 @@ private struct QRCameraBody: View {
                     }
                 }
             case .notDetermined:
-                InlineLoader("Requesting camera access…", centered: true, variant: .orbit)
+                Theme.cameraBackdrop
+                    .ignoresSafeArea()
                     .task {
                         let granted = await AVCaptureDevice.requestAccess(for: .video)
                         authorization = granted ? .authorized : .denied

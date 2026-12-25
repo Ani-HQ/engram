@@ -24,7 +24,13 @@ struct FleetView: View {
                         .padding(.horizontal, DS.s5)
 
                     if let error = model.refreshError {
-                        Notice(text: error, icon: "circle-alert", tone: .danger, actionTitle: "Retry") {
+                        Notice(
+                            text: error,
+                            icon: "circle-alert",
+                            tone: model.refreshErrorTone,
+                            actionTitle: "Retry",
+                            isActionLoading: model.refreshing
+                        ) {
                             Task { await model.refresh() }
                         }
                         .padding(.horizontal, DS.s5)
@@ -35,6 +41,8 @@ struct FleetView: View {
                             .padding(.horizontal, DS.s5)
                     }
 
+                    let isSignedInUnpaired = model.activeHost == nil && model.gateway?.workspaceName != nil
+
                     if model.actionableCount > 0 {
                         attention
                             .padding(.horizontal, DS.s5)
@@ -42,12 +50,19 @@ struct FleetView: View {
 
                     if let host = model.activeHost {
                         sessions(host)
+                    } else if isSignedInUnpaired {
+                        if !model.passiveRequests.isEmpty || !model.awaitingConfirmationRequests.isEmpty || model.isPartialInbox {
+                            otherRequests
+                                .padding(.horizontal, DS.s5)
+                        }
+                        signedInUnpairedSection
+                            .padding(.horizontal, DS.s5)
                     } else {
                         onboarding
                             .padding(.horizontal, DS.s5)
                     }
 
-                    if !model.passiveRequests.isEmpty || !model.awaitingConfirmationRequests.isEmpty || model.isPartialInbox {
+                    if !isSignedInUnpaired && (!model.passiveRequests.isEmpty || !model.awaitingConfirmationRequests.isEmpty || model.isPartialInbox) {
                         otherRequests
                             .padding(.horizontal, DS.s5)
                     }
@@ -162,12 +177,20 @@ struct FleetView: View {
                 .scaledToFit()
                 .frame(width: 32, height: 32)
                 .accessibilityHidden(true)
-            Text("edith")
-                .font(Theme.screenTitle)
-                .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-                .layoutPriority(1)
-                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("edith")
+                    .font(Theme.screenTitle)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                    .accessibilityAddTraits(.isHeader)
+                if let workspaceName = model.gateway?.workspaceName, !workspaceName.isEmpty {
+                    Text(workspaceName)
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: DS.s2)
             ConnectionPill(state: relay.state, paired: model.activeHost != nil)
             Button { settings = true } label: {
@@ -225,7 +248,7 @@ struct FleetView: View {
                 Glyph("lock", size: DS.iconSM)
                     .foregroundStyle(Theme.muted)
                     .padding(.top, 2)
-                Text("On your Mac: Edith menu bar › Pair Phone")
+                Text("On your Mac: Edith menu bar › Remote devices › + Pair")
                     .font(Theme.meta)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -262,6 +285,63 @@ struct FleetView: View {
             .padding(.top, DS.s2)
         }
         .padding(.top, DS.s4)
+    }
+
+    private var signedInUnpairedSection: some View {
+        VStack(alignment: .leading, spacing: DS.s3) {
+            SectionHeader("Live sessions", uppercase: true)
+                .padding(.horizontal, DS.s1)
+
+            SurfaceCard(padding: DS.s4) {
+                VStack(alignment: .leading, spacing: DS.s3) {
+                    Text("Pair a Mac to view live sessions and respond directly.")
+                        .font(Theme.secondary)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        scanningQR = true
+                    } label: {
+                        HStack(spacing: DS.s2) {
+                            Glyph("link", size: DS.iconMD)
+                            Text("Pair a Mac")
+                        }
+                    }
+                    .buttonStyle(PrimaryAction())
+
+                    HStack(alignment: .top, spacing: DS.s2) {
+                        Glyph("lock", size: DS.iconSM)
+                            .foregroundStyle(Theme.muted)
+                            .padding(.top, 2)
+                        Text("On your Mac: Edith menu bar › Remote devices › + Pair")
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            NavigationLink(value: Destination.example) {
+                GroupedListCard {
+                    HStack(spacing: DS.s3) {
+                        IconTile("terminal", size: DS.markSM, tone: .neutral, iconSize: DS.iconSM)
+                        Text("Example session")
+                            .font(Theme.rowTitle)
+                            .foregroundStyle(Theme.ink)
+                        Spacer(minLength: DS.s2)
+                        StatusPill(label: "Preview", tone: .neutral, dot: false, compact: true)
+                        Glyph("chevron-right", size: DS.iconSM)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.vertical, DS.s3)
+                    .frame(minHeight: DS.minTap + 6)
+                    .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
+        }
     }
 
     // MARK: - Needs Attention Hero
@@ -317,10 +397,12 @@ struct FleetView: View {
                 }
                 switch item {
                 case .gate(let gateItem):
+                    let segments = [gateItem.session.displayTitle, gateItem.gate.shortRepoName].compactMap { $0 }
                     NavigationLink(value: Destination.session(gateItem.session.id, gateItem.session.epoch)) {
                         AttentionRow(
                             headline: gateItem.gate.parsedSummary.body,
-                            metadata: [gateItem.session.displayTitle, gateItem.gate.shortRepoName].compactMap { $0 }.joined(separator: " · "),
+                            metadata: segments.joined(separator: " · "),
+                            metadataSegments: segments,
                             isCommand: gateItem.gate.bodyIsCode,
                             actionable: true,
                             brand: gateItem.session.displayTitle
@@ -333,6 +415,8 @@ struct FleetView: View {
                         AttentionRow(
                             headline: request.displayHeadline,
                             metadata: request.metadataLine,
+                            metadataSegments: request.rowMetadataSegments(),
+                            kindLabel: request.kindBadgeLabel,
                             isCommand: request.isCommandHeadline,
                             actionable: true,
                             brand: request.product
