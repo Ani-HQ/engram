@@ -1043,4 +1043,89 @@ final class SnapshotTests: XCTestCase {
 
         try await renderPair(ScannerManualComposite(), baseName: "scanner-manual")
     }
+
+    // MARK: 18. NativeRpc Transcript View
+
+    func testRenderTranscriptNativeRpc() async throws {
+        let host = CapabilityTests.binding(caps: 31)
+        var session = try makeNativeRpcSession(id: "rpc-tx", withGate: true)
+        session.label = "Claude Code"
+        session.repo = "engram"
+        session.transcriptCursor = 4096
+        session.transcript = [
+            TranscriptItem(
+                id: "t-sys",
+                role: .system,
+                body: "Connected to live transcript stream",
+                timestampMS: 1_700_000_000_000
+            ),
+            TranscriptItem(
+                id: "t-user",
+                role: .user,
+                body: "Check why `cargo test -p edith-proto` fails on the batch bounds check.",
+                timestampMS: 1_700_000_000_050
+            ),
+            TranscriptItem(
+                id: "t-think",
+                role: .thinking,
+                title: "Thinking",
+                body: "Inspecting TranscriptExt::validate for duplicate IDs and body length checks.",
+                timestampMS: 1_700_000_000_100
+            ),
+            TranscriptItem(
+                id: "t-asst",
+                role: .assistant,
+                body: "I found the issue in `wire.rs` — let me run the targeted test first and show the patch.",
+                timestampMS: 1_700_000_000_150
+            ),
+            TranscriptItem(
+                id: "t-tool-use",
+                role: .toolUse,
+                title: "Bash",
+                body: "cargo test -p edith-proto transcript_ext",
+                timestampMS: 1_700_000_000_200
+            ),
+            TranscriptItem(
+                id: "t-tool-ok",
+                role: .toolResult,
+                title: "Read wire.rs",
+                body: (1...10).map { "line \($0): fn validate_batch(entries: &[TranscriptEntry]) -> Result<(), WireError>" }.joined(separator: "\n"),
+                timestampMS: 1_700_000_000_250
+            ),
+            TranscriptItem(
+                id: "t-tool-err",
+                role: .toolResult,
+                title: "Bash",
+                body: "error[E0308]: mismatched types\nexpected u64, found i64",
+                isError: true,
+                timestampMS: 1_700_000_000_300
+            ),
+            TranscriptItem(
+                id: "t-diff",
+                role: .diff,
+                title: "crates/edith-proto/src/wire.rs",
+                body: """
+                @@ -275,3 +275,3 @@
+                -if batch.entries.len() >= MAX_TRANSCRIPT_BATCH {
+                +if batch.entries.len() > MAX_TRANSCRIPT_BATCH {
+                     return Err(WireError::InvalidTranscript);
+                """,
+                timestampMS: 1_700_000_000_350
+            )
+        ]
+
+        let model = AppModel()
+        model.installForTesting(gateway: try await makeSignedInGateway(), hosts: [host], activeHost: host, hasLoadedRequests: true)
+        model.relay.installForTesting(binding: host, state: .connected, sessions: [session])
+
+        let view = NavigationStack {
+            SessionDetailView(id: session.id, epoch: session.epoch)
+        }
+        .environmentObject(model)
+        .environmentObject(model.relay)
+        .environmentObject(model.notifications)
+
+        // Taller canvas so the full mix of cards including the diff renders cleanly in one visual pass.
+        try await renderPair(view, baseName: "transcript-native-rpc", size: CGSize(width: 393, height: 1860))
+    }
 }

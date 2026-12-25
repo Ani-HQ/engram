@@ -125,4 +125,210 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertEqual(bashGate.toolBadge, "Bash")
         XCTAssertTrue(bashGate.bodyIsCode)
     }
+
+    // MARK: TranscriptExt (tag 9)
+
+    private func transcriptEnvelope(_ batch: WireObject, seq: UInt64) throws -> SessionEnvelope {
+        let envelope = SessionEnvelope(id: sessionID, epoch: epoch, sequence: seq, body: ["Transcript": ["Batch": batch]])
+        return try XCTUnwrap(SessionEnvelope.decode(envelope.encode()))
+    }
+
+    func testTranscriptDecodesThroughFFIWithNumberAndStringIntegers() throws {
+        var session = LiveSession(id: sessionID, epoch: epoch)
+        let numericBatch: WireObject = [
+            "cursor": 1024,
+            "entries": [
+                [
+                    "id": "u1",
+                    "role": "User",
+                    "title": NSNull(),
+                    "body": "Run tests",
+                    "is_error": false,
+                    "timestamp_ms": 1_700_000_000_100
+                ] as WireObject,
+                [
+                    "id": "t1",
+                    "role": "Thinking",
+                    "title": "Reasoning",
+                    "body": "Checking failing target",
+                    "is_error": false,
+                    "timestamp_ms": 1_700_000_000_110
+                ] as WireObject,
+                [
+                    "id": "tu1",
+                    "role": "ToolUse",
+                    "title": "Bash",
+                    "body": "cargo test",
+                    "is_error": false,
+                    "timestamp_ms": 1_700_000_000_120
+                ] as WireObject
+            ]
+        ]
+        let frame1 = try SessionEnvelope(
+            id: sessionID, epoch: epoch, sequence: 1,
+            body: ["Transcript": ["Batch": numericBatch]]
+        ).encode()
+        XCTAssertEqual(frame1[2], 9, "TranscriptExt wire tag must be 9")
+        let env1 = try XCTUnwrap(SessionEnvelope.decode(frame1))
+        XCTAssertNil(try session.apply(env1))
+        XCTAssertEqual(session.transcriptCursor, 1024)
+        XCTAssertEqual(session.transcript.map(\.id), ["u1", "t1", "tu1"])
+        XCTAssertEqual(session.transcript.map(\.role), [.user, .thinking, .toolUse])
+        XCTAssertNil(session.transcript[0].title)
+        XCTAssertEqual(session.transcript[2].title, "Bash")
+
+        let bigCursor: UInt64 = 9_007_199_254_740_993
+        let stringBatch: WireObject = [
+            "cursor": String(bigCursor),
+            "entries": [
+                [
+                    "id": "tr1",
+                    "role": "ToolResult",
+                    "title": "Bash",
+                    "body": "exit code 1",
+                    "is_error": true,
+                    "timestamp_ms": "1700000000130"
+                ] as WireObject,
+                [
+                    "id": "d1",
+                    "role": "Diff",
+                    "title": "src/lib.rs",
+                    "body": "-old\n+new",
+                    "is_error": false,
+                    "timestamp_ms": "1700000000140"
+                ] as WireObject,
+                [
+                    "id": "a1",
+                    "role": "Assistant",
+                    "title": NSNull(),
+                    "body": "Updated the check.",
+                    "is_error": false,
+                    "timestamp_ms": "1700000000150"
+                ] as WireObject,
+                [
+                    "id": "s1",
+                    "role": "System",
+                    "title": NSNull(),
+                    "body": "Session resumed",
+                    "is_error": false,
+                    "timestamp_ms": "1700000000160"
+                ] as WireObject
+            ]
+        ]
+        XCTAssertNil(try session.apply(try transcriptEnvelope(stringBatch, seq: 2)))
+        XCTAssertEqual(session.transcriptCursor, bigCursor)
+        XCTAssertEqual(session.transcript.count, 7)
+        XCTAssertEqual(session.transcript.map(\.role), [.user, .thinking, .toolUse, .toolResult, .diff, .assistant, .system])
+        XCTAssertTrue(session.transcript[3].isError)
+        XCTAssertEqual(session.transcript[3].timestampMS, 1_700_000_000_130)
+        XCTAssertEqual(session.transcript[4].title, "src/lib.rs")
+    }
+
+    func testTranscriptDedupChronologicalOrderAndTieStability() throws {
+        var session = LiveSession(id: sessionID, epoch: epoch)
+        let batch1: WireObject = [
+            "cursor": "10",
+            "entries": [
+                ["id": "b", "role": "Assistant", "title": NSNull(), "body": "second", "is_error": false, "timestamp_ms": 200] as WireObject,
+                ["id": "a", "role": "User", "title": NSNull(), "body": "first", "is_error": false, "timestamp_ms": 100] as WireObject,
+                ["id": "c", "role": "System", "title": NSNull(), "body": "tie-1", "is_error": false, "timestamp_ms": 200] as WireObject
+            ]
+        ]
+        XCTAssertNil(try session.apply(SessionEnvelope(id: sessionID, epoch: epoch, sequence: 1, body: ["Transcript": ["Batch": batch1]])))
+        XCTAssertEqual(session.transcript.map(\.id), ["a", "b", "c"])
+
+        // Update "b" in place and add another tie at 200ms.
+        let batch2: WireObject = [
+            "cursor": "20",
+            "entries": [
+                ["id": "b", "role": "Assistant", "title": "Updated", "body": "second-v2", "is_error": false, "timestamp_ms": 200] as WireObject,
+                ["id": "d", "role": "System", "title": NSNull(), "body": "tie-2", "is_error": false, "timestamp_ms": 200] as WireObject
+            ]
+        ]
+        XCTAssertNil(try session.apply(SessionEnvelope(id: sessionID, epoch: epoch, sequence: 2, body: ["Transcript": ["Batch": batch2]])))
+        XCTAssertEqual(session.transcript.map(\.id), ["a", "b", "c", "d"])
+        XCTAssertEqual(session.transcript[1].body, "second-v2")
+        XCTAssertEqual(session.transcript[1].title, "Updated")
+    }
+
+    func testTranscriptCapsAt200DroppingOldest() throws {
+        var session = LiveSession(id: sessionID, epoch: epoch)
+        var seq: UInt64 = 1
+        for start in stride(from: 0, to: 224, by: 32) {
+            let entries: [WireObject] = (start..<min(start + 32, 224)).map { idx in
+                [
+                    "id": "e\(idx)",
+                    "role": "Assistant",
+                    "title": NSNull(),
+                    "body": "message \(idx)",
+                    "is_error": false,
+                    "timestamp_ms": 1_000 + idx
+                ]
+            }
+            let batch: WireObject = ["cursor": String(start + entries.count), "entries": entries]
+            XCTAssertNil(try session.apply(try transcriptEnvelope(batch, seq: seq)))
+            seq += 1
+        }
+        XCTAssertEqual(session.transcript.count, LiveSession.maxTranscriptItems)
+        XCTAssertEqual(session.transcript.first?.id, "e24")
+        XCTAssertEqual(session.transcript.last?.id, "e223")
+    }
+
+    func testTranscriptIgnoresMalformedPayloadsSafely() throws {
+        var session = LiveSession(id: sessionID, epoch: epoch)
+        let valid: WireObject = [
+            "cursor": 50,
+            "entries": [
+                ["id": "ok-1", "role": "User", "title": NSNull(), "body": "hello", "is_error": false, "timestamp_ms": 10] as WireObject
+            ]
+        ]
+        XCTAssertNil(try session.apply(SessionEnvelope(id: sessionID, epoch: epoch, sequence: 1, body: ["Transcript": ["Batch": valid]])))
+
+        let malformedBodies: [Any] = [
+            "not-a-dict",
+            ["Wrong": [:]],
+            ["Batch": "not-a-dict"],
+            ["Batch": ["cursor": "nope", "entries": []]],
+            ["Batch": ["cursor": true, "entries": []]],
+            ["Batch": ["cursor": 60, "entries": "not-an-array"]],
+            ["Batch": ["cursor": 70, "entries": [["id": "", "role": "User", "title": NSNull(), "body": "x", "is_error": false, "timestamp_ms": 20]]]],
+            ["Batch": ["cursor": 80, "entries": [["id": "x1", "role": "Unknown", "title": NSNull(), "body": "x", "is_error": false, "timestamp_ms": 20]]]],
+            ["Batch": ["cursor": 90, "entries": [["id": "x2", "role": "User", "title": NSNull(), "body": "x", "is_error": 1, "timestamp_ms": 20]]]],
+            ["Batch": ["cursor": 95, "entries": [["id": "x3", "role": "User", "title": 42, "body": "x", "is_error": false, "timestamp_ms": 20]]]],
+            ["Batch": ["cursor": 99, "entries": [["id": "x4", "role": "User", "title": NSNull(), "body": 123, "is_error": false, "timestamp_ms": 20]]]]
+        ]
+        var seq: UInt64 = 2
+        for body in malformedBodies {
+            let env = SessionEnvelope(id: sessionID, epoch: epoch, sequence: seq, body: ["Transcript": body])
+            XCTAssertNil(try session.apply(env))
+            seq += 1
+        }
+        XCTAssertEqual(session.transcript.count, 1)
+        XCTAssertEqual(session.transcript.first?.id, "ok-1")
+        XCTAssertEqual(session.transcriptCursor, 50)
+        // Output fallback remains untouched when transcript entries are present or absent.
+        XCTAssertTrue(session.output.isEmpty)
+    }
+
+    @MainActor
+    func testRelayRoutesAndIngestsTranscriptEnvelopes() throws {
+        let env = SessionEnvelope(
+            id: sessionID, epoch: epoch, sequence: 1,
+            body: ["Transcript": ["Batch": [
+                "cursor": "42",
+                "entries": [
+                    ["id": "r1", "role": "Assistant", "title": NSNull(), "body": "Ready.", "is_error": false, "timestamp_ms": "1700000000000"] as WireObject
+                ]
+            ]]]
+        )
+        XCTAssertEqual(EdithRelaySession.route(env), .session)
+
+        let relay = EdithRelaySession()
+        let host = CapabilityTests.binding(caps: 31)
+        relay.installForTesting(binding: host, state: .connected, sessions: [])
+        try relay.ingestSessionForTesting(env)
+        XCTAssertEqual(relay.sessions.count, 1)
+        XCTAssertEqual(relay.sessions[0].transcriptCursor, 42)
+        XCTAssertEqual(relay.sessions[0].transcript.map(\.body), ["Ready."])
+    }
 }
