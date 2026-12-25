@@ -382,6 +382,56 @@ fn transcript_ext_tag_9_round_trips_through_ffi() {
 }
 
 #[test]
+fn surface_ext_tag_10_round_trips_through_ffi() {
+    let encode = |input: &[u8], profile: u8, out: &mut EdithBytes| unsafe {
+        edith_encode_envelope(input.as_ptr(), input.len(), profile, out)
+    };
+    let decode = |input: &[u8], profile: u8, out: &mut EdithBytes| unsafe {
+        edith_decode_envelope(input.as_ptr(), input.len(), profile, out)
+    };
+    let sample = json!({
+        "session_id": "claude-1",
+        "session_epoch": "18446744073709551610",
+        "seq": 6,
+        "timestamp_ms": 1_700_000_000_500i64,
+        "body": {
+            "Surface": {
+                "Update": {
+                    "surface_id": "surf-1",
+                    "rev": "9007199254740995",
+                    "title": "Decision needed",
+                    "subtitle": "Pick rollout mode",
+                    "kind": "Decision",
+                    "blocks": [
+                        { "Notice": { "tone": "Warning", "text": "Staging first recommended" } },
+                        { "Choices": {
+                            "group_id": "rollout",
+                            "prompt": "Where to deploy?",
+                            "multi": false,
+                            "options": [
+                                { "id": "staging", "label": "Staging", "description": null },
+                                { "id": "prod", "label": "Prod", "description": "Direct deploy" }
+                            ]
+                        }}
+                    ],
+                    "actions": [
+                        { "id": "confirm", "label": "Confirm", "style": "Primary", "requires_confirm": false }
+                    ],
+                    "timestamp_ms": 1_700_000_000_500i64
+                }
+            }
+        }
+    });
+    let input = serde_json::to_string(&sample).unwrap();
+    let frame = owned_bytes(|out| encode(input.as_bytes(), 0, out));
+    assert_eq!(frame[2], 10);
+    let back = owned_bytes(|out| decode(&frame, 0, out));
+    let decoded: proto::Envelope = serde_json::from_slice(&back).unwrap();
+    let expected: proto::Envelope = serde_json::from_str(&input).unwrap();
+    assert_eq!(decoded, expected);
+}
+
+#[test]
 fn failed_noise_handshake_releases_pending_handle_without_a_transport() {
     let secret = [7; 32];
     let pinned = proto::PublicKey::from(&proto::StaticSecret::from([9; 32])).to_bytes();

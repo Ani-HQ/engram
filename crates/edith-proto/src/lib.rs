@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod relay_wire;
 pub mod signing;
 pub mod snapshot;
+pub mod surface;
 pub mod types;
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -33,6 +34,7 @@ pub use metrics::*;
 pub use relay_wire::*;
 pub use signing::*;
 pub use snapshot::*;
+pub use surface::*;
 pub use types::*;
 #[cfg(feature = "wasm")]
 pub use wasm::*;
