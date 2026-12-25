@@ -53,6 +53,21 @@ function formatClockTime(iso) {
   }
 }
 
+function formatTranscriptTime(timestampMs) {
+  if (timestampMs == null || timestampMs === '') return '';
+  try {
+    const bi = typeof timestampMs === 'bigint' ? timestampMs : BigInt(String(timestampMs).trim());
+    if (bi < -8_640_000_000_000_000n || bi > 8_640_000_000_000_000n) return '';
+    const ms = Number(bi);
+    if (!Number.isFinite(ms)) return '';
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
 function formatFanOutValue(metrics) {
   const value = Number(metrics?.maxParallelAgents) || 0;
   if (value <= 0) return '—';
@@ -344,7 +359,171 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
   return wrap;
 }
 
-export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } = {}) {
+export function renderTranscript(entries, session = null, { openDisclosures = null } = {}) {
+  const container = h(
+    'section',
+    {
+      class: 'ds-rc-transcript',
+      'aria-label': `Live transcript for ${session?.label || 'agent session'}`,
+    },
+  );
+  const list = Array.isArray(entries) ? entries : [];
+  const sessionId = session?.id || '';
+  const wireDisclosure = (node, entryId) => {
+    if (!openDisclosures || !entryId) return node;
+    const key = `${sessionId}:${entryId}`;
+    if (openDisclosures.has(key)) node.open = true;
+    node.addEventListener('toggle', () => {
+      if (node.open) openDisclosures.add(key);
+      else openDisclosures.delete(key);
+    });
+    return node;
+  };
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const role = String(entry.role || 'Assistant');
+    const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : null;
+    const body = typeof entry.body === 'string' ? entry.body : '';
+    const timeLabel = formatTranscriptTime(entry.timestamp_ms);
+    const entryId = typeof entry.id === 'string' ? entry.id : '';
+
+    if (role === 'User' || role === 'Assistant') {
+      const isUser = role === 'User';
+      const roleLabel = isUser ? 'You' : (title || session?.label || 'Assistant');
+      container.append(
+        h(
+          'article',
+          {
+            class: 'ds-rc-transcript-entry ds-rc-transcript-turn',
+            'data-role': role,
+            'data-entry-id': entryId,
+          },
+          h(
+            'header',
+            { class: 'ds-rc-transcript-head' },
+            h(
+              'span',
+              { class: 'ds-rc-transcript-role' },
+              icon(isUser ? 'user' : 'sparkles', { size: 14 }),
+              roleLabel,
+            ),
+            timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+          ),
+          h('p', { class: 'ds-rc-transcript-body' }, body),
+        ),
+      );
+    } else if (role === 'ToolUse') {
+      container.append(
+        wireDisclosure(
+          h(
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'ToolUse',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon('terminal', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || 'Tool call'),
+              pill('Tool call', { tone: 'neutral' }),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('pre', { class: 'ds-rc-transcript-code' }, body),
+          ),
+          entryId,
+        ),
+      );
+    } else if (role === 'ToolResult') {
+      const isError = Boolean(entry.is_error);
+      container.append(
+        wireDisclosure(
+          h(
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'ToolResult',
+              'data-error': isError ? 'true' : 'false',
+              'data-tone': isError ? 'danger' : 'neutral',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon(isError ? 'circle-alert' : 'circle-check', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || (isError ? 'Tool error' : 'Tool result')),
+              pill(isError ? 'Error' : 'Result', { tone: isError ? 'danger' : 'neutral' }),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('pre', { class: 'ds-rc-transcript-code' }, body),
+          ),
+          entryId,
+        ),
+      );
+    } else if (role === 'Thinking') {
+      container.append(
+        wireDisclosure(
+          h(
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'Thinking',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon('brain', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || 'Thinking'),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('p', { class: 'ds-rc-transcript-body' }, body),
+          ),
+          entryId,
+        ),
+      );
+    } else if (role === 'Diff') {
+      container.append(
+        h(
+          'div',
+          {
+            class: 'ds-rc-transcript-entry ds-rc-transcript-diff',
+            'data-role': 'Diff',
+            'data-entry-id': entryId,
+          },
+          diffView({ filePath: title || 'patch.diff', patch: body }),
+        ),
+      );
+    } else if (role === 'System') {
+      const isError = Boolean(entry.is_error);
+      container.append(
+        h(
+          'div',
+          {
+            class: 'ds-rc-transcript-entry ds-rc-transcript-system',
+            'data-role': 'System',
+            'data-error': isError ? 'true' : 'false',
+            'data-tone': isError ? 'danger' : 'neutral',
+            'data-entry-id': entryId,
+          },
+          icon(isError ? 'circle-alert' : 'info', { size: 13 }),
+          h('span', { class: 'ds-rc-transcript-system-text' }, title ? `${title}: ${body}` : body),
+          isError ? pill('Error', { tone: 'danger' }) : null,
+          timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+        ),
+      );
+    }
+  }
+
+  return container;
+}
+
+export function renderCardsStream(session, { onDecide, onClearTaint, onSteer, openDisclosures = null } = {}) {
   const tier = tierMeta(session.tier);
   const canSteer = tier.canSteer && !session.readOnly && session.status !== 'Exited';
   const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
@@ -355,48 +534,70 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
     }));
   }
 
-  for (const item of session.items || []) {
-    if (item.kind === 'thinking') {
-      stream.append(
-        h(
-          'details',
-          { class: 'ds-rc-thinking' },
-          h('summary', {}, icon('chevron-right', { size: 13 }), item.title || 'Thinking', item.timestamp ? ` · ${formatClockTime(item.timestamp)}` : ''),
-          h('p', { class: 'ds-rc-thinking-body' }, item.text || ''),
-        ),
-      );
-    } else if (item.kind === 'tool') {
-      stream.append(
-        h(
-          'div',
-          { class: 'ds-rc-tool-row' },
-          icon('terminal', { size: 14 }),
-          h('span', {}, `${item.tool || 'tool'}: ${item.summary || ''}`),
-        ),
-      );
-    } else if (item.kind === 'diff') {
-      stream.append(diffView({ filePath: item.filePath || 'patch.diff', patch: item.patch || '' }));
-    } else {
-      const label = item.role === 'user' ? 'You' : session.label;
+  const hasTranscript = tier.id !== 'LivePty' && Array.isArray(session.transcript) && session.transcript.length > 0;
+  if (hasTranscript) {
+    stream.append(renderTranscript(session.transcript, session, { openDisclosures }));
+    // Keep operator steering notes sent locally visible alongside live transcript.
+    for (const item of session.items || []) {
+      if (item.role !== 'user') continue;
       stream.append(
         h(
           'article',
-          { class: 'ds-rc-card', 'data-kind': 'message' },
+          { class: 'ds-rc-card', 'data-kind': 'message', 'data-local-steer': 'true' },
           h(
             'header',
             { class: 'ds-rc-card-head' },
-            h(
-              'span',
-              { class: 'ds-rc-card-title' },
-              item.role === 'user' ? icon('user', { size: 14 }) : icon('sparkles', { size: 14 }),
-              label,
-              item.streaming ? pill('Live', { tone: 'accent' }) : null,
-            ),
+            h('span', { class: 'ds-rc-card-title' }, icon('user', { size: 14 }), 'You', pill('Queued', { tone: 'neutral' })),
             item.timestamp ? h('span', { class: 'ds-rc-card-time' }, formatClockTime(item.timestamp)) : null,
           ),
           h('p', { class: 'ds-rc-prose' }, item.text || ''),
         ),
       );
+    }
+  } else {
+    for (const item of session.items || []) {
+      if (item.kind === 'thinking') {
+        stream.append(
+          h(
+            'details',
+            { class: 'ds-rc-thinking' },
+            h('summary', {}, icon('chevron-right', { size: 13 }), item.title || 'Thinking', item.timestamp ? ` · ${formatClockTime(item.timestamp)}` : ''),
+            h('p', { class: 'ds-rc-thinking-body' }, item.text || ''),
+          ),
+        );
+      } else if (item.kind === 'tool') {
+        stream.append(
+          h(
+            'div',
+            { class: 'ds-rc-tool-row' },
+            icon('terminal', { size: 14 }),
+            h('span', {}, `${item.tool || 'tool'}: ${item.summary || ''}`),
+          ),
+        );
+      } else if (item.kind === 'diff') {
+        stream.append(diffView({ filePath: item.filePath || 'patch.diff', patch: item.patch || '' }));
+      } else {
+        const label = item.role === 'user' ? 'You' : session.label;
+        stream.append(
+          h(
+            'article',
+            { class: 'ds-rc-card', 'data-kind': 'message' },
+            h(
+              'header',
+              { class: 'ds-rc-card-head' },
+              h(
+                'span',
+                { class: 'ds-rc-card-title' },
+                item.role === 'user' ? icon('user', { size: 14 }) : icon('sparkles', { size: 14 }),
+                label,
+                item.streaming ? pill('Live', { tone: 'accent' }) : null,
+              ),
+              item.timestamp ? h('span', { class: 'ds-rc-card-time' }, formatClockTime(item.timestamp)) : null,
+            ),
+            h('p', { class: 'ds-rc-prose' }, item.text || ''),
+          ),
+        );
+      }
     }
   }
 
@@ -436,6 +637,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const client = externalClient || createRemoteControlClient();
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
+  const openDisclosures = new Set();
   let voiceState = 'idle';
   let voiceStatusText = 'Local microphone preview · Audio stays here.';
   let mediaRecorder = null;
@@ -869,6 +1071,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
     if (!active) {
       draftValues.clear();
+      openDisclosures.clear();
       const emptyCopy = state.connectionState === 'connected'
         ? 'Connected · No sessions yet.'
         : state.connectionState === 'connecting'
@@ -1031,6 +1234,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     } else {
       nodes.push(
         renderCardsStream(active, {
+          openDisclosures,
           onDecide: async (gateId, decision, replyText) => {
             if (!isSelected()) return;
             const res = await client.decideGate(active.id, gateId, decision, replyText);
@@ -1116,6 +1320,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       disposeViewSwitchIndicator?.();
       disposeViewSwitchIndicator = null;
       draftValues.clear();
+      openDisclosures.clear();
       lastPairedBinding = null;
       stopRecording({ cancel: true });
       unsubscribe();

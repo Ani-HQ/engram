@@ -36,6 +36,165 @@ export const CONTROL_TIERS = Object.freeze({
 
 export const AUTONOMY_LEVELS = Object.freeze(['Manual', 'Guarded', 'Autopilot']);
 
+export const MAX_TRANSCRIPT_ENTRIES = 200;
+export const MAX_TRANSCRIPT_BATCH = 32;
+export const MAX_TRANSCRIPT_ID_BYTES = 64;
+export const MAX_TRANSCRIPT_TITLE_BYTES = 160;
+export const MAX_TRANSCRIPT_BODY_BYTES = 8 * 1024;
+export const TRANSCRIPT_ROLES = Object.freeze([
+  'User',
+  'Assistant',
+  'ToolUse',
+  'ToolResult',
+  'Thinking',
+  'Diff',
+  'System',
+]);
+const TRANSCRIPT_ROLE_SET = new Set(TRANSCRIPT_ROLES);
+const MAX_I64 = 9223372036854775807n;
+const MIN_I64 = -9223372036854775808n;
+const UTF8_ENCODER = new TextEncoder();
+
+function parseUnsignedDecimalString(val) {
+  if (typeof val === 'bigint') {
+    return val >= 0n && val <= MAX_U64 ? val.toString() : null;
+  }
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val) || val < 0) return null;
+    return BigInt(val).toString();
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    try {
+      const parsed = BigInt(trimmed);
+      return parsed >= 0n && parsed <= MAX_U64 ? parsed.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseSignedDecimalString(val) {
+  if (typeof val === 'bigint') {
+    return val >= MIN_I64 && val <= MAX_I64 ? val.toString() : null;
+  }
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val)) return null;
+    return BigInt(val).toString();
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    try {
+      const parsed = BigInt(trimmed);
+      return parsed >= MIN_I64 && parsed <= MAX_I64 ? parsed.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function hasDisallowedTitleControlChar(text) {
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.charCodeAt(i);
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;
+  }
+  return false;
+}
+
+export function normalizeTranscriptEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.id !== 'string') return null;
+  if (
+    raw.id.length < 1
+    || raw.id.length > MAX_TRANSCRIPT_ID_BYTES
+    || !/^[\x21-\x7e]+$/.test(raw.id)
+  ) {
+    return null;
+  }
+  if (typeof raw.role !== 'string' || !TRANSCRIPT_ROLE_SET.has(raw.role)) return null;
+  let title = null;
+  if (raw.title !== null && raw.title !== undefined) {
+    if (typeof raw.title !== 'string') return null;
+    if (
+      UTF8_ENCODER.encode(raw.title).byteLength > MAX_TRANSCRIPT_TITLE_BYTES
+      || hasDisallowedTitleControlChar(raw.title)
+    ) {
+      return null;
+    }
+    title = raw.title;
+  }
+  if (typeof raw.body !== 'string') return null;
+  if (UTF8_ENCODER.encode(raw.body).byteLength > MAX_TRANSCRIPT_BODY_BYTES) return null;
+  if (typeof raw.is_error !== 'boolean') return null;
+  const timestampMs = parseSignedDecimalString(raw.timestamp_ms);
+  if (timestampMs === null) return null;
+
+  return {
+    id: raw.id,
+    role: raw.role,
+    title,
+    body: raw.body,
+    is_error: raw.is_error,
+    timestamp_ms: timestampMs,
+  };
+}
+
+/**
+ * Validates and normalizes a wire `Transcript.Batch` payload.
+ * Returns null if the batch or any entry is malformed.
+ */
+export function normalizeTranscriptBatch(rawBatch) {
+  if (!rawBatch || typeof rawBatch !== 'object' || Array.isArray(rawBatch)) return null;
+  const cursor = parseUnsignedDecimalString(rawBatch.cursor);
+  if (cursor === null) return null;
+  if (!Array.isArray(rawBatch.entries) || rawBatch.entries.length > MAX_TRANSCRIPT_BATCH) return null;
+
+  const entries = [];
+  const seenIds = new Set();
+  for (const rawEntry of rawBatch.entries) {
+    const entry = normalizeTranscriptEntry(rawEntry);
+    if (!entry || seenIds.has(entry.id)) return null;
+    seenIds.add(entry.id);
+    entries.push(entry);
+  }
+  return { cursor, entries };
+}
+
+/**
+ * Merges transcript entries deduplicating by `id`, preserving chronological
+ * order (stable by arrival order for equal timestamps), and capping at `maxEntries`
+ * by dropping the oldest entries.
+ */
+export function mergeTranscriptEntries(existing, incoming, maxEntries = MAX_TRANSCRIPT_ENTRIES) {
+  const safeMax = Math.max(1, Number.isFinite(Number(maxEntries)) ? Math.floor(Number(maxEntries)) : MAX_TRANSCRIPT_ENTRIES);
+  const byId = new Map();
+  let order = 0;
+
+  for (const list of [Array.isArray(existing) ? existing : [], Array.isArray(incoming) ? incoming : []]) {
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string') continue;
+      const entry = normalizeTranscriptEntry(raw);
+      if (!entry) continue;
+      const prev = byId.get(entry.id);
+      if (prev) {
+        // Update in place (matching iOS semantics) while keeping original arrival order for tie stability.
+        byId.set(entry.id, { entry, ts: BigInt(entry.timestamp_ms), order: prev.order });
+      } else {
+        byId.set(entry.id, { entry, ts: BigInt(entry.timestamp_ms), order: order++ });
+      }
+    }
+  }
+
+  const indexed = Array.from(byId.values());
+  indexed.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.order - b.order));
+  const trimmed = indexed.length > safeMax ? indexed.slice(indexed.length - safeMax) : indexed;
+  return trimmed.map(item => item.entry);
+}
+
 export const STATUS_META = Object.freeze({
   Running: Object.freeze({ label: 'Working', glyph: 'loader-circle', presence: 'working', state: 'running' }),
   WaitingPermission: Object.freeze({ label: 'Waiting for approval', glyph: 'shield-check', presence: 'reconnect', state: 'stale' }),
@@ -735,6 +894,8 @@ export function buildDemoSessions(nowMs = Date.now()) {
       taint: (1 << 2) | (1 << 1),
       example: true,
       updatedAt: iso(-12_000),
+      transcript: [],
+      transcriptCursor: '0',
       items: [
         {
           id: 'item-c1',
@@ -818,6 +979,8 @@ export function buildDemoSessions(nowMs = Date.now()) {
       taint: 0,
       example: true,
       updatedAt: iso(-6_000),
+      transcript: [],
+      transcriptCursor: '0',
       items: [
         {
           id: 'item-x1',
@@ -879,6 +1042,8 @@ export function buildDemoSessions(nowMs = Date.now()) {
       taint: 0,
       example: true,
       updatedAt: iso(-95_000),
+      transcript: [],
+      transcriptCursor: '0',
       items: [
         {
           id: 'item-g1',
@@ -953,6 +1118,8 @@ function normalizeRemoteSession(raw, idx = 0) {
     taint: normalizeTaintFlags(raw?.taint),
     example: Boolean(raw?.example),
     updatedAt: raw?.updatedAt || raw?.updated_at || null,
+    transcript: mergeTranscriptEntries([], Array.isArray(raw?.transcript) ? raw.transcript : []),
+    transcriptCursor: parseUnsignedDecimalString(raw?.transcriptCursor ?? raw?.transcript_cursor) || '0',
     items: Array.isArray(raw?.items) ? raw.items : [],
     gates: Array.isArray(raw?.gates) ? raw.gates.map(gate => ({
       ...gate,
@@ -1497,16 +1664,21 @@ export function createRemoteControlClient({
     }
     if (body === 'Pong') return;
     if (sessionId === HOST_SESSION_ID) return;
-    if (!body || typeof body !== 'object' || !body.Event) return;
-    const event = body.Event;
+    if (!body || typeof body !== 'object') return;
     const timestamp = new Date(Number(parseDecimalBigInt(env.timestamp_ms, BigInt(now()))) || now()).toISOString();
+
+    const event = body.Event && typeof body.Event === 'object' ? body.Event : null;
+    const transcriptBatch = body.Transcript && typeof body.Transcript === 'object' && body.Transcript.Batch
+      ? body.Transcript.Batch
+      : null;
+    if (!event && !transcriptBatch) return;
 
     function updateSession(update, { terminalPatch = false, needsSnapshot = false } = {}) {
       const current = state.sessions.find(s => s.id === sessionId);
       const session = current || normalizeRemoteSession({
         id: sessionId,
         label: sessionId,
-        tier: event.DecisionGate ? 'NativeRpc' : 'ObservedHook',
+        tier: event?.DecisionGate ? 'NativeRpc' : 'ObservedHook',
         terminal: createEmptyTerminalState(),
       });
       const next = update(session);
@@ -1524,6 +1696,42 @@ export function createRemoteControlClient({
         changes.pendingSnapshotSessions = [...pending];
       }
       commit(changes, terminalPatch && current ? sessionId : null);
+    }
+
+    if (transcriptBatch) {
+      const normalized = normalizeTranscriptBatch(transcriptBatch);
+      if (!normalized) return;
+      updateSession(s => {
+        const prevCursor = BigInt(parseUnsignedDecimalString(s.transcriptCursor) || '0');
+        const nextCursor = BigInt(normalized.cursor);
+        const transcriptCursor = (nextCursor > prevCursor ? nextCursor : prevCursor).toString();
+        const transcript = normalized.entries.length > 0
+          ? mergeTranscriptEntries(s.transcript, normalized.entries, MAX_TRANSCRIPT_ENTRIES)
+          : (Array.isArray(s.transcript) ? s.transcript : []);
+        const prevList = Array.isArray(s.transcript) ? s.transcript : [];
+        const unchanged = transcriptCursor === s.transcriptCursor
+          && transcript.length === prevList.length
+          && transcript.every((entry, idx) => {
+            const prev = prevList[idx];
+            return prev
+              && entry.id === prev.id
+              && entry.role === prev.role
+              && entry.title === prev.title
+              && entry.body === prev.body
+              && entry.is_error === prev.is_error
+              && entry.timestamp_ms === prev.timestamp_ms;
+          });
+        if (unchanged) {
+          return s;
+        }
+        return {
+          ...s,
+          transcript,
+          transcriptCursor,
+          updatedAt: timestamp,
+        };
+      });
+      return;
     }
 
     function applyLivePatch(patch) {
@@ -2397,6 +2605,38 @@ export function createRemoteControlClient({
     return { ok: true, exampleOnly: true, fromSessionId, session: created.session };
   }
 
+  function applyTranscriptBatch(sessionId, rawBatch) {
+    const normalized = normalizeTranscriptBatch(rawBatch);
+    if (!normalized) return { ok: false, reason: 'invalid_transcript_batch' };
+    let applied = false;
+    let cursor = normalized.cursor;
+    commit(prev => {
+      const exists = prev.sessions.some(s => s.id === sessionId);
+      if (!exists) return prev;
+      applied = true;
+      return {
+        ...prev,
+        sessions: prev.sessions.map(session => {
+          if (session.id !== sessionId) return session;
+          const prevCursor = BigInt(parseUnsignedDecimalString(session.transcriptCursor) || '0');
+          const nextCursor = BigInt(normalized.cursor);
+          cursor = (nextCursor > prevCursor ? nextCursor : prevCursor).toString();
+          const transcript = normalized.entries.length > 0
+            ? mergeTranscriptEntries(session.transcript, normalized.entries, MAX_TRANSCRIPT_ENTRIES)
+            : (Array.isArray(session.transcript) ? session.transcript : []);
+          return {
+            ...session,
+            transcript,
+            transcriptCursor: cursor,
+          };
+        }),
+      };
+    });
+    return applied
+      ? { ok: true, cursor, count: normalized.entries.length }
+      : { ok: false, reason: 'session_not_found' };
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -2417,6 +2657,7 @@ export function createRemoteControlClient({
     setViewMode,
     setAutonomy,
     applyPatch,
+    applyTranscriptBatch,
     decideGate,
     clearTaint,
     sendPtyInput,

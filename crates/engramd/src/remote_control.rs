@@ -8,19 +8,119 @@ use crate::handoff::{
 use crate::hub::{parse_terminal_focus, HubState, TerminalFocusContext};
 use crate::keychain::{RootCredential, RuntimeApprovalCredential};
 use crate::store::now_ms;
+pub(crate) use engram_core::redact::redact_secrets;
 use engram_core::{
     git_verify::{inspect_git_fast, GitSnapshot},
-    redact::{redact_secrets, repo_page_slug},
+    redact::repo_page_slug,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
+
+static CLAUDE_STEER_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Fallback queue for `claude --resume` steers that fail or time out after spawning,
+/// drained alongside `HubState::pending_steers` so acknowledged notes are never lost.
+static FAILED_CLAUDE_STEERS: LazyLock<Mutex<Vec<QueuedSteer>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn push_failed_claude_steer(entry: QueuedSteer) {
+    if let Ok(mut g) = FAILED_CLAUDE_STEERS.lock() {
+        let now = now_ms();
+        g.retain(|s| s.expires_at_ms > now);
+        g.push(entry);
+    }
+}
+
+fn drain_failed_claude_steers_into(state: &HubState) {
+    let drained: Vec<QueuedSteer> = FAILED_CLAUDE_STEERS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if drained.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = state.pending_steers.lock() {
+        let now = now_ms();
+        guard.retain(|s| s.expires_at_ms > now);
+        for item in drained {
+            if item.expires_at_ms > now {
+                guard.push(item);
+            }
+        }
+    }
+}
+
+struct ClaudeSteerGuard(String);
+impl Drop for ClaudeSteerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = CLAUDE_STEER_INFLIGHT.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+fn try_reserve_claude_steer(sid: &str) -> Option<ClaudeSteerGuard> {
+    let mut g = CLAUDE_STEER_INFLIGHT.lock().ok()?;
+    if g.insert(sid.to_string()) {
+        Some(ClaudeSteerGuard(sid.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Active-session predicate matching `live_control.rs::active`.
+fn is_active_steer_session(
+    last_seen_ms: i64,
+    last_event: &str,
+    dismissed_at_ms: Option<i64>,
+    now: i64,
+) -> bool {
+    now.saturating_sub(last_seen_ms) <= 10 * 60_000
+        && last_event != "SessionEnd"
+        && !dismissed_at_ms.is_some_and(|t| last_seen_ms <= t)
+}
+
+/// Select a Claude Code idle-steer target only when uniquely identified.
+/// Always enforces `repo_key` and `project` (verified Git slug) constraints even
+/// when an explicit `session_id` is supplied, so mismatched selectors never cross repos.
+fn select_claude_steer_target<'a, T>(
+    candidates: impl IntoIterator<Item = (T, Option<&'a str>, &'a str, Option<&'a str>)>,
+    want_sid: Option<&str>,
+    want_rk: Option<&str>,
+    want_project: Option<&str>,
+) -> Option<T> {
+    if want_sid.is_none() && want_rk.is_none() && want_project.is_none() {
+        return None;
+    }
+    let matches: Vec<T> = candidates
+        .into_iter()
+        .filter(|(_, sid, rk, proj)| {
+            if let Some(ws) = want_sid {
+                if *sid != Some(ws) {
+                    return false;
+                }
+            }
+            want_rk.map(|r| *rk == r).unwrap_or(true)
+                && want_project
+                    .map(|p| proj.is_some_and(|sp| !sp.is_empty() && sp.eq_ignore_ascii_case(p)))
+                    .unwrap_or(true)
+        })
+        .map(|(item, _, _, _)| item)
+        .collect();
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
 
 const PERMISSION_WAIT_MS: i64 = 85_000;
 const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
@@ -29,6 +129,8 @@ const CLOUD_POLL_INTERVAL_MS: i64 = 900;
 const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
 const TICKET_RETENTION_MS: i64 = 8 * 60 * 60 * 1000;
+const CLAUDE_STEER_TIMEOUT: Duration = Duration::from_secs(60);
+const STEER_AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
 
 fn default_ticket_kind() -> String {
     "permission".into()
@@ -562,6 +664,77 @@ pub fn save_steering_rule_to_memory(
     }
 }
 
+/// Strictly validate a CLI session/thread identifier as `[A-Za-z0-9_-]{1,128}`
+/// without a leading `-` so it cannot be interpreted as a CLI flag.
+pub(crate) fn is_valid_session_id(sid: &str) -> bool {
+    (1..=128).contains(&sid.len())
+        && !sid.starts_with('-')
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Pure guard deciding whether an active idle-prompt `claude --resume <sid> -p <msg>`
+/// steer may be dispatched instead of falling back to `pending_steers`.
+pub(crate) fn should_dispatch_claude_idle_steer(
+    runtime: Option<&str>,
+    sid: Option<&str>,
+    cwd: Option<&Path>,
+    session_state: Option<&str>,
+    has_pending_gate: bool,
+    has_active_taint: bool,
+) -> bool {
+    if runtime != Some("claude-code") {
+        return false;
+    }
+    let Some(sid) = sid else { return false };
+    if !is_valid_session_id(sid) {
+        return false;
+    }
+    let Some(cwd) = cwd else { return false };
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return false;
+    }
+    let is_idle = matches!(session_state, Some("idle" | "waiting"));
+    is_idle && !has_pending_gate && !has_active_taint
+}
+
+/// Metadata-only audit line appended to `remote-audit.jsonl` with `O_NOFOLLOW`
+/// and owner-only `0600` permissions. Never logs prompt text, secrets, or paths.
+fn audit_steer(data_dir: &Path, runtime: &str, session_id: &str, result: &str) {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let path = data_dir.join(crate::host_catalog::AUDIT_FILE);
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.is_file()
+        && meta.len() > STEER_AUDIT_ROTATE_BYTES
+    {
+        let _ = fs::rename(&path, data_dir.join(format!("{}.1", crate::host_catalog::AUDIT_FILE)));
+    }
+    let line = json!({
+        "ts": now_ms(),
+        "action": "idle_steer",
+        "runtime": runtime,
+        "sessionId": session_id,
+        "result": result,
+    });
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path);
+    if let Ok(mut file) = file
+        && file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.uid() == edith_pty::current_euid())
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 pub fn enqueue_steer_note(
     state: &HubState,
     runtime: Option<&str>,
@@ -570,6 +743,28 @@ pub fn enqueue_steer_note(
     project: Option<&str>,
     note: &str,
     remember_rule: bool,
+) -> Option<String> {
+    enqueue_steer_note_with_taint(
+        state,
+        runtime,
+        session_id,
+        repo_key,
+        project,
+        note,
+        remember_rule,
+        false,
+    )
+}
+
+pub(crate) fn enqueue_steer_note_with_taint(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    remember_rule: bool,
+    has_active_taint: bool,
 ) -> Option<String> {
     let clean = redact_secrets(note.trim());
     if clean.is_empty() {
@@ -586,6 +781,157 @@ pub fn enqueue_steer_note(
 
     let now = now_ms();
     let steer_id = random_hex_id("steer");
+
+    // Safe active idle-prompt steering for Claude Code: only when the matching
+    // active session is live (not stale/ended/dismissed), uniquely identified
+    // by explicit sid or unique repo/project match, idle/waiting, has a valid
+    // sid and existing absolute cwd, no pending gate, no active taint, and no
+    // concurrent `claude --resume` already in flight for that sid.
+    if norm_rt.as_deref() == Some("claude-code") {
+        let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
+        let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let want_project = project.map(str::trim).filter(|s| !s.is_empty());
+        let matched = state.active_sessions.lock().ok().and_then(|g| {
+            let active_claude: Vec<_> = g
+                .values()
+                .filter(|s| {
+                    normalize_runtime_id(&s.runtime) == "claude-code"
+                        && is_active_steer_session(
+                            s.last_seen_ms,
+                            &s.last_event,
+                            s.dismissed_at_ms,
+                            now,
+                        )
+                })
+                .collect();
+            select_claude_steer_target(
+                active_claude.iter().map(|s| {
+                    let verified_slug = if !s.repo_key.is_empty() && s.repo_key.contains('/') {
+                        Some(s.repo_key.rsplit('/').next().unwrap_or(s.repo_key.as_str()))
+                    } else if !s.repo_key.is_empty() {
+                        Some(s.repo_key.as_str())
+                    } else {
+                        None
+                    };
+                    (
+                        (
+                            s.session_id.clone(),
+                            s.cwd.clone(),
+                            s.session_state.clone(),
+                        ),
+                        s.session_id.as_deref(),
+                        s.repo_key.as_str(),
+                        verified_slug,
+                    )
+                }),
+                want_sid,
+                want_rk,
+                want_project,
+            )
+        });
+        if let Some((target_sid, target_cwd, target_state)) = matched {
+            let sid_ref = target_sid.as_deref().or(want_sid);
+            let has_pending_gate = sid_ref
+                .map(|sid_val| {
+                    state
+                        .pending_permissions
+                        .lock()
+                        .map(|g| {
+                            g.values().any(|t| {
+                                t.status == "pending"
+                                    && t.expires_at_ms > now
+                                    && t.session_id == sid_val
+                                    && normalize_runtime_id(&t.runtime) == "claude-code"
+                            })
+                        })
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            let cwd_path = Path::new(&target_cwd);
+            if should_dispatch_claude_idle_steer(
+                norm_rt.as_deref(),
+                sid_ref,
+                Some(cwd_path),
+                Some(target_state.as_str()),
+                has_pending_gate,
+                has_active_taint,
+            ) {
+                    let sid_owned = sid_ref.unwrap().to_string();
+                    let home = std::path::PathBuf::from(
+                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                    );
+                    if let (Some(guard), Some(claude_bin)) = (
+                        try_reserve_claude_steer(&sid_owned),
+                        find_binary("claude", &home).filter(|p| p.is_file()),
+                    ) {
+                        let cwd_owned = cwd_path.to_path_buf();
+                        let msg = format!("[Operator steering via Engram]: {clipped}");
+                        let data_dir = state.data_dir.clone();
+                        let fallback_entry = QueuedSteer {
+                            id: steer_id.clone(),
+                            runtime: norm_rt.clone(),
+                            session_id: Some(sid_owned.clone()),
+                            repo_key: want_rk.map(str::to_string),
+                            project: want_project.map(str::to_string),
+                            note: clipped.clone(),
+                            created_at_ms: now,
+                            expires_at_ms: now + STEER_TTL_MS,
+                        };
+                        use std::process::Stdio;
+                        // Spawn synchronously so launch failures fall back to `pending_steers`
+                        // instead of silently dropping the operator's note.
+                        match Command::new(claude_bin)
+                            .args(["--resume", &sid_owned, "-p", &msg])
+                            .current_dir(&cwd_owned)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            Ok(mut child) => {
+                                let sid_wait = sid_owned.clone();
+                                thread::spawn(move || {
+                                    let _guard = guard;
+                                    use std::time::Instant;
+                                    let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
+                                    let result = loop {
+                                        match child.try_wait() {
+                                            Ok(Some(status)) => {
+                                                break if status.success() { "ok" } else { "exit_error" };
+                                            }
+                                            Ok(None) => {
+                                                if Instant::now() >= deadline {
+                                                    let _ = child.kill();
+                                                    let _ = child.wait();
+                                                    break "timeout";
+                                                }
+                                                thread::sleep(Duration::from_millis(100));
+                                            }
+                                            Err(_) => {
+                                                let _ = child.kill();
+                                                let _ = child.wait();
+                                                break "wait_error";
+                                            }
+                                        }
+                                    };
+                                    if result != "ok" {
+                                        push_failed_claude_steer(fallback_entry);
+                                    }
+                                    audit_steer(&data_dir, "claude-code", &sid_wait, result);
+                                });
+                                return Some(steer_id);
+                            }
+                            Err(_) => {
+                                drop(guard);
+                                audit_steer(&data_dir, "claude-code", &sid_owned, "spawn_error");
+                                // Fall through to queue in `pending_steers`.
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
     let entry = QueuedSteer {
         id: steer_id.clone(),
         runtime: norm_rt.clone(),
@@ -631,11 +977,7 @@ pub fn enqueue_steer_note(
                 .map(|s| s.cwd.clone())
         });
         if let Some(sid_val) = target_sid {
-            let valid_thread = sid_val.len() <= 120
-                && sid_val
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-            if valid_thread {
+            if is_valid_session_id(&sid_val) {
                 let steer_copy = clipped;
                 thread::spawn(move || {
                     let home = std::path::PathBuf::from(
@@ -669,6 +1011,7 @@ pub fn consume_pending_steer_for_hook(
     git: Option<&GitSnapshot>,
     event: &str,
 ) -> Option<String> {
+    drain_failed_claude_steers_into(state);
     if matches!(event, "Stop" | "stop" | "SessionEnd" | "sessionEnd") {
         return None;
     }
@@ -717,6 +1060,7 @@ pub fn consume_pending_steer_for_mcp(
     harness: &str,
     args: &Value,
 ) -> Option<String> {
+    drain_failed_claude_steers_into(state);
     let now = now_ms();
     let norm_rt = normalize_runtime_id(harness);
     let arg_proj = args
@@ -4363,5 +4707,178 @@ mod tests {
         assert_eq!(qhresp["updatedInput"]["answers"]["Which deploy mode?"].as_str(), Some("Full"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_valid_session_id_and_claude_idle_steer_guards() {
+        let valid_dir = std::env::temp_dir();
+        let rel_dir = Path::new("relative/dir");
+        let missing_dir = Path::new("/nonexistent/engram-steer-test-dir");
+
+        // Strict session ID validation.
+        assert!(is_valid_session_id("abc-123_XYZ"));
+        assert!(is_valid_session_id(&"z".repeat(128)));
+        for bad in [
+            "",
+            "-leading-dash",
+            "../escape",
+            "a/b",
+            "a b",
+            "a\0b",
+            &"z".repeat(129),
+        ] {
+            assert!(!is_valid_session_id(bad), "expected reject for {bad:?}");
+        }
+
+        // Allowed only for idle/waiting claude-code with valid sid, existing abs cwd, no gate, no taint.
+        assert!(should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-2"),
+            Some(&valid_dir),
+            Some("waiting"),
+            false,
+            false,
+        ));
+
+        // Blocked cases.
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("codex"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("working"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("running"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            true,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            true,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("../bad"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("-bad"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(rel_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(missing_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            None,
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn audit_steer_writes_metadata_only_with_private_mode() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = std::env::temp_dir().join(format!("engram-audit-steer-{}", random_hex_id("t")));
+        fs::create_dir_all(&tmp).unwrap();
+        audit_steer(&tmp, "claude-code", "sess_123", "ok");
+        let path = tmp.join(crate::host_catalog::AUDIT_FILE);
+        let meta = path.symlink_metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let content = fs::read_to_string(&path).unwrap();
+        let val: Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(val["action"], "idle_steer");
+        assert_eq!(val["runtime"], "claude-code");
+        assert_eq!(val["sessionId"], "sess_123");
+        assert_eq!(val["result"], "ok");
+        assert!(val.get("prompt").is_none());
+        assert!(val.get("message").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_steer_guards_active_unique_and_inflight_reservation() {
+        let now = 1_000_000_i64;
+        assert!(is_active_steer_session(now - 1_000, "Stop", None, now));
+        assert!(!is_active_steer_session(now - 11 * 60_000, "Stop", None, now));
+        assert!(!is_active_steer_session(now - 1_000, "SessionEnd", None, now));
+        assert!(!is_active_steer_session(now - 1_000, "Stop", Some(now - 500), now));
+        assert!(is_active_steer_session(now - 1_000, "Stop", Some(now - 2_000), now));
+
+        let rows = [
+            ("a", Some("sid-1"), "repo-a", Some("engram")),
+            ("b", Some("sid-2"), "repo-b", Some("engram")),
+            ("c", Some("sid-3"), "repo-c", Some("inference")),
+        ];
+        // Ambiguous project-only match returns None; unique project match succeeds; no selector returns None.
+        assert_eq!(select_claude_steer_target(rows, None, None, None), None);
+        assert_eq!(select_claude_steer_target(rows, None, None, Some("engram")), None);
+        assert_eq!(select_claude_steer_target(rows, None, None, Some("inference")), Some("c"));
+        assert_eq!(select_claude_steer_target(rows, Some("sid-2"), None, None), Some("b"));
+        // Explicit session ID must still fail when repo/project disagrees.
+        assert_eq!(select_claude_steer_target(rows, Some("sid-2"), Some("repo-a"), None), None);
+        assert_eq!(select_claude_steer_target(rows, Some("sid-2"), None, Some("inference")), None);
+
+        let sid = random_hex_id("inflight");
+        let g1 = try_reserve_claude_steer(&sid);
+        assert!(g1.is_some());
+        assert!(try_reserve_claude_steer(&sid).is_none());
+        drop(g1);
+        assert!(try_reserve_claude_steer(&sid).is_some());
     }
 }

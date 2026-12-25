@@ -256,6 +256,7 @@ struct SessionDetailView: View {
             VStack(alignment: .leading, spacing: DS.s5) {
                 if let session {
                     let entries = visibleOutput(for: session)
+                    let showsTranscript = session.tier != "LivePty" && !session.transcript.isEmpty
                     let sessionRequests = model.requests.filter {
                         $0.sessionId == id && $0.host == model.activeHost?.hostID
                     }
@@ -283,7 +284,7 @@ struct SessionDetailView: View {
                             .frame(height: 320)
                     }
 
-                    if entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
+                    if !showsTranscript && entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
                         session.screen.revision == nil && session.tier != "LivePty" {
                         EmptyStateCard(
                             glyph: "terminal",
@@ -293,7 +294,28 @@ struct SessionDetailView: View {
                         )
                     }
 
-                    if !entries.isEmpty {
+                    if showsTranscript {
+                        let resolutions = entries.filter { $0.kind == .resolution }
+                        VStack(alignment: .leading, spacing: DS.s2) {
+                            SectionHeader("Transcript", count: session.transcript.count, uppercase: true)
+                            TranscriptView(items: session.transcript)
+                        }
+                        if !resolutions.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.s2) {
+                                SectionHeader("Decisions", count: resolutions.count, uppercase: true)
+                                GroupedListCard {
+                                    ForEach(Array(resolutions.enumerated()), id: \.element.id) { index, entry in
+                                        if index > 0 {
+                                            InsetDivider(inset: DS.s4)
+                                        }
+                                        activityRow(entry)
+                                            .padding(DS.s4)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                        }
+                    } else if !entries.isEmpty {
                         VStack(alignment: .leading, spacing: DS.s2) {
                             SectionHeader("Activity", count: entries.count, uppercase: true)
                             GroupedListCard {
@@ -450,8 +472,9 @@ struct SessionDetailView: View {
     }
 }
 
-private struct DiffView: View {
+struct DiffView: View {
     let patch: String
+    var title: String? = nil
 
     private var lines: [String] { patch.components(separatedBy: "\n") }
     private var addedCount: Int { lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count }
@@ -460,9 +483,13 @@ private struct DiffView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DS.s2) {
-                Text("diff")
+                Glyph("file-text", size: 12)
+                    .foregroundStyle(Theme.muted)
+                Text(title ?? "diff")
                     .font(Theme.monoSmall)
                     .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 if addedCount > 0 {
                     Text("+\(addedCount)")
                         .font(Theme.monoSmall.weight(.medium))
@@ -486,6 +513,7 @@ private struct DiffView: View {
                         let isAdded = line.hasPrefix("+") && !line.hasPrefix("+++")
                         let isRemoved = line.hasPrefix("-") && !line.hasPrefix("---")
                         let color = isAdded ? Theme.success : isRemoved ? Theme.danger : Theme.ink
+                        let rowBg = isAdded ? Theme.successTint : isRemoved ? Theme.dangerTint : Color.clear
                         let barColor = isAdded ? Theme.success.opacity(0.65) : isRemoved ? Theme.danger.opacity(0.65) : Color.clear
                         Text(line.isEmpty ? " " : line)
                             .foregroundStyle(color)
@@ -493,6 +521,7 @@ private struct DiffView: View {
                             .padding(.trailing, DS.s3)
                             .padding(.vertical, 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(rowBg)
                             .overlay(alignment: .leading) {
                                 Rectangle()
                                     .fill(barColor)
@@ -509,6 +538,7 @@ private struct DiffView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.sunken, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
                 .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
