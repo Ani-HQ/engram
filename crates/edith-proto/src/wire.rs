@@ -13,7 +13,7 @@ use crate::types::*;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Highest outer tag this build decodes. Higher tags are skipped as `Ok(None)`.
-pub const MAX_KNOWN_MSG_TYPE: u16 = 8;
+pub const MAX_KNOWN_MSG_TYPE: u16 = 9;
 pub const MAX_NOISE_PLAINTEXT: usize = 65_519;
 pub const MAX_RICH_FRAME_BYTES: usize = 48 * 1024;
 pub const MAX_EPAPER_FRAME_BYTES: usize = 4 * 1024;
@@ -47,6 +47,7 @@ pub enum WireError {
     InvalidPatch,
     InvalidChunk,
     InvalidOperation,
+    InvalidTranscript,
 }
 
 impl fmt::Display for WireError {
@@ -68,6 +69,7 @@ impl MessageBody {
             Self::Ping => 6,
             Self::Pong => 7,
             Self::Terminal(_) => 8,
+            Self::Transcript(_) => 9,
         }
     }
 }
@@ -165,6 +167,7 @@ impl Envelope {
                 Err(WireError::InvalidOperation)
             }
             Terminal(ext) => ext.validate(),
+            Transcript(ext) => ext.validate(),
             _ => Ok(()),
         }
     }
@@ -260,6 +263,42 @@ impl TerminalExt {
                 } else {
                     Err(WireError::InvalidPatch)
                 }
+            }
+        }
+    }
+}
+
+impl TranscriptExt {
+    pub fn validate(&self) -> Result<(), WireError> {
+        match self {
+            Self::Batch(batch) => {
+                if batch.entries.len() > MAX_TRANSCRIPT_BATCH {
+                    return Err(WireError::InvalidTranscript);
+                }
+                let mut seen: [&str; MAX_TRANSCRIPT_BATCH] = [""; MAX_TRANSCRIPT_BATCH];
+                for (idx, entry) in batch.entries.iter().enumerate() {
+                    if !(1..=MAX_TRANSCRIPT_ID_BYTES).contains(&entry.id.len())
+                        || !entry.id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        || seen[..idx].contains(&entry.id.as_str())
+                    {
+                        return Err(WireError::InvalidTranscript);
+                    }
+                    seen[idx] = entry.id.as_str();
+                    if let Some(title) = &entry.title {
+                        if title.len() > MAX_TRANSCRIPT_TITLE_BYTES
+                            || title.chars().any(|c| {
+                                let cp = c as u32;
+                                cp < 0x20 || (0x7f..=0x9f).contains(&cp)
+                            })
+                        {
+                            return Err(WireError::InvalidTranscript);
+                        }
+                    }
+                    if entry.body.len() > MAX_TRANSCRIPT_BODY_BYTES {
+                        return Err(WireError::InvalidTranscript);
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -590,13 +629,151 @@ mod tests {
 
     #[test]
     fn decoders_skip_tags_beyond_their_schema() {
-        // A tag-9 frame from a future host is skipped, exactly as an old
-        // (1..=7) decoder skips our tag-8 frames.
+        // A tag-10 frame from a future host is skipped, exactly as an old
+        // (1..=8) decoder skips our tag-9 frames.
         let mut frame = encode_envelope(&style_msg(), RichMobile).unwrap();
-        frame[2] = 9;
+        frame[2] = 10;
         assert_eq!(decode_envelope(&frame, RichMobile), Ok(None));
-        let old_decoder_accepts = |tag: u16| (1..=7).contains(&tag);
-        assert!(!old_decoder_accepts(style_msg().body.msg_type()));
+        let old_decoder_accepts = |tag: u16| (1..=8).contains(&tag);
+        let t_msg = envelope(MessageBody::Transcript(TranscriptExt::Batch(
+            TranscriptBatch {
+                cursor: 1024,
+                entries: vec![TranscriptEntry {
+                    id: "e1".into(),
+                    role: TranscriptRole::Assistant,
+                    title: Some("Summary".into()),
+                    body: "Done.".into(),
+                    is_error: false,
+                    timestamp_ms: 1700000000000,
+                }],
+            },
+        )));
+        assert!(!old_decoder_accepts(t_msg.body.msg_type()));
+        assert_eq!(t_msg.body.msg_type(), 9);
+    }
+
+    #[test]
+    fn transcript_ext_round_trips_and_enforces_bounds() {
+        let valid = envelope(MessageBody::Transcript(TranscriptExt::Batch(
+            TranscriptBatch {
+                cursor: u64::MAX - 1,
+                entries: vec![
+                    TranscriptEntry {
+                        id: "msg-01".into(),
+                        role: TranscriptRole::User,
+                        title: None,
+                        body: "Fix the failing test".into(),
+                        is_error: false,
+                        timestamp_ms: 1_700_000_000_001,
+                    },
+                    TranscriptEntry {
+                        id: "msg-02".into(),
+                        role: TranscriptRole::ToolUse,
+                        title: Some("Bash".into()),
+                        body: "cargo test".into(),
+                        is_error: false,
+                        timestamp_ms: 1_700_000_000_002,
+                    },
+                    TranscriptEntry {
+                        id: "msg-03".into(),
+                        role: TranscriptRole::ToolResult,
+                        title: Some("Bash".into()),
+                        body: "exit code 1".into(),
+                        is_error: true,
+                        timestamp_ms: 1_700_000_000_003,
+                    },
+                ],
+            },
+        )));
+        let frame = encode_envelope(&valid, RichMobile).unwrap();
+        assert_eq!(frame[2], 9);
+        assert_eq!(decode_envelope(&frame, RichMobile), Ok(Some(valid.clone())));
+        assert_eq!(encode_envelope(&valid, Epaper296x128), Ok(frame));
+
+        let bad_entry = |f: &dyn Fn(&mut TranscriptEntry)| {
+            let mut e = TranscriptEntry {
+                id: "ok-1".into(),
+                role: TranscriptRole::Assistant,
+                title: Some("Title".into()),
+                body: "Body".into(),
+                is_error: false,
+                timestamp_ms: 1,
+            };
+            f(&mut e);
+            envelope(MessageBody::Transcript(TranscriptExt::Batch(
+                TranscriptBatch {
+                    cursor: 0,
+                    entries: vec![e],
+                },
+            )))
+        };
+        assert_eq!(
+            encode_envelope(&bad_entry(&|e| e.id = "".into()), RichMobile),
+            Err(InvalidTranscript)
+        );
+        assert_eq!(
+            encode_envelope(&bad_entry(&|e| e.id = "has space".into()), RichMobile),
+            Err(InvalidTranscript)
+        );
+        assert_eq!(
+            encode_envelope(&bad_entry(&|e| e.id = "x".repeat(65)), RichMobile),
+            Err(InvalidTranscript)
+        );
+        assert_eq!(
+            encode_envelope(&bad_entry(&|e| e.title = Some("a\nb".into())), RichMobile),
+            Err(InvalidTranscript)
+        );
+        assert_eq!(
+            encode_envelope(
+                &bad_entry(&|e| e.title = Some("t".repeat(161))),
+                RichMobile
+            ),
+            Err(InvalidTranscript)
+        );
+        assert_eq!(
+            encode_envelope(&bad_entry(&|e| e.body = "b".repeat(8193)), RichMobile),
+            Err(InvalidTranscript)
+        );
+        let dup = envelope(MessageBody::Transcript(TranscriptExt::Batch(
+            TranscriptBatch {
+                cursor: 0,
+                entries: vec![
+                    TranscriptEntry {
+                        id: "dup".into(),
+                        role: TranscriptRole::User,
+                        title: None,
+                        body: "a".into(),
+                        is_error: false,
+                        timestamp_ms: 1,
+                    },
+                    TranscriptEntry {
+                        id: "dup".into(),
+                        role: TranscriptRole::Assistant,
+                        title: None,
+                        body: "b".into(),
+                        is_error: false,
+                        timestamp_ms: 2,
+                    },
+                ],
+            },
+        )));
+        assert_eq!(encode_envelope(&dup, RichMobile), Err(InvalidTranscript));
+        let too_many = envelope(MessageBody::Transcript(TranscriptExt::Batch(
+            TranscriptBatch {
+                cursor: 0,
+                entries: (0..33)
+                    .map(|i| TranscriptEntry {
+                        id: alloc::format!("e{i}"),
+                        role: TranscriptRole::System,
+                        title: None,
+                        body: "x".into(),
+                        is_error: false,
+                        timestamp_ms: i,
+                    })
+                    .collect(),
+            },
+        )));
+        assert_eq!(encode_envelope(&too_many, RichMobile), Err(InvalidTranscript));
     }
 
     #[cfg(feature = "serde_json")]

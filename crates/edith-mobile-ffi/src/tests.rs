@@ -317,6 +317,71 @@ fn terminal_ext_json_from_ios_round_trips_as_tag_8() {
 }
 
 #[test]
+fn transcript_ext_tag_9_round_trips_through_ffi() {
+    let encode = |input: &[u8], profile: u8, out: &mut EdithBytes| unsafe {
+        edith_encode_envelope(input.as_ptr(), input.len(), profile, out)
+    };
+    let decode = |input: &[u8], profile: u8, out: &mut EdithBytes| unsafe {
+        edith_decode_envelope(input.as_ptr(), input.len(), profile, out)
+    };
+    let sample = json!({
+        "session_id": "claude-1",
+        "session_epoch": "18446744073709551610",
+        "seq": 5,
+        "timestamp_ms": 1_700_000_000_123i64,
+        "body": {
+            "Transcript": {
+                "Batch": {
+                    "cursor": "9007199254740993",
+                    "entries": [
+                        {
+                            "id": "entry-1",
+                            "role": "ToolUse",
+                            "title": "Bash",
+                            "body": "cargo test",
+                            "is_error": false,
+                            "timestamp_ms": 1_700_000_000_123i64
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let input = serde_json::to_string(&sample).unwrap();
+    let frame = owned_bytes(|out| encode(input.as_bytes(), 0, out));
+    assert_eq!(frame[2], 9);
+    let back = owned_bytes(|out| decode(&frame, 0, out));
+    let decoded: proto::Envelope = serde_json::from_slice(&back).unwrap();
+    let expected: proto::Envelope = serde_json::from_str(&input).unwrap();
+    assert_eq!(decoded, expected);
+
+    let bad = json!({
+        "session_id": "claude-1",
+        "session_epoch": 1,
+        "seq": 5,
+        "timestamp_ms": 1,
+        "body": {
+            "Transcript": {
+                "Batch": {
+                    "cursor": 0,
+                    "entries": [{
+                        "id": "bad id",
+                        "role": "User",
+                        "title": null,
+                        "body": "hi",
+                        "is_error": false,
+                        "timestamp_ms": 1
+                    }]
+                }
+            }
+        }
+    });
+    let bad_s = serde_json::to_string(&bad).unwrap();
+    let mut out = EdithBytes::default();
+    assert_eq!(encode(bad_s.as_bytes(), 0, &mut out), EDITH_ERR_PROTO);
+}
+
+#[test]
 fn failed_noise_handshake_releases_pending_handle_without_a_transport() {
     let secret = [7; 32];
     let pinned = proto::PublicKey::from(&proto::StaticSecret::from([9; 32])).to_bytes();

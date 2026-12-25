@@ -104,6 +104,53 @@ pub enum MessageBody {
     /// Appended in Phase 1 (outer tag 8). Old decoders skip it via `Ok(None)`.
     /// Hosts send it only to RichMobile controllers, never to e-paper.
     Terminal(TerminalExt),
+    /// Appended in Phase 2 (outer tag 9). Old decoders skip it via `Ok(None)`.
+    /// Hosts send it only to RichMobile controllers, never to e-paper.
+    Transcript(TranscriptExt),
+}
+
+pub const MAX_TRANSCRIPT_BATCH: usize = 32;
+pub const MAX_TRANSCRIPT_ID_BYTES: usize = 64;
+pub const MAX_TRANSCRIPT_TITLE_BYTES: usize = 160;
+pub const MAX_TRANSCRIPT_BODY_BYTES: usize = 8 * 1024;
+
+/// Structured live transcript extensions for unwrapped CLI sessions.
+/// Append-only: never reorder variants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TranscriptExt {
+    /// Host to controller: incremental or initial batch of structured entries.
+    Batch(TranscriptBatch),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptBatch {
+    /// Byte offset cursor in the host's local transcript source after this batch.
+    #[serde(with = "crate::wire::decimal")]
+    pub cursor: u64,
+    #[serde(deserialize_with = "crate::wire::bounded_vec::<_, _, 32>")]
+    pub entries: Vec<TranscriptEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TranscriptRole {
+    User,
+    Assistant,
+    ToolUse,
+    ToolResult,
+    Thinking,
+    Diff,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub id: String,
+    pub role: TranscriptRole,
+    pub title: Option<String>,
+    pub body: String,
+    pub is_error: bool,
+    #[serde(with = "crate::wire::decimal")]
+    pub timestamp_ms: i64,
 }
 
 /// Structured terminal extensions layered on top of `TerminalPatch`.
