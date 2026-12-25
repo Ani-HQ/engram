@@ -1542,6 +1542,38 @@ impl PeerDisconnectProbe for UnixStream {
     }
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_local_surface_authorized(
+    state: &HubState,
+    auth_header: Option<&str>,
+    hub_token_header: Option<&str>,
+    local_token_header: Option<&str>,
+) -> bool {
+    if state.local_secret.is_empty() {
+        return false;
+    }
+    if hub_token_header.is_some_and(|tok| constant_time_eq(tok, state.local_secret.as_str())) {
+        return true;
+    }
+    if local_token_header.is_some_and(|tok| constant_time_eq(tok, state.local_secret.as_str())) {
+        return true;
+    }
+    let expected = format!("Bearer {}", state.local_secret);
+    auth_header.is_some_and(|hdr| constant_time_eq(hdr, expected.as_str()))
+}
+
 fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state: &Arc<HubState>, require_bearer: bool) {
     let mut reader = BufReader::new(&mut stream);
     let mut request_line = String::new();
@@ -1558,6 +1590,7 @@ fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state
     let mut content_length = 0usize;
     let mut auth_header: Option<String> = None;
     let mut hub_token_header: Option<String> = None;
+    let mut local_token_header: Option<String> = None;
     let mut has_origin_header = false;
     loop {
         let mut line = String::new();
@@ -1575,6 +1608,8 @@ fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state
                 auth_header = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("x-engram-hub-token") {
                 hub_token_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("x-engram-local-token") {
+                local_token_header = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("origin") {
                 has_origin_header = true;
             }
@@ -1600,6 +1635,19 @@ fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state
             (401, json!({ "error": "unauthorized" }))
         } else {
             handle_admin_request(state, &method, &path, &body)
+        }
+    } else if path == "/remote/surface" || path.starts_with("/remote/surface/") {
+        if has_origin_header {
+            (403, json!({ "error": "forbidden_origin" }))
+        } else if !is_local_surface_authorized(
+            state,
+            auth_header.as_deref(),
+            hub_token_header.as_deref(),
+            local_token_header.as_deref(),
+        ) {
+            (401, json!({ "error": "unauthorized" }))
+        } else {
+            crate::surface::handle_http_request(&method, &path, &body)
         }
     } else if require_bearer && path != "/health" {
         let expected = format!("Bearer {}", state.local_secret);
@@ -1772,5 +1820,159 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
             thread::sleep(Duration::from_secs(1));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod surface_http_tests {
+    use super::*;
+
+    fn test_state(secret: &str) -> Arc<HubState> {
+        let dir = std::env::temp_dir().join(format!("engramd-surface-http-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = EncryptedLocalStore::open(&dir.join("cache.sqlite"), rand::random()).unwrap();
+        Arc::new(HubState {
+            data_dir: dir.clone(),
+            credentials: CredentialStore::new_isolated_for_test(dir.clone()),
+            store,
+            socket_path: dir.join("engramd.sock"),
+            http_port: None,
+            local_secret: secret.to_string(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
+        })
+    }
+
+    fn send_http(state: &Arc<HubState>, raw: &str) -> (u16, Value) {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let st = Arc::clone(state);
+        let handle = thread::spawn(move || serve_http_stream(server, &st, false));
+        client.write_all(raw.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        handle.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[test]
+    fn remote_surface_http_enforces_auth_origin_and_validation() {
+        let secret = format!("tok-{}", rand::random::<u64>());
+        let state = test_state(&secret);
+        let sid = format!("sess-auth-{}", rand::random::<u32>());
+        let doc = json!({
+            "sessionId": sid,
+            "surface": {
+                "surface_id": "card-auth",
+                "rev": 1,
+                "title": "Status Card",
+                "subtitle": null,
+                "kind": "Summary",
+                "blocks": [{ "Notice": { "tone": "Neutral", "text": "ok" } }],
+                "actions": [],
+                "timestamp_ms": 1700000000000i64
+            }
+        })
+        .to_string();
+
+        // Missing auth -> 401
+        let req = format!(
+            "POST /remote/surface HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            doc.len(),
+            doc
+        );
+        let (status, _) = send_http(&state, &req);
+        assert_eq!(status, 401);
+
+        // Wrong token -> 401
+        let req = format!(
+            "POST /remote/surface HTTP/1.1\r\nX-Engram-Local-Token: wrong\r\nContent-Length: {}\r\n\r\n{}",
+            doc.len(),
+            doc
+        );
+        let (status, _) = send_http(&state, &req);
+        assert_eq!(status, 401);
+
+        // Browser Origin header -> 403
+        let req = format!(
+            "POST /remote/surface HTTP/1.1\r\nOrigin: https://evil.example\r\nX-Engram-Local-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+            doc.len(),
+            doc
+        );
+        let (status, _) = send_http(&state, &req);
+        assert_eq!(status, 403);
+
+        // Invalid surface -> 400
+        let bad = json!({
+            "sessionId": sid,
+            "surface": {
+                "surface_id": "bad id",
+                "rev": 1,
+                "title": "Bad",
+                "subtitle": null,
+                "kind": "Summary",
+                "blocks": [],
+                "actions": [],
+                "timestamp_ms": 1700000000000i64
+            }
+        })
+        .to_string();
+        let req = format!(
+            "POST /remote/surface HTTP/1.1\r\nX-Engram-Local-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+            bad.len(),
+            bad
+        );
+        let (status, _) = send_http(&state, &req);
+        assert_eq!(status, 400);
+
+        // Valid X-Engram-Hub-Token -> 200
+        let req = format!(
+            "POST /remote/surface HTTP/1.1\r\nX-Engram-Hub-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+            doc.len(),
+            doc
+        );
+        let (status, body) = send_http(&state, &req);
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["surfaceId"], "card-auth");
+        assert_eq!(body["rev"], 1);
+
+        // Bearer auth on GET interactions -> 200
+        let req = format!(
+            "GET /remote/surface/{sid}/interactions HTTP/1.1\r\nAuthorization: Bearer {secret}\r\n\r\n"
+        );
+        let (status, body) = send_http(&state, &req);
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["interactions"].as_array().unwrap().len(), 0);
+
+        // X-Engram-Local-Token on DELETE -> 200
+        let req = format!(
+            "DELETE /remote/surface/{sid}/card-auth HTTP/1.1\r\nX-Engram-Local-Token: {secret}\r\n\r\n"
+        );
+        let (status, body) = send_http(&state, &req);
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

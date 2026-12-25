@@ -2506,6 +2506,7 @@ mod hub_mux {
         home: Option<PathBuf>,
         spawn_launcher: SpawnLauncher,
         transcript_watcher: crate::transcript_watch::TranscriptWatcher,
+        sent_surfaces: HashMap<(String, String), u64>,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -3109,6 +3110,7 @@ mod hub_mux {
                 home: host_catalog::home_dir(),
                 spawn_launcher,
                 transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
+                sent_surfaces: HashMap::new(),
             }
         }
 
@@ -3390,10 +3392,74 @@ mod hub_mux {
                 let batches =
                     self.transcript_watcher
                         .poll(&home, id, runtime, repo, sid, initial);
+                let mut synth_entries = Vec::new();
                 for batch in batches {
+                    synth_entries.extend(batch.entries.iter().cloned());
                     let _ = output.body(
                         &session.engine,
                         MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                    );
+                }
+                if !synth_entries.is_empty()
+                    && let Ok(mut store) = crate::surface::global_surface_store().lock()
+                {
+                    store.ingest_transcript_entries(id, &synth_entries, now_ms());
+                }
+            }
+        }
+
+        /// Emit ephemeral visual surfaces (`MessageBody::Surface`, tag 10) ONLY
+        /// to `RichMobile` peers with `DeviceCaps::VIEW`. Never emitted to `Epaper296x128`.
+        fn emit_surfaces(&mut self, output: &mut Output<'_>, fresh: bool) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
+                self.sent_surfaces.clear();
+                return;
+            }
+            if fresh {
+                self.sent_surfaces.clear();
+            }
+            let mut active_keys: HashSet<(String, String)> = HashSet::new();
+            for (wire_id, session) in &self.sessions {
+                let provider_sid = match &session.view.source {
+                    Source::Mac { sid: Some(sid), .. } => Some(sid.as_str()),
+                    _ => None,
+                };
+                let docs = crate::surface::global_surface_store()
+                    .lock()
+                    .map(|s| s.snapshot_merged(wire_id, provider_sid).docs)
+                    .unwrap_or_default();
+                for doc in docs {
+                    let key = (wire_id.clone(), doc.surface_id.clone());
+                    active_keys.insert(key.clone());
+                    if self.sent_surfaces.get(&key) != Some(&doc.rev) {
+                        let rev = doc.rev;
+                        if output
+                            .body(
+                                &session.engine,
+                                MessageBody::Surface(proto::SurfaceExt::Update(doc)),
+                            )
+                            .is_ok()
+                        {
+                            self.sent_surfaces.insert(key, rev);
+                        }
+                    }
+                }
+            }
+            let removed: Vec<(String, String)> = self
+                .sent_surfaces
+                .keys()
+                .filter(|k| !active_keys.contains(*k))
+                .cloned()
+                .collect();
+            for (wire_id, surface_id) in removed {
+                self.sent_surfaces
+                    .remove(&(wire_id.clone(), surface_id.clone()));
+                if let Some(session) = self.sessions.get(&wire_id) {
+                    let _ = output.body(
+                        &session.engine,
+                        MessageBody::Surface(proto::SurfaceExt::Dismiss { surface_id }),
                     );
                 }
             }
@@ -3556,6 +3622,7 @@ mod hub_mux {
                 store.expire_ticket(&binding);
             }
             self.emit_transcripts(output, fresh, &new_ids);
+            self.emit_surfaces(output, fresh);
             self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
             Ok(())
@@ -3777,6 +3844,108 @@ mod hub_mux {
                     scrollback_body(&page),
                     &mut self.sent,
                 );
+            }
+            if let MessageBody::Surface(ext) = env.body {
+                let proto::SurfaceExt::Interact(inter) = ext else {
+                    return Err("unsupported surface command".into());
+                };
+                peer.last_received_seq = env.seq;
+                proto::SurfaceExt::Interact(inter.clone()).validate()?;
+                if profile != DisplayProfile::RichMobile
+                    || !device.caps.contains(DeviceCaps::STEER)
+                {
+                    return Err("surface interaction not permitted".into());
+                }
+                let session = self
+                    .sessions
+                    .get_mut(&env.session_id)
+                    .ok_or("unknown hub session")?;
+                if store
+                    .data
+                    .receipts
+                    .contains(&(device.device_id, inter.command_id))
+                    || !session
+                        .engine
+                        .record_command(Some(device.device_id), inter.command_id)
+                {
+                    return Ok(Vec::new());
+                }
+                let provider_target = match &session.view.source {
+                    Source::Mac {
+                        runtime,
+                        repo,
+                        sid: Some(sid),
+                        ..
+                    } => Some((runtime.clone(), repo.clone(), sid.clone())),
+                    _ => None,
+                };
+                let store_key = provider_target
+                    .as_ref()
+                    .and_then(|(_, _, sid)| {
+                        crate::surface::global_surface_store()
+                            .lock()
+                            .ok()
+                            .filter(|s| s.has_surface(sid, &inter.surface_id))
+                            .map(|_| sid.clone())
+                    })
+                    .unwrap_or_else(|| env.session_id.clone());
+                let recorded = crate::surface::global_surface_store()
+                    .lock()
+                    .map_err(|_| "surface store unavailable")?
+                    .record_interaction(&store_key, inter.clone())?;
+                if !recorded {
+                    return Ok(Vec::new());
+                }
+                let can_steer = session.engine.tier() == ControlTier::NativeRpc
+                    && session.engine.taint().is_empty();
+                let data_dir = self.hub.data_dir.clone();
+                let ack = MessageBody::Ack { seq: env.seq };
+                let frames = session.engine.encrypt_sequenced(
+                    transport,
+                    profile,
+                    ack,
+                    &mut self.sent,
+                )?;
+                drop(lock);
+                crate::surface::audit_surface_interaction(
+                    &data_dir,
+                    &device.device_id,
+                    &store_key,
+                    &inter,
+                    "ok",
+                );
+                if can_steer
+                    && let Some((runtime, repo, sid)) = provider_target
+                {
+                    let mut steer_note = format!(
+                        "surface:{} action:{}",
+                        inter.surface_id, inter.action_id
+                    );
+                    if !inter.selected_ids.is_empty() {
+                        steer_note.push_str(" selected:");
+                        steer_note.push_str(&inter.selected_ids.join(","));
+                    }
+                    if let Some(extra) = inter
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        steer_note.push_str(" note:");
+                        steer_note.push_str(extra);
+                    }
+                    let _ = remote_control::enqueue_steer_note_with_taint(
+                        &self.hub,
+                        Some(&runtime),
+                        Some(&sid),
+                        Some(&repo),
+                        None,
+                        &steer_note,
+                        false,
+                        false,
+                    );
+                }
+                return Ok(frames);
             }
             let MessageBody::Control(cmd) = env.body else {
                 return Err("expected a controller command".into());
@@ -6061,6 +6230,259 @@ mod tests {
         assert_eq!(inc_bodies[0].entries.len(), 1);
         assert_eq!(inc_bodies[0].entries[0].body, "second line");
         assert!(inc_bodies[0].cursor > initial_bodies[0].cursor);
+    }
+
+    #[test]
+    fn hub_mux_surface_broadcast_epaper_guard_and_interact_security() {
+        use crate::live_relay::RelaySource;
+        let dir = TestDir::new();
+        let unique_sid = format!("cc-surf-{}", rand::random::<u32>());
+        let hub = Arc::new(crate::hub::HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                rand::random(),
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: "tok".into(),
+            shutdown: Default::default(),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: Default::default(),
+            active_sessions: Mutex::new(HashMap::from([(
+                "k-surf".to_string(),
+                crate::hub::ActiveSessionInfo {
+                    repo_key: "/tmp/repo".into(),
+                    cwd: "/tmp/repo".into(),
+                    runtime: "claude-code".into(),
+                    label: "Claude".into(),
+                    session_id: Some(unique_sid.clone()),
+                    last_event: "PostToolUse".into(),
+                    last_seen_ms: now_ms(),
+                    recent_tools: vec![],
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: "idle".into(),
+                    last_summary: None,
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                },
+            )])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let mut store = dir.store();
+        let mut epaper = Controller::pair(
+            &mut store,
+            Ed25519,
+            EPAPER_MAX_CAPS,
+            DisplayProfile::Epaper296x128,
+        );
+        let mut viewer = Controller::pair(
+            &mut store,
+            Ed25519,
+            DeviceCaps::VIEW,
+            DisplayProfile::RichMobile,
+        );
+        let mut phone = Controller::phone(&mut store);
+
+        // Publish an explicit surface for the session.
+        let doc = proto::SurfaceDoc {
+            surface_id: "surf-1".into(),
+            rev: 1,
+            title: "Plan Ready".into(),
+            subtitle: None,
+            kind: proto::SurfaceKind::Decision,
+            blocks: vec![proto::SurfaceBlock::Notice {
+                tone: proto::SurfaceTone::Accent,
+                text: "Choose strategy".into(),
+            }],
+            actions: vec![proto::SurfaceAction {
+                id: "pick".into(),
+                label: "Pick".into(),
+                style: proto::ActionStyle::Primary,
+                requires_confirm: false,
+            }],
+            timestamp_ms: now_ms(),
+        };
+        crate::surface::global_surface_store()
+            .lock()
+            .unwrap()
+            .publish_surface(&unique_sid, doc)
+            .unwrap();
+
+        let confirm = |mux: &mut HubMux,
+                       store: &mut DeviceTrustStore,
+                       ctrl: &mut Controller,
+                       profile: DisplayProfile| {
+            let ping_env = proto::Envelope {
+                session_id: "control".into(),
+                session_epoch: mux.epoch(),
+                seq: 1,
+                timestamp_ms: now_ms(),
+                body: MessageBody::Ping,
+            };
+            let ping_ct = ctrl
+                .transport
+                .encrypt(&proto::encode_envelope(&ping_env, profile).unwrap())
+                .unwrap();
+            mux.command(store, &mut ctrl.peer, &ping_ct, None).unwrap();
+        };
+
+        // Epaper296x128 must NEVER receive tag 10 frames.
+        let mut epaper_mux = HubMux::new(hub.clone(), Some(epaper.device.device_id));
+        confirm(&mut epaper_mux, &mut store, &mut epaper, DisplayProfile::Epaper296x128);
+        for ct in epaper_mux.updates(&mut store, &mut epaper.peer).unwrap() {
+            let plain = epaper.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::Epaper296x128)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !matches!(env.body, MessageBody::Surface(_)),
+                "Epaper296x128 must never receive tag 10 surface frames"
+            );
+        }
+
+        // RichMobile + VIEW receives SurfaceExt::Update.
+        let mut phone_mux = HubMux::new(hub.clone(), Some(phone.device.device_id));
+        confirm(&mut phone_mux, &mut store, &mut phone, DisplayProfile::RichMobile);
+        let phone_frames = phone_mux.updates(&mut store, &mut phone.peer).unwrap();
+        let (wire_sid, updates): (String, Vec<_>) = {
+            let mut found_sid = String::new();
+            let mut docs = Vec::new();
+            for ct in phone_frames {
+                let plain = phone.transport.decrypt(&ct).unwrap();
+                let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                    .unwrap()
+                    .unwrap();
+                if let MessageBody::Surface(proto::SurfaceExt::Update(d)) = env.body {
+                    found_sid = env.session_id;
+                    docs.push(d);
+                }
+            }
+            (found_sid, docs)
+        };
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].surface_id, "surf-1");
+
+        // VIEW-only RichMobile peer must be rejected on SurfaceExt::Interact.
+        let mut viewer_mux = HubMux::new(hub.clone(), Some(viewer.device.device_id));
+        confirm(&mut viewer_mux, &mut store, &mut viewer, DisplayProfile::RichMobile);
+        let _ = viewer_mux.updates(&mut store, &mut viewer.peer).unwrap();
+        let secret_note = "top-secret-user-note-xyz";
+        let inter = proto::SurfaceInteraction {
+            command_id: [42; 16],
+            surface_id: "surf-1".into(),
+            rev: 1,
+            action_id: "pick".into(),
+            selected_ids: vec!["opt-1".into()],
+            note: Some(secret_note.into()),
+        };
+        let env_view = proto::Envelope {
+            session_id: wire_sid.clone(),
+            session_epoch: viewer_mux.epoch(),
+            seq: 2,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Surface(proto::SurfaceExt::Interact(inter.clone())),
+        };
+        let ct_view = viewer
+            .transport
+            .encrypt(&proto::encode_envelope(&env_view, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        assert!(
+            viewer_mux
+                .command(&mut store, &mut viewer.peer, &ct_view, None)
+                .is_err()
+        );
+
+        // STEER-capable peer succeeds once; duplicate command_id is ignored cleanly.
+        let env_steer = proto::Envelope {
+            session_id: wire_sid.clone(),
+            session_epoch: phone_mux.epoch(),
+            seq: 2,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Surface(proto::SurfaceExt::Interact(inter.clone())),
+        };
+        let ct_steer = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&env_steer, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        let resp = phone_mux
+            .command(&mut store, &mut phone.peer, &ct_steer, None)
+            .unwrap();
+        assert_eq!(resp.len(), 1);
+        let ack_env = proto::decode_envelope(
+            &phone.transport.decrypt(&resp[0]).unwrap(),
+            DisplayProfile::RichMobile,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(ack_env.body, MessageBody::Ack { seq: 2 }));
+
+        // Duplicate command_id ignored cleanly.
+        let env_dup = proto::Envelope {
+            session_id: wire_sid.clone(),
+            session_epoch: phone_mux.epoch(),
+            seq: 3,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Surface(proto::SurfaceExt::Interact(inter)),
+        };
+        let ct_dup = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&env_dup, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        let dup_resp = phone_mux
+            .command(&mut store, &mut phone.peer, &ct_dup, None)
+            .unwrap();
+        assert!(dup_resp.is_empty());
+
+        // Queue received exactly one interaction under unique_sid.
+        let queued = crate::surface::global_surface_store()
+            .lock()
+            .unwrap()
+            .drain_interactions(&unique_sid);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].action_id, "pick");
+
+        // Audit file is metadata-only (no note text or selected_ids text).
+        let audit_path = dir.0.join(crate::host_catalog::AUDIT_FILE);
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert_eq!(audit_raw.lines().count(), 1);
+        assert!(audit_raw.contains("\"action\":\"surface_interact\""));
+        assert!(!audit_raw.contains(secret_note));
+        assert!(!audit_raw.contains("opt-1"));
+
+        // Dismiss emits SurfaceExt::Dismiss to RichMobile peer.
+        crate::surface::global_surface_store()
+            .lock()
+            .unwrap()
+            .dismiss_surface(&unique_sid, "surf-1")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(550));
+        let dismiss_frames = phone_mux.updates(&mut store, &mut phone.peer).unwrap();
+        let dismissed: Vec<_> = dismiss_frames
+            .into_iter()
+            .filter_map(|ct| {
+                let plain = phone.transport.decrypt(&ct).unwrap();
+                let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                    .unwrap()
+                    .unwrap();
+                match env.body {
+                    MessageBody::Surface(proto::SurfaceExt::Dismiss { surface_id }) => {
+                        Some(surface_id)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(dismissed, vec!["surf-1".to_string()]);
     }
 }
 
