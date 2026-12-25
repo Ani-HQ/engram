@@ -282,11 +282,11 @@ private struct SystemTranscriptNote: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.s1) {
-            Glyph("info", size: 11)
-                .foregroundStyle(Theme.muted)
+            Glyph(item.isError ? "alert-circle" : "info", size: 11)
+                .foregroundStyle(item.isError ? Theme.danger : Theme.muted)
             Text(item.body)
                 .font(Theme.micro)
-                .foregroundStyle(Theme.muted)
+                .foregroundStyle(item.isError ? Theme.danger : Theme.muted)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -294,5 +294,6 @@ private struct SystemTranscriptNote: View {
         .padding(.vertical, DS.s1)
         .frame(maxWidth: .infinity, alignment: .center)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.isError ? "Error: \(item.body)" : item.body)
     }
 }

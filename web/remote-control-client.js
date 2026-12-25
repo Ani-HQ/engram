@@ -171,21 +171,25 @@ export function normalizeTranscriptBatch(rawBatch) {
  */
 export function mergeTranscriptEntries(existing, incoming, maxEntries = MAX_TRANSCRIPT_ENTRIES) {
   const safeMax = Math.max(1, Number.isFinite(Number(maxEntries)) ? Math.floor(Number(maxEntries)) : MAX_TRANSCRIPT_ENTRIES);
-  const seen = new Set();
-  const indexed = [];
+  const byId = new Map();
   let order = 0;
 
   for (const list of [Array.isArray(existing) ? existing : [], Array.isArray(incoming) ? incoming : []]) {
     for (const raw of list) {
       if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string') continue;
-      if (seen.has(raw.id)) continue;
       const entry = normalizeTranscriptEntry(raw);
       if (!entry) continue;
-      seen.add(entry.id);
-      indexed.push({ entry, ts: BigInt(entry.timestamp_ms), order: order++ });
+      const prev = byId.get(entry.id);
+      if (prev) {
+        // Update in place (matching iOS semantics) while keeping original arrival order for tie stability.
+        byId.set(entry.id, { entry, ts: BigInt(entry.timestamp_ms), order: prev.order });
+      } else {
+        byId.set(entry.id, { entry, ts: BigInt(entry.timestamp_ms), order: order++ });
+      }
     }
   }
 
+  const indexed = Array.from(byId.values());
   indexed.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.order - b.order));
   const trimmed = indexed.length > safeMax ? indexed.slice(indexed.length - safeMax) : indexed;
   return trimmed.map(item => item.entry);
@@ -1704,11 +1708,20 @@ export function createRemoteControlClient({
         const transcript = normalized.entries.length > 0
           ? mergeTranscriptEntries(s.transcript, normalized.entries, MAX_TRANSCRIPT_ENTRIES)
           : (Array.isArray(s.transcript) ? s.transcript : []);
-        if (
-          transcriptCursor === s.transcriptCursor
-          && transcript.length === (s.transcript?.length || 0)
-          && transcript.every((entry, idx) => entry.id === s.transcript[idx]?.id)
-        ) {
+        const prevList = Array.isArray(s.transcript) ? s.transcript : [];
+        const unchanged = transcriptCursor === s.transcriptCursor
+          && transcript.length === prevList.length
+          && transcript.every((entry, idx) => {
+            const prev = prevList[idx];
+            return prev
+              && entry.id === prev.id
+              && entry.role === prev.role
+              && entry.title === prev.title
+              && entry.body === prev.body
+              && entry.is_error === prev.is_error
+              && entry.timestamp_ms === prev.timestamp_ms;
+          });
+        if (unchanged) {
           return s;
         }
         return {

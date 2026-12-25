@@ -359,7 +359,7 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
   return wrap;
 }
 
-export function renderTranscript(entries, session = null) {
+export function renderTranscript(entries, session = null, { openDisclosures = null } = {}) {
   const container = h(
     'section',
     {
@@ -368,6 +368,17 @@ export function renderTranscript(entries, session = null) {
     },
   );
   const list = Array.isArray(entries) ? entries : [];
+  const sessionId = session?.id || '';
+  const wireDisclosure = (node, entryId) => {
+    if (!openDisclosures || !entryId) return node;
+    const key = `${sessionId}:${entryId}`;
+    if (openDisclosures.has(key)) node.open = true;
+    node.addEventListener('toggle', () => {
+      if (node.open) openDisclosures.add(key);
+      else openDisclosures.delete(key);
+    });
+    return node;
+  };
 
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
@@ -404,67 +415,76 @@ export function renderTranscript(entries, session = null) {
       );
     } else if (role === 'ToolUse') {
       container.append(
-        h(
-          'details',
-          {
-            class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
-            'data-role': 'ToolUse',
-            'data-entry-id': entryId,
-          },
+        wireDisclosure(
           h(
-            'summary',
-            { class: 'ds-rc-transcript-summary' },
-            icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
-            icon('terminal', { size: 14 }),
-            h('span', { class: 'ds-rc-transcript-title' }, title || 'Tool call'),
-            pill('Tool call', { tone: 'neutral' }),
-            timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'ToolUse',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon('terminal', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || 'Tool call'),
+              pill('Tool call', { tone: 'neutral' }),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('pre', { class: 'ds-rc-transcript-code' }, body),
           ),
-          h('pre', { class: 'ds-rc-transcript-code' }, body),
+          entryId,
         ),
       );
     } else if (role === 'ToolResult') {
       const isError = Boolean(entry.is_error);
       container.append(
-        h(
-          'details',
-          {
-            class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
-            'data-role': 'ToolResult',
-            'data-error': isError ? 'true' : 'false',
-            'data-tone': isError ? 'danger' : 'neutral',
-            'data-entry-id': entryId,
-          },
+        wireDisclosure(
           h(
-            'summary',
-            { class: 'ds-rc-transcript-summary' },
-            icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
-            icon(isError ? 'circle-alert' : 'circle-check', { size: 14 }),
-            h('span', { class: 'ds-rc-transcript-title' }, title || (isError ? 'Tool error' : 'Tool result')),
-            pill(isError ? 'Error' : 'Result', { tone: isError ? 'danger' : 'neutral' }),
-            timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'ToolResult',
+              'data-error': isError ? 'true' : 'false',
+              'data-tone': isError ? 'danger' : 'neutral',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon(isError ? 'circle-alert' : 'circle-check', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || (isError ? 'Tool error' : 'Tool result')),
+              pill(isError ? 'Error' : 'Result', { tone: isError ? 'danger' : 'neutral' }),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('pre', { class: 'ds-rc-transcript-code' }, body),
           ),
-          h('pre', { class: 'ds-rc-transcript-code' }, body),
+          entryId,
         ),
       );
     } else if (role === 'Thinking') {
       container.append(
-        h(
-          'details',
-          {
-            class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
-            'data-role': 'Thinking',
-            'data-entry-id': entryId,
-          },
+        wireDisclosure(
           h(
-            'summary',
-            { class: 'ds-rc-transcript-summary' },
-            icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
-            icon('brain', { size: 14 }),
-            h('span', { class: 'ds-rc-transcript-title' }, title || 'Thinking'),
-            timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            'details',
+            {
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              'data-role': 'Thinking',
+              'data-entry-id': entryId,
+            },
+            h(
+              'summary',
+              { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
+              icon('brain', { size: 14 }),
+              h('span', { class: 'ds-rc-transcript-title' }, title || 'Thinking'),
+              timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+            ),
+            h('p', { class: 'ds-rc-transcript-body' }, body),
           ),
-          h('p', { class: 'ds-rc-transcript-body' }, body),
+          entryId,
         ),
       );
     } else if (role === 'Diff') {
@@ -480,16 +500,20 @@ export function renderTranscript(entries, session = null) {
         ),
       );
     } else if (role === 'System') {
+      const isError = Boolean(entry.is_error);
       container.append(
         h(
           'div',
           {
             class: 'ds-rc-transcript-entry ds-rc-transcript-system',
             'data-role': 'System',
+            'data-error': isError ? 'true' : 'false',
+            'data-tone': isError ? 'danger' : 'neutral',
             'data-entry-id': entryId,
           },
-          icon('info', { size: 13 }),
+          icon(isError ? 'circle-alert' : 'info', { size: 13 }),
           h('span', { class: 'ds-rc-transcript-system-text' }, title ? `${title}: ${body}` : body),
+          isError ? pill('Error', { tone: 'danger' }) : null,
           timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
         ),
       );
@@ -499,7 +523,7 @@ export function renderTranscript(entries, session = null) {
   return container;
 }
 
-export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } = {}) {
+export function renderCardsStream(session, { onDecide, onClearTaint, onSteer, openDisclosures = null } = {}) {
   const tier = tierMeta(session.tier);
   const canSteer = tier.canSteer && !session.readOnly && session.status !== 'Exited';
   const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
@@ -512,7 +536,24 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer } =
 
   const hasTranscript = tier.id !== 'LivePty' && Array.isArray(session.transcript) && session.transcript.length > 0;
   if (hasTranscript) {
-    stream.append(renderTranscript(session.transcript, session));
+    stream.append(renderTranscript(session.transcript, session, { openDisclosures }));
+    // Keep operator steering notes sent locally visible alongside live transcript.
+    for (const item of session.items || []) {
+      if (item.role !== 'user') continue;
+      stream.append(
+        h(
+          'article',
+          { class: 'ds-rc-card', 'data-kind': 'message', 'data-local-steer': 'true' },
+          h(
+            'header',
+            { class: 'ds-rc-card-head' },
+            h('span', { class: 'ds-rc-card-title' }, icon('user', { size: 14 }), 'You', pill('Queued', { tone: 'neutral' })),
+            item.timestamp ? h('span', { class: 'ds-rc-card-time' }, formatClockTime(item.timestamp)) : null,
+          ),
+          h('p', { class: 'ds-rc-prose' }, item.text || ''),
+        ),
+      );
+    }
   } else {
     for (const item of session.items || []) {
       if (item.kind === 'thinking') {
@@ -596,6 +637,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const client = externalClient || createRemoteControlClient();
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
+  const openDisclosures = new Set();
   let voiceState = 'idle';
   let voiceStatusText = 'Local microphone preview · Audio stays here.';
   let mediaRecorder = null;
@@ -1029,6 +1071,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
     if (!active) {
       draftValues.clear();
+      openDisclosures.clear();
       const emptyCopy = state.connectionState === 'connected'
         ? 'Connected · No sessions yet.'
         : state.connectionState === 'connecting'
@@ -1191,6 +1234,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     } else {
       nodes.push(
         renderCardsStream(active, {
+          openDisclosures,
           onDecide: async (gateId, decision, replyText) => {
             if (!isSelected()) return;
             const res = await client.decideGate(active.id, gateId, decision, replyText);
@@ -1276,6 +1320,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       disposeViewSwitchIndicator?.();
       disposeViewSwitchIndicator = null;
       draftValues.clear();
+      openDisclosures.clear();
       lastPairedBinding = null;
       stopRecording({ cancel: true });
       unsubscribe();

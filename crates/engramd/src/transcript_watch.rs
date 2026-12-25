@@ -265,7 +265,7 @@ pub fn discover_codex_transcript(home: &Path, sid: &str) -> Option<PathBuf> {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".jsonl") || !name.contains(sid) {
+            if !codex_filename_matches_sid(name, sid) {
                 continue;
             }
             let Some(verified) = verify_contained_regular_file(&canonical_root, &path) else {
@@ -281,6 +281,15 @@ pub fn discover_codex_transcript(home: &Path, sid: &str) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+fn codex_filename_matches_sid(name: &str, sid: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    stem == sid
+        || stem.ends_with(&format!("-{sid}"))
+        || stem.ends_with(&format!("_{sid}"))
 }
 
 pub fn discover_transcript(
@@ -1105,10 +1114,13 @@ struct SessionTailState {
     path: Option<PathBuf>,
     file_id: Option<(u64, u64)>,
     offset: u64,
+    checkpoint: Vec<u8>,
     skipping: bool,
     initialized: bool,
     generation: u64,
     tool_names: HashMap<String, String>,
+    /// Canonical `response_item` saw user/assistant messages; suppress duplicate `event_msg` echoes.
+    saw_response_item_msg: bool,
 }
 
 impl SessionTailState {
@@ -1117,11 +1129,46 @@ impl SessionTailState {
             path: None,
             file_id: None,
             offset: 0,
+            checkpoint: Vec::new(),
             skipping: false,
             initialized: false,
             generation: 0,
             tool_names: HashMap::new(),
+            saw_response_item_msg: false,
         }
+    }
+}
+
+const CHECKPOINT_BYTES: usize = 64;
+
+fn read_checkpoint(file: &mut std::fs::File, offset: u64) -> Vec<u8> {
+    if offset == 0 {
+        return Vec::new();
+    }
+    let len = offset.min(CHECKPOINT_BYTES as u64) as usize;
+    let start = offset - len as u64;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    if file.read_exact(&mut buf).is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
+}
+
+fn offset_starts_mid_line(file: &mut std::fs::File, offset: u64) -> bool {
+    if offset == 0 {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(offset - 1)).is_err() {
+        return true;
+    }
+    let mut prev = [0u8; 1];
+    match file.read_exact(&mut prev) {
+        Ok(()) => prev[0] != b'\n',
+        Err(_) => true,
     }
 }
 
@@ -1168,8 +1215,10 @@ impl TranscriptWatcher {
             state.initialized = false;
             state.file_id = None;
             state.offset = 0;
+            state.checkpoint.clear();
             state.skipping = false;
             state.tool_names.clear();
+            state.saw_response_item_msg = false;
         }
 
         // Resolve or re-resolve transcript path if missing.
@@ -1180,7 +1229,9 @@ impl TranscriptWatcher {
                     state.path = Some(p.clone());
                     state.file_id = None;
                     state.offset = 0;
+                    state.checkpoint.clear();
                     state.skipping = false;
+                    state.saw_response_item_msg = false;
                     p
                 }
                 None => {
@@ -1209,32 +1260,42 @@ impl TranscriptWatcher {
         let file_len = meta.len();
         let file_id = Some((meta.dev(), meta.ino()));
         let is_initial_read = !state.initialized;
-        let rotated_or_truncated =
-            state.initialized && (file_id != state.file_id || file_len < state.offset);
+        let checkpoint_changed = state.initialized
+            && !is_initial_read
+            && file_id == state.file_id
+            && state.offset > 0
+            && file_len >= state.offset
+            && !state.checkpoint.is_empty()
+            && read_checkpoint(&mut file, state.offset) != state.checkpoint;
+        let rotated_or_truncated = state.initialized
+            && (file_id != state.file_id || file_len < state.offset || checkpoint_changed);
 
         if is_initial_read {
             state.file_id = file_id;
             state.offset = file_len.saturating_sub(MAX_TAIL_BYTES);
-            state.skipping = state.offset != 0;
+            state.skipping = offset_starts_mid_line(&mut file, state.offset);
             state.initialized = true;
+            state.checkpoint.clear();
         } else if rotated_or_truncated {
             state.file_id = file_id;
             state.generation = state.generation.saturating_add(1);
             state.tool_names.clear();
+            state.saw_response_item_msg = false;
             if file_len > MAX_TAIL_BYTES {
                 state.offset = file_len.saturating_sub(MAX_TAIL_BYTES);
-                state.skipping = true;
+                state.skipping = offset_starts_mid_line(&mut file, state.offset);
             } else {
                 state.offset = 0;
                 state.skipping = false;
             }
+            state.checkpoint.clear();
         }
 
         if file.seek(SeekFrom::Start(state.offset)).is_err() {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        if let Err(err) = file.take(MAX_TAIL_BYTES).read_to_end(&mut buf) {
+        if let Err(err) = (&mut file).take(MAX_TAIL_BYTES).read_to_end(&mut buf) {
             if err.kind() == io::ErrorKind::NotFound {
                 state.path = None;
             }
@@ -1263,6 +1324,25 @@ impl TranscriptWatcher {
                     parse_claude_line(line, state.generation, line_offset, &mut state.tool_names)
                 }
                 "codex" => {
+                    if let Ok(rec) = serde_json::from_slice::<Value>(line) {
+                        let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
+                        if rtype == "response_item"
+                            && matches!(
+                                rec.get("payload").and_then(|p| p.get("type")).and_then(Value::as_str),
+                                Some("message") | Some("") | None
+                            )
+                        {
+                            state.saw_response_item_msg = true;
+                        } else if rtype == "event_msg"
+                            && state.saw_response_item_msg
+                            && matches!(
+                                rec.get("payload").and_then(|p| p.get("type")).and_then(Value::as_str),
+                                Some("agent_message") | Some("user_message")
+                            )
+                        {
+                            continue;
+                        }
+                    }
                     parse_codex_line(line, state.generation, line_offset, &mut state.tool_names)
                 }
                 _ => Vec::new(),
@@ -1271,6 +1351,7 @@ impl TranscriptWatcher {
                 parsed.push((line_end, entry));
             }
         }
+        state.checkpoint = read_checkpoint(&mut file, state.offset);
 
         if is_initial_read && parsed.len() > INITIAL_MAX_ENTRIES {
             let start = parsed.len() - INITIAL_MAX_ENTRIES;
@@ -1579,5 +1660,47 @@ mod tests {
         assert_eq!(after_trunc[0].entries.len(), 1);
         assert_eq!(after_trunc[0].entries[0].body, "fresh-after-truncate");
         assert!(after_trunc[0].entries[0].id.contains("-g1-"));
+    }
+
+    #[test]
+    fn codex_sid_boundary_and_same_inode_rewrite_and_dedup() {
+        assert!(codex_filename_matches_sid("rollout-2026-cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(codex_filename_matches_sid("rollout_2026_cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(codex_filename_matches_sid("cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(!codex_filename_matches_sid("rollout-2026-cx-valid-421.jsonl", "cx-valid-42"));
+        assert!(!codex_filename_matches_sid("rollout-2026-cx-valid-42-extra.jsonl", "cx-valid-42"));
+
+        let home = TempDir::new("codex-edge");
+        let dir = home.0.join(".codex/sessions/2026/12/25");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-cx-valid-42.jsonl");
+        let line1 = r#"{"type":"response_item","timestamp":10,"payload":{"type":"message","role":"assistant","content":"hello"}}"#;
+        let line2 = r#"{"type":"event_msg","timestamp":11,"payload":{"type":"agent_message","message":"hello"}}"#;
+        fs::write(&path, format!("{line1}\n{line2}\n")).unwrap();
+
+        let mut watcher = TranscriptWatcher::new();
+        let first = watcher.poll(&home.0, "w-cx", "codex", "/tmp", "cx-valid-42", true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].entries.len(), 1);
+        assert_eq!(first[0].entries[0].body, "hello");
+
+        // Same-inode overwrite to equal/greater length triggers checkpoint mismatch & generation bump.
+        let replacement = format!(
+            "{}\n{}\n",
+            r#"{"type":"response_item","timestamp":20,"payload":{"type":"message","role":"assistant","content":"completely-different-content-0123456789"}}"#,
+            r#"{"type":"response_item","timestamp":21,"payload":{"type":"message","role":"assistant","content":"second-turn-after-same-inode-overwrite-0123456789"}}"#,
+        );
+        assert!(replacement.len() > line1.len() + line2.len() + 2);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(replacement.as_bytes()).unwrap();
+        drop(f);
+        let second = watcher.poll(&home.0, "w-cx", "codex", "/tmp", "cx-valid-42", false);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].entries.len(), 2);
+        assert!(second[0].entries[0].id.contains("-g1-"));
     }
 }

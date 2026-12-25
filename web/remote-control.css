@@ -327,6 +327,10 @@
   color: var(--ds-muted);
 }
 
+.ds-rc .ds-rc-transcript-system[data-error="true"] {
+  color: var(--ds-danger);
+}
+
 .ds-rc .ds-rc-transcript-system-text {
   min-inline-size: 0;
   overflow-wrap: anywhere;

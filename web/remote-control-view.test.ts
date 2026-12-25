@@ -1606,19 +1606,19 @@ describe('live transcript (MessageBody::Transcript tag 9)', () => {
     });
     expect(res1).toEqual({ ok: true, cursor: '9007199254740993', count: 2 });
 
-    // Replayed id + older cursor must dedupe and never move cursor backward
+    // Replayed id replaces in place (matching iOS semantics) while older cursor never moves backward
     const res2 = client.applyTranscriptBatch(targetId, {
       cursor: '500',
       entries: [
-        { id: 'e1', role: 'User', title: null, body: 'mutated-dup', is_error: false, timestamp_ms: 9999 },
+        { id: 'e1', role: 'User', title: null, body: 'updated-entry', is_error: false, timestamp_ms: 9999 },
         { id: 'e3', role: 'System', title: null, body: 'third', is_error: false, timestamp_ms: 2000 },
       ],
     });
     expect(res2.cursor).toBe('9007199254740993');
     let session = client.getState().sessions.find(s => s.id === targetId)!;
     expect(session.transcriptCursor).toBe('9007199254740993');
-    expect(session.transcript.map((e: any) => e.id)).toEqual(['e1', 'e2', 'e3']);
-    expect(session.transcript[0].body).toBe('first');
+    expect(session.transcript.map((e: any) => e.id)).toEqual(['e2', 'e3', 'e1']);
+    expect(session.transcript[2].body).toBe('updated-entry');
 
     // Feed 8 batches of 30 entries (240 new -> 243 total) and verify cap at 200 drops oldest
     for (let b = 0; b < 8; b++) {

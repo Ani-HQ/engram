@@ -17,11 +17,76 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
+
+static CLAUDE_STEER_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct ClaudeSteerGuard(String);
+impl Drop for ClaudeSteerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = CLAUDE_STEER_INFLIGHT.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+fn try_reserve_claude_steer(sid: &str) -> Option<ClaudeSteerGuard> {
+    let mut g = CLAUDE_STEER_INFLIGHT.lock().ok()?;
+    if g.insert(sid.to_string()) {
+        Some(ClaudeSteerGuard(sid.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Active-session predicate matching `live_control.rs::active`.
+fn is_active_steer_session(
+    last_seen_ms: i64,
+    last_event: &str,
+    dismissed_at_ms: Option<i64>,
+    now: i64,
+) -> bool {
+    now.saturating_sub(last_seen_ms) <= 10 * 60_000
+        && last_event != "SessionEnd"
+        && !dismissed_at_ms.is_some_and(|t| last_seen_ms <= t)
+}
+
+/// Select a Claude Code idle-steer target only when uniquely identified by
+/// explicit `session_id` or a single matching active session for `repo_key` / `project`.
+fn select_claude_steer_target<'a, T>(
+    candidates: impl IntoIterator<Item = (T, Option<&'a str>, &'a str, Option<&'a str>)>,
+    want_sid: Option<&str>,
+    want_rk: Option<&str>,
+    want_project: Option<&str>,
+) -> Option<T> {
+    let matches: Vec<T> = candidates
+        .into_iter()
+        .filter(|(_, sid, rk, proj)| {
+            if let Some(ws) = want_sid {
+                return *sid == Some(ws);
+            }
+            if want_rk.is_none() && want_project.is_none() {
+                return false;
+            }
+            want_rk.map(|r| *rk == r).unwrap_or(true)
+                && want_project
+                    .map(|p| proj.is_some_and(|sp| sp.eq_ignore_ascii_case(p)))
+                    .unwrap_or(true)
+        })
+        .map(|(item, _, _, _)| item)
+        .collect();
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
 
 const PERMISSION_WAIT_MS: i64 = 85_000;
 const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
@@ -684,28 +749,44 @@ pub(crate) fn enqueue_steer_note_with_taint(
     let steer_id = random_hex_id("steer");
 
     // Safe active idle-prompt steering for Claude Code: only when the matching
-    // active session is idle/waiting, has a valid sid and existing absolute cwd,
-    // has no pending permission gate, and no active taint blocks steering.
+    // active session is live (not stale/ended/dismissed), uniquely identified
+    // by explicit sid or unique repo/project match, idle/waiting, has a valid
+    // sid and existing absolute cwd, no pending gate, no active taint, and no
+    // concurrent `claude --resume` already in flight for that sid.
     if norm_rt.as_deref() == Some("claude-code") {
         let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
         let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let want_project = project.map(str::trim).filter(|s| !s.is_empty());
         let matched = state.active_sessions.lock().ok().and_then(|g| {
-            g.values()
+            let active_claude: Vec<_> = g
+                .values()
                 .filter(|s| {
                     normalize_runtime_id(&s.runtime) == "claude-code"
-                        && want_sid
-                            .map(|ws| s.session_id.as_deref() == Some(ws))
-                            .unwrap_or(true)
-                        && want_rk.map(|rk| s.repo_key == rk).unwrap_or(true)
+                        && is_active_steer_session(
+                            s.last_seen_ms,
+                            &s.last_event,
+                            s.dismissed_at_ms,
+                            now,
+                        )
                 })
-                .max_by_key(|s| s.last_seen_ms)
-                .map(|s| {
+                .collect();
+            select_claude_steer_target(
+                active_claude.iter().map(|s| {
                     (
-                        s.session_id.clone(),
-                        s.cwd.clone(),
-                        s.session_state.clone(),
+                        (
+                            s.session_id.clone(),
+                            s.cwd.clone(),
+                            s.session_state.clone(),
+                        ),
+                        s.session_id.as_deref(),
+                        s.repo_key.as_str(),
+                        Path::new(&s.cwd).file_name().and_then(|n| n.to_str()),
                     )
-                })
+                }),
+                want_sid,
+                want_rk,
+                want_project,
+            )
         });
         if let Some((target_sid, target_cwd, target_state)) = matched {
             let sid_ref = target_sid.as_deref().or(want_sid);
@@ -734,29 +815,35 @@ pub(crate) fn enqueue_steer_note_with_taint(
                 has_pending_gate,
                 has_active_taint,
             ) {
+                let sid_owned = sid_ref.unwrap().to_string();
                 let home = std::path::PathBuf::from(
                     std::env::var("HOME").unwrap_or_else(|_| ".".into()),
                 );
-                if let Some(claude_bin) = find_binary("claude", &home).filter(|p| p.is_file()) {
-                    let sid_owned = sid_ref.unwrap().to_string();
+                if let (Some(guard), Some(claude_bin)) = (
+                    try_reserve_claude_steer(&sid_owned),
+                    find_binary("claude", &home).filter(|p| p.is_file()),
+                ) {
                     let cwd_owned = cwd_path.to_path_buf();
                     let msg = format!("[Operator steering via Engram]: {clipped}");
                     let data_dir = state.data_dir.clone();
-                    thread::spawn(move || {
-                        use std::process::Stdio;
-                        use std::time::Instant;
-                        let child_res = Command::new(claude_bin)
-                            .args(["--resume", &sid_owned, "-p", &msg])
-                            .current_dir(&cwd_owned)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
-                        let result = match child_res {
-                            Err(_) => "spawn_error",
-                            Ok(mut child) => {
+                    use std::process::Stdio;
+                    // Spawn synchronously so launch failures fall back to `pending_steers`
+                    // instead of silently dropping the operator's note.
+                    match Command::new(claude_bin)
+                        .args(["--resume", &sid_owned, "-p", &msg])
+                        .current_dir(&cwd_owned)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            let sid_wait = sid_owned.clone();
+                            thread::spawn(move || {
+                                let _guard = guard;
+                                use std::time::Instant;
                                 let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
-                                loop {
+                                let result = loop {
                                     match child.try_wait() {
                                         Ok(Some(status)) => {
                                             break if status.success() { "ok" } else { "exit_error" };
@@ -775,12 +862,17 @@ pub(crate) fn enqueue_steer_note_with_taint(
                                             break "wait_error";
                                         }
                                     }
-                                }
-                            }
-                        };
-                        audit_steer(&data_dir, "claude-code", &sid_owned, result);
-                    });
-                    return Some(steer_id);
+                                };
+                                audit_steer(&data_dir, "claude-code", &sid_wait, result);
+                            });
+                            return Some(steer_id);
+                        }
+                        Err(_) => {
+                            drop(guard);
+                            audit_steer(&data_dir, "claude-code", &sid_owned, "spawn_error");
+                            // Fall through to queue in `pending_steers`.
+                        }
+                    }
                 }
             }
         }
@@ -4701,5 +4793,33 @@ mod tests {
         assert!(val.get("prompt").is_none());
         assert!(val.get("message").is_none());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_steer_guards_active_unique_and_inflight_reservation() {
+        let now = 1_000_000_i64;
+        assert!(is_active_steer_session(now - 1_000, "Stop", None, now));
+        assert!(!is_active_steer_session(now - 11 * 60_000, "Stop", None, now));
+        assert!(!is_active_steer_session(now - 1_000, "SessionEnd", None, now));
+        assert!(!is_active_steer_session(now - 1_000, "Stop", Some(now - 500), now));
+        assert!(is_active_steer_session(now - 1_000, "Stop", Some(now - 2_000), now));
+
+        let rows = [
+            ("a", Some("sid-1"), "repo-a", Some("engram")),
+            ("b", Some("sid-2"), "repo-b", Some("engram")),
+            ("c", Some("sid-3"), "repo-c", Some("inference")),
+        ];
+        // Ambiguous project-only match returns None; unique project match succeeds; no selector returns None.
+        assert_eq!(select_claude_steer_target(rows, None, None, None), None);
+        assert_eq!(select_claude_steer_target(rows, None, None, Some("engram")), None);
+        assert_eq!(select_claude_steer_target(rows, None, None, Some("inference")), Some("c"));
+        assert_eq!(select_claude_steer_target(rows, Some("sid-2"), None, None), Some("b"));
+
+        let sid = random_hex_id("inflight");
+        let g1 = try_reserve_claude_steer(&sid);
+        assert!(g1.is_some());
+        assert!(try_reserve_claude_steer(&sid).is_none());
+        drop(g1);
+        assert!(try_reserve_claude_steer(&sid).is_some());
     }
 }

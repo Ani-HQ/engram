@@ -295,9 +295,25 @@ struct SessionDetailView: View {
                     }
 
                     if showsTranscript {
+                        let resolutions = entries.filter { $0.kind == .resolution }
                         VStack(alignment: .leading, spacing: DS.s2) {
                             SectionHeader("Transcript", count: session.transcript.count, uppercase: true)
                             TranscriptView(items: session.transcript)
+                        }
+                        if !resolutions.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.s2) {
+                                SectionHeader("Decisions", count: resolutions.count, uppercase: true)
+                                GroupedListCard {
+                                    ForEach(Array(resolutions.enumerated()), id: \.element.id) { index, entry in
+                                        if index > 0 {
+                                            InsetDivider(inset: DS.s4)
+                                        }
+                                        activityRow(entry)
+                                            .padding(DS.s4)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
                         }
                     } else if !entries.isEmpty {
                         VStack(alignment: .leading, spacing: DS.s2) {
