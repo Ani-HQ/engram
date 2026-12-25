@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+
+# Copy workspace metadata and crates required to build engramd.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/edith-proto crates/edith-proto
+COPY crates/edith-relay crates/edith-relay
+COPY crates/edith-pty crates/edith-pty
+COPY crates/edith-mobile-ffi crates/edith-mobile-ffi
+COPY crates/edith-remote-fw crates/edith-remote-fw
+COPY crates/engram-core crates/engram-core
+COPY crates/engram-core-ffi crates/engram-core-ffi
+COPY crates/engram-hook crates/engram-hook
+COPY crates/engramd crates/engramd
+
+RUN cargo build --release --locked -p engramd
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home edith \
+    && install -d -o edith -g edith -m 0700 /home/edith/.local/share/engram
+
+USER edith
+WORKDIR /home/edith
+COPY --from=builder /src/target/release/engramd /usr/local/bin/engramd
+
+ENV EDITH_HOST_KIND=cloud \
+    ENGRAMD_USE_FILE_VAULT=1 \
+    ENGRAMD_DATA_DIR=/home/edith/.local/share/engram
+
+EXPOSE 41938
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:41938/healthz || exit 1
+
+ENTRYPOINT ["engramd", "host-serve"]
+CMD ["--health-port", "41938"]

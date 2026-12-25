@@ -1649,6 +1649,19 @@ fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state
         } else {
             crate::surface::handle_http_request(&method, &path, &body)
         }
+    } else if path.starts_with("/ide/sessions/") {
+        if has_origin_header {
+            (403, json!({ "error": "forbidden_origin" }))
+        } else if !is_local_surface_authorized(
+            state,
+            auth_header.as_deref(),
+            hub_token_header.as_deref(),
+            local_token_header.as_deref(),
+        ) {
+            (401, json!({ "error": "unauthorized" }))
+        } else {
+            crate::ide_bridge::handle_http_request(state, &method, &path, &body)
+        }
     } else if require_bearer && path != "/health" {
         let expected = format!("Bearer {}", state.local_secret);
         if auth_header.as_deref() != Some(expected.as_str()) {
@@ -1706,7 +1719,82 @@ fn serve_http_stream<S: Read + Write + PeerDisconnectProbe>(mut stream: S, state
     }
 }
 
+pub fn wake_unix_socket(socket_path: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = UnixStream::connect(socket_path);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+    }
+}
+
+/// Optional anonymous health listener for headless cloud/container deployments.
+/// Returns only `{ ok, hostKind, hostOs, hostArch, uptimeSec }` with zero secrets.
+pub fn spawn_healthz_listener(state: Arc<HubState>, bind_addr: SocketAddr) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| format!("Failed to bind healthz {bind_addr}: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    eprintln!("[engramd] healthz listening on http://{bind_addr}/healthz");
+    thread::spawn(move || {
+        while !state.shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts
+                        .next()
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("");
+                    drop(reader);
+                    let (status, reason, body) = match (method, path) {
+                        ("GET", "/healthz") => (
+                            200,
+                            "OK",
+                            json!({
+                                "ok": true,
+                                "hostKind": crate::host_catalog::host_kind(),
+                                "hostOs": std::env::consts::OS,
+                                "hostArch": std::env::consts::ARCH,
+                                "uptimeSec": crate::host_catalog::daemon_uptime_sec(),
+                            }),
+                        ),
+                        (_, "/healthz") => (405, "Method Not Allowed", json!({ "error": "method_not_allowed" })),
+                        _ => (404, "Not Found", json!({ "error": "not_found" })),
+                    };
+                    let rendered = body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        rendered.len(),
+                        rendered
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
+    crate::host_catalog::init_daemon_uptime();
     // Background WAL sync loop
     let bg_state = Arc::clone(&state);
     thread::spawn(move || {
@@ -1972,6 +2060,130 @@ mod surface_http_tests {
         let (status, body) = send_http(&state, &req);
         assert_eq!(status, 200);
         assert_eq!(body["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn ide_sessions_http_enforces_auth_origin_and_lifecycle() {
+        let secret = format!("tok-ide-{}", rand::random::<u64>());
+        let state = test_state(&secret);
+        let sid = format!("ide-http-{}", rand::random::<u32>());
+        let register = json!({
+            "ide": "cursor",
+            "sessionId": sid,
+            "repo": "engram",
+            "cwd": "/tmp/engram",
+            "title": "Refactor bridge",
+            "capabilities": ["steer", "interrupt", "surface"]
+        })
+        .to_string();
+
+        // Missing auth -> 401
+        let (status, _) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/register HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                register.len(),
+                register
+            ),
+        );
+        assert_eq!(status, 401);
+
+        // Wrong token -> 401
+        let (status, _) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/register HTTP/1.1\r\nX-Engram-Local-Token: bad\r\nContent-Length: {}\r\n\r\n{}",
+                register.len(),
+                register
+            ),
+        );
+        assert_eq!(status, 401);
+
+        // Origin header -> 403
+        let (status, _) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/register HTTP/1.1\r\nOrigin: https://evil.example\r\nX-Engram-Local-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+                register.len(),
+                register
+            ),
+        );
+        assert_eq!(status, 403);
+
+        // Disallowed IDE -> 400
+        let bad_ide = json!({
+            "ide": "notepad",
+            "sessionId": sid,
+            "repo": "engram",
+            "cwd": "/tmp/engram",
+            "title": "Nope",
+            "capabilities": []
+        })
+        .to_string();
+        let (status, _) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/register HTTP/1.1\r\nX-Engram-Hub-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+                bad_ide.len(),
+                bad_ide
+            ),
+        );
+        assert_eq!(status, 400);
+
+        // Valid register -> 200
+        let (status, body) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/register HTTP/1.1\r\nX-Engram-Local-Token: {secret}\r\nContent-Length: {}\r\n\r\n{}",
+                register.len(),
+                register
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["ide"], "cursor");
+        assert_eq!(body["heartbeatTtlMs"], crate::ide_bridge::HEARTBEAT_TTL_MS);
+
+        // Heartbeat -> 200
+        let (status, body) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/{sid}/heartbeat HTTP/1.1\r\nAuthorization: Bearer {secret}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+
+        // Commands GET -> 200 empty
+        let (status, body) = send_http(
+            &state,
+            &format!(
+                "GET /ide/sessions/{sid}/commands HTTP/1.1\r\nX-Engram-Hub-Token: {secret}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["commands"].as_array().unwrap().len(), 0);
+
+        // Unregister -> 200; subsequent heartbeat -> 409
+        let (status, body) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/{sid}/unregister HTTP/1.1\r\nX-Engram-Local-Token: {secret}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["unregistered"], true);
+
+        let (status, _) = send_http(
+            &state,
+            &format!(
+                "POST /ide/sessions/{sid}/heartbeat HTTP/1.1\r\nX-Engram-Local-Token: {secret}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 409);
 
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
