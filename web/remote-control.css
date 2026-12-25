@@ -162,6 +162,10 @@
 }
 
 /* Structured live transcript stream (MessageBody::Transcript, tag 9) */
+.ds-rc .ds-rc-surfaces {
+  min-inline-size: 0;
+}
+
 .ds-rc .ds-rc-transcript {
   display: grid;
   gap: var(--ds-space-2);
