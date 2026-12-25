@@ -1,6 +1,6 @@
 import type postgres from "postgres";
 import { dataSql, sql } from "./db";
-import { getTask, getCheckpoint, listTasks } from "./continuation";
+import { getTask, getCheckpoint, getTasksCurrentAndRunBindings, listTasks } from "./continuation";
 import { mapAction } from "./actions";
 import { ExecutionAttentionError } from "./execution-attention-model";
 import type { TokenRecord } from "./policies";
@@ -18,36 +18,60 @@ export function reportedAttentionCard(task: any, checkpoint: any, kind: "blocked
     sessionId: null, nativeRequestId: null, operation: {}, operationDigest: null, scopeRedacted: false,
     status: "pending", createdAt: action?.recordedAt ?? checkpoint.savedAt, updatedAt: action?.recordedAt ?? checkpoint.savedAt,
     expiresAt: null, decidedAt: null, decision: null, canDecide: false,
-    decisionUnavailableReason: "This is an agent report. Continue in the native agent; Engram has no verified response channel for it.",
+    decisionUnavailableReason: "This is an agent report. Continue in the native agent; Edith has no verified response channel for it.",
     source: "reported", lastConfirmedAt: action?.recordedAt ?? checkpoint.savedAt,
     handoff: { instructions: `Open ${action?.agent ?? checkpoint.savedBy ?? product} and continue the job “${task.title}”.` },
   };
 }
-async function latestFailedActions(actor: TokenRecord, detail: any, db: postgres.Sql) {
-  const bindings = [...new Map([detail.current, ...(detail.history ?? [])].filter(checkpoint => checkpoint?.runId && checkpoint.savedBy).map(checkpoint => [JSON.stringify([checkpoint.savedBy, checkpoint.runId]), { agent: checkpoint.savedBy, runId: checkpoint.runId }])).values()];
-  if (!bindings.length) return [];
+function dedupeBindings(bindings: Array<{ agent: string; runId: string }>) {
+  return [...new Map(bindings.filter(b => b?.agent && b?.runId).map(b => [JSON.stringify([b.agent, b.runId]), { agent: b.agent, runId: b.runId }])).values()];
+}
+async function latestFailedActionsForBindings(actor: TokenRecord, bindings: Array<{ agent: string; runId: string }>, db: postgres.Sql, limit?: number) {
+  const unique = dedupeBindings(bindings);
+  if (!unique.length) return [];
+  const cap = limit ?? Math.max(50, unique.length);
   // A later task-level running/completed report supersedes a failure in the same run. We
   // never infer recovery, or a link to a job, from titles or project paths.
   const rows = await db`SELECT * FROM (
     SELECT DISTINCT ON (a.agent, a.run_id) a.* FROM action_events a
     WHERE a.org_id = ${actor.orgId} AND a.tool = 'agent.task' AND a.evidence = 'reported' AND EXISTS (
-      SELECT 1 FROM jsonb_to_recordset(${db.json(bindings)}::jsonb) AS b(agent text, "runId" text) WHERE b.agent = a.agent AND b."runId" = a.run_id)
-    ORDER BY a.agent, a.run_id, a.recorded_at DESC, a.id DESC) latest WHERE latest.status = 'failed' LIMIT 50`;
+      SELECT 1 FROM jsonb_to_recordset(${db.json(unique)}::jsonb) AS b(agent text, "runId" text) WHERE b.agent = a.agent AND b."runId" = a.run_id)
+    ORDER BY a.agent, a.run_id, a.recorded_at DESC, a.id DESC) latest WHERE latest.status = 'failed' LIMIT ${cap}`;
   return rows.map(mapAction);
+}
+async function latestFailedActions(actor: TokenRecord, detail: any, db: postgres.Sql) {
+  const bindings = [detail.current, ...(detail.history ?? [])]
+    .filter(checkpoint => checkpoint?.runId && checkpoint.savedBy)
+    .map(checkpoint => ({ agent: checkpoint.savedBy, runId: checkpoint.runId }));
+  return latestFailedActionsForBindings(actor, bindings, db, 50);
 }
 export async function listReportedAttention(token: TokenRecord, db: postgres.Sql = sql, tenant: postgres.Sql = dataSql()) {
   const listed = await listTasks(token, new URLSearchParams("status=open&limit=50"), tenant);
-  const groups = await Promise.all(listed.tasks.map(async task => {
-    const detail = await getTask(token, task.id, tenant), current = detail.current;
-    if (!current) return [];
+  if (!listed.tasks.length) return { requests: [], more: listed.more };
+  const detailsByTask = await getTasksCurrentAndRunBindings(token, listed.tasks.map(task => task.id), tenant);
+  const allBindings = dedupeBindings(listed.tasks.flatMap(task => detailsByTask.get(task.id)?.bindings ?? []));
+  const failedActions = allBindings.length ? await latestFailedActionsForBindings(token, allBindings, db) : [];
+  const failedByBinding = new Map<string, any>(
+    failedActions.map(action => [JSON.stringify([action.agent, action.runId]), action]),
+  );
+  const requests = listed.tasks.flatMap(task => {
+    const detail = detailsByTask.get(task.id);
+    if (!detail) return [];
+    const current = detail.current;
     const record = current.record;
+    const taskFailed = detail.bindings
+      .flatMap(binding => {
+        const hit = failedByBinding.get(JSON.stringify([binding.agent, binding.runId]));
+        return hit ? [hit] : [];
+      })
+      .slice(0, 50);
     return [
       ...(record.blockers ?? []).map((entry: string, index: number) => reportedAttentionCard(task, current, "blocked", entry, index)),
       ...(record.questions ?? []).map((entry: string, index: number) => reportedAttentionCard(task, current, "question", entry, index)),
-      ...(await latestFailedActions(token, detail, db)).map(action => reportedAttentionCard(task, current, "failed", action.outcome ?? action.summary, action.id, action)),
+      ...taskFailed.map(action => reportedAttentionCard(task, current, "failed", action.outcome ?? action.summary, action.id, action)),
     ];
-  }));
-  return { requests: groups.flat(), more: listed.more };
+  });
+  return { requests, more: listed.more };
 }
 export async function getReportedAttention(token: TokenRecord, id: string, db: postgres.Sql = sql, tenant: postgres.Sql = dataSql()) {
   const match = id.match(/^erp_([a-f0-9]{32})_([a-f0-9]{32})_([bqf])_([a-f0-9-]+)$/);

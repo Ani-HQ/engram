@@ -152,10 +152,39 @@ export async function listNativeExecutionRequests(token: TokenRecord, params = n
   });
   return { requests, moreRequests: rows.length > 200, runtimes: runtimeRows.map(row => publicRuntime(row, actor)), coverage: { paired: runtimeRows.filter(row => !!row.paired_at && !row.revoked_at).length, online: runtimeRows.filter(row => runtimeLive(row)).length }, serverNow: new Date().toISOString() };
 }
-export async function listExecutionRequests(token: TokenRecord, params = new URLSearchParams(), db: postgres.Sql = sql) {
+async function loadExecutionRequests(token: TokenRecord, params: URLSearchParams, db: postgres.Sql) {
   const native = await listNativeExecutionRequests(token, params, db);
   const reported = params.get("status") === "history" ? { requests: [], more: false } : await listReportedAttention(token, db);
   return { ...native, requests: [...native.requests, ...reported.requests], moreReported: reported.more };
+}
+const inFlightExecutionListRequests = new WeakMap<object, Map<string, Promise<Awaited<ReturnType<typeof loadExecutionRequests>>>>>();
+export async function listExecutionRequests(token: TokenRecord, params = new URLSearchParams(), db: postgres.Sql = sql) {
+  const actor = requirePerson(token);
+  checkWorkspace(actor);
+  const status = params.get("status") ?? "pending";
+  if (!["pending", "history", "all"].includes(status)) throw new ExecutionAttentionError("status must be pending, history or all");
+  let bucket = inFlightExecutionListRequests.get(db as unknown as object);
+  if (!bucket) {
+    bucket = new Map();
+    inFlightExecutionListRequests.set(db as unknown as object, bucket);
+  }
+  const key = JSON.stringify([
+    actor.orgId,
+    actor.email,
+    actor.role,
+    actor.kind,
+    actor.canWrite,
+    [...actor.scopes].sort(),
+    actor.spheres ? [...actor.spheres].sort() : null,
+    status,
+  ]);
+  const existing = bucket.get(key);
+  if (existing) return existing;
+  const pending = loadExecutionRequests(actor, params, db).finally(() => {
+    if (bucket!.get(key) === pending) bucket!.delete(key);
+  });
+  bucket.set(key, pending);
+  return pending;
 }
 export async function getExecutionRequest(token: TokenRecord, value: string, db: postgres.Sql = sql) {
   const actor = requirePerson(token); checkWorkspace(actor); await reviewerMembership(actor, db);
