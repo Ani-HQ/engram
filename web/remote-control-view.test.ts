@@ -21,9 +21,12 @@ import {
   decodeRelayMsg,
   encodeRelayMsg,
   formatDigestPrefix,
+  formatHostUptime,
+  hostKindMeta,
   isValidRelayUrl,
   mergeSurfaceUpdate,
   mergeTranscriptEntries,
+  normalizeHostCatalog,
   normalizeP256LowS,
   normalizeSurfaceDismiss,
   normalizeSurfaceDoc,
@@ -35,6 +38,7 @@ import {
   remoteControlView,
   renderCardsStream,
   renderDecisionGateCard,
+  renderHostBadge,
   renderSessionStrip,
   renderSurfacesStream,
   renderTerminalPanel,
@@ -2230,5 +2234,141 @@ describe('ephemeral live visual surfaces (MessageBody::Surface tag 10)', () => {
       (globalThis as any).confirm = origConfirm;
       client.dispose();
     }
+  });
+});
+
+describe('Cloud Host metadata in HostCatalog', () => {
+  test('normalizes Mac, Linux, Cloud, unknown hostKind, and absent optional fields safely', () => {
+    const cloud = normalizeHostCatalog({
+      v: 1,
+      host: 'ani-cloud-1',
+      hostKind: 'cloud',
+      hostOs: 'linux',
+      hostArch: 'aarch64',
+      uptimeSec: 187200,
+      caps: 31,
+      agents: [{ id: 'claude', label: 'Claude Code', installed: true, wrapped: true }],
+      repos: [{ id: '0123456789abcdef', name: 'engram', path: '/home/ani/engram', lastActiveMs: 123 }],
+    });
+    expect(cloud).toMatchObject({
+      host: 'ani-cloud-1',
+      hostKind: 'cloud',
+      hostOs: 'linux',
+      hostArch: 'aarch64',
+      uptimeSec: 187200,
+    });
+    expect(hostKindMeta(cloud?.hostKind)).toMatchObject({ label: 'Cloud', glyph: 'cloud', tone: 'accent' });
+
+    const mac = normalizeHostCatalog({ v: 1, host: 'Studio', hostKind: 'mac', hostOs: 'macos', hostArch: 'arm64', uptimeSec: 10800 });
+    expect(mac?.hostKind).toBe('mac');
+    expect(hostKindMeta(mac?.hostKind)).toMatchObject({ label: 'Mac', glyph: 'command', tone: 'neutral' });
+
+    const linux = normalizeHostCatalog({ v: 1, host: 'box', hostKind: 'linux', hostArch: 'x86_64' });
+    expect(linux?.hostKind).toBe('linux');
+    expect(hostKindMeta(linux?.hostKind)).toMatchObject({ label: 'Linux', glyph: 'terminal', tone: 'neutral' });
+
+    // Unknown kind and invalid optional values ignored safely
+    const unknown = normalizeHostCatalog({
+      v: 1,
+      host: 'legacy\u0007host',
+      hostKind: 'windows',
+      hostOs: '   ',
+      hostArch: '',
+      uptimeSec: -10,
+    });
+    expect(unknown).toMatchObject({
+      host: 'legacy host',
+      hostKind: null,
+      hostOs: null,
+      hostArch: null,
+      uptimeSec: null,
+    });
+    expect(hostKindMeta('windows')).toBeNull();
+
+    // Non-integer / bool uptime rejected
+    expect(normalizeHostCatalog({ v: 1, host: 'a', uptimeSec: true })?.uptimeSec).toBeNull();
+    expect(normalizeHostCatalog({ v: 1, host: 'a', uptimeSec: 12.5 })?.uptimeSec).toBeNull();
+
+    // Older host omits optional fields cleanly
+    const legacy = normalizeHostCatalog({ v: 1, host: 'Old Mac' });
+    expect(legacy).toMatchObject({ host: 'Old Mac', hostKind: null, hostOs: null, hostArch: null, uptimeSec: null });
+
+    // Strict v === 1 check
+    expect(normalizeHostCatalog({ v: 2, host: 'a' })).toBeNull();
+    expect(normalizeHostCatalog({ v: true, host: 'a' })).toBeNull();
+    expect(normalizeHostCatalog(null)).toBeNull();
+  });
+
+  test('formats host uptime compactly and rejects invalid inputs', () => {
+    expect(formatHostUptime(0)).toBe('0s');
+    expect(formatHostUptime(45)).toBe('45s');
+    expect(formatHostUptime(59)).toBe('59s');
+    expect(formatHostUptime(60)).toBe('1m');
+    expect(formatHostUptime(720)).toBe('12m');
+    expect(formatHostUptime(10800)).toBe('3h');
+    expect(formatHostUptime(86400)).toBe('1d');
+    expect(formatHostUptime(187200)).toBe('2d 4h');
+    expect(formatHostUptime(-1)).toBe('');
+    expect(formatHostUptime(NaN)).toBe('');
+    expect(formatHostUptime(Infinity)).toBe('');
+    expect(formatHostUptime(null)).toBe('');
+    expect(formatHostUptime(true as any)).toBe('');
+    expect(formatHostUptime('45' as any)).toBe('');
+  });
+
+  test('renders host badge with Lucide icon, no inline styles, and no dangling bullets', async () => {
+    const cloudEl = renderHostBadge(normalizeHostCatalog({
+      v: 1,
+      host: 'ani-cloud-1',
+      hostKind: 'cloud',
+      hostOs: 'linux',
+      hostArch: 'aarch64',
+      uptimeSec: 187200,
+    })) as unknown as MockElement;
+    expect(cloudEl.getAttribute('data-host-kind')).toBe('cloud');
+    expect(cloudEl.textContent).toContain('ani-cloud-1');
+    expect(cloudEl.textContent).toContain('Cloud');
+    expect(cloudEl.textContent).toContain('aarch64 · 2d 4h');
+    expect(walk(cloudEl).some(n => n.getAttribute('data-icon') === 'cloud')).toBe(true);
+    for (const el of walk(cloudEl)) {
+      expect(el.getAttribute('style')).toBeNull();
+    }
+
+    const legacyEl = renderHostBadge(normalizeHostCatalog({
+      v: 1,
+      host: 'Old Mac',
+    })) as unknown as MockElement;
+    expect(legacyEl.textContent).toBe('Old Mac');
+    expect(legacyEl.textContent).not.toContain('·');
+    expect(walk(legacyEl).some(n => (n.attrs.class || '').includes('ds-pill'))).toBe(false);
+
+    const archOnlyEl = renderHostBadge(normalizeHostCatalog({
+      v: 1,
+      host: 'box',
+      hostKind: 'linux',
+      hostArch: 'x86_64',
+    })) as unknown as MockElement;
+    expect(archOnlyEl.textContent).toContain('x86_64');
+    expect(archOnlyEl.textContent).not.toContain('·');
+    expect(walk(archOnlyEl).some(n => n.getAttribute('data-icon') === 'terminal')).toBe(true);
+
+    // Client integration: renders inside #remote without inline styles
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    await client.loadDemoSessions();
+    expect(client.applyHostCatalog({
+      v: 1,
+      host: 'ani-cloud-1',
+      hostKind: 'cloud',
+      hostOs: 'linux',
+      hostArch: 'aarch64',
+      uptimeSec: 720,
+    }).ok).toBe(true);
+    const view = remoteControlView({ client: { ...client, init: async () => {} } });
+    const root = view.element as unknown as MockElement;
+    expect(root.textContent).toContain('ani-cloud-1');
+    expect(root.textContent).toContain('aarch64 · 12m');
+    expect(walk(root).some(n => n.getAttribute('data-host-kind') === 'cloud')).toBe(true);
+    view.dispose();
+    client.dispose();
   });
 });

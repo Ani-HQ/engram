@@ -163,28 +163,14 @@ struct SettingsView: View {
                     if index > 0 { InsetDivider(inset: 60) }
                     let active = host.id == model.activeHost?.id
                     let revoked = devices.contains { $0.id == host.id && $0.revokedAt != nil }
-                    Button { model.select(host) } label: {
-                        HStack(spacing: DS.s3) {
-                            IconTile("terminal", size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
-                            Text(host.hostID)
-                                .font(Theme.rowTitle)
-                                .foregroundStyle(revoked ? Theme.muted : Theme.ink)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: DS.s2)
-                            if revoked {
-                                StatusPill(label: "Revoked", tone: .neutral, dot: true, compact: true)
-                            } else if active {
-                                StatusPill(label: "Active", tone: .success, compact: true)
-                            }
-                        }
-                        .padding(.horizontal, DS.s4)
-                        .padding(.vertical, DS.s3)
-                        .frame(minHeight: DS.minTap + 8)
-                        .contentShape(Rectangle())
+                    PairedHostRow(
+                        host: host,
+                        active: active,
+                        revoked: revoked,
+                        relay: model.relay
+                    ) {
+                        model.select(host)
                     }
-                    .buttonStyle(TactilePressStyle(cornerRadius: 0))
-                    .accessibilityValue(revoked ? "Revoked" : active ? "Selected" : "Select this Mac")
-                    .disabled(active || revoked)
                 }
 
                 if !model.hosts.isEmpty { InsetDivider(inset: 60) }
@@ -556,5 +542,69 @@ struct SettingsView: View {
             } catch { notice = gatewayProblem(error) }
             await reload()
         }
+    }
+}
+
+private struct PairedHostRow: View {
+    let host: HostBinding
+    let active: Bool
+    let revoked: Bool
+    @ObservedObject var relay: EdithRelaySession
+    let onSelect: () -> Void
+
+    private var catalog: HostCatalog? {
+        active ? relay.hostCatalog : nil
+    }
+
+    private var hostKind: HostKind? { catalog?.hostKind }
+
+    private var iconGlyph: String {
+        hostKind?.glyph ?? "terminal"
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: DS.s3) {
+                IconTile(iconGlyph, size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    HStack(spacing: DS.s2) {
+                        Text(host.hostID)
+                            .font(Theme.rowTitle)
+                            .foregroundStyle(revoked ? Theme.muted : Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let hostKind {
+                            StatusPill(
+                                label: hostKind.label,
+                                tone: hostKind == .cloud ? .accent : .neutral,
+                                icon: hostKind.glyph,
+                                dot: false,
+                                compact: true
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    if let caption = catalog?.metadataCaption {
+                        Text(caption)
+                            .font(Theme.meta.monospacedDigit())
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: DS.s2)
+                if revoked {
+                    StatusPill(label: "Revoked", tone: .neutral, dot: true, compact: true)
+                } else if active {
+                    StatusPill(label: "Active", tone: .success, compact: true)
+                }
+            }
+            .padding(.horizontal, DS.s4)
+            .padding(.vertical, DS.s3)
+            .frame(minHeight: DS.minTap + 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressStyle(cornerRadius: 0))
+        .accessibilityValue(revoked ? "Revoked" : active ? "Selected" : "Select this host")
+        .disabled(active || revoked)
     }
 }

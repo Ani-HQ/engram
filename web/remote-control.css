@@ -6,6 +6,40 @@
   overflow-wrap: anywhere;
 }
 
+.ds-rc .ds-rc-host {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-hairline);
+  min-inline-size: 0;
+}
+
+.ds-rc .ds-rc-host-name {
+  font-size: var(--ds-text-sm);
+  font-weight: 500;
+  color: var(--ds-ink);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.ds-rc .ds-rc-host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+}
+
+.ds-rc .ds-rc-host-meta {
+  font-size: var(--ds-text-xs);
+  color: var(--ds-muted);
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
 .ds-rc .ds-rc-sessions {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
