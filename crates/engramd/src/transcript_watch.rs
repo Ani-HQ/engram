@@ -1,0 +1,1583 @@
+//! Safe, bounded, incremental JSONL transcript tailing for unwrapped
+//! Claude Code and Codex sessions.
+//!
+//! Emits `edith_proto::TranscriptBatch` payloads for `RichMobile` peers with
+//! `DeviceCaps::VIEW`. All paths are validated against canonical roots and
+//! symlink escapes; all titles and bodies are secret-redacted and bounded to
+//! the wire limits.
+
+use crate::remote_control::redact_secrets;
+use crate::store::now_ms;
+use edith_proto::{
+    self as proto, MAX_RICH_FRAME_BYTES, MAX_TRANSCRIPT_BATCH, MAX_TRANSCRIPT_BODY_BYTES,
+    MAX_TRANSCRIPT_ID_BYTES, MAX_TRANSCRIPT_TITLE_BYTES, TranscriptBatch, TranscriptEntry,
+    TranscriptRole,
+};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Max bytes read from EOF on initial attach or per incremental poll.
+const MAX_TAIL_BYTES: u64 = 256 * 1024;
+/// Max entries returned on initial attach (most recent N in chronological order).
+const INITIAL_MAX_ENTRIES: usize = 24;
+/// Max directory recursion depth when searching `~/.codex/sessions`.
+const MAX_CODEX_DEPTH: usize = 5;
+/// Bound total directory entries inspected during discovery so huge archives cannot stall polls.
+const MAX_DISCOVERY_ENTRIES: usize = 4096;
+/// Max cached `tool_use_id`/`call_id` -> tool name entries per watched session.
+const MAX_TOOL_NAMES: usize = 256;
+/// Conservative envelope + header + session_id overhead budget for RichMobile frames.
+const FRAME_OVERHEAD_BUDGET: usize = 512;
+
+/// Validate a provider session ID strictly as `[A-Za-z0-9_-]{1,128}`.
+pub fn validate_session_id(sid: &str) -> bool {
+    (1..=128).contains(&sid.len())
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Truncate `s` to at most `max_bytes` bytes on a UTF-8 char boundary.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    s[..s.floor_char_boundary(max_bytes)].to_string()
+}
+
+/// Redact secrets, strip ANSI CSI escapes and control characters, and truncate
+/// to `MAX_TRANSCRIPT_TITLE_BYTES`.
+pub fn sanitize_title(raw: &str) -> Option<String> {
+    let first_pass = redact_secrets(raw);
+    let mut cleaned = String::with_capacity(first_pass.len().min(MAX_TRANSCRIPT_TITLE_BYTES));
+    let mut last_space = false;
+    let mut chars = first_pass.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let cp = ch as u32;
+        if ch == '\x1b' {
+            // Skip CSI escape sequence (e.g. `\x1b[31m`) so color codes neither
+            // leak into titles nor glue onto adjacent secret tokens.
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+            continue;
+        }
+        cleaned.push(ch);
+        last_space = ch == ' ';
+    }
+    let redacted = redact_secrets(&cleaned);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated = truncate_utf8(trimmed, MAX_TRANSCRIPT_TITLE_BYTES);
+    let final_trimmed = truncated.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
+/// Redact secrets and truncate to `MAX_TRANSCRIPT_BODY_BYTES` on a UTF-8 char boundary.
+pub fn sanitize_body(raw: &str) -> String {
+    let redacted = redact_secrets(raw);
+    truncate_utf8(&redacted, MAX_TRANSCRIPT_BODY_BYTES)
+}
+
+fn sanitize_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_TRANSCRIPT_ID_BYTES));
+    for b in raw.bytes() {
+        if (0x21..=0x7e).contains(&b) {
+            out.push(b as char);
+            if out.len() == MAX_TRANSCRIPT_ID_BYTES {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "entry".to_string()
+    } else {
+        out
+    }
+}
+
+fn is_unified_diff(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("diff --git ") {
+        return true;
+    }
+    let has_hunk = trimmed.starts_with("@@ ") || trimmed.contains("\n@@ ");
+    let has_headers = (trimmed.starts_with("--- ") || trimmed.contains("\n--- "))
+        && (trimmed.starts_with("+++ ") || trimmed.contains("\n+++ "));
+    has_hunk && has_headers
+}
+
+/// Verify `candidate` exists as a regular non-symlink file, contains no symlink
+/// components below `canonical_root`, and canonicalizes inside `canonical_root`.
+fn verify_contained_regular_file(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    // Reject symlink components anywhere strictly below the root.
+    let rel = candidate.strip_prefix(canonical_root).ok()?;
+    let mut cursor = canonical_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cursor.push(part);
+                let meta = cursor.symlink_metadata().ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let meta = cursor.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(&cursor).ok()?;
+    if !canonical.starts_with(canonical_root) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Locate a Claude Code JSONL transcript under `$HOME/.claude/projects/`.
+pub fn discover_claude_transcript(home: &Path, repo_or_cwd: &str, sid: &str) -> Option<PathBuf> {
+    if !validate_session_id(sid) {
+        return None;
+    }
+    let root = home.join(".claude").join("projects");
+    let canonical_root = fs::canonicalize(&root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let filename = format!("{sid}.jsonl");
+
+    // First try deterministic encoded-cwd directories.
+    if !repo_or_cwd.is_empty() {
+        let encoded_slash = repo_or_cwd.replace('/', "-");
+        let encoded_strict: String = repo_or_cwd
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        for dir_name in [encoded_slash.as_str(), encoded_strict.as_str()] {
+            if dir_name.is_empty() || dir_name.contains("..") || dir_name.contains('/') {
+                continue;
+            }
+            let candidate = canonical_root.join(dir_name).join(&filename);
+            if let Some(verified) = verify_contained_regular_file(&canonical_root, &candidate) {
+                return Some(verified);
+            }
+        }
+    }
+
+    // Fallback: scan immediate non-symlink subdirectories of `~/.claude/projects`.
+    let entries = fs::read_dir(&canonical_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.take(MAX_DISCOVERY_ENTRIES).flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let candidate = entry.path().join(&filename);
+        let Some(verified) = verify_contained_regular_file(&canonical_root, &candidate) else {
+            continue;
+        };
+        let modified = verified
+            .symlink_metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, verified));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Locate a Codex JSONL transcript under `$HOME/.codex/sessions/` (max depth 5).
+pub fn discover_codex_transcript(home: &Path, sid: &str) -> Option<PathBuf> {
+    if !validate_session_id(sid) {
+        return None;
+    }
+    let root = home.join(".codex").join("sessions");
+    let canonical_root = fs::canonicalize(&root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
+    let mut visited = 0usize;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_DISCOVERY_ENTRIES {
+                return best.map(|(_, p)| p);
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth < MAX_CODEX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") || !name.contains(sid) {
+                continue;
+            }
+            let Some(verified) = verify_contained_regular_file(&canonical_root, &path) else {
+                continue;
+            };
+            let modified = verified
+                .symlink_metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                best = Some((modified, verified));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn discover_transcript(
+    home: &Path,
+    runtime: &str,
+    repo_or_cwd: &str,
+    sid: &str,
+) -> Option<PathBuf> {
+    match runtime {
+        "claude-code" => discover_claude_transcript(home, repo_or_cwd, sid),
+        "codex" => discover_codex_transcript(home, sid),
+        _ => None,
+    }
+}
+
+/// Convert a proleptic Gregorian date to days since Unix epoch (1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// Parse an ISO-8601 UTC/offset timestamp string into epoch milliseconds.
+fn parse_iso8601_ms(s: &str) -> Option<i64> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b' ')
+    {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&bytes[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&bytes[8..10]).ok()?.parse().ok()?;
+    let hour: i64 = std::str::from_utf8(&bytes[11..13]).ok()?.parse().ok()?;
+    let min: i64 = std::str::from_utf8(&bytes[14..16]).ok()?.parse().ok()?;
+    let sec: i64 = std::str::from_utf8(&bytes[17..19]).ok()?.parse().ok()?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut idx = 19;
+    let mut millis = 0i64;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac = &bytes[start..idx];
+        let mut scale = 100i64;
+        for &d in frac.iter().take(3) {
+            millis += i64::from(d - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    let mut offset_ms = 0i64;
+    if idx < bytes.len() && bytes[idx] != b'Z' && bytes[idx] != b'z' {
+        let sign = match bytes[idx] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        idx += 1;
+        if idx + 2 > bytes.len() {
+            return None;
+        }
+        let oh: i64 = std::str::from_utf8(&bytes[idx..idx + 2]).ok()?.parse().ok()?;
+        idx += 2;
+        if idx < bytes.len() && bytes[idx] == b':' {
+            idx += 1;
+        }
+        let om: i64 = if idx + 2 <= bytes.len() {
+            std::str::from_utf8(&bytes[idx..idx + 2]).ok()?.parse().ok()?
+        } else {
+            0
+        };
+        offset_ms = sign * (oh * 3600 + om * 60) * 1000;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = days.checked_mul(86_400)? + hour * 3600 + min * 60 + sec;
+    secs.checked_mul(1000)?
+        .checked_add(millis)?
+        .checked_sub(offset_ms)
+}
+
+fn record_timestamp_ms(record: &Value) -> i64 {
+    for key in ["timestamp_ms", "timestamp", "ts"] {
+        if let Some(v) = record.get(key) {
+            if let Some(n) = v.as_i64() {
+                if n > 0 && n < 10_000_000_000 {
+                    return n.saturating_mul(1000);
+                }
+                if n > 0 {
+                    return n;
+                }
+            }
+            if let Some(s) = v.as_str()
+                && let Some(parsed) = parse_iso8601_ms(s)
+            {
+                return parsed;
+            }
+        }
+    }
+    now_ms()
+}
+
+fn extract_text_content(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            if let Some(s) = map.get("text").and_then(Value::as_str) {
+                s.to_string()
+            } else {
+                serde_json::to_string(val).unwrap_or_default()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn basename_or_full(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+fn format_edit_diff(input: &Value) -> Option<(String, String)> {
+    let old_s = input.get("old_string").and_then(Value::as_str)?;
+    let new_s = input.get("new_string").and_then(Value::as_str)?;
+    let file_path = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("file");
+    let mut diff = String::new();
+    diff.push_str(&format!("--- {file_path}\n+++ {file_path}\n@@\n"));
+    for line in old_s.lines() {
+        diff.push('-');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    for line in new_s.lines() {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    let title = format!("Edit {}", basename_or_full(file_path));
+    Some((title, diff))
+}
+
+fn format_tool_use_body(name: &str, input: &Value) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    if let Some(cmd) = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+    {
+        return (name.to_string(), cmd.to_string());
+    }
+    if lower == "read" || lower == "write" || lower == "notebookedit" {
+        if let Some(fp) = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .or_else(|| input.get("notebook_path"))
+            .and_then(Value::as_str)
+        {
+            let title = format!("{name} {}", basename_or_full(fp));
+            let body = input
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|c| {
+                    if !c.is_empty() && !is_unified_diff(c) {
+                        format!("{fp}\n{c}")
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .unwrap_or_else(|| fp.to_string());
+            return (title, body);
+        }
+    }
+    let body = match input {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        _ => serde_json::to_string(input).unwrap_or_default(),
+    };
+    (name.to_string(), body)
+}
+
+fn remember_tool_name(tool_names: &mut HashMap<String, String>, id: &str, name: &str) {
+    if id.is_empty() || name.is_empty() {
+        return;
+    }
+    if tool_names.len() >= MAX_TOOL_NAMES {
+        tool_names.clear();
+    }
+    tool_names.insert(id.to_string(), name.to_string());
+}
+
+fn make_entry_id(prefix: &str, generation: u64, line_offset: u64, block_idx: usize) -> String {
+    let raw = if generation == 0 {
+        format!("{prefix}-{line_offset}-{block_idx}")
+    } else {
+        format!("{prefix}-g{generation}-{line_offset}-{block_idx}")
+    };
+    sanitize_id(&raw)
+}
+
+/// Parse a single Claude Code JSONL record into zero or more sanitized entries.
+pub fn parse_claude_line(
+    line: &[u8],
+    generation: u64,
+    line_offset: u64,
+    tool_names: &mut HashMap<String, String>,
+) -> Vec<TranscriptEntry> {
+    let Ok(record) = serde_json::from_slice::<Value>(line) else {
+        return Vec::new();
+    };
+    let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+    let ts = record_timestamp_ms(&record);
+    let mut entries = Vec::new();
+
+    match kind {
+        "user" => {
+            let content = &record["message"]["content"];
+            match content {
+                Value::String(text) => {
+                    if !text.trim().is_empty() {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cc", generation, line_offset, entries.len()),
+                            role: TranscriptRole::User,
+                            title: None,
+                            body: sanitize_body(text),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                Value::Array(blocks) => {
+                    for block in blocks {
+                        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        match btype {
+                            "text" => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str)
+                                    && !text.trim().is_empty()
+                                {
+                                    entries.push(TranscriptEntry {
+                                        id: make_entry_id(
+                                            "cc",
+                                            generation,
+                                            line_offset,
+                                            entries.len(),
+                                        ),
+                                        role: TranscriptRole::User,
+                                        title: None,
+                                        body: sanitize_body(text),
+                                        is_error: false,
+                                        timestamp_ms: ts,
+                                    });
+                                }
+                            }
+                            "tool_result" => {
+                                let tool_id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let tool_name = tool_names
+                                    .get(tool_id)
+                                    .map(String::as_str)
+                                    .unwrap_or("Tool result");
+                                let is_error = block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let raw_body = extract_text_content(&block["content"]);
+                                let body = sanitize_body(&raw_body);
+                                let role = if !is_error && is_unified_diff(&body) {
+                                    TranscriptRole::Diff
+                                } else {
+                                    TranscriptRole::ToolResult
+                                };
+                                entries.push(TranscriptEntry {
+                                    id: make_entry_id("cc", generation, line_offset, entries.len()),
+                                    role,
+                                    title: sanitize_title(tool_name),
+                                    body,
+                                    is_error,
+                                    timestamp_ms: ts,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            let content = &record["message"]["content"];
+            match content {
+                Value::String(text) => {
+                    if !text.trim().is_empty() {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cc", generation, line_offset, entries.len()),
+                            role: TranscriptRole::Assistant,
+                            title: None,
+                            body: sanitize_body(text),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                Value::Array(blocks) => {
+                    for block in blocks {
+                        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        match btype {
+                            "text" => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str)
+                                    && !text.trim().is_empty()
+                                {
+                                    entries.push(TranscriptEntry {
+                                        id: make_entry_id(
+                                            "cc",
+                                            generation,
+                                            line_offset,
+                                            entries.len(),
+                                        ),
+                                        role: TranscriptRole::Assistant,
+                                        title: None,
+                                        body: sanitize_body(text),
+                                        is_error: false,
+                                        timestamp_ms: ts,
+                                    });
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                                    && !text.trim().is_empty()
+                                {
+                                    entries.push(TranscriptEntry {
+                                        id: make_entry_id(
+                                            "cc",
+                                            generation,
+                                            line_offset,
+                                            entries.len(),
+                                        ),
+                                        role: TranscriptRole::Thinking,
+                                        title: sanitize_title("Thinking"),
+                                        body: sanitize_body(text),
+                                        is_error: false,
+                                        timestamp_ms: ts,
+                                    });
+                                }
+                            }
+                            "tool_use" => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Tool");
+                                let tool_id = block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                remember_tool_name(tool_names, tool_id, name);
+                                let input = &block["input"];
+                                if name == "Edit"
+                                    && let Some((title, diff)) = format_edit_diff(input)
+                                {
+                                    entries.push(TranscriptEntry {
+                                        id: make_entry_id(
+                                            "cc",
+                                            generation,
+                                            line_offset,
+                                            entries.len(),
+                                        ),
+                                        role: TranscriptRole::Diff,
+                                        title: sanitize_title(&title),
+                                        body: sanitize_body(&diff),
+                                        is_error: false,
+                                        timestamp_ms: ts,
+                                    });
+                                } else {
+                                    let (title, raw_body) = format_tool_use_body(name, input);
+                                    let body = sanitize_body(&raw_body);
+                                    let role = if is_unified_diff(&body) {
+                                        TranscriptRole::Diff
+                                    } else {
+                                        TranscriptRole::ToolUse
+                                    };
+                                    entries.push(TranscriptEntry {
+                                        id: make_entry_id(
+                                            "cc",
+                                            generation,
+                                            line_offset,
+                                            entries.len(),
+                                        ),
+                                        role,
+                                        title: sanitize_title(&title),
+                                        body,
+                                        is_error: false,
+                                        timestamp_ms: ts,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "system" => {
+            let text = record
+                .get("content")
+                .or_else(|| record.get("message"))
+                .map(extract_text_content)
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                entries.push(TranscriptEntry {
+                    id: make_entry_id("cc", generation, line_offset, entries.len()),
+                    role: TranscriptRole::System,
+                    title: sanitize_title("System"),
+                    body: sanitize_body(&text),
+                    is_error: record
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    timestamp_ms: ts,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    entries
+}
+
+fn parse_codex_function_call(
+    obj: &Value,
+    generation: u64,
+    line_offset: u64,
+    ts: i64,
+    tool_names: &mut HashMap<String, String>,
+    entries: &mut Vec<TranscriptEntry>,
+) {
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("function_call");
+    let call_id = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+    remember_tool_name(tool_names, call_id, name);
+    let raw_args = obj
+        .get("arguments")
+        .or_else(|| obj.get("input"))
+        .unwrap_or(&Value::Null);
+    let parsed_args = raw_args
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let arg_val = parsed_args.as_ref().unwrap_or(raw_args);
+    let (title, raw_body) = format_tool_use_body(name, arg_val);
+    let body = sanitize_body(&raw_body);
+    let role = if is_unified_diff(&body) {
+        TranscriptRole::Diff
+    } else {
+        TranscriptRole::ToolUse
+    };
+    entries.push(TranscriptEntry {
+        id: make_entry_id("cx", generation, line_offset, entries.len()),
+        role,
+        title: sanitize_title(&title),
+        body,
+        is_error: false,
+        timestamp_ms: ts,
+    });
+}
+
+fn parse_codex_function_output(
+    obj: &Value,
+    generation: u64,
+    line_offset: u64,
+    ts: i64,
+    tool_names: &HashMap<String, String>,
+    entries: &mut Vec<TranscriptEntry>,
+) {
+    let call_id = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+    let tool_name = tool_names
+        .get(call_id)
+        .map(String::as_str)
+        .unwrap_or("Tool output");
+    let output = obj.get("output").unwrap_or(&Value::Null);
+    let mut is_error = obj
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_body = match output {
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                if parsed
+                    .pointer("/metadata/exit_code")
+                    .or_else(|| parsed.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| code != 0)
+                {
+                    is_error = true;
+                }
+                parsed
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| s.clone())
+            } else {
+                s.clone()
+            }
+        }
+        Value::Object(_) => {
+            if output
+                .pointer("/metadata/exit_code")
+                .or_else(|| output.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+            {
+                is_error = true;
+            }
+            output
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string(output).unwrap_or_default())
+        }
+        _ => extract_text_content(output),
+    };
+    let body = sanitize_body(&raw_body);
+    let role = if !is_error && is_unified_diff(&body) {
+        TranscriptRole::Diff
+    } else {
+        TranscriptRole::ToolResult
+    };
+    entries.push(TranscriptEntry {
+        id: make_entry_id("cx", generation, line_offset, entries.len()),
+        role,
+        title: sanitize_title(tool_name),
+        body,
+        is_error,
+        timestamp_ms: ts,
+    });
+}
+
+/// Parse a single Codex JSONL record into zero or more sanitized entries.
+pub fn parse_codex_line(
+    line: &[u8],
+    generation: u64,
+    line_offset: u64,
+    tool_names: &mut HashMap<String, String>,
+) -> Vec<TranscriptEntry> {
+    let Ok(record) = serde_json::from_slice::<Value>(line) else {
+        return Vec::new();
+    };
+    let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+    let ts = record_timestamp_ms(&record);
+    let mut entries = Vec::new();
+
+    match kind {
+        "response_item" => {
+            let payload = &record["payload"];
+            let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            match ptype {
+                "function_call" | "custom_tool_call" => {
+                    parse_codex_function_call(
+                        payload,
+                        generation,
+                        line_offset,
+                        ts,
+                        tool_names,
+                        &mut entries,
+                    );
+                }
+                "function_call_output" | "custom_tool_call_output" => {
+                    parse_codex_function_output(
+                        payload,
+                        generation,
+                        line_offset,
+                        ts,
+                        tool_names,
+                        &mut entries,
+                    );
+                }
+                "reasoning" => {
+                    let raw = payload
+                        .get("summary")
+                        .map(extract_text_content)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            payload
+                                .get("content")
+                                .map(extract_text_content)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(text) = raw {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cx", generation, line_offset, entries.len()),
+                            role: TranscriptRole::Thinking,
+                            title: sanitize_title("Thinking"),
+                            body: sanitize_body(&text),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                "message" | "" => {
+                    let role_str = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                    let role = match role_str {
+                        "user" => TranscriptRole::User,
+                        "assistant" => TranscriptRole::Assistant,
+                        "developer" | "system" => TranscriptRole::System,
+                        _ => return entries,
+                    };
+                    let raw = extract_text_content(&payload["content"]);
+                    if !raw.trim().is_empty() {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cx", generation, line_offset, entries.len()),
+                            role,
+                            title: None,
+                            body: sanitize_body(&raw),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        "function_call" | "custom_tool_call" => {
+            parse_codex_function_call(
+                &record,
+                generation,
+                line_offset,
+                ts,
+                tool_names,
+                &mut entries,
+            );
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            parse_codex_function_output(
+                &record,
+                generation,
+                line_offset,
+                ts,
+                tool_names,
+                &mut entries,
+            );
+        }
+        "agent_message" => {
+            let raw = record
+                .get("message")
+                .or_else(|| record.get("content"))
+                .map(extract_text_content)
+                .unwrap_or_default();
+            if !raw.trim().is_empty() {
+                entries.push(TranscriptEntry {
+                    id: make_entry_id("cx", generation, line_offset, entries.len()),
+                    role: TranscriptRole::Assistant,
+                    title: None,
+                    body: sanitize_body(&raw),
+                    is_error: false,
+                    timestamp_ms: ts,
+                });
+            }
+        }
+        "event_msg" => {
+            let payload = &record["payload"];
+            match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                "agent_message" => {
+                    let raw = payload
+                        .get("message")
+                        .map(extract_text_content)
+                        .unwrap_or_default();
+                    if !raw.trim().is_empty() {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cx", generation, line_offset, entries.len()),
+                            role: TranscriptRole::Assistant,
+                            title: None,
+                            body: sanitize_body(&raw),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                "user_message" => {
+                    let raw = payload
+                        .get("message")
+                        .map(extract_text_content)
+                        .unwrap_or_default();
+                    if !raw.trim().is_empty() {
+                        entries.push(TranscriptEntry {
+                            id: make_entry_id("cx", generation, line_offset, entries.len()),
+                            role: TranscriptRole::User,
+                            title: None,
+                            body: sanitize_body(&raw),
+                            is_error: false,
+                            timestamp_ms: ts,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    entries
+}
+
+/// Split entries into valid `TranscriptBatch` payloads respecting both
+/// `MAX_TRANSCRIPT_BATCH` (32), unique IDs per batch, and `MAX_RICH_FRAME_BYTES`.
+pub fn split_into_batches(cursor: u64, entries: Vec<TranscriptEntry>) -> Vec<TranscriptBatch> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let positioned = entries.into_iter().map(|e| (cursor, e)).collect();
+    split_positioned_into_batches(positioned)
+}
+
+fn split_positioned_into_batches(entries: Vec<(u64, TranscriptEntry)>) -> Vec<TranscriptBatch> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let max_batch_bytes = MAX_RICH_FRAME_BYTES.saturating_sub(FRAME_OVERHEAD_BUDGET);
+    let mut batches = Vec::new();
+    let mut current: Vec<TranscriptEntry> = Vec::new();
+    let mut current_cursor: u64 = 0;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (entry_cursor, mut entry) in entries {
+        // Enforce strict wire constraints defensively.
+        entry.id = sanitize_id(&entry.id);
+        entry.title = entry.title.as_deref().and_then(sanitize_title);
+        entry.body = truncate_utf8(&entry.body, MAX_TRANSCRIPT_BODY_BYTES);
+
+        // Deduplicate ID within the current batch if needed.
+        if seen_ids.contains(&entry.id) {
+            let mut suffix = 1usize;
+            loop {
+                let tag = format!("-{suffix}");
+                let base_max = MAX_TRANSCRIPT_ID_BYTES.saturating_sub(tag.len());
+                let candidate = format!("{}{tag}", truncate_utf8(&entry.id, base_max));
+                if !seen_ids.contains(&candidate) {
+                    entry.id = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+
+        let would_overflow_count = current.len() >= MAX_TRANSCRIPT_BATCH;
+        let would_overflow_bytes = if !current.is_empty() {
+            let probe = TranscriptBatch {
+                cursor: entry_cursor,
+                entries: {
+                    let mut v = current.clone();
+                    v.push(entry.clone());
+                    v
+                },
+            };
+            postcard_size_exceeds(&probe, max_batch_bytes)
+        } else {
+            false
+        };
+
+        if !current.is_empty() && (would_overflow_count || would_overflow_bytes) {
+            batches.push(TranscriptBatch {
+                cursor: current_cursor,
+                entries: std::mem::take(&mut current),
+            });
+            seen_ids.clear();
+        }
+
+        seen_ids.insert(entry.id.clone());
+        current_cursor = entry_cursor;
+        current.push(entry);
+    }
+
+    if !current.is_empty() {
+        batches.push(TranscriptBatch {
+            cursor: current_cursor,
+            entries: current,
+        });
+    }
+    batches
+}
+
+fn postcard_size_exceeds(batch: &TranscriptBatch, limit: usize) -> bool {
+    // Estimate serialized JSON/wire size conservatively using serde_json length as an
+    // upper-ish bound for variable-length strings plus postcard framing margin, since
+    // `engramd` does not depend on `postcard` directly.
+    let approx = batch.entries.iter().fold(32usize, |acc, e| {
+        acc.saturating_add(e.id.len() + 4)
+            .saturating_add(e.title.as_deref().map_or(1, |t| t.len() + 4))
+            .saturating_add(e.body.len() + 4)
+            .saturating_add(16)
+    });
+    approx > limit
+}
+
+struct SessionTailState {
+    path: Option<PathBuf>,
+    file_id: Option<(u64, u64)>,
+    offset: u64,
+    skipping: bool,
+    initialized: bool,
+    generation: u64,
+    tool_names: HashMap<String, String>,
+}
+
+impl SessionTailState {
+    fn new() -> Self {
+        Self {
+            path: None,
+            file_id: None,
+            offset: 0,
+            skipping: false,
+            initialized: false,
+            generation: 0,
+            tool_names: HashMap::new(),
+        }
+    }
+}
+
+/// Incremental, bounded JSONL transcript watcher keyed by `HubMux` wire session ID.
+#[derive(Default)]
+pub struct TranscriptWatcher {
+    sessions: HashMap<String, SessionTailState>,
+}
+
+impl TranscriptWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remove tail state for wire session IDs that are no longer active.
+    pub fn retain_sessions(&mut self, active_wire_ids: &HashSet<String>) {
+        self.sessions.retain(|id, _| active_wire_ids.contains(id));
+    }
+
+    /// Poll a single session's transcript file.
+    ///
+    /// When `initial` is `true` (fresh connect or newly observed session), reads at
+    /// most `MAX_TAIL_BYTES` from EOF and returns up to `INITIAL_MAX_ENTRIES` most
+    /// recent entries in chronological order. Subsequent polls with `initial = false`
+    /// emit only newly appended complete lines.
+    pub fn poll(
+        &mut self,
+        home: &Path,
+        wire_id: &str,
+        runtime: &str,
+        repo_or_cwd: &str,
+        sid: &str,
+        initial: bool,
+    ) -> Vec<TranscriptBatch> {
+        if !matches!(runtime, "claude-code" | "codex") || !validate_session_id(sid) {
+            return Vec::new();
+        }
+        let state = self
+            .sessions
+            .entry(wire_id.to_string())
+            .or_insert_with(SessionTailState::new);
+
+        if initial {
+            state.initialized = false;
+            state.file_id = None;
+            state.offset = 0;
+            state.skipping = false;
+            state.tool_names.clear();
+        }
+
+        // Resolve or re-resolve transcript path if missing.
+        let path = match state.path.clone() {
+            Some(p) if p.symlink_metadata().is_ok_and(|m| m.is_file()) => p,
+            _ => match discover_transcript(home, runtime, repo_or_cwd, sid) {
+                Some(p) => {
+                    state.path = Some(p.clone());
+                    state.file_id = None;
+                    state.offset = 0;
+                    state.skipping = false;
+                    p
+                }
+                None => {
+                    state.path = None;
+                    return Vec::new();
+                }
+            },
+        };
+
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            state.path = None;
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        if !meta.is_file() {
+            state.path = None;
+            return Vec::new();
+        }
+
+        let file_len = meta.len();
+        let file_id = Some((meta.dev(), meta.ino()));
+        let is_initial_read = !state.initialized;
+        let rotated_or_truncated =
+            state.initialized && (file_id != state.file_id || file_len < state.offset);
+
+        if is_initial_read {
+            state.file_id = file_id;
+            state.offset = file_len.saturating_sub(MAX_TAIL_BYTES);
+            state.skipping = state.offset != 0;
+            state.initialized = true;
+        } else if rotated_or_truncated {
+            state.file_id = file_id;
+            state.generation = state.generation.saturating_add(1);
+            state.tool_names.clear();
+            if file_len > MAX_TAIL_BYTES {
+                state.offset = file_len.saturating_sub(MAX_TAIL_BYTES);
+                state.skipping = true;
+            } else {
+                state.offset = 0;
+                state.skipping = false;
+            }
+        }
+
+        if file.seek(SeekFrom::Start(state.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if let Err(err) = file.take(MAX_TAIL_BYTES).read_to_end(&mut buf) {
+            if err.kind() == io::ErrorKind::NotFound {
+                state.path = None;
+            }
+            return Vec::new();
+        }
+        if buf.is_empty() {
+            return Vec::new();
+        }
+
+        let mut parsed: Vec<(u64, TranscriptEntry)> = Vec::new();
+        for line in buf.split_inclusive(|b| *b == b'\n') {
+            let complete = line.ends_with(b"\n");
+            if !complete && !state.skipping && (line.len() as u64) < MAX_TAIL_BYTES {
+                // Leave partial trailing line for the next poll.
+                break;
+            }
+            let line_offset = state.offset;
+            state.offset = state.offset.saturating_add(line.len() as u64);
+            let line_end = state.offset;
+            if state.skipping || !complete {
+                state.skipping = !complete;
+                continue;
+            }
+            let entries = match runtime {
+                "claude-code" => {
+                    parse_claude_line(line, state.generation, line_offset, &mut state.tool_names)
+                }
+                "codex" => {
+                    parse_codex_line(line, state.generation, line_offset, &mut state.tool_names)
+                }
+                _ => Vec::new(),
+            };
+            for entry in entries {
+                parsed.push((line_end, entry));
+            }
+        }
+
+        if is_initial_read && parsed.len() > INITIAL_MAX_ENTRIES {
+            let start = parsed.len() - INITIAL_MAX_ENTRIES;
+            parsed = parsed.split_off(start);
+        }
+
+        split_positioned_into_batches(parsed)
+    }
+
+    #[cfg(test)]
+    fn cursor_for(&self, wire_id: &str) -> Option<u64> {
+        self.sessions.get(wire_id).map(|s| s.offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edith_proto::{DisplayProfile, Envelope, MessageBody, TranscriptExt};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "engram-tw-{label}-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn path_traversal_and_symlink_escape_rejected() {
+        for bad in [
+            "",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "abc\0def",
+            "has space",
+            "dot.dot",
+            &"a".repeat(129),
+        ] {
+            assert!(!validate_session_id(bad), "expected reject for {bad:?}");
+        }
+        assert!(validate_session_id("abc-123_XYZ"));
+        assert!(validate_session_id(&"a".repeat(128)));
+
+        let home = TempDir::new("symlink");
+        let outside = TempDir::new("outside");
+        let secret_file = outside.0.join("secret.jsonl");
+        fs::write(&secret_file, "{\"type\":\"user\",\"message\":{\"content\":\"secret\"}}\n")
+            .unwrap();
+
+        let claude_proj = home.0.join(".claude/projects/-Users-dev-repo");
+        fs::create_dir_all(&claude_proj).unwrap();
+        // Direct symlink file pointing outside root.
+        symlink(&secret_file, claude_proj.join("escape-file.jsonl")).unwrap();
+        assert!(
+            discover_claude_transcript(&home.0, "/Users/dev/repo", "escape-file").is_none(),
+            "symlink file must be rejected"
+        );
+        // Symlinked directory pointing outside root.
+        symlink(&outside.0, home.0.join(".claude/projects/-Users-dev-link")).unwrap();
+        assert!(
+            discover_claude_transcript(&home.0, "/Users/dev/link", "secret").is_none(),
+            "symlink subdir must be rejected"
+        );
+        // Valid regular file inside root is discovered.
+        let valid_file = claude_proj.join("valid-sid_1.jsonl");
+        fs::write(&valid_file, "{}\n").unwrap();
+        let found = discover_claude_transcript(&home.0, "/Users/dev/repo", "valid-sid_1")
+            .expect("valid file should be found");
+        assert_eq!(found, fs::canonicalize(&valid_file).unwrap());
+        // Fallback scan when cwd doesn't match encoded directory.
+        let fallback = discover_claude_transcript(&home.0, "/other/path", "valid-sid_1")
+            .expect("fallback scan should find valid file");
+        assert_eq!(fallback, fs::canonicalize(&valid_file).unwrap());
+
+        // Codex symlink escape rejected and regular nested file discovered.
+        let codex_dir = home.0.join(".codex/sessions/2026/12/25");
+        fs::create_dir_all(&codex_dir).unwrap();
+        symlink(&secret_file, codex_dir.join("rollout-escape-cx.jsonl")).unwrap();
+        assert!(discover_codex_transcript(&home.0, "escape-cx").is_none());
+        let codex_file = codex_dir.join("rollout-2026-cx-valid-42.jsonl");
+        fs::write(&codex_file, "{}\n").unwrap();
+        let found_cx = discover_codex_transcript(&home.0, "cx-valid-42")
+            .expect("codex file should be found");
+        assert_eq!(found_cx, fs::canonicalize(&codex_file).unwrap());
+    }
+
+    #[test]
+    fn secret_redaction_in_title_and_body() {
+        let sk = "sk-1234567890abcdefghijklmnop";
+        let ghp = "ghp_1234567890ABCDEFGHIJKLMNOP";
+        let title_raw = format!("Run\nwith\x07\t{sk} and\x1b[31m{ghp}");
+        let title = sanitize_title(&title_raw).unwrap();
+        assert!(!title.contains(sk));
+        assert!(!title.contains(ghp));
+        assert!(title.contains("REDACTED"));
+        assert!(!title.chars().any(|c| (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32))));
+        assert!(title.len() <= MAX_TRANSCRIPT_TITLE_BYTES);
+
+        // Multi-byte UTF-8 truncation boundary.
+        let emoji_title = "🦀".repeat(60);
+        let t = sanitize_title(&emoji_title).unwrap();
+        assert!(t.len() <= MAX_TRANSCRIPT_TITLE_BYTES);
+
+        let body_raw = format!(
+            "Authorization: Bearer abcdefghijklmnopqrstuvwx\nOPENAI_API_KEY=supersecretvalue123\n{}",
+            "🦀".repeat(2500)
+        );
+        let body = sanitize_body(&body_raw);
+        assert!(!body.contains("abcdefghijklmnopqrstuvwx"));
+        assert!(!body.contains("supersecretvalue123"));
+        assert!(body.contains("REDACTED"));
+        assert!(body.len() <= MAX_TRANSCRIPT_BODY_BYTES);
+    }
+
+    #[test]
+    fn claude_code_jsonl_parsing_diff_and_truncation() {
+        let mut names = HashMap::new();
+        let user = br#"{"type":"user","timestamp":"2026-12-25T08:00:00.123Z","message":{"role":"user","content":"Fix the bug"}}"#;
+        let e_user = parse_claude_line(user, 0, 0, &mut names);
+        assert_eq!(e_user.len(), 1);
+        assert_eq!(e_user[0].role, TranscriptRole::User);
+        assert_eq!(e_user[0].body, "Fix the bug");
+        assert!(e_user[0].timestamp_ms > 0);
+
+        let assistant = br#"{"type":"assistant","timestamp":"2026-12-25T08:00:01Z","message":{"content":[{"type":"thinking","thinking":"Inspecting code"},{"type":"text","text":"I will run tests."},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","id":"toolu_2","name":"Edit","input":{"file_path":"/tmp/foo.rs","old_string":"let a = 1;","new_string":"let a = 2;"}}]}}"#;
+        let e_asst = parse_claude_line(assistant, 0, 100, &mut names);
+        assert_eq!(e_asst.len(), 4);
+        assert_eq!(e_asst[0].role, TranscriptRole::Thinking);
+        assert_eq!(e_asst[1].role, TranscriptRole::Assistant);
+        assert_eq!(e_asst[2].role, TranscriptRole::ToolUse);
+        assert_eq!(e_asst[2].title.as_deref(), Some("Bash"));
+        assert_eq!(e_asst[2].body, "cargo test");
+        assert_eq!(e_asst[3].role, TranscriptRole::Diff);
+        assert_eq!(e_asst[3].title.as_deref(), Some("Edit foo.rs"));
+        assert!(e_asst[3].body.contains("-let a = 1;"));
+        assert!(e_asst[3].body.contains("+let a = 2;"));
+
+        let err_res = br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"test failed"}]}}"#;
+        let e_err = parse_claude_line(err_res, 0, 200, &mut names);
+        assert_eq!(e_err.len(), 1);
+        assert_eq!(e_err[0].role, TranscriptRole::ToolResult);
+        assert_eq!(e_err[0].title.as_deref(), Some("Bash"));
+        assert!(e_err[0].is_error);
+
+        let diff_res = br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new"}]}}"#;
+        let e_diff = parse_claude_line(diff_res, 0, 300, &mut names);
+        assert_eq!(e_diff.len(), 1);
+        assert_eq!(e_diff[0].role, TranscriptRole::Diff);
+    }
+
+    #[test]
+    fn codex_jsonl_parsing_and_batch_splitting() {
+        let mut names = HashMap::new();
+        let user = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check git status"}]}}"#;
+        let e_user = parse_codex_line(user, 0, 0, &mut names);
+        assert_eq!(e_user.len(), 1);
+        assert_eq!(e_user[0].role, TranscriptRole::User);
+
+        let fc = br#"{"type":"function_call","name":"shell","call_id":"call_1","arguments":"{\"command\":\"git diff\"}"}"#;
+        let e_fc = parse_codex_line(fc, 0, 50, &mut names);
+        assert_eq!(e_fc.len(), 1);
+        assert_eq!(e_fc[0].role, TranscriptRole::ToolUse);
+        assert_eq!(e_fc[0].title.as_deref(), Some("shell"));
+        assert_eq!(e_fc[0].body, "git diff");
+
+        let fco = br#"{"type":"function_call_output","call_id":"call_1","output":"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y"}"#;
+        let e_fco = parse_codex_line(fco, 0, 100, &mut names);
+        assert_eq!(e_fco.len(), 1);
+        assert_eq!(e_fco[0].role, TranscriptRole::Diff);
+        assert_eq!(e_fco[0].title.as_deref(), Some("shell"));
+
+        let am = br#"{"type":"agent_message","message":"All clean."}"#;
+        let e_am = parse_codex_line(am, 0, 150, &mut names);
+        assert_eq!(e_am.len(), 1);
+        assert_eq!(e_am[0].role, TranscriptRole::Assistant);
+        assert_eq!(e_am[0].body, "All clean.");
+
+        // Batch splitting: 40 entries -> 2 batches (32 + 8), both valid on the wire.
+        let many: Vec<TranscriptEntry> = (0..40)
+            .map(|i| TranscriptEntry {
+                id: format!("dup-id"),
+                role: TranscriptRole::Assistant,
+                title: Some("Note".into()),
+                body: format!("entry {i}"),
+                is_error: false,
+                timestamp_ms: i,
+            })
+            .collect();
+        let batches = split_into_batches(999, many);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].entries.len(), 32);
+        assert_eq!(batches[1].entries.len(), 8);
+        for batch in batches {
+            let env = Envelope {
+                session_id: "s".repeat(96),
+                session_epoch: 1,
+                seq: 1,
+                timestamp_ms: 1,
+                body: MessageBody::Transcript(TranscriptExt::Batch(batch)),
+            };
+            assert!(proto::encode_envelope(&env, DisplayProfile::RichMobile).is_ok());
+        }
+
+        // Size budget splitting: 10 x 8 KiB entries must split across multiple frames (< 48 KiB each).
+        let huge: Vec<TranscriptEntry> = (0..10)
+            .map(|i| TranscriptEntry {
+                id: format!("big-{i}"),
+                role: TranscriptRole::Assistant,
+                title: None,
+                body: "x".repeat(MAX_TRANSCRIPT_BODY_BYTES),
+                is_error: false,
+                timestamp_ms: i,
+            })
+            .collect();
+        let huge_batches = split_into_batches(5000, huge);
+        assert!(huge_batches.len() >= 2);
+        for batch in huge_batches {
+            let env = Envelope {
+                session_id: "s".repeat(96),
+                session_epoch: 1,
+                seq: 1,
+                timestamp_ms: 1,
+                body: MessageBody::Transcript(TranscriptExt::Batch(batch)),
+            };
+            assert!(proto::encode_envelope(&env, DisplayProfile::RichMobile).is_ok());
+        }
+    }
+
+    #[test]
+    fn incremental_tail_cursor_and_file_truncation_reset() {
+        let home = TempDir::new("tail");
+        let proj = home.0.join(".claude/projects/-tmp-demo");
+        fs::create_dir_all(&proj).unwrap();
+        let file_path = proj.join("sess-1.jsonl");
+        let mut watcher = TranscriptWatcher::new();
+
+        // Missing file is quietly swallowed.
+        assert!(watcher
+            .poll(&home.0, "w1", "claude-code", "/tmp/demo", "missing-sid", true)
+            .is_empty());
+
+        // Write 30 entries -> initial read returns last 24 in chronological order.
+        let mut f = File::create(&file_path).unwrap();
+        for i in 0..30 {
+            writeln!(
+                f,
+                r#"{{"type":"assistant","message":{{"content":"msg-{i}"}}}}"#
+            )
+            .unwrap();
+        }
+        drop(f);
+
+        let initial = watcher.poll(&home.0, "w1", "claude-code", "/tmp/demo", "sess-1", true);
+        let initial_entries: Vec<_> = initial.into_iter().flat_map(|b| b.entries).collect();
+        assert_eq!(initial_entries.len(), INITIAL_MAX_ENTRIES);
+        assert_eq!(initial_entries.first().unwrap().body, "msg-6");
+        assert_eq!(initial_entries.last().unwrap().body, "msg-29");
+        let cursor1 = watcher.cursor_for("w1").unwrap();
+
+        // No change -> empty.
+        assert!(watcher
+            .poll(&home.0, "w1", "claude-code", "/tmp/demo", "sess-1", false)
+            .is_empty());
+
+        // Append partial line -> ignored until newline completes it.
+        let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+        f.write_all(br#"{"type":"assistant","message":{"content":"msg-30"}}"#)
+            .unwrap();
+        drop(f);
+        assert!(watcher
+            .poll(&home.0, "w1", "claude-code", "/tmp/demo", "sess-1", false)
+            .is_empty());
+
+        let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let inc = watcher.poll(&home.0, "w1", "claude-code", "/tmp/demo", "sess-1", false);
+        assert_eq!(inc.len(), 1);
+        assert_eq!(inc[0].entries.len(), 1);
+        assert_eq!(inc[0].entries[0].body, "msg-30");
+        assert!(inc[0].cursor > cursor1);
+
+        // Truncate/rewrite file smaller than offset -> resets to 0 with new generation ID.
+        fs::write(
+            &file_path,
+            r#"{"type":"assistant","message":{"content":"fresh-after-truncate"}}"#.to_string()
+                + "\n",
+        )
+        .unwrap();
+        let after_trunc = watcher.poll(&home.0, "w1", "claude-code", "/tmp/demo", "sess-1", false);
+        assert_eq!(after_trunc.len(), 1);
+        assert_eq!(after_trunc[0].entries.len(), 1);
+        assert_eq!(after_trunc[0].entries[0].body, "fresh-after-truncate");
+        assert!(after_trunc[0].entries[0].id.contains("-g1-"));
+    }
+}

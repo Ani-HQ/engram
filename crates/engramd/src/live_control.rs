@@ -2505,6 +2505,7 @@ mod hub_mux {
         catalog_checked: Option<Instant>,
         home: Option<PathBuf>,
         spawn_launcher: SpawnLauncher,
+        transcript_watcher: crate::transcript_watch::TranscriptWatcher,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -2963,7 +2964,7 @@ mod hub_mux {
             {
                 return Err("steering target changed".into());
             }
-            remote_control::enqueue_steer_note(
+            remote_control::enqueue_steer_note_with_taint(
                 hub,
                 Some(runtime),
                 Some(sid),
@@ -2971,6 +2972,7 @@ mod hub_mux {
                 None,
                 text,
                 false,
+                !self.engine.taint().is_empty(),
             )
             .ok_or("empty steering note")?;
             Ok(())
@@ -3106,6 +3108,7 @@ mod hub_mux {
                 catalog_checked: None,
                 home: host_catalog::home_dir(),
                 spawn_launcher,
+                transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
             }
         }
 
@@ -3357,6 +3360,45 @@ mod hub_mux {
             }
         }
 
+        fn emit_transcripts(
+            &mut self,
+            output: &mut Output<'_>,
+            fresh: bool,
+            new_ids: &HashSet<String>,
+        ) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
+                return;
+            }
+            let Some(home) = self.home.clone() else {
+                return;
+            };
+            let active_ids: HashSet<String> = self.sessions.keys().cloned().collect();
+            self.transcript_watcher.retain_sessions(&active_ids);
+            for (id, session) in &self.sessions {
+                let Source::Mac {
+                    runtime,
+                    repo,
+                    sid: Some(sid),
+                    ..
+                } = &session.view.source
+                else {
+                    continue;
+                };
+                let initial = fresh || new_ids.contains(id);
+                let batches =
+                    self.transcript_watcher
+                        .poll(&home, id, runtime, repo, sid, initial);
+                for batch in batches {
+                    let _ = output.body(
+                        &session.engine,
+                        MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                    );
+                }
+            }
+        }
+
         fn scan(
             &mut self,
             store: &mut DeviceTrustStore,
@@ -3379,6 +3421,7 @@ mod hub_mux {
             let fresh = self.last_scan.is_none();
             let can_view = output.device.caps.contains(DeviceCaps::VIEW);
             let mut old = std::mem::take(&mut self.sessions);
+            let mut new_ids: HashSet<String> = HashSet::new();
             for (id, view) in snapshot.views {
                 let existing = old.remove(&id);
                 let (engine, previous, revision) = match existing {
@@ -3390,6 +3433,7 @@ mod hub_mux {
                         }
                     }
                     other => {
+                        new_ids.insert(id.clone());
                         if let Some(s) = other
                             && can_view
                             && !fresh
@@ -3511,6 +3555,7 @@ mod hub_mux {
                 }
                 store.expire_ticket(&binding);
             }
+            self.emit_transcripts(output, fresh, &new_ids);
             self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
             Ok(())
@@ -5859,6 +5904,163 @@ mod tests {
             assert!(Instant::now() < deadline, "resize did not apply after detach");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn hub_mux_never_sends_transcript_to_epaper_and_streams_to_rich_mobile() {
+        use crate::live_relay::RelaySource;
+        let dir = TestDir::new();
+        let home = TestDir::new();
+        let proj = home.0.join(".claude/projects/-tmp-repo");
+        fs::create_dir_all(&proj).unwrap();
+        let transcript = proj.join("cc-sid-1.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"assistant\",\"message\":{\"content\":\"hello from jsonl\"}}\n",
+        )
+        .unwrap();
+
+        let hub = Arc::new(crate::hub::HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                rand::random(),
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: String::new(),
+            shutdown: Default::default(),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: Default::default(),
+            active_sessions: Mutex::new(HashMap::from([(
+                "k1".to_string(),
+                crate::hub::ActiveSessionInfo {
+                    repo_key: "/tmp/repo".into(),
+                    cwd: "/tmp/repo".into(),
+                    runtime: "claude-code".into(),
+                    label: "Claude".into(),
+                    session_id: Some("cc-sid-1".into()),
+                    last_event: "PostToolUse".into(),
+                    last_seen_ms: now_ms(),
+                    recent_tools: vec![],
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: "working".into(),
+                    last_summary: None,
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                },
+            )])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let mut store = dir.store();
+        let mut epaper = Controller::pair(
+            &mut store,
+            Ed25519,
+            EPAPER_MAX_CAPS,
+            DisplayProfile::Epaper296x128,
+        );
+        let mut phone = Controller::phone(&mut store);
+
+        // Confirm Ping and poll updates on e-paper: zero tag-9 frames.
+        let mut epaper_mux = HubMux::new(hub.clone(), Some(epaper.device.device_id));
+        epaper_mux.set_home(home.0.clone());
+        let ping_env = proto::Envelope {
+            session_id: "control".into(),
+            session_epoch: epaper_mux.epoch(),
+            seq: 1,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Ping,
+        };
+        let ping_ct = epaper
+            .transport
+            .encrypt(&proto::encode_envelope(&ping_env, DisplayProfile::Epaper296x128).unwrap())
+            .unwrap();
+        epaper_mux
+            .command(&mut store, &mut epaper.peer, &ping_ct, None)
+            .unwrap();
+        let epaper_frames = epaper_mux.updates(&mut store, &mut epaper.peer).unwrap();
+        for ct in epaper_frames {
+            let plain = epaper.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::Epaper296x128)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !matches!(env.body, MessageBody::Transcript(_)),
+                "Epaper296x128 must never receive tag 9 transcript frames"
+            );
+        }
+
+        // Confirm Ping and poll updates on RichMobile + VIEW: receives initial batch.
+        let mut phone_mux = HubMux::new(hub.clone(), Some(phone.device.device_id));
+        phone_mux.set_home(home.0.clone());
+        let ping_env = proto::Envelope {
+            session_id: "control".into(),
+            session_epoch: phone_mux.epoch(),
+            seq: 1,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Ping,
+        };
+        let ping_ct = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&ping_env, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        phone_mux
+            .command(&mut store, &mut phone.peer, &ping_ct, None)
+            .unwrap();
+        let phone_frames = phone_mux.updates(&mut store, &mut phone.peer).unwrap();
+        let initial_bodies: Vec<_> = phone_frames
+            .into_iter()
+            .filter_map(|ct| {
+                let plain = phone.transport.decrypt(&ct).unwrap();
+                let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                    .unwrap()
+                    .unwrap();
+                match env.body {
+                    MessageBody::Transcript(proto::TranscriptExt::Batch(b)) => Some(b),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(initial_bodies.len(), 1);
+        assert_eq!(initial_bodies[0].entries.len(), 1);
+        assert_eq!(initial_bodies[0].entries[0].body, "hello from jsonl");
+
+        // Append a new JSONL line and wait past POLL (500ms) -> incremental batch arrives.
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":\"second line\"}}}}"
+        )
+        .unwrap();
+        drop(f);
+        std::thread::sleep(Duration::from_millis(550));
+        let inc_frames = phone_mux.updates(&mut store, &mut phone.peer).unwrap();
+        let inc_bodies: Vec<_> = inc_frames
+            .into_iter()
+            .filter_map(|ct| {
+                let plain = phone.transport.decrypt(&ct).unwrap();
+                let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                    .unwrap()
+                    .unwrap();
+                match env.body {
+                    MessageBody::Transcript(proto::TranscriptExt::Batch(b)) => Some(b),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(inc_bodies.len(), 1);
+        assert_eq!(inc_bodies[0].entries.len(), 1);
+        assert_eq!(inc_bodies[0].entries[0].body, "second line");
+        assert!(inc_bodies[0].cursor > initial_bodies[0].cursor);
     }
 }
 

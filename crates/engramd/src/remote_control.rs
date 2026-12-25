@@ -8,9 +8,10 @@ use crate::handoff::{
 use crate::hub::{parse_terminal_focus, HubState, TerminalFocusContext};
 use crate::keychain::{RootCredential, RuntimeApprovalCredential};
 use crate::store::now_ms;
+pub(crate) use engram_core::redact::redact_secrets;
 use engram_core::{
     git_verify::{inspect_git_fast, GitSnapshot},
-    redact::{redact_secrets, repo_page_slug},
+    redact::repo_page_slug,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ const CLOUD_POLL_INTERVAL_MS: i64 = 900;
 const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
 const TICKET_RETENTION_MS: i64 = 8 * 60 * 60 * 1000;
+const CLAUDE_STEER_TIMEOUT: Duration = Duration::from_secs(60);
+const STEER_AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
 
 fn default_ticket_kind() -> String {
     "permission".into()
@@ -562,6 +565,77 @@ pub fn save_steering_rule_to_memory(
     }
 }
 
+/// Strictly validate a CLI session/thread identifier as `[A-Za-z0-9_-]{1,128}`
+/// without a leading `-` so it cannot be interpreted as a CLI flag.
+pub(crate) fn is_valid_session_id(sid: &str) -> bool {
+    (1..=128).contains(&sid.len())
+        && !sid.starts_with('-')
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Pure guard deciding whether an active idle-prompt `claude --resume <sid> -p <msg>`
+/// steer may be dispatched instead of falling back to `pending_steers`.
+pub(crate) fn should_dispatch_claude_idle_steer(
+    runtime: Option<&str>,
+    sid: Option<&str>,
+    cwd: Option<&Path>,
+    session_state: Option<&str>,
+    has_pending_gate: bool,
+    has_active_taint: bool,
+) -> bool {
+    if runtime != Some("claude-code") {
+        return false;
+    }
+    let Some(sid) = sid else { return false };
+    if !is_valid_session_id(sid) {
+        return false;
+    }
+    let Some(cwd) = cwd else { return false };
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return false;
+    }
+    let is_idle = matches!(session_state, Some("idle" | "waiting"));
+    is_idle && !has_pending_gate && !has_active_taint
+}
+
+/// Metadata-only audit line appended to `remote-audit.jsonl` with `O_NOFOLLOW`
+/// and owner-only `0600` permissions. Never logs prompt text, secrets, or paths.
+fn audit_steer(data_dir: &Path, runtime: &str, session_id: &str, result: &str) {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let path = data_dir.join(crate::host_catalog::AUDIT_FILE);
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.is_file()
+        && meta.len() > STEER_AUDIT_ROTATE_BYTES
+    {
+        let _ = fs::rename(&path, data_dir.join(format!("{}.1", crate::host_catalog::AUDIT_FILE)));
+    }
+    let line = json!({
+        "ts": now_ms(),
+        "action": "idle_steer",
+        "runtime": runtime,
+        "sessionId": session_id,
+        "result": result,
+    });
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path);
+    if let Ok(mut file) = file
+        && file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.uid() == edith_pty::current_euid())
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 pub fn enqueue_steer_note(
     state: &HubState,
     runtime: Option<&str>,
@@ -570,6 +644,28 @@ pub fn enqueue_steer_note(
     project: Option<&str>,
     note: &str,
     remember_rule: bool,
+) -> Option<String> {
+    enqueue_steer_note_with_taint(
+        state,
+        runtime,
+        session_id,
+        repo_key,
+        project,
+        note,
+        remember_rule,
+        false,
+    )
+}
+
+pub(crate) fn enqueue_steer_note_with_taint(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    remember_rule: bool,
+    has_active_taint: bool,
 ) -> Option<String> {
     let clean = redact_secrets(note.trim());
     if clean.is_empty() {
@@ -586,6 +682,110 @@ pub fn enqueue_steer_note(
 
     let now = now_ms();
     let steer_id = random_hex_id("steer");
+
+    // Safe active idle-prompt steering for Claude Code: only when the matching
+    // active session is idle/waiting, has a valid sid and existing absolute cwd,
+    // has no pending permission gate, and no active taint blocks steering.
+    if norm_rt.as_deref() == Some("claude-code") {
+        let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
+        let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let matched = state.active_sessions.lock().ok().and_then(|g| {
+            g.values()
+                .filter(|s| {
+                    normalize_runtime_id(&s.runtime) == "claude-code"
+                        && want_sid
+                            .map(|ws| s.session_id.as_deref() == Some(ws))
+                            .unwrap_or(true)
+                        && want_rk.map(|rk| s.repo_key == rk).unwrap_or(true)
+                })
+                .max_by_key(|s| s.last_seen_ms)
+                .map(|s| {
+                    (
+                        s.session_id.clone(),
+                        s.cwd.clone(),
+                        s.session_state.clone(),
+                    )
+                })
+        });
+        if let Some((target_sid, target_cwd, target_state)) = matched {
+            let sid_ref = target_sid.as_deref().or(want_sid);
+            let has_pending_gate = sid_ref
+                .map(|sid_val| {
+                    state
+                        .pending_permissions
+                        .lock()
+                        .map(|g| {
+                            g.values().any(|t| {
+                                t.status == "pending"
+                                    && t.expires_at_ms > now
+                                    && t.session_id == sid_val
+                                    && normalize_runtime_id(&t.runtime) == "claude-code"
+                            })
+                        })
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            let cwd_path = Path::new(&target_cwd);
+            if should_dispatch_claude_idle_steer(
+                norm_rt.as_deref(),
+                sid_ref,
+                Some(cwd_path),
+                Some(target_state.as_str()),
+                has_pending_gate,
+                has_active_taint,
+            ) {
+                let home = std::path::PathBuf::from(
+                    std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                );
+                if let Some(claude_bin) = find_binary("claude", &home).filter(|p| p.is_file()) {
+                    let sid_owned = sid_ref.unwrap().to_string();
+                    let cwd_owned = cwd_path.to_path_buf();
+                    let msg = format!("[Operator steering via Engram]: {clipped}");
+                    let data_dir = state.data_dir.clone();
+                    thread::spawn(move || {
+                        use std::process::Stdio;
+                        use std::time::Instant;
+                        let child_res = Command::new(claude_bin)
+                            .args(["--resume", &sid_owned, "-p", &msg])
+                            .current_dir(&cwd_owned)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                        let result = match child_res {
+                            Err(_) => "spawn_error",
+                            Ok(mut child) => {
+                                let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
+                                loop {
+                                    match child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            break if status.success() { "ok" } else { "exit_error" };
+                                        }
+                                        Ok(None) => {
+                                            if Instant::now() >= deadline {
+                                                let _ = child.kill();
+                                                let _ = child.wait();
+                                                break "timeout";
+                                            }
+                                            thread::sleep(Duration::from_millis(100));
+                                        }
+                                        Err(_) => {
+                                            let _ = child.kill();
+                                            let _ = child.wait();
+                                            break "wait_error";
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        audit_steer(&data_dir, "claude-code", &sid_owned, result);
+                    });
+                    return Some(steer_id);
+                }
+            }
+        }
+    }
+
     let entry = QueuedSteer {
         id: steer_id.clone(),
         runtime: norm_rt.clone(),
@@ -631,11 +831,7 @@ pub fn enqueue_steer_note(
                 .map(|s| s.cwd.clone())
         });
         if let Some(sid_val) = target_sid {
-            let valid_thread = sid_val.len() <= 120
-                && sid_val
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-            if valid_thread {
+            if is_valid_session_id(&sid_val) {
                 let steer_copy = clipped;
                 thread::spawn(move || {
                     let home = std::path::PathBuf::from(
@@ -4362,6 +4558,148 @@ mod tests {
         assert_eq!(qhcode, 200);
         assert_eq!(qhresp["updatedInput"]["answers"]["Which deploy mode?"].as_str(), Some("Full"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_valid_session_id_and_claude_idle_steer_guards() {
+        let valid_dir = std::env::temp_dir();
+        let rel_dir = Path::new("relative/dir");
+        let missing_dir = Path::new("/nonexistent/engram-steer-test-dir");
+
+        // Strict session ID validation.
+        assert!(is_valid_session_id("abc-123_XYZ"));
+        assert!(is_valid_session_id(&"z".repeat(128)));
+        for bad in [
+            "",
+            "-leading-dash",
+            "../escape",
+            "a/b",
+            "a b",
+            "a\0b",
+            &"z".repeat(129),
+        ] {
+            assert!(!is_valid_session_id(bad), "expected reject for {bad:?}");
+        }
+
+        // Allowed only for idle/waiting claude-code with valid sid, existing abs cwd, no gate, no taint.
+        assert!(should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-2"),
+            Some(&valid_dir),
+            Some("waiting"),
+            false,
+            false,
+        ));
+
+        // Blocked cases.
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("codex"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("working"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("running"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            true,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            true,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("../bad"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("-bad"),
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(rel_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            Some("sess_ok-1"),
+            Some(missing_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_claude_idle_steer(
+            Some("claude-code"),
+            None,
+            Some(&valid_dir),
+            Some("idle"),
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn audit_steer_writes_metadata_only_with_private_mode() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = std::env::temp_dir().join(format!("engram-audit-steer-{}", random_hex_id("t")));
+        fs::create_dir_all(&tmp).unwrap();
+        audit_steer(&tmp, "claude-code", "sess_123", "ok");
+        let path = tmp.join(crate::host_catalog::AUDIT_FILE);
+        let meta = path.symlink_metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let content = fs::read_to_string(&path).unwrap();
+        let val: Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(val["action"], "idle_steer");
+        assert_eq!(val["runtime"], "claude-code");
+        assert_eq!(val["sessionId"], "sess_123");
+        assert_eq!(val["result"], "ok");
+        assert!(val.get("prompt").is_none());
+        assert!(val.get("message").is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
