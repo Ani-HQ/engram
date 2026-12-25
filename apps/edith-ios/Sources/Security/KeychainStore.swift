@@ -36,9 +36,16 @@ struct HostBinding: Codable, Identifiable, Equatable {
 
 struct GatewaySession: Codable, Equatable {
     let token: String
-    let email: String
+    let email: String?
     let workspaceID: Int
     let workspaceName: String
+
+    init(token: String, email: String? = nil, workspaceID: Int, workspaceName: String) {
+        self.token = token
+        self.email = email
+        self.workspaceID = workspaceID
+        self.workspaceName = workspaceName
+    }
 }
 
 /// engramd rejects reuse of a controller's static key, even after revocation.
@@ -100,7 +107,7 @@ struct KeychainStore {
     // Keep a user's pinned hosts through session renewal, but never carry
     // them into a different gateway, user account, or selected workspace.
     private func bindingAccount(_ gateway: URL, _ session: GatewaySession) -> String {
-        let scope = "\(gateway.absoluteString)\n\(session.workspaceID)\n\(session.email)"
+        let scope = "\(gateway.absoluteString)\n\(session.workspaceID)\n\(session.email ?? "")"
         return "hosts." + Data(SHA256.hash(data: Data(scope.utf8))).gatewayHex
     }
 

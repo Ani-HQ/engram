@@ -863,6 +863,68 @@ export async function listTasks(token: TokenRecord, params: URLSearchParams, db:
   });
 }
 
+export interface TaskCurrentAndBindings {
+  current: CheckpointMeta & { record: TaskRecord };
+  bindings: Array<{ agent: string; runId: string }>;
+}
+
+/** Batch-load the latest head checkpoint and up to MAX_HISTORY distinct
+ * (agent, runId) bindings for many open tasks in a single query. */
+export async function getTasksCurrentAndRunBindings(
+  token: TokenRecord,
+  taskIds: string[],
+  db: postgres.Sql = dataSql(),
+): Promise<Map<string, TaskCurrentAndBindings>> {
+  const actor = continuationActor(token, false);
+  const uniqueIds = [...new Set(taskIds.filter(id => /^task_[a-f0-9]{32}$/.test(id)))];
+  if (!uniqueIds.length) return new Map();
+  return guarded(async () => {
+    const rows = await db`
+      WITH current_cp AS (
+        SELECT DISTINCT ON (h.task_id) c.*
+        FROM continuation_heads h
+        JOIN continuation_checkpoints c ON c.id = h.checkpoint_id AND c.org_id = h.org_id
+        JOIN continuation_tasks t ON t.id = h.task_id AND t.org_id = h.org_id
+        WHERE h.org_id = ${actor.orgId} AND t.deleted_at IS NULL AND h.task_id IN ${db(uniqueIds)}
+        ORDER BY h.task_id, h.updated_at DESC
+      ),
+      history_bindings AS (
+        SELECT task_id, author, run_id FROM (
+          SELECT c.task_id, c.author, c.run_id,
+            ROW_NUMBER() OVER (PARTITION BY c.task_id ORDER BY c.created_at DESC, c.revision DESC) AS rn
+          FROM continuation_checkpoints c
+          JOIN continuation_tasks t ON t.id = c.task_id AND t.org_id = c.org_id
+          WHERE c.org_id = ${actor.orgId} AND t.deleted_at IS NULL AND c.task_id IN ${db(uniqueIds)}
+        ) ranked
+        WHERE rn <= ${MAX_HISTORY} AND run_id IS NOT NULL AND author IS NOT NULL
+      )
+      SELECT cp.*, COALESCE(
+        (SELECT jsonb_agg(jsonb_build_object('agent', hb.author, 'runId', hb.run_id))
+         FROM (SELECT DISTINCT hb.author, hb.run_id FROM history_bindings hb WHERE hb.task_id = cp.task_id) hb),
+        '[]'::jsonb
+      ) AS history_bindings
+      FROM current_cp cp`;
+    const result = new Map<string, TaskCurrentAndBindings>();
+    for (const row of rows) {
+      const current = { ...mapCheckpoint(row), record: row.record as TaskRecord };
+      const bindingMap = new Map<string, { agent: string; runId: string }>();
+      if (current.runId && current.savedBy) {
+        bindingMap.set(JSON.stringify([current.savedBy, current.runId]), { agent: current.savedBy, runId: current.runId });
+      }
+      const rawBindings = Array.isArray(row.history_bindings) ? row.history_bindings : [];
+      for (const b of rawBindings) {
+        if (b?.agent && b?.runId) {
+          const agent = String(b.agent);
+          const runId = String(b.runId);
+          bindingMap.set(JSON.stringify([agent, runId]), { agent, runId });
+        }
+      }
+      result.set(current.taskId, { current, bindings: [...bindingMap.values()] });
+    }
+    return result;
+  });
+}
+
 export async function getTask(token: TokenRecord, id: string, db: postgres.Sql = dataSql()) {
   const actor = continuationActor(token, false);
   taskId(id, "task ID", true);

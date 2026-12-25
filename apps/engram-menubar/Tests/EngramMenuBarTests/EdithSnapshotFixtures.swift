@@ -468,6 +468,7 @@ enum EdithSnapshotFixtures {
                         showOtherTools: true,
                         showMemoryReview: true,
                         showAllAgentUsage: true,
+                        showAllLocalAgents: true,
                         unscrolled: true
                     )
                     return AnyView(EdithSnapshotViews.popover(controller: controller, presentation: config))

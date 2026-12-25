@@ -37,6 +37,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var resolving: String?
     @Published private(set) var refreshError: String?
+    @Published private(set) var refreshErrorTone: StatusTone = .danger
     @Published private(set) var capsRefreshError: String?
     @Published private(set) var uncertain: Set<String> = []
     @Published var path: [Destination] = []
@@ -131,6 +132,7 @@ final class AppModel: ObservableObject {
         refreshing = false
         resolving = nil
         refreshError = nil
+        refreshErrorTone = .danger
         capsRefreshError = nil
         uncertain.removeAll()
         composerDrafts.removeAll()
@@ -361,6 +363,7 @@ final class AppModel: ObservableObject {
                 self.moreReported = inbox.moreReported
                 self.hasLoadedRequests = true
                 self.refreshError = nil
+                self.refreshErrorTone = .danger
                 self.uncertain.subtract(refreshedIDs)
                 self.uncertain = self.uncertain.filter { id in
                     if (self.requestGenerations[id] ?? 0) > gen { return true }
@@ -370,6 +373,7 @@ final class AppModel: ObservableObject {
             } catch {
                 if let self, original == self.scope && !Task.isCancelled {
                     self.refreshError = gatewayProblem(error)
+                    self.refreshErrorTone = (error as? URLError)?.code == .timedOut ? .warning : .danger
                 }
             }
         }
@@ -759,6 +763,7 @@ final class AppModel: ObservableObject {
         self.moreRequests = moreRequests
         self.moreReported = moreReported
         self.refreshError = refreshError
+        self.refreshErrorTone = refreshError == "The gateway is taking longer than usual." ? .warning : .danger
         self.capsRefreshError = nil
         self.hasLoadedRequests = hasLoadedRequests
         self.refreshing = false

@@ -408,6 +408,143 @@ fn parse_utc_iso_ms(raw: &str) -> Option<i64> {
     Some(total_secs * 1000 + millis)
 }
 
+fn conn_matches_local_agent(conn: &Value, agent: &DiscoveredLocalAgent, local_device: &str) -> bool {
+    let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
+    let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
+    if status != "authorized" || archived {
+        return false;
+    }
+    let kind = conn.get("kind").and_then(Value::as_str).unwrap_or("token");
+    if kind.eq_ignore_ascii_case("oauth") {
+        return false;
+    }
+    let name = conn.get("name").and_then(Value::as_str).unwrap_or("");
+    let this_mac_prefix = format!("{} on {}", agent.label, local_device);
+    if !agent.label.is_empty() && !local_device.is_empty() && name.starts_with(&this_mac_prefix) {
+        return true;
+    }
+    if name.contains(" on ") {
+        return false;
+    }
+    let conn_harness = conn
+        .get("harness")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let agent_harness = agent.harness.to_ascii_lowercase();
+    !conn_harness.is_empty()
+        && (conn_harness == agent_harness
+            || (agent_harness == "claude-code" && conn_harness == "claude")
+            || (agent_harness == "grok-bot" && matches!(conn_harness.as_str(), "grok" | "grokbot")))
+}
+
+fn short_connection_id(cid: &str) -> String {
+    let tail = cid.rsplit(':').next().unwrap_or(cid);
+    let compact: String = tail
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
+    if !compact.is_empty() {
+        compact
+    } else {
+        cid.chars().take(6).collect()
+    }
+}
+
+fn enrich_cloud_display_name(conn: &Value, cid: &str) -> String {
+    let raw_display = conn
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_name = conn
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let is_generic_oauth = |s: &str| s.eq_ignore_ascii_case("OAuth connection");
+    if !raw_display.is_empty() && !is_generic_oauth(raw_display) {
+        return raw_display.to_string();
+    }
+    if !raw_name.is_empty() && !is_generic_oauth(raw_name) {
+        return raw_name.to_string();
+    }
+    if is_generic_oauth(raw_display) || is_generic_oauth(raw_name) {
+        return format!("OAuth · {}", short_connection_id(cid));
+    }
+    "Connection".to_string()
+}
+
+fn partition_remote_connections<'a>(
+    discovered: &[DiscoveredLocalAgent],
+    remote_connections: &'a [Value],
+    local_device: &str,
+) -> (Vec<Option<&'a Value>>, HashSet<String>) {
+    let mut matched_conn_ids: HashSet<String> = HashSet::new();
+    let primaries: Vec<Option<&'a Value>> = discovered
+        .iter()
+        .map(|agent| {
+            let mut primary: Option<&'a Value> = None;
+            for conn in remote_connections {
+                if !conn_matches_local_agent(conn, agent, local_device) {
+                    continue;
+                }
+                let cid = conn.get("id").and_then(Value::as_str).unwrap_or("");
+                if primary.is_none() && (cid.is_empty() || !matched_conn_ids.contains(cid)) {
+                    primary = Some(conn);
+                }
+                if !cid.is_empty() {
+                    matched_conn_ids.insert(cid.to_string());
+                }
+            }
+            primary
+        })
+        .collect();
+    (primaries, matched_conn_ids)
+}
+
+fn build_cloud_connections_json(
+    remote_connections: &[Value],
+    matched_conn_ids: &HashSet<String>,
+    scope_by_id: &HashMap<String, (String, Vec<String>)>,
+) -> Vec<Value> {
+    remote_connections
+        .iter()
+        .filter_map(|conn| {
+            let cid = conn.get("id").and_then(Value::as_str)?;
+            if matched_conn_ids.contains(cid) {
+                return None;
+            }
+            let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
+            let archived =
+                conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
+            if status != "authorized" || archived {
+                return None;
+            }
+            let kind = conn.get("kind").and_then(Value::as_str).unwrap_or("token");
+            let harness = conn.get("harness").and_then(Value::as_str).unwrap_or("");
+            let (access_mode, sp) = scope_by_id.get(cid).cloned().unwrap_or_else(|| {
+                let cw = conn.get("canWrite").and_then(Value::as_bool).unwrap_or(true);
+                (
+                    if cw { "read_write" } else { "read" }.to_string(),
+                    vec!["all".to_string()],
+                )
+            });
+            Some(json!({
+                "id": cid,
+                "kind": kind,
+                "name": conn.get("name").and_then(Value::as_str).unwrap_or("Connection"),
+                "displayName": enrich_cloud_display_name(conn, cid),
+                "harness": if harness.is_empty() { Value::Null } else { json!(harness) },
+                "accessMode": access_mode,
+                "spheres": sp,
+                "lastContactAt": conn.get("lastContactAt").and_then(Value::as_str),
+            }))
+        })
+        .collect()
+}
+
 fn build_local_entry_json(
     agent: &DiscoveredLocalAgent,
     launch: Option<&AgentLaunchSpec>,
@@ -1042,76 +1179,22 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
     }
     approvals.extend(snapshot.review_cards);
 
-    let mut matched_conn_ids: HashSet<String> = HashSet::new();
+    let local_device = computer_name();
+    let (primary_matches, matched_conn_ids) =
+        partition_remote_connections(&discovered, &remote_connections, &local_device);
     let effective_harnesses = catalog_with_dynamic_agents(&home, &catalog.harnesses);
     let local_agents_json: Vec<Value> = discovered
         .iter()
-        .map(|agent| {
-            let matched = remote_connections.iter().find(|conn| {
-                let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
-                let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
-                if status != "authorized" || archived {
-                    return false;
-                }
-                let cid = conn.get("id").and_then(Value::as_str).unwrap_or("");
-                if matched_conn_ids.contains(cid) {
-                    return false;
-                }
-                let conn_harness = conn
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if conn_harness == agent.harness
-                    || (agent.harness == "claude-code" && conn_harness == "claude")
-                    || (agent.harness == "grok-bot" && matches!(conn_harness.as_str(), "grok" | "grokbot"))
-                {
-                    return true;
-                }
-                let name = conn.get("name").and_then(Value::as_str).unwrap_or("");
-                name.starts_with(&format!("{} on ", agent.label))
-            });
-            if let Some(cid) = matched.and_then(|c| c.get("id").and_then(Value::as_str)) {
-                matched_conn_ids.insert(cid.to_string());
-            }
+        .zip(primary_matches)
+        .map(|(agent, matched)| {
             let launch_spec = find_catalog_entry(&effective_harnesses, &agent.harness)
                 .map(|e| e.effective_launch());
             build_local_entry_json(agent, launch_spec.as_ref(), matched, &scope_by_id)
         })
         .collect();
 
-    let cloud_connections_json: Vec<Value> = remote_connections
-        .iter()
-        .filter_map(|conn| {
-            let cid = conn.get("id").and_then(Value::as_str)?;
-            if matched_conn_ids.contains(cid) {
-                return None;
-            }
-            let status = conn.get("status").and_then(Value::as_str).unwrap_or("");
-            let archived = conn.get("archivedAt").is_some() && !conn.get("archivedAt").unwrap().is_null();
-            if status != "authorized" || archived {
-                return None;
-            }
-            let kind = conn.get("kind").and_then(Value::as_str).unwrap_or("token");
-            let harness = conn.get("harness").and_then(Value::as_str).unwrap_or("");
-            let (access_mode, sp) = scope_by_id.get(cid).cloned().unwrap_or_else(|| {
-                let cw = conn.get("canWrite").and_then(Value::as_bool).unwrap_or(true);
-                (
-                    if cw { "read_write" } else { "read" }.to_string(),
-                    vec!["all".to_string()],
-                )
-            });
-            Some(json!({
-                "id": cid,
-                "kind": kind,
-                "name": conn.get("name").and_then(Value::as_str).unwrap_or("Connection"),
-                "displayName": conn.get("displayName").and_then(Value::as_str).unwrap_or("Connection"),
-                "harness": if harness.is_empty() { Value::Null } else { json!(harness) },
-                "accessMode": access_mode,
-                "spheres": sp,
-            }))
-        })
-        .collect();
+    let cloud_connections_json =
+        build_cloud_connections_json(&remote_connections, &matched_conn_ids, &scope_by_id);
 
     let mut active_sessions = list_active_sessions_json(state);
     let now_epoch_ms = now_ms();
@@ -2746,5 +2829,72 @@ mod voice_admin_tests {
         assert_eq!(DeviceCaps::from_bits(31), Some(crate::live_control::REMOTE_GRANTABLE));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_token_local_harnesses_dedupe_and_oauth_display_names_enrich() {
+        let local_agent = |harness: &str, label: &str| DiscoveredLocalAgent {
+            harness: harness.into(),
+            label: label.into(),
+            category: "ide".into(),
+            icon_symbol: "terminal".into(),
+            installed: true,
+            connected: true,
+            connection_mode: "managed".into(),
+            config_path: String::new(),
+            detected_via: None,
+        };
+        let discovered = vec![
+            local_agent("cursor", "Cursor"),
+            local_agent("codex", "Codex"),
+            local_agent("claude-code", "Claude Code"),
+        ];
+        let remote_connections = vec![
+            json!({ "id": "token:1", "kind": "token", "status": "authorized", "harness": "cursor", "name": "Cursor on MacBook", "displayName": "Cursor" }),
+            json!({ "id": "token:2", "kind": "token", "status": "authorized", "harness": "cursor", "name": "Cursor extra token", "displayName": "Cursor" }),
+            json!({ "id": "token:3", "kind": "token", "status": "authorized", "harness": "codex", "name": "Codex CLI 1", "displayName": "Codex" }),
+            json!({ "id": "token:4", "kind": "token", "status": "authorized", "harness": "codex", "name": "Codex CLI 2", "displayName": "Codex" }),
+            json!({ "id": "token:5", "kind": "token", "status": "authorized", "harness": "claude", "name": "Claude Code primary", "displayName": "Claude Code" }),
+            json!({ "id": "token:6", "kind": "token", "status": "authorized", "harness": "claude-code", "name": "Claude Code laptop", "displayName": "Claude Code" }),
+            json!({ "id": "token:7", "kind": "token", "status": "authorized", "harness": "", "name": "Cursor on Work Mac", "displayName": "Work Mac" }),
+            json!({
+                "id": "oauth:123456abcdef9999",
+                "kind": "oauth",
+                "status": "authorized",
+                "harness": null,
+                "name": "ChatGPT Desktop",
+                "displayName": "OAuth connection",
+                "lastContactAt": "2026-12-25T05:00:00.000Z"
+            }),
+            json!({
+                "id": "oauth:fedcba654321",
+                "kind": "oauth",
+                "status": "authorized",
+                "harness": null,
+                "name": "OAuth connection",
+                "displayName": "OAuth connection"
+            }),
+        ];
+
+        let (primaries, matched_ids) =
+            partition_remote_connections(&discovered, &remote_connections, "MacBook");
+        assert_eq!(primaries[0].and_then(|c| c.get("id")).and_then(Value::as_str), Some("token:1"));
+        assert_eq!(primaries[1].and_then(|c| c.get("id")).and_then(Value::as_str), Some("token:3"));
+        assert_eq!(primaries[2].and_then(|c| c.get("id")).and_then(Value::as_str), Some("token:5"));
+        for tid in ["token:1", "token:2", "token:3", "token:4", "token:5", "token:6"] {
+            assert!(matched_ids.contains(tid), "expected {tid} to be marked matched");
+        }
+        // Other Mac's token must NOT be suppressed by this Mac's local Cursor agent.
+        assert!(!matched_ids.contains("token:7"));
+
+        let cloud = build_cloud_connections_json(&remote_connections, &matched_ids, &HashMap::new());
+        assert_eq!(cloud.len(), 3);
+        assert_eq!(cloud[0]["id"], "token:7");
+        assert_eq!(cloud[1]["id"], "oauth:123456abcdef9999");
+        assert_eq!(cloud[1]["displayName"], "ChatGPT Desktop");
+        assert_eq!(cloud[1]["lastContactAt"], "2026-12-25T05:00:00.000Z");
+        assert_eq!(cloud[2]["id"], "oauth:fedcba654321");
+        assert_eq!(cloud[2]["displayName"], "OAuth · fedcba");
+        assert_eq!(cloud[2]["lastContactAt"], Value::Null);
     }
 }

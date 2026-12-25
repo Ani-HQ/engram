@@ -29,9 +29,7 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.s6) {
-                    if model.gateway?.workspaceName == nil {
-                        account
-                    }
+                    account
                     macs
                     if model.gateway?.workspaceID != nil {
                         deviceList
@@ -42,6 +40,7 @@ struct SettingsView: View {
                     if let name = model.gateway?.workspaceName {
                         signOutSection(workspaceName: name)
                     }
+                    appVersionFooter
                 }
                 .padding(.horizontal, DS.s5)
                 .padding(.vertical, DS.s4)
@@ -94,29 +93,54 @@ struct SettingsView: View {
             SectionHeader("Account", uppercase: true)
                 .padding(.horizontal, DS.s1)
             GroupedListCard {
-                Button { signingIn = true } label: {
+                if let workspaceName = model.gateway?.workspaceName {
                     HStack(spacing: DS.s3) {
-                        IconTile("lock", size: 32, tone: .accent, iconSize: DS.iconMD)
-                        Text("Sign in with email")
-                            .font(Theme.rowTitle)
-                            .foregroundStyle(Theme.accent)
+                        IconTile("shield-check", size: 32, tone: .success, iconSize: DS.iconMD)
+                        VStack(alignment: .leading, spacing: DS.s0_5) {
+                            Text(workspaceName)
+                                .font(Theme.rowTitle)
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            if let email = model.gateway?.email, !email.isEmpty {
+                                Text(verbatim: email)
+                                    .font(Theme.secondary)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(1)
+                            }
+                        }
                         Spacer(minLength: DS.s2)
-                        Glyph("chevron-right", size: DS.iconSM)
-                            .foregroundStyle(Theme.muted)
+                        StatusPill(label: "Signed in", tone: .success, dot: true, compact: true)
                     }
                     .padding(.horizontal, DS.s4)
                     .padding(.vertical, DS.s3)
                     .frame(minHeight: DS.minTap + 8)
-                    .contentShape(Rectangle())
+                } else {
+                    Button { signingIn = true } label: {
+                        HStack(spacing: DS.s3) {
+                            IconTile("lock", size: 32, tone: .accent, iconSize: DS.iconMD)
+                            Text("Sign in with email")
+                                .font(Theme.rowTitle)
+                                .foregroundStyle(Theme.accent)
+                            Spacer(minLength: DS.s2)
+                            Glyph("chevron-right", size: DS.iconSM)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .padding(.horizontal, DS.s4)
+                        .padding(.vertical, DS.s3)
+                        .frame(minHeight: DS.minTap + 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
                 }
-                .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
             }
-            Text("Away from your Mac? Use a 4-digit email code.")
-                .font(Theme.meta)
-                .foregroundStyle(Theme.muted)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, DS.s1)
+            if model.gateway?.workspaceName == nil {
+                Text("Away from your Mac? Use a 4-digit email code.")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DS.s1)
+            }
         }
     }
 
@@ -213,17 +237,26 @@ struct SettingsView: View {
             }
 
             if !devices.isEmpty {
+                let localIDs = Set(model.hosts.map { $0.deviceID.lowercased() })
+                let keyCounts = Dictionary(grouping: devices) { "\($0.label)|\($0.hostId)" }.mapValues(\.count)
                 GroupedListCard {
                     ForEach(Array(devices.enumerated()), id: \.element.id) { index, device in
                         if index > 0 { InsetDivider(inset: DS.s4) }
+                        let isThisDevice = localIDs.contains(device.id.lowercased())
+                        let hasDuplicate = (keyCounts["\(device.label)|\(device.hostId)"] ?? 0) > 1
+                        let segments = device.metadataSegments(includeShortID: hasDuplicate)
                         HStack(alignment: .center, spacing: DS.s3) {
-                            VStack(alignment: .leading, spacing: DS.s0_5) {
-                                Text(device.label)
-                                    .font(Theme.rowTitle)
-                                    .foregroundStyle(device.revokedAt != nil ? Theme.muted : Theme.ink)
-                                Text("\(device.hostId) · \(device.kind)")
-                                    .font(Theme.secondary)
-                                    .foregroundStyle(Theme.muted)
+                            VStack(alignment: .leading, spacing: DS.s1) {
+                                HStack(spacing: DS.s2) {
+                                    Text(device.label)
+                                        .font(Theme.rowTitle)
+                                        .foregroundStyle(device.revokedAt != nil ? Theme.muted : Theme.ink)
+                                        .lineLimit(1)
+                                    if isThisDevice {
+                                        StatusPill(label: "This device", tone: .accent, dot: false, compact: true)
+                                    }
+                                }
+                                MetadataFlow(segments: segments, font: Theme.meta, color: Theme.muted)
                             }
                             Spacer(minLength: DS.s2)
                             if device.revokedAt != nil {
@@ -289,7 +322,22 @@ struct SettingsView: View {
 
                 InsetDivider(inset: DS.s4)
 
-                if notifications.authorizationStatus == .notDetermined {
+                if model.gateway?.workspaceID == nil {
+                    Button { signingIn = true } label: {
+                        HStack(spacing: DS.s2) {
+                            Text("Sign in to enable push alerts")
+                                .font(Theme.rowTitle)
+                                .foregroundStyle(Theme.accent)
+                            Spacer(minLength: DS.s2)
+                            Glyph("chevron-right", size: DS.iconSM)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .padding(.horizontal, DS.s4)
+                        .frame(minHeight: DS.minTap + 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(cornerRadius: 0))
+                } else if notifications.authorizationStatus == .notDetermined {
                     Button {
                         requestingAlerts = true
                         Task {
@@ -375,18 +423,10 @@ struct SettingsView: View {
                     .buttonStyle(TactilePressStyle(cornerRadius: 0))
                     .disabled(sendingTestAlert)
                     .accessibilityLabel(sendingTestAlert ? "Sending test alert" : "Send test alert")
-                } else if let note = notifications.pushStatusNote {
+                } else if model.gateway?.workspaceID != nil, let note = notifications.pushStatusNote {
                     InsetDivider(inset: DS.s4)
                     Text(note)
                         .font(Theme.secondary)
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, DS.s4)
-                        .padding(.vertical, DS.s3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if model.gateway?.workspaceID == nil {
-                    InsetDivider(inset: DS.s4)
-                    Text("Sign in to get push alerts.")
-                        .font(Theme.meta)
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, DS.s4)
                         .padding(.vertical, DS.s3)
@@ -445,6 +485,17 @@ struct SettingsView: View {
                 .padding(.horizontal, DS.s1)
         }
         .padding(.top, DS.s2)
+    }
+
+    private var appVersionFooter: some View {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "1.0"
+        let build = (info?["CFBundleVersion"] as? String) ?? "1"
+        return Text("Version \(version) (\(build))")
+            .font(Theme.meta.monospacedDigit())
+            .foregroundStyle(Theme.muted)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, DS.s2)
     }
 
     // MARK: - Helpers

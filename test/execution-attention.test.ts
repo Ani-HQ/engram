@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { effectiveRequestStatus, operationDigest, parseNativeRequest, parseRuntimeInput, requestBinding, requirePerson, reviewUnavailable, runtimeLive, transitionNative } from "../gateway/src/execution-attention-model";
 import { normalizeToken } from "../gateway/src/policies";
-import { handleAttentionApi, handleExecutionRuntimeApi } from "../gateway/src/execution-attention";
+import { handleAttentionApi, handleExecutionRuntimeApi, listExecutionRequests } from "../gateway/src/execution-attention";
 import { jobFromTask, jobRunBindings } from "../gateway/src/jobs-board";
-import { reportedAttentionCard } from "../gateway/src/execution-reported";
+import { listReportedAttention, reportedAttentionCard } from "../gateway/src/execution-reported";
 import { redactSecrets } from "../gateway/src/redact";
 
 const now = Date.parse("2026-11-29T12:00:00Z");
@@ -136,6 +136,146 @@ describe("jobs use explicit task, contributor and run identities", () => {
     expect(card.source).toBe("reported");
     expect(card.canDecide).toBe(false);
     expect(card.operationDigest).toBeNull();
+    expect(card.decisionUnavailableReason).toContain("Edith has no verified response channel for it.");
+    expect(card.decisionUnavailableReason).not.toContain("Engram has no verified response channel");
     expect(card.handoff.instructions).toContain("Open claude-lenovo");
+  });
+  test("listReportedAttention batches 50 tasks into 3 SQL queries with exact card parity", async () => {
+    const ts = "2026-11-29T12:00:00.000Z";
+    const taskCount = 50;
+    const taskRows = Array.from({ length: taskCount + 1 }, (_, i) => {
+      const hex = (i + 1).toString(16).padStart(32, "0");
+      return {
+        id: `task_${hex}`,
+        title: `Task ${i + 1}`,
+        project: "engram",
+        closed_at: null,
+        deleted_at: null,
+        created_by: "claude-lenovo",
+        created_at: ts,
+        updated_at: ts,
+        lineage_count: 1,
+        checkpoint_id: `cp_${hex}`,
+        revision: 1,
+        trigger: "plan",
+        author: "claude-lenovo",
+        harness: "claude-code",
+        saved_at: ts,
+        lineage: "main",
+        repo: null,
+        branch: null,
+        objective: `Objective ${i + 1}`,
+        next: `Next ${i + 1}`,
+      };
+    });
+    const cpRows = taskRows.slice(0, taskCount).map((t, i) => ({
+      id: t.checkpoint_id,
+      task_id: t.id,
+      lineage: "main",
+      parent_id: null,
+      revision: 1,
+      trigger: "plan",
+      created_at: ts,
+      author: i === 0 ? "claude-lenovo" : `agent-${i + 1}`,
+      harness: "claude-code",
+      repo: null,
+      branch: null,
+      run_id: `run-id-${String(i + 1).padStart(4, "0")}`,
+      record: {
+        objective: t.objective,
+        next: t.next,
+        ...(i === 0 ? { blockers: ["Blocked on fixture"], questions: ["Which env?"] } : {}),
+      },
+      history_bindings: [{ agent: i === 0 ? "claude-lenovo" : `agent-${i + 1}`, runId: `run-id-${String(i + 1).padStart(4, "0")}` }],
+    }));
+    let tenantQueries = 0;
+    const tenantMock: any = Object.assign(
+      async (strings: TemplateStringsArray) => {
+        tenantQueries++;
+        const q = strings.join("?");
+        if (q.includes("FROM continuation_tasks t")) return taskRows;
+        if (q.includes("WITH current_cp AS")) return cpRows;
+        throw new Error(`Unexpected tenant query: ${q}`);
+      },
+      { json: (v: unknown) => v },
+    );
+    // For postgres.js IN ${db(array)} helper
+    const tenantSql: any = new Proxy(tenantMock, {
+      apply(_target, _thisArg, args) {
+        if (Array.isArray(args[0]) && typeof args[0][0] === "string" && args[0][0].startsWith("task_")) {
+          return args[0];
+        }
+        return tenantMock(args[0]);
+      },
+    });
+    let mainQueries = 0;
+    const mainDb: any = Object.assign(
+      async (strings: TemplateStringsArray) => {
+        mainQueries++;
+        const q = strings.join("?");
+        if (q.includes("FROM action_events a")) {
+          return [{
+            id: "act_fail_1",
+            org_id: person.orgId,
+            agent: "claude-lenovo",
+            tool: "agent.task",
+            summary: "Run failed",
+            outcome: "Tests crashed",
+            resource: null,
+            status: "failed",
+            evidence: "reported",
+            run_id: "run-id-0001",
+            harness: "claude-code",
+            occurred_at: ts,
+            recorded_at: ts,
+            detail: null,
+          }];
+        }
+        throw new Error(`Unexpected main query: ${q}`);
+      },
+      { json: (v: unknown) => v },
+    );
+    const result = await listReportedAttention(person, mainDb, tenantSql);
+    expect(tenantQueries).toBe(2);
+    expect(mainQueries).toBe(1);
+    expect(result.more).toBe(true);
+    expect(result.requests.map(r => r.kind)).toEqual(["blocked", "question", "failed"]);
+    expect(result.requests[0].summary).toBe("Blocked on fixture");
+    expect(result.requests[1].summary).toBe("Which env?");
+    expect(result.requests[2].summary).toBe("Tests crashed");
+    expect(result.requests[0].decisionUnavailableReason).toContain("Edith has no verified response channel for it.");
+  });
+  test("listExecutionRequests coalesces identical in-flight calls and isolates callers", async () => {
+    let queryCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const dbMock: any = async (strings: TemplateStringsArray) => {
+      const q = strings.join("?");
+      queryCalls++;
+      if (q.includes("FROM org_members")) {
+        await gate;
+        return [{ id: 1, email: "x" }];
+      }
+      if (q.includes("FROM execution_runtimes")) return [];
+      if (q.includes("FROM execution_requests")) return [];
+      throw new Error(`Unexpected query: ${q}`);
+    };
+    const other = normalizeToken({ ...person, email: "other@example.test" });
+    const p1 = listExecutionRequests(person, new URLSearchParams("status=history"), dbMock);
+    const p2 = listExecutionRequests(person, new URLSearchParams("status=history"), dbMock);
+    const pOther = listExecutionRequests(other, new URLSearchParams("status=history"), dbMock);
+    // Let membership queries enter the gate
+    await Promise.resolve();
+    release();
+    const [r1, r2, rOther] = await Promise.all([p1, p2, pOther]);
+    expect(r1).toBe(r2);
+    expect(r1).not.toBe(rOther);
+    // 2 distinct callers × 3 queries (org_members, execution_runtimes, execution_requests) = 6
+    expect(queryCalls).toBe(6);
+
+    // After settle, next call executes fresh queries (no stale cache)
+    const r3 = await listExecutionRequests(person, new URLSearchParams("status=history"), dbMock);
+    expect(r3).not.toBe(r1);
+    expect(queryCalls).toBe(9);
   });
 });

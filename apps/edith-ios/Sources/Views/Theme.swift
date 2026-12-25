@@ -1069,21 +1069,27 @@ struct RichInlineText: View {
 struct CopyChip: View {
     private let textProvider: () -> String
     var title: String = "Copy"
+    var glyph: String? = nil
+    var alignment: Alignment = .trailing
     var accessibilityLabel: String? = nil
 
     @State private var copied = false
     @State private var copyCount = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(text: String, title: String = "Copy", accessibilityLabel: String? = nil) {
+    init(text: String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil) {
         self.textProvider = { text }
         self.title = title
+        self.glyph = glyph
+        self.alignment = alignment
         self.accessibilityLabel = accessibilityLabel
     }
 
-    init(textProvider: @escaping () -> String, title: String = "Copy", accessibilityLabel: String? = nil) {
+    init(textProvider: @escaping () -> String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil) {
         self.textProvider = textProvider
         self.title = title
+        self.glyph = glyph
+        self.alignment = alignment
         self.accessibilityLabel = accessibilityLabel
     }
 
@@ -1093,6 +1099,9 @@ struct CopyChip: View {
                 if copied {
                     Glyph("check", size: 12)
                         .foregroundStyle(Theme.success)
+                } else if let glyph {
+                    Glyph(glyph, size: 12)
+                        .foregroundStyle(Theme.muted)
                 }
                 Text(copied ? "Copied" : title)
                     .font(Theme.micro)
@@ -1105,7 +1114,7 @@ struct CopyChip: View {
                 RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
                     .strokeBorder(Theme.line, lineWidth: DS.hairline)
             }
-            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: .trailing)
+            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: alignment)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1307,11 +1316,88 @@ struct InlineLoader: View {
     }
 }
 
+/// Renders metadata segments across lines without ever producing leading or
+/// trailing orphan `·` separators on line wrap.
+struct MetadataFlow: View {
+    let segments: [String]
+    var font: Font = Theme.meta
+    var color: Color = Theme.muted
+    var dotSpacing: CGFloat = 5
+    var lineSpacing: CGFloat = 2
+
+    private var cleanSegments: [String] {
+        segments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        let items = cleanSegments
+        if !items.isEmpty {
+            Group {
+                if items.count == 1 {
+                    Text(items[0])
+                        .font(font)
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        joinedLine(items, fixed: true)
+                        if items.count >= 3 {
+                            VStack(alignment: .leading, spacing: lineSpacing) {
+                                joinedLine(Array(items.prefix(2)), fixed: true)
+                                joinedLine(Array(items.dropFirst(2)), fixed: true)
+                            }
+                        }
+                        if items.count >= 4 {
+                            VStack(alignment: .leading, spacing: lineSpacing) {
+                                joinedLine(Array(items.prefix(2)), fixed: true)
+                                Text(items[2]).font(font).foregroundStyle(color).lineLimit(1)
+                                joinedLine(Array(items.dropFirst(3)), fixed: true)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: lineSpacing) {
+                            ForEach(Array(items.enumerated()), id: \.offset) { _, segment in
+                                Text(segment)
+                                    .font(font)
+                                    .foregroundStyle(color)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(items.joined(separator: ", "))
+        }
+    }
+
+    private func joinedLine(_ items: [String], fixed: Bool) -> some View {
+        HStack(spacing: dotSpacing) {
+            ForEach(Array(items.enumerated()), id: \.offset) { index, segment in
+                if index > 0 {
+                    Text("·")
+                        .font(font)
+                        .foregroundStyle(color.opacity(0.75))
+                        .fixedSize()
+                }
+                Text(segment)
+                    .font(font)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: fixed, vertical: false)
+            }
+        }
+    }
+}
+
 struct Notice: View {
     let text: String
     var icon: String = "circle-alert"
     var tone: StatusTone = .warning
     var actionTitle: String? = nil
+    var isActionLoading: Bool = false
+    var loadingActionTitle: String = "Retrying…"
     var action: (() -> Void)? = nil
 
     var body: some View {
@@ -1369,16 +1455,32 @@ struct Notice: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var actionColor: Color {
+        switch tone {
+        case .danger: Theme.danger
+        case .warning: Theme.warning
+        default: Theme.accent
+        }
+    }
+
     private func noticeAction(title: String, alignment: Alignment, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(Theme.secondary.weight(.semibold))
-                .foregroundStyle(tone == .danger ? Theme.danger : Theme.accent)
-                .fixedSize()
-                .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: alignment)
-                .contentShape(Rectangle())
+            HStack(spacing: DS.s1) {
+                if isActionLoading {
+                    EdithPixelLoader(variant: .dots, size: .sm, tint: actionColor)
+                    Text(loadingActionTitle)
+                } else {
+                    Text(title)
+                }
+            }
+            .font(Theme.secondary.weight(.semibold))
+            .foregroundStyle(actionColor)
+            .fixedSize()
+            .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: alignment)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isActionLoading)
     }
 }
 

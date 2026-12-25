@@ -30,7 +30,7 @@ enum EvidenceProvenance: Equatable {
 
 struct AttentionRequest: Decodable, Identifiable, Equatable {
     let id, title, summary, source, kind, product, status: String
-    let sessionId, host, reason, operationDigest, decisionUnavailableReason, project: String?
+    let sessionId, host, reason, operationDigest, decisionUnavailableReason, project, taskId: String?
     let decision, decisionOptionId, expiresAt, responseWindowEndsAt, createdAt, updatedAt: String?
     let scopeRedacted: Bool
     private let operation: Operation
@@ -39,7 +39,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, summary, source, kind, product, status
-        case sessionId, host, reason, operationDigest, decisionUnavailableReason, project
+        case sessionId, host, reason, operationDigest, decisionUnavailableReason, project, taskId
         case decision, decisionOptionId, expiresAt, responseWindowEndsAt, createdAt, updatedAt, scopeRedacted, operation
         case options = "nativeOptions"
         case authorized = "canDecide"
@@ -75,18 +75,83 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
         )
     }
 
+    private static let genericReportedTitles: Set<String> = [
+        "work is blocked",
+        "an agent has a question",
+        "an agent reported a failure"
+    ]
+
+    var isGenericReportedTitle: Bool {
+        Self.genericReportedTitles.contains(
+            title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
+    var kindBadgeLabel: String? {
+        guard isGenericReportedTitle || source == "reported" else { return nil }
+        switch kind.lowercased() {
+        case "blocked": return "Blocked"
+        case "question": return "Question"
+        case "failed": return "Failed"
+        case "permission": return "Permission"
+        default:
+            let cleaned = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned.capitalized
+        }
+    }
+
     var displayHeadline: String {
         if isCommandHeadline, let commandPreview { return commandPreview }
         let genericNativeTitles: Set<String> = [
             "Review permission in the native agent",
             "Answer in the native agent"
         ]
-        if genericNativeTitles.contains(title),
-           !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           summary != "Review this request in the native agent." {
-            return summary
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (isGenericReportedTitle || genericNativeTitles.contains(title)),
+           !trimmedSummary.isEmpty,
+           trimmedSummary != "Review this request in the native agent." {
+            return trimmedSummary
         }
         return title
+    }
+
+    static func normalizeProductCopy(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"\bEngram\b"#,
+            with: "Edith",
+            options: .regularExpression
+        )
+    }
+
+    var displayUnavailableReason: String {
+        let raw = decisionUnavailableReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return "Review in the agent." }
+        return Self.normalizeProductCopy(raw)
+    }
+
+    var reportCopyText: String {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary: String
+        if !trimmedSummary.isEmpty && trimmedSummary != title {
+            primary = trimmedSummary
+        } else {
+            primary = displayHeadline
+        }
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            return "\(primary)\n\n\(reason)"
+        }
+        return primary
+    }
+
+    func webTaskURL(baseURL: URL) -> URL? {
+        guard let taskId = taskId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              taskId.range(of: "^task_[a-f0-9]{32}$", options: .regularExpression) != nil else {
+            return nil
+        }
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        components?.path = "/app"
+        components?.percentEncodedFragment = "jobs?job=\(taskId)"
+        return components?.url
     }
 
     var createdDate: Date? {
@@ -141,11 +206,40 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
 
     func relativeAgeText(relativeTo now: Date = .now) -> String? {
         guard let createdDate else { return nil }
-        let seconds = max(0, Int(now.timeIntervalSince(createdDate)))
+        return Self.relativeAge(from: createdDate, relativeTo: now)
+    }
+
+    static func relativeAge(from date: Date, relativeTo now: Date = .now) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
         if seconds < 60 { return "just now" }
         if seconds < 3600 { return "\(seconds / 60)m ago" }
         if seconds < 86_400 { return "\(seconds / 3600)h ago" }
         return "\(seconds / 86_400)d ago"
+    }
+
+    func rowMetadataSegments(relativeTo now: Date = .now) -> [String] {
+        var segments: [String] = []
+        if provenance == .unverified {
+            segments.append("Unverified")
+        }
+        segments.append(contentsOf: [productDisplayName, project, relativeAgeText(relativeTo: now)]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            })
+        return segments
+    }
+
+    func detailMetadataSegments(relativeTo now: Date = .now) -> [String] {
+        [provenance.detailLabel, productDisplayName, project, relativeAgeText(relativeTo: now)]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
     }
 
     var metadataLine: String {
@@ -165,7 +259,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
             .joined(separator: " · ")
     }
 
-    private static func parseISO8601(_ value: String) -> Date? {
+    static func parseISO8601(_ value: String) -> Date? {
         (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
             ?? (try? Date(value, strategy: .iso8601))
     }

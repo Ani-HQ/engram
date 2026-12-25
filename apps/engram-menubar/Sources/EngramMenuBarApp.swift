@@ -162,7 +162,9 @@ struct AgentQuotaWindow: Decodable, Identifiable {
 
     func resetSummary(now: Date = Date()) -> String? {
         if expired { return "Reset · awaiting next turn" }
-        guard let raw = resetsAt, !raw.isEmpty else { return nil }
+        guard let raw = resetsAt, !raw.isEmpty else {
+            return remainingPercent >= 100 ? "Full quota" : nil
+        }
         let frac = ISO8601DateFormatter()
         frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
@@ -443,6 +445,15 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     var repoName: String {
         let name = URL(fileURLWithPath: cwd).lastPathComponent
         return name.isEmpty ? "workspace" : name
+    }
+
+    func relativeLastSeen(now: Date = Date()) -> String? {
+        guard lastSeenMs > 0 else { return nil }
+        let secs = max(0, Int(now.timeIntervalSince1970 - Double(lastSeenMs) / 1000.0))
+        if secs < 60 { return "Just now" }
+        if secs < 3600 { return "\(secs / 60)m ago" }
+        if secs < 86400 { return "\(secs / 3600)h ago" }
+        return "\(secs / 86400)d ago"
     }
 }
 
@@ -816,7 +827,7 @@ struct CompileRuleResponse: Decodable {
     let backTranslation: String
 }
 
-private enum AppAppearance: String, CaseIterable {
+enum AppAppearance: String, CaseIterable {
     case system
     case light
     case dark
@@ -826,6 +837,14 @@ private enum AppAppearance: String, CaseIterable {
         case .system: return nil
         case .light: return .light
         case .dark: return .dark
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
     }
 
@@ -1223,6 +1242,10 @@ final class DaemonController: ObservableObject {
 
     func attachHUDControllerForTesting(_ hud: AlertHUDController) {
         self.hudController = hud
+    }
+
+    func applyAppearance(_ appearance: AppAppearance) {
+        hudController?.applyAppearance(appearance)
     }
 
     func setActionFeedback(_ message: String, tone: ActionFeedback.Tone = .neutral, ttl: TimeInterval? = nil) {
@@ -3214,6 +3237,7 @@ struct MenuBarPopoverView: View {
         var showOtherTools: Bool = false
         var showMemoryReview: Bool = false
         var showAllAgentUsage: Bool = false
+        var showAllLocalAgents: Bool = false
         var unscrolled: Bool = false
         var appearanceOverride: ColorScheme? = nil
         var notificationStyleOverride: String? = nil
@@ -3229,6 +3253,8 @@ struct MenuBarPopoverView: View {
     @State private var showOtherTools: Bool = false
     @State private var showMemoryReview: Bool = false
     @State private var showAllAgentUsage: Bool = false
+    @State private var showAllLocalAgents: Bool = false
+    @State private var confirmDiscardFailedSync: Bool = false
     private let unscrolled: Bool
     private let appearanceOverride: ColorScheme?
     private let notificationStyleOverride: String?
@@ -3239,6 +3265,7 @@ struct MenuBarPopoverView: View {
         self._showOtherTools = State(initialValue: presentation.showOtherTools)
         self._showMemoryReview = State(initialValue: presentation.showMemoryReview)
         self._showAllAgentUsage = State(initialValue: presentation.showAllAgentUsage)
+        self._showAllLocalAgents = State(initialValue: presentation.showAllLocalAgents)
         self.unscrolled = presentation.unscrolled
         self.appearanceOverride = presentation.appearanceOverride
         self.notificationStyleOverride = presentation.notificationStyleOverride
@@ -3254,6 +3281,13 @@ struct MenuBarPopoverView: View {
 
     private var effectiveColorScheme: ColorScheme? {
         renderContext.appearance ?? appearanceOverride ?? appearance.colorScheme
+    }
+
+    private var effectiveNSAppearance: NSAppearance? {
+        if let scheme = renderContext.appearance ?? appearanceOverride {
+            return scheme == .dark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        }
+        return appearance.nsAppearance
     }
 
     private var statusTone: EdithPill.Tone {
@@ -3325,8 +3359,17 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: EdithTokens.Size.popover)
         .background(EdithBrand.canvas)
+        .background {
+            if !renderContext.frozen {
+                WindowAppearanceSync(appearance: effectiveNSAppearance)
+            }
+        }
         .foregroundStyle(EdithBrand.ink)
         .preferredColorScheme(effectiveColorScheme)
+        .onChange(of: appearanceRaw) { _, raw in
+            let next = AppAppearance(rawValue: raw) ?? .system
+            controller.applyAppearance(next)
+        }
     }
 
     @ViewBuilder
@@ -3365,9 +3408,6 @@ struct MenuBarPopoverView: View {
                     quickRuleSection
                 }
                 quickJumpSection
-                if ov.daemon.walFailed > 0 {
-                    syncIssueBanner(ov.daemon.walFailed)
-                }
             } else {
                 offlineSection
             }
@@ -3412,7 +3452,7 @@ struct MenuBarPopoverView: View {
                             controller.toggleRemotePairingCard()
                         }
                     } label: {
-                        Image(systemName: "iphone.and.arrow.forward")
+                        Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .buttonStyle(EdithIconButtonStyle(active: controller.showRemotePairingCard || anyConnected))
@@ -3450,13 +3490,29 @@ struct MenuBarPopoverView: View {
             }
 
             HStack(spacing: EdithTokens.Space.sm) {
-                EdithPill(statusLabel, tone: statusTone, shape: .capsule, showDot: true)
-                Text(controller.lastMessage)
+                if let failedCount = controller.overview?.daemon.walFailed, failedCount > 0 {
+                    Button {
+                        controller.syncNow()
+                    } label: {
+                        EdithPill(statusLabel, tone: statusTone, shape: .capsule, showDot: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isBusy)
+                    .help("Retry syncing \(failedCount) failed \(failedCount == 1 ? "event" : "events")")
+                    .accessibilityLabel("Sync warning: \(failedCount) failed \(failedCount == 1 ? "event" : "events"). Retry sync.")
+                } else {
+                    EdithPill(statusLabel, tone: statusTone, shape: .capsule, showDot: true)
+                }
+                Text(Self.formatHeaderSubtitle(lastMessage: controller.lastMessage, workspaceTitle: workspaceTitle))
                     .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let failedCount = controller.overview?.daemon.walFailed, failedCount > 0 {
+                syncIssueBanner(failedCount)
             }
 
             if let feedback = controller.actionFeedback {
@@ -3498,6 +3554,7 @@ struct MenuBarPopoverView: View {
                                 if !controller.isRemoteBusy {
                                     Image(systemName: "plus")
                                         .font(.system(size: 10, weight: .semibold))
+                                        .accessibilityHidden(true)
                                 }
                                 Text(controller.isRemoteBusy ? "Pairing…" : "Pair")
                                     .lineLimit(1)
@@ -3505,6 +3562,8 @@ struct MenuBarPopoverView: View {
                         }
                         .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
                         .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
+                        .help("Pair phone or browser")
+                        .accessibilityLabel(controller.isRemoteBusy ? "Pairing device" : "Pair device")
                     }
                     Button {
                         let anim = EdithTokens.Motion.resolve(
@@ -3521,6 +3580,7 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
+                    .help("Close remote devices")
                     .accessibilityLabel("Close remote devices")
                 }
             }
@@ -4645,9 +4705,10 @@ struct MenuBarPopoverView: View {
                 Text(task.title)
                     .font(EdithTokens.Typography.bodyMedium)
                     .foregroundStyle(EdithBrand.ink)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: EdithTokens.Space.xs)
-                EdithPill(task.sphere, tone: .accent, shape: .chip)
+                EdithPill(Self.displaySphereLabel(task.sphere), tone: .accent, shape: .chip)
             }
 
             WrapChipFlow(spacing: EdithTokens.Space.xs) {
@@ -4780,7 +4841,9 @@ struct MenuBarPopoverView: View {
     }
 
     private func localAgentsSection(_ ov: AdminOverview) -> some View {
-        let connectedCount = detectedAgents.filter(\.connected).count
+        let ordered = Self.prioritizedLocalAgents(detectedAgents, activeSessions: ov.activeSessions)
+        let visibleAgents = showAllLocalAgents ? ordered : Array(ordered.prefix(5))
+        let connectedCount = ordered.filter(\.connected).count
         return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
             EdithSectionHeader("On this Mac", systemImage: "desktopcomputer") {
                 if unconnectedDetectedCount > 0 {
@@ -4793,14 +4856,14 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
-                } else if !detectedAgents.isEmpty {
-                    Text("\(connectedCount)/\(detectedAgents.count) connected")
+                } else if !ordered.isEmpty {
+                    Text("\(connectedCount)/\(ordered.count) connected")
                         .font(EdithTokens.Typography.count)
                         .foregroundStyle(EdithBrand.muted)
                 }
             }
 
-            if detectedAgents.isEmpty {
+            if ordered.isEmpty {
                 EdithEmptyState(
                     systemImage: "desktopcomputer",
                     title: "No local tools detected",
@@ -4808,7 +4871,7 @@ struct MenuBarPopoverView: View {
                 )
             } else {
                 EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
-                    ForEach(Array(detectedAgents.enumerated()), id: \.element.id) { index, agent in
+                    ForEach(Array(visibleAgents.enumerated()), id: \.element.id) { index, agent in
                         if index > 0 {
                             EdithHairline()
                         }
@@ -4818,6 +4881,23 @@ struct MenuBarPopoverView: View {
                             companionLinked: ov.daemon.companionLinked
                         )
                     }
+                }
+
+                if ordered.count > 5 {
+                    Button(showAllLocalAgents ? "Show fewer" : "Show all \(ordered.count)") {
+                        let anim = EdithTokens.Motion.resolve(
+                            EdithTokens.Motion.transition,
+                            reduceMotion: reduceMotion,
+                            context: renderContext,
+                            pointerOnly: true
+                        )
+                        withAnimation(anim) {
+                            showAllLocalAgents.toggle()
+                        }
+                    }
+                    .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                    .help(showAllLocalAgents ? "Show fewer detected agents" : "Show all \(ordered.count) detected agents")
+                    .accessibilityLabel(showAllLocalAgents ? "Show fewer agents" : "Show all \(ordered.count) agents")
                 }
             }
 
@@ -5027,7 +5107,7 @@ struct MenuBarPopoverView: View {
                                         .font(EdithTokens.Typography.bodyMedium)
                                         .foregroundStyle(EdithBrand.ink)
                                         .lineLimit(1)
-                                    Text("\(scope.accessMode == "read" ? "Read-only" : "Read and write") · \(sphereSummary(scope.spheres))")
+                                    Text(Self.formatScopeSummary(accessMode: scope.accessMode, spheres: scope.spheres))
                                         .font(EdithTokens.Typography.metadata)
                                         .foregroundStyle(EdithBrand.muted)
                                         .lineLimit(2)
@@ -5238,26 +5318,57 @@ struct MenuBarPopoverView: View {
     }
 
     private func syncIssueBanner(_ failedCount: Int) -> some View {
-        EdithNotice(
-            tone: .warning,
-            title: "\(failedCount) \(failedCount == 1 ? "event" : "events") couldn’t sync"
-        ) {
-            HStack(spacing: EdithTokens.Space.sm) {
-                Button(controller.isBusy ? "Retrying…" : "Retry") {
-                    controller.syncNow()
-                }
-                .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isBusy, loadingVariant: .dots))
-                .disabled(controller.isBusy)
+        let hairline = 1 / max(1, scale)
+        return HStack(spacing: EdithTokens.Space.xs) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(EdithBrand.warning)
+                .accessibilityHidden(true)
 
-                Button("Dismiss failed events") {
+            Text("\(failedCount) \(failedCount == 1 ? "event" : "events") couldn’t sync")
+                .font(EdithTokens.Typography.compact)
+                .foregroundStyle(EdithBrand.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: EdithTokens.Space.xs)
+
+            Button(controller.isBusy ? "Retrying…" : "Retry") {
+                controller.syncNow()
+            }
+            .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isBusy, loadingVariant: .dots))
+            .disabled(controller.isBusy)
+            .help("Retry syncing failed events")
+            .accessibilityLabel("Retry syncing failed events")
+
+            Button("Discard…") {
+                confirmDiscardFailedSync = true
+            }
+            .buttonStyle(EdithQuietButtonStyle(size: .compact))
+            .disabled(controller.isBusy)
+            .help("Discard failed sync events")
+            .accessibilityLabel("Discard failed sync events")
+            .confirmationDialog(
+                "Discard \(failedCount) failed \(failedCount == 1 ? "event" : "events")?",
+                isPresented: $confirmDiscardFailedSync,
+                titleVisibility: .visible
+            ) {
+                Button("Discard failed events", role: .destructive) {
                     controller.dismissFailedSync()
                 }
-                .buttonStyle(EdithQuietButtonStyle(size: .compact))
-                .disabled(controller.isBusy)
-
-                Spacer()
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("These unsynced events will be permanently removed from this Mac.")
             }
         }
+        .padding(.horizontal, EdithTokens.Space.sm)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(EdithBrand.warningTint, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                .strokeBorder(EdithBrand.warning.opacity(0.36), lineWidth: hairline)
+        )
     }
 
     private var offlineSection: some View {
@@ -5274,6 +5385,8 @@ struct MenuBarPopoverView: View {
                 controller.openConsole()
             }
             .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true))
+            .help("Open Console")
+            .accessibilityLabel("Open Console")
 
             if controller.overview?.daemon.companionLinked == true {
                 Button {
@@ -5307,15 +5420,69 @@ struct MenuBarPopoverView: View {
             return "Direct configuration"
         }
         let scope = controller.effectiveScope(connectionId: agent.connectionId, accessMode: agent.accessMode, spheres: agent.spheres)
-        let modeLabel = scope.accessMode == "read" ? "Read-only" : "Read and write"
-        return "\(modeLabel) · \(sphereSummary(scope.spheres))"
+        return Self.formatScopeSummary(accessMode: scope.accessMode, spheres: scope.spheres)
     }
 
-    private func sphereSummary(_ spheres: [String]) -> String {
-        if spheres.isEmpty || spheres.contains("all") {
-            return "All compartments"
+    static func formatScopeSummary(accessMode: String, spheres: [String]) -> String {
+        let modeLabel = accessMode == "read" ? "Read-only" : "Read & write"
+        return "\(modeLabel) · \(formatSphereSummary(spheres))"
+    }
+
+    static func formatSphereSummary(_ spheres: [String]) -> String {
+        let cleaned = spheres.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if cleaned.isEmpty || cleaned.contains("all") {
+            return "All"
         }
-        return spheres.joined(separator: ", ")
+        return cleaned.count == 1 ? "1 sphere" : "\(cleaned.count) spheres"
+    }
+
+    static func formatHeaderSubtitle(lastMessage: String, workspaceTitle: String) -> String {
+        let trimmedMessage = lastMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorkspace = workspaceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedWorkspace.isEmpty {
+            let prefix = "\(trimmedWorkspace) · "
+            if trimmedMessage.hasPrefix(prefix) {
+                let rest = String(trimmedMessage.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { return rest }
+            }
+        }
+        return trimmedMessage
+    }
+
+    static func displaySphereLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("project:") {
+            let rest = String(trimmed.dropFirst("project:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty { return rest }
+        }
+        return trimmed
+    }
+
+    static func prioritizedLocalAgents(
+        _ agents: [LocalAgentEntry],
+        activeSessions: [ActiveSessionEntry]
+    ) -> [LocalAgentEntry] {
+        let activeRuntimes = Set(
+            activeSessions
+                .filter { $0.lastEvent != "CloudMcpContact" }
+                .map { $0.runtime.lowercased() }
+        )
+        func isActive(_ agent: LocalAgentEntry) -> Bool {
+            let h = agent.harness.lowercased()
+            if activeRuntimes.contains(h) { return true }
+            if h == "antigravity" && activeRuntimes.contains("agy") { return true }
+            if h == "agy" && activeRuntimes.contains("antigravity") { return true }
+            if h == "claude-code" && activeRuntimes.contains("claude") { return true }
+            if h == "claude" && activeRuntimes.contains("claude-code") { return true }
+            return false
+        }
+        let withSessions = agents.filter(isActive)
+        let activeIds = Set(withSessions.map(\.id))
+        let connectedRest = agents.filter { !activeIds.contains($0.id) && $0.connected }
+        let disconnectedRest = agents.filter { !activeIds.contains($0.id) && !$0.connected }
+        return withSessions + connectedRest + disconnectedRest
     }
 }
 
@@ -5762,7 +5929,7 @@ private struct ProviderLogoMark: View {
     }
 }
 
-private struct ActiveSessionCard: View {
+struct ActiveSessionCard: View {
     let session: ActiveSessionEntry
     let steerOpen: Bool
     @Binding var noteText: String
@@ -5802,23 +5969,40 @@ private struct ActiveSessionCard: View {
         }
     }
 
-    private var metaLine: String {
+    static func formatMetaLine(session: ActiveSessionEntry, now: Date) -> String {
+        let state = session.presenceState(now: now)
+        let selfLabel = session.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen = Set<String>()
         var parts: [String] = []
+
+        func appendUnique(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return
+            }
+            let lower = trimmed.lowercased()
+            if !selfLabel.isEmpty && lower == selfLabel { return }
+            if state == .working && lower == "running" { return }
+            if seen.insert(lower).inserted {
+                parts.append(trimmed)
+            }
+        }
+
         if state != .recentContact {
-            parts.append(session.repoName)
+            appendUnique(session.repoName)
         }
-        if let host = session.hostAppLabel, !host.isEmpty {
-            parts.append(host)
-        }
+        appendUnique(session.hostAppLabel)
         if let subCount = session.subagentCount, subCount > 0 {
-            parts.append("\(subCount) subagent\(subCount == 1 ? "" : "s")")
+            appendUnique("\(subCount) subagent\(subCount == 1 ? "" : "s")")
         }
-        if state == .working,
-           let lastTool = session.recentTools.last,
-           !lastTool.isEmpty {
-            parts.append(lastTool)
+        if state == .working {
+            appendUnique(session.recentTools.last)
         }
+        appendUnique(session.relativeLastSeen(now: now))
         return parts.joined(separator: " · ")
+    }
+
+    private var metaLine: String {
+        Self.formatMetaLine(session: session, now: renderContext.currentDate)
     }
 
     private var cardTone: EdithCard<AnyView>.Tone {
@@ -5866,6 +6050,8 @@ private struct ActiveSessionCard: View {
                     if state != .recentContact {
                         Button(steerOpen ? "Close" : "Steer", action: onToggleSteer)
                             .buttonStyle(EdithQuietButtonStyle(size: .compact, active: steerOpen))
+                            .help(steerOpen ? "Close steering input" : "Steer \(session.label)")
+                            .accessibilityLabel(steerOpen ? "Close steering for \(session.label)" : "Steer \(session.label)")
                     }
                     Button(action: onDismiss) {
                         Image(systemName: "xmark")
@@ -5879,7 +6065,7 @@ private struct ActiveSessionCard: View {
 
             if !metaLine.isEmpty {
                 Text(metaLine)
-                    .font(EdithTokens.Typography.code)
+                    .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -6816,6 +7002,44 @@ private func shortProjectLabel(_ raw: String?) -> String? {
     return parts.last ?? trimmed
 }
 
+private final class WindowAppearanceSyncView: NSView {
+    var targetAppearance: NSAppearance? {
+        didSet {
+            applyIfNeeded()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyIfNeeded()
+    }
+
+    func applyIfNeeded() {
+        guard let window else { return }
+        if window.appearance?.name != targetAppearance?.name {
+            window.appearance = targetAppearance
+            window.contentView?.needsDisplay = true
+            window.invalidateShadow()
+            window.displayIfNeeded()
+        }
+    }
+}
+
+private struct WindowAppearanceSync: NSViewRepresentable {
+    let appearance: NSAppearance?
+
+    func makeNSView(context: Context) -> WindowAppearanceSyncView {
+        let view = WindowAppearanceSyncView()
+        view.targetAppearance = appearance
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowAppearanceSyncView, context: Context) {
+        nsView.targetAppearance = appearance
+        nsView.applyIfNeeded()
+    }
+}
+
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
@@ -6879,6 +7103,8 @@ final class AlertHUDController: ObservableObject {
     private var panel: AlertHUDPanel?
     private var hostingView: FirstMouseHostingView<AlertHUDStackView>?
     private var autoHideTimers: [String: Timer] = [:]
+    private var defaultsObserver: NSObjectProtocol?
+    private var lastAppliedAppearanceRaw: String?
     private let panelWidth: CGFloat = 432
 
     init(
@@ -6901,6 +7127,40 @@ final class AlertHUDController: ObservableObject {
         self.onDismiss = onDismiss
         self.onConfirmPair = onConfirmPair
         self.onCancelPair = onCancelPair
+        self.defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncAppearanceFromDefaultsIfChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func applyAppearance(_ appearance: AppAppearance) {
+        lastAppliedAppearanceRaw = appearance.rawValue
+        guard let panel else { return }
+        if panel.appearance?.name != appearance.nsAppearance?.name {
+            panel.appearance = appearance.nsAppearance
+            hostingView?.needsDisplay = true
+            panel.contentView?.needsDisplay = true
+            panel.invalidateShadow()
+            panel.displayIfNeeded()
+        }
+    }
+
+    private func syncAppearanceFromDefaultsIfChanged() {
+        let raw = UserDefaults.standard.string(forKey: "edith.appearance") ?? AppAppearance.system.rawValue
+        guard raw != lastAppliedAppearanceRaw else { return }
+        let appearance = AppAppearance(rawValue: raw) ?? .system
+        applyAppearance(appearance)
     }
 
     func updatePendingPair(_ device: PendingRemoteDevice) {
@@ -7097,11 +7357,7 @@ final class AlertHUDController: ObservableObject {
         }
         let appearanceRaw = UserDefaults.standard.string(forKey: "edith.appearance") ?? AppAppearance.system.rawValue
         let appearance = AppAppearance(rawValue: appearanceRaw) ?? .system
-        switch appearance {
-        case .system: panel.appearance = nil
-        case .light: panel.appearance = NSAppearance(named: .aqua)
-        case .dark: panel.appearance = NSAppearance(named: .darkAqua)
-        }
+        applyAppearance(appearance)
         if expandedInputKey == nil {
             host.rootView = AlertHUDStackView(hud: self)
         }
@@ -7199,7 +7455,7 @@ private struct PairingHUDCardView: View {
     var body: some View {
         let hairline = 1 / max(1, scale)
         VStack(alignment: .leading, spacing: EdithTokens.Space.md) {
-            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
+            HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
                 ZStack {
                     RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
                         .fill(EdithBrand.brandPlate)
@@ -7229,6 +7485,7 @@ private struct PairingHUDCardView: View {
                 }
                 .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.control, radius: EdithTokens.Radius.control, quiet: true))
                 .disabled(busy)
+                .help("Cancel pairing")
                 .accessibilityLabel("Cancel pairing")
             }
 

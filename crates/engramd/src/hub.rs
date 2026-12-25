@@ -224,6 +224,12 @@ pub struct HubState {
 
 impl HubState {
     pub fn drain_wal(&self, limit: i64) -> (usize, usize) {
+        let Some(_drain_guard) = self.store.try_lock_wal_drain() else {
+            return (0, 0);
+        };
+        if self.store.wal_cooldown_remaining_ms() > 0 {
+            return (0, 0);
+        }
         let Ok(Some(cred)) = self.credentials.load() else {
             return (0, 0);
         };
@@ -275,12 +281,30 @@ impl HubState {
                         } else {
                             let _ = self.store.mark_wal_retry(item.id, msg);
                             failed += 1;
+                            if crate::store::is_wal_cooldown_error(msg) {
+                                let cooldown = if crate::store::is_wal_rate_limit_or_overload_error(msg) {
+                                    crate::store::WAL_RATE_LIMIT_COOLDOWN_MS
+                                } else {
+                                    crate::store::WAL_TIMEOUT_COOLDOWN_MS
+                                };
+                                self.store.set_wal_cooldown_ms(cooldown);
+                                break;
+                            }
                         }
                     }
                 }
                 Err(err) => {
                     let _ = self.store.mark_wal_retry(item.id, &err);
                     failed += 1;
+                    if crate::store::is_wal_cooldown_error(&err) {
+                        let cooldown = if crate::store::is_wal_rate_limit_or_overload_error(&err) {
+                            crate::store::WAL_RATE_LIMIT_COOLDOWN_MS
+                        } else {
+                            crate::store::WAL_TIMEOUT_COOLDOWN_MS
+                        };
+                        self.store.set_wal_cooldown_ms(cooldown);
+                        break;
+                    }
                 }
             }
         }
