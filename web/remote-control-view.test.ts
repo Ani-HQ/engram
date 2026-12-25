@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { autonomySwitch, diffView, qrPairCard, taintBanner, terminalGrid } from './design-system.js';
+import { autonomySwitch, diffView, qrPairCard, surfaceCard, taintBanner, terminalGrid } from './design-system.js';
 import {
+  MAX_SURFACES,
   MAX_TRANSCRIPT_BATCH,
   MAX_TRANSCRIPT_BODY_BYTES,
   MAX_TRANSCRIPT_ENTRIES,
@@ -21,8 +22,11 @@ import {
   encodeRelayMsg,
   formatDigestPrefix,
   isValidRelayUrl,
+  mergeSurfaceUpdate,
   mergeTranscriptEntries,
   normalizeP256LowS,
+  normalizeSurfaceDismiss,
+  normalizeSurfaceDoc,
   normalizeTranscriptBatch,
   tierMeta,
   transitionDecisionGate,
@@ -32,6 +36,7 @@ import {
   renderCardsStream,
   renderDecisionGateCard,
   renderSessionStrip,
+  renderSurfacesStream,
   renderTerminalPanel,
   renderTranscript,
 } from './remote-control-view.js';
@@ -60,9 +65,12 @@ class MockElement {
     },
   };
   disabled = false;
+  checked = false;
   hidden = false;
   open = false;
   value = '';
+  name = '';
+  max = 0;
   title = '';
   type = '';
   style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
@@ -1844,5 +1852,383 @@ describe('live transcript (MessageBody::Transcript tag 9)', () => {
     // Direct renderTranscript handles empty array safely
     const emptyTx = renderTranscript([], session) as unknown as MockElement;
     expect(emptyTx.children).toEqual([]);
+  });
+});
+
+function buildAllBlocksSurface(overrides: Record<string, unknown> = {}) {
+  return {
+    surface_id: 'surf-deploy-1',
+    rev: '2',
+    title: 'Deploy review',
+    subtitle: 'Staging -> prod rollout',
+    kind: 'Decision',
+    blocks: [
+      { Markdown: { text: '# Readiness\n- Tests `green` and **verified**\n\n```\necho ok\n```' } },
+      {
+        Metrics: {
+          items: [
+            { label: 'Pass', value: '148', tone: 'Success' },
+            { label: 'Latency', value: '12 ms', tone: 'Accent' },
+          ],
+        },
+      },
+      { KeyValue: { rows: [{ key: 'Branch', value: 'feat/phase3' }, { key: 'Host', value: 'mac-mini' }] } },
+      { Diff: { path: 'crates/edith-proto/src/surface.rs', additions: 4, deletions: 1, hunk: '@@ -1,2 +1,2 @@\n-old\n+new' } },
+      {
+        Choices: {
+          group_id: 'rollout-mode',
+          prompt: 'Select rollout strategy',
+          multi: false,
+          options: [
+            { id: 'canary', label: 'Canary 10%', description: 'Watch errors for 10m' },
+            { id: 'hold', label: 'Hold in staging', description: null },
+          ],
+        },
+      },
+      {
+        Checklist: {
+          group_id: 'pre-checks',
+          items: [
+            { id: 'chk-tests', label: 'Tests passing', checked: true },
+            { id: 'chk-rollback', label: 'Rollback verified', checked: false },
+          ],
+        },
+      },
+      {
+        Timeline: {
+          steps: [
+            { label: 'Build', detail: '4.2s', status: 'Done' },
+            { label: 'Review', detail: 'waiting', status: 'Active' },
+            { label: 'Ship', detail: null, status: 'Pending' },
+          ],
+        },
+      },
+      { Code: { language: 'rust', text: 'fn deploy() -> bool { true }' } },
+      { Notice: { tone: 'Warning', text: 'Requires confirmation before shipping.' } },
+      { Progress: { label: 'Checks complete', current: 3, total: 4 } },
+    ],
+    actions: [
+      { id: 'ship', label: 'Ship rollout', style: 'Primary', requires_confirm: true },
+      { id: 'defer', label: 'Defer', style: 'Secondary', requires_confirm: false },
+      { id: 'abort', label: 'Abort', style: 'Destructive', requires_confirm: true },
+    ],
+    timestamp_ms: '1700000000500',
+    ...overrides,
+  };
+}
+
+describe('ephemeral live visual surfaces (MessageBody::Surface tag 10)', () => {
+  test('validates all 10 block shapes, enforces monotonic rev and 16-surface cap, and rejects malformed docs', () => {
+    const valid = normalizeSurfaceDoc(buildAllBlocksSurface());
+    expect(valid).not.toBeNull();
+    expect(valid!.blocks.length).toBe(10);
+    expect(valid!.rev).toBe('2');
+    expect(valid!.timestamp_ms).toBe('1700000000500');
+
+    // Beyond MAX_SAFE_INTEGER decimal strings preserved losslessly
+    const bigRev = normalizeSurfaceDoc(buildAllBlocksSurface({
+      rev: '9007199254740995',
+      timestamp_ms: '9007199254740999',
+    }));
+    expect(bigRev?.rev).toBe('9007199254740995');
+    expect(bigRev?.timestamp_ms).toBe('9007199254740999');
+
+    // Monotonic rev: equal or lower ignored, higher replaces in place
+    let list = mergeSurfaceUpdate([], valid!).list;
+    expect(mergeSurfaceUpdate(list, normalizeSurfaceDoc(buildAllBlocksSurface({ rev: '2', title: 'Same' }))!).applied).toBe(false);
+    expect(mergeSurfaceUpdate(list, normalizeSurfaceDoc(buildAllBlocksSurface({ rev: '1', title: 'Older' }))!).applied).toBe(false);
+    const updated = mergeSurfaceUpdate(list, normalizeSurfaceDoc(buildAllBlocksSurface({ rev: '3', title: 'Newer' }))!);
+    expect(updated.applied).toBe(true);
+    expect(updated.list.length).toBe(1);
+    expect(updated.list[0].title).toBe('Newer');
+    expect(updated.list[0].rev).toBe('3');
+
+    // Cap at 16 surfaces drops oldest
+    list = [];
+    for (let i = 0; i < MAX_SURFACES + 4; i++) {
+      const doc = normalizeSurfaceDoc(buildAllBlocksSurface({ surface_id: `s-${i}`, rev: '1' }))!;
+      list = mergeSurfaceUpdate(list, doc, MAX_SURFACES).list;
+    }
+    expect(list.length).toBe(MAX_SURFACES);
+    expect(list[0].surface_id).toBe('s-4');
+    expect(list[MAX_SURFACES - 1].surface_id).toBe(`s-${MAX_SURFACES + 3}`);
+
+    // Malformed payloads rejected
+    const badDocs = [
+      null,
+      buildAllBlocksSurface({ surface_id: 'bad id' }),
+      buildAllBlocksSurface({ rev: -1 }),
+      buildAllBlocksSurface({ title: '' }),
+      buildAllBlocksSurface({ title: 'bad\ntitle' }),
+      buildAllBlocksSurface({ kind: 'UnknownKind' }),
+      buildAllBlocksSurface({ blocks: [{ UnknownBlock: {} }] }),
+      buildAllBlocksSurface({ blocks: [{ Markdown: { text: 'a' }, Notice: { tone: 'Neutral', text: 'b' } }] }),
+      buildAllBlocksSurface({ blocks: [{ Progress: { label: 'Bad', current: 5, total: 4 } }] }),
+      buildAllBlocksSurface({ blocks: [{ Progress: { label: 'Zero', current: 0, total: 0 } }] }),
+      buildAllBlocksSurface({ blocks: [{ Choices: { group_id: 'g', prompt: 'p', multi: false, options: [] } }] }),
+      buildAllBlocksSurface({
+        blocks: [{
+          Choices: {
+            group_id: 'g',
+            prompt: 'p',
+            multi: false,
+            options: [
+              { id: 'dup', label: 'A', description: null },
+              { id: 'dup', label: 'B', description: null },
+            ],
+          },
+        }],
+      }),
+      buildAllBlocksSurface({ blocks: [{ Metrics: { items: [{ label: 'x', value: '1', tone: 'BadTone' }] } }] }),
+      buildAllBlocksSurface({ actions: [{ id: 'a', label: 'Go', style: 'BadStyle', requires_confirm: false }] }),
+      buildAllBlocksSurface({
+        actions: [
+          { id: 'dup', label: 'One', style: 'Primary', requires_confirm: false },
+          { id: 'dup', label: 'Two', style: 'Secondary', requires_confirm: false },
+        ],
+      }),
+      buildAllBlocksSurface({ timestamp_ms: 'nope' }),
+    ];
+    for (const bad of badDocs) {
+      expect(normalizeSurfaceDoc(bad)).toBeNull();
+    }
+    expect(normalizeSurfaceDismiss({ surface_id: '' })).toBeNull();
+    expect(normalizeSurfaceDismiss({ surface_id: 'ok-1' })).toEqual({ surface_id: 'ok-1' });
+  });
+
+  test('decodes tag-10 Surface.Update (all 10 blocks) & Dismiss and sends Surface.Interact over real WASM Noise IK', async () => {
+    const wasm = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    wasm.initSync({ module: readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url)) });
+    const host = x25519Keypair();
+    const responder = createNoiseResponder(host);
+    const routingId = '88'.repeat(32);
+    const client = createRemoteControlClient({
+      keyScope: 'test-surface-wire',
+      wasmLoader: async () => wasm,
+      apiFetch: async (url: string) => ({
+        ok: url === '/api/remote/relay-token',
+        json: async () => ({ token: 'tok-surface' }),
+      }),
+    });
+    const socket = new FakeWebSocket('ws://localhost:9393/ws');
+    let created!: () => void;
+    const ready = new Promise<void>(resolve => { created = resolve; });
+    const connecting = client.connectLive({
+      deviceId: '99'.repeat(16),
+      relayUrl: socket.url,
+      routingId,
+      hostX25519PubHex: bytesToHex(host.pubRaw),
+      hostEd25519PubHex: 'aa'.repeat(32),
+      webSocketFactory: () => { created(); return socket as unknown as WebSocket; },
+    });
+    await ready;
+    socket.emit('open', {});
+    let seq = 0n;
+    const deliver = (ciphertext: Uint8Array) => {
+      socket.emit('message', {
+        data: encodeRelayMsg({
+          type: 'Packet',
+          header: { routing_id: hexToBytes(routingId), session_epoch: 1n, seq: ++seq, flags: 0 },
+          ciphertext,
+        }),
+      });
+    };
+    const msg1Frame = decodeRelayMsg(socket.sent[1]);
+    if (msg1Frame.type !== 'Packet') throw new Error('expected packet');
+    deliver(responder.respond(msg1Frame.ciphertext).msg2);
+
+    const sendEnv = (body: object) => {
+      const hex = wasm.encode_envelope_hex(JSON.stringify({
+        session_id: 'claude-surface-1',
+        session_epoch: '1',
+        seq: String(seq),
+        timestamp_ms: '1700000000500',
+        body,
+      }), 'RichMobile');
+      const expectedTag = 'Surface' in body ? 10 : 1;
+      expect(hexToBytes(hex)[2]).toBe(expectedTag);
+      deliver(responder.encrypt(hexToBytes(hex)));
+    };
+
+    sendEnv({ Event: { Status: { tier: 'NativeRpc', status: 'Running' } } });
+    expect((await connecting).ok).toBe(true);
+
+    // Send Surface.Update with all 10 blocks
+    sendEnv({ Surface: { Update: buildAllBlocksSurface() } });
+    let liveSession = client.getState().sessions.find(s => s.id === 'claude-surface-1')!;
+    expect(liveSession.surfaces.length).toBe(1);
+    expect(liveSession.surfaces[0].blocks.length).toBe(10);
+    expect(liveSession.surfaces[0].rev).toBe('2');
+
+    // Older rev is ignored over wire
+    sendEnv({ Surface: { Update: buildAllBlocksSurface({ rev: '1', title: 'Stale' }) } });
+    liveSession = client.getState().sessions.find(s => s.id === 'claude-surface-1')!;
+    expect(liveSession.surfaces[0].title).toBe('Deploy review');
+
+    // Outbound Surface.Interact encodes as tag 10 and round-trips through host Noise responder + WASM
+    const beforeSentCount = socket.sent.length;
+    const interactRes = client.sendSurfaceInteraction('claude-surface-1', {
+      surfaceId: 'surf-deploy-1',
+      rev: '2',
+      actionId: 'ship',
+      selectedIds: ['canary', 'chk-tests'],
+      note: 'Proceed with canary',
+    });
+    expect(interactRes).toEqual({ ok: true, exampleOnly: false, pendingHostConfirmation: true });
+    expect(socket.sent.length).toBe(beforeSentCount + 1);
+    const outFrame = decodeRelayMsg(socket.sent[socket.sent.length - 1]);
+    if (outFrame.type !== 'Packet') throw new Error('expected outbound packet');
+    const outPlain = responder.decrypt(outFrame.ciphertext);
+    expect(outPlain[2]).toBe(10);
+    const decodedOut = JSON.parse(wasm.decode_envelope_json(bytesToHex(outPlain), 'RichMobile'));
+    expect(decodedOut.body.Surface.Interact.command_id.length).toBe(16);
+    expect(decodedOut.body.Surface.Interact.surface_id).toBe('surf-deploy-1');
+    expect(String(decodedOut.body.Surface.Interact.rev)).toBe('2');
+    expect(decodedOut.body.Surface.Interact.action_id).toBe('ship');
+    expect(decodedOut.body.Surface.Interact.selected_ids).toEqual(['canary', 'chk-tests']);
+    expect(decodedOut.body.Surface.Interact.note).toBe('Proceed with canary');
+
+    // Dismiss removes the surface cleanly
+    client.setViewMode('surface');
+    expect(client.getState().viewMode).toBe('surface');
+    sendEnv({ Surface: { Dismiss: { surface_id: 'surf-deploy-1' } } });
+    liveSession = client.getState().sessions.find(s => s.id === 'claude-surface-1')!;
+    expect(liveSession.surfaces).toEqual([]);
+    expect(client.getState().viewMode).toBe('cards');
+    client.dispose();
+  });
+
+  test('escapes XSS payloads in title, markdown, choices, and code with zero inline styles and uses design-system tokens', () => {
+    const xss = '<script>alert(1)</script><img src=x onerror=alert(2)>';
+    const doc = buildAllBlocksSurface({
+      title: `Title ${xss}`,
+      subtitle: `Sub ${xss}`,
+      blocks: [
+        { Markdown: { text: `Paragraph ${xss}\n- **Bold** \`code\` ${xss}` } },
+        { Choices: { group_id: 'g1', prompt: `Prompt ${xss}`, multi: true, options: [{ id: 'o1', label: `Opt ${xss}`, description: `Desc ${xss}` }] } },
+        { Code: { language: 'html', text: xss } },
+        { Notice: { tone: 'Danger', text: `Notice ${xss}` } },
+        { Progress: { label: 'Upload', current: 1, total: 2 } },
+      ],
+    });
+    const el = surfaceCard(doc, {
+      selectedByGroup: { g1: ['o1'] },
+      note: '',
+      feedback: 'Example preview',
+      onSelect: () => {},
+      onNoteChange: () => {},
+      onAction: () => {},
+      onDismiss: () => {},
+    }) as unknown as MockElement;
+    const nodes = walk(el);
+
+    expect(nodes.some(n => n.tag === 'script')).toBe(false);
+    expect(nodes.some(n => n.tag === 'img')).toBe(false);
+    for (const node of nodes) {
+      expect(node.getAttribute('style')).toBeNull();
+    }
+    expect(el.textContent).toContain(xss);
+    expect(nodes.some(n => n.tag === 'progress')).toBe(true);
+    expect(nodes.some(n => n.tag === 'strong' && n.textContent === 'Bold')).toBe(true);
+    expect(nodes.some(n => n.tag === 'code' && n.textContent === 'code')).toBe(true);
+
+    // Check design-system CSS & gallery HTML reuse tokens and have zero inline styles
+    const dsCss = readFileSync(new URL('./design-system.css', import.meta.url), 'utf8');
+    expect(dsCss).toContain('.ds-surface-card');
+    expect(dsCss).toContain('.ds-surface-metrics');
+    expect(dsCss).toContain('.ds-surface-progress-bar');
+    expect(dsCss).toContain('var(--ds-accent)');
+    expect(dsCss).toContain('var(--ds-surface)');
+
+    const dsHtml = readFileSync(new URL('./design-system.html', import.meta.url), 'utf8');
+    expect(dsHtml).toContain('id="visual-surfaces"');
+    expect(dsHtml).not.toMatch(/id="visual-surfaces"[\s\S]*?style="/);
+  });
+
+  test('gates sendSurfaceInteraction by STEER capability and supports Surface <-> Terminal toggle and confirm prompt', async () => {
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    await client.loadDemoSessions();
+    const sessions = client.getState().sessions;
+    const native = sessions.find(s => s.tier === 'NativeRpc')!;
+    const pty = sessions.find(s => s.tier === 'LivePty')!;
+    const obs = sessions.find(s => s.tier === 'ObservedHook')!;
+
+    expect(client.applySurfaceUpdate(native.id, buildAllBlocksSurface()).ok).toBe(true);
+    expect(client.applySurfaceUpdate(pty.id, buildAllBlocksSurface()).ok).toBe(true);
+    expect(client.applySurfaceUpdate(obs.id, buildAllBlocksSurface()).ok).toBe(true);
+
+    // ObservedHook and LivePty do not have STEER capability
+    expect(client.sendSurfaceInteraction(obs.id, { surfaceId: 'surf-deploy-1', rev: '2', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'tier_read_only' });
+    expect(client.sendSurfaceInteraction(pty.id, { surfaceId: 'surf-deploy-1', rev: '2', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'tier_read_only' });
+
+    // Stale rev rejected
+    expect(client.sendSurfaceInteraction(native.id, { surfaceId: 'surf-deploy-1', rev: '1', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'stale_surface_rev' });
+
+    // View mounts Surface toggle when session has surfaces, and auto-shows surface above transcript in card view
+    const origConfirm = (globalThis as any).confirm;
+    let confirmCalls = 0;
+    let confirmResult = false;
+    (globalThis as any).confirm = () => { confirmCalls += 1; return confirmResult; };
+    try {
+      client.applyTranscriptBatch(native.id, {
+        cursor: '1',
+        entries: [{ id: 'tx-1', role: 'Assistant', title: null, body: 'Summary ready below.', is_error: false, timestamp_ms: 1000 }],
+      });
+      const view = remoteControlView({ client: { ...client, init: async () => {} } });
+      const root = view.element as unknown as MockElement;
+      const findAttr = (name: string, value: string) => walk(root).find(el => el.getAttribute(name) === value);
+
+      expect(findAttr('data-view-mode', 'surface')).toBeDefined();
+      expect(findAttr('data-view-mode', 'terminal')).toBeDefined();
+
+      // In default cards mode, surface appears above transcript
+      const cardNodes = walk(root);
+      const surfaceIdx = cardNodes.findIndex(n => (n.attrs.class || '').includes('ds-surface-card'));
+      const txIdx = cardNodes.findIndex(n => (n.attrs.class || '').includes('ds-rc-transcript'));
+      expect(surfaceIdx).toBeGreaterThan(-1);
+      expect(txIdx).toBeGreaterThan(surfaceIdx);
+
+      // Switch to dedicated Surface mode
+      findAttr('data-view-mode', 'surface')!.dispatch('click');
+      expect(client.getState().viewMode).toBe('surface');
+      expect(findAttr('data-view-mode', 'surface')!.getAttribute('aria-pressed')).toBe('true');
+
+      // Select a choice option locally
+      const canaryLabel = walk(root).find(n => n.getAttribute('data-option-id') === 'canary')!;
+      const canaryInput = walk(canaryLabel).find(n => n.tag === 'input')!;
+      canaryInput.checked = true;
+      canaryInput.dispatch('change');
+
+      // Clicking confirm-required action when confirm returns false aborts
+      findAttr('data-surface-action', 'ship')!.dispatch('click');
+      expect(confirmCalls).toBe(1);
+      expect(client.getState().sessions.find(s => s.id === native.id)!.surfaces[0].lastInteraction).toBeUndefined();
+
+      // Confirm returns true -> records preview feedback with selectedIds (canary + pre-checked chk-tests)
+      confirmResult = true;
+      findAttr('data-surface-action', 'ship')!.dispatch('click');
+      expect(confirmCalls).toBe(2);
+      const last = client.getState().sessions.find(s => s.id === native.id)!.surfaces[0].lastInteraction;
+      expect(last.exampleOnly).toBe(true);
+      expect(last.actionId).toBe('ship');
+      expect(last.selectedIds).toEqual(['canary', 'chk-tests']);
+      expect(root.textContent).toContain('Example preview: "Ship rollout" recorded (2 selected).');
+
+      // Dismiss hides surface and falls back from 'surface' to 'cards'
+      findAttr('data-action', 'dismiss-surface')!.dispatch('click');
+      expect(client.getState().sessions.find(s => s.id === native.id)!.surfaces).toEqual([]);
+      expect(client.getState().viewMode).toBe('cards');
+      expect(findAttr('data-view-mode', 'surface')).toBeUndefined();
+
+      // Direct renderSurfacesStream marks ObservedHook controls disabled
+      const obsStream = renderSurfacesStream(client.getState().sessions.find(s => s.id === obs.id)!) as unknown as MockElement;
+      const obsAction = walk(obsStream).find(n => n.getAttribute('data-surface-action') === 'ship')!;
+      expect(obsAction.disabled).toBe(true);
+
+      view.dispose();
+    } finally {
+      (globalThis as any).confirm = origConfirm;
+      client.dispose();
+    }
   });
 });

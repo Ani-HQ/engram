@@ -51,6 +51,35 @@ export const TRANSCRIPT_ROLES = Object.freeze([
   'System',
 ]);
 const TRANSCRIPT_ROLE_SET = new Set(TRANSCRIPT_ROLES);
+
+export const MAX_SURFACES = 16;
+export const MAX_SURFACE_ID_BYTES = 64;
+export const MAX_SURFACE_TITLE_BYTES = 160;
+export const MAX_SURFACE_SUBTITLE_BYTES = 240;
+export const MAX_SURFACE_BLOCKS = 24;
+export const MAX_SURFACE_ACTIONS = 6;
+export const MAX_SURFACE_ACTION_LABEL_BYTES = 48;
+export const MAX_SURFACE_MARKDOWN_BYTES = 2048;
+export const MAX_SURFACE_DIFF_BYTES = 4096;
+export const MAX_SURFACE_CODE_BYTES = 4096;
+export const MAX_SURFACE_METRICS = 6;
+export const MAX_SURFACE_KV_ROWS = 12;
+export const MAX_SURFACE_CHOICES = 8;
+export const MAX_SURFACE_CHECKLIST = 12;
+export const MAX_SURFACE_TIMELINE = 12;
+export const MAX_SURFACE_SELECTED_IDS = 16;
+export const MAX_SURFACE_NOTE_BYTES = 1024;
+export const MAX_SURFACE_LABEL_BYTES = 160;
+export const MAX_SURFACE_TEXT_BYTES = 512;
+export const SURFACE_KINDS = Object.freeze(['Summary', 'DiffReview', 'Decision', 'Progress', 'Comparison', 'Custom']);
+export const SURFACE_TONES = Object.freeze(['Neutral', 'Accent', 'Warning', 'Danger', 'Success']);
+export const SURFACE_ACTION_STYLES = Object.freeze(['Primary', 'Secondary', 'Destructive']);
+export const SURFACE_TIMELINE_STATUSES = Object.freeze(['Pending', 'Active', 'Done', 'Failed']);
+const SURFACE_KIND_SET = new Set(SURFACE_KINDS);
+const SURFACE_TONE_SET = new Set(SURFACE_TONES);
+const SURFACE_ACTION_STYLE_SET = new Set(SURFACE_ACTION_STYLES);
+const SURFACE_TIMELINE_STATUS_SET = new Set(SURFACE_TIMELINE_STATUSES);
+const MAX_U32 = 0xffff_ffff;
 const MAX_I64 = 9223372036854775807n;
 const MIN_I64 = -9223372036854775808n;
 const UTF8_ENCODER = new TextEncoder();
@@ -103,6 +132,265 @@ function hasDisallowedTitleControlChar(text) {
     if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;
   }
   return false;
+}
+
+function hasDisallowedMultilineControlChar(text) {
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.charCodeAt(i);
+    if ((cp < 0x20 && cp !== 0x0a && cp !== 0x0d && cp !== 0x09) || (cp >= 0x7f && cp <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidSurfaceId(id) {
+  return typeof id === 'string'
+    && id.length >= 1
+    && id.length <= MAX_SURFACE_ID_BYTES
+    && /^[\x21-\x7e]+$/.test(id);
+}
+
+function isValidSurfaceSingleLine(value, maxBytes) {
+  return typeof value === 'string'
+    && UTF8_ENCODER.encode(value).byteLength <= maxBytes
+    && !hasDisallowedTitleControlChar(value);
+}
+
+function isValidSurfaceMultiLine(value, maxBytes) {
+  return typeof value === 'string'
+    && UTF8_ENCODER.encode(value).byteLength <= maxBytes
+    && !hasDisallowedMultilineControlChar(value);
+}
+
+function isU32(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_U32;
+}
+
+function normalizeSurfaceBlock(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 1) return null;
+  const tag = keys[0];
+  const payload = raw[tag];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+
+  switch (tag) {
+    case 'Markdown':
+      if (!isValidSurfaceMultiLine(payload.text, MAX_SURFACE_MARKDOWN_BYTES)) return null;
+      return { Markdown: { text: payload.text } };
+    case 'Metrics': {
+      if (!Array.isArray(payload.items) || payload.items.length < 1 || payload.items.length > MAX_SURFACE_METRICS) {
+        return null;
+      }
+      const items = [];
+      for (const item of payload.items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        if (!item.label || !isValidSurfaceSingleLine(item.label, MAX_SURFACE_LABEL_BYTES)) return null;
+        if (!isValidSurfaceSingleLine(item.value, MAX_SURFACE_LABEL_BYTES)) return null;
+        if (!SURFACE_TONE_SET.has(item.tone)) return null;
+        items.push({ label: item.label, value: item.value, tone: item.tone });
+      }
+      return { Metrics: { items } };
+    }
+    case 'KeyValue': {
+      if (!Array.isArray(payload.rows) || payload.rows.length < 1 || payload.rows.length > MAX_SURFACE_KV_ROWS) {
+        return null;
+      }
+      const rows = [];
+      for (const row of payload.rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+        if (!row.key || !isValidSurfaceSingleLine(row.key, MAX_SURFACE_LABEL_BYTES)) return null;
+        if (!isValidSurfaceSingleLine(row.value, MAX_SURFACE_TEXT_BYTES)) return null;
+        rows.push({ key: row.key, value: row.value });
+      }
+      return { KeyValue: { rows } };
+    }
+    case 'Diff': {
+      if (!payload.path || !isValidSurfaceSingleLine(payload.path, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+      if (!isU32(payload.additions) || !isU32(payload.deletions)) return null;
+      if (!isValidSurfaceMultiLine(payload.hunk, MAX_SURFACE_DIFF_BYTES)) return null;
+      return {
+        Diff: {
+          path: payload.path,
+          additions: payload.additions,
+          deletions: payload.deletions,
+          hunk: payload.hunk,
+        },
+      };
+    }
+    case 'Choices': {
+      if (!isValidSurfaceId(payload.group_id)) return null;
+      if (!isValidSurfaceSingleLine(payload.prompt, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+      if (typeof payload.multi !== 'boolean') return null;
+      if (!Array.isArray(payload.options) || payload.options.length < 1 || payload.options.length > MAX_SURFACE_CHOICES) {
+        return null;
+      }
+      const seen = new Set();
+      const options = [];
+      for (const opt of payload.options) {
+        if (!opt || typeof opt !== 'object' || Array.isArray(opt)) return null;
+        if (!isValidSurfaceId(opt.id) || seen.has(opt.id)) return null;
+        if (!opt.label || !isValidSurfaceSingleLine(opt.label, MAX_SURFACE_LABEL_BYTES)) return null;
+        let description = null;
+        if (opt.description !== null && opt.description !== undefined) {
+          if (!isValidSurfaceSingleLine(opt.description, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+          description = opt.description;
+        }
+        seen.add(opt.id);
+        options.push({ id: opt.id, label: opt.label, description });
+      }
+      return {
+        Choices: {
+          group_id: payload.group_id,
+          prompt: payload.prompt,
+          multi: payload.multi,
+          options,
+        },
+      };
+    }
+    case 'Checklist': {
+      if (!isValidSurfaceId(payload.group_id)) return null;
+      if (!Array.isArray(payload.items) || payload.items.length < 1 || payload.items.length > MAX_SURFACE_CHECKLIST) {
+        return null;
+      }
+      const seen = new Set();
+      const items = [];
+      for (const item of payload.items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        if (!isValidSurfaceId(item.id) || seen.has(item.id)) return null;
+        if (!item.label || !isValidSurfaceSingleLine(item.label, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+        if (typeof item.checked !== 'boolean') return null;
+        seen.add(item.id);
+        items.push({ id: item.id, label: item.label, checked: item.checked });
+      }
+      return { Checklist: { group_id: payload.group_id, items } };
+    }
+    case 'Timeline': {
+      if (!Array.isArray(payload.steps) || payload.steps.length < 1 || payload.steps.length > MAX_SURFACE_TIMELINE) {
+        return null;
+      }
+      const steps = [];
+      for (const step of payload.steps) {
+        if (!step || typeof step !== 'object' || Array.isArray(step)) return null;
+        if (!step.label || !isValidSurfaceSingleLine(step.label, MAX_SURFACE_LABEL_BYTES)) return null;
+        let detail = null;
+        if (step.detail !== null && step.detail !== undefined) {
+          if (!isValidSurfaceSingleLine(step.detail, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+          detail = step.detail;
+        }
+        if (!SURFACE_TIMELINE_STATUS_SET.has(step.status)) return null;
+        steps.push({ label: step.label, detail, status: step.status });
+      }
+      return { Timeline: { steps } };
+    }
+    case 'Code': {
+      let language = null;
+      if (payload.language !== null && payload.language !== undefined) {
+        if (!isValidSurfaceSingleLine(payload.language, 32)) return null;
+        language = payload.language;
+      }
+      if (!isValidSurfaceMultiLine(payload.text, MAX_SURFACE_CODE_BYTES)) return null;
+      return { Code: { language, text: payload.text } };
+    }
+    case 'Notice': {
+      if (!SURFACE_TONE_SET.has(payload.tone)) return null;
+      if (!payload.text || !isValidSurfaceSingleLine(payload.text, MAX_SURFACE_TEXT_BYTES)) return null;
+      return { Notice: { tone: payload.tone, text: payload.text } };
+    }
+    case 'Progress': {
+      if (!payload.label || !isValidSurfaceSingleLine(payload.label, MAX_SURFACE_LABEL_BYTES)) return null;
+      if (!isU32(payload.current) || !isU32(payload.total) || payload.total === 0 || payload.current > payload.total) {
+        return null;
+      }
+      return { Progress: { label: payload.label, current: payload.current, total: payload.total } };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Validates and normalizes a wire `Surface.Update` document. Returns null if malformed. */
+export function normalizeSurfaceDoc(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!isValidSurfaceId(raw.surface_id)) return null;
+  const rev = parseUnsignedDecimalString(raw.rev);
+  if (rev === null) return null;
+  if (!raw.title || !isValidSurfaceSingleLine(raw.title, MAX_SURFACE_TITLE_BYTES)) return null;
+  let subtitle = null;
+  if (raw.subtitle !== null && raw.subtitle !== undefined) {
+    if (!isValidSurfaceSingleLine(raw.subtitle, MAX_SURFACE_SUBTITLE_BYTES)) return null;
+    subtitle = raw.subtitle;
+  }
+  if (!SURFACE_KIND_SET.has(raw.kind)) return null;
+  if (!Array.isArray(raw.blocks) || raw.blocks.length > MAX_SURFACE_BLOCKS) return null;
+  const blocks = [];
+  for (const rawBlock of raw.blocks) {
+    const block = normalizeSurfaceBlock(rawBlock);
+    if (!block) return null;
+    blocks.push(block);
+  }
+  if (!Array.isArray(raw.actions) || raw.actions.length > MAX_SURFACE_ACTIONS) return null;
+  const seenActions = new Set();
+  const actions = [];
+  for (const act of raw.actions) {
+    if (!act || typeof act !== 'object' || Array.isArray(act)) return null;
+    if (!isValidSurfaceId(act.id) || seenActions.has(act.id)) return null;
+    if (!act.label || !isValidSurfaceSingleLine(act.label, MAX_SURFACE_ACTION_LABEL_BYTES)) return null;
+    if (!SURFACE_ACTION_STYLE_SET.has(act.style)) return null;
+    if (typeof act.requires_confirm !== 'boolean') return null;
+    seenActions.add(act.id);
+    actions.push({
+      id: act.id,
+      label: act.label,
+      style: act.style,
+      requires_confirm: act.requires_confirm,
+    });
+  }
+  const timestampMs = parseSignedDecimalString(raw.timestamp_ms);
+  if (timestampMs === null) return null;
+
+  return {
+    surface_id: raw.surface_id,
+    rev,
+    title: raw.title,
+    subtitle,
+    kind: raw.kind,
+    blocks,
+    actions,
+    timestamp_ms: timestampMs,
+    ...(raw.example === true ? { example: true } : {}),
+  };
+}
+
+/** Validates a wire `Surface.Dismiss` payload. */
+export function normalizeSurfaceDismiss(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!isValidSurfaceId(raw.surface_id)) return null;
+  return { surface_id: raw.surface_id };
+}
+
+/**
+ * Merges a validated SurfaceDoc into an existing surface list with strictly
+ * monotonic `rev` per `surface_id`, capped at `maxSurfaces` (dropping oldest).
+ */
+export function mergeSurfaceUpdate(existing, doc, maxSurfaces = MAX_SURFACES) {
+  const list = Array.isArray(existing) ? existing : [];
+  const safeMax = Math.max(1, Number.isFinite(Number(maxSurfaces)) ? Math.floor(Number(maxSurfaces)) : MAX_SURFACES);
+  const idx = list.findIndex(item => item && item.surface_id === doc.surface_id);
+  if (idx >= 0) {
+    const prevRev = BigInt(parseUnsignedDecimalString(list[idx].rev) || '0');
+    const nextRev = BigInt(doc.rev);
+    if (nextRev <= prevRev) {
+      return { list, applied: false, reason: 'stale_rev' };
+    }
+    const next = list.slice();
+    next[idx] = doc;
+    return { list: next, applied: true, reason: 'updated' };
+  }
+  const appended = [...list, doc];
+  const trimmed = appended.length > safeMax ? appended.slice(appended.length - safeMax) : appended;
+  return { list: trimmed, applied: true, reason: 'inserted' };
 }
 
 export function normalizeTranscriptEntry(raw) {
@@ -896,6 +1184,7 @@ export function buildDemoSessions(nowMs = Date.now()) {
       updatedAt: iso(-12_000),
       transcript: [],
       transcriptCursor: '0',
+      surfaces: [],
       items: [
         {
           id: 'item-c1',
@@ -981,6 +1270,7 @@ export function buildDemoSessions(nowMs = Date.now()) {
       updatedAt: iso(-6_000),
       transcript: [],
       transcriptCursor: '0',
+      surfaces: [],
       items: [
         {
           id: 'item-x1',
@@ -1044,6 +1334,7 @@ export function buildDemoSessions(nowMs = Date.now()) {
       updatedAt: iso(-95_000),
       transcript: [],
       transcriptCursor: '0',
+      surfaces: [],
       items: [
         {
           id: 'item-g1',
@@ -1120,6 +1411,12 @@ function normalizeRemoteSession(raw, idx = 0) {
     updatedAt: raw?.updatedAt || raw?.updated_at || null,
     transcript: mergeTranscriptEntries([], Array.isArray(raw?.transcript) ? raw.transcript : []),
     transcriptCursor: parseUnsignedDecimalString(raw?.transcriptCursor ?? raw?.transcript_cursor) || '0',
+    surfaces: Array.isArray(raw?.surfaces)
+      ? raw.surfaces.reduce((acc, item) => {
+          const doc = normalizeSurfaceDoc(item);
+          return doc ? mergeSurfaceUpdate(acc, doc, MAX_SURFACES).list : acc;
+        }, [])
+      : [],
     items: Array.isArray(raw?.items) ? raw.items : [],
     gates: Array.isArray(raw?.gates) ? raw.gates.map(gate => ({
       ...gate,
@@ -1671,14 +1968,15 @@ export function createRemoteControlClient({
     const transcriptBatch = body.Transcript && typeof body.Transcript === 'object' && body.Transcript.Batch
       ? body.Transcript.Batch
       : null;
-    if (!event && !transcriptBatch) return;
+    const surfaceExt = body.Surface && typeof body.Surface === 'object' ? body.Surface : null;
+    if (!event && !transcriptBatch && !surfaceExt) return;
 
     function updateSession(update, { terminalPatch = false, needsSnapshot = false } = {}) {
       const current = state.sessions.find(s => s.id === sessionId);
       const session = current || normalizeRemoteSession({
         id: sessionId,
         label: sessionId,
-        tier: event?.DecisionGate ? 'NativeRpc' : 'ObservedHook',
+        tier: event?.DecisionGate || surfaceExt?.Update?.actions?.length ? 'NativeRpc' : 'ObservedHook',
         terminal: createEmptyTerminalState(),
       });
       const next = update(session);
@@ -1696,6 +1994,38 @@ export function createRemoteControlClient({
         changes.pendingSnapshotSessions = [...pending];
       }
       commit(changes, terminalPatch && current ? sessionId : null);
+    }
+
+    if (surfaceExt) {
+      if (surfaceExt.Update !== undefined) {
+        const doc = normalizeSurfaceDoc(surfaceExt.Update);
+        if (!doc) return;
+        updateSession(s => {
+          const merged = mergeSurfaceUpdate(s.surfaces, doc, MAX_SURFACES);
+          if (!merged.applied) return s;
+          return {
+            ...s,
+            surfaces: merged.list,
+            updatedAt: timestamp,
+          };
+        });
+      } else if (surfaceExt.Dismiss !== undefined) {
+        const dismiss = normalizeSurfaceDismiss(surfaceExt.Dismiss);
+        if (!dismiss) return;
+        updateSession(s => {
+          const prevList = Array.isArray(s.surfaces) ? s.surfaces : [];
+          const nextList = prevList.filter(item => item.surface_id !== dismiss.surface_id);
+          if (nextList.length === prevList.length) return s;
+          const nextViewMode = s.viewMode === 'surface' && nextList.length === 0 ? 'cards' : s.viewMode;
+          return {
+            ...s,
+            surfaces: nextList,
+            ...(nextViewMode ? { viewMode: nextViewMode } : {}),
+            updatedAt: timestamp,
+          };
+        });
+      }
+      return;
     }
 
     if (transcriptBatch) {
@@ -2254,7 +2584,7 @@ export function createRemoteControlClient({
   }
 
   function setViewMode(mode) {
-    if (mode !== 'cards' && mode !== 'terminal') return;
+    if (mode !== 'cards' && mode !== 'surface' && mode !== 'terminal') return;
     commit({
       viewMode: mode,
       sessions: state.sessions.map(s => s.id === state.activeSessionId ? { ...s, viewMode: mode } : s),
@@ -2637,6 +2967,146 @@ export function createRemoteControlClient({
       : { ok: false, reason: 'session_not_found' };
   }
 
+  function applySurfaceUpdate(sessionId, rawDoc) {
+    const doc = normalizeSurfaceDoc(rawDoc);
+    if (!doc) return { ok: false, reason: 'invalid_surface' };
+    let outcome = { ok: false, reason: 'session_not_found' };
+    commit(prev => {
+      const exists = prev.sessions.some(s => s.id === sessionId);
+      if (!exists) return prev;
+      return {
+        ...prev,
+        sessions: prev.sessions.map(session => {
+          if (session.id !== sessionId) return session;
+          const merged = mergeSurfaceUpdate(session.surfaces, doc, MAX_SURFACES);
+          outcome = merged.applied
+            ? { ok: true, applied: true, rev: doc.rev, reason: merged.reason }
+            : { ok: true, applied: false, rev: doc.rev, reason: merged.reason };
+          return merged.applied ? { ...session, surfaces: merged.list } : session;
+        }),
+      };
+    });
+    return outcome;
+  }
+
+  function applySurfaceDismiss(sessionId, rawDismiss) {
+    const dismiss = normalizeSurfaceDismiss(rawDismiss);
+    if (!dismiss) return { ok: false, reason: 'invalid_surface_dismiss' };
+    let outcome = { ok: false, reason: 'session_not_found' };
+    commit(prev => {
+      const exists = prev.sessions.some(s => s.id === sessionId);
+      if (!exists) return prev;
+      let fellBack = false;
+      const sessions = prev.sessions.map(session => {
+        if (session.id !== sessionId) return session;
+        const prevList = Array.isArray(session.surfaces) ? session.surfaces : [];
+        const nextList = prevList.filter(item => item.surface_id !== dismiss.surface_id);
+        const dismissed = nextList.length !== prevList.length;
+        outcome = { ok: true, dismissed, surface_id: dismiss.surface_id };
+        if (!dismissed) return session;
+        const nextViewMode = session.viewMode === 'surface' && nextList.length === 0 ? 'cards' : session.viewMode;
+        if (prev.activeSessionId === sessionId && prev.viewMode === 'surface' && nextList.length === 0) {
+          fellBack = true;
+        }
+        return {
+          ...session,
+          surfaces: nextList,
+          ...(nextViewMode ? { viewMode: nextViewMode } : {}),
+        };
+      });
+      return fellBack ? { ...prev, sessions, viewMode: 'cards' } : { ...prev, sessions };
+    });
+    return outcome;
+  }
+
+  function sendSurfaceInteraction(sessionId, { surfaceId, rev, actionId, selectedIds = [], note = null } = {}) {
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session) return { ok: false, reason: 'session_not_found' };
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!tierMeta(session.tier).canSteer || session.readOnly || session.status === 'Exited') {
+      return { ok: false, reason: 'tier_read_only' };
+    }
+    if (!isValidSurfaceId(surfaceId)) return { ok: false, reason: 'invalid_surface_id' };
+    if (!isValidSurfaceId(actionId)) return { ok: false, reason: 'invalid_action_id' };
+    const normRev = parseUnsignedDecimalString(rev);
+    if (normRev === null) return { ok: false, reason: 'invalid_rev' };
+    const list = Array.isArray(session.surfaces) ? session.surfaces : [];
+    const surface = list.find(item => item.surface_id === surfaceId);
+    if (!surface) return { ok: false, reason: 'surface_not_found' };
+    if (BigInt(parseUnsignedDecimalString(surface.rev) || '0') !== BigInt(normRev)) {
+      return { ok: false, reason: 'stale_surface_rev' };
+    }
+    const cleanSelectedIds = [];
+    const seen = new Set();
+    if (!Array.isArray(selectedIds)) return { ok: false, reason: 'invalid_selected_ids' };
+    for (const id of selectedIds) {
+      if (!isValidSurfaceId(id)) return { ok: false, reason: 'invalid_selected_ids' };
+      if (!seen.has(id)) {
+        seen.add(id);
+        cleanSelectedIds.push(id);
+      }
+    }
+    if (cleanSelectedIds.length > MAX_SURFACE_SELECTED_IDS) {
+      return { ok: false, reason: 'too_many_selected_ids' };
+    }
+    let cleanNote = null;
+    if (note !== null && note !== undefined) {
+      if (typeof note !== 'string') return { ok: false, reason: 'invalid_note' };
+      const trimmed = note.trim();
+      if (trimmed) {
+        if (!isValidSurfaceMultiLine(trimmed, MAX_SURFACE_NOTE_BYTES)) {
+          return { ok: false, reason: 'invalid_note' };
+        }
+        cleanNote = trimmed;
+      }
+    }
+
+    if (!session.example && liveConn?.hostConfirmed) {
+      const sent = sendEncryptedEnvelope(liveConn, sessionId, {
+        Surface: {
+          Interact: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            surface_id: surfaceId,
+            rev: normRev,
+            action_id: actionId,
+            selected_ids: cleanSelectedIds,
+            note: cleanNote,
+          },
+        },
+      });
+      if (!sent.ok) return sent;
+      return { ok: true, exampleOnly: false, pendingHostConfirmation: true };
+    }
+    if (!session.example && !state.demoMode) {
+      return { ok: false, reason: 'no_live_transport' };
+    }
+
+    const actionLabel = surface.actions?.find(a => a.id === actionId)?.label || actionId;
+    const feedback = cleanSelectedIds.length > 0
+      ? `Example preview: "${actionLabel}" recorded (${cleanSelectedIds.length} selected).`
+      : `Example preview: "${actionLabel}" recorded.`;
+    commit(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(item => item.id === sessionId ? {
+        ...item,
+        updatedAt: new Date(now()).toISOString(),
+        surfaces: (item.surfaces || []).map(sf => sf.surface_id === surfaceId ? {
+          ...sf,
+          lastInteraction: {
+            actionId,
+            selectedIds: cleanSelectedIds,
+            note: cleanNote,
+            rev: normRev,
+            timestampMs: now(),
+            exampleOnly: true,
+            feedback,
+          },
+        } : sf),
+      } : item),
+    }));
+    return { ok: true, exampleOnly: true, feedback };
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -2658,10 +3128,13 @@ export function createRemoteControlClient({
     setAutonomy,
     applyPatch,
     applyTranscriptBatch,
+    applySurfaceUpdate,
+    applySurfaceDismiss,
     decideGate,
     clearTaint,
     sendPtyInput,
     sendSteer,
+    sendSurfaceInteraction,
     startSession,
     handoffSession,
     dispose() {
