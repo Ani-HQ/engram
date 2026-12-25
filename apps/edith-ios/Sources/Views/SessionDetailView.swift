@@ -2,16 +2,43 @@ import SwiftUI
 import UIKit
 
 struct SessionDetailView: View {
+    enum TerminalPane: Hashable {
+        case surface
+        case terminal
+    }
+
     let id: String
     let epoch: UInt64
+    var initialTerminalPane: TerminalPane? = nil
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var confirmInterrupt = false
     @State private var showingReviews = false
+    @State private var terminalPane: TerminalPane?
+    @State private var hasAutoSelectedSurface = false
 
     private var session: LiveSession? {
         relay.sessions.first { $0.id == id && $0.epoch == epoch }
+    }
+
+    private func activeTerminalPane(for session: LiveSession) -> TerminalPane {
+        guard !session.surfaces.isEmpty else { return .terminal }
+        return terminalPane ?? initialTerminalPane ?? .surface
+    }
+
+    private func canInteract(with surface: SurfaceDoc, in session: LiveSession) -> Bool {
+        guard !session.readOnly,
+              session.status != "Exited",
+              relay.state == .connected,
+              relay.caps.contains(.steer),
+              let firstAction = surface.actions.first else {
+            return !session.readOnly && session.status != "Exited" && relay.state == .connected && relay.caps.contains(.steer)
+        }
+        return relay.permits(
+            .surfaceInteract(surfaceID: surface.surfaceID, rev: surface.rev, actionID: firstAction.id, selectedIDs: [], note: nil),
+            in: session
+        )
     }
 
     private func visibleOutput(for session: LiveSession) -> [LiveSession.Entry] {
@@ -79,28 +106,32 @@ struct SessionDetailView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let session, session.tier == "LivePty" || session.tier == "NativeRpc" {
-                    VStack(spacing: 0) {
-                        InsetDivider(color: Theme.line)
-                        Group {
-                            if session.tier == "LivePty" {
-                                TerminalControls(session: session)
-                            } else if session.tier == "NativeRpc" {
-                                let draftKey = model.composerDraftKey(sessionID: session.id, epoch: session.epoch)
-                                SteerBar(
-                                    title: "Send instructions",
-                                    enabled: relay.permits(.steer(""), in: session),
-                                    externalDraft: Binding(
-                                        get: { model.composerDraft(for: draftKey) },
-                                        set: { model.setComposerDraft($0, for: draftKey) }
-                                    )
-                                ) { text in
-                                    await model.send(.steer(text), to: session)
+                    let showTerminalControls = session.tier == "LivePty" && activeTerminalPane(for: session) == .terminal
+                    let showSteerBar = session.tier == "NativeRpc"
+                    if showTerminalControls || showSteerBar {
+                        VStack(spacing: 0) {
+                            InsetDivider(color: Theme.line)
+                            Group {
+                                if showTerminalControls {
+                                    TerminalControls(session: session)
+                                } else if showSteerBar {
+                                    let draftKey = model.composerDraftKey(sessionID: session.id, epoch: session.epoch)
+                                    SteerBar(
+                                        title: "Send instructions",
+                                        enabled: relay.permits(.steer(""), in: session),
+                                        externalDraft: Binding(
+                                            get: { model.composerDraft(for: draftKey) },
+                                            set: { model.setComposerDraft($0, for: draftKey) }
+                                        )
+                                    ) { text in
+                                        await model.send(.steer(text), to: session)
+                                    }
                                 }
                             }
+                            .edithContentWidth()
                         }
-                        .edithContentWidth()
+                        .background(.regularMaterial)
                     }
-                    .background(.regularMaterial)
                 }
             }
     }
@@ -123,9 +154,26 @@ struct SessionDetailView: View {
         }
         let reviewCount = activeGates.count + sessionRequests.count
         let firstHeadline = activeGates.first?.parsedSummary.body ?? sessionRequests.first?.displayHeadline ?? "Review request"
+        let hasSurfaces = !session.surfaces.isEmpty
+        let pane = activeTerminalPane(for: session)
 
         return VStack(alignment: .leading, spacing: DS.s3) {
             compactTerminalStrip(session)
+            if hasSurfaces {
+                EdithSegmented(
+                    selection: Binding(
+                        get: { activeTerminalPane(for: session) },
+                        set: { terminalPane = $0 }
+                    ),
+                    options: [
+                        EdithSegmentedOption(
+                            value: .surface,
+                            label: session.surfaces.count > 1 ? "Surface (\(session.surfaces.count))" : "Surface"
+                        ),
+                        EdithSegmentedOption(value: .terminal, label: "Terminal")
+                    ]
+                )
+            }
             if !session.taint.isEmpty {
                 Notice(text: "Untrusted input · \(session.taint)", icon: "triangle-alert", tone: .warning)
             }
@@ -180,12 +228,50 @@ struct SessionDetailView: View {
                     .tint(Theme.accent)
                 }
             }
-            LiveTerminalPanel(session: session)
+            if hasSurfaces && pane == .surface {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.s4) {
+                        ForEach(session.surfaces) { surface in
+                            surfaceCard(surface, in: session)
+                        }
+                    }
+                    .padding(.bottom, DS.s4)
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+                LiveTerminalPanel(session: session)
+            }
         }
         .padding(.horizontal, DS.s3)
         .padding(.top, DS.s2)
         .padding(.bottom, DS.s2)
         .edithContentWidth()
+        .onChange(of: hasSurfaces) { oldValue, newValue in
+            if !oldValue && newValue && !hasAutoSelectedSurface && initialTerminalPane == nil {
+                hasAutoSelectedSurface = true
+                terminalPane = .surface
+            } else if !newValue {
+                terminalPane = nil
+            }
+        }
+    }
+
+    private func surfaceCard(_ surface: SurfaceDoc, in session: LiveSession) -> some View {
+        SurfaceView(
+            doc: surface,
+            canInteract: canInteract(with: surface, in: session)
+        ) { action, selectedIDs, note in
+            await model.send(
+                .surfaceInteract(
+                    surfaceID: surface.surfaceID,
+                    rev: surface.rev,
+                    actionID: action.id,
+                    selectedIDs: selectedIDs,
+                    note: note
+                ),
+                to: session
+            )
+        }
     }
 
     private func compactTerminalStrip(_ session: LiveSession) -> some View {
@@ -284,7 +370,7 @@ struct SessionDetailView: View {
                             .frame(height: 320)
                     }
 
-                    if !showsTranscript && entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
+                    if !showsTranscript && session.surfaces.isEmpty && entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
                         session.screen.revision == nil && session.tier != "LivePty" {
                         EmptyStateCard(
                             glyph: "terminal",
@@ -292,6 +378,14 @@ struct SessionDetailView: View {
                             message: "Output, diffs and approvals appear here.",
                             centered: true
                         )
+                    }
+
+                    if !session.surfaces.isEmpty {
+                        VStack(alignment: .leading, spacing: DS.s3) {
+                            ForEach(session.surfaces) { surface in
+                                surfaceCard(surface, in: session)
+                            }
+                        }
                     }
 
                     if showsTranscript {
@@ -475,10 +569,12 @@ struct SessionDetailView: View {
 struct DiffView: View {
     let patch: String
     var title: String? = nil
+    var additionsOverride: Int? = nil
+    var deletionsOverride: Int? = nil
 
     private var lines: [String] { patch.components(separatedBy: "\n") }
-    private var addedCount: Int { lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count }
-    private var removedCount: Int { lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count }
+    private var addedCount: Int { additionsOverride ?? lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count }
+    private var removedCount: Int { deletionsOverride ?? lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
