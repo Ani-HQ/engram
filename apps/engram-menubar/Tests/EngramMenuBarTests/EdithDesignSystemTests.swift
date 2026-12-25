@@ -895,5 +895,108 @@ final class EdithDesignSystemTests: XCTestCase {
         {"id":"five_hour","label":"5h","usedPercent":35.5,"remainingPercent":64.5,"resetsAt":"2026-12-18T07:14:00Z","expired":false}
         """.utf8))
         XCTAssertEqual(win.resetSummary(now: EdithSnapshotRenderer.fixedNow), "Resets in 2h 14m")
+
+        let full = try JSONDecoder().decode(AgentQuotaWindow.self, from: Data("""
+        {"id":"weekly","label":"Weekly","usedPercent":0,"remainingPercent":100,"expired":false}
+        """.utf8))
+        XCTAssertEqual(full.resetSummary(now: EdithSnapshotRenderer.fixedNow), "Full quota")
+    }
+
+    func testAppAppearanceNSAppearanceMapping() {
+        XCTAssertNil(AppAppearance.system.nsAppearance)
+        XCTAssertEqual(AppAppearance.light.nsAppearance?.name, .aqua)
+        XCTAssertEqual(AppAppearance.dark.nsAppearance?.name, .darkAqua)
+    }
+
+    func testScopeSummaryAndSphereBadgeFormatting() {
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read_write", spheres: ["all"]), "Read & write · All")
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read", spheres: []), "Read-only · All")
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read_write", spheres: ["work", "projects"]), "Read & write · 2 spheres")
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read", spheres: ["work"]), "Read-only · 1 sphere")
+
+        XCTAssertEqual(MenuBarPopoverView.displaySphereLabel("project:vibecheck"), "vibecheck")
+        XCTAssertEqual(MenuBarPopoverView.displaySphereLabel("PROJECT:core"), "core")
+        XCTAssertEqual(MenuBarPopoverView.displaySphereLabel("work"), "work")
+    }
+
+    func testHeaderAndSessionSubtitleDeduplication() throws {
+        XCTAssertEqual(
+            MenuBarPopoverView.formatHeaderSubtitle(lastMessage: "Ani HQ · Linked", workspaceTitle: "Ani HQ"),
+            "Linked"
+        )
+        XCTAssertEqual(
+            MenuBarPopoverView.formatHeaderSubtitle(lastMessage: "Pairing code copied", workspaceTitle: "Ani HQ"),
+            "Pairing code copied"
+        )
+        XCTAssertEqual(
+            MenuBarPopoverView.formatHeaderSubtitle(lastMessage: "Ani HQ · Syncing…", workspaceTitle: "Ani HQ"),
+            "Syncing…"
+        )
+
+        let now = EdithSnapshotRenderer.fixedNow
+        let justNowMs = Int64(now.timeIntervalSince1970 * 1000) - 15_000
+        let twoMinAgoMs = Int64(now.timeIntervalSince1970 * 1000) - 125_000
+
+        let agyWorking = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data("""
+        {
+          "repoKey": "edith",
+          "cwd": "/Users/example/edith",
+          "runtime": "antigravity",
+          "label": "Antigravity",
+          "lastEvent": "PreToolUse",
+          "lastSeenMs": \(justNowMs),
+          "recentTools": ["Running"],
+          "terminal": { "hostAppName": "Antigravity" },
+          "sessionState": "working"
+        }
+        """.utf8))
+        XCTAssertEqual(ActiveSessionCard.formatMetaLine(session: agyWorking, now: now), "edith · Just now")
+
+        let codexWorking = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data("""
+        {
+          "repoKey": "edith",
+          "cwd": "/Users/example/edith",
+          "runtime": "codex",
+          "label": "Codex",
+          "lastEvent": "PreToolUse",
+          "lastSeenMs": \(twoMinAgoMs),
+          "recentTools": ["Edit"],
+          "terminal": { "hostAppName": "Ghostty" },
+          "sessionState": "working"
+        }
+        """.utf8))
+        XCTAssertEqual(ActiveSessionCard.formatMetaLine(session: codexWorking, now: now), "edith · Ghostty · Edit · 2m ago")
+    }
+
+    func testPrioritizedLocalAgentsPlacesActiveSessionsFirst() throws {
+        func makeAgent(harness: String, connected: Bool) throws -> LocalAgentEntry {
+            try JSONDecoder().decode(LocalAgentEntry.self, from: Data("""
+            {
+              "harness": "\(harness)",
+              "label": "\(harness)",
+              "category": "cli",
+              "iconSymbol": "terminal",
+              "installed": true,
+              "connected": \(connected),
+              "connectionMode": "\(connected ? "hub" : "none")",
+              "configPath": "~/.\(harness)"
+            }
+            """.utf8))
+        }
+        let session = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data("""
+        {"repoKey":"r","cwd":"/tmp/r","runtime":"agy","label":"Antigravity","lastEvent":"PreToolUse","lastSeenMs":1000,"recentTools":[],"sessionState":"working"}
+        """.utf8))
+        let agents = [
+            try makeAgent(harness: "cursor", connected: false),
+            try makeAgent(harness: "codex", connected: true),
+            try makeAgent(harness: "antigravity", connected: true),
+        ]
+        let ordered = MenuBarPopoverView.prioritizedLocalAgents(agents, activeSessions: [session])
+        XCTAssertEqual(ordered.map(\.harness), ["antigravity", "codex", "cursor"])
+    }
+
+    func testFriendlyAgentLabelSupportsAntigravityAliases() {
+        XCTAssertEqual(RemoteWrapStatus.friendlyAgentLabel(for: "agy"), "Antigravity")
+        XCTAssertEqual(RemoteWrapStatus.friendlyAgentLabel(for: "antigravity"), "Antigravity")
     }
 }
