@@ -20,6 +20,8 @@ import {
 import {
   createRemoteControlClient,
   formatDigestPrefix,
+  formatHostUptime,
+  hostKindMeta,
   statusMeta,
   tierMeta,
 } from './remote-control-client.js';
@@ -80,6 +82,41 @@ function formatReplyMs(ms) {
   if (n <= 0) return 'Reply time unavailable';
   if (n < 1000) return `${Math.round(n)} ms avg reply`;
   return `${(n / 1000).toFixed(1)} s avg reply`;
+}
+
+export function renderHostBadge(hostCatalog) {
+  if (!hostCatalog || typeof hostCatalog !== 'object') return null;
+  const hostName = typeof hostCatalog.host === 'string' ? hostCatalog.host.trim() : '';
+  const kind = hostKindMeta(hostCatalog.hostKind);
+  const arch = typeof hostCatalog.hostArch === 'string' ? hostCatalog.hostArch.trim() : '';
+  const uptime = formatHostUptime(hostCatalog.uptimeSec);
+  const caption = [arch, uptime].filter(Boolean).join(' · ');
+  if (!hostName && !kind && !caption) return null;
+
+  let hostPill = null;
+  if (kind) {
+    hostPill = pill(kind.label, { tone: kind.tone, className: 'ds-rc-host-pill' });
+    hostPill.replaceChildren(icon(kind.glyph, { size: 12 }), document.createTextNode(kind.label));
+  }
+
+  const osHint = typeof hostCatalog.hostOs === 'string' && hostCatalog.hostOs.trim()
+    ? hostCatalog.hostOs.trim()
+    : '';
+  const titleParts = [hostName, kind?.label, osHint, caption].filter(Boolean);
+
+  return h(
+    'div',
+    {
+      class: 'ds-rc-host',
+      'data-host-kind': kind?.id || '',
+      role: 'group',
+      'aria-label': `Connected host${hostName ? `: ${hostName}` : ''}`,
+      title: titleParts.length > 0 ? titleParts.join(' · ') : null,
+    },
+    hostName ? h('span', { class: 'ds-rc-host-name' }, hostName) : null,
+    hostPill,
+    caption ? h('span', { class: 'ds-rc-host-meta' }, caption) : null,
+  );
 }
 
 export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {}) {
@@ -1283,6 +1320,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         client.applySurfaceDismiss(active.id, { surface_id: surfaceId });
       },
     };
+
+    const hostBadge = renderHostBadge(state.hostCatalog);
+    if (hostBadge) nodes.push(hostBadge);
 
     nodes.push(
       renderSessionStrip(state.sessions, active.id, state.demoMode ? state.metrics : null, {
