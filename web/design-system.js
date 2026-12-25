@@ -1973,6 +1973,520 @@ export function qrPairCard({
   return root;
 }
 
+// ── Ephemeral Visual Surfaces (MessageBody::Surface, tag 10) ────────────────
+// Safe declarative DOM renderer: zero innerHTML, zero inline style attributes,
+// local Lucide icons only via .ds-icon[data-icon].
+
+function surfaceIcon(name, extraClass = '') {
+  const el = document.createElement('span');
+  el.setAttribute('class', extraClass ? `ds-icon ${extraClass}` : 'ds-icon');
+  el.setAttribute('data-icon', String(name));
+  el.setAttribute('aria-hidden', 'true');
+  return el;
+}
+
+function appendInlineMarkdown(target, line) {
+  const text = String(line ?? '');
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end > i + 1) {
+        const code = document.createElement('code');
+        code.textContent = text.slice(i + 1, end);
+        target.append(code);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (text[i] === '*' && text[i + 1] === '*') {
+      const end = text.indexOf('**', i + 2);
+      if (end > i + 2) {
+        const strong = document.createElement('strong');
+        strong.textContent = text.slice(i + 2, end);
+        target.append(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+    let next = i + 1;
+    while (next < text.length && text[next] !== '`' && !(text[next] === '*' && text[next + 1] === '*')) {
+      next += 1;
+    }
+    const chunk = text.slice(i, next);
+    target.append(document.createTextNode ? document.createTextNode(chunk) : chunk);
+    i = next;
+  }
+}
+
+/** Safe subset Markdown renderer (headings, lists, inline code, bold, fenced code). Never parses HTML. */
+export function renderSurfaceMarkdown(text) {
+  const root = document.createElement('div');
+  root.setAttribute('class', 'ds-surface-markdown');
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  let listEl = null;
+  let codeLines = null;
+
+  const flushList = () => {
+    if (listEl) {
+      root.append(listEl);
+      listEl = null;
+    }
+  };
+  const flushCode = () => {
+    if (codeLines) {
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.append(code);
+      root.append(pre);
+      codeLines = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    if (rawLine.trimStart().startsWith('```')) {
+      flushList();
+      if (codeLines) flushCode();
+      else codeLines = [];
+      continue;
+    }
+    if (codeLines) {
+      codeLines.push(rawLine);
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+    const headingMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed);
+    if (headingMatch) {
+      flushList();
+      const heading = document.createElement('h4');
+      appendInlineMarkdown(heading, headingMatch[2]);
+      root.append(heading);
+      continue;
+    }
+    const bulletMatch = /^[-*]\s+(.*)$/.exec(trimmed);
+    if (bulletMatch) {
+      if (!listEl) {
+        listEl = document.createElement('ul');
+        listEl.setAttribute('role', 'list');
+      }
+      const li = document.createElement('li');
+      appendInlineMarkdown(li, bulletMatch[1]);
+      listEl.append(li);
+      continue;
+    }
+    flushList();
+    const p = document.createElement('p');
+    appendInlineMarkdown(p, rawLine);
+    root.append(p);
+  }
+  flushCode();
+  flushList();
+  return root;
+}
+
+const SURFACE_KIND_LABELS = Object.freeze({
+  Summary: 'Summary',
+  DiffReview: 'Diff review',
+  Decision: 'Decision',
+  Progress: 'Progress',
+  Comparison: 'Comparison',
+  Custom: 'Surface',
+});
+
+const SURFACE_KIND_TONES = Object.freeze({
+  Summary: 'neutral',
+  DiffReview: 'accent',
+  Decision: 'warning',
+  Progress: 'accent',
+  Comparison: 'neutral',
+  Custom: 'neutral',
+});
+
+function readGroupSelection(selectedByGroup, groupId) {
+  if (!selectedByGroup) return new Set();
+  const entry = selectedByGroup instanceof Map ? selectedByGroup.get(groupId) : selectedByGroup[groupId];
+  if (!entry) return new Set();
+  return entry instanceof Set ? new Set(entry) : new Set(Array.isArray(entry) ? entry : []);
+}
+
+function renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSelect }) {
+  if (!block || typeof block !== 'object') return null;
+
+  if (block.Markdown) {
+    return renderSurfaceMarkdown(block.Markdown.text);
+  }
+
+  if (block.Metrics && Array.isArray(block.Metrics.items)) {
+    const grid = document.createElement('div');
+    grid.setAttribute('class', 'ds-surface-metrics');
+    for (const item of block.Metrics.items) {
+      const cell = document.createElement('div');
+      cell.setAttribute('class', 'ds-surface-metric');
+      cell.setAttribute('data-tone', String(item.tone || 'Neutral'));
+      const label = document.createElement('span');
+      label.setAttribute('class', 'ds-surface-metric-label');
+      label.textContent = String(item.label ?? '');
+      const val = document.createElement('strong');
+      val.setAttribute('class', 'ds-surface-metric-value');
+      val.textContent = String(item.value ?? '');
+      cell.append(label, val);
+      grid.append(cell);
+    }
+    return grid;
+  }
+
+  if (block.KeyValue && Array.isArray(block.KeyValue.rows)) {
+    const dl = document.createElement('dl');
+    dl.setAttribute('class', 'ds-surface-kv');
+    for (const row of block.KeyValue.rows) {
+      const wrap = document.createElement('div');
+      wrap.setAttribute('class', 'ds-surface-kv-row');
+      const dt = document.createElement('dt');
+      dt.textContent = String(row.key ?? '');
+      const dd = document.createElement('dd');
+      dd.textContent = String(row.value ?? '');
+      wrap.append(dt, dd);
+      dl.append(wrap);
+    }
+    return dl;
+  }
+
+  if (block.Diff) {
+    return diffView({
+      filePath: block.Diff.path || 'patch.diff',
+      added: block.Diff.additions,
+      removed: block.Diff.deletions,
+      patch: block.Diff.hunk || '',
+    });
+  }
+
+  if (block.Choices && Array.isArray(block.Choices.options)) {
+    const { group_id: groupId, prompt, multi, options } = block.Choices;
+    const selected = readGroupSelection(selectedByGroup, groupId);
+    const fieldset = document.createElement('fieldset');
+    fieldset.setAttribute('class', 'ds-surface-choices');
+    fieldset.setAttribute('data-group-id', String(groupId || ''));
+    if (prompt) {
+      const legend = document.createElement('legend');
+      legend.textContent = String(prompt);
+      fieldset.append(legend);
+    }
+    for (const opt of options) {
+      const isChecked = selected.has(opt.id);
+      const label = document.createElement('label');
+      label.setAttribute('class', 'ds-surface-choice');
+      label.setAttribute('data-option-id', String(opt.id || ''));
+      label.setAttribute('data-selected', String(isChecked));
+      if (disabled) label.setAttribute('data-disabled', 'true');
+      const input = document.createElement('input');
+      input.type = multi ? 'checkbox' : 'radio';
+      input.name = `ds-surface-${surfaceId}-${groupId}`;
+      input.value = String(opt.id || '');
+      input.checked = isChecked;
+      input.disabled = Boolean(disabled);
+      input.addEventListener('change', () => {
+        if (disabled) return;
+        const next = readGroupSelection(selectedByGroup, groupId);
+        if (multi) {
+          if (input.checked) next.add(opt.id);
+          else next.delete(opt.id);
+        } else {
+          next.clear();
+          next.add(opt.id);
+        }
+        onSelect?.(groupId, [...next]);
+      });
+      const copy = document.createElement('span');
+      copy.setAttribute('class', 'ds-surface-choice-copy');
+      const optLabel = document.createElement('span');
+      optLabel.setAttribute('class', 'ds-surface-choice-label');
+      optLabel.textContent = String(opt.label ?? '');
+      copy.append(optLabel);
+      if (opt.description) {
+        const desc = document.createElement('span');
+        desc.setAttribute('class', 'ds-surface-choice-desc');
+        desc.textContent = String(opt.description);
+        copy.append(desc);
+      }
+      label.append(input, copy);
+      fieldset.append(label);
+    }
+    return fieldset;
+  }
+
+  if (block.Checklist && Array.isArray(block.Checklist.items)) {
+    const { group_id: groupId, items } = block.Checklist;
+    const hasOverride = selectedByGroup instanceof Map
+      ? selectedByGroup.has(groupId)
+      : Boolean(selectedByGroup && Object.hasOwn(selectedByGroup, groupId));
+    const selected = hasOverride
+      ? readGroupSelection(selectedByGroup, groupId)
+      : new Set(items.filter(item => item.checked).map(item => item.id));
+    const fieldset = document.createElement('fieldset');
+    fieldset.setAttribute('class', 'ds-surface-checklist');
+    fieldset.setAttribute('data-group-id', String(groupId || ''));
+    for (const item of items) {
+      const isChecked = selected.has(item.id);
+      const label = document.createElement('label');
+      label.setAttribute('class', 'ds-surface-check-row');
+      label.setAttribute('data-item-id', String(item.id || ''));
+      label.setAttribute('data-checked', String(isChecked));
+      if (disabled) label.setAttribute('data-disabled', 'true');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = String(item.id || '');
+      input.checked = isChecked;
+      input.disabled = Boolean(disabled);
+      input.addEventListener('change', () => {
+        if (disabled) return;
+        const next = new Set(selected);
+        if (input.checked) next.add(item.id);
+        else next.delete(item.id);
+        onSelect?.(groupId, [...next]);
+      });
+      const textSpan = document.createElement('span');
+      textSpan.setAttribute('class', 'ds-surface-check-label');
+      textSpan.textContent = String(item.label ?? '');
+      label.append(input, textSpan);
+      fieldset.append(label);
+    }
+    return fieldset;
+  }
+
+  if (block.Timeline && Array.isArray(block.Timeline.steps)) {
+    const list = document.createElement('ol');
+    list.setAttribute('class', 'ds-surface-timeline');
+    list.setAttribute('role', 'list');
+    for (const step of block.Timeline.steps) {
+      const status = String(step.status || 'Pending');
+      const li = document.createElement('li');
+      li.setAttribute('class', 'ds-surface-step');
+      li.setAttribute('data-status', status);
+      const iconWrap = document.createElement('span');
+      iconWrap.setAttribute('class', 'ds-surface-step-icon');
+      const iconName = status === 'Done'
+        ? 'circle-check'
+        : status === 'Active'
+          ? 'loader-circle'
+          : status === 'Failed'
+            ? 'circle-x'
+            : 'circle-dashed';
+      iconWrap.append(surfaceIcon(iconName, status === 'Active' ? 'ds-spin' : ''));
+      const copy = document.createElement('span');
+      copy.setAttribute('class', 'ds-surface-step-copy');
+      const stepLabel = document.createElement('span');
+      stepLabel.setAttribute('class', 'ds-surface-step-label');
+      stepLabel.textContent = String(step.label ?? '');
+      copy.append(stepLabel);
+      if (step.detail) {
+        const detail = document.createElement('span');
+        detail.setAttribute('class', 'ds-surface-step-detail');
+        detail.textContent = String(step.detail);
+        copy.append(detail);
+      }
+      li.append(iconWrap, copy);
+      list.append(li);
+    }
+    return list;
+  }
+
+  if (block.Code) {
+    const wrap = document.createElement('div');
+    wrap.setAttribute('class', 'ds-surface-code');
+    if (block.Code.language) {
+      const head = document.createElement('div');
+      head.setAttribute('class', 'ds-surface-code-head');
+      head.append(surfaceIcon('code'));
+      const lang = document.createElement('span');
+      lang.textContent = String(block.Code.language);
+      head.append(lang);
+      wrap.append(head);
+    }
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = String(block.Code.text ?? '');
+    pre.append(code);
+    wrap.append(pre);
+    return wrap;
+  }
+
+  if (block.Notice) {
+    const tone = String(block.Notice.tone || 'Neutral');
+    const notice = document.createElement('div');
+    notice.setAttribute('class', 'ds-surface-notice');
+    notice.setAttribute('data-tone', tone);
+    notice.setAttribute('role', tone === 'Danger' || tone === 'Warning' ? 'alert' : 'status');
+    const iconName = tone === 'Danger'
+      ? 'circle-alert'
+      : tone === 'Warning'
+        ? 'triangle-alert'
+        : tone === 'Success'
+          ? 'circle-check'
+          : 'info';
+    const text = document.createElement('span');
+    text.textContent = String(block.Notice.text ?? '');
+    notice.append(surfaceIcon(iconName), text);
+    return notice;
+  }
+
+  if (block.Progress) {
+    const total = Math.max(1, Number(block.Progress.total) || 1);
+    const current = Math.max(0, Math.min(total, Number(block.Progress.current) || 0));
+    const wrap = document.createElement('div');
+    wrap.setAttribute('class', 'ds-surface-progress');
+    const head = document.createElement('div');
+    head.setAttribute('class', 'ds-surface-progress-head');
+    const label = document.createElement('span');
+    label.setAttribute('class', 'ds-surface-progress-label');
+    label.textContent = String(block.Progress.label ?? 'Progress');
+    const countEl = document.createElement('span');
+    countEl.setAttribute('class', 'ds-surface-progress-count');
+    countEl.textContent = `${current} / ${total}`;
+    head.append(label, countEl);
+    const bar = document.createElement('progress');
+    bar.setAttribute('class', 'ds-surface-progress-bar');
+    bar.setAttribute('max', String(total));
+    bar.setAttribute('value', String(current));
+    bar.setAttribute('aria-label', String(block.Progress.label ?? 'Progress'));
+    bar.value = current;
+    bar.max = total;
+    wrap.append(head, bar);
+    return wrap;
+  }
+
+  return null;
+}
+
+/**
+ * Interactive Ephemeral Visual Surface card (MessageBody::Surface, tag 10).
+ * Pure data AST renderer: never parses HTML or sets inline styles.
+ */
+export function surfaceCard(doc = {}, {
+  selectedByGroup = null,
+  draftScope = '',
+  note = '',
+  disabled = false,
+  feedback = '',
+  feedbackTone = 'neutral',
+  onSelect = null,
+  onNoteChange = null,
+  onAction = null,
+  onDismiss = null,
+} = {}) {
+  const surfaceId = String(doc.surface_id || '');
+  const rev = String(doc.rev ?? '0');
+  const kind = String(doc.kind || 'Summary');
+  const actions = Array.isArray(doc.actions) ? doc.actions : [];
+  const blocks = Array.isArray(doc.blocks) ? doc.blocks : [];
+
+  const card = document.createElement('article');
+  card.setAttribute('class', 'ds-surface-card');
+  card.setAttribute('data-surface-id', surfaceId);
+  card.setAttribute('data-rev', rev);
+  card.setAttribute('data-kind', kind);
+  card.setAttribute('aria-label', String(doc.title || 'Visual surface'));
+
+  const head = document.createElement('header');
+  head.setAttribute('class', 'ds-surface-head');
+  const heading = document.createElement('div');
+  heading.setAttribute('class', 'ds-surface-heading');
+
+  const meta = document.createElement('div');
+  meta.setAttribute('class', 'ds-surface-meta');
+  meta.append(pill(SURFACE_KIND_LABELS[kind] || 'Surface', { tone: SURFACE_KIND_TONES[kind] || 'neutral' }));
+  const revTag = document.createElement('span');
+  revTag.textContent = `rev ${rev}`;
+  meta.append(revTag);
+  if (doc.example) meta.append(pill('Example', { tone: 'neutral' }));
+
+  const title = document.createElement('h3');
+  title.setAttribute('class', 'ds-surface-title');
+  title.textContent = String(doc.title || '');
+  heading.append(meta, title);
+  if (doc.subtitle) {
+    const subtitle = document.createElement('p');
+    subtitle.setAttribute('class', 'ds-surface-subtitle');
+    subtitle.textContent = String(doc.subtitle);
+    heading.append(subtitle);
+  }
+  head.append(heading);
+
+  if (typeof onDismiss === 'function') {
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.setAttribute('class', 'ds-button ds-surface-dismiss');
+    dismissBtn.setAttribute('data-action', 'dismiss-surface');
+    dismissBtn.setAttribute('aria-label', `Dismiss ${String(doc.title || 'surface')}`);
+    dismissBtn.append(surfaceIcon('x'));
+    dismissBtn.addEventListener('click', () => onDismiss(surfaceId));
+    head.append(dismissBtn);
+  }
+  card.append(head);
+
+  if (blocks.length > 0) {
+    const body = document.createElement('div');
+    body.setAttribute('class', 'ds-surface-body');
+    for (const block of blocks) {
+      const rendered = renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSelect });
+      if (rendered) body.append(rendered);
+    }
+    card.append(body);
+  }
+
+  if (actions.length > 0 || feedback) {
+    const footer = document.createElement('footer');
+    footer.setAttribute('class', 'ds-surface-footer');
+    if (actions.length > 0) {
+      if (typeof onNoteChange === 'function') {
+        const noteInput = document.createElement('input');
+        noteInput.type = 'text';
+        noteInput.setAttribute('class', 'ds-surface-note');
+        noteInput.setAttribute('placeholder', 'Optional note for this response…');
+        noteInput.setAttribute('aria-label', `Note for ${String(doc.title || 'surface')}`);
+        noteInput.setAttribute('data-draft-key', `surface-note:${draftScope ? `${draftScope}:` : ''}${surfaceId}`);
+        noteInput.value = String(note || '');
+        noteInput.disabled = Boolean(disabled);
+        noteInput.addEventListener('input', () => onNoteChange(noteInput.value));
+        footer.append(noteInput);
+      }
+      const actionRow = document.createElement('div');
+      actionRow.setAttribute('class', 'ds-surface-actions');
+      for (const action of actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const styleName = String(action.style || 'Secondary');
+        btn.setAttribute('class', styleName === 'Primary' ? 'ds-button primary' : 'ds-button');
+        if (styleName === 'Destructive') btn.setAttribute('data-variant', 'danger');
+        btn.setAttribute('data-surface-action', String(action.id || ''));
+        btn.disabled = Boolean(disabled);
+        btn.textContent = String(action.label ?? '');
+        btn.addEventListener('click', () => {
+          if (disabled) return;
+          onAction?.(action);
+        });
+        actionRow.append(btn);
+      }
+      footer.append(actionRow);
+    }
+    if (feedback) {
+      const fb = document.createElement('p');
+      fb.setAttribute('class', 'ds-surface-feedback');
+      fb.setAttribute('data-tone', String(feedbackTone || 'neutral'));
+      fb.setAttribute('role', 'status');
+      fb.textContent = String(feedback);
+      footer.append(fb);
+    }
+    card.append(footer);
+  }
+
+  return card;
+}
+
 /* ══════════════════════════════════════════════════════════
  * EDITH BEAUTIFUL UI SYSTEM — 12 Atoms & 28 Primitives
  * Repurposed from beautifului.dev (MIT) with strict CSP safety,

@@ -107,6 +107,9 @@ pub enum MessageBody {
     /// Appended in Phase 2 (outer tag 9). Old decoders skip it via `Ok(None)`.
     /// Hosts send it only to RichMobile controllers, never to e-paper.
     Transcript(TranscriptExt),
+    /// Appended in Phase 3 (outer tag 10). Old decoders skip it via `Ok(None)`.
+    /// Declarative ephemeral visual surfaces; RichMobile only, never e-paper.
+    Surface(crate::surface::SurfaceExt),
 }
 
 pub const MAX_TRANSCRIPT_BATCH: usize = 32;

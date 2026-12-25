@@ -714,6 +714,14 @@ Shared primitives used by the Live Remote Control console (`#remote`) and demons
 
 Every primitive uses semantic tokens only, zero inline `style` attributes, zero hover underlines, Lucide icons only, and stops motion under `prefers-reduced-motion`. Demo/sample sessions must always be labeled as examples.
 
+## Ephemeral Visual Surfaces (`.ds-surface*`, `surfaceCard`)
+
+Declarative agent visual surfaces (`MessageBody::Surface`, outer tag 10) render through `surfaceCard()` and `renderSurfaceMarkdown()` in `web/design-system.js` with `.ds-surface*` rules in `web/design-system.css` and a static review example at `/design-system#visual-surfaces`:
+
+- **Blocks supported (all 10):** `Markdown` (safe DOM subset only — headings, lists, bold, inline/fenced code, never HTML), `Metrics` (`.ds-surface-metrics` responsive grid with tabular numerals), `KeyValue` (`.ds-surface-kv` definition list), `Diff` (reuses `diffView`), `Choices` (`.ds-surface-choices` native radio/checkbox fieldset), `Checklist` (`.ds-surface-checklist` native checkboxes), `Timeline` (`.ds-surface-timeline` ordered steps with Lucide status icons), `Code` (`.ds-surface-code`), `Notice` (`.ds-surface-notice[data-tone]`), and `Progress` (native `<progress class="ds-surface-progress-bar">`, zero inline styles).
+- **Card chrome & action bar:** `.ds-surface-card` header with kind `pill()`, revision marker, optional dismiss button, optional note input (`.ds-surface-note`), `.ds-surface-actions` (`Primary`, `Secondary`, `Destructive`), and `.ds-surface-feedback[role="status"]`.
+- **Safety & responsiveness:** Zero `innerHTML`, zero inline `style` attributes, zero hover underlines, Light & Dark semantic tokens, `forced-colors` borders, reduced-motion guards, and 44px mobile touch targets at `<= 600px`.
+
 
 
 ## Beautiful UI Foundation Upgrade, 12 Atoms & 28 Primitives

@@ -13,6 +13,7 @@ import {
   qrPairCard,
   showToast,
   slidingIndicator,
+  surfaceCard,
   taintBanner,
   terminalGrid,
 } from './design-system.js';
@@ -523,7 +524,122 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
   return container;
 }
 
-export function renderCardsStream(session, { onDecide, onClearTaint, onSteer, openDisclosures = null } = {}) {
+function initialSurfaceSelections(doc) {
+  const map = new Map();
+  for (const block of doc?.blocks || []) {
+    if (block?.Checklist?.group_id && Array.isArray(block.Checklist.items)) {
+      map.set(
+        block.Checklist.group_id,
+        new Set(block.Checklist.items.filter(item => item.checked).map(item => item.id)),
+      );
+    }
+  }
+  return map;
+}
+
+function collectSurfaceSelectedIds(doc, groupMap) {
+  const ids = [];
+  const seen = new Set();
+  for (const block of doc?.blocks || []) {
+    const groupId = block?.Choices?.group_id || block?.Checklist?.group_id;
+    if (!groupId) continue;
+    const selected = groupMap?.get(groupId);
+    if (!selected) continue;
+    for (const id of selected) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+
+export function renderSurfacesStream(session, {
+  surfaceSelections = null,
+  surfaceNotes = null,
+  surfaceFeedback = null,
+  onSelect = null,
+  onNoteChange = null,
+  onAction = null,
+  onDismiss = null,
+} = {}) {
+  const tier = tierMeta(session?.tier);
+  const canInteract = tier.canSteer && !session?.readOnly && session?.status !== 'Exited';
+  const surfaces = Array.isArray(session?.surfaces) ? session.surfaces : [];
+  const wrap = h('section', {
+    class: 'ds-surface-stack ds-rc-surfaces',
+    'aria-label': `Visual surfaces for ${session?.label || 'agent session'}`,
+  });
+
+  for (const doc of surfaces) {
+    const key = `${session?.id || ''}:${doc.surface_id}`;
+    const docRev = String(doc.rev ?? '0');
+    const cached = surfaceSelections?.get(key);
+    // Reconcile cached selections against the current surface revision so
+    // replaced or removed options are never submitted under a newer rev.
+    const validIds = new Set();
+    for (const block of doc?.blocks || []) {
+      for (const opt of block?.Choices?.options || []) validIds.add(opt.id);
+      for (const item of block?.Checklist?.items || []) validIds.add(item.id);
+    }
+    let existingSel;
+    if (cached instanceof Map && cached.__surfaceRev === docRev) {
+      existingSel = cached;
+    } else {
+      existingSel = initialSurfaceSelections(doc);
+      if (cached instanceof Map) {
+        for (const [groupId, idSet] of cached.entries()) {
+          const kept = new Set([...idSet].filter(id => validIds.has(id)));
+          if (kept.size > 0 && existingSel.has(groupId)) existingSel.set(groupId, kept);
+        }
+      }
+      existingSel.__surfaceRev = docRev;
+      surfaceSelections?.set(key, existingSel);
+    }
+    const note = surfaceNotes?.get(key) || '';
+    const feedback = doc.lastInteraction?.feedback || surfaceFeedback?.get(key) || '';
+    const feedbackTone = doc.lastInteraction ? 'accent' : 'neutral';
+
+    wrap.append(
+      surfaceCard(doc, {
+        draftScope: session?.id || '',
+        selectedByGroup: existingSel,
+        note,
+        disabled: !canInteract,
+        feedback,
+        feedbackTone,
+        onSelect: (groupId, ids) => {
+          const map = surfaceSelections?.get(key) || new Map(existingSel);
+          map.__surfaceRev = docRev;
+          map.set(groupId, new Set(ids));
+          surfaceSelections?.set(key, map);
+          onSelect?.(doc.surface_id, groupId, ids);
+        },
+        onNoteChange: nextNote => {
+          surfaceNotes?.set(key, nextNote);
+          onNoteChange?.(doc.surface_id, nextNote);
+        },
+        onAction: action => {
+          const selectedIds = collectSurfaceSelectedIds(doc, surfaceSelections?.get(key) || existingSel);
+          const currentNote = surfaceNotes?.get(key) ?? note;
+          onAction?.(doc, action, selectedIds, currentNote);
+        },
+        onDismiss: surfaceId => onDismiss?.(surfaceId),
+      }),
+    );
+  }
+
+  return wrap;
+}
+
+export function renderCardsStream(session, {
+  onDecide,
+  onClearTaint,
+  onSteer,
+  openDisclosures = null,
+  surfaceHandlers = null,
+} = {}) {
   const tier = tierMeta(session.tier);
   const canSteer = tier.canSteer && !session.readOnly && session.status !== 'Exited';
   const stream = h('section', { class: 'ds-rc-stream', 'aria-label': 'Session activity cards' });
@@ -532,6 +648,10 @@ export function renderCardsStream(session, { onDecide, onClearTaint, onSteer, op
     stream.append(renderDecisionGateCard(gate, {
       onDecide, onClearTaint, disabled: !tier.canDecide || session.status === 'Exited', sessionId: session.id,
     }));
+  }
+
+  if (Array.isArray(session.surfaces) && session.surfaces.length > 0) {
+    stream.append(renderSurfacesStream(session, surfaceHandlers || {}));
   }
 
   const hasTranscript = tier.id !== 'LivePty' && Array.isArray(session.transcript) && session.transcript.length > 0;
@@ -638,6 +758,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
   const openDisclosures = new Set();
+  const surfaceSelections = new Map();
+  const surfaceNotes = new Map();
+  const surfaceFeedback = new Map();
   let voiceState = 'idle';
   let voiceStatusText = 'Local microphone preview · Audio stays here.';
   let mediaRecorder = null;
@@ -1092,7 +1215,75 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     }
 
     const activeTier = tierMeta(active.tier);
+    const hasSurfaces = Array.isArray(active.surfaces) && active.surfaces.length > 0;
     const isSelected = () => !disposed && client.getState().activeSessionId === active.id;
+
+    // Prune ephemeral selection/note state for surfaces that have been dismissed.
+    const liveSurfaceKeys = new Set((active.surfaces || []).map(sf => `${active.id}:${sf.surface_id}`));
+    for (const key of surfaceSelections.keys()) {
+      if (key.startsWith(`${active.id}:`) && !liveSurfaceKeys.has(key)) surfaceSelections.delete(key);
+    }
+    for (const key of surfaceNotes.keys()) {
+      if (key.startsWith(`${active.id}:`) && !liveSurfaceKeys.has(key)) surfaceNotes.delete(key);
+    }
+    for (const key of surfaceFeedback.keys()) {
+      if (key.startsWith(`${active.id}:`) && !liveSurfaceKeys.has(key)) surfaceFeedback.delete(key);
+    }
+
+    const surfaceHandlers = {
+      surfaceSelections,
+      surfaceNotes,
+      surfaceFeedback,
+      onSelect: () => {
+        if (!isSelected()) return;
+        render();
+      },
+      onAction: (doc, action, selectedIds, noteText) => {
+        if (!isSelected()) return;
+        if (action.requires_confirm) {
+          const confirmFn = globalThis.window?.confirm ?? globalThis.confirm;
+          if (typeof confirmFn === 'function' && !confirmFn(`${action.label}?\n\n${doc.title}`)) {
+            return;
+          }
+        }
+        const res = client.sendSurfaceInteraction(active.id, {
+          surfaceId: doc.surface_id,
+          rev: doc.rev,
+          actionId: action.id,
+          selectedIds,
+          note: noteText,
+        });
+        const key = `${active.id}:${doc.surface_id}`;
+        if (res.ok) {
+          if (res.pendingHostConfirmation) {
+            surfaceFeedback.set(key, `Sent "${action.label}" — waiting for host.`);
+            safeToast(`Sent "${action.label}" — waiting for host.`);
+          } else {
+            surfaceFeedback.set(key, res.feedback || `Preview: "${action.label}" recorded.`);
+            safeToast(res.feedback || `Example: "${action.label}" recorded.`);
+          }
+          render();
+        } else {
+          safeToast(
+            res.reason === 'no_live_transport'
+              ? 'Connect a paired host to submit surface actions.'
+              : res.reason === 'tier_read_only'
+                ? 'Surface actions are unavailable for this session tier.'
+                : 'Could not submit surface action.',
+            'warning',
+          );
+        }
+      },
+      onDismiss: surfaceId => {
+        if (!isSelected()) return;
+        const key = `${active.id}:${surfaceId}`;
+        surfaceSelections.delete(key);
+        surfaceNotes.delete(key);
+        surfaceFeedback.delete(key);
+        client.applySurfaceDismiss(active.id, { surface_id: surfaceId });
+      },
+    };
+
     nodes.push(
       renderSessionStrip(state.sessions, active.id, state.demoMode ? state.metrics : null, {
         onSelect: id => client.selectSession(id),
@@ -1113,6 +1304,19 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         },
         'Cards',
       ),
+      hasSurfaces
+        ? h(
+            'button',
+            {
+              type: 'button',
+              'aria-pressed': String(state.viewMode === 'surface'),
+              'data-view-mode': 'surface',
+              'data-focus-key': 'mode:surface',
+              onclick: () => client.setViewMode('surface'),
+            },
+            'Surface',
+          )
+        : null,
       h(
         'button',
         {
@@ -1214,7 +1418,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       }),
     ));
 
-    if (state.viewMode === 'terminal') {
+    if (state.viewMode === 'surface' && hasSurfaces) {
+      nodes.push(renderSurfacesStream(active, surfaceHandlers));
+    } else if (state.viewMode === 'terminal') {
       nodes.push(
         renderTerminalPanel(active, {
           onSendInput: (sessionId, data) => {
@@ -1235,6 +1441,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       nodes.push(
         renderCardsStream(active, {
           openDisclosures,
+          surfaceHandlers,
           onDecide: async (gateId, decision, replyText) => {
             if (!isSelected()) return;
             const res = await client.decideGate(active.id, gateId, decision, replyText);
@@ -1321,6 +1528,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       disposeViewSwitchIndicator = null;
       draftValues.clear();
       openDisclosures.clear();
+      surfaceSelections.clear();
+      surfaceNotes.clear();
+      surfaceFeedback.clear();
       lastPairedBinding = null;
       stopRecording({ cancel: true });
       unsubscribe();

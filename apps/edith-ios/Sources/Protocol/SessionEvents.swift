@@ -228,6 +228,7 @@ struct TranscriptItem: Identifiable, Equatable, Sendable {
 
 struct LiveSession: Identifiable {
     static let maxTranscriptItems = 200
+    static let maxSurfaces = SurfaceBounds.maxSurfacesPerSession
 
     struct Entry: Identifiable {
         /// `terminal` is raw PTY output: sanitized plain text, never Markdown.
@@ -248,6 +249,7 @@ struct LiveSession: Identifiable {
     var output: [Entry] = []
     var transcript: [TranscriptItem] = []
     var transcriptCursor: UInt64 = 0
+    var surfaces: [SurfaceDoc] = []
     var screen = TerminalScreen()
     var gates: [SessionGate] = []
     var taint = ""
@@ -351,6 +353,10 @@ struct LiveSession: Identifiable {
         }
         if let transcriptExt = body["Transcript"] {
             applyTranscript(transcriptExt)
+            return nil
+        }
+        if let surfaceExt = body["Surface"] {
+            applySurface(surfaceExt)
             return nil
         }
         guard let event = body["Event"] as? WireObject else { return nil }
@@ -475,6 +481,25 @@ struct LiveSession: Identifiable {
         }
         if cursor > transcriptCursor {
             transcriptCursor = cursor
+        }
+    }
+
+    private mutating func applySurface(_ payload: Any) {
+        guard let event = SurfaceEvent.decode(payload) else { return }
+        switch event {
+        case .update(let doc):
+            if let existingIndex = surfaces.firstIndex(where: { $0.surfaceID == doc.surfaceID }) {
+                guard doc.rev >= surfaces[existingIndex].rev else { return }
+                surfaces[existingIndex] = doc
+            } else {
+                surfaces.append(doc)
+                if surfaces.count > Self.maxSurfaces,
+                   let oldestIndex = surfaces.indices.min(by: { surfaces[$0].timestampMS < surfaces[$1].timestampMS }) {
+                    surfaces.remove(at: oldestIndex)
+                }
+            }
+        case .dismiss(let surfaceID):
+            surfaces.removeAll { $0.surfaceID == surfaceID }
         }
     }
 }

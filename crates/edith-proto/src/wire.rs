@@ -13,7 +13,7 @@ use crate::types::*;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Highest outer tag this build decodes. Higher tags are skipped as `Ok(None)`.
-pub const MAX_KNOWN_MSG_TYPE: u16 = 9;
+pub const MAX_KNOWN_MSG_TYPE: u16 = 10;
 pub const MAX_NOISE_PLAINTEXT: usize = 65_519;
 pub const MAX_RICH_FRAME_BYTES: usize = 48 * 1024;
 pub const MAX_EPAPER_FRAME_BYTES: usize = 4 * 1024;
@@ -48,6 +48,7 @@ pub enum WireError {
     InvalidChunk,
     InvalidOperation,
     InvalidTranscript,
+    InvalidSurface,
 }
 
 impl fmt::Display for WireError {
@@ -70,6 +71,7 @@ impl MessageBody {
             Self::Pong => 7,
             Self::Terminal(_) => 8,
             Self::Transcript(_) => 9,
+            Self::Surface(_) => 10,
         }
     }
 }
@@ -168,6 +170,7 @@ impl Envelope {
             }
             Terminal(ext) => ext.validate(),
             Transcript(ext) => ext.validate(),
+            Surface(ext) => ext.validate(),
             _ => Ok(()),
         }
     }
@@ -629,27 +632,92 @@ mod tests {
 
     #[test]
     fn decoders_skip_tags_beyond_their_schema() {
-        // A tag-10 frame from a future host is skipped, exactly as an old
-        // (1..=8) decoder skips our tag-9 frames.
+        use crate::surface::*;
+        // A tag-11 frame from a future host is skipped, exactly as an old
+        // (1..=9) decoder skips our tag-10 frames.
         let mut frame = encode_envelope(&style_msg(), RichMobile).unwrap();
-        frame[2] = 10;
+        frame[2] = 11;
         assert_eq!(decode_envelope(&frame, RichMobile), Ok(None));
-        let old_decoder_accepts = |tag: u16| (1..=8).contains(&tag);
-        let t_msg = envelope(MessageBody::Transcript(TranscriptExt::Batch(
-            TranscriptBatch {
-                cursor: 1024,
-                entries: vec![TranscriptEntry {
-                    id: "e1".into(),
-                    role: TranscriptRole::Assistant,
-                    title: Some("Summary".into()),
-                    body: "Done.".into(),
-                    is_error: false,
-                    timestamp_ms: 1700000000000,
-                }],
-            },
-        )));
-        assert!(!old_decoder_accepts(t_msg.body.msg_type()));
-        assert_eq!(t_msg.body.msg_type(), 9);
+        let old_decoder_accepts = |tag: u16| (1..=9).contains(&tag);
+        let s_msg = envelope(MessageBody::Surface(SurfaceExt::Dismiss {
+            surface_id: "surf-1".into(),
+        }));
+        assert!(!old_decoder_accepts(s_msg.body.msg_type()));
+        assert_eq!(s_msg.body.msg_type(), 10);
+    }
+
+    #[test]
+    fn surface_ext_round_trips_all_blocks_and_enforces_bounds() {
+        use crate::surface::*;
+        let doc = SurfaceDoc {
+            surface_id: "diff-review-1".into(),
+            rev: u64::MAX - 2,
+            title: "Review patch".into(),
+            subtitle: Some("2 files changed".into()),
+            kind: SurfaceKind::DiffReview,
+            blocks: vec![
+                SurfaceBlock::Markdown { text: "Summary line\nSecond line".into() },
+                SurfaceBlock::Metrics {
+                    items: vec![SurfaceMetric { label: "Added".into(), value: "+42".into(), tone: SurfaceTone::Success }],
+                },
+                SurfaceBlock::KeyValue {
+                    rows: vec![SurfaceKeyValue { key: "Repo".into(), value: "engram".into() }],
+                },
+                SurfaceBlock::Diff {
+                    path: "src/main.rs".into(),
+                    additions: 2,
+                    deletions: 1,
+                    hunk: "@@ -1 +1,2 @@\n-old\n+new\n+line".into(),
+                },
+                SurfaceBlock::Choices {
+                    group_id: "choice-1".into(),
+                    prompt: "Next action?".into(),
+                    multi: false,
+                    options: vec![
+                        SurfaceChoice { id: "ship".into(), label: "Ship".into(), description: None },
+                        SurfaceChoice { id: "revise".into(), label: "Revise".into(), description: Some("Keep editing".into()) },
+                    ],
+                },
+                SurfaceBlock::Checklist {
+                    group_id: "checks".into(),
+                    items: vec![SurfaceChecklistItem { id: "tests".into(), label: "Tests pass".into(), checked: true }],
+                },
+                SurfaceBlock::Timeline {
+                    steps: vec![SurfaceTimelineStep { label: "Build".into(), detail: None, status: TimelineStatus::Done }],
+                },
+                SurfaceBlock::Code { language: Some("rust".into()), text: "fn main() {}".into() },
+                SurfaceBlock::Notice { tone: SurfaceTone::Warning, text: "Check before deploy".into() },
+                SurfaceBlock::Progress { label: "Suite".into(), current: 3, total: 5 },
+            ],
+            actions: vec![
+                SurfaceAction { id: "apply".into(), label: "Apply".into(), style: ActionStyle::Primary, requires_confirm: true },
+                SurfaceAction { id: "skip".into(), label: "Skip".into(), style: ActionStyle::Secondary, requires_confirm: false },
+            ],
+            timestamp_ms: 1_700_000_000_500,
+        };
+        let msg = envelope(MessageBody::Surface(SurfaceExt::Update(doc.clone())));
+        let frame = encode_envelope(&msg, RichMobile).unwrap();
+        assert_eq!(frame[2], 10);
+        assert_eq!(decode_envelope(&frame, RichMobile), Ok(Some(msg)));
+
+        let inter = envelope(MessageBody::Surface(SurfaceExt::Interact(SurfaceInteraction {
+            command_id: [3; 16],
+            surface_id: "diff-review-1".into(),
+            rev: u64::MAX - 2,
+            action_id: "apply".into(),
+            selected_ids: vec!["ship".into()],
+            note: Some("Looks good".into()),
+        })));
+        let iframe = encode_envelope(&inter, RichMobile).unwrap();
+        assert_eq!(decode_envelope(&iframe, RichMobile), Ok(Some(inter)));
+
+        let mut bad = doc;
+        bad.blocks.push(SurfaceBlock::Progress { label: "Bad".into(), current: 6, total: 5 });
+        assert_eq!(encode_envelope(&envelope(MessageBody::Surface(SurfaceExt::Update(bad))), RichMobile), Err(InvalidSurface));
+        assert_eq!(
+            encode_envelope(&envelope(MessageBody::Surface(SurfaceExt::Dismiss { surface_id: "bad id".into() })), RichMobile),
+            Err(InvalidSurface)
+        );
     }
 
     #[test]
