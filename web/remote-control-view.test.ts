@@ -3,6 +3,10 @@ import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellma
 import { readFileSync } from 'node:fs';
 import { autonomySwitch, diffView, qrPairCard, taintBanner, terminalGrid } from './design-system.js';
 import {
+  MAX_TRANSCRIPT_BATCH,
+  MAX_TRANSCRIPT_BODY_BYTES,
+  MAX_TRANSCRIPT_ENTRIES,
+  MAX_TRANSCRIPT_TITLE_BYTES,
   RELAY_ENVELOPE_BYTES,
   RELAY_HEADER_BYTES,
   RELAY_PROTOCOL_VERSION,
@@ -17,15 +21,19 @@ import {
   encodeRelayMsg,
   formatDigestPrefix,
   isValidRelayUrl,
+  mergeTranscriptEntries,
   normalizeP256LowS,
+  normalizeTranscriptBatch,
   tierMeta,
   transitionDecisionGate,
 } from './remote-control-client.js';
 import {
   remoteControlView,
+  renderCardsStream,
   renderDecisionGateCard,
   renderSessionStrip,
   renderTerminalPanel,
+  renderTranscript,
 } from './remote-control-view.js';
 
 class MockTextNode {
@@ -1492,5 +1500,349 @@ describe('real vendored WASM Noise IK transport and signed DecisionGate flow', (
     } finally {
       (globalThis.document as any).body = origBody;
     }
+  });
+});
+
+describe('live transcript (MessageBody::Transcript tag 9)', () => {
+  test('normalizes decimal-string cursors and timestamps beyond MAX_SAFE_INTEGER and rejects malformed payloads', () => {
+    const valid = normalizeTranscriptBatch({
+      cursor: '9007199254740993',
+      entries: [
+        {
+          id: 'entry-1',
+          role: 'ToolUse',
+          title: 'Bash',
+          body: 'cargo test',
+          is_error: false,
+          timestamp_ms: '9007199254740995',
+        },
+        {
+          id: 'entry-2',
+          role: 'Assistant',
+          title: null,
+          body: 'Done.',
+          is_error: false,
+          timestamp_ms: 1700000000123,
+        },
+      ],
+    });
+    expect(valid).toEqual({
+      cursor: '9007199254740993',
+      entries: [
+        {
+          id: 'entry-1',
+          role: 'ToolUse',
+          title: 'Bash',
+          body: 'cargo test',
+          is_error: false,
+          timestamp_ms: '9007199254740995',
+        },
+        {
+          id: 'entry-2',
+          role: 'Assistant',
+          title: null,
+          body: 'Done.',
+          is_error: false,
+          timestamp_ms: '1700000000123',
+        },
+      ],
+    });
+
+    const baseEntry = {
+      id: 'ok-1',
+      role: 'User',
+      title: null,
+      body: 'hello',
+      is_error: false,
+      timestamp_ms: 1000,
+    };
+
+    const badBatches = [
+      null,
+      [],
+      { cursor: -1, entries: [] },
+      { cursor: 'not-a-number', entries: [] },
+      { cursor: '18446744073709551616', entries: [] }, // u64 overflow
+      { cursor: 1, entries: 'nope' },
+      {
+        cursor: 1,
+        entries: Array.from({ length: MAX_TRANSCRIPT_BATCH + 1 }, (_, i) => ({
+          ...baseEntry,
+          id: `e-${i}`,
+        })),
+      },
+      { cursor: 1, entries: [{ ...baseEntry, id: '' }] },
+      { cursor: 1, entries: [{ ...baseEntry, id: 'bad id' }] },
+      { cursor: 1, entries: [{ ...baseEntry, id: 'x'.repeat(65) }] },
+      { cursor: 1, entries: [{ ...baseEntry, role: 'UnknownRole' }] },
+      { cursor: 1, entries: [{ ...baseEntry, title: 'bad\ntitle' }] },
+      { cursor: 1, entries: [{ ...baseEntry, title: 't'.repeat(MAX_TRANSCRIPT_TITLE_BYTES + 1) }] },
+      { cursor: 1, entries: [{ ...baseEntry, title: 123 }] },
+      { cursor: 1, entries: [{ ...baseEntry, body: 'b'.repeat(MAX_TRANSCRIPT_BODY_BYTES + 1) }] },
+      { cursor: 1, entries: [{ ...baseEntry, body: 42 }] },
+      { cursor: 1, entries: [{ ...baseEntry, is_error: 'false' }] },
+      { cursor: 1, entries: [{ ...baseEntry, timestamp_ms: 'abc' }] },
+      { cursor: 1, entries: [{ ...baseEntry, timestamp_ms: 12.5 }] },
+      { cursor: 1, entries: [baseEntry, baseEntry] }, // duplicate id inside batch
+    ];
+
+    for (const bad of badBatches) {
+      expect(normalizeTranscriptBatch(bad)).toBeNull();
+    }
+  });
+
+  test('deduplicates by id, preserves chronological order, caps at 200 dropping oldest, and keeps cursor monotonic', async () => {
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    await client.loadDemoSessions();
+    const targetId = client.getState().sessions.find(s => s.tier === 'NativeRpc')!.id;
+
+    // Initial out-of-order entries with cursor beyond MAX_SAFE_INTEGER
+    const res1 = client.applyTranscriptBatch(targetId, {
+      cursor: '9007199254740993',
+      entries: [
+        { id: 'e2', role: 'Assistant', title: null, body: 'second', is_error: false, timestamp_ms: 2000 },
+        { id: 'e1', role: 'User', title: null, body: 'first', is_error: false, timestamp_ms: 1000 },
+      ],
+    });
+    expect(res1).toEqual({ ok: true, cursor: '9007199254740993', count: 2 });
+
+    // Replayed id + older cursor must dedupe and never move cursor backward
+    const res2 = client.applyTranscriptBatch(targetId, {
+      cursor: '500',
+      entries: [
+        { id: 'e1', role: 'User', title: null, body: 'mutated-dup', is_error: false, timestamp_ms: 9999 },
+        { id: 'e3', role: 'System', title: null, body: 'third', is_error: false, timestamp_ms: 2000 },
+      ],
+    });
+    expect(res2.cursor).toBe('9007199254740993');
+    let session = client.getState().sessions.find(s => s.id === targetId)!;
+    expect(session.transcriptCursor).toBe('9007199254740993');
+    expect(session.transcript.map((e: any) => e.id)).toEqual(['e1', 'e2', 'e3']);
+    expect(session.transcript[0].body).toBe('first');
+
+    // Feed 8 batches of 30 entries (240 new -> 243 total) and verify cap at 200 drops oldest
+    for (let b = 0; b < 8; b++) {
+      const batch = Array.from({ length: 30 }, (_, idx) => {
+        const n = b * 30 + idx;
+        return {
+          id: `cap-${n}`,
+          role: 'Assistant',
+          title: null,
+          body: `msg ${n}`,
+          is_error: false,
+          timestamp_ms: 10_000 + n,
+        };
+      });
+      const r = client.applyTranscriptBatch(targetId, {
+        cursor: String(9007199254740994n + BigInt(b)),
+        entries: batch,
+      });
+      expect(r.ok).toBe(true);
+    }
+
+    session = client.getState().sessions.find(s => s.id === targetId)!;
+    expect(session.transcript.length).toBe(MAX_TRANSCRIPT_ENTRIES);
+    expect(session.transcript[0].id).toBe('cap-40');
+    expect(session.transcript[199].id).toBe('cap-239');
+    expect(session.transcriptCursor).toBe('9007199254741001');
+
+    // Direct mergeTranscriptEntries also preserves order and caps
+    const merged = mergeTranscriptEntries(
+      [{ id: 'a', role: 'User', title: null, body: 'a', is_error: false, timestamp_ms: '9007199254740999' }],
+      [{ id: 'b', role: 'User', title: null, body: 'b', is_error: false, timestamp_ms: '9007199254740993' }],
+    );
+    expect(merged.map((e: any) => e.id)).toEqual(['b', 'a']);
+
+    // Malformed batch leaves state untouched
+    expect(client.applyTranscriptBatch(targetId, { cursor: 'bad', entries: [] })).toEqual({
+      ok: false,
+      reason: 'invalid_transcript_batch',
+    });
+    expect(client.getState().sessions.find(s => s.id === targetId)!.transcript.length).toBe(MAX_TRANSCRIPT_ENTRIES);
+    client.dispose();
+  });
+
+  test('decodes tag-9 Transcript.Batch envelopes over real vendored WASM Noise IK transport', async () => {
+    const wasm = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    wasm.initSync({ module: readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url)) });
+    const host = x25519Keypair();
+    const responder = createNoiseResponder(host);
+    const routingId = '66'.repeat(32);
+    const client = createRemoteControlClient({
+      keyScope: 'test-transcript-wire',
+      wasmLoader: async () => wasm,
+      apiFetch: async (url: string) => ({
+        ok: url === '/api/remote/relay-token',
+        json: async () => ({ token: 'tok-transcript' }),
+      }),
+    });
+    const socket = new FakeWebSocket('ws://localhost:9292/ws');
+    let created!: () => void;
+    const ready = new Promise<void>(resolve => { created = resolve; });
+    const connecting = client.connectLive({
+      deviceId: '55'.repeat(16),
+      relayUrl: socket.url,
+      routingId,
+      hostX25519PubHex: bytesToHex(host.pubRaw),
+      hostEd25519PubHex: '77'.repeat(32),
+      webSocketFactory: () => { created(); return socket as unknown as WebSocket; },
+    });
+    await ready;
+    socket.emit('open', {});
+    let seq = 0n;
+    const deliver = (ciphertext: Uint8Array) => {
+      socket.emit('message', {
+        data: encodeRelayMsg({
+          type: 'Packet',
+          header: { routing_id: hexToBytes(routingId), session_epoch: 1n, seq: ++seq, flags: 0 },
+          ciphertext,
+        }),
+      });
+    };
+    const msg1Frame = decodeRelayMsg(socket.sent[1]);
+    if (msg1Frame.type !== 'Packet') throw new Error('expected packet');
+    deliver(responder.respond(msg1Frame.ciphertext).msg2);
+
+    const sendEnv = (body: object) => {
+      const hex = wasm.encode_envelope_hex(JSON.stringify({
+        session_id: 'claude-live-1',
+        session_epoch: '1',
+        seq: String(seq),
+        timestamp_ms: '1700000000123',
+        body,
+      }), 'RichMobile');
+      expect(hexToBytes(hex)[2]).toBe(body && 'Transcript' in body ? 9 : 1);
+      deliver(responder.encrypt(hexToBytes(hex)));
+    };
+
+    sendEnv({ Event: { Status: { tier: 'NativeRpc', status: 'Running' } } });
+    expect((await connecting).ok).toBe(true);
+    sendEnv({
+      Transcript: {
+        Batch: {
+          cursor: '9007199254740993',
+          entries: [
+            {
+              id: 't-1',
+              role: 'User',
+              title: null,
+              body: 'Run tests',
+              is_error: false,
+              timestamp_ms: '1700000000100',
+            },
+            {
+              id: 't-2',
+              role: 'ToolUse',
+              title: 'Bash',
+              body: 'bun test',
+              is_error: false,
+              timestamp_ms: '1700000000200',
+            },
+          ],
+        },
+      },
+    });
+
+    const liveSession = client.getState().sessions.find(s => s.id === 'claude-live-1')!;
+    expect(liveSession.transcriptCursor).toBe('9007199254740993');
+    expect(liveSession.transcript.map((e: any) => e.id)).toEqual(['t-1', 't-2']);
+    expect(liveSession.items).toEqual([]);
+    client.dispose();
+  });
+
+  test('renders all 7 roles safely (no XSS, no inline styles), danger tone on error ToolResult, collapsed Thinking, and diffView reuse', () => {
+    const xssTitle = '<img src=x onerror=alert(1)>';
+    const xssBody = '<script>alert("xss")</script>';
+    const entries = [
+      { id: 'r1', role: 'User', title: null, body: xssBody, is_error: false, timestamp_ms: '1700000000100' },
+      { id: 'r2', role: 'Assistant', title: xssTitle, body: 'All checks passed.', is_error: false, timestamp_ms: '1700000000200' },
+      { id: 'r3', role: 'ToolUse', title: 'Bash', body: 'bun test', is_error: false, timestamp_ms: '1700000000300' },
+      { id: 'r4', role: 'ToolResult', title: 'Bash output', body: 'exit 1: boom', is_error: true, timestamp_ms: '1700000000400' },
+      { id: 'r5', role: 'ToolResult', title: 'Read output', body: 'ok', is_error: false, timestamp_ms: '1700000000450' },
+      { id: 'r6', role: 'Thinking', title: 'Reasoning', body: 'Evaluating options.', is_error: false, timestamp_ms: '1700000000500' },
+      { id: 'r7', role: 'Diff', title: 'web/app.js', body: '@@ -1,2 +1,2 @@\n-old\n+new', is_error: false, timestamp_ms: '1700000000600' },
+      { id: 'r8', role: 'System', title: 'Hook', body: 'Session resumed', is_error: false, timestamp_ms: '1700000000700' },
+    ];
+
+    const session = {
+      ...buildDemoSessions().find(s => s.tier === 'NativeRpc')!,
+      transcript: entries,
+      transcriptCursor: '128',
+    };
+    const stream = renderCardsStream(session) as unknown as MockElement;
+    const nodes = walk(stream);
+
+    // Every entry rendered, zero script/img elements injected, zero inline style attributes
+    expect(nodes.some(n => n.tag === 'script')).toBe(false);
+    expect(nodes.some(n => n.tag === 'img')).toBe(false);
+    for (const el of nodes) {
+      expect(el.getAttribute('style')).toBeNull();
+    }
+    expect(stream.textContent).toContain(xssBody);
+    expect(stream.textContent).toContain(xssTitle);
+
+    const byId = (id: string) => nodes.find(n => n.getAttribute('data-entry-id') === id)!;
+    expect(byId('r1').getAttribute('data-role')).toBe('User');
+    expect(byId('r2').getAttribute('data-role')).toBe('Assistant');
+    expect(byId('r3').tag).toBe('details');
+    expect(byId('r3').open).toBe(false);
+
+    // Error ToolResult uses danger tone + circle-alert Lucide icon + Error pill
+    const errNode = byId('r4');
+    expect(errNode.tag).toBe('details');
+    expect(errNode.getAttribute('data-error')).toBe('true');
+    expect(errNode.getAttribute('data-tone')).toBe('danger');
+    expect(walk(errNode).some(n => n.getAttribute('data-icon') === 'circle-alert')).toBe(true);
+    expect(errNode.textContent).toContain('Error');
+
+    // Non-error ToolResult stays neutral
+    const okNode = byId('r5');
+    expect(okNode.getAttribute('data-error')).toBe('false');
+    expect(okNode.getAttribute('data-tone')).toBe('neutral');
+
+    // Thinking is collapsed by default
+    const thinking = byId('r6');
+    expect(thinking.tag).toBe('details');
+    expect(thinking.open).toBe(false);
+    expect(thinking.hasAttribute('open')).toBe(false);
+
+    // Diff reuses shared diffView primitive
+    const diffNode = byId('r7');
+    expect(walk(diffNode).some(n => (n.attrs.class || '').includes('ds-diff'))).toBe(true);
+    expect(diffNode.textContent).toContain('web/app.js');
+    expect(diffNode.textContent).toContain('+1');
+    expect(diffNode.textContent).toContain('−1');
+
+    // System subtle note
+    const sysNode = byId('r8');
+    expect(sysNode.getAttribute('data-role')).toBe('System');
+    expect(sysNode.textContent).toContain('Hook: Session resumed');
+
+    // ObservedHook also shows transcript automatically when non-empty
+    const obsSession = {
+      ...buildDemoSessions().find(s => s.tier === 'ObservedHook')!,
+      transcript: [entries[0]],
+    };
+    const obsStream = renderCardsStream(obsSession) as unknown as MockElement;
+    expect(walk(obsStream).some(n => (n.attrs.class || '').includes('ds-rc-transcript'))).toBe(true);
+
+    // Empty transcript preserves fallback output items
+    const fallbackSession = buildDemoSessions().find(s => s.tier === 'NativeRpc')!;
+    expect(fallbackSession.transcript).toEqual([]);
+    const fallbackStream = renderCardsStream(fallbackSession) as unknown as MockElement;
+    expect(walk(fallbackStream).some(n => (n.attrs.class || '').includes('ds-rc-transcript'))).toBe(false);
+    expect(fallbackStream.textContent).toContain('refresh token rotation handler');
+
+    // LivePty does NOT switch to transcript automatically
+    const ptySession = {
+      ...buildDemoSessions().find(s => s.tier === 'LivePty')!,
+      transcript: [entries[0]],
+    };
+    const ptyStream = renderCardsStream(ptySession) as unknown as MockElement;
+    expect(walk(ptyStream).some(n => (n.attrs.class || '').includes('ds-rc-transcript'))).toBe(false);
+
+    // Direct renderTranscript handles empty array safely
+    const emptyTx = renderTranscript([], session) as unknown as MockElement;
+    expect(emptyTx.children).toEqual([]);
   });
 });
