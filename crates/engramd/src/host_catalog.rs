@@ -29,6 +29,39 @@ const AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
 /// it is a wrapper, never a real agent, so it can never be spawned.
 pub const SHIM_MARKER: &str = "edith-shim";
 
+static DAEMON_STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Eagerly initialize the monotonic daemon start timestamp.
+pub fn init_daemon_uptime() {
+    let _ = *DAEMON_STARTED;
+}
+
+/// Monotonic daemon uptime in seconds.
+pub fn daemon_uptime_sec() -> u64 {
+    DAEMON_STARTED.elapsed().as_secs()
+}
+
+/// Validate `EDITH_HOST_KIND` against the strict allowlist `"mac" | "linux" | "cloud"`,
+/// defaulting to `"mac"` on macOS and `"linux"` otherwise.
+pub fn resolve_host_kind(env_val: Option<&str>) -> &'static str {
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("mac") => "mac",
+        Some("linux") => "linux",
+        Some("cloud") => "cloud",
+        _ => {
+            if cfg!(target_os = "macos") {
+                "mac"
+            } else {
+                "linux"
+            }
+        }
+    }
+}
+
+pub fn host_kind() -> &'static str {
+    resolve_host_kind(std::env::var("EDITH_HOST_KIND").ok().as_deref())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnAgent {
     pub id: &'static str,
@@ -603,6 +636,10 @@ pub fn catalog_record(
         let data = json!({
             "v": CATALOG_VERSION,
             "host": sanitize(host, 160),
+            "hostKind": host_kind(),
+            "hostOs": std::env::consts::OS,
+            "hostArch": std::env::consts::ARCH,
+            "uptimeSec": daemon_uptime_sec(),
             "caps": caps,
             "features": ["terminal_ext_v1"],
             "limits": { "maxRemoteSessions": MAX_REMOTE_SESSIONS },
@@ -978,6 +1015,10 @@ mod tests {
             serde_json::from_str(record.strip_prefix(HOST_CATALOG_PREFIX).unwrap()).unwrap();
         assert_eq!(json["v"], 1);
         assert_eq!(json["caps"], 31);
+        assert!(matches!(json["hostKind"].as_str(), Some("mac" | "linux" | "cloud")));
+        assert_eq!(json["hostOs"], std::env::consts::OS);
+        assert_eq!(json["hostArch"], std::env::consts::ARCH);
+        assert!(json["uptimeSec"].as_u64().is_some());
         assert_eq!(json["features"], json!(["terminal_ext_v1"]));
         assert_eq!(json["limits"]["maxRemoteSessions"], 8);
         assert_eq!(json["agents"][0], json!({"id":"claude","label":"Claude Code","installed":true,"wrapped":false}));
@@ -987,6 +1028,21 @@ mod tests {
         // Oldest repositories are dropped first when the frame is small.
         let small = catalog_record("Ani's Mac\u{202e}", 31, &agents, repos, record.len() - 10);
         assert!(small.contains("engram") && !small.contains("\"old\""));
+    }
+
+    #[test]
+    fn host_kind_allowlist_and_uptime() {
+        assert_eq!(resolve_host_kind(Some("mac")), "mac");
+        assert_eq!(resolve_host_kind(Some("linux")), "linux");
+        assert_eq!(resolve_host_kind(Some("cloud")), "cloud");
+        assert_eq!(resolve_host_kind(Some("  CLOUD ")), "cloud");
+        let fallback = if cfg!(target_os = "macos") { "mac" } else { "linux" };
+        assert_eq!(resolve_host_kind(None), fallback);
+        assert_eq!(resolve_host_kind(Some("")), fallback);
+        assert_eq!(resolve_host_kind(Some("windows")), fallback);
+        assert_eq!(resolve_host_kind(Some("cloud;rm -rf /")), fallback);
+        init_daemon_uptime();
+        let _ = daemon_uptime_sec();
     }
 
     #[test]
