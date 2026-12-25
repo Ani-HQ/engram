@@ -287,9 +287,18 @@ fn codex_filename_matches_sid(name: &str, sid: &str) -> bool {
     let Some(stem) = name.strip_suffix(".jsonl") else {
         return false;
     };
-    stem == sid
-        || stem.ends_with(&format!("-{sid}"))
-        || stem.ends_with(&format!("_{sid}"))
+    if stem == sid {
+        return true;
+    }
+    // Only match exact `<sid>.jsonl` or Codex's `rollout-<timestamp>-<sid>.jsonl`,
+    // never arbitrary prefixed siblings like `other-<sid>.jsonl`.
+    if let Some(rest) = stem.strip_prefix("rollout-") {
+        if let Some(prefix) = rest.strip_suffix(&format!("-{sid}")) {
+            return !prefix.is_empty()
+                && prefix.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'T' | b'Z' | b':' | b'.'));
+        }
+    }
+    false
 }
 
 pub fn discover_transcript(
@@ -1665,8 +1674,10 @@ mod tests {
     #[test]
     fn codex_sid_boundary_and_same_inode_rewrite_and_dedup() {
         assert!(codex_filename_matches_sid("rollout-2026-cx-valid-42.jsonl", "cx-valid-42"));
-        assert!(codex_filename_matches_sid("rollout_2026_cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(codex_filename_matches_sid("rollout-2026-12-25T10-00-00-cx-valid-42.jsonl", "cx-valid-42"));
         assert!(codex_filename_matches_sid("cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(!codex_filename_matches_sid("other-cx-valid-42.jsonl", "cx-valid-42"));
+        assert!(!codex_filename_matches_sid("rollout-2026-other-cx-valid-42.jsonl", "cx-valid-42"));
         assert!(!codex_filename_matches_sid("rollout-2026-cx-valid-421.jsonl", "cx-valid-42"));
         assert!(!codex_filename_matches_sid("rollout-2026-cx-valid-42-extra.jsonl", "cx-valid-42"));
 
