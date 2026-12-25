@@ -1,0 +1,31 @@
+{
+  "name": "@ani-hq/edith-ide-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Zero-dependency TypeScript SDK and extension scaffold for the engramd Universal IDE Bridge (/ide/sessions/*)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ani-HQ/engram.git",
+    "directory": "packages/edith-ide-bridge"
+  },
+  "keywords": ["edith", "engram", "ide-bridge", "antigravity", "cursor", "vscode", "windsurf"],
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./client": {
+      "types": "./src/client.ts",
+      "import": "./src/client.ts"
+    }
+  },
+  "files": [
+    "src",
+    "extension",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  }
+}

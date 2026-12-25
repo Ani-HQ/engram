@@ -1,0 +1,79 @@
+{
+  "name": "edith-ide-bridge",
+  "displayName": "Edith IDE Bridge",
+  "description": "Connect VS Code, Cursor, Antigravity, or Windsurf sessions to engramd's local Universal IDE Bridge.",
+  "version": "0.1.0",
+  "publisher": "edith",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:edithBridge.connect",
+    "onCommand:edithBridge.disconnect",
+    "onCommand:edithBridge.pushStatus"
+  ],
+  "main": "./src/extension.ts",
+  "contributes": {
+    "commands": [
+      {
+        "command": "edithBridge.connect",
+        "title": "Edith Bridge: Connect Session"
+      },
+      {
+        "command": "edithBridge.disconnect",
+        "title": "Edith Bridge: Disconnect Session"
+      },
+      {
+        "command": "edithBridge.pushStatus",
+        "title": "Edith Bridge: Push Status Event"
+      }
+    ],
+    "configuration": {
+      "title": "Edith IDE Bridge",
+      "properties": {
+        "edithBridge.ide": {
+          "type": "string",
+          "enum": ["auto", "antigravity", "cursor", "vscode", "windsurf"],
+          "default": "auto",
+          "description": "IDE identifier reported to engramd."
+        },
+        "edithBridge.socketPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for engramd Unix socket path (defaults to ~/.local/share/engram/engramd.sock)."
+        },
+        "edithBridge.baseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional loopback HTTP base URL (e.g. http://127.0.0.1:8787). Leave empty to use Unix socket."
+        },
+        "edithBridge.tokenPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for local hub token file (defaults to ~/.local/share/engram/hub-token)."
+        },
+        "edithBridge.heartbeatIntervalMs": {
+          "type": "number",
+          "default": 10000,
+          "minimum": 1000,
+          "maximum": 25000,
+          "description": "Heartbeat interval in milliseconds (must stay below the 30s daemon TTL)."
+        },
+        "edithBridge.pollIntervalMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 250,
+          "description": "Command polling interval in milliseconds."
+        },
+        "edithBridge.autoConnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically register the active workspace session on activation."
+        }
+      }
+    }
+  }
+}
