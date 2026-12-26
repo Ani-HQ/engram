@@ -91,6 +91,10 @@ struct SurfaceView: View {
     private var hasActions: Bool { !doc.actions.isEmpty }
     private var showReadOnlyBadge: Bool { !canInteract && hasActions }
     private var actionsEnabled: Bool { canInteract && sendingActionID == nil && onAction != nil }
+    private var totalSelectedCount: Int {
+        doc.collectSelectedIDs(choices: selectedChoiceIDs, checked: checkedIDs).count
+    }
+    private var atSelectionLimit: Bool { totalSelectedCount >= SurfaceBounds.maxSelectedIDs }
 
     var body: some View {
         SurfaceCard(
@@ -113,6 +117,12 @@ struct SurfaceView: View {
 
                 if let actionError {
                     Notice(text: actionError, icon: "circle-alert", tone: .danger)
+                }
+
+                if canInteract && atSelectionLimit {
+                    Text("Selection limit reached (\(SurfaceBounds.maxSelectedIDs) max)")
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
                 }
 
                 if hasActions {
@@ -380,7 +390,7 @@ struct SurfaceView: View {
                         .contentShape(RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
                     }
                     .buttonStyle(TactilePressStyle(cornerRadius: DS.rControl))
-                    .disabled(!canInteract || sendingActionID != nil)
+                    .disabled(!canInteract || sendingActionID != nil || (multi && !isSelected && atSelectionLimit))
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                     .accessibilityHint(multi ? "Toggles option" : "Selects option")
                 }
@@ -457,7 +467,7 @@ struct SurfaceView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePressStyle(cornerRadius: 0))
-                .disabled(!canInteract || sendingActionID != nil)
+                .disabled(!canInteract || sendingActionID != nil || (!isChecked && atSelectionLimit))
                 .accessibilityValue(isChecked ? "Checked" : "Unchecked")
                 .accessibilityHint("Toggles checklist item")
             }
@@ -655,8 +665,13 @@ struct SurfaceView: View {
         UISelectionFeedbackGenerator().selectionChanged()
         var current = selectedChoiceIDs[groupID] ?? []
         if multi {
-            if current.contains(optionID) { current.remove(optionID) }
-            else { current.insert(optionID) }
+            if current.contains(optionID) {
+                current.remove(optionID)
+            } else if !atSelectionLimit {
+                current.insert(optionID)
+            } else {
+                return
+            }
         } else {
             current = [optionID]
         }
@@ -666,8 +681,13 @@ struct SurfaceView: View {
     private func toggleChecklist(groupID: String, itemID: String) {
         UISelectionFeedbackGenerator().selectionChanged()
         var current = checkedIDs[groupID] ?? []
-        if current.contains(itemID) { current.remove(itemID) }
-        else { current.insert(itemID) }
+        if current.contains(itemID) {
+            current.remove(itemID)
+        } else if !atSelectionLimit {
+            current.insert(itemID)
+        } else {
+            return
+        }
         checkedIDs[groupID] = current
     }
 

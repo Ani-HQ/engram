@@ -180,7 +180,7 @@ const TEST_TOKEN = "test-local-token-abc123";
 
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "edith-ide-bridge-"));
-  tokenFile = path.join(tmpDir, "hub-token");
+  tokenFile = path.join(tmpDir, "hub.token");
   fs.writeFileSync(tokenFile, `${TEST_TOKEN}\n`, { mode: 0o600 });
   activeServers = [];
 });
@@ -670,5 +670,104 @@ describe("extension scaffold", () => {
       ),
     ).toBe(true);
     expect(messages.some((m) => m.includes("connected"))).toBe(true);
+  });
+
+  test("preserves colons in sessionId without percent-encoding", async () => {
+    const { mock, baseUrl } = await startHttpMock(defaultBridgeHandler(TEST_TOKEN));
+    const client = new EdithIdeBridgeClient({ baseUrl, token: TEST_TOKEN });
+    await client.heartbeat("antigravity:sess:1");
+    await client.pollCommands("antigravity:sess:1");
+    expect(mock.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      "POST /ide/sessions/antigravity:sess:1/heartbeat",
+      "GET /ide/sessions/antigravity:sess:1/commands",
+    ]);
+  });
+
+  test("omitting onCommand registers read-only capabilities and skips polling", async () => {
+    let registeredCaps: string[] | undefined;
+    let polledCommands = false;
+    const { baseUrl } = await startHttpMock((req, res) => {
+      if (req.url === "/ide/sessions/register") {
+        registeredCaps = (req.body as { capabilities?: string[] })?.capabilities;
+        sendJson(res, 200, { ok: true, sessionId: "ro-1", heartbeatTtlMs: 30_000 });
+        return;
+      }
+      if (req.url?.endsWith("/commands")) {
+        polledCommands = true;
+        sendJson(res, 200, { ok: true, commands: [] });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+    });
+    const hostApi: ExtensionHostApi = {
+      env: { appName: "Cursor" },
+      workspace: {
+        workspaceFolders: [{ name: "engram", uri: { fsPath: "/tmp/engram" } }],
+        getConfiguration: () => ({
+          get<T>(key: string, def?: T): T | undefined {
+            if (key === "baseUrl") return baseUrl as T;
+            if (key === "tokenPath") return tokenFile as T;
+            if (key === "autoConnect") return true as T;
+            if (key === "pollIntervalMs") return 20 as T;
+            return def;
+          },
+        }),
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      window: { showInformationMessage: () => {}, showWarningMessage: () => {} },
+    };
+    const context: ExtensionContextLike = { subscriptions: [] };
+    const adapter = await activate(context, hostApi, { sessionId: "ro-1" });
+    await new Promise((r) => setTimeout(r, 80));
+    await adapter.disconnect();
+    expect(registeredCaps).toEqual(["transcript", "surface"]);
+    expect(polledCommands).toBe(false);
+  });
+
+  test("404 on heartbeat triggers clean re-registration", async () => {
+    let registers = 0;
+    let heartbeats = 0;
+    const { baseUrl } = await startHttpMock((req, res) => {
+      if (req.url === "/ide/sessions/register") {
+        registers += 1;
+        sendJson(res, 200, { ok: true, sessionId: "rec-1", heartbeatTtlMs: 30_000 });
+        return;
+      }
+      if (req.url === "/ide/sessions/rec-1/heartbeat") {
+        heartbeats += 1;
+        if (heartbeats === 1) {
+          sendJson(res, 404, { error: "session_not_found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, lastHeartbeatMs: Date.now() });
+        return;
+      }
+      sendJson(res, 200, { ok: true, commands: [] });
+    });
+    const hostApi: ExtensionHostApi = {
+      env: { appName: "Antigravity" },
+      workspace: {
+        workspaceFolders: [{ name: "engram", uri: { fsPath: "/tmp/engram" } }],
+        getConfiguration: () => ({
+          get<T>(key: string, def?: T): T | undefined {
+            if (key === "baseUrl") return baseUrl as T;
+            if (key === "tokenPath") return tokenFile as T;
+            if (key === "autoConnect") return true as T;
+            return def;
+          },
+        }),
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      window: { showInformationMessage: () => {}, showWarningMessage: () => {} },
+    };
+    const adapter = await activate({ subscriptions: [] }, hostApi, {
+      sessionId: "rec-1",
+      heartbeatIntervalMs: 25,
+    });
+    for (let i = 0; i < 40 && registers < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await adapter.disconnect();
+    expect(registers).toBeGreaterThanOrEqual(2);
   });
 });

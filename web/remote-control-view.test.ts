@@ -2049,7 +2049,7 @@ describe('ephemeral live visual surfaces (MessageBody::Surface tag 10)', () => {
         timestamp_ms: '1700000000500',
         body,
       }), 'RichMobile');
-      const expectedTag = 'Surface' in body ? 10 : 1;
+      const expectedTag = 'Surface' in body ? 10 : 'Ack' in body ? 5 : 1;
       expect(hexToBytes(hex)[2]).toBe(expectedTag);
       deliver(responder.encrypt(hexToBytes(hex)));
     };
@@ -2078,7 +2078,20 @@ describe('ephemeral live visual surfaces (MessageBody::Surface tag 10)', () => {
       selectedIds: ['canary', 'chk-tests'],
       note: 'Proceed with canary',
     });
-    expect(interactRes).toEqual({ ok: true, exampleOnly: false, pendingHostConfirmation: true });
+    expect(interactRes).toEqual({ ok: true, exampleOnly: false, pendingHostConfirmation: true, seq: '2' });
+    // Duplicate in-flight click is rejected while awaiting host Ack.
+    expect(client.sendSurfaceInteraction('claude-surface-1', {
+      surfaceId: 'surf-deploy-1',
+      rev: '2',
+      actionId: 'ship',
+      selectedIds: ['canary'],
+      note: 'dup',
+    })).toEqual({ ok: false, reason: 'action_in_flight' });
+    // Host Ack clears pendingAction and marks interaction confirmed.
+    sendEnv({ Ack: { seq: '2' } });
+    const confirmed = client.getState().sessions.find(s => s.id === 'claude-surface-1')!.surfaces[0];
+    expect(confirmed.pendingAction).toBeNull();
+    expect(confirmed.lastInteraction?.confirmed).toBe(true);
     expect(socket.sent.length).toBe(beforeSentCount + 1);
     const outFrame = decodeRelayMsg(socket.sent[socket.sent.length - 1]);
     if (outFrame.type !== 'Packet') throw new Error('expected outbound packet');
@@ -2161,9 +2174,9 @@ describe('ephemeral live visual surfaces (MessageBody::Surface tag 10)', () => {
     expect(client.applySurfaceUpdate(pty.id, buildAllBlocksSurface()).ok).toBe(true);
     expect(client.applySurfaceUpdate(obs.id, buildAllBlocksSurface()).ok).toBe(true);
 
-    // ObservedHook and LivePty do not have STEER capability
+    // ObservedHook does not allow surface interactions; writable LivePty matches iOS.
     expect(client.sendSurfaceInteraction(obs.id, { surfaceId: 'surf-deploy-1', rev: '2', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'tier_read_only' });
-    expect(client.sendSurfaceInteraction(pty.id, { surfaceId: 'surf-deploy-1', rev: '2', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'tier_read_only' });
+    expect(client.sendSurfaceInteraction(pty.id, { surfaceId: 'surf-deploy-1', rev: '2', actionId: 'ship', selectedIds: [] }).ok).toBe(true);
 
     // Stale rev rejected
     expect(client.sendSurfaceInteraction(native.id, { surfaceId: 'surf-deploy-1', rev: '1', actionId: 'ship', selectedIds: [] })).toEqual({ ok: false, reason: 'stale_surface_rev' });

@@ -2114,7 +2114,8 @@ function readGroupSelection(selectedByGroup, groupId) {
   return entry instanceof Set ? new Set(entry) : new Set(Array.isArray(entry) ? entry : []);
 }
 
-function renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSelect }) {
+function renderSurfaceBlock(block, { surfaceId, draftScope = '', selectedByGroup, disabled, onSelect }) {
+  const focusScope = draftScope ? `${draftScope}:` : '';
   if (!block || typeof block !== 'object') return null;
 
   if (block.Markdown) {
@@ -2187,6 +2188,7 @@ function renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSel
       input.type = multi ? 'checkbox' : 'radio';
       input.name = `ds-surface-${surfaceId}-${groupId}`;
       input.value = String(opt.id || '');
+      input.setAttribute('data-focus-key', `surface-choice:${focusScope}${surfaceId}:${groupId}:${opt.id}`);
       input.checked = isChecked;
       input.disabled = Boolean(disabled);
       input.addEventListener('change', () => {
@@ -2240,6 +2242,7 @@ function renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSel
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.value = String(item.id || '');
+      input.setAttribute('data-focus-key', `surface-check:${focusScope}${surfaceId}:${groupId}:${item.id}`);
       input.checked = isChecked;
       input.disabled = Boolean(disabled);
       input.addEventListener('change', () => {
@@ -2432,7 +2435,7 @@ export function surfaceCard(doc = {}, {
     const body = document.createElement('div');
     body.setAttribute('class', 'ds-surface-body');
     for (const block of blocks) {
-      const rendered = renderSurfaceBlock(block, { surfaceId, selectedByGroup, disabled, onSelect });
+      const rendered = renderSurfaceBlock(block, { surfaceId, draftScope, selectedByGroup, disabled, onSelect });
       if (rendered) body.append(rendered);
     }
     card.append(body);

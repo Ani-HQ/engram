@@ -123,8 +123,18 @@ export interface HeartbeatResponse {
   lastHeartbeatMs: number;
 }
 
+export type IdeSessionStatus =
+  | "working"
+  | "running"
+  | "waiting"
+  | "idle"
+  | "blocked"
+  | "error"
+  | "failed"
+  | "completed";
+
 export interface PushEventsInput {
-  status?: string;
+  status?: IdeSessionStatus;
   transcript?: TranscriptEntry[];
   surface?: SurfaceDoc;
 }
@@ -171,7 +181,7 @@ export interface EdithIdeBridgeClientOptions {
   allowNonLoopback?: boolean;
   /** Explicit `X-Engram-Local-Token` value. Takes precedence over `tokenPath`. */
   token?: string;
-  /** Path to the local hub token file. Defaults to `~/.local/share/engram/hub-token`. */
+  /** Path to the local hub token file. Defaults to `~/.local/share/engram/hub.token`. */
   tokenPath?: string;
   /** Per-request timeout in milliseconds. Defaults to `10_000`. */
   timeoutMs?: number;
@@ -469,7 +479,9 @@ export class EdithIdeBridgeClient {
   }
 
   private sessionSegment(sessionId: string): string {
-    return encodeURIComponent(assertNonEmptyString("sessionId", sessionId));
+    const clean = assertNonEmptyString("sessionId", sessionId);
+    // Preserve ':' (allowed by engramd's session_id validator) while encoding unsafe chars.
+    return encodeURIComponent(clean).replace(/%3A/gi, ":");
   }
 
   private computeBackoffMs(attempt: number): number {

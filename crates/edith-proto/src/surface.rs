@@ -366,8 +366,47 @@ impl SurfaceExt {
                 {
                     return Err(WireError::InvalidSurface);
                 }
+                let mut seen_groups: [&str; MAX_SURFACE_BLOCKS] = [""; MAX_SURFACE_BLOCKS];
+                let mut group_count = 0usize;
+                let mut seen_selectables: [&str; MAX_SURFACE_BLOCKS * MAX_SURFACE_CHECKLIST] =
+                    [""; MAX_SURFACE_BLOCKS * MAX_SURFACE_CHECKLIST];
+                let mut selectable_count = 0usize;
                 for block in &doc.blocks {
                     validate_block(block)?;
+                    match block {
+                        SurfaceBlock::Choices {
+                            group_id, options, ..
+                        } => {
+                            if seen_groups[..group_count].contains(&group_id.as_str()) {
+                                return Err(WireError::InvalidSurface);
+                            }
+                            seen_groups[group_count] = group_id.as_str();
+                            group_count += 1;
+                            for opt in options {
+                                if seen_selectables[..selectable_count].contains(&opt.id.as_str()) {
+                                    return Err(WireError::InvalidSurface);
+                                }
+                                seen_selectables[selectable_count] = opt.id.as_str();
+                                selectable_count += 1;
+                            }
+                        }
+                        SurfaceBlock::Checklist { group_id, items } => {
+                            if seen_groups[..group_count].contains(&group_id.as_str()) {
+                                return Err(WireError::InvalidSurface);
+                            }
+                            seen_groups[group_count] = group_id.as_str();
+                            group_count += 1;
+                            for item in items {
+                                if seen_selectables[..selectable_count].contains(&item.id.as_str())
+                                {
+                                    return Err(WireError::InvalidSurface);
+                                }
+                                seen_selectables[selectable_count] = item.id.as_str();
+                                selectable_count += 1;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 let mut seen: [&str; MAX_SURFACE_ACTIONS] = [""; MAX_SURFACE_ACTIONS];
                 for (idx, action) in doc.actions.iter().enumerate() {
@@ -404,5 +443,64 @@ impl SurfaceExt {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn rejects_duplicate_group_and_selectable_ids_across_blocks() {
+        let base = SurfaceDoc {
+            surface_id: "s1".into(),
+            rev: 1,
+            title: "Choices".into(),
+            subtitle: None,
+            kind: SurfaceKind::Decision,
+            blocks: vec![
+                SurfaceBlock::Choices {
+                    group_id: "g1".into(),
+                    prompt: "First".into(),
+                    multi: false,
+                    options: vec![SurfaceChoice {
+                        id: "opt-1".into(),
+                        label: "One".into(),
+                        description: None,
+                    }],
+                },
+                SurfaceBlock::Choices {
+                    group_id: "g1".into(),
+                    prompt: "Second".into(),
+                    multi: false,
+                    options: vec![SurfaceChoice {
+                        id: "opt-2".into(),
+                        label: "Two".into(),
+                        description: None,
+                    }],
+                },
+            ],
+            actions: vec![],
+            timestamp_ms: 1,
+        };
+        assert_eq!(
+            SurfaceExt::Update(base.clone()).validate(),
+            Err(WireError::InvalidSurface)
+        );
+
+        let mut dup_opt = base;
+        dup_opt.blocks[1] = SurfaceBlock::Checklist {
+            group_id: "g2".into(),
+            items: vec![SurfaceChecklistItem {
+                id: "opt-1".into(),
+                label: "Duplicate".into(),
+                checked: false,
+            }],
+        };
+        assert_eq!(
+            SurfaceExt::Update(dup_opt).validate(),
+            Err(WireError::InvalidSurface)
+        );
     }
 }

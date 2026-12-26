@@ -2,15 +2,28 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import {
   BridgeAuthError,
+  BridgeHttpError,
   DEFAULT_COMMAND_INTERVAL_MS,
   EdithIdeBridgeClient,
   type BridgeCommand,
   type EdithIdeBridgeClientOptions,
   type IdeKind,
+  type IdeSessionStatus,
 } from "../../src/index.ts";
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CAPABILITIES = ["transcript", "surface", "steer", "interrupt"] as const;
+export const DEFAULT_READ_ONLY_CAPABILITIES = ["transcript", "surface"] as const;
+const VALID_SESSION_STATUSES = new Set<IdeSessionStatus>([
+  "working",
+  "running",
+  "waiting",
+  "idle",
+  "blocked",
+  "error",
+  "failed",
+  "completed",
+]);
 
 export interface Disposable {
   dispose(): void;
@@ -122,6 +135,7 @@ export class IdeBridgeExtensionAdapter implements Disposable {
   private loopAbort?: AbortController;
   private loopPromise?: Promise<void>;
   private connected = false;
+  private reconnecting = false;
 
   constructor(api: ExtensionHostApi, options: BridgeAdapterOptions = {}) {
     this.api = api;
@@ -160,18 +174,34 @@ export class IdeBridgeExtensionAdapter implements Disposable {
       this.options.pollIntervalMs ??
       (configuredPoll && configuredPoll > 0 ? configuredPoll : DEFAULT_COMMAND_INTERVAL_MS);
 
+    const defaultCaps = this.options.onCommand
+      ? DEFAULT_CAPABILITIES
+      : DEFAULT_READ_ONLY_CAPABILITIES;
     const registered = await client.registerSession({
       ide,
       sessionId,
       repo,
       cwd,
       title,
-      capabilities: this.options.capabilities ?? [...DEFAULT_CAPABILITIES],
+      capabilities: this.options.capabilities ?? [...defaultCaps],
     });
 
     this.client = client;
     this.sessionId = registered.sessionId || sessionId;
     this.connected = true;
+
+    const handleMissingSession = async () => {
+      if (this.reconnecting) return;
+      this.reconnecting = true;
+      try {
+        await this.disconnect();
+        await this.connect();
+      } catch (err) {
+        this.options.onError?.(err);
+      } finally {
+        this.reconnecting = false;
+      }
+    };
 
     this.heartbeatTimer = setInterval(() => {
       if (!this.connected || !this.client || !this.sessionId) return;
@@ -182,6 +212,8 @@ export class IdeBridgeExtensionAdapter implements Disposable {
             "Edith Bridge authentication failed; session disconnected.",
           );
           void this.disconnect();
+        } else if (err instanceof BridgeHttpError && err.status === 404) {
+          void handleMissingSession();
         }
       });
     }, heartbeatIntervalMs);
@@ -190,33 +222,36 @@ export class IdeBridgeExtensionAdapter implements Disposable {
       this.heartbeatTimer.unref();
     }
 
-    const controller = new AbortController();
-    this.loopAbort = controller;
-    this.loopPromise = client.startCommandLoop({
-      sessionId: this.sessionId,
-      intervalMs: pollIntervalMs,
-      signal: controller.signal,
-      onCommand: async (command) => {
-        if (this.options.onCommand) {
-          await this.options.onCommand(command);
-        }
-      },
-      onError: (err) => {
-        this.options.onError?.(err);
-        if (err instanceof BridgeAuthError) {
-          this.api.window.showWarningMessage(
-            "Edith Bridge authentication failed; polling stopped.",
-          );
-          void this.disconnect();
-        }
-      },
-    });
+    if (this.options.onCommand) {
+      const handler = this.options.onCommand;
+      const controller = new AbortController();
+      this.loopAbort = controller;
+      this.loopPromise = client.startCommandLoop({
+        sessionId: this.sessionId,
+        intervalMs: pollIntervalMs,
+        signal: controller.signal,
+        onCommand: async (command) => {
+          await handler(command);
+        },
+        onError: (err) => {
+          this.options.onError?.(err);
+          if (err instanceof BridgeAuthError) {
+            this.api.window.showWarningMessage(
+              "Edith Bridge authentication failed; polling stopped.",
+            );
+            void this.disconnect();
+          } else if (err instanceof BridgeHttpError && err.status === 404) {
+            void handleMissingSession();
+          }
+        },
+      });
+    }
 
     this.api.window.showInformationMessage(`Edith Bridge connected (${this.sessionId}).`);
     return this.sessionId;
   }
 
-  async pushStatus(status: string): Promise<void> {
+  async pushStatus(status: IdeSessionStatus): Promise<void> {
     if (!this.connected || !this.client || !this.sessionId) {
       throw new Error("Edith Bridge is not connected");
     }
@@ -277,9 +312,13 @@ export async function activate(
     adapter,
     api.commands.registerCommand("edithBridge.connect", () => adapter.connect()),
     api.commands.registerCommand("edithBridge.disconnect", () => adapter.disconnect()),
-    api.commands.registerCommand("edithBridge.pushStatus", (status?: unknown) =>
-      adapter.pushStatus(typeof status === "string" && status.trim() ? status : "running"),
-    ),
+    api.commands.registerCommand("edithBridge.pushStatus", (status?: unknown) => {
+      const normalized =
+        typeof status === "string" && VALID_SESSION_STATUSES.has(status as IdeSessionStatus)
+          ? (status as IdeSessionStatus)
+          : "running";
+      return adapter.pushStatus(normalized);
+    }),
   );
 
   const autoConnect = api.workspace.getConfiguration("edithBridge").get<boolean>("autoConnect", true);

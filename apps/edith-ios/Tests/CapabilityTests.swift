@@ -199,14 +199,18 @@ final class CapabilityTests: XCTestCase {
         XCTAssertNotNil(relay.hostCatalog)
         XCTAssertTrue(relay.canSpawn)
 
-        // Stripped catalog with caps=7 clears hostCatalog even with zero PTYs.
+        // Stripped catalog with caps=7 disables spawning while keeping VIEW-level
+        // host metadata (hostKind, OS, arch) for fleet/settings badges.
         let strippedCatalog = SessionEnvelope(id: HostEvents.sessionID, epoch: 1, sequence: 2, body: ["Event": ["Output": [
-            "Text": "\u{1e}edith-host-catalog:{\"v\":1,\"host\":\"Mac\",\"caps\":7,\"agents\":[],\"repos\":[]}"
+            "Text": "\u{1e}edith-host-catalog:{\"v\":1,\"host\":\"Mac\",\"caps\":7,\"hostKind\":\"cloud\",\"hostOs\":\"linux\",\"hostArch\":\"x86_64\",\"agents\":[],\"repos\":[]}"
         ]]])
         relay.ingestHostForTesting(strippedCatalog)
         XCTAssertEqual(relay.caps.rawValue, 7)
         XCTAssertFalse(relay.canSpawn)
-        XCTAssertNil(relay.hostCatalog)
+        XCTAssertEqual(relay.hostCatalog?.hostKind, .cloud)
+        XCTAssertEqual(relay.hostCatalog?.hostOs, "linux")
+        XCTAssertEqual(relay.hostCatalog?.hostArch, "x86_64")
+        XCTAssertTrue(relay.hostCatalog?.agents.isEmpty == true)
 
         // Revoking DECIDE (caps=1) clears stale pending gates immediately.
         relay.refreshCaps(original.withCaps(1))

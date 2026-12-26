@@ -2284,6 +2284,67 @@ fn handle_remote_pair(state: &HubState, body: &Value) -> (u16, Value) {
     )
 }
 
+/// Publish an already-created local pairing invitation to the linked Edith gateway
+/// so iOS/Web can redeem it over the relay. Returns `Ok(None)` when unlinked.
+pub(crate) fn publish_gateway_pairing_offer_cli(
+    data_dir: &std::path::Path,
+    invitation: &crate::live_control::PairingInvitation,
+    label: &str,
+    explicit_relay: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let creds = crate::keychain::CredentialStore::new(data_dir.to_path_buf());
+    let Some(cred) = creds.load().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let relay_url = explicit_relay
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| invitation.relay_url.clone())
+        .unwrap_or_else(|| crate::live_relay::default_relay_url(&cred.host));
+    if relay_url.is_empty() {
+        return Ok(None);
+    }
+    let pairing_code = invitation.offer.pairing_code.clone();
+    let host_ed_hex = hex::encode(invitation.offer.host_ed25519_pub);
+    let host_x_hex = hex::encode(invitation.offer.host_x25519_pub);
+    use sha2::{Digest, Sha256};
+    let code_hash_hex = hex::encode(Sha256::digest(pairing_code.as_bytes()));
+    let payload = json!({
+        "hostId": label,
+        "hostEd25519PubHex": host_ed_hex,
+        "hostX25519PubHex": host_x_hex,
+        "relayUrl": relay_url,
+        "pairingCodeHash": code_hash_hex,
+    });
+    let resp = remote_gateway_request(&cred, "POST", "/api/remote/pairing/offer", Some(&payload))?;
+    if resp.status >= 300 {
+        let msg = resp
+            .body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Gateway rejected pairing offer");
+        return Err(format!("Gateway pairing offer failed (HTTP {}): {msg}", resp.status));
+    }
+    let offer_id = resp
+        .body
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Gateway response missing offer id".to_string())?;
+    let expires_at = resp
+        .body
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(Some(json!({
+        "offerId": offer_id,
+        "relayUrl": relay_url,
+        "hostId": label,
+        "expiresAt": expires_at,
+    })))
+}
+
 fn handle_remote_confirm(state: &HubState, body: &Value) -> (u16, Value) {
     // Optional grant chosen on the Mac; absent keeps the safe default (7).
     let requested_caps = match body.get("capsMask") {

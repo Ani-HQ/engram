@@ -2081,6 +2081,33 @@ export function createRemoteControlClient({
       return;
     }
     if (body === 'Pong') return;
+    if (body && typeof body === 'object' && body.Ack && body.Ack.seq !== undefined) {
+      const ackSeq = String(body.Ack.seq);
+      const pending = conn.pendingAcks?.get(ackSeq);
+      if (pending) {
+        conn.pendingAcks.delete(ackSeq);
+        if (pending.kind === 'surface') {
+          commit(prev => ({
+            ...prev,
+            sessions: prev.sessions.map(item => item.id === pending.sessionId ? {
+              ...item,
+              surfaces: (item.surfaces || []).map(sf => sf.surface_id === pending.surfaceId ? {
+                ...sf,
+                pendingAction: null,
+                lastInteraction: {
+                  actionId: pending.actionId,
+                  rev: pending.rev,
+                  confirmed: true,
+                  timestampMs: now(),
+                  feedback: `Confirmed "${pending.actionLabel}" on host.`,
+                },
+              } : sf),
+            } : item),
+          }));
+        }
+      }
+      return;
+    }
     if (sessionId === HOST_SESSION_ID) {
       const text = body?.Event?.Output?.Text;
       if (typeof text === 'string' && text.startsWith(HOST_CATALOG_PREFIX)) {
@@ -2461,6 +2488,7 @@ export function createRemoteControlClient({
         sessionEpoch: 0n,
         sessionMeta: new Map(),
         snapshots: new Map(),
+        pendingAcks: new Map(),
         wasmAssemblers: new Map(),
         closed: false,
         lastHostMessageAt: now(),
@@ -2645,10 +2673,21 @@ export function createRemoteControlClient({
         liveConn = null;
         conn.closed = true;
         conn.snapshots.clear();
+        conn.pendingAcks?.clear();
         freeSnapshotAssemblers(conn);
         try { conn.initiator?.free?.(); } catch { /* ignore */ }
         if (!disposed) {
-          commit({ connectionState: 'disconnected', liveDeviceId: null });
+          commit(prev => ({
+            ...prev,
+            connectionState: 'disconnected',
+            liveDeviceId: null,
+            hostCatalog: null,
+            sessions: prev.sessions.map(s =>
+              Array.isArray(s.surfaces) && s.surfaces.some(sf => sf.pendingAction)
+                ? { ...s, surfaces: s.surfaces.map(sf => ({ ...sf, pendingAction: null })) }
+                : s
+            ),
+          }));
           // Auto-reconnect after host token rotation or transient drop.
           if (wasConfirmed && myGen === connectGen && typeof setTimeout === 'function') {
             if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -2999,7 +3038,7 @@ export function createRemoteControlClient({
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
     if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
-    if (!tierMeta(session.tier).canSteer || session.readOnly || session.status === 'Exited') {
+    if (!(tierMeta(session.tier).canSteer || tierMeta(session.tier).canPtyWrite) || session.readOnly || session.status === 'Exited') {
       return { ok: false, reason: 'tier_read_only' };
     }
     const clean = String(text || '').trim();
@@ -3154,7 +3193,7 @@ export function createRemoteControlClient({
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
     if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
-    if (!tierMeta(session.tier).canSteer || session.readOnly || session.status === 'Exited') {
+    if (!(tierMeta(session.tier).canSteer || tierMeta(session.tier).canPtyWrite) || session.readOnly || session.status === 'Exited') {
       return { ok: false, reason: 'tier_read_only' };
     }
     if (!isValidSurfaceId(surfaceId)) return { ok: false, reason: 'invalid_surface_id' };
@@ -3193,6 +3232,10 @@ export function createRemoteControlClient({
     }
 
     if (!session.example && liveConn?.hostConfirmed) {
+      if (surface.pendingAction) {
+        return { ok: false, reason: 'action_in_flight' };
+      }
+      const actionLabel = surface.actions?.find(a => a.id === actionId)?.label || actionId;
       const sent = sendEncryptedEnvelope(liveConn, sessionId, {
         Surface: {
           Interact: {
@@ -3206,7 +3249,26 @@ export function createRemoteControlClient({
         },
       });
       if (!sent.ok) return sent;
-      return { ok: true, exampleOnly: false, pendingHostConfirmation: true };
+      const seqStr = sent.seq.toString();
+      liveConn.pendingAcks?.set(seqStr, {
+        kind: 'surface',
+        sessionId,
+        surfaceId,
+        actionId,
+        actionLabel,
+        rev: normRev,
+      });
+      commit(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(item => item.id === sessionId ? {
+          ...item,
+          surfaces: (item.surfaces || []).map(sf => sf.surface_id === surfaceId ? {
+            ...sf,
+            pendingAction: { actionId, actionLabel, seq: seqStr },
+          } : sf),
+        } : item),
+      }));
+      return { ok: true, exampleOnly: false, pendingHostConfirmation: true, seq: seqStr };
     }
     if (!session.example && !state.demoMode) {
       return { ok: false, reason: 'no_live_transport' };

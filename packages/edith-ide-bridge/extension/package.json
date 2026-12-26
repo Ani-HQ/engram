@@ -15,7 +15,7 @@
     "onCommand:edithBridge.disconnect",
     "onCommand:edithBridge.pushStatus"
   ],
-  "main": "./src/extension.ts",
+  "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
@@ -53,7 +53,7 @@
         "edithBridge.tokenPath": {
           "type": "string",
           "default": "",
-          "description": "Optional override for local hub token file (defaults to ~/.local/share/engram/hub-token)."
+          "description": "Optional override for local hub token file (defaults to ~/.local/share/engram/hub.token)."
         },
         "edithBridge.heartbeatIntervalMs": {
           "type": "number",

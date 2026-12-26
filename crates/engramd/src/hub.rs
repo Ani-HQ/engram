@@ -1884,6 +1884,10 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
             state.socket_path.display(),
             state.http_port
         );
+        if state.shutdown.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&state.socket_path);
+            return Ok(());
+        }
         for incoming in listener.incoming() {
             if state.shutdown.load(Ordering::Relaxed) {
                 break;

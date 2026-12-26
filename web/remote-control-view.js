@@ -602,7 +602,7 @@ export function renderSurfacesStream(session, {
   onDismiss = null,
 } = {}) {
   const tier = tierMeta(session?.tier);
-  const canInteract = tier.canSteer && !session?.readOnly && session?.status !== 'Exited';
+  const canInteract = (tier.canSteer || tier.canPtyWrite) && !session?.readOnly && session?.status !== 'Exited';
   const surfaces = Array.isArray(session?.surfaces) ? session.surfaces : [];
   const wrap = h('section', {
     class: 'ds-surface-stack ds-rc-surfaces',
@@ -635,15 +635,22 @@ export function renderSurfacesStream(session, {
       surfaceSelections?.set(key, existingSel);
     }
     const note = surfaceNotes?.get(key) || '';
-    const feedback = doc.lastInteraction?.feedback || surfaceFeedback?.get(key) || '';
-    const feedbackTone = doc.lastInteraction ? 'accent' : 'neutral';
+    const isPending = Boolean(doc.pendingAction);
+    const feedback = isPending
+      ? `Sending "${doc.pendingAction.actionLabel}" — waiting for host…`
+      : doc.lastInteraction?.feedback || surfaceFeedback?.get(key) || '';
+    const feedbackTone = doc.lastInteraction?.confirmed
+      ? 'success'
+      : doc.lastInteraction
+        ? 'accent'
+        : 'neutral';
 
     wrap.append(
       surfaceCard(doc, {
         draftScope: session?.id || '',
         selectedByGroup: existingSel,
         note,
-        disabled: !canInteract,
+        disabled: !canInteract || isPending,
         feedback,
         feedbackTone,
         onSelect: (groupId, ids) => {
@@ -1229,6 +1236,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       );
     }
 
+    const hostBadge = renderHostBadge(state.hostCatalog);
+    if (hostBadge) nodes.push(hostBadge);
+
     if (!active) {
       draftValues.clear();
       openDisclosures.clear();
@@ -1320,9 +1330,6 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         client.applySurfaceDismiss(active.id, { surface_id: surfaceId });
       },
     };
-
-    const hostBadge = renderHostBadge(state.hostCatalog);
-    if (hostBadge) nodes.push(hostBadge);
 
     nodes.push(
       renderSessionStrip(state.sessions, active.id, state.demoMode ? state.metrics : null, {

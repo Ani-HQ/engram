@@ -183,17 +183,20 @@ fn synthesize_diff_surface(
 
     let mut total_add: u32 = 0;
     let mut total_del: u32 = 0;
+    let mut distinct_paths: HashSet<String> = HashSet::new();
     let mut parsed_diffs = Vec::with_capacity(diff_entries.len());
     for entry in &diff_entries {
         let path = extract_diff_path(entry);
+        // Count additions/deletions on the full diff body before display truncation.
+        let (add, del) = count_diff_lines(&entry.body);
         let hunk = sanitize_multi_line(&entry.body, MAX_SURFACE_DIFF_BYTES);
-        let (add, del) = count_diff_lines(&hunk);
         total_add = total_add.saturating_add(add);
         total_del = total_del.saturating_add(del);
+        distinct_paths.insert(path.clone());
         parsed_diffs.push((path, add, del, hunk));
     }
 
-    let total_files = parsed_diffs.len() as u32;
+    let total_files = distinct_paths.len() as u32;
     let mut blocks = Vec::with_capacity(1 + MAX_SYNTH_DIFF_BLOCKS);
     blocks.push(SurfaceBlock::Metrics {
         items: vec![
@@ -280,6 +283,25 @@ fn synthesize_progress_surface(
     }
 
     let mut steps: Vec<SurfaceTimelineStep> = Vec::with_capacity(tool_entries.len());
+    let mut step_call_ids: Vec<Option<String>> = Vec::with_capacity(tool_entries.len());
+    let mut step_base_names: Vec<String> = Vec::with_capacity(tool_entries.len());
+    let extract_call_id = |id: &str| -> Option<String> {
+        let suffix = id
+            .strip_prefix("tu:")
+            .or_else(|| id.strip_prefix("tr:"))
+            .or_else(|| id.strip_prefix("tool-use:"))
+            .or_else(|| id.strip_prefix("tool-result:"))
+            .or_else(|| id.strip_prefix("call:"))
+            .or_else(|| id.strip_prefix("result:"));
+        suffix.filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let base_tool_name = |label: &str| -> String {
+        label
+            .split_whitespace()
+            .next()
+            .unwrap_or(label)
+            .to_ascii_lowercase()
+    };
     for entry in &tool_entries {
         let label_raw = entry
             .title
@@ -297,6 +319,8 @@ fn synthesize_progress_surface(
             label
         };
         let detail = first_non_empty_line(&entry.body);
+        let call_id = extract_call_id(&entry.id);
+        let base_name = base_tool_name(&label);
 
         match entry.role {
             TranscriptRole::ToolUse => {
@@ -305,6 +329,8 @@ fn synthesize_progress_surface(
                     detail,
                     status: TimelineStatus::Active,
                 });
+                step_call_ids.push(call_id);
+                step_base_names.push(base_name);
             }
             TranscriptRole::ToolResult => {
                 let status = if entry.is_error {
@@ -312,14 +338,32 @@ fn synthesize_progress_surface(
                 } else {
                     TimelineStatus::Done
                 };
-                // Pair with the earliest still-active step with a matching label when available.
-                if let Some(existing) = steps
-                    .iter_mut()
-                    .find(|s| s.status == TimelineStatus::Active && s.label == label)
-                {
-                    existing.status = status;
+                // Correlate by (1) shared tool-call ID suffix, (2) base tool name
+                // (e.g. "Read file.rs" <-> "Read"), then (3) exact label match.
+                let match_idx = call_id
+                    .as_deref()
+                    .and_then(|cid| {
+                        steps.iter().enumerate().position(|(i, s)| {
+                            s.status == TimelineStatus::Active
+                                && step_call_ids[i].as_deref() == Some(cid)
+                        })
+                    })
+                    .or_else(|| {
+                        steps.iter().enumerate().position(|(i, s)| {
+                            s.status == TimelineStatus::Active
+                                && !base_name.is_empty()
+                                && step_base_names[i] == base_name
+                        })
+                    })
+                    .or_else(|| {
+                        steps
+                            .iter()
+                            .position(|s| s.status == TimelineStatus::Active && s.label == label)
+                    });
+                if let Some(idx) = match_idx {
+                    steps[idx].status = status;
                     if let Some(d) = detail {
-                        existing.detail = Some(d);
+                        steps[idx].detail = Some(d);
                     }
                 } else {
                     steps.push(SurfaceTimelineStep {
@@ -327,6 +371,8 @@ fn synthesize_progress_surface(
                         detail,
                         status,
                     });
+                    step_call_ids.push(call_id);
+                    step_base_names.push(base_name);
                 }
             }
             _ => {}
@@ -428,10 +474,13 @@ struct StoredSurface {
     touch_seq: u64,
 }
 
+const MAX_HIGHEST_REV_TRACKED: usize = 256;
+
 #[derive(Default)]
 struct SessionSurfaces {
     touch_seq: u64,
     highest_rev: HashMap<String, u64>,
+    highest_rev_order: VecDeque<String>,
     explicit: HashMap<String, StoredSurface>,
     auto: HashMap<String, StoredSurface>,
     dismissed: HashSet<String>,
@@ -448,15 +497,41 @@ impl SessionSurfaces {
         self.explicit.len() + self.auto.len()
     }
 
-    fn next_rev_for(&mut self, surface_id: &str, requested: u64) -> u64 {
+    fn next_rev_for(&mut self, surface_id: &str, requested: u64) -> Result<u64, WireError> {
         let prev = self.highest_rev.get(surface_id).copied().unwrap_or(0);
+        if prev == u64::MAX {
+            return Err(WireError::InvalidSurface);
+        }
         let next = if prev == 0 {
             requested.max(1)
         } else {
-            requested.max(prev.saturating_add(1))
+            requested.max(prev + 1)
         };
+        if !self.highest_rev.contains_key(surface_id) {
+            self.highest_rev_order.push_back(surface_id.to_string());
+            while self.highest_rev.len() >= MAX_HIGHEST_REV_TRACKED {
+                let mut evicted_any = false;
+                let len = self.highest_rev_order.len();
+                for _ in 0..len {
+                    if let Some(candidate) = self.highest_rev_order.pop_front() {
+                        if self.explicit.contains_key(&candidate)
+                            || self.auto.contains_key(&candidate)
+                        {
+                            self.highest_rev_order.push_back(candidate);
+                        } else {
+                            self.highest_rev.remove(&candidate);
+                            evicted_any = true;
+                            break;
+                        }
+                    }
+                }
+                if !evicted_any {
+                    break;
+                }
+            }
+        }
         self.highest_rev.insert(surface_id.to_string(), next);
-        next
+        Ok(next)
     }
 
     fn record_dismissed(&mut self, surface_id: &str) {
@@ -585,7 +660,7 @@ impl SurfaceStore {
         session.auto.remove(&doc.surface_id);
         session.evict_for_capacity(&doc.surface_id);
 
-        doc.rev = session.next_rev_for(&doc.surface_id, doc.rev);
+        doc.rev = session.next_rev_for(&doc.surface_id, doc.rev)?;
         if doc.timestamp_ms == 0 {
             doc.timestamp_ms = now_ms();
         }
@@ -685,8 +760,12 @@ impl SurfaceStore {
             match existing_state {
                 Some((prev_hash, _)) if prev_hash == hash => continue,
                 Some((_, prev_rev)) => {
-                    doc.rev =
-                        session.next_rev_for(&doc.surface_id, prev_rev.saturating_add(1));
+                    let Ok(next_rev) =
+                        session.next_rev_for(&doc.surface_id, prev_rev.saturating_add(1))
+                    else {
+                        continue;
+                    };
+                    doc.rev = next_rev;
                     if let Some(existing) = session.auto.get_mut(&doc.surface_id) {
                         existing.doc = doc;
                         existing.hash = hash;
@@ -695,7 +774,10 @@ impl SurfaceStore {
                 }
                 None => {
                     session.evict_for_capacity(&doc.surface_id);
-                    doc.rev = session.next_rev_for(&doc.surface_id, 1);
+                    let Ok(next_rev) = session.next_rev_for(&doc.surface_id, 1) else {
+                        continue;
+                    };
+                    doc.rev = next_rev;
                     session.auto.insert(
                         doc.surface_id.clone(),
                         StoredSurface {
@@ -1293,5 +1375,56 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(resp["ok"], true);
         assert!(store.snapshot("sess-http-1").docs.is_empty());
+    }
+
+    #[test]
+    fn diff_counts_distinct_paths_before_truncation_and_progress_correlates_tools() {
+        let big_body = format!(
+            "--- a/src/foo.rs\n+++ b/src/foo.rs\n{}",
+            "+line\n".repeat(1200)
+        );
+        let diffs = vec![
+            make_entry("d1", TranscriptRole::Diff, Some("src/foo.rs"), &big_body, false),
+            make_entry(
+                "d2",
+                TranscriptRole::Diff,
+                Some("src/foo.rs"),
+                "--- a/src/foo.rs\n+++ b/src/foo.rs\n-old\n+new\n",
+                false,
+            ),
+        ];
+        let diff_doc = synthesize_diff_surface(&diffs, 1, 100).unwrap();
+        match &diff_doc.blocks[0] {
+            SurfaceBlock::Metrics { items } => {
+                assert_eq!(items[0].value, "1", "distinct path count should be 1");
+                assert_eq!(items[1].value, "+1201", "additions counted before truncation");
+                assert_eq!(items[2].value, "-1");
+            }
+            _ => panic!("expected metrics block"),
+        }
+
+        let tools = vec![
+            make_entry("tu:1", TranscriptRole::ToolUse, Some("Read src/main.rs"), "", false),
+            make_entry("tr:1", TranscriptRole::ToolResult, Some("Read"), "ok", false),
+            make_entry("tu:2", TranscriptRole::ToolUse, Some("Bash cargo test"), "", false),
+            make_entry("tr:2", TranscriptRole::ToolResult, Some("Bash"), "passed", false),
+        ];
+        let prog_doc = synthesize_progress_surface(&tools, 1, 200).unwrap();
+        assert_eq!(prog_doc.subtitle.as_deref(), Some("2/2 completed"));
+    }
+
+    #[test]
+    fn rev_exhaustion_rejected_and_history_bounded() {
+        let mut session = SessionSurfaces::default();
+        session.highest_rev.insert("exhausted".to_string(), u64::MAX);
+        assert_eq!(
+            session.next_rev_for("exhausted", 1),
+            Err(WireError::InvalidSurface)
+        );
+        for i in 0..320 {
+            let id = format!("s-{i}");
+            assert!(session.next_rev_for(&id, 1).is_ok());
+        }
+        assert!(session.highest_rev.len() <= MAX_HIGHEST_REV_TRACKED);
     }
 }

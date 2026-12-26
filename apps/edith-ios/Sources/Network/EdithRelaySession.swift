@@ -233,9 +233,6 @@ final class EdithRelaySession: ObservableObject {
 
     private func applyBindingCaps(_ updated: HostBinding) {
         binding = updated
-        if !updated.caps.contains(.spawn) {
-            hostCatalog = nil
-        }
         if !updated.caps.contains(.decide) {
             for index in sessions.indices where !sessions[index].gates.isEmpty {
                 sessions[index].gates = []
@@ -260,8 +257,9 @@ final class EdithRelaySession: ObservableObject {
         case .catalog(let catalog):
             hasCompletedDiscovery = true
             if let caps = catalog.caps { applyHostCaps(caps) }
-            let nextCatalog: HostCatalog? = caps.contains(.spawn) ? catalog : nil
-            if nextCatalog != hostCatalog { hostCatalog = nextCatalog }
+            // Retain VIEW-level host metadata (hostKind, OS, arch) even when SPAWN
+            // is not granted; SpawnSessionSheet gates launching on `relay.canSpawn`.
+            if catalog != hostCatalog { hostCatalog = catalog }
         case .spawnResult(let result):
             onSpawnResult?(result)
         case .ignored:

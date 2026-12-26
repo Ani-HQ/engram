@@ -24,6 +24,7 @@ export type {
   EdithIdeBridgeClientOptions,
   HeartbeatResponse,
   IdeKind,
+  IdeSessionStatus,
   PollCommandsResponse,
   PushEventsInput,
   PushEventsResponse,

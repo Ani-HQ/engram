@@ -28,6 +28,7 @@ pub const ALLOWED_IDES: &[&str] = &["antigravity", "cursor", "vscode", "windsurf
 pub const MAX_IDE_SESSIONS: usize = 32;
 pub const HEARTBEAT_TTL_MS: i64 = 30_000;
 pub const MAX_COMMANDS_PER_SESSION: usize = 64;
+pub const MAX_COMMAND_DRAIN_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_COMMAND_IDS_PER_SESSION: usize = 256;
 pub const MAX_TRANSCRIPT_HISTORY: usize = 128;
 pub const MAX_REPO_BYTES: usize = 256;
@@ -138,7 +139,7 @@ fn sanitize_surface_doc(mut doc: SurfaceDoc) -> SurfaceDoc {
                 *text = sanitize_multiline(text, edith_proto::MAX_SURFACE_MARKDOWN_BYTES);
             }
             SurfaceBlock::Notice { text, .. } => {
-                *text = sanitize_multiline(text, edith_proto::MAX_SURFACE_TEXT_BYTES);
+                *text = sanitize_line(text, edith_proto::MAX_SURFACE_TEXT_BYTES);
             }
             SurfaceBlock::Metrics { items } => {
                 for item in items {
@@ -159,7 +160,7 @@ fn sanitize_surface_doc(mut doc: SurfaceDoc) -> SurfaceDoc {
             SurfaceBlock::Code { language, text } => {
                 *language = language
                     .as_deref()
-                    .map(|l| sanitize_line(l, MAX_SURFACE_LABEL_BYTES))
+                    .map(|l| sanitize_line(l, 32))
                     .filter(|l| !l.is_empty());
                 *text = sanitize_multiline(text, edith_proto::MAX_SURFACE_CODE_BYTES);
             }
@@ -191,7 +192,7 @@ fn sanitize_surface_doc(mut doc: SurfaceDoc) -> SurfaceDoc {
             }
             SurfaceBlock::Checklist { items, .. } => {
                 for item in items {
-                    item.label = sanitize_line(&item.label, MAX_SURFACE_LABEL_BYTES);
+                    item.label = sanitize_line(&item.label, MAX_SURFACE_SUBTITLE_BYTES);
                 }
             }
         }
@@ -260,8 +261,8 @@ struct IdeSessionEntry {
     last_heartbeat_ms: i64,
     unregistered: bool,
     commands: VecDeque<IdeCommand>,
-    seen_cmd_order: VecDeque<[u8; 16]>,
-    seen_cmd_set: HashSet<[u8; 16]>,
+    seen_cmd_order: VecDeque<([u8; 16], [u8; 16])>,
+    seen_cmd_set: HashSet<([u8; 16], [u8; 16])>,
     transcript_seq: u64,
     transcripts: VecDeque<(u64, TranscriptEntry)>,
 }
@@ -285,11 +286,21 @@ impl IdeSessionEntry {
         }
     }
 
-    fn record_command_id(&mut self, command_id: [u8; 16]) -> bool {
-        if !self.seen_cmd_set.insert(command_id) {
+    fn supports_capability(&self, required: &[&str]) -> bool {
+        if self.capabilities.is_empty() {
             return false;
         }
-        self.seen_cmd_order.push_back(command_id);
+        required
+            .iter()
+            .any(|req| self.capabilities.iter().any(|c| c == req))
+    }
+
+    fn record_command_id(&mut self, device_id: [u8; 16], command_id: [u8; 16]) -> bool {
+        let key = (device_id, command_id);
+        if !self.seen_cmd_set.insert(key) {
+            return false;
+        }
+        self.seen_cmd_order.push_back(key);
         while self.seen_cmd_order.len() > MAX_COMMAND_IDS_PER_SESSION {
             if let Some(old) = self.seen_cmd_order.pop_front() {
                 self.seen_cmd_set.remove(&old);
@@ -298,13 +309,20 @@ impl IdeSessionEntry {
         true
     }
 
-    fn push_command(&mut self, command_id: [u8; 16], cmd: IdeCommand) -> Result<bool, &'static str> {
-        if !self.record_command_id(command_id) {
+    fn push_command(
+        &mut self,
+        device_id: [u8; 16],
+        command_id: [u8; 16],
+        cmd: IdeCommand,
+    ) -> Result<bool, &'static str> {
+        let key = (device_id, command_id);
+        if self.seen_cmd_set.contains(&key) {
             return Ok(false);
         }
         if self.commands.len() >= MAX_COMMANDS_PER_SESSION {
-            self.commands.pop_front();
+            return Err("command_queue_full");
         }
+        self.record_command_id(device_id, command_id);
         self.commands.push_back(cmd);
         Ok(true)
     }
@@ -486,6 +504,7 @@ impl IdeBridgeStore {
     pub fn queue_steer(
         &mut self,
         session_id: &str,
+        device_id: [u8; 16],
         command_id: [u8; 16],
         text: &str,
         now: i64,
@@ -496,18 +515,22 @@ impl IdeBridgeStore {
         if !entry.is_fresh(now) {
             return Err("ide_bridge_stale");
         }
+        if !entry.supports_capability(&["steer"]) {
+            return Err("capability_not_supported");
+        }
         let clean_text = redact_secrets(text);
         let cmd = IdeCommand::Steer {
             command_id: hex::encode(command_id),
             text: clean_text,
             timestamp_ms: now,
         };
-        entry.push_command(command_id, cmd)
+        entry.push_command(device_id, command_id, cmd)
     }
 
     pub fn queue_interrupt(
         &mut self,
         session_id: &str,
+        device_id: [u8; 16],
         command_id: [u8; 16],
         now: i64,
     ) -> Result<bool, &'static str> {
@@ -517,16 +540,20 @@ impl IdeBridgeStore {
         if !entry.is_fresh(now) {
             return Err("ide_bridge_stale");
         }
+        if !entry.supports_capability(&["interrupt"]) {
+            return Err("capability_not_supported");
+        }
         let cmd = IdeCommand::Interrupt {
             command_id: hex::encode(command_id),
             timestamp_ms: now,
         };
-        entry.push_command(command_id, cmd)
+        entry.push_command(device_id, command_id, cmd)
     }
 
     pub fn queue_surface_interaction(
         &mut self,
         session_id: &str,
+        device_id: [u8; 16],
         inter: &SurfaceInteraction,
         now: i64,
     ) -> Result<bool, &'static str> {
@@ -535,6 +562,9 @@ impl IdeBridgeStore {
         };
         if !entry.is_fresh(now) {
             return Err("ide_bridge_stale");
+        }
+        if !entry.supports_capability(&["surface", "surfaces", "steer"]) {
+            return Err("capability_not_supported");
         }
         let cmd = IdeCommand::SurfaceInteraction {
             command_id: hex::encode(inter.command_id),
@@ -545,7 +575,7 @@ impl IdeBridgeStore {
             note: inter.note.as_deref().map(redact_secrets),
             timestamp_ms: now,
         };
-        entry.push_command(inter.command_id, cmd)
+        entry.push_command(device_id, inter.command_id, cmd)
     }
 
     pub fn drain_commands(&mut self, session_id: &str) -> Result<Vec<IdeCommand>, &'static str> {
@@ -555,7 +585,19 @@ impl IdeBridgeStore {
         let Some(entry) = self.sessions.get_mut(session_id) else {
             return Err("session_not_found");
         };
-        Ok(entry.commands.drain(..).collect())
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        while let Some(front) = entry.commands.front() {
+            let cmd_bytes = serde_json::to_vec(front).map(|b| b.len()).unwrap_or(0) + 1;
+            if !out.is_empty() && total_bytes.saturating_add(cmd_bytes) > MAX_COMMAND_DRAIN_BYTES {
+                break;
+            }
+            if let Some(cmd) = entry.commands.pop_front() {
+                total_bytes = total_bytes.saturating_add(cmd_bytes);
+                out.push(cmd);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns new transcript entries strictly after `after_seq`, plus the
@@ -617,13 +659,27 @@ fn sync_hub_active_session(state: &HubState, snap: &IdeSessionSnapshot, now: i64
     } else {
         snap.repo.clone()
     };
-    let key = format!("ide:{}:{}", snap.ide, snap.session_id);
     let hub_state = normalize_status_for_hub(&snap.status).to_string();
     let label = if snap.title.is_empty() {
         snap.ide.clone()
     } else {
         snap.title.clone()
     };
+    // Merge into an existing hook session with the same canonical (runtime, repo, sid)
+    // instead of creating a duplicate entry.
+    if let Some(existing) = sessions.values_mut().find(|info| {
+        crate::handoff::normalize_runtime_id(&info.runtime) == snap.ide
+            && info.repo_key == repo_key
+            && info.session_id.as_deref() == Some(snap.session_id.as_str())
+    }) {
+        existing.session_state = hub_state;
+        existing.last_seen_ms = now;
+        if !snap.title.is_empty() {
+            existing.last_summary = Some(snap.title.clone());
+        }
+        return;
+    }
+    let key = format!("ide:{}:{}", snap.ide, snap.session_id);
     sessions.insert(
         key,
         ActiveSessionInfo {
@@ -811,17 +867,65 @@ pub fn handle_http_request(
                         if SurfaceExt::Update(cleaned.clone()).validate().is_err() {
                             return (400, json!({ "error": "invalid_surface" }));
                         }
+                        // Preflight wire-size encoding BEFORE mutating IdeBridgeStore.
+                        let probe = edith_proto::Envelope {
+                            session_id: if session_id.len() <= 96
+                                && session_id.is_ascii()
+                                && !session_id.is_empty()
+                            {
+                                session_id.to_string()
+                            } else {
+                                "surface-probe".to_string()
+                            },
+                            session_epoch: u64::MAX,
+                            seq: u64::MAX,
+                            timestamp_ms: if cleaned.timestamp_ms == 0 {
+                                now
+                            } else {
+                                cleaned.timestamp_ms
+                            },
+                            body: edith_proto::MessageBody::Surface(SurfaceExt::Update(
+                                cleaned.clone(),
+                            )),
+                        };
+                        if edith_proto::encode_envelope(&probe, edith_proto::DisplayProfile::RichMobile)
+                            .is_err()
+                        {
+                            return (400, json!({ "error": "surface_too_large" }));
+                        }
                         Some(cleaned)
                     }
                     Err(_) => return (400, json!({ "error": "invalid_surface" })),
                 },
             };
 
+            // Validate status & transcript batch BEFORE mutating session state.
+            if let Some(st) = status
+                && !is_valid_status(st)
+            {
+                return (400, json!({ "error": "invalid_status" }));
+            }
+            let sanitized_transcript = if let Some(items) = transcript {
+                if items.len() > MAX_TRANSCRIPT_BATCH {
+                    return (400, json!({ "error": "transcript_batch_too_large" }));
+                }
+                let mut clean = Vec::with_capacity(items.len());
+                for item in items {
+                    match sanitize_transcript_entry(item) {
+                        Ok(c) => clean.push(c),
+                        Err(code) => return (400, json!({ "error": code })),
+                    }
+                }
+                Some(clean)
+            } else {
+                None
+            };
+
             let mut store = global_ide_bridge()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let (updated_status, accepted_transcript) =
-                match store.ingest_events(session_id, status, transcript, now) {
+                match store.ingest_events(session_id, status, sanitized_transcript, now) {
                     Ok(res) => res,
                     Err("session_not_found") => return (404, json!({ "error": "session_not_found" })),
                     Err("session_unregistered") => {
@@ -885,5 +989,66 @@ pub fn handle_http_request(
             (405, json!({ "error": "method_not_allowed" }))
         }
         _ => (404, json!({ "error": "not_found" })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_scoped_dedup_overflow_capability_and_byte_bounded_drain() {
+        let mut store = IdeBridgeStore::new();
+        let now = 1_000;
+        store
+            .register(
+                "cursor",
+                "ide:sess:1",
+                "/repo",
+                "/repo",
+                "Cursor",
+                vec!["steer".into()],
+                now,
+            )
+            .unwrap();
+
+        // Device-scoped dedup: same command_id from two devices both enqueue.
+        assert!(store.queue_steer("ide:sess:1", [1; 16], [9; 16], "a", now).unwrap());
+        assert!(!store.queue_steer("ide:sess:1", [1; 16], [9; 16], "a", now).unwrap());
+        assert!(store.queue_steer("ide:sess:1", [2; 16], [9; 16], "b", now).unwrap());
+
+        // Capability enforcement: interrupt not advertised -> rejected.
+        assert_eq!(
+            store.queue_interrupt("ide:sess:1", [1; 16], [8; 16], now),
+            Err("capability_not_supported")
+        );
+
+        // Overflow protection: 65th command returns error without burning dedup ID.
+        for i in 2..MAX_COMMANDS_PER_SESSION {
+            let mut cid = [0u8; 16];
+            cid[0] = i as u8;
+            assert!(store.queue_steer("ide:sess:1", [1; 16], cid, "msg", now).unwrap());
+        }
+        let overflow_id = [0xff; 16];
+        assert_eq!(
+            store.queue_steer("ide:sess:1", [1; 16], overflow_id, "overflow", now),
+            Err("command_queue_full")
+        );
+
+        let drained = store.drain_commands("ide:sess:1").unwrap();
+        assert_eq!(drained.len(), MAX_COMMANDS_PER_SESSION);
+        // After draining, the previously rejected command_id is accepted.
+        assert!(store.queue_steer("ide:sess:1", [1; 16], overflow_id, "now-fits", now).unwrap());
+
+        // Byte-bounded drain: queue 4 large (~700 KiB) steers, first drain stays <= ~2 MiB.
+        let _ = store.drain_commands("ide:sess:1").unwrap();
+        let big = "x".repeat(700 * 1024);
+        for i in 0..4u8 {
+            assert!(store.queue_steer("ide:sess:1", [3; 16], [i; 16], &big, now).unwrap());
+        }
+        let batch1 = store.drain_commands("ide:sess:1").unwrap();
+        assert!(!batch1.is_empty() && batch1.len() < 4);
+        let batch2 = store.drain_commands("ide:sess:1").unwrap();
+        assert_eq!(batch1.len() + batch2.len(), 4);
     }
 }
