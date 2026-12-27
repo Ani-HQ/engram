@@ -81,7 +81,7 @@ if [[ -d packages/edith-ide-bridge/extension ]]; then
   cp -R packages/edith-ide-bridge/extension/. "$app/Contents/Resources/ide-bridge-extension/"
 fi
 
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -93,8 +93,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>0.2.1</string>
-  <key>CFBundleVersion</key><string>5</string>
+  <key>CFBundleShortVersionString</key><string>${EDITH_VERSION:-0.2.2}</string>
+  <key>CFBundleVersion</key><string>${EDITH_BUILD:-6}</string>
+  <key>SUFeedURL</key><string>https://engram.ani.computer/appcast.xml</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

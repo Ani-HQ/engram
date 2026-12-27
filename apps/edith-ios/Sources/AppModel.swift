@@ -43,6 +43,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var cloudHostsRunnerConfigured = false
     @Published private(set) var cloudHostsLoading = false
     @Published private(set) var cloudHostsError: String?
+    @Published var handoffs: [RemoteHandoff] = []
+    @Published var handoffError: String?
+    @Published var handoffInFlight = false
     @Published private(set) var uncertain: Set<String> = []
     @Published var path: [Destination] = []
     @Published var problem: String?
@@ -56,6 +59,7 @@ final class AppModel: ObservableObject {
     private var capsGeneration: UInt64 = 0
     private var requestsGeneration: UInt64 = 0
     private var cloudHostsGeneration: UInt64 = 0
+    private var handoffsGeneration: UInt64 = 0
     private var fetchedRequestsByID: [String: AttentionRequest] = [:]
     private var requestGenerations: [String: UInt64] = [:]
     @Published private var composerDrafts: [String: String] = [:]
@@ -131,6 +135,7 @@ final class AppModel: ObservableObject {
         capsGeneration &+= 1
         requestsGeneration &+= 1
         cloudHostsGeneration &+= 1
+        handoffsGeneration &+= 1
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         path = []
@@ -148,6 +153,9 @@ final class AppModel: ObservableObject {
         cloudHostsRunnerConfigured = false
         cloudHostsLoading = false
         cloudHostsError = nil
+        handoffs = []
+        handoffError = nil
+        handoffInFlight = false
         uncertain.removeAll()
         composerDrafts.removeAll()
         lastRegisteredAPNsKey = nil
@@ -372,6 +380,105 @@ final class AppModel: ObservableObject {
         } else {
             cloudHosts.insert(host, at: 0)
         }
+    }
+
+    // MARK: - Session Handoffs
+
+    var activeHandoffs: [RemoteHandoff] {
+        handoffs.filter(\.isActive)
+    }
+
+    func handoffDestinationHost(for targetHostId: String) -> HostBinding? {
+        hosts.first { $0.hostID == targetHostId }
+    }
+
+    func refreshHandoffs() async {
+        guard let gateway, gateway.workspaceID != nil else {
+            handoffs = []
+            handoffError = nil
+            return
+        }
+        let original = scope
+        handoffsGeneration &+= 1
+        let gen = handoffsGeneration
+        do {
+            let fetched = try await gateway.listHandoffs()
+            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return }
+            handoffs = fetched
+            handoffError = nil
+        } catch {
+            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return }
+            handoffError = gatewayProblem(error)
+        }
+    }
+
+    @discardableResult
+    func handoffSession(
+        session: LiveSession,
+        targetHostId: String,
+        summary: String? = nil
+    ) async -> RemoteHandoff? {
+        guard let gateway, gateway.workspaceID != nil else {
+            handoffError = GatewayError.signInRequired.localizedDescription
+            return nil
+        }
+        guard let sourceHostId = activeHost?.hostID, !sourceHostId.isEmpty else {
+            handoffError = "Connect a source host before handing off a session."
+            return nil
+        }
+        let cleanTarget = targetHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTarget.isEmpty else {
+            handoffError = "Select a destination host."
+            return nil
+        }
+        let original = scope
+        handoffsGeneration &+= 1
+        let gen = handoffsGeneration
+        handoffInFlight = true
+        handoffError = nil
+        defer {
+            if original == scope, gen == handoffsGeneration {
+                handoffInFlight = false
+            }
+        }
+        let harness = Self.inferHarness(from: session.displayTitle)
+        let repoName = session.repo ?? session.gates.compactMap(\.shortRepoName).first
+        let cleanSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSummary = (cleanSummary?.isEmpty == false) ? cleanSummary : nil
+        do {
+            let handoff = try await gateway.createHandoff(
+                sourceHostId: sourceHostId,
+                targetHostId: cleanTarget,
+                sourceSessionId: session.id,
+                harness: harness,
+                repoName: repoName,
+                gitBranch: nil,
+                contextSummary: resolvedSummary,
+                resumePrompt: resolvedSummary
+            )
+            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return nil }
+            if let index = handoffs.firstIndex(where: { $0.id == handoff.id }) {
+                handoffs[index] = handoff
+            } else {
+                handoffs.insert(handoff, at: 0)
+            }
+            handoffError = nil
+            return handoff
+        } catch {
+            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return nil }
+            handoffError = gatewayProblem(error)
+            return nil
+        }
+    }
+
+    private static func inferHarness(from label: String) -> String {
+        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("claude") { return "claude" }
+        if lower.contains("codex") { return "codex" }
+        if lower.contains("gemini") { return "gemini" }
+        if lower.contains("antigravity") || lower == "agy" { return "agy" }
+        if lower.contains("cursor") { return "cursor" }
+        return lower.isEmpty ? "claude" : lower
     }
 
     // MARK: - Capabilities
@@ -940,7 +1047,10 @@ final class AppModel: ObservableObject {
         moreReported: Bool = false,
         cloudHosts: [CloudHostRecord] = [],
         cloudHostsRunnerConfigured: Bool = false,
-        cloudHostsError: String? = nil
+        cloudHostsError: String? = nil,
+        handoffs: [RemoteHandoff] = [],
+        handoffError: String? = nil,
+        handoffInFlight: Bool = false
     ) {
         scope = UUID()
         refreshTask?.cancel()
@@ -952,6 +1062,7 @@ final class AppModel: ObservableObject {
         capsGeneration &+= 1
         requestsGeneration &+= 1
         cloudHostsGeneration &+= 1
+        handoffsGeneration &+= 1
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         relay.disconnect()
@@ -972,6 +1083,9 @@ final class AppModel: ObservableObject {
         self.cloudHostsRunnerConfigured = cloudHostsRunnerConfigured
         self.cloudHostsLoading = false
         self.cloudHostsError = cloudHostsError
+        self.handoffs = handoffs
+        self.handoffError = handoffError
+        self.handoffInFlight = handoffInFlight
         self.hasLoadedRequests = hasLoadedRequests
         self.refreshing = false
         self.resolving = nil

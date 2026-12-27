@@ -321,6 +321,94 @@ struct CreateCloudHostPayload: Encodable, Equatable {
     let idleTimeoutSec: Int?
 }
 
+struct RemoteHandoff: Codable, Equatable, Identifiable {
+    let id: String
+    let sourceHostId: String
+    let targetHostId: String
+    let sourceSessionId: String
+    let harness: String
+    let repoName: String?
+    let gitBranch: String?
+    let status: String
+    let targetSessionId: String?
+    let errorMessage: String?
+    let createdAt: String?
+    let updatedAt: String?
+
+    init(
+        id: String,
+        sourceHostId: String,
+        targetHostId: String,
+        sourceSessionId: String,
+        harness: String,
+        repoName: String? = nil,
+        gitBranch: String? = nil,
+        status: String,
+        targetSessionId: String? = nil,
+        errorMessage: String? = nil,
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.sourceHostId = sourceHostId
+        self.targetHostId = targetHostId
+        self.sourceSessionId = sourceSessionId
+        self.harness = harness
+        self.repoName = repoName
+        self.gitBranch = gitBranch
+        self.status = status
+        self.targetSessionId = targetSessionId
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    var isActive: Bool {
+        let lower = status.lowercased()
+        return lower == "pending" || lower == "running"
+    }
+
+    var statusLabel: String {
+        switch status.lowercased() {
+        case "pending": "Pending"
+        case "running": "Handing off"
+        case "completed", "done", "succeeded": "Completed"
+        case "failed", "error": "Failed"
+        default: status.isEmpty ? "Unknown" : status.capitalized
+        }
+    }
+
+    var statusTone: StatusTone {
+        switch status.lowercased() {
+        case "pending", "running": .accent
+        case "completed", "done", "succeeded": .success
+        case "failed", "error": .danger
+        default: .neutral
+        }
+    }
+}
+
+struct CreateHandoffPayload: Encodable, Equatable {
+    let sourceHostId: String
+    let targetHostId: String
+    let sourceSessionId: String
+    let harness: String
+    let repoName: String?
+    let gitBranch: String?
+    let contextSummary: String?
+    let resumePrompt: String?
+}
+
+struct RemoteHandoffsResponse: Decodable, Equatable {
+    let ok: Bool?
+    let handoffs: [RemoteHandoff]
+}
+
+struct RemoteHandoffMutationResponse: Decodable, Equatable {
+    let ok: Bool?
+    let handoff: RemoteHandoff
+}
+
 struct PendingPairingClaim {
     let offerId: String
     let claimSecret: String
@@ -905,6 +993,45 @@ final class GatewayClient {
         let result: Result = try await request("/api/remote/hosts/\(id)", method: "DELETE")
         guard result.ok else { throw GatewayError.invalidResponse }
         return true
+    }
+
+    // MARK: - Session Handoffs
+
+    func listHandoffs() async throws -> [RemoteHandoff] {
+        let response: RemoteHandoffsResponse = try await request("/api/remote/handoffs")
+        return response.handoffs
+    }
+
+    func createHandoff(
+        sourceHostId: String,
+        targetHostId: String,
+        sourceSessionId: String,
+        harness: String,
+        repoName: String? = nil,
+        gitBranch: String? = nil,
+        contextSummary: String? = nil,
+        resumePrompt: String? = nil
+    ) async throws -> RemoteHandoff {
+        let cleanRepo = repoName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBranch = gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSummary = contextSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = CreateHandoffPayload(
+            sourceHostId: sourceHostId.trimmingCharacters(in: .whitespacesAndNewlines),
+            targetHostId: targetHostId.trimmingCharacters(in: .whitespacesAndNewlines),
+            sourceSessionId: sourceSessionId.trimmingCharacters(in: .whitespacesAndNewlines),
+            harness: harness.trimmingCharacters(in: .whitespacesAndNewlines),
+            repoName: (cleanRepo?.isEmpty == false) ? cleanRepo : nil,
+            gitBranch: (cleanBranch?.isEmpty == false) ? cleanBranch : nil,
+            contextSummary: (cleanSummary?.isEmpty == false) ? cleanSummary : nil,
+            resumePrompt: (cleanPrompt?.isEmpty == false) ? cleanPrompt : nil
+        )
+        let response: RemoteHandoffMutationResponse = try await requestEncodable(
+            "/api/remote/handoffs",
+            method: "POST",
+            body: payload
+        )
+        return response.handoff
     }
 
     private func request<T: Decodable>(_ path: String, method: String = "GET",
