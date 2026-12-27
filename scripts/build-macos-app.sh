@@ -76,6 +76,10 @@ install -m 0755 "$release/engramd" "$release/engram-hook" \
   apps/engram-menubar/.build/release/EngramMenuBar "$macos/"
 bun scripts/build-macos-icon.ts --app-path "$app"
 bun scripts/build-macos-brands.ts --app-path "$app"
+if [[ -d packages/edith-ide-bridge/extension ]]; then
+  mkdir -p "$app/Contents/Resources/ide-bridge-extension"
+  cp -R packages/edith-ide-bridge/extension/. "$app/Contents/Resources/ide-bridge-extension/"
+fi
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

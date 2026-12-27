@@ -83,6 +83,244 @@ struct Revocation: Decodable {
     let revocationScope: String
 }
 
+struct CloudHostInstructions: Decodable, Equatable {
+    let mode: String?
+    let summary: String?
+    let commands: [String]
+    let docsPath: String?
+
+    var combinedCommand: String {
+        commands
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    init(mode: String? = nil, summary: String? = nil, commands: [String] = [], docsPath: String? = nil) {
+        self.mode = mode
+        self.summary = summary
+        self.commands = commands
+        self.docsPath = docsPath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, summary, commands, docsPath
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let text = try? single.decode(String.self) {
+            self.mode = nil
+            self.summary = nil
+            self.commands = text.isEmpty ? [] : [text]
+            self.docsPath = nil
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        self.commands = try c.decodeIfPresent([String].self, forKey: .commands) ?? []
+        self.docsPath = try c.decodeIfPresent(String.self, forKey: .docsPath)
+    }
+}
+
+struct CloudHostRecord: Decodable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let provider: String
+    let status: String
+    let region: String?
+    let repoUrl: String?
+    let hostId: String?
+    let idleTimeoutSec: Int?
+    let provisioningMode: String?
+    let instructions: String?
+    let instructionSummary: String?
+    let lastError: String?
+    let createdAt: String?
+    let updatedAt: String?
+
+    init(
+        id: String,
+        label: String,
+        provider: String,
+        status: String,
+        region: String? = nil,
+        repoUrl: String? = nil,
+        hostId: String? = nil,
+        idleTimeoutSec: Int? = nil,
+        provisioningMode: String? = nil,
+        instructions: String? = nil,
+        instructionSummary: String? = nil,
+        lastError: String? = nil,
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.provider = provider
+        self.status = status
+        self.region = region
+        self.repoUrl = repoUrl
+        self.hostId = hostId
+        self.idleTimeoutSec = idleTimeoutSec
+        self.provisioningMode = provisioningMode
+        self.instructions = instructions
+        self.instructionSummary = instructionSummary
+        self.lastError = lastError
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, provider, status, region, repoUrl, hostId, relayHostId
+        case idleTimeoutSec, provisioningMode, instructions, lastError, createdAt, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        provider = try c.decode(String.self, forKey: .provider)
+        status = try c.decode(String.self, forKey: .status)
+        region = try c.decodeIfPresent(String.self, forKey: .region)
+        repoUrl = try c.decodeIfPresent(String.self, forKey: .repoUrl)
+        hostId = try c.decodeIfPresent(String.self, forKey: .relayHostId)
+            ?? c.decodeIfPresent(String.self, forKey: .hostId)
+        idleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSec)
+        let decodedInstructions = try c.decodeIfPresent(CloudHostInstructions.self, forKey: .instructions)
+        provisioningMode = try c.decodeIfPresent(String.self, forKey: .provisioningMode) ?? decodedInstructions?.mode
+        let cmd = decodedInstructions?.combinedCommand
+        instructions = (cmd?.isEmpty == false) ? cmd : nil
+        instructionSummary = decodedInstructions?.summary
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    var providerLabel: String {
+        switch provider.lowercased() {
+        case "cloudrun", "cloud": "Cloud computer"
+        case "ssh_linux", "linux": "SSH Linux"
+        case "ssh_mac", "mac": "SSH Mac"
+        case "ssh_host": "SSH host"
+        default: provider.isEmpty ? "Host" : provider
+        }
+    }
+
+    var hostKind: HostKind {
+        let lower = provider.lowercased()
+        if lower.contains("cloud") { return .cloud }
+        if lower.contains("linux") || lower == "ssh_host" { return .linux }
+        return .mac
+    }
+
+    var statusLabel: String {
+        switch status.lowercased() {
+        case "running": "Running"
+        case "sleeping": "Sleeping"
+        case "stopped": "Stopped"
+        case "provisioning": "Provisioning"
+        case "error": "Error"
+        default: status.isEmpty ? "Unknown" : status.capitalized
+        }
+    }
+
+    var statusTone: StatusTone {
+        switch status.lowercased() {
+        case "running": .success
+        case "provisioning": .accent
+        case "error": .danger
+        default: .neutral
+        }
+    }
+
+    var isManualProvisioning: Bool {
+        provisioningMode == "manual_docker" || provisioningMode == "manual_ssh"
+    }
+
+    var canWake: Bool {
+        ["sleeping", "stopped", "error"].contains(status.lowercased())
+    }
+
+    var canSleep: Bool {
+        status.lowercased() == "running"
+    }
+
+    func withProvisioning(mode: String?, instructions: CloudHostInstructions?) -> CloudHostRecord {
+        let cmd = instructions?.combinedCommand
+        return CloudHostRecord(
+            id: id,
+            label: label,
+            provider: provider,
+            status: status,
+            region: region,
+            repoUrl: repoUrl,
+            hostId: hostId,
+            idleTimeoutSec: idleTimeoutSec,
+            provisioningMode: mode ?? instructions?.mode ?? provisioningMode,
+            instructions: (cmd?.isEmpty == false) ? cmd : self.instructions,
+            instructionSummary: instructions?.summary ?? self.instructionSummary,
+            lastError: lastError,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+struct CloudHostsResponse: Decodable, Equatable {
+    struct PairedHostSummary: Decodable, Equatable {
+        let hostId: String
+        let label: String?
+        let connected: Bool?
+        let deviceCount: Int?
+    }
+
+    let ok: Bool?
+    let runnerConfigured: Bool
+    let hosts: [CloudHostRecord]
+    let pairedHosts: [PairedHostSummary]?
+
+    init(
+        ok: Bool? = true,
+        runnerConfigured: Bool = false,
+        hosts: [CloudHostRecord] = [],
+        pairedHosts: [PairedHostSummary]? = nil
+    ) {
+        self.ok = ok
+        self.runnerConfigured = runnerConfigured
+        self.hosts = hosts
+        self.pairedHosts = pairedHosts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, runnerConfigured, hosts, pairedHosts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        runnerConfigured = try c.decodeIfPresent(Bool.self, forKey: .runnerConfigured) ?? false
+        hosts = try c.decodeIfPresent([CloudHostRecord].self, forKey: .hosts) ?? []
+        pairedHosts = try c.decodeIfPresent([PairedHostSummary].self, forKey: .pairedHosts)
+    }
+}
+
+struct CloudHostMutationResponse: Decodable, Equatable {
+    let ok: Bool?
+    let runnerConfigured: Bool?
+    let provisioningMode: String?
+    let instructions: CloudHostInstructions?
+    let host: CloudHostRecord
+}
+
+struct CreateCloudHostPayload: Encodable, Equatable {
+    let label: String
+    let provider: String
+    let region: String?
+    let repoUrl: String?
+    let idleTimeoutSec: Int?
+}
+
 struct PendingPairingClaim {
     let offerId: String
     let claimSecret: String
@@ -622,15 +860,77 @@ final class GatewayClient {
         return result.sent
     }
 
+    // MARK: - Cloud & SSH Hosts
+
+    private static func isValidHostID(_ id: String) -> Bool {
+        !id.isEmpty && id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
+    }
+
+    func cloudHosts() async throws -> CloudHostsResponse {
+        try await request("/api/remote/hosts")
+    }
+
+    func createCloudHost(
+        label: String,
+        provider: String,
+        region: String? = nil,
+        repoUrl: String? = nil,
+        idleTimeoutSec: Int? = nil
+    ) async throws -> CloudHostMutationResponse {
+        let cleanRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRepo = repoUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = CreateCloudHostPayload(
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines),
+            provider: provider,
+            region: (cleanRegion?.isEmpty == false) ? cleanRegion : nil,
+            repoUrl: (cleanRepo?.isEmpty == false) ? cleanRepo : nil,
+            idleTimeoutSec: idleTimeoutSec
+        )
+        return try await requestEncodable("/api/remote/hosts", method: "POST", body: payload)
+    }
+
+    func wakeCloudHost(id: String) async throws -> CloudHostMutationResponse {
+        guard Self.isValidHostID(id) else { throw GatewayError.unavailable }
+        return try await request("/api/remote/hosts/\(id)/wake", method: "POST", body: [:])
+    }
+
+    func sleepCloudHost(id: String) async throws -> CloudHostMutationResponse {
+        guard Self.isValidHostID(id) else { throw GatewayError.unavailable }
+        return try await request("/api/remote/hosts/\(id)/sleep", method: "POST", body: [:])
+    }
+
+    func terminateCloudHost(id: String) async throws -> Bool {
+        struct Result: Decodable { let ok: Bool }
+        guard Self.isValidHostID(id) else { throw GatewayError.unavailable }
+        let result: Result = try await request("/api/remote/hosts/\(id)", method: "DELETE")
+        guard result.ok else { throw GatewayError.invalidResponse }
+        return true
+    }
+
     private func request<T: Decodable>(_ path: String, method: String = "GET",
                                        body: [String: String]? = nil) async throws -> T {
         guard let session else { throw GatewayError.signInRequired }
-        let (data, _) = try await send(path, method: method, body: body,
+        let bodyData = try body.map { try JSONEncoder().encode($0) }
+        let (data, _) = try await send(path, method: method, bodyData: bodyData,
+                                       cookie: session.token, workspaceID: session.workspaceID)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func requestEncodable<T: Decodable, B: Encodable>(_ path: String, method: String, body: B) async throws -> T {
+        guard let session else { throw GatewayError.signInRequired }
+        let bodyData = try JSONEncoder().encode(body)
+        let (data, _) = try await send(path, method: method, bodyData: bodyData,
                                        cookie: session.token, workspaceID: session.workspaceID)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
     private func send(_ path: String, method: String = "GET", body: [String: String]? = nil,
+                      cookie: String? = nil, workspaceID: Int? = nil) async throws -> (Data, HTTPURLResponse) {
+        let bodyData = try body.map { try JSONEncoder().encode($0) }
+        return try await send(path, method: method, bodyData: bodyData, cookie: cookie, workspaceID: workspaceID)
+    }
+
+    private func send(_ path: String, method: String = "GET", bodyData: Data?,
                       cookie: String? = nil, workspaceID: Int? = nil) async throws -> (Data, HTTPURLResponse) {
         let original = session
         var request = URLRequest(url: baseURL.appending(path: path))
@@ -639,9 +939,9 @@ final class GatewayClient {
         request.setValue("1", forHTTPHeaderField: "X-Engram-Console")
         if let cookie { request.setValue("engram_session=\(cookie)", forHTTPHeaderField: "Cookie") }
         if let workspaceID { request.setValue(String(workspaceID), forHTTPHeaderField: "X-Engram-Workspace") }
-        if let body {
+        if let bodyData {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONEncoder().encode(body)
+            request.httpBody = bodyData
         }
         let (data, response) = try await http.data(for: request)
         try Task.checkCancellation()

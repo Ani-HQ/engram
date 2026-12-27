@@ -10,6 +10,7 @@ struct SettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @State private var signingIn = false
     @State private var pairing = false
+    @State private var showingCloudHosts = false
     @State private var devices: [RemoteDevice] = []
     @State private var hasLoadedDevices = false
     @State private var selected: RemoteDevice?
@@ -70,6 +71,9 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $pairing, onDismiss: { Task { await reload() } }) {
                 PairDeviceView()
+            }
+            .sheet(isPresented: $showingCloudHosts) {
+                CloudHostSheet()
             }
             .confirmationDialog("Revoke this device?", isPresented: $confirming,
                                 titleVisibility: .visible, presenting: selected) { device in
@@ -146,11 +150,11 @@ struct SettingsView: View {
 
     private var macs: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("Paired Macs", count: model.hosts.isEmpty ? nil : model.hosts.count, uppercase: true)
+            SectionHeader("Connected hosts", count: model.hosts.isEmpty ? nil : model.hosts.count, uppercase: true)
                 .padding(.horizontal, DS.s1)
             GroupedListCard {
                 if model.hosts.isEmpty {
-                    Text("No Macs paired")
+                    Text("No hosts paired")
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, DS.s4)
@@ -163,8 +167,15 @@ struct SettingsView: View {
                     if index > 0 { InsetDivider(inset: 60) }
                     let active = host.id == model.activeHost?.id
                     let revoked = devices.contains { $0.id == host.id && $0.revokedAt != nil }
+                    let kind = HostKindInference.kind(
+                        for: host,
+                        activeHost: model.activeHost,
+                        catalog: model.relay.hostCatalog,
+                        cloudHosts: model.cloudHosts
+                    )
                     PairedHostRow(
                         host: host,
+                        kind: kind,
                         active: active,
                         revoked: revoked,
                         relay: model.relay
@@ -175,10 +186,37 @@ struct SettingsView: View {
 
                 if !model.hosts.isEmpty { InsetDivider(inset: 60) }
 
+                Button { showingCloudHosts = true } label: {
+                    HStack(spacing: DS.s3) {
+                        HostKindTile(kind: .cloud, size: 32, tone: .accent, iconSize: DS.iconMD)
+                        Text("Cloud computers")
+                            .font(Theme.rowTitle)
+                            .foregroundStyle(Theme.ink)
+                        Spacer(minLength: DS.s2)
+                        if !model.cloudHosts.isEmpty {
+                            StatusPill(
+                                label: "\(model.cloudHosts.count)",
+                                tone: .neutral,
+                                dot: false,
+                                compact: true
+                            )
+                        }
+                        Glyph("chevron-right", size: DS.iconSM)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.vertical, DS.s3)
+                    .frame(minHeight: DS.minTap + 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressStyle(cornerRadius: 0))
+
+                InsetDivider(inset: 60)
+
                 Button { pairing = true } label: {
                     HStack(spacing: DS.s3) {
                         IconTile("plus", size: 32, tone: .accent, iconSize: DS.iconMD)
-                        Text(model.hosts.isEmpty ? "Pair a Mac" : "Pair another Mac")
+                        Text("Pair Mac / Linux")
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.accent)
                         Spacer(minLength: DS.s2)
@@ -463,7 +501,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(TactilePressStyle(pressedBackground: Theme.dangerTint, cornerRadius: DS.rPanel))
             }
-            Text("Signed in to \(workspaceName). Paired Macs are kept.")
+            Text("Signed in to \(workspaceName). Connected hosts are kept.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -547,6 +585,7 @@ struct SettingsView: View {
 
 private struct PairedHostRow: View {
     let host: HostBinding
+    let kind: HostKind
     let active: Bool
     let revoked: Bool
     @ObservedObject var relay: EdithRelaySession
@@ -558,14 +597,10 @@ private struct PairedHostRow: View {
 
     private var hostKind: HostKind? { catalog?.hostKind }
 
-    private var iconGlyph: String {
-        hostKind?.glyph ?? "terminal"
-    }
-
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: DS.s3) {
-                IconTile(iconGlyph, size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
+                HostKindTile(kind: kind, size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     HStack(spacing: DS.s2) {
                         Text(host.hostID)

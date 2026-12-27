@@ -2508,6 +2508,7 @@ mod hub_mux {
         transcript_watcher: crate::transcript_watch::TranscriptWatcher,
         sent_surfaces: HashMap<(String, String), u64>,
         ide_transcript_cursors: HashMap<String, u64>,
+        emitted_steer_failures: HashSet<String>,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -3014,7 +3015,12 @@ mod hub_mux {
     }
 
     impl Session {
-        fn steer(&self, hub: &HubState, text: &str) -> LiveResult<remote_control::SteerDispatchResult> {
+        fn steer(
+            &self,
+            hub: &HubState,
+            text: &str,
+            command_id_hex: Option<&str>,
+        ) -> LiveResult<remote_control::SteerDispatchResult> {
             let Source::Mac {
                 key: Some(key),
                 runtime,
@@ -3049,6 +3055,7 @@ mod hub_mux {
                 text,
                 false,
                 !self.engine.taint().is_empty(),
+                command_id_hex,
             )
             .ok_or_else(|| "empty steering note".into())
         }
@@ -3186,6 +3193,7 @@ mod hub_mux {
                 transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
                 sent_surfaces: HashMap::new(),
                 ide_transcript_cursors: HashMap::new(),
+                emitted_steer_failures: HashSet::new(),
             }
         }
 
@@ -3456,6 +3464,76 @@ mod hub_mux {
                 "approve" => Some(GateDecision::Approve),
                 "deny" => Some(GateDecision::Deny),
                 _ => None,
+            }
+        }
+
+        /// Emit async `claude --resume` steer failure notices ONLY to `RichMobile`
+        /// peers with `DeviceCaps::VIEW`. Never emitted or drained for `Epaper296x128`.
+        fn emit_steer_failures(&mut self, output: &mut Output<'_>) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
+                return;
+            }
+            let mut active_keys: HashSet<String> = HashSet::new();
+            for (wire_id, session) in &self.sessions {
+                active_keys.insert(wire_id.clone());
+                if let Source::Mac { key, sid, .. } = &session.view.source {
+                    if let Some(k) = key {
+                        active_keys.insert(k.clone());
+                    }
+                    if let Some(s) = sid {
+                        active_keys.insert(s.clone());
+                    }
+                }
+            }
+            let notices = remote_control::peek_steer_failures_matching(&active_keys);
+            for notice in notices {
+                let dedup_key = format!("{}::{}", notice.session_id, notice.command_id_hex);
+                if self.emitted_steer_failures.contains(&dedup_key) {
+                    continue;
+                }
+                let target = self.sessions.iter().find(|(wire_id, session)| {
+                    match &session.view.source {
+                        Source::Mac { key, sid, repo, .. } => {
+                            let repo_ok = notice
+                                .repo_key
+                                .as_deref()
+                                .map(|rk| rk == repo.as_str())
+                                .unwrap_or(true);
+                            repo_ok
+                                && (sid.as_deref() == Some(notice.session_id.as_str())
+                                    || key.as_deref() == Some(notice.session_id.as_str())
+                                    || wire_id.as_str() == notice.session_id.as_str())
+                        }
+                        _ => wire_id.as_str() == notice.session_id.as_str(),
+                    }
+                });
+                if let Some((_wire_id, session)) = target {
+                    let batch = proto::TranscriptBatch {
+                        cursor: 0,
+                        entries: vec![proto::TranscriptEntry {
+                            id: format!("steer-fail-{}", notice.command_id_hex),
+                            role: proto::TranscriptRole::System,
+                            title: None,
+                            body: notice.message,
+                            is_error: true,
+                            timestamp_ms: now_ms(),
+                        }],
+                    };
+                    if output
+                        .body(
+                            &session.engine,
+                            MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                        )
+                        .is_ok()
+                    {
+                        if self.emitted_steer_failures.len() >= 256 {
+                            self.emitted_steer_failures.clear();
+                        }
+                        self.emitted_steer_failures.insert(dedup_key);
+                    }
+                }
             }
         }
 
@@ -3795,6 +3873,7 @@ mod hub_mux {
                 store.expire_ticket(&binding);
             }
             self.emit_transcripts(output, fresh, &new_ids);
+            self.emit_steer_failures(output);
             self.emit_surfaces(output, fresh);
             self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
@@ -4247,6 +4326,7 @@ mod hub_mux {
                 }
                 ControlCmd::Steer { text, command_id } => {
                     drop(lock);
+                    let cmd_hex = hex::encode(command_id);
                     let status_msg = if let Source::Mac {
                         runtime,
                         sid: Some(sid),
@@ -4261,7 +4341,7 @@ mod hub_mux {
                             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                         "Queued for agent’s next tool turn"
                     } else {
-                        match session.steer(&self.hub, &text)?.mode {
+                        match session.steer(&self.hub, &text, Some(&cmd_hex))?.mode {
                             remote_control::SteerDispatchMode::DispatchedClaudeResume => {
                                 "Sent to Claude Code — resuming session…"
                             }
@@ -4273,7 +4353,6 @@ mod hub_mux {
                             }
                         }
                     };
-                    let cmd_hex = hex::encode(command_id);
                     let ts = now_ms();
                     let user_body = crate::transcript_watch::truncate_utf8(
                         &remote_control::redact_secrets(text.trim()),
@@ -7320,6 +7399,135 @@ mod tests {
             &format!("/ide/sessions/{unique_sid}/unregister"),
             &[],
         );
+    }
+
+    #[test]
+    fn steer_failure_notice_emits_to_rich_mobile_only_and_never_epaper() {
+        use crate::hub::{ActiveSessionInfo, HubState};
+        use crate::live_relay::RelaySource;
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let mut phone = Controller::phone(&mut store);
+        let mut epaper = Controller::pair(
+            &mut store,
+            Ed25519,
+            EPAPER_MAX_CAPS,
+            DisplayProfile::Epaper296x128,
+        );
+
+        let sid = format!("steer-fail-sid-{}", random_id());
+        let cmd_hex = "aabbccdd11223344";
+        let hub = Arc::new(HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new_isolated_for_test(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                [9u8; 32],
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: "tok".into(),
+            shutdown: Default::default(),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: Default::default(),
+            active_sessions: Mutex::new(HashMap::from([(
+                format!("claude:{sid}"),
+                ActiveSessionInfo {
+                    repo_key: "org/repo".into(),
+                    cwd: dir.0.to_string_lossy().to_string(),
+                    runtime: "claude-code".into(),
+                    label: "Claude Code".into(),
+                    session_id: Some(sid.clone()),
+                    last_event: "Stop".into(),
+                    last_seen_ms: now_ms(),
+                    recent_tools: Vec::new(),
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: "idle".into(),
+                    last_summary: None,
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                },
+            )])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let confirm = |mux: &mut HubMux,
+                       store: &mut DeviceTrustStore,
+                       ctrl: &mut Controller,
+                       profile: DisplayProfile| {
+            let ping_env = proto::Envelope {
+                session_id: HOST_SESSION_ID.into(),
+                session_epoch: mux.epoch(),
+                seq: 1,
+                timestamp_ms: now_ms(),
+                body: MessageBody::Ping,
+            };
+            let ping_ct = ctrl
+                .transport
+                .encrypt(&proto::encode_envelope(&ping_env, profile).unwrap())
+                .unwrap();
+            mux.command(store, &mut ctrl.peer, &ping_ct, None).unwrap();
+        };
+
+        crate::remote_control::push_steer_failure_for_test(
+            sid.clone(),
+            cmd_hex.into(),
+            "Claude Code steering turn failed — queued for next tool turn",
+        );
+
+        // E-paper must never receive or drain steer failure transcript notices.
+        let mut epaper_mux = HubMux::new(hub.clone(), Some(epaper.device.device_id));
+        confirm(
+            &mut epaper_mux,
+            &mut store,
+            &mut epaper,
+            DisplayProfile::Epaper296x128,
+        );
+        for ct in epaper_mux.updates(&mut store, &mut epaper.peer).unwrap() {
+            let plain = epaper.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::Epaper296x128)
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(env.body, MessageBody::Transcript(_)));
+        }
+
+        // RichMobile peer receives the exact Transcript::Batch error notice.
+        let mut phone_mux = HubMux::new(hub.clone(), Some(phone.device.device_id));
+        confirm(
+            &mut phone_mux,
+            &mut store,
+            &mut phone,
+            DisplayProfile::RichMobile,
+        );
+        let mut found = false;
+        for ct in phone_mux.updates(&mut store, &mut phone.peer).unwrap() {
+            let plain = phone.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile)
+                .unwrap()
+                .unwrap();
+            if let MessageBody::Transcript(proto::TranscriptExt::Batch(batch)) = env.body {
+                assert_eq!(batch.cursor, 0);
+                for entry in batch.entries {
+                    if entry.id == format!("steer-fail-{cmd_hex}") {
+                        assert_eq!(entry.role, proto::TranscriptRole::System);
+                        assert!(entry.is_error);
+                        assert_eq!(
+                            entry.body,
+                            "Claude Code steering turn failed — queued for next tool turn"
+                        );
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found, "expected RichMobile peer to receive steer failure notice");
     }
 }
 

@@ -1419,4 +1419,118 @@ final class SnapshotTests: XCTestCase {
         .environmentObject(gateModel.relay)
         try await renderPair(gateView, baseName: "gate-markdown-prose", size: CGSize(width: 393, height: 760))
     }
+
+    // MARK: Multi-Host Switcher & Cloud Host Sheet
+
+    func testRenderFleetMultiHost() async throws {
+        let gateway = try await makeSignedInGateway()
+        let macHost = HostBinding(
+            deviceBytes: Data(repeating: 0x11, count: 16),
+            hostID: "mac-studio",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 1, count: 32),
+            hostEd25519: Data(repeating: 2, count: 32),
+            hostX25519: Data(repeating: 3, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let linuxHost = HostBinding(
+            deviceBytes: Data(repeating: 0x22, count: 16),
+            hostID: "build-linux-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 4, count: 32),
+            hostEd25519: Data(repeating: 5, count: 32),
+            hostX25519: Data(repeating: 6, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 15
+        )
+        let cloudHost = HostBinding(
+            deviceBytes: Data(repeating: 0x33, count: 16),
+            hostID: "cloud-dev-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 7, count: 32),
+            hostEd25519: Data(repeating: 8, count: 32),
+            hostX25519: Data(repeating: 9, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [macHost, linuxHost, cloudHost],
+            activeHost: macHost,
+            requests: [try permissionRequest()],
+            hasLoadedRequests: true,
+            cloudHosts: [
+                CloudHostRecord(
+                    id: "ch_linux",
+                    label: "Build Linux",
+                    provider: "ssh_linux",
+                    status: "running",
+                    hostId: "build-linux-1"
+                ),
+                CloudHostRecord(
+                    id: "ch_cloud",
+                    label: "Cloud Dev",
+                    provider: "cloudrun",
+                    status: "running",
+                    region: "us-central1",
+                    hostId: "cloud-dev-1"
+                )
+            ],
+            cloudHostsRunnerConfigured: true
+        )
+        model.relay.installForTesting(
+            binding: macHost,
+            state: .connected,
+            sessions: [
+                try makeNativeRpcSession(withGate: true),
+                try makeLivePtySession()
+            ]
+        )
+        let view = FleetView()
+            .environmentObject(model)
+            .environmentObject(model.relay)
+            .environmentObject(model.notifications)
+        try await renderPair(view, baseName: "fleet-multihost")
+    }
+
+    func testRenderCloudHostSheet() async throws {
+        let gateway = try await makeSignedInGateway()
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [],
+            activeHost: nil,
+            hasLoadedRequests: true,
+            cloudHosts: [
+                CloudHostRecord(
+                    id: "ch_run_1",
+                    label: "Dev Cloud 1",
+                    provider: "cloudrun",
+                    status: "running",
+                    region: "us-central1",
+                    repoUrl: "https://github.com/ani/engram",
+                    hostId: "cloud-dev-1",
+                    provisioningMode: "runner"
+                ),
+                CloudHostRecord(
+                    id: "ch_manual_1",
+                    label: "Sandbox Docker",
+                    provider: "cloudrun",
+                    status: "stopped",
+                    region: "us-west1",
+                    provisioningMode: "manual_docker",
+                    instructions: "docker run -d --name edith-host -e ENGRAM_RELAY_URL=wss://engram.ani.computer/ws ghcr.io/ani/edith-host:latest"
+                )
+            ],
+            cloudHostsRunnerConfigured: false
+        )
+        let view = CloudHostSheet(skipInitialRefresh: true)
+            .environmentObject(model)
+        try await renderPair(view, baseName: "cloud-host-sheet", size: CGSize(width: 393, height: 1380))
+    }
 }
