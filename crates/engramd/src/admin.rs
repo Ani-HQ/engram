@@ -335,6 +335,14 @@ pub fn handle_admin_request(
             Some(home) => crate::wrap::handle_admin_post(&home, &parsed_body),
             None => (500, json!({ "error": "home_unavailable" })),
         },
+        ("GET", "/admin/ide-bridge/status") => match crate::host_catalog::home_dir() {
+            Some(home) => (200, crate::ide_bridge_install::status_json(&home, None)),
+            None => (500, json!({ "error": "home_unavailable" })),
+        },
+        ("POST", "/admin/ide-bridge/install") => match crate::host_catalog::home_dir() {
+            Some(home) => crate::ide_bridge_install::handle_admin_install(&home, &parsed_body),
+            None => (500, json!({ "error": "home_unavailable" })),
+        },
         _ => (404, json!({ "error": "not_found" })),
     };
 
@@ -343,6 +351,7 @@ pub fn handle_admin_request(
         && path != "/admin/focus-agent"
         && path != "/admin/sessions/dismiss"
         && !path.starts_with("/admin/remote/")
+        && !path.starts_with("/admin/ide-bridge/")
     {
         if path == "/admin/auth/unlink" {
             invalidate_cloud_overview(state, true);

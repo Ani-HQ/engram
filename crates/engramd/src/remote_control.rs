@@ -17,7 +17,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -30,6 +30,85 @@ static CLAUDE_STEER_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
 /// drained alongside `HubState::pending_steers` so acknowledged notes are never lost.
 static FAILED_CLAUDE_STEERS: LazyLock<Mutex<Vec<QueuedSteer>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+
+const MAX_STEER_FAILURES: usize = 64;
+const STEER_FAILURE_TTL_MS: i64 = 120_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteerFailureNotice {
+    pub session_id: String,
+    pub command_id_hex: String,
+    pub message: String,
+}
+
+struct PendingSteerFailure {
+    notice: SteerFailureNotice,
+    created_at_ms: i64,
+}
+
+static STEER_FAILURES: LazyLock<Mutex<VecDeque<PendingSteerFailure>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn push_steer_failure(session_id: String, command_id_hex: String, message: &'static str) {
+    if let Ok(mut g) = STEER_FAILURES.lock() {
+        let now = now_ms();
+        g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+        while g.len() >= MAX_STEER_FAILURES {
+            g.pop_front();
+        }
+        g.push_back(PendingSteerFailure {
+            notice: SteerFailureNotice {
+                session_id,
+                command_id_hex,
+                message: message.to_string(),
+            },
+            created_at_ms: now,
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn take_steer_failures() -> Vec<SteerFailureNotice> {
+    let Ok(mut g) = STEER_FAILURES.lock() else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+    g.drain(..).map(|item| item.notice).collect()
+}
+
+pub(crate) fn take_steer_failures_matching(
+    session_ids: &HashSet<String>,
+) -> Vec<SteerFailureNotice> {
+    let Ok(mut g) = STEER_FAILURES.lock() else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+    if session_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    let mut remaining = VecDeque::with_capacity(g.len());
+    while let Some(item) = g.pop_front() {
+        if session_ids.contains(&item.notice.session_id) {
+            matched.push(item.notice);
+        } else {
+            remaining.push_back(item);
+        }
+    }
+    *g = remaining;
+    matched
+}
+
+#[cfg(test)]
+pub(crate) fn push_steer_failure_for_test(
+    session_id: String,
+    command_id_hex: String,
+    message: &'static str,
+) {
+    push_steer_failure(session_id, command_id_hex, message);
+}
 
 fn push_failed_claude_steer(entry: QueuedSteer) {
     if let Ok(mut g) = FAILED_CLAUDE_STEERS.lock() {
@@ -824,6 +903,7 @@ pub(crate) fn enqueue_steer_note_with_taint(
         note,
         remember_rule,
         has_active_taint,
+        None,
     )
     .map(|r| r.id)
 }
@@ -838,6 +918,7 @@ pub(crate) fn enqueue_steer_note_detailed(
     note: &str,
     remember_rule: bool,
     has_active_taint: bool,
+    command_id_hex: Option<&str>,
 ) -> Option<SteerDispatchResult> {
     let clean = redact_secrets(note.trim());
     if clean.is_empty() {
@@ -980,6 +1061,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                     {
                         Ok(mut child) => {
                             let sid_wait = sid_owned.clone();
+                            let cmd_hex_owned = command_id_hex.map(str::to_string);
                             thread::spawn(move || {
                                 let _guard = guard;
                                 use std::io::Read;
@@ -1011,6 +1093,14 @@ pub(crate) fn enqueue_steer_note_detailed(
                                     let _ = pipe.read(&mut buf);
                                 }
                                 if result != "ok" {
+                                    if let Some(cmd_hex) = cmd_hex_owned {
+                                        let msg = if result == "timeout" {
+                                            "Claude Code steering turn timed out — queued for next tool turn"
+                                        } else {
+                                            "Claude Code steering turn failed — queued for next tool turn"
+                                        };
+                                        push_steer_failure(sid_wait.clone(), cmd_hex, msg);
+                                    }
                                     push_failed_claude_steer(fallback_entry);
                                 }
                                 audit_steer(&data_dir, "claude-code", &sid_wait, result);
@@ -5018,5 +5108,58 @@ mod tests {
         };
         assert_eq!(res.mode, SteerDispatchMode::DispatchedClaudeResume);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn steer_failure_notice_queue_is_bounded_and_matches_session() {
+        let sid_a = random_hex_id("sf_a");
+        let sid_b = random_hex_id("sf_b");
+        let cmd_a = random_hex_id("cmd_a");
+        let cmd_b = random_hex_id("cmd_b");
+        push_steer_failure(
+            sid_a.clone(),
+            cmd_a.clone(),
+            "Claude Code steering turn failed — queued for next tool turn",
+        );
+        push_steer_failure(
+            sid_b.clone(),
+            cmd_b.clone(),
+            "Claude Code steering turn timed out — queued for next tool turn",
+        );
+        let mut only_a = HashSet::new();
+        only_a.insert(sid_a.clone());
+        let drained_a = take_steer_failures_matching(&only_a);
+        assert_eq!(drained_a.len(), 1);
+        assert_eq!(drained_a[0].session_id, sid_a);
+        assert_eq!(drained_a[0].command_id_hex, cmd_a);
+        assert!(drained_a[0].message.contains("failed"));
+
+        // Notice for sid_b remains until matched.
+        let mut only_b = HashSet::new();
+        only_b.insert(sid_b.clone());
+        let drained_b = take_steer_failures_matching(&only_b);
+        assert_eq!(drained_b.len(), 1);
+        assert_eq!(drained_b[0].session_id, sid_b);
+        assert_eq!(drained_b[0].command_id_hex, cmd_b);
+        assert!(drained_b[0].message.contains("timed out"));
+
+        // Bound check: cap at MAX_STEER_FAILURES.
+        let overflow_sid = random_hex_id("sf_cap");
+        for i in 0..(MAX_STEER_FAILURES + 10) {
+            push_steer_failure(
+                overflow_sid.clone(),
+                format!("cmd{i:04}"),
+                "Claude Code steering turn failed — queued for next tool turn",
+            );
+        }
+        let mut only_cap = HashSet::new();
+        only_cap.insert(overflow_sid);
+        let drained_cap = take_steer_failures_matching(&only_cap);
+        assert_eq!(drained_cap.len(), MAX_STEER_FAILURES);
+        assert_eq!(drained_cap[0].command_id_hex, "cmd0010");
+        assert_eq!(
+            drained_cap[MAX_STEER_FAILURES - 1].command_id_hex,
+            format!("cmd{:04}", MAX_STEER_FAILURES + 9)
+        );
     }
 }
