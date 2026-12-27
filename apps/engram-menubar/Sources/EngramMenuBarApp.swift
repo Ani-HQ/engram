@@ -1206,6 +1206,9 @@ final class DaemonController: ObservableObject {
     @Published var handoffUnavailable = false
     @Published var handoffStatusMessage: String?
     @Published var handoffError: String?
+    @Published var acceptIncomingHandoffs: Bool = false
+    @Published var isUpdatingAcceptHandoffs: Bool = false
+    @Published var handoffSettingsUnavailable: Bool = false
     @Published var remoteSyncNotice: String?
     @Published var revokingDeviceIds: Set<String> = []
 
@@ -1223,6 +1226,7 @@ final class DaemonController: ObservableObject {
     private var wrapRetryTarget: Bool?
     private var ideBridgeGeneration: UInt64 = 0
     private var handoffGeneration: UInt64 = 0
+    private var handoffSettingsGeneration: UInt64 = 0
     private var sleepObserver: NSObjectProtocol?
     private var childCancellables: Set<AnyCancellable> = []
 
@@ -3108,6 +3112,71 @@ final class DaemonController: ObservableObject {
         defaults.set(hostId, forKey: Self.handoffTargetKey)
     }
 
+    private func clearSelectedHandoffTarget(disarmReason: String? = nil) {
+        let wasArmed = autoHandoffOnSleep
+        selectedHandoffTargetId = nil
+        defaults.removeObject(forKey: Self.handoffTargetKey)
+        if wasArmed {
+            setAutoHandoffOnSleep(false)
+            if let disarmReason {
+                handoffStatusMessage = disarmReason
+            }
+        }
+    }
+
+    func refreshHandoffSettings() {
+        handoffSettingsGeneration &+= 1
+        let generation = handoffSettingsGeneration
+        remoteAdmin("GET", "/admin/handoff/settings", nil) { [weak self] code, data, error in
+            guard let self, generation == self.handoffSettingsGeneration else { return }
+            if code == 404 {
+                self.handoffSettingsUnavailable = true
+                self.acceptIncomingHandoffs = false
+                return
+            }
+            if code == 200, let data, let decoded = try? JSONDecoder().decode(HandoffSettingsResponse.self, from: data) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = decoded.acceptHandoffs
+            } else if code != 0 && error == nil {
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t load incoming handoff setting (HTTP \(code))."
+                )
+            }
+        }
+    }
+
+    func setAcceptIncomingHandoffs(_ enabled: Bool) {
+        guard !isUpdatingAcceptHandoffs else { return }
+        handoffSettingsGeneration &+= 1
+        let generation = handoffSettingsGeneration
+        isUpdatingAcceptHandoffs = true
+        handoffError = nil
+        remoteAdmin("POST", "/admin/handoff/settings", ["acceptHandoffs": enabled]) { [weak self] code, data, error in
+            guard let self, generation == self.handoffSettingsGeneration else { return }
+            self.isUpdatingAcceptHandoffs = false
+            if code == 404 {
+                self.handoffSettingsUnavailable = true
+                self.acceptIncomingHandoffs = false
+                return
+            }
+            if code == 200, let data, let decoded = try? JSONDecoder().decode(HandoffSettingsResponse.self, from: data) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = decoded.acceptHandoffs
+            } else if Self.isHTTPSuccess(code, error: error) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = enabled
+            } else {
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t update incoming handoff setting (HTTP \(code))."
+                )
+            }
+        }
+    }
+
     func refreshHandoffTargets() {
         handoffGeneration &+= 1
         let generation = handoffGeneration
@@ -3120,6 +3189,9 @@ final class DaemonController: ObservableObject {
                 self.handoffHostTargets = []
                 self.handoffUnavailable = true
                 self.handoffError = nil
+                self.clearSelectedHandoffTarget(
+                    disarmReason: "Handoff targets unavailable. Sleep handoff was turned off."
+                )
                 return
             }
             if code == 200, let data, let decoded = try? HandoffTargetsResponse.decode(from: data) {
@@ -3130,8 +3202,20 @@ final class DaemonController: ObservableObject {
                 } else {
                     self.handoffError = nil
                 }
-                if let current = self.selectedHandoffTargetId,
-                   decoded.targets.contains(where: { $0.id == current }) {
+                if decoded.targets.isEmpty {
+                    self.clearSelectedHandoffTarget(
+                        disarmReason: "No verified handoff targets remain. Sleep handoff was turned off."
+                    )
+                    return
+                }
+                if let current = self.selectedHandoffTargetId {
+                    if decoded.targets.contains(where: { $0.id == current }) {
+                        return
+                    }
+                    // Selected target disappeared: disarm & clear instead of silently reassigning.
+                    self.clearSelectedHandoffTarget(
+                        disarmReason: "Selected handoff target disappeared. Sleep handoff was turned off."
+                    )
                     return
                 }
                 if let first = decoded.targets.first?.id {
@@ -3156,9 +3240,14 @@ final class DaemonController: ObservableObject {
             completion?(false)
             return
         }
-        guard let targetId = selectedHandoffTargetId ?? handoffHostTargets.first?.id,
-              !targetId.isEmpty else {
-            handoffUnavailable = true
+        guard let targetId = selectedHandoffTargetId,
+              !targetId.isEmpty,
+              handoffHostTargets.contains(where: { $0.id == targetId }) else {
+            clearSelectedHandoffTarget(
+                disarmReason: "Selected handoff target is unavailable. Sleep handoff was turned off."
+            )
+            handoffUnavailable = handoffHostTargets.isEmpty
+            handoffError = "Choose an available handoff target before dispatching."
             completion?(false)
             return
         }
@@ -3183,14 +3272,38 @@ final class DaemonController: ObservableObject {
                     completion?(false)
                     return
                 }
+                if let count = decoded?.resolvedDispatchedCount {
+                    if count > 0 {
+                        if let msg = decoded?.message, !msg.isEmpty {
+                            self.handoffStatusMessage = msg
+                        } else {
+                            self.handoffStatusMessage = "Dispatched \(count) \(count == 1 ? "session" : "sessions") for handoff."
+                        }
+                        if let errs = decoded?.errors, !errs.isEmpty {
+                            self.handoffError = errs.joined(separator: " ")
+                        }
+                        completion?(true)
+                        return
+                    }
+                    // Never claim "Handoff dispatched" when dispatchedCount == 0.
+                    self.handoffStatusMessage = nil
+                    self.handoffError = decoded?.errors?.first
+                        ?? decoded?.message
+                        ?? "No eligible active sessions were dispatched."
+                    completion?(false)
+                    return
+                }
                 if let msg = decoded?.message, !msg.isEmpty {
                     self.handoffStatusMessage = msg
-                } else if let count = decoded?.dispatchedCount, count > 0 {
-                    self.handoffStatusMessage = "Dispatched \(count) \(count == 1 ? "session" : "sessions") for handoff."
+                    completion?(true)
+                } else if decoded?.handoffId != nil {
+                    self.handoffStatusMessage = "Handoff queued for target host."
+                    completion?(true)
                 } else {
-                    self.handoffStatusMessage = "Handoff dispatched to target host."
+                    self.handoffStatusMessage = nil
+                    self.handoffError = "Daemon did not report how many sessions were dispatched."
+                    completion?(false)
                 }
-                completion?(true)
                 return
             }
             if code == 0 || error != nil {
@@ -3216,8 +3329,9 @@ final class DaemonController: ObservableObject {
 
     func handleSystemWillSleep() {
         guard autoHandoffOnSleep,
-              let targetId = selectedHandoffTargetId ?? handoffHostTargets.first?.id,
+              let targetId = selectedHandoffTargetId,
               !targetId.isEmpty,
+              handoffHostTargets.contains(where: { $0.id == targetId }),
               let count = overview?.activeSessions.count,
               count > 0 else {
             return
@@ -4029,15 +4143,23 @@ struct MenuBarPopoverView: View {
                 handoffUnavailable: controller.handoffUnavailable,
                 handoffStatusMessage: controller.handoffStatusMessage,
                 handoffError: controller.handoffError,
+                acceptIncomingHandoffs: controller.acceptIncomingHandoffs,
+                isUpdatingAcceptHandoffs: controller.isUpdatingAcceptHandoffs,
+                handoffSettingsUnavailable: controller.handoffSettingsUnavailable,
                 onToggleKeepAwake: controller.setKeepAwakeEnabled,
                 onToggleAutoHandoff: controller.setAutoHandoffOnSleep,
                 onSelectTarget: controller.selectHandoffTarget,
                 onDispatchNow: { controller.dispatchActiveSessionsHandoff() },
-                onRetryTargets: controller.refreshHandoffTargets
+                onRetryTargets: {
+                    controller.refreshHandoffTargets()
+                    controller.refreshHandoffSettings()
+                },
+                onToggleAcceptIncomingHandoffs: controller.setAcceptIncomingHandoffs
             )
             .onAppear {
                 if !renderContext.frozen {
                     controller.refreshHandoffTargets()
+                    controller.refreshHandoffSettings()
                 }
             }
 

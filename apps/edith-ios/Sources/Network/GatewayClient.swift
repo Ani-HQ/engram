@@ -325,7 +325,7 @@ struct RemoteHandoff: Codable, Equatable, Identifiable {
     let id: String
     let sourceHostId: String
     let targetHostId: String
-    let sourceSessionId: String
+    let sourceSessionId: String?
     let harness: String
     let repoName: String?
     let gitBranch: String?
@@ -339,7 +339,7 @@ struct RemoteHandoff: Codable, Equatable, Identifiable {
         id: String,
         sourceHostId: String,
         targetHostId: String,
-        sourceSessionId: String,
+        sourceSessionId: String? = nil,
         harness: String,
         repoName: String? = nil,
         gitBranch: String? = nil,
@@ -363,25 +363,35 @@ struct RemoteHandoff: Codable, Equatable, Identifiable {
         self.updatedAt = updatedAt
     }
 
-    var isActive: Bool {
+    var isInProgress: Bool {
         let lower = status.lowercased()
-        return lower == "pending" || lower == "running"
+        return lower == "pending" || lower == "claimed"
+    }
+
+    var isRunning: Bool {
+        status.lowercased() == "running"
+    }
+
+    var isActive: Bool {
+        isInProgress || isRunning
     }
 
     var statusLabel: String {
         switch status.lowercased() {
         case "pending": "Pending"
-        case "running": "Handing off"
+        case "claimed": "Claimed"
+        case "running": "Running"
         case "completed", "done", "succeeded": "Completed"
         case "failed", "error": "Failed"
+        case "expired": "Expired"
         default: status.isEmpty ? "Unknown" : status.capitalized
         }
     }
 
     var statusTone: StatusTone {
         switch status.lowercased() {
-        case "pending", "running": .accent
-        case "completed", "done", "succeeded": .success
+        case "pending", "claimed": .accent
+        case "running", "completed", "done", "succeeded": .success
         case "failed", "error": .danger
         default: .neutral
         }
@@ -1012,7 +1022,8 @@ final class GatewayClient {
         contextSummary: String? = nil,
         resumePrompt: String? = nil
     ) async throws -> RemoteHandoff {
-        let cleanRepo = repoName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = repoName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRepo = (cleaned?.isEmpty == false) ? cleaned : nil
         let cleanBranch = gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSummary = contextSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = resumePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1021,7 +1032,7 @@ final class GatewayClient {
             targetHostId: targetHostId.trimmingCharacters(in: .whitespacesAndNewlines),
             sourceSessionId: sourceSessionId.trimmingCharacters(in: .whitespacesAndNewlines),
             harness: harness.trimmingCharacters(in: .whitespacesAndNewlines),
-            repoName: (cleanRepo?.isEmpty == false) ? cleanRepo : nil,
+            repoName: cleanRepo,
             gitBranch: (cleanBranch?.isEmpty == false) ? cleanBranch : nil,
             contextSummary: (cleanSummary?.isEmpty == false) ? cleanSummary : nil,
             resumePrompt: (cleanPrompt?.isEmpty == false) ? cleanPrompt : nil

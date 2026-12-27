@@ -4,17 +4,28 @@ struct HandoffHostTarget: Decodable, Identifiable, Equatable {
     let id: String
     let label: String
     let kind: String?
+    let provider: String?
+    let status: String?
     let online: Bool
 
-    init(id: String, label: String, kind: String? = nil, online: Bool = true) {
+    init(
+        id: String,
+        label: String,
+        kind: String? = nil,
+        provider: String? = nil,
+        status: String? = nil,
+        online: Bool = false
+    ) {
         self.id = id
         self.label = label
         self.kind = kind
+        self.provider = provider
+        self.status = status
         self.online = online
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, hostId, label, name, displayName, kind, type, online, connected, available
+        case id, hostId, label, name, displayName, kind, type, provider, status, online, connected, available
     }
 
     init(from decoder: Decoder) throws {
@@ -26,19 +37,29 @@ struct HandoffHostTarget: Decodable, Identifiable, Equatable {
             ?? c.decodeIfPresent(String.self, forKey: .displayName)
             ?? c.decodeIfPresent(String.self, forKey: .name)
             ?? rawID
+        let decodedProvider = try c.decodeIfPresent(String.self, forKey: .provider)
+        provider = decodedProvider
+        let decodedStatus = try c.decodeIfPresent(String.self, forKey: .status)
+        status = decodedStatus
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
             ?? c.decodeIfPresent(String.self, forKey: .type)
-        online = try c.decodeIfPresent(Bool.self, forKey: .online)
+            ?? decodedProvider
+        if let explicitOnline = try c.decodeIfPresent(Bool.self, forKey: .online)
             ?? c.decodeIfPresent(Bool.self, forKey: .connected)
-            ?? c.decodeIfPresent(Bool.self, forKey: .available)
-            ?? true
+            ?? c.decodeIfPresent(Bool.self, forKey: .available) {
+            online = explicitOnline
+        } else if let statusLower = decodedStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            online = statusLower == "running" || statusLower == "online" || statusLower == "connected"
+        } else {
+            online = false
+        }
     }
 
     var kindCaption: String? {
-        switch kind?.lowercased() {
-        case "cloud", "cloud_computer", "cloud-computer":
+        switch (kind ?? provider)?.lowercased() {
+        case "cloud", "cloudrun", "cloud_computer", "cloud-computer":
             return "Cloud"
-        case "always_on", "always-on", "host", "desktop":
+        case "always_on", "always-on", "host", "desktop", "mac", "linux", "ssh_host", "paired":
             return "Always-on"
         default:
             return nil
@@ -83,13 +104,35 @@ struct HandoffDispatchResponse: Decodable, Equatable {
     let ok: Bool?
     let handoffId: String?
     let status: String?
+    let dispatchedCount: Int?
     let dispatched: Int?
     let count: Int?
+    let errors: [String]?
     let message: String?
     let error: String?
 
-    var dispatchedCount: Int? {
-        dispatched ?? count
+    var resolvedDispatchedCount: Int? {
+        dispatchedCount ?? dispatched ?? count
+    }
+}
+
+struct HandoffSettingsResponse: Decodable, Equatable {
+    let ok: Bool?
+    let acceptHandoffs: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, acceptHandoffs
+    }
+
+    init(ok: Bool? = true, acceptHandoffs: Bool = false) {
+        self.ok = ok
+        self.acceptHandoffs = acceptHandoffs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        acceptHandoffs = try c.decodeIfPresent(Bool.self, forKey: .acceptHandoffs) ?? false
     }
 }
 
@@ -106,19 +149,23 @@ struct RemotePowerAndHandoffCard: View {
     let handoffUnavailable: Bool
     let handoffStatusMessage: String?
     let handoffError: String?
+    var acceptIncomingHandoffs: Bool = false
+    var isUpdatingAcceptHandoffs: Bool = false
+    var handoffSettingsUnavailable: Bool = false
     let onToggleKeepAwake: (Bool) -> Void
     let onToggleAutoHandoff: (Bool) -> Void
     let onSelectTarget: (String) -> Void
     let onDispatchNow: () -> Void
     let onRetryTargets: () -> Void
+    var onToggleAcceptIncomingHandoffs: ((Bool) -> Void)? = nil
 
     @Environment(\.displayScale) private var scale
 
     private var hasTargets: Bool { !targets.isEmpty && !handoffUnavailable }
 
     private var selectedTarget: HandoffHostTarget? {
-        guard let selectedTargetId else { return targets.first }
-        return targets.first(where: { $0.id == selectedTargetId }) ?? targets.first
+        guard let selectedTargetId else { return nil }
+        return targets.first(where: { $0.id == selectedTargetId })
     }
 
     private var isAwakeLive: Bool {
@@ -342,8 +389,66 @@ struct RemotePowerAndHandoffCard: View {
                     }
                 }
             }
+
+            EdithHairline()
+
+            // (c) Accept incoming handoffs (opt-in, OFF by default)
+            HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                        .fill(EdithBrand.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                        )
+                    Image(systemName: "tray.and.arrow.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(acceptIncomingHandoffs && !handoffSettingsUnavailable ? EdithBrand.accent : EdithBrand.muted)
+                        .accessibilityHidden(true)
+                }
+                .frame(width: EdithTokens.Size.mark, height: EdithTokens.Size.mark)
+
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                    Text("Accept incoming handoffs")
+                        .font(EdithTokens.Typography.bodyMedium)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineLimit(1)
+                    Text(acceptHandoffsSubtitle)
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(acceptIncomingHandoffs && !handoffSettingsUnavailable ? EdithBrand.accent : EdithBrand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isUpdatingAcceptHandoffs {
+                    EdithPixelLoader(
+                        variant: .dots,
+                        size: EdithTokens.Size.loader,
+                        label: "Updating handoff setting"
+                    )
+                    .frame(width: 34, height: EdithTokens.Size.control, alignment: .center)
+                } else {
+                    Toggle(
+                        "Accept incoming handoffs",
+                        isOn: Binding(
+                            get: { acceptIncomingHandoffs && !handoffSettingsUnavailable },
+                            set: { onToggleAcceptIncomingHandoffs?($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(EdithToggleStyle(showLabel: false))
+                    .disabled(handoffSettingsUnavailable || onToggleAcceptIncomingHandoffs == nil)
+                }
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var acceptHandoffsSubtitle: String {
+        if handoffSettingsUnavailable { return "Update daemon to allow incoming handoffs." }
+        if isUpdatingAcceptHandoffs { return "Updating daemon setting…" }
+        if acceptIncomingHandoffs { return "On · paired devices with Spawn can hand off here" }
+        return "Off · ignores incoming handoffs"
     }
 
     private func capsuleActionButton(
