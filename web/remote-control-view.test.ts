@@ -15,28 +15,34 @@ import {
   buildDemoSessions,
   buildFleetHosts,
   buildSshBootstrapCommand,
+  canSpawnSessions,
   clearStoredSigningKey,
   computeLocalFanOut,
   createEmptyTerminalState,
   createRemoteControlClient,
   createSigningKeyManager,
   decodeRelayMsg,
+  decodeSpawnResult,
   encodeRelayMsg,
   formatDigestPrefix,
   formatHostUptime,
   hostKindMeta,
+  inferHomeFromCatalog,
   isValidRelayUrl,
   mergeSurfaceUpdate,
   mergeTranscriptEntries,
   normalizeCloudHost,
+  normalizeHandoff,
   normalizeHostCatalog,
   normalizeP256LowS,
   normalizeSurfaceDismiss,
   normalizeSurfaceDoc,
   normalizeTranscriptBatch,
+  SPAWN_FAILURE_MESSAGES,
   tierMeta,
   transitionDecisionGate,
   validateCloudRepoUrl,
+  validateCustomSpawnPath,
   validateSshTarget,
 } from './remote-control-client.js';
 import {
@@ -44,8 +50,11 @@ import {
   renderAddHostDialog,
   renderCardsStream,
   renderDecisionGateCard,
+  renderHandoffDialog,
+  renderHandoffStatusBanner,
   renderHostBadge,
   renderHostSwitcher,
+  renderNewSessionDialog,
   renderSessionStrip,
   renderSurfacesStream,
   renderTerminalPanel,
@@ -2810,6 +2819,431 @@ describe('multi-host fleet switcher, SSH bootstrap, and Cloud Computer managemen
       expect(client.getState().cloudHostsError.length).toBeGreaterThan(0);
     }
 
+    client.dispose();
+  });
+});
+
+describe('remote session spawn and cross-host handoff', () => {
+  test('validateCustomSpawnPath mirrors CustomPath.validate rules exactly', () => {
+    const home = '/Users/ani';
+    expect(validateCustomSpawnPath('', home)).toMatchObject({ ok: false, issue: 'empty' });
+    expect(validateCustomSpawnPath('   ', home)).toMatchObject({ ok: false, issue: 'empty' });
+    expect(validateCustomSpawnPath('repos/engram', home)).toMatchObject({ ok: false, issue: 'notAbsolute' });
+    expect(validateCustomSpawnPath('~/repos/engram', null)).toMatchObject({ ok: false, issue: 'unknownHome' });
+    expect(validateCustomSpawnPath('~/repos/engram/', home)).toEqual({ ok: true, path: '/Users/ani/repos/engram' });
+    expect(validateCustomSpawnPath('/Users/ani//repos/./engram', home)).toMatchObject({ ok: false, issue: 'traversal' });
+    expect(validateCustomSpawnPath('/Users/ani/repos/../secret', home)).toMatchObject({ ok: false, issue: 'traversal' });
+    expect(validateCustomSpawnPath('/Users/ani/repos/\x00bad', home)).toMatchObject({ ok: false, issue: 'invalidCharacters' });
+    expect(validateCustomSpawnPath('/Users/ani/repos/\u202ebad', home)).toMatchObject({ ok: false, issue: 'invalidCharacters' });
+    expect(validateCustomSpawnPath('/etc/passwd', home)).toMatchObject({ ok: false, issue: 'outsideHome' });
+    expect(validateCustomSpawnPath('/Users/ani', home)).toMatchObject({ ok: false, issue: 'outsideHome' });
+    expect(validateCustomSpawnPath(`/Users/ani/${'a'.repeat(1020)}`, home)).toMatchObject({ ok: false, issue: 'tooLong' });
+    expect(validateCustomSpawnPath('/Users/ani/code/engram/', home)).toEqual({ ok: true, path: '/Users/ani/code/engram' });
+    expect(validateCustomSpawnPath('/opt/shared/repo', null)).toEqual({ ok: true, path: '/opt/shared/repo' });
+
+    expect(inferHomeFromCatalog({ repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 1 }] })).toBe('/Users/ani');
+    expect(inferHomeFromCatalog({ repos: [{ id: '0123456789abcdef', name: 'app', path: '/home/dev/app', lastActiveMs: 1 }] })).toBe('/home/dev');
+    expect(inferHomeFromCatalog({ repos: [{ id: '0123456789abcdef', name: 'srv', path: '/srv/app', lastActiveMs: 1 }] })).toBeNull();
+  });
+
+  test('decodeSpawnResult validates commandId, sessionId safety, and maps SpawnFailure codes', () => {
+    const cmdHex = 'ab'.repeat(16);
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex.toUpperCase(), ok: true, sessionId: 'sess-42' }))).toEqual({
+      commandId: cmdHex,
+      ok: true,
+      sessionId: 'sess-42',
+      errorCode: null,
+      error: null,
+    });
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: true, sessionId: 'edith-host' }))).toBeNull();
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: true, sessionId: '' }))).toBeNull();
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: true, sessionId: 'a'.repeat(97) }))).toBeNull();
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: true, sessionId: 'bad\x1bsess' }))).toBeNull();
+    expect(decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: true, sessionId: 'café' }))).toBeNull();
+    expect(decodeSpawnResult(JSON.stringify({ commandId: 'short', ok: false, error: 'rate_limited' }))).toBeNull();
+    expect(decodeSpawnResult('x'.repeat(4097))).toBeNull();
+
+    for (const code of ['rate_limited', 'agent_unavailable', 'repo_not_allowed', 'limit_reached', 'spawn_failed', 'not_permitted'] as const) {
+      const decoded = decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: false, error: code }));
+      expect(decoded).toEqual({
+        commandId: cmdHex,
+        ok: false,
+        sessionId: null,
+        errorCode: code,
+        error: SPAWN_FAILURE_MESSAGES[code],
+      });
+    }
+    const unknown = decodeSpawnResult(JSON.stringify({ commandId: cmdHex, ok: false, error: 'future_code' }));
+    expect(unknown?.errorCode).toBe('unknown');
+    expect(unknown?.error).toBe(SPAWN_FAILURE_MESSAGES.unknown);
+  });
+
+  test('spawnSession encodes Control.Spawn on edith-host, delivers pendingPrompt via Steer, and handles refreshHostCatalog + Control.Handoff over real WASM', async () => {
+    const wasm = await import('./vendor/edith-proto-wasm/edith_proto.js');
+    wasm.initSync({ module: readFileSync(new URL('./vendor/edith-proto-wasm/edith_proto_bg.wasm', import.meta.url)) });
+    const host = x25519Keypair();
+    const responder = createNoiseResponder(host);
+    const routingId = '55'.repeat(32);
+    const client = createRemoteControlClient({
+      keyScope: 'test-live-spawn',
+      wasmLoader: async () => wasm,
+      apiFetch: async (url: string) => ({
+        ok: url === '/api/remote/relay-token',
+        json: async () => ({ token: 'test-token' }),
+      }),
+    });
+    const socket = new FakeWebSocket('ws://localhost:9292/ws');
+    let created!: () => void;
+    const ready = new Promise<void>(resolve => { created = resolve; });
+    const connecting = client.connectLive({
+      deviceId: '66'.repeat(16),
+      relayUrl: socket.url,
+      routingId,
+      hostX25519PubHex: bytesToHex(host.pubRaw),
+      hostEd25519PubHex: '77'.repeat(32),
+      webSocketFactory: () => { created(); return socket as unknown as WebSocket; },
+    });
+    await ready;
+    socket.emit('open', {});
+    const incoming = (index: number) => {
+      const frame = decodeRelayMsg(socket.sent[index]);
+      if (frame.type !== 'Packet') throw new Error('expected relay packet');
+      return frame.ciphertext;
+    };
+    let seq = 0n;
+    const deliver = (ciphertext: Uint8Array) => {
+      const packet = encodeRelayMsg({
+        type: 'Packet',
+        header: { routing_id: hexToBytes(routingId), session_epoch: 10n, seq: ++seq, flags: 0 },
+        ciphertext,
+      });
+      socket.emit('message', { data: packet });
+    };
+    const sendHostEvent = (sessionId: string, event: object) => {
+      const hex = wasm.encode_envelope_hex(JSON.stringify({
+        session_id: sessionId,
+        session_epoch: '10',
+        seq: String(seq),
+        timestamp_ms: String(Date.now()),
+        body: { Event: event },
+      }), 'RichMobile');
+      deliver(responder.encrypt(hexToBytes(hex)));
+    };
+    let nextCommand = 2;
+    const readCommand = () => JSON.parse(wasm.decode_envelope_json(
+      bytesToHex(responder.decrypt(incoming(nextCommand++))), 'RichMobile',
+    ));
+
+    deliver(responder.respond(incoming(1)).msg2);
+    expect(readCommand().body).toBe('Ping');
+    sendHostEvent('edith-host', {
+      Output: {
+        Text: '\x1eedith-host-catalog:' + JSON.stringify({
+          v: 1,
+          host: 'Studio Mac',
+          hostKind: 'mac',
+          caps: 0x07, // missing SPAWN (0x10)
+          agents: [{ id: 'claude', label: 'Claude Code', installed: true, wrapped: false }],
+          repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 100 }],
+        }),
+      },
+    });
+    expect((await connecting).ok).toBe(true);
+
+    // Refused when host catalog lacks SPAWN cap
+    expect(canSpawnSessions(client.getState())).toBe(false);
+    const denied = client.spawnSession({
+      agentId: 'claude',
+      cwd: '/Users/ani/code/engram',
+      repoId: '0123456789abcdef',
+      initialPrompt: 'Fix the failing test',
+    });
+    expect(denied.ok).toBe(false);
+    expect(denied.reason).toBe('not_permitted');
+
+    // refreshHostCatalog sends Control.RequestSnapshot on edith-host
+    const refreshRes = client.refreshHostCatalog();
+    expect(refreshRes.ok).toBe(true);
+    const snapCmd = readCommand();
+    expect(snapCmd.session_id).toBe('edith-host');
+    expect(snapCmd.body?.Control?.RequestSnapshot?.command_id).toHaveLength(16);
+
+    // Now host grants SPAWN capability (0x10)
+    sendHostEvent('edith-host', {
+      Output: {
+        Text: '\x1eedith-host-catalog:' + JSON.stringify({
+          v: 1,
+          host: 'Studio Mac',
+          hostKind: 'mac',
+          caps: 0x1f,
+          agents: [
+            { id: 'claude', label: 'Claude Code', installed: true, wrapped: false },
+            { id: 'codex', label: 'Codex', installed: false, wrapped: false },
+          ],
+          repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 100 }],
+        }),
+      },
+    });
+    expect(canSpawnSessions(client.getState())).toBe(true);
+
+    // 1. Spawn failure result updates spawnState with human message
+    const failSpawn = client.spawnSession({
+      agentId: 'claude',
+      cwd: '/Users/ani/code/engram',
+      repoId: '0123456789abcdef',
+      initialPrompt: 'Never put this in argv',
+    });
+    expect(failSpawn.ok).toBe(true);
+    expect(client.getState().spawnState.phase).toBe('starting');
+    const failCmd = readCommand();
+    expect(failCmd.session_id).toBe('edith-host');
+    expect(failCmd.body.Control.Spawn.operation).toEqual({
+      harness: 'claude',
+      tool_name: 'Spawn',
+      argv: ['claude'],
+      cwd: '/Users/ani/code/engram',
+      repo: '0123456789abcdef',
+      target_path: null,
+      content_sha256: null,
+      env_delta: [],
+    });
+    sendHostEvent('edith-host', {
+      Output: {
+        Text: '\x1eedith-spawn-result:' + JSON.stringify({
+          commandId: failSpawn.commandId,
+          ok: false,
+          error: 'rate_limited',
+        }),
+      },
+    });
+    expect(client.getState().spawnState.phase).toBe('failed');
+    expect(client.getState().spawnState.error).toBe(SPAWN_FAILURE_MESSAGES.rate_limited);
+
+    // 2. Spawn success result before Status selects new session and delivers pendingPrompt via Steer once Status arrives
+    const okSpawn = client.spawnSession({
+      agentId: 'claude',
+      cwd: '/Users/ani/code/engram',
+      repoId: '0123456789abcdef',
+      initialPrompt: 'Run cargo test and report failures',
+    });
+    expect(okSpawn.ok).toBe(true);
+    const spawnEnv = readCommand();
+    expect(spawnEnv.body.Control.Spawn.operation.argv).toEqual(['claude']);
+    sendHostEvent('edith-host', {
+      Output: {
+        Text: '\x1eedith-spawn-result:' + JSON.stringify({
+          commandId: okSpawn.commandId,
+          ok: true,
+          sessionId: 'spawned-1',
+        }),
+      },
+    });
+    expect(client.getState().spawnState).toMatchObject({ phase: 'succeeded', sessionId: 'spawned-1' });
+    // Status arrives for spawned-1 -> auto-selected & Steer sent!
+    sendHostEvent('spawned-1', { Status: { tier: 'NativeRpc', status: 'Running' } });
+    expect(client.getState().activeSessionId).toBe('spawned-1');
+    const steerCmd = readCommand();
+    expect(steerCmd.session_id).toBe('spawned-1');
+    expect(steerCmd.body.Control.Steer.text).toBe('Run cargo test and report failures');
+
+    // 3. Live handoffSession sends Control.Handoff over Noise IK
+    const handoffRes = client.handoffSession('spawned-1', 'cloud-box-1');
+    expect(handoffRes.ok).toBe(true);
+    expect(handoffRes.mode).toBe('live_control');
+    const handoffCmd = readCommand();
+    expect(handoffCmd.session_id).toBe('spawned-1');
+    expect(handoffCmd.body.Control.Handoff.target).toBe('cloud-box-1');
+    expect(client.getState().handoffState).toMatchObject({
+      phase: 'transferring',
+      sessionId: 'spawned-1',
+      targetHostId: 'cloud-box-1',
+    });
+
+    client.dispose();
+  });
+
+  test('New session button, modal validation/loading/error states, and zero inline styles', async () => {
+    const client = createRemoteControlClient({ apiFetch: async () => ({ ok: false, status: 404 }) });
+    await client.loadDemoSessions();
+    const view = remoteControlView({ client: { ...client, init: async () => {} } });
+    const root = view.element as unknown as MockElement;
+    const newBtn = walk(root).find(el => el.getAttribute('data-action') === 'new-session')!;
+    expect(newBtn).toBeDefined();
+    expect(newBtn.disabled).toBe(true);
+    expect(root.textContent).toContain('Connect a paired host to start a new session.');
+
+    // Render New Session dialog with catalog, custom path toggle, loading, and error states
+    const submitted: any[] = [];
+    const dialog = renderNewSessionDialog({
+      state: {
+        hostCatalog: {
+          host: 'Studio Mac',
+          caps: 0x1f,
+          agents: [
+            { id: 'claude', label: 'Claude Code', installed: true, wrapped: false },
+            { id: 'codex', label: 'Codex', installed: false, wrapped: false },
+          ],
+          repos: [
+            { id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 1 },
+          ],
+        },
+        spawnState: { phase: 'failed', commandId: 'aa'.repeat(16), pendingPrompt: '', sessionId: null, error: SPAWN_FAILURE_MESSAGES.repo_not_allowed },
+      },
+      draft: { agentId: 'claude', repoId: '0123456789abcdef', useCustomPath: false, customPath: '', initialPrompt: '' },
+      onSubmit: payload => submitted.push(payload),
+    }) as unknown as MockElement;
+
+    for (const el of walk(dialog)) expect(el.getAttribute('style')).toBeNull();
+    expect(dialog.textContent).toContain('Could not start session');
+    expect(dialog.textContent).toContain(SPAWN_FAILURE_MESSAGES.repo_not_allowed);
+    const options = walk(dialog).filter(el => el.tag === 'option');
+    expect(options.find(o => o.getAttribute('value') === 'codex')?.disabled).toBe(true);
+
+    // Toggle custom path on and test live validation
+    const toggle = walk(dialog).find(el => el.getAttribute('data-action') === 'toggle-custom-path')!;
+    const pathInput = walk(dialog).find(el => el.getAttribute('data-field') === 'spawn-custom-path')!;
+    const submitBtn = walk(dialog).find(el => el.getAttribute('data-action') === 'submit-new-session')!;
+    toggle.checked = true;
+    toggle.dispatch('change');
+    expect(submitBtn.disabled).toBe(true);
+    pathInput.value = '/etc/passwd';
+    pathInput.dispatch('input');
+    expect(pathInput.getAttribute('aria-invalid')).toBe('true');
+    expect(dialog.textContent).toContain('Choose a folder under your home folder.');
+    expect(submitBtn.disabled).toBe(true);
+
+    pathInput.value = '~/code/other';
+    pathInput.dispatch('input');
+    expect(pathInput.getAttribute('aria-invalid')).toBeNull();
+    expect(submitBtn.disabled).toBe(false);
+    walk(dialog).find(el => el.getAttribute('data-form') === 'new-session')!.dispatch('submit');
+    expect(submitted).toEqual([{
+      agentId: 'claude',
+      cwd: '/Users/ani/code/other',
+      repoId: null,
+      initialPrompt: '',
+    }]);
+
+    // Loading state disables submit and shows Starting…
+    const loadingDialog = renderNewSessionDialog({
+      state: {
+        hostCatalog: {
+          host: 'Studio Mac',
+          caps: 0x1f,
+          agents: [{ id: 'claude', label: 'Claude Code', installed: true, wrapped: false }],
+          repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 1 }],
+        },
+        spawnState: { phase: 'starting', commandId: 'bb'.repeat(16), pendingPrompt: '', sessionId: null, error: '' },
+      },
+    }) as unknown as MockElement;
+    const loadingBtn = walk(loadingDialog).find(el => el.getAttribute('data-action') === 'submit-new-session')!;
+    expect(loadingBtn.disabled).toBe(true);
+    expect(loadingBtn.textContent).toContain('Starting…');
+
+    view.dispose();
+    client.dispose();
+  });
+
+  test('handoffSession metadata fallback, monotonic generation guard, Hand off button, and status banners', async () => {
+    let resolveStaleList!: (val: any) => void;
+    const requests: Array<{ url: string; method: string; csrf: string | null }> = [];
+    const client = createRemoteControlClient({
+      apiFetch: async (url: string, init: RequestInit = {}) => {
+        const method = String(init.method || 'GET').toUpperCase();
+        const headers = (init.headers || {}) as Record<string, string>;
+        requests.push({ url, method, csrf: headers['X-Engram-Console'] || null });
+        if (url === '/api/remote/hosts' && method === 'GET') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              runnerConfigured: true,
+              hosts: [
+                { id: 'mac-host', label: 'Studio Mac', provider: 'mac', status: 'running' },
+                { id: 'cloud-1', label: 'Cloud Box', provider: 'cloudrun', region: 'us-central1', status: 'running' },
+              ],
+            }),
+          };
+        }
+        if (url.startsWith('/api/remote/handoffs') && method === 'GET') {
+          return new Promise(resolve => { resolveStaleList = resolve; });
+        }
+        if (url === '/api/remote/handoffs' && method === 'POST') {
+          const body = JSON.parse(String(init.body || '{}'));
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              ok: true,
+              handoff: {
+                id: 'ho-new',
+                sourceHostId: body.sourceHostId,
+                targetHostId: body.targetHostId,
+                sourceSessionId: body.sourceSessionId,
+                harness: body.harness,
+                status: 'running',
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await client.loadDemoSessions();
+    await client.fetchCloudHosts();
+    expect(client.getState().hosts.length).toBe(2);
+
+    // Monotonic generation guard: start stale GET, then newer POST finishes first
+    const staleListPromise = client.listHandoffs();
+    const createRes = await client.handoffSession('demo-claude-auth', 'cloud-1');
+    expect(createRes.ok).toBe(true);
+    expect(client.getState().handoffState).toMatchObject({
+      phase: 'running',
+      handoffId: 'ho-new',
+      targetHostId: 'cloud-1',
+    });
+    // Now stale GET resolves with old 'pending' handoff — must be ignored!
+    resolveStaleList({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        handoffs: [{ id: 'ho-old', sourceHostId: 'mac-host', targetHostId: 'mac-host', sourceSessionId: 'old', status: 'pending' }],
+      }),
+    });
+    const staleOut = await staleListPromise;
+    expect(staleOut).toEqual({ ok: false, stale: true });
+    expect(client.getState().handoffState.handoffId).toBe('ho-new');
+    expect(client.getState().handoffState.phase).toBe('running');
+    expect(requests.find(r => r.url === '/api/remote/handoffs' && r.method === 'POST')?.csrf).toBe('1');
+
+    // View shows Hand off button when >= 2 hosts exist and renders Running on banner with Switch host button
+    const view = remoteControlView({ client: { ...client, init: async () => {} } });
+    const root = view.element as unknown as MockElement;
+    expect(walk(root).some(el => el.getAttribute('data-action') === 'handoff-host')).toBe(true);
+    expect(root.textContent).toContain('Running on Cloud Box');
+    expect(walk(root).some(el => el.getAttribute('data-action') === 'handoff-switch-host')).toBe(true);
+
+    // Transferring & Dialog rendering with zero inline styles
+    const transferring = renderHandoffStatusBanner(
+      { phase: 'transferring', handoffId: 'ho-1', targetHostId: 'cloud-1', targetHostLabel: 'Cloud Box', error: '' },
+      client.getState().hosts,
+    ) as unknown as MockElement;
+    expect(transferring.textContent).toContain('Transferring…');
+    expect(transferring.textContent).toContain('Cloud Box');
+
+    const handoffDlg = renderHandoffDialog({
+      session: client.getState().sessions[0],
+      hosts: client.getState().hosts,
+      activeHostId: 'mac-host',
+    }) as unknown as MockElement;
+    for (const el of walk(handoffDlg)) expect(el.getAttribute('style')).toBeNull();
+    expect(handoffDlg.textContent).toContain('Cloud Computer');
+    expect(normalizeHandoff({ id: 'h1', target_host_id: 'cloud-1', status: 'claimed', secretToken: 'drop' })?.targetHostId).toBe('cloud-1');
+
+    view.dispose();
     client.dispose();
   });
 });
