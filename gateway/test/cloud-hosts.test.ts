@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type postgres from "postgres";
 import {
+  ALLOWED_CLOUDRUN_REGIONS,
   buildManualBootstrapInstructions,
   getConfiguredRunnerUrl,
   validateHostLabel,
@@ -210,6 +211,15 @@ describe("cloud-hosts validation helpers", () => {
     expect(validateHostProvider("linux")).toBe("linux");
     expect(() => validateHostProvider("ec2")).toThrow();
 
+    expect(ALLOWED_CLOUDRUN_REGIONS).toEqual([
+      "us-central1",
+      "us-east1",
+      "us-west1",
+      "europe-west1",
+      "asia-southeast1",
+      "asia-northeast1",
+    ]);
+
     expect(validateHostRegion(undefined)).toBe("us-central1");
     expect(validateHostRegion("EU-WEST1")).toBe("eu-west1");
     expect(() => validateHostRegion("-bad")).toThrow();
@@ -310,8 +320,24 @@ describe("cloud-hosts API lifecycle and authorization", () => {
     const retry = await f.send(makeRequest("/api/remote/hosts", "POST", {
       label: "Cloud Replacement",
       provider: "cloudrun",
+      region: "asia-northeast1",
     }), bob);
     expect(retry.status).toBe(201);
+  });
+
+  test("rejects disallowed cloudrun region before inserting or consuming quota", async () => {
+    delete process.env.ENGRAM_CLOUD_HOST_RUNNER_URL;
+    using f = createFixture();
+
+    const bad = await f.send(makeRequest("/api/remote/hosts", "POST", {
+      label: "Unsupported Region",
+      provider: "cloudrun",
+      region: "antarctica-south1",
+    }), alice);
+    expect(bad.status).toBe(400);
+
+    const listed = await (await f.send(makeRequest("/api/remote/hosts"), alice)).json() as any;
+    expect(listed.hosts).toEqual([]);
   });
 
   test("scopes GET visibility and pairedHosts between owner and members", async () => {
@@ -390,10 +416,10 @@ describe("cloud-hosts API lifecycle and authorization", () => {
       calls.push({ url: urlStr, method: init?.method ?? "GET", auth: headers.get("Authorization") });
       if (failNext) return new Response("boom", { status: 500 });
       if (urlStr.endsWith("/hosts")) {
-        return Response.json({ status: "running", relayHostId: "relay-cloud-1" });
+        return Response.json({ status: "running", relayHostId: "ch_0123456789abcdef01234567" });
       }
-      if (urlStr.endsWith("/sleep")) return Response.json({ status: "sleeping" });
-      if (urlStr.endsWith("/wake")) return Response.json({ status: "running" });
+      if (urlStr.includes("/sleep")) return Response.json({ status: "sleeping" });
+      if (urlStr.includes("/wake")) return Response.json({ status: "running" });
       return Response.json({ ok: true });
     }) as unknown as typeof fetch;
 
@@ -401,12 +427,14 @@ describe("cloud-hosts API lifecycle and authorization", () => {
     const createRes = await f.send(makeRequest("/api/remote/hosts", "POST", {
       label: "Managed Cloud",
       provider: "cloudrun",
+      region: "europe-west1",
     }), alice);
     expect(createRes.status).toBe(201);
     const created = await createRes.json() as any;
     expect(created.runnerConfigured).toBe(true);
     expect(created.host.status).toBe("running");
-    expect(created.host.relayHostId).toBe("relay-cloud-1");
+    expect(created.host.region).toBe("europe-west1");
+    expect(created.host.relayHostId).toBe("ch_0123456789abcdef01234567");
     expect(calls[0]).toEqual({
       url: "https://runner.example.test/hosts",
       method: "POST",
@@ -416,19 +444,28 @@ describe("cloud-hosts API lifecycle and authorization", () => {
     const id = created.host.id;
     const sleepData = await (await f.send(makeRequest(`/api/remote/hosts/${id}/sleep`, "POST"), alice)).json() as any;
     expect(sleepData.host.status).toBe("sleeping");
+    expect(calls[1].url).toBe(`https://runner.example.test/hosts/${id}/sleep?region=europe-west1`);
 
     failNext = true;
     const errRes = await f.send(makeRequest(`/api/remote/hosts/${id}/wake`, "POST"), alice);
     expect(errRes.status).toBe(502);
     expect(((await errRes.json()) as any).host.status).toBe("error");
+    expect(calls[2].url).toBe(`https://runner.example.test/hosts/${id}/wake?region=europe-west1`);
 
     // Failed runner DELETE keeps row visible (terminated: false, HTTP 502).
     const failDel = await f.send(makeRequest(`/api/remote/hosts/${id}`, "DELETE"), alice);
     expect(failDel.status).toBe(502);
+    expect(calls[3].url).toBe(`https://runner.example.test/hosts/${id}?region=europe-west1`);
     const failDelBody = await failDel.json() as any;
     expect(failDelBody.terminated).toBe(false);
     const afterFailDel = await (await f.send(makeRequest("/api/remote/hosts"), alice)).json() as any;
     expect(afterFailDel.hosts.map((h: any) => h.id)).toEqual([id]);
+
+    // Successful DELETE passes ?region= as well.
+    failNext = false;
+    const okDel = await f.send(makeRequest(`/api/remote/hosts/${id}`, "DELETE"), alice);
+    expect(okDel.status).toBe(200);
+    expect(calls[4].url).toBe(`https://runner.example.test/hosts/${id}?region=europe-west1`);
 
     // Non-cloudrun host never calls cloud runner even when runner URL is configured.
     failNext = false;

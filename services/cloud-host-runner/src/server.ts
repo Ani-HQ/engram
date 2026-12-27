@@ -9,6 +9,7 @@ import {
   validateLabel,
   validateOrgId,
   validateRegion,
+  validateRequiredRegion,
   validateRepoUrl,
   type CloudRunClient,
 } from "./cloudrun-api";
@@ -157,7 +158,7 @@ export function createRunnerHandler(options: RunnerServerOptions): (request: Req
         }
         const id = validateHostId(rawId);
         const action = powerMatch[2] as "wake" | "sleep";
-        const region = validateRegion(url.searchParams.get("region") ?? undefined, allowedRegions, defaultRegion);
+        const region = validateRequiredRegion(url.searchParams.get("region"), allowedRegions);
         const status = await options.client.setHostMinInstances(
           id,
           region,
@@ -178,7 +179,7 @@ export function createRunnerHandler(options: RunnerServerOptions): (request: Req
           throw new CloudRunApiError("Invalid host id encoding", 400);
         }
         const id = validateHostId(rawId);
-        const region = validateRegion(url.searchParams.get("region") ?? undefined, allowedRegions, defaultRegion);
+        const region = validateRequiredRegion(url.searchParams.get("region"), allowedRegions);
         await options.client.deleteHost(id, region);
         return json({ ok: true, deleted: true });
       }
