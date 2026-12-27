@@ -35,6 +35,14 @@ RUNTIME_SECRETS = {
 }
 PROVISIONER_SECRETS = {key: RUNTIME_SECRETS[key] for key in ("ENGRAM_DB_URL_TEMPLATE", "ENGRAM_TENANT_CREDENTIAL_KEY")}
 PROVISIONER_SECRETS["ENGRAM_PROVISIONER_DB_URL_TEMPLATE"] = "engram-provisioner-db-url-template"
+
+
+def runtime_secrets(args=None):
+    secrets = dict(RUNTIME_SECRETS)
+    runner_secret = getattr(args, "cloud_host_runner_token_secret", "") if args is not None else ""
+    if runner_secret:
+        secrets["ENGRAM_CLOUD_HOST_RUNNER_TOKEN"] = runner_secret
+    return secrets
 REMOVE_RUNTIME = {"ENGRAM_PROVISIONER_DB_URL_TEMPLATE", "ENGRAM_DB_PASSWORD", "PGPASSWORD", "ENGRAM_ALLOW_LEGACY_DB_CREDENTIALS", "ENGRAM_WORKER_DB_URL_TEMPLATE", "ENGRAM_JOB", "REFLEX_API_KEY", "TYPESAFE_API_KEY", "REFLEX_ENDPOINT", "ENGRAM_JEV_MARKUP_BPS", "ENGRAM_JEV_OPERATOR_EMAIL", "ENGRAM_JEV_OPERATOR_WORKSPACE_ID", "ENGRAM_JEV_OPERATOR_MONTHLY_BUDGET_USD", "ENGRAM_JEV_BILLING_WORKER_ENABLED"}
 
 
@@ -81,7 +89,7 @@ def service_body(service, args, revision):
     container["image"] = args.image
     container["sandboxLauncher"] = True
     container["resources"] = {"limits": {"cpu": "1", "memory": "2Gi"}}
-    container["env"] = environment(container.get("env", []), runtime_environment(args), RUNTIME_SECRETS, REMOVE_RUNTIME)
+    container["env"] = environment(container.get("env", []), runtime_environment(args), runtime_secrets(args), REMOVE_RUNTIME)
     # Keep old revisions explicitly pinned; this candidate has only a tag URL.
     spec["traffic"] = []
     for entry in pinned_traffic(service):
@@ -101,6 +109,8 @@ def runtime_environment(args):
         values["ENGRAM_JEV_MARKUP_BPS"] = args.jev_markup_bps
     if getattr(args, "edith_relay_ws_origin", ""):
         values["EDITH_RELAY_WS_ORIGIN"] = args.edith_relay_ws_origin
+    if getattr(args, "cloud_host_runner_url", ""):
+        values["ENGRAM_CLOUD_HOST_RUNNER_URL"] = args.cloud_host_runner_url.rstrip("/")
     values["EDITH_APNS_KEY_ID"] = "T3R3F7N485"
     values["EDITH_APNS_TEAM_ID"] = "3ST4L4QFU7"
     values["EDITH_APNS_BUNDLE_ID"] = "computer.ani.edith.ios"
@@ -157,7 +167,7 @@ def wait_candidate(api, revision):
 
 
 def preflight(args):
-    for secret in sorted(set(RUNTIME_SECRETS.values()) | set(PROVISIONER_SECRETS.values())):
+    for secret in sorted(set(runtime_secrets(args).values()) | set(PROVISIONER_SECRETS.values())):
         version = cloud(args, ["secrets", "versions", "describe", "latest", "--secret", secret], True)
         if version.get("state") != "ENABLED":
             raise RuntimeError("A required release secret is not enabled")
@@ -331,7 +341,7 @@ def dream(api, args):
     task["serviceAccountName"] = f"engram-runtime@{args.project}.iam.gserviceaccount.com"
     container = task["containers"][0]
     container.update({"image": args.image, "sandboxLauncher": True})
-    container["env"] = environment(container.get("env", []), {**runtime_environment(args), "ENGRAM_JOB": "dream"}, RUNTIME_SECRETS, REMOVE_RUNTIME)
+    container["env"] = environment(container.get("env", []), {**runtime_environment(args), "ENGRAM_JOB": "dream"}, runtime_secrets(args), REMOVE_RUNTIME)
     metadata = {key: value for key, value in job["metadata"].items() if key in ("name", "namespace", "resourceVersion", "labels", "annotations")}
     metadata.setdefault("annotations", {})["run.googleapis.com/launch-stage"] = "BETA"
     api.request("jobs", "engram-dream", "PUT", {"apiVersion": "run.googleapis.com/v1", "kind": "Job", "metadata": metadata, "spec": spec})
@@ -373,6 +383,8 @@ def main():
     parser.add_argument("--jev-enable-customer-billing", action="store_true")
     parser.add_argument("--jev-markup-bps", type=int)
     parser.add_argument("--edith-relay-ws-origin", default="")
+    parser.add_argument("--cloud-host-runner-url", default="")
+    parser.add_argument("--cloud-host-runner-token-secret", default="")
     token_source = parser.add_mutually_exclusive_group()
     token_source.add_argument("--smoke-token-secret", default="")
     token_source.add_argument("--smoke-token-stdin", action="store_true")
@@ -395,8 +407,12 @@ def main():
         raise RuntimeError("Customer Jev billing requires an explicitly approved markup; zero means provider price")
     if args.edith_relay_ws_origin and not re.fullmatch(r"wss://[a-zA-Z0-9.-]+(?::\d+)?", args.edith_relay_ws_origin):
         raise RuntimeError("Use a canonical WSS origin for the relay")
+    if args.cloud_host_runner_url and not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::\d+)?(?:/[a-zA-Z0-9._-]+)*/?", args.cloud_host_runner_url):
+        raise RuntimeError("Use a canonical HTTPS URL for the cloud host runner")
+    if args.cloud_host_runner_token_secret and not re.fullmatch(r"[a-zA-Z0-9_-]{1,255}", args.cloud_host_runner_token_secret):
+        raise RuntimeError("Invalid cloud host runner token secret name")
     if args.command == "plan":
-        print(json.dumps({"service": args.service, "image": args.image, "runtimeSecrets": sorted(RUNTIME_SECRETS.values()), "provisionerOnlySecret": "engram-provisioner-db-url-template", "mailPreparation": "deploy/mail-series.py prepare using this image before staging; delivery stays disabled", "jevCustomerBilling": args.jev_enable_customer_billing, "jevMarkupBps": args.jev_markup_bps, "jevOwnerBootstrapRequested": bool(args.jev_owner_email), "activation": "separate explicit command after private smoke; enable prepared mail worker after traffic activation", "maxInstances": 1, "minInstances": 0, "cpuAlwaysAllocated": True}))
+        print(json.dumps({"service": args.service, "image": args.image, "runtimeSecrets": sorted(runtime_secrets(args).values()), "provisionerOnlySecret": "engram-provisioner-db-url-template", "mailPreparation": "deploy/mail-series.py prepare using this image before staging; delivery stays disabled", "jevCustomerBilling": args.jev_enable_customer_billing, "jevMarkupBps": args.jev_markup_bps, "jevOwnerBootstrapRequested": bool(args.jev_owner_email), "activation": "separate explicit command after private smoke; enable prepared mail worker after traffic activation", "maxInstances": 1, "minInstances": 0, "cpuAlwaysAllocated": True}))
         return
     api = RunApi(args)
     if args.command == "stage":

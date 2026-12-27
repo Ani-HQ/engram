@@ -350,6 +350,43 @@ class ReleaseTests(unittest.TestCase):
             with patch("sys.argv", [*base, "--edith-relay-ws-origin", bad]), self.assertRaisesRegex(RuntimeError, "canonical WSS origin"):
                 release.main()
 
+    def test_cloud_host_runner_flags_are_optional_and_keep_runtime_secrets_unchanged(self):
+        self.assertNotIn("ENGRAM_CLOUD_HOST_RUNNER_TOKEN", release.RUNTIME_SECRETS)
+        self.assertNotIn("ENGRAM_CLOUD_HOST_RUNNER_TOKEN", release.PROVISIONER_SECRETS)
+
+        # Default omitted behavior
+        default_body = release.service_body(self.service, self.args, "engram-candidate")
+        default_env = {entry["name"]: entry for entry in default_body["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertNotIn("ENGRAM_CLOUD_HOST_RUNNER_URL", default_env)
+        self.assertNotIn("ENGRAM_CLOUD_HOST_RUNNER_TOKEN", default_env)
+
+        base = ["release.py", "plan", "--project", "ani-hq", "--image", self.args.image]
+        default_out = io.StringIO()
+        with patch("sys.argv", base), contextlib.redirect_stdout(default_out):
+            release.main()
+        self.assertNotIn("engram-cloud-host-runner-token", json.loads(default_out.getvalue())["runtimeSecrets"])
+
+        # Explicit flags behavior
+        self.args.cloud_host_runner_url = "https://edith-cloud-runner.example.run.app/"
+        self.args.cloud_host_runner_token_secret = "engram-cloud-host-runner-token"
+        configured_body = release.service_body(self.service, self.args, "engram-candidate")
+        configured_env = {entry["name"]: entry for entry in configured_body["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(configured_env["ENGRAM_CLOUD_HOST_RUNNER_URL"]["value"], "https://edith-cloud-runner.example.run.app")
+        self.assertEqual(configured_env["ENGRAM_CLOUD_HOST_RUNNER_TOKEN"]["valueFrom"]["secretKeyRef"]["name"], "engram-cloud-host-runner-token")
+        self.assertNotIn("ENGRAM_CLOUD_HOST_RUNNER_TOKEN", release.RUNTIME_SECRETS)
+
+        configured_out = io.StringIO()
+        with patch("sys.argv", [*base, "--cloud-host-runner-url", "https://edith-cloud-runner.example.run.app", "--cloud-host-runner-token-secret", "engram-cloud-host-runner-token"]), contextlib.redirect_stdout(configured_out):
+            release.main()
+        self.assertIn("engram-cloud-host-runner-token", json.loads(configured_out.getvalue())["runtimeSecrets"])
+
+        for bad_url in ("http://runner.example.run.app", "https://runner.example.run.app?foo=bar", "https://user:pass@runner.example.run.app", "https://runner.example.run.app#frag"):
+            with patch("sys.argv", [*base, "--cloud-host-runner-url", bad_url]), self.assertRaisesRegex(RuntimeError, "canonical HTTPS URL"):
+                release.main()
+        for bad_secret in ("bad secret", "bad/secret", "a" * 256):
+            with patch("sys.argv", [*base, "--cloud-host-runner-token-secret", bad_secret]), self.assertRaisesRegex(RuntimeError, "Invalid cloud host runner token secret name"):
+                release.main()
+
 
 if __name__ == "__main__":
     unittest.main()

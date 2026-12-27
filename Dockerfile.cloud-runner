@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+FROM oven/bun:1-slim AS runtime
+
+RUN useradd --system --uid 10001 --create-home runner \
+    && mkdir -p /app \
+    && chown -R runner:runner /app
+
+WORKDIR /app
+COPY --chown=runner:runner services/cloud-host-runner/src ./services/cloud-host-runner/src
+
+USER runner
+
+ENV PORT=8080
+
+EXPOSE 8080
+
+CMD ["bun", "run", "services/cloud-host-runner/src/server.ts"]
