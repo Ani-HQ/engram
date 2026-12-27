@@ -465,6 +465,7 @@ final class EdithRelaySession: ObservableObject {
         let body: WireObject
         var decideKey: String?
         var decideGateID: String?
+        var steerEcho: (text: String, commandID: String)?
         switch command {
         case .decide(let gate, let choice):
             guard let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }),
@@ -484,7 +485,10 @@ final class EdithRelaySession: ObservableObject {
             body = SessionEnvelope.control("Interrupt")
         case .steer(let text):
             guard !text.isEmpty, text.count <= 1000, text.utf8.count <= 32_768 else { throw RelayFailure.malformed }
-            body = SessionEnvelope.control("Steer", ["text": text])
+            let commandIDBytes = SessionEnvelope.randomID()
+            let commandIDHex = commandIDBytes.map { String(format: "%02x", $0) }.joined()
+            steerEcho = (text: text, commandID: commandIDHex)
+            body = ["Control": ["Steer": ["text": text, "command_id": commandIDBytes] as WireObject]]
         case .resize(let cols, let rows):
             body = SessionEnvelope.control("Resize", ["cols": cols, "rows": rows])
         case .requestScrollback(let before, let limit):
@@ -508,6 +512,10 @@ final class EdithRelaySession: ObservableObject {
         do {
             try await connection.send(body, id: session.id, epoch: session.epoch)
             guard self.connection === connection else { throw RelayFailure.disconnected }
+            if let steerEcho,
+               let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }) {
+                sessions[i].appendLocalSteer(steerEcho.text, commandID: steerEcho.commandID)
+            }
             if let decideKey, let decideGateID {
                 sendingGateKeys.remove(decideKey)
                 unconfirmedGateKeys.remove(decideKey)

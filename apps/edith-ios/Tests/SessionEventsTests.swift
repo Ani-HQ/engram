@@ -359,4 +359,40 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertFalse(FleetView.isBackgroundBot(obs))
         XCTAssertFalse(FleetView.isBackgroundBot(rpc))
     }
+
+    func testLocalSteerAppendAndTranscriptDedupReplacement() throws {
+        var session = LiveSession(id: sessionID, epoch: epoch)
+        let cmdID = "0123456789abcdef0123456789abcdef"
+        session.appendLocalSteer("  run cargo test  ", commandID: cmdID, timestampMS: 1_700_000_000_000)
+        XCTAssertEqual(session.transcript.map(\.id), ["steer-\(cmdID)"])
+        XCTAssertEqual(session.transcript.map(\.body), ["run cargo test"])
+
+        // Daemon echoes exact steer-* + steer-status-* with same command_id.
+        let echoEnv = SessionEnvelope(
+            id: sessionID, epoch: epoch, sequence: 1,
+            body: ["Transcript": ["Batch": [
+                "cursor": "0",
+                "entries": [
+                    ["id": "steer-\(cmdID)", "role": "User", "title": NSNull(), "body": "run cargo test", "is_error": false, "timestamp_ms": "1700000000100"] as WireObject,
+                    ["id": "steer-status-\(cmdID)", "role": "System", "title": NSNull(), "body": "Sent to Claude Code — resuming session…", "is_error": false, "timestamp_ms": "1700000000100"] as WireObject
+                ]
+            ]]]
+        )
+        XCTAssertNil(try session.apply(echoEnv))
+        XCTAssertEqual(session.transcript.map(\.id), ["steer-\(cmdID)", "steer-status-\(cmdID)"])
+
+        // Real provider JSONL User turn arrives within 120s (even with prefix) -> removes both temp entries.
+        let realEnv = SessionEnvelope(
+            id: sessionID, epoch: epoch, sequence: 2,
+            body: ["Transcript": ["Batch": [
+                "cursor": "5",
+                "entries": [
+                    ["id": "cc-1-10-0", "role": "User", "title": NSNull(), "body": "[Operator steering via Engram]: run cargo test", "is_error": false, "timestamp_ms": "1700000005000"] as WireObject
+                ]
+            ]]]
+        )
+        XCTAssertNil(try session.apply(realEnv))
+        XCTAssertEqual(session.transcript.map(\.id), ["cc-1-10-0"])
+        XCTAssertEqual(session.transcriptCursor, 5)
+    }
 }

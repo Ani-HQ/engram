@@ -2401,4 +2401,24 @@ describe('Cloud Host metadata in HostCatalog', () => {
       .filter(Boolean);
     expect(ids).toEqual(['gate-1', 'pty-1', 'rpc-1', 'obs-1']);
   });
+
+  test('deduplicates temporary steer-* and steer-status-* when real provider User turn arrives', () => {
+    const cmdId = '0123456789abcdef0123456789abcdef';
+    const existing = [
+      { id: `steer-${cmdId}`, role: 'User', title: null, body: 'run cargo test', is_error: false, timestamp_ms: '1700000000000' },
+      { id: `steer-status-${cmdId}`, role: 'System', title: null, body: 'Sent to Claude Code — resuming session…', is_error: false, timestamp_ms: '1700000000000' },
+    ];
+    const incoming = [
+      { id: 'cc-1-10-0', role: 'User', title: null, body: '[Operator steering via Engram]: run cargo test', is_error: false, timestamp_ms: '1700000005000' },
+    ];
+    const merged = mergeTranscriptEntries(existing, incoming);
+    expect(merged.map(e => e.id)).toEqual(['cc-1-10-0']);
+
+    // Outside 120s window: keep temporary entry so distinct later turns aren't dropped.
+    const lateIncoming = [
+      { id: 'cc-1-20-0', role: 'User', title: null, body: 'run cargo test', is_error: false, timestamp_ms: '1700000150000' },
+    ];
+    const mergedLate = mergeTranscriptEntries(existing, lateIncoming);
+    expect(mergedLate.map(e => e.id)).toEqual([`steer-${cmdId}`, `steer-status-${cmdId}`, 'cc-1-20-0']);
+  });
 });

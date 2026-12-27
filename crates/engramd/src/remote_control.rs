@@ -699,6 +699,55 @@ pub(crate) fn should_dispatch_claude_idle_steer(
     is_idle && !has_pending_gate && !has_active_taint
 }
 
+/// How an accepted steering note was dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerDispatchMode {
+    DispatchedClaudeResume,
+    DispatchedCodexQueue,
+    QueuedForNextHook,
+}
+
+/// Result returned from `enqueue_steer_note_detailed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteerDispatchResult {
+    pub id: String,
+    pub mode: SteerDispatchMode,
+}
+
+/// Treat OS-discovered `LiveProcess` Claude Code sessions whose JSONL transcript
+/// is missing or has not changed for at least 5 seconds as idle at prompt.
+pub(crate) fn is_claude_session_likely_idle(
+    home: &Path,
+    cwd: &Path,
+    sid: &str,
+    session_state: &str,
+    last_event: &str,
+    now_ms: i64,
+) -> bool {
+    if matches!(session_state, "idle" | "waiting") {
+        return true;
+    }
+    if last_event != "LiveProcess" || session_state != "working" {
+        return false;
+    }
+    let cwd_str = cwd.to_string_lossy();
+    let Some(path) = crate::transcript_watch::discover_claude_transcript(home, &cwd_str, sid)
+    else {
+        return true;
+    };
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Some(mtime_ms) = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+    else {
+        return false;
+    };
+    now_ms.saturating_sub(mtime_ms) >= 5_000
+}
+
 /// Metadata-only audit line appended to `remote-audit.jsonl` with `O_NOFOLLOW`
 /// and owner-only `0600` permissions. Never logs prompt text, secrets, or paths.
 fn audit_steer(data_dir: &Path, runtime: &str, session_id: &str, result: &str) {
@@ -766,6 +815,30 @@ pub(crate) fn enqueue_steer_note_with_taint(
     remember_rule: bool,
     has_active_taint: bool,
 ) -> Option<String> {
+    enqueue_steer_note_detailed(
+        state,
+        runtime,
+        session_id,
+        repo_key,
+        project,
+        note,
+        remember_rule,
+        has_active_taint,
+    )
+    .map(|r| r.id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_steer_note_detailed(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    remember_rule: bool,
+    has_active_taint: bool,
+) -> Option<SteerDispatchResult> {
     let clean = redact_secrets(note.trim());
     if clean.is_empty() {
         return None;
@@ -784,9 +857,10 @@ pub(crate) fn enqueue_steer_note_with_taint(
 
     // Safe active idle-prompt steering for Claude Code: only when the matching
     // active session is live (not stale/ended/dismissed), uniquely identified
-    // by explicit sid or unique repo/project match, idle/waiting, has a valid
-    // sid and existing absolute cwd, no pending gate, no active taint, and no
-    // concurrent `claude --resume` already in flight for that sid.
+    // by explicit sid or unique repo/project match, idle/waiting (or stale
+    // OS-discovered LiveProcess), has a valid sid and existing absolute cwd,
+    // no pending gate, no active taint, and no concurrent `claude --resume`
+    // already in flight for that sid.
     if norm_rt.as_deref() == Some("claude-code") {
         let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
         let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
@@ -818,6 +892,7 @@ pub(crate) fn enqueue_steer_note_with_taint(
                             s.session_id.clone(),
                             s.cwd.clone(),
                             s.session_state.clone(),
+                            s.last_event.clone(),
                         ),
                         s.session_id.as_deref(),
                         s.repo_key.as_str(),
@@ -829,7 +904,7 @@ pub(crate) fn enqueue_steer_note_with_taint(
                 want_project,
             )
         });
-        if let Some((target_sid, target_cwd, target_state)) = matched {
+        if let Some((target_sid, target_cwd, target_state, target_last_event)) = matched {
             let sid_ref = target_sid.as_deref().or(want_sid);
             let has_pending_gate = sid_ref
                 .map(|sid_val| {
@@ -848,86 +923,110 @@ pub(crate) fn enqueue_steer_note_with_taint(
                 })
                 .unwrap_or(true);
             let cwd_path = Path::new(&target_cwd);
+            let home = std::path::PathBuf::from(
+                std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+            );
+            let effective_state = if sid_ref.is_some_and(|s| {
+                is_claude_session_likely_idle(
+                    &home,
+                    cwd_path,
+                    s,
+                    target_state.as_str(),
+                    target_last_event.as_str(),
+                    now,
+                )
+            }) {
+                "idle"
+            } else {
+                target_state.as_str()
+            };
             if should_dispatch_claude_idle_steer(
                 norm_rt.as_deref(),
                 sid_ref,
                 Some(cwd_path),
-                Some(target_state.as_str()),
+                Some(effective_state),
                 has_pending_gate,
                 has_active_taint,
             ) {
-                    let sid_owned = sid_ref.unwrap().to_string();
-                    let home = std::path::PathBuf::from(
-                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
-                    );
-                    if let (Some(guard), Some(claude_bin)) = (
-                        try_reserve_claude_steer(&sid_owned),
-                        find_binary("claude", &home).filter(|p| p.is_file()),
-                    ) {
-                        let cwd_owned = cwd_path.to_path_buf();
-                        let msg = format!("[Operator steering via Engram]: {clipped}");
-                        let data_dir = state.data_dir.clone();
-                        let fallback_entry = QueuedSteer {
-                            id: steer_id.clone(),
-                            runtime: norm_rt.clone(),
-                            session_id: Some(sid_owned.clone()),
-                            repo_key: want_rk.map(str::to_string),
-                            project: want_project.map(str::to_string),
-                            note: clipped.clone(),
-                            created_at_ms: now,
-                            expires_at_ms: now + STEER_TTL_MS,
-                        };
-                        use std::process::Stdio;
-                        // Spawn synchronously so launch failures fall back to `pending_steers`
-                        // instead of silently dropping the operator's note.
-                        match Command::new(claude_bin)
-                            .args(["--resume", &sid_owned, "-p", &msg])
-                            .current_dir(&cwd_owned)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            Ok(mut child) => {
-                                let sid_wait = sid_owned.clone();
-                                thread::spawn(move || {
-                                    let _guard = guard;
-                                    use std::time::Instant;
-                                    let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
-                                    let result = loop {
-                                        match child.try_wait() {
-                                            Ok(Some(status)) => {
-                                                break if status.success() { "ok" } else { "exit_error" };
-                                            }
-                                            Ok(None) => {
-                                                if Instant::now() >= deadline {
-                                                    let _ = child.kill();
-                                                    let _ = child.wait();
-                                                    break "timeout";
-                                                }
-                                                thread::sleep(Duration::from_millis(100));
-                                            }
-                                            Err(_) => {
+                let sid_owned = sid_ref.unwrap().to_string();
+                if let (Some(guard), Some(claude_bin)) = (
+                    try_reserve_claude_steer(&sid_owned),
+                    find_binary("claude", &home).filter(|p| p.is_file()),
+                ) {
+                    let cwd_owned = cwd_path.to_path_buf();
+                    let msg = format!("[Operator steering via Engram]: {clipped}");
+                    let data_dir = state.data_dir.clone();
+                    let fallback_entry = QueuedSteer {
+                        id: steer_id.clone(),
+                        runtime: norm_rt.clone(),
+                        session_id: Some(sid_owned.clone()),
+                        repo_key: want_rk.map(str::to_string),
+                        project: want_project.map(str::to_string),
+                        note: clipped.clone(),
+                        created_at_ms: now,
+                        expires_at_ms: now + STEER_TTL_MS,
+                    };
+                    use std::process::Stdio;
+                    // Spawn synchronously so launch failures fall back to `pending_steers`
+                    // instead of silently dropping the operator's note.
+                    match Command::new(claude_bin)
+                        .args(["--resume", &sid_owned, "-p", &msg])
+                        .current_dir(&cwd_owned)
+                        .env("EDITH_NO_WRAP", "1")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            let sid_wait = sid_owned.clone();
+                            thread::spawn(move || {
+                                let _guard = guard;
+                                use std::io::Read;
+                                use std::time::Instant;
+                                let mut stderr_pipe = child.stderr.take();
+                                let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
+                                let result = loop {
+                                    match child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            break if status.success() { "ok" } else { "exit_error" };
+                                        }
+                                        Ok(None) => {
+                                            if Instant::now() >= deadline {
                                                 let _ = child.kill();
                                                 let _ = child.wait();
-                                                break "wait_error";
+                                                break "timeout";
                                             }
+                                            thread::sleep(Duration::from_millis(100));
                                         }
-                                    };
-                                    if result != "ok" {
-                                        push_failed_claude_steer(fallback_entry);
+                                        Err(_) => {
+                                            let _ = child.kill();
+                                            let _ = child.wait();
+                                            break "wait_error";
+                                        }
                                     }
-                                    audit_steer(&data_dir, "claude-code", &sid_wait, result);
-                                });
-                                return Some(steer_id);
-                            }
-                            Err(_) => {
-                                drop(guard);
-                                audit_steer(&data_dir, "claude-code", &sid_owned, "spawn_error");
-                                // Fall through to queue in `pending_steers`.
-                            }
+                                };
+                                if let Some(mut pipe) = stderr_pipe.take() {
+                                    let mut buf = [0u8; 4096];
+                                    let _ = pipe.read(&mut buf);
+                                }
+                                if result != "ok" {
+                                    push_failed_claude_steer(fallback_entry);
+                                }
+                                audit_steer(&data_dir, "claude-code", &sid_wait, result);
+                            });
+                            return Some(SteerDispatchResult {
+                                id: steer_id,
+                                mode: SteerDispatchMode::DispatchedClaudeResume,
+                            });
+                        }
+                        Err(_) => {
+                            drop(guard);
+                            audit_steer(&data_dir, "claude-code", &sid_owned, "spawn_error");
+                            // Fall through to queue in `pending_steers`.
                         }
                     }
+                }
             }
         }
     }
@@ -950,6 +1049,7 @@ pub(crate) fn enqueue_steer_note_with_taint(
 
     // For Codex CLI sessions with a known thread/session ID that are idle or paused at prompt,
     // also dispatch `codex queue` in the background.
+    let mut dispatch_mode = SteerDispatchMode::QueuedForNextHook;
     if norm_rt.as_deref() == Some("codex") {
         let want_rk = repo_key.map(str::to_string);
         let target_sid = session_id
@@ -978,6 +1078,7 @@ pub(crate) fn enqueue_steer_note_with_taint(
         });
         if let Some(sid_val) = target_sid {
             if is_valid_session_id(&sid_val) {
+                dispatch_mode = SteerDispatchMode::DispatchedCodexQueue;
                 let steer_copy = clipped;
                 thread::spawn(move || {
                     let home = std::path::PathBuf::from(
@@ -989,7 +1090,8 @@ pub(crate) fn enqueue_steer_note_with_taint(
                             .arg("--thread")
                             .arg(&sid_val)
                             .arg("--message")
-                            .arg(format!("[Operator steering via Engram]: {steer_copy}"));
+                            .arg(format!("[Operator steering via Engram]: {steer_copy}"))
+                            .env("EDITH_NO_WRAP", "1");
                         if let Some(dir) = target_cwd.filter(|d| Path::new(d).is_dir()) {
                             cmd.arg("-C").arg(dir);
                         }
@@ -1000,7 +1102,10 @@ pub(crate) fn enqueue_steer_note_with_taint(
         }
     }
 
-    Some(steer_id)
+    Some(SteerDispatchResult {
+        id: steer_id,
+        mode: dispatch_mode,
+    })
 }
 
 pub fn consume_pending_steer_for_hook(
@@ -4880,5 +4985,38 @@ mod tests {
         assert!(try_reserve_claude_steer(&sid).is_none());
         drop(g1);
         assert!(try_reserve_claude_steer(&sid).is_some());
+    }
+
+    #[test]
+    fn live_process_claude_session_idle_heuristic_uses_transcript_staleness() {
+        let tmp = std::env::temp_dir().join(format!("engram-idle-heur-{}", random_hex_id("t")));
+        let cwd = tmp.join("repo");
+        let proj = tmp.join(".claude/projects").join(cwd.to_string_lossy().replace('/', "-"));
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let sid = "sess_idle_check";
+        let now = now_ms();
+
+        // Already idle or waiting -> always true.
+        assert!(is_claude_session_likely_idle(&tmp, &cwd, sid, "idle", "Stop", now));
+        assert!(is_claude_session_likely_idle(&tmp, &cwd, sid, "waiting", "Notification", now));
+        // Hook-driven working session -> never treated as idle.
+        assert!(!is_claude_session_likely_idle(&tmp, &cwd, sid, "working", "PreToolUse", now));
+        // OS-discovered LiveProcess with no transcript yet -> likely idle.
+        assert!(is_claude_session_likely_idle(&tmp, &cwd, sid, "working", "LiveProcess", now));
+
+        // Freshly written transcript -> actively working (false).
+        let jsonl = proj.join(format!("{sid}.jsonl"));
+        fs::write(&jsonl, "{\"type\":\"user\"}\n").unwrap();
+        assert!(!is_claude_session_likely_idle(&tmp, &cwd, sid, "working", "LiveProcess", now));
+        // Stale transcript (>= 5s old relative to now_ms) -> likely idle (true).
+        assert!(is_claude_session_likely_idle(&tmp, &cwd, sid, "working", "LiveProcess", now + 6_000));
+
+        let res = SteerDispatchResult {
+            id: "steer_1".into(),
+            mode: SteerDispatchMode::DispatchedClaudeResume,
+        };
+        assert_eq!(res.mode, SteerDispatchMode::DispatchedClaudeResume);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

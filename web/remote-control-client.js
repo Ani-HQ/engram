@@ -452,6 +452,15 @@ export function normalizeTranscriptBatch(rawBatch) {
   return { cursor, entries };
 }
 
+const OPERATOR_STEER_PREFIX = '[Operator steering via Engram]: ';
+const STEER_DEDUP_WINDOW_MS = 120_000n;
+
+function normalizeSteerBody(text) {
+  const s = String(text || '');
+  const stripped = s.startsWith(OPERATOR_STEER_PREFIX) ? s.slice(OPERATOR_STEER_PREFIX.length) : s;
+  return stripped.trim();
+}
+
 /**
  * Merges transcript entries deduplicating by `id`, preserving chronological
  * order (stable by arrival order for equal timestamps), and capping at `maxEntries`
@@ -474,6 +483,35 @@ export function mergeTranscriptEntries(existing, incoming, maxEntries = MAX_TRAN
       } else {
         byId.set(entry.id, { entry, ts: BigInt(entry.timestamp_ms), order: order++ });
       }
+    }
+  }
+
+  // When a real provider User turn arrives matching a temporary steer-* echo
+  // within 120s, drop the temporary steer-* and paired steer-status-* entries.
+  const realUserEntries = [];
+  for (const record of byId.values()) {
+    if (record.entry.role === 'User' && !record.entry.id.startsWith('steer-')) {
+      const normalized = normalizeSteerBody(record.entry.body);
+      if (normalized) realUserEntries.push({ ts: record.ts, body: normalized });
+    }
+  }
+  if (realUserEntries.length > 0) {
+    const matchedSuffixes = new Set();
+    for (const record of byId.values()) {
+      if (record.entry.role !== 'User' || !record.entry.id.startsWith('steer-')) continue;
+      const normalized = normalizeSteerBody(record.entry.body);
+      if (!normalized) continue;
+      for (const real of realUserEntries) {
+        const delta = real.ts >= record.ts ? real.ts - record.ts : record.ts - real.ts;
+        if (delta <= STEER_DEDUP_WINDOW_MS && real.body === normalized) {
+          matchedSuffixes.add(record.entry.id.slice('steer-'.length));
+          break;
+        }
+      }
+    }
+    for (const suffix of matchedSuffixes) {
+      byId.delete(`steer-${suffix}`);
+      byId.delete(`steer-status-${suffix}`);
     }
   }
 

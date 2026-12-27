@@ -695,6 +695,12 @@ fn make_entry_id(prefix: &str, generation: u64, line_offset: u64, block_idx: usi
     sanitize_id(&raw)
 }
 
+const OPERATOR_STEER_PREFIX: &str = "[Operator steering via Engram]: ";
+
+fn strip_operator_steer_prefix(text: &str) -> &str {
+    text.strip_prefix(OPERATOR_STEER_PREFIX).unwrap_or(text)
+}
+
 /// Parse a single Claude Code JSONL record into zero or more sanitized entries.
 pub fn parse_claude_line(
     line: &[u8],
@@ -714,12 +720,13 @@ pub fn parse_claude_line(
             let content = &record["message"]["content"];
             match content {
                 Value::String(text) => {
-                    if !text.trim().is_empty() {
+                    let clean_text = strip_operator_steer_prefix(text);
+                    if !clean_text.trim().is_empty() {
                         entries.push(TranscriptEntry {
                             id: make_entry_id("cc", generation, line_offset, entries.len()),
                             role: TranscriptRole::User,
                             title: None,
-                            body: sanitize_body(text),
+                            body: sanitize_body(clean_text),
                             is_error: false,
                             timestamp_ms: ts,
                         });
@@ -731,21 +738,23 @@ pub fn parse_claude_line(
                         match btype {
                             "text" => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str)
-                                    && !text.trim().is_empty()
                                 {
-                                    entries.push(TranscriptEntry {
-                                        id: make_entry_id(
-                                            "cc",
-                                            generation,
-                                            line_offset,
-                                            entries.len(),
-                                        ),
-                                        role: TranscriptRole::User,
-                                        title: None,
-                                        body: sanitize_body(text),
-                                        is_error: false,
-                                        timestamp_ms: ts,
-                                    });
+                                    let clean_text = strip_operator_steer_prefix(text);
+                                    if !clean_text.trim().is_empty() {
+                                        entries.push(TranscriptEntry {
+                                            id: make_entry_id(
+                                                "cc",
+                                                generation,
+                                                line_offset,
+                                                entries.len(),
+                                            ),
+                                            role: TranscriptRole::User,
+                                            title: None,
+                                            body: sanitize_body(clean_text),
+                                            is_error: false,
+                                            timestamp_ms: ts,
+                                        });
+                                    }
                                 }
                             }
                             "tool_result" => {
@@ -2063,5 +2072,20 @@ mod tests {
             std::os::unix::fs::symlink(&target, sym_logs.join("transcript.jsonl")).unwrap();
             assert!(discover_antigravity_transcript(&home.0, "sym-sid").is_none());
         }
+    }
+
+    #[test]
+    fn parse_claude_line_strips_operator_steer_prefix() {
+        let mut tools = HashMap::new();
+        let line_str = r#"{"type":"user","timestamp":"2026-12-27T06:00:00Z","message":{"content":"[Operator steering via Engram]: run cargo test"}}"#;
+        let entries = parse_claude_line(line_str.as_bytes(), 1, 10, &mut tools);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].role, TranscriptRole::User);
+        assert_eq!(entries[0].body, "run cargo test");
+
+        let line_arr = r#"{"type":"user","timestamp":"2026-12-27T06:00:01Z","message":{"content":[{"type":"text","text":"[Operator steering via Engram]: fix lint"}]}}"#;
+        let entries2 = parse_claude_line(line_arr.as_bytes(), 1, 20, &mut tools);
+        assert_eq!(entries2.len(), 1);
+        assert_eq!(entries2[0].body, "fix lint");
     }
 }

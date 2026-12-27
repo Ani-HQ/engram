@@ -3926,8 +3926,18 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             }
             let session_key = active_session_key(&repo_key, rt, clean_sid);
             let label = runtime_display_label(rt);
+            let claude_stale_idle = rt == "claude-code"
+                && clean_sid.is_some_and(|s| {
+                    crate::transcript_watch::discover_claude_transcript(&home, &ws_root, s)
+                        .and_then(|p| fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| now.saturating_sub(d.as_millis() as i64) >= 10_000)
+                        .unwrap_or(false)
+                });
             let initial_state = match status_badge {
                 Some("Waiting") => "waiting".to_string(),
+                _ if claude_stale_idle => "idle".to_string(),
                 _ => "working".to_string(),
             };
             let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
@@ -3955,8 +3965,17 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             }
             if entry.last_event == "SessionEnd" {
                 entry.last_event = "LiveProcess".to_string();
-                entry.session_state = "working".to_string();
+                entry.session_state = if claude_stale_idle {
+                    "idle".to_string()
+                } else {
+                    "working".to_string()
+                };
                 entry.last_summary = title.clone();
+            } else if claude_stale_idle
+                && entry.last_event == "LiveProcess"
+                && entry.session_state == "working"
+            {
+                entry.session_state = "idle".to_string();
             }
             if let Some(ref conv_title) = title {
                 let needs_summary = entry

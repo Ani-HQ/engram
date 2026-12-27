@@ -3014,7 +3014,7 @@ mod hub_mux {
     }
 
     impl Session {
-        fn steer(&self, hub: &HubState, text: &str) -> LiveResult<()> {
+        fn steer(&self, hub: &HubState, text: &str) -> LiveResult<remote_control::SteerDispatchResult> {
             let Source::Mac {
                 key: Some(key),
                 runtime,
@@ -3040,7 +3040,7 @@ mod hub_mux {
             {
                 return Err("steering target changed".into());
             }
-            remote_control::enqueue_steer_note_with_taint(
+            remote_control::enqueue_steer_note_detailed(
                 hub,
                 Some(runtime),
                 Some(sid),
@@ -3050,8 +3050,7 @@ mod hub_mux {
                 false,
                 !self.engine.taint().is_empty(),
             )
-            .ok_or("empty steering note")?;
-            Ok(())
+            .ok_or_else(|| "empty steering note".into())
         }
     }
 
@@ -4198,6 +4197,7 @@ mod hub_mux {
             }
             let ack = MessageBody::Ack { seq: env.seq };
             let mut style = None;
+            let mut extra_transcript: Option<proto::TranscriptBatch> = None;
             let response = match cmd {
                 ControlCmd::Decide { decision, .. } => {
                     let key = self
@@ -4247,7 +4247,7 @@ mod hub_mux {
                 }
                 ControlCmd::Steer { text, command_id } => {
                     drop(lock);
-                    if let Source::Mac {
+                    let status_msg = if let Source::Mac {
                         runtime,
                         sid: Some(sid),
                         ..
@@ -4259,8 +4259,48 @@ mod hub_mux {
                             .map_err(|_| "ide bridge unavailable")?
                             .queue_steer(sid, device.device_id, command_id, &text, now_ms())
                             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                        "Queued for agent’s next tool turn"
                     } else {
-                        session.steer(&self.hub, &text)?;
+                        match session.steer(&self.hub, &text)?.mode {
+                            remote_control::SteerDispatchMode::DispatchedClaudeResume => {
+                                "Sent to Claude Code — resuming session…"
+                            }
+                            remote_control::SteerDispatchMode::DispatchedCodexQueue => {
+                                "Sent to Codex"
+                            }
+                            remote_control::SteerDispatchMode::QueuedForNextHook => {
+                                "Queued for agent’s next tool turn"
+                            }
+                        }
+                    };
+                    let cmd_hex = hex::encode(command_id);
+                    let ts = now_ms();
+                    let user_body = crate::transcript_watch::truncate_utf8(
+                        &remote_control::redact_secrets(text.trim()),
+                        proto::MAX_TRANSCRIPT_BODY_BYTES,
+                    );
+                    if !user_body.is_empty() {
+                        extra_transcript = Some(proto::TranscriptBatch {
+                            cursor: 0,
+                            entries: vec![
+                                proto::TranscriptEntry {
+                                    id: format!("steer-{cmd_hex}"),
+                                    role: proto::TranscriptRole::User,
+                                    title: None,
+                                    body: user_body,
+                                    is_error: false,
+                                    timestamp_ms: ts,
+                                },
+                                proto::TranscriptEntry {
+                                    id: format!("steer-status-{cmd_hex}"),
+                                    role: proto::TranscriptRole::System,
+                                    title: None,
+                                    body: status_msg.to_string(),
+                                    is_error: false,
+                                    timestamp_ms: ts,
+                                },
+                            ],
+                        });
                     }
                     ack
                 }
@@ -4325,6 +4365,17 @@ mod hub_mux {
                         &mut self.sent,
                     )?);
                 }
+            }
+            if let Some(batch) = extra_transcript
+                && profile == DisplayProfile::RichMobile
+                && device.caps.contains(DeviceCaps::VIEW)
+            {
+                frames.extend(session.engine.encrypt_sequenced(
+                    transport,
+                    profile,
+                    MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                    &mut self.sent,
+                )?);
             }
             Ok(frames)
         }

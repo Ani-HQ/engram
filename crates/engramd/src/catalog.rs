@@ -984,7 +984,17 @@ pub fn find_binary(name: &str, home: &Path) -> Option<PathBuf> {
     if !valid_launch_binary(name) {
         return None;
     }
+    let edith_bin = home.join(".edith/bin");
+    let edith_bin_canon = fs::canonicalize(&edith_bin).ok();
     for dir in binary_search_dirs(home) {
+        if dir == edith_bin {
+            continue;
+        }
+        if let Some(ref canon_skip) = edith_bin_canon
+            && fs::canonicalize(&dir).ok().as_ref() == Some(canon_skip)
+        {
+            continue;
+        }
         let candidate = dir.join(name);
         if candidate.is_file() {
             #[cfg(unix)]
@@ -1435,4 +1445,45 @@ pub fn discover_local_agents(home: &Path, catalog: &[AgentCatalogEntry]) -> Vec<
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_binary_skips_edith_wrapper_shim_dir() {
+        let tmp = std::env::temp_dir().join(format!("engram-catalog-bin-{}", std::process::id()));
+        let home = tmp.join("home");
+        let shim_dir = home.join(".edith/bin");
+        let real_dir = home.join(".local/bin");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let bin_name = "engram-test-claude-bin";
+        let shim = shim_dir.join(bin_name);
+        let real = real_dir.join(bin_name);
+        fs::write(&shim, "#!/bin/sh\necho shim\n").unwrap();
+        fs::write(&real, "#!/bin/sh\necho real\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Put shim dir ahead of real dir on PATH; find_binary must skip it.
+        let orig_path = std::env::var_os("PATH");
+        let combined = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
+        // SAFETY: isolated test binary name and restored immediately after lookup.
+        unsafe { std::env::set_var("PATH", combined) };
+        let found = find_binary(bin_name, &home);
+        match orig_path {
+            Some(p) => unsafe { std::env::set_var("PATH", p) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(found, Some(real));
+    }
 }

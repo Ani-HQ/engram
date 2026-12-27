@@ -229,6 +229,15 @@ struct TranscriptItem: Identifiable, Equatable, Sendable {
 struct LiveSession: Identifiable {
     static let maxTranscriptItems = 200
     static let maxSurfaces = SurfaceBounds.maxSurfacesPerSession
+    static let operatorSteerPrefix = "[Operator steering via Engram]: "
+    private static let steerDedupWindowMS: Int64 = 120_000
+
+    private static func normalizedSteerBody(_ text: String) -> String {
+        let stripped = text.hasPrefix(operatorSteerPrefix)
+            ? String(text.dropFirst(operatorSteerPrefix.count))
+            : text
+        return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     struct Entry: Identifiable {
         /// `terminal` is raw PTY output: sanitized plain text, never Markdown.
@@ -442,6 +451,40 @@ struct LiveSession: Identifiable {
         return nil
     }
 
+    mutating func appendLocalSteer(
+        _ text: String,
+        commandID: String,
+        timestampMS: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !commandID.isEmpty else { return }
+        let localID = "steer-\(commandID)"
+        let item = TranscriptItem(
+            id: localID,
+            role: .user,
+            title: nil,
+            body: trimmed,
+            isError: false,
+            timestampMS: timestampMS
+        )
+        if let existingIndex = transcript.firstIndex(where: { $0.id == localID }) {
+            transcript[existingIndex] = item
+        } else {
+            transcript.append(item)
+        }
+        transcript = transcript.enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.timestampMS != rhs.element.timestampMS {
+                    return lhs.element.timestampMS < rhs.element.timestampMS
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        if transcript.count > Self.maxTranscriptItems {
+            transcript.removeFirst(transcript.count - Self.maxTranscriptItems)
+        }
+    }
+
     private mutating func applyTranscript(_ payload: Any) {
         guard let ext = payload as? WireObject,
               let batch = ext["Batch"] as? WireObject,
@@ -466,6 +509,33 @@ struct LiveSession: Identifiable {
                 transcript[existingIndex] = item
             } else {
                 transcript.append(item)
+            }
+        }
+        // When a real provider User turn arrives matching a temporary steer-* echo
+        // within 120s, remove the temporary steer-* and paired steer-status-* entries.
+        var matchedSteerSuffixes = Set<String>()
+        for item in decoded where item.role == .user && !item.id.hasPrefix("steer-") {
+            let incomingBody = Self.normalizedSteerBody(item.body)
+            guard !incomingBody.isEmpty else { continue }
+            for existing in transcript where existing.role == .user && existing.id.hasPrefix("steer-") {
+                let delta = abs(item.timestampMS.subtractingReportingOverflow(existing.timestampMS).partialValue)
+                if delta <= Self.steerDedupWindowMS
+                    && Self.normalizedSteerBody(existing.body) == incomingBody {
+                    matchedSteerSuffixes.insert(String(existing.id.dropFirst("steer-".count)))
+                }
+            }
+        }
+        if !matchedSteerSuffixes.isEmpty {
+            transcript.removeAll { entry in
+                if entry.id.hasPrefix("steer-status-") {
+                    let suffix = String(entry.id.dropFirst("steer-status-".count))
+                    return matchedSteerSuffixes.contains(suffix)
+                }
+                if entry.id.hasPrefix("steer-") {
+                    let suffix = String(entry.id.dropFirst("steer-".count))
+                    return matchedSteerSuffixes.contains(suffix)
+                }
+                return false
             }
         }
         transcript = transcript.enumerated()
