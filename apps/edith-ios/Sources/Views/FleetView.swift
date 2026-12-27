@@ -93,7 +93,12 @@ struct FleetView: View {
             .refreshable {
                 await model.refresh()
                 await model.refreshCapabilities()
-                if model.hosts.count >= 2 {
+                if model.hosts.count >= 2 || !model.cloudHosts.isEmpty {
+                    await model.refreshHandoffs()
+                }
+            }
+            .task(id: model.gateway?.workspaceID) {
+                if model.gateway?.workspaceID != nil {
                     await model.refreshHandoffs()
                 }
             }

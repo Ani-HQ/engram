@@ -59,7 +59,9 @@ final class AppModel: ObservableObject {
     private var capsGeneration: UInt64 = 0
     private var requestsGeneration: UInt64 = 0
     private var cloudHostsGeneration: UInt64 = 0
-    private var handoffsGeneration: UInt64 = 0
+    private var handoffsReadGeneration: UInt64 = 0
+    private var handoffMutationToken: UInt64 = 0
+    private var handoffPollTask: Task<Void, Never>?
     private var fetchedRequestsByID: [String: AttentionRequest] = [:]
     private var requestGenerations: [String: UInt64] = [:]
     @Published private var composerDrafts: [String: String] = [:]
@@ -135,7 +137,10 @@ final class AppModel: ObservableObject {
         capsGeneration &+= 1
         requestsGeneration &+= 1
         cloudHostsGeneration &+= 1
-        handoffsGeneration &+= 1
+        handoffsReadGeneration &+= 1
+        handoffMutationToken &+= 1
+        handoffPollTask?.cancel()
+        handoffPollTask = nil
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         path = []
@@ -389,25 +394,64 @@ final class AppModel: ObservableObject {
     }
 
     func handoffDestinationHost(for targetHostId: String) -> HostBinding? {
-        hosts.first { $0.hostID == targetHostId }
+        if let direct = hosts.first(where: { $0.hostID == targetHostId }) {
+            return direct
+        }
+        if let cloud = cloudHosts.first(where: { $0.id == targetHostId || $0.hostId == targetHostId }),
+           let relayHostId = cloud.hostId {
+            return hosts.first(where: { $0.hostID == relayHostId })
+        }
+        return nil
+    }
+
+    func stopHandoffPolling() {
+        handoffPollTask?.cancel()
+        handoffPollTask = nil
+    }
+
+    private func scheduleHandoffPollingIfNeeded() {
+        let needsPoll = handoffs.contains(where: \.isInProgress)
+        guard needsPoll, gateway?.workspaceID != nil else {
+            stopHandoffPolling()
+            return
+        }
+        guard handoffPollTask == nil else { return }
+        let original = scope
+        handoffPollTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.scope == original {
+                    self.handoffPollTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self, self.scope == original else { return }
+                guard self.handoffs.contains(where: \.isInProgress),
+                      self.gateway?.workspaceID != nil else { return }
+                await self.refreshHandoffs()
+                guard self.handoffs.contains(where: \.isInProgress) else { return }
+            }
+        }
     }
 
     func refreshHandoffs() async {
         guard let gateway, gateway.workspaceID != nil else {
             handoffs = []
             handoffError = nil
+            stopHandoffPolling()
             return
         }
         let original = scope
-        handoffsGeneration &+= 1
-        let gen = handoffsGeneration
+        handoffsReadGeneration &+= 1
+        let gen = handoffsReadGeneration
         do {
             let fetched = try await gateway.listHandoffs()
-            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return }
+            guard original == scope, gen == handoffsReadGeneration, !Task.isCancelled else { return }
             handoffs = fetched
             handoffError = nil
+            scheduleHandoffPollingIfNeeded()
         } catch {
-            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return }
+            guard original == scope, gen == handoffsReadGeneration, !Task.isCancelled else { return }
             handoffError = gatewayProblem(error)
         }
     }
@@ -426,23 +470,28 @@ final class AppModel: ObservableObject {
             handoffError = "Connect a source host before handing off a session."
             return nil
         }
+        guard let harness = Self.canonicalHandoffHarness(from: session.displayTitle) else {
+            handoffError = "Handoff is supported for Claude Code, Codex, and Gemini CLI sessions only."
+            return nil
+        }
         let cleanTarget = targetHostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTarget.isEmpty else {
             handoffError = "Select a destination host."
             return nil
         }
         let original = scope
-        handoffsGeneration &+= 1
-        let gen = handoffsGeneration
+        handoffMutationToken &+= 1
+        let token = handoffMutationToken
         handoffInFlight = true
         handoffError = nil
         defer {
-            if original == scope, gen == handoffsGeneration {
+            if original == scope, token == handoffMutationToken {
                 handoffInFlight = false
             }
         }
-        let harness = Self.inferHarness(from: session.displayTitle)
-        let repoName = session.repo ?? session.gates.compactMap(\.shortRepoName).first
+        let rawRepo = (session.repo ?? session.gates.compactMap(\.shortRepoName).first)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let repoName = (rawRepo?.isEmpty == false) ? rawRepo : nil
         let cleanSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSummary = (cleanSummary?.isEmpty == false) ? cleanSummary : nil
         do {
@@ -456,29 +505,28 @@ final class AppModel: ObservableObject {
                 contextSummary: resolvedSummary,
                 resumePrompt: resolvedSummary
             )
-            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return nil }
+            guard original == scope, token == handoffMutationToken, !Task.isCancelled else { return nil }
             if let index = handoffs.firstIndex(where: { $0.id == handoff.id }) {
                 handoffs[index] = handoff
             } else {
                 handoffs.insert(handoff, at: 0)
             }
             handoffError = nil
+            scheduleHandoffPollingIfNeeded()
             return handoff
         } catch {
-            guard original == scope, gen == handoffsGeneration, !Task.isCancelled else { return nil }
+            guard original == scope, token == handoffMutationToken, !Task.isCancelled else { return nil }
             handoffError = gatewayProblem(error)
             return nil
         }
     }
 
-    private static func inferHarness(from label: String) -> String {
+    static func canonicalHandoffHarness(from label: String) -> String? {
         let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.contains("claude") { return "claude" }
-        if lower.contains("codex") { return "codex" }
-        if lower.contains("gemini") { return "gemini" }
-        if lower.contains("antigravity") || lower == "agy" { return "agy" }
-        if lower.contains("cursor") { return "cursor" }
-        return lower.isEmpty ? "claude" : lower
+        if lower == "claude" || lower == "claude-code" || lower.contains("claude") { return "claude-code" }
+        if lower == "codex" || lower.contains("codex") { return "codex" }
+        if lower == "gemini" || lower == "gemini-cli" || lower.contains("gemini") { return "gemini-cli" }
+        return nil
     }
 
     // MARK: - Capabilities
@@ -1062,7 +1110,10 @@ final class AppModel: ObservableObject {
         capsGeneration &+= 1
         requestsGeneration &+= 1
         cloudHostsGeneration &+= 1
-        handoffsGeneration &+= 1
+        handoffsReadGeneration &+= 1
+        handoffMutationToken &+= 1
+        handoffPollTask?.cancel()
+        handoffPollTask = nil
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         relay.disconnect()

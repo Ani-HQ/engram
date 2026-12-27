@@ -3039,14 +3039,15 @@ describe('remote session spawn and cross-host handoff', () => {
       },
     });
     expect(client.getState().spawnState).toMatchObject({ phase: 'succeeded', sessionId: 'spawned-1' });
-    // Status arrives for spawned-1 -> auto-selected & Steer sent!
-    sendHostEvent('spawned-1', { Status: { tier: 'NativeRpc', status: 'Running' } });
+    // Status arrives for spawned-1 as LivePty (actual spawned holder tier) -> auto-selected & Steer sent!
+    sendHostEvent('spawned-1', { Status: { tier: 'LivePty', status: 'Running' } });
     expect(client.getState().activeSessionId).toBe('spawned-1');
+    expect(client.getState().sessions.find(s => s.id === 'spawned-1')?.tier).toBe('LivePty');
     const steerCmd = readCommand();
     expect(steerCmd.session_id).toBe('spawned-1');
     expect(steerCmd.body.Control.Steer.text).toBe('Run cargo test and report failures');
 
-    // 3. Live handoffSession sends Control.Handoff over Noise IK
+    // 3. Live handoffSession on LivePty sends Control.Handoff over Noise IK and tracks commandId separately from handoffId
     const handoffRes = client.handoffSession('spawned-1', 'cloud-box-1');
     expect(handoffRes.ok).toBe(true);
     expect(handoffRes.mode).toBe('live_control');
@@ -3055,8 +3056,31 @@ describe('remote session spawn and cross-host handoff', () => {
     expect(handoffCmd.body.Control.Handoff.target).toBe('cloud-box-1');
     expect(client.getState().handoffState).toMatchObject({
       phase: 'transferring',
+      handoffId: null,
+      commandId: handoffRes.commandId,
       sessionId: 'spawned-1',
       targetHostId: 'cloud-box-1',
+      mode: 'live_control',
+    });
+
+    // 4. Missing SPAWN capability on live session refuses handoff instead of silently posting metadata fallback
+    sendHostEvent('edith-host', {
+      Output: {
+        Text: '\x1eedith-host-catalog:' + JSON.stringify({
+          v: 1,
+          host: 'Studio Mac',
+          hostKind: 'mac',
+          caps: 0x07, // no SPAWN
+          agents: [{ id: 'claude', label: 'Claude Code', installed: true, wrapped: false }],
+          repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/ani/code/engram', lastActiveMs: 100 }],
+        }),
+      },
+    });
+    const blockedHandoff = client.handoffSession('spawned-1', 'cloud-box-1');
+    expect(blockedHandoff).toMatchObject({
+      ok: false,
+      reason: 'not_permitted',
+      error: SPAWN_FAILURE_MESSAGES.not_permitted,
     });
 
     client.dispose();
@@ -3144,8 +3168,10 @@ describe('remote session spawn and cross-host handoff', () => {
     client.dispose();
   });
 
-  test('handoffSession metadata fallback, monotonic generation guard, Hand off button, and status banners', async () => {
+  test('handoffSession blocks demo POST, enforces canonical hostId, polls pending handoffs, and guards dialog submit', async () => {
     let resolveStaleList!: (val: any) => void;
+    let postedBodies: any[] = [];
+    let listCalls = 0;
     const requests: Array<{ url: string; method: string; csrf: string | null }> = [];
     const client = createRemoteControlClient({
       apiFetch: async (url: string, init: RequestInit = {}) => {
@@ -3167,10 +3193,29 @@ describe('remote session spawn and cross-host handoff', () => {
           };
         }
         if (url.startsWith('/api/remote/handoffs') && method === 'GET') {
-          return new Promise(resolve => { resolveStaleList = resolve; });
+          listCalls += 1;
+          if (listCalls === 1) {
+            return new Promise(resolve => { resolveStaleList = resolve; });
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              handoffs: [{
+                id: 'ho-new',
+                sourceHostId: 'mac-host',
+                targetHostId: 'cloud-1',
+                sourceSessionId: 'real-sess-1',
+                harness: 'claude-code',
+                status: 'running',
+              }],
+            }),
+          };
         }
         if (url === '/api/remote/handoffs' && method === 'POST') {
           const body = JSON.parse(String(init.body || '{}'));
+          postedBodies.push(body);
           return {
             ok: true,
             status: 201,
@@ -3195,14 +3240,46 @@ describe('remote session spawn and cross-host handoff', () => {
     await client.fetchCloudHosts();
     expect(client.getState().hosts.length).toBe(2);
 
-    // Monotonic generation guard: start stale GET, then newer POST finishes first
+    // Demo/example sessions must stay local preview only — never POST /api/remote/handoffs.
+    const demoRes = await client.handoffSession('demo-claude-auth', 'cloud-1');
+    expect(demoRes).toMatchObject({ ok: true, exampleOnly: true, mode: 'demo_preview', targetHostId: 'cloud-1' });
+    expect(postedBodies.length).toBe(0);
+
+    // Canonical hostId stays separate from deviceId on paired hosts.
+    const fleet = buildFleetHosts({
+      bindings: {
+        'deadbeef000000000000000000000001': {
+          deviceId: 'deadbeef000000000000000000000001',
+          hostId: 'mac-canonical-1',
+          label: 'Mac mini',
+          relayUrl: 'wss://relay.example/ws',
+        },
+      },
+      cloudHosts: [
+        { id: 'ch_cloud_1', label: 'Cloud Runner', provider: 'cloudrun', status: 'running', relayHostId: 'edith-host-legacy' },
+      ],
+    });
+    expect(fleet[0].deviceId).toBe('deadbeef000000000000000000000001');
+    expect(fleet[0].hostId).toBe('mac-canonical-1');
+    expect(fleet[1].hostId).toBe('ch_cloud_1');
+
+    // Monotonic generation guard: start stale GET, then newer explicit metadata POST finishes first.
     const staleListPromise = client.listHandoffs();
-    const createRes = await client.handoffSession('demo-claude-auth', 'cloud-1');
+    const createRes = await client.createHandoff({
+      sourceHostId: 'mac-host',
+      targetHostId: 'cloud-1',
+      sourceSessionId: 'real-sess-1',
+      harness: 'claude-code',
+      repoName: 'engram',
+    });
     expect(createRes.ok).toBe(true);
+    expect(createRes.mode).toBe('metadata_only');
+    expect(postedBodies[0].targetHostId).toBe('cloud-1');
     expect(client.getState().handoffState).toMatchObject({
       phase: 'running',
       handoffId: 'ho-new',
       targetHostId: 'cloud-1',
+      mode: 'metadata_only',
     });
     // Now stale GET resolves with old 'pending' handoff — must be ignored!
     resolveStaleList({
@@ -3219,28 +3296,42 @@ describe('remote session spawn and cross-host handoff', () => {
     expect(client.getState().handoffState.phase).toBe('running');
     expect(requests.find(r => r.url === '/api/remote/handoffs' && r.method === 'POST')?.csrf).toBe('1');
 
-    // View shows Hand off button when >= 2 hosts exist and renders Running on banner with Switch host button
+    // View shows Running on banner with honest metadata-only label and Switch host button.
     const view = remoteControlView({ client: { ...client, init: async () => {} } });
     const root = view.element as unknown as MockElement;
-    expect(walk(root).some(el => el.getAttribute('data-action') === 'handoff-host')).toBe(true);
-    expect(root.textContent).toContain('Running on Cloud Box');
+    expect(root.textContent).toContain('Running on Cloud Box (metadata only)');
     expect(walk(root).some(el => el.getAttribute('data-action') === 'handoff-switch-host')).toBe(true);
 
-    // Transferring & Dialog rendering with zero inline styles
-    const transferring = renderHandoffStatusBanner(
-      { phase: 'transferring', handoffId: 'ho-1', targetHostId: 'cloud-1', targetHostLabel: 'Cloud Box', error: '' },
-      client.getState().hosts,
-    ) as unknown as MockElement;
-    expect(transferring.textContent).toContain('Transferring…');
-    expect(transferring.textContent).toContain('Cloud Box');
+    // Demo session must NOT expose real live Hand off button in the control bar.
+    expect(walk(root).some(el => el.getAttribute('data-action') === 'handoff-host')).toBe(false);
 
+    // Dialog submit guards live busy state and shows metadata-only notice + preserves inline error.
+    let liveBusy = false;
+    let submits = 0;
     const handoffDlg = renderHandoffDialog({
-      session: client.getState().sessions[0],
-      hosts: client.getState().hosts,
-      activeHostId: 'mac-host',
+      session: { id: 'real-sess-1', label: 'Claude Code', example: false },
+      hosts: fleet,
+      activeHostId: 'mac-canonical-1',
+      mode: 'metadata_only',
+      error: 'Host rejected handoff.',
+      getBusy: () => liveBusy,
+      onSubmit: () => { submits += 1; liveBusy = true; },
     }) as unknown as MockElement;
     for (const el of walk(handoffDlg)) expect(el.getAttribute('style')).toBeNull();
-    expect(handoffDlg.textContent).toContain('Cloud Computer');
+    expect(handoffDlg.textContent).toContain('Metadata-only handoff');
+    expect(handoffDlg.textContent).toContain('Host rejected handoff.');
+    const form = walk(handoffDlg).find(el => el.getAttribute('data-form') === 'handoff-session')!;
+    form.dispatch('submit');
+    form.dispatch('submit');
+    expect(submits).toBe(1);
+
+    // Closed dialogs must stay hidden: display: grid is scoped strictly to [open].
+    const css = readFileSync(new URL('./remote-control.css', import.meta.url), 'utf8');
+    expect(css).toContain('.ds-rc-add-host-dialog[open]');
+    expect(css).toContain('.ds-rc-new-session-dialog[open]');
+    expect(css).toContain('.ds-rc-handoff-dialog[open]');
+    expect(css).not.toMatch(/\.ds-rc-handoff-dialog\s*\{/);
+
     expect(normalizeHandoff({ id: 'h1', target_host_id: 'cloud-1', status: 'claimed', secretToken: 'drop' })?.targetHostId).toBe('cloud-1');
 
     view.dispose();

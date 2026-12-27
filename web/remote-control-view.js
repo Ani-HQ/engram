@@ -1139,38 +1139,60 @@ export function renderHandoffDialog({
   activeHostId = null,
   selectedTargetId = '',
   busy = false,
+  getBusy = null,
   error = '',
+  mode = null,
   onSelectTarget = null,
   onSubmit = null,
   onClose = null,
 } = {}) {
+  const isBusy = () => Boolean(typeof getBusy === 'function' ? getBusy() : busy);
   const candidates = (Array.isArray(hosts) ? hosts : []).filter(host => {
     if (!host?.id) return false;
-    if (activeHostId && String(host.id).toLowerCase() === String(activeHostId).toLowerCase()) return false;
+    if (activeHostId && (
+      String(host.id).toLowerCase() === String(activeHostId).toLowerCase()
+      || (host.hostId && String(host.hostId).toLowerCase() === String(activeHostId).toLowerCase())
+    )) return false;
     return true;
   });
   const list = candidates.length > 0 ? candidates : (Array.isArray(hosts) ? hosts : []);
-  const initialTarget = selectedTargetId && list.some(h => h.id === selectedTargetId)
-    ? selectedTargetId
-    : (list[0]?.id || '');
+  const canonicalIdOf = host => (typeof host?.hostId === 'string' && host.hostId.trim()) ? host.hostId.trim() : '';
+  const initialOption = (selectedTargetId && list.find(h => (canonicalIdOf(h) || h.id) === selectedTargetId || h.id === selectedTargetId))
+    || list.find(h => Boolean(canonicalIdOf(h)))
+    || list[0]
+    || null;
+  const initialTarget = initialOption ? (canonicalIdOf(initialOption) || initialOption.id) : '';
+  const isDemo = Boolean(session?.example || mode === 'demo_preview');
+  const isMetadataOnly = !isDemo && mode === 'metadata_only';
 
   const dialog = h('dialog', {
     class: 'ds-dialog ds-rc-handoff-dialog',
     'data-dialog': 'handoff',
     'aria-labelledby': 'rc-handoff-title',
   });
+  dialog.addEventListener('close', () => {
+    dialog.remove?.();
+  });
 
   let currentTarget = initialTarget;
+  const currentBusy = isBusy();
+  const submitLabel = currentBusy
+    ? 'Transferring…'
+    : isDemo
+      ? 'Preview hand off'
+      : isMetadataOnly
+        ? 'Create metadata handoff'
+        : 'Hand off';
   const submitBtn = h(
     'button',
     {
       type: 'submit',
       class: 'ds-button primary',
       'data-action': 'confirm-handoff',
-      disabled: busy || !currentTarget,
+      disabled: currentBusy || !currentTarget,
     },
-    icon(busy ? 'loader-circle' : 'route', { size: 14, class: busy ? 'ds-spin' : '' }),
-    busy ? 'Transferring…' : 'Hand off',
+    icon(currentBusy ? 'loader-circle' : 'route', { size: 14, class: currentBusy ? 'ds-spin' : '' }),
+    submitLabel,
   );
 
   const options = h(
@@ -1178,24 +1200,29 @@ export function renderHandoffDialog({
     { class: 'ds-rc-handoff-list', role: 'radiogroup', 'aria-label': 'Target host' },
     ...list.map(host => {
       const kindLabel = handoffHostKindLabel(host);
-      const isChecked = host.id === currentTarget;
+      const targetValue = canonicalIdOf(host);
+      const missingHostId = !isDemo && !targetValue;
+      const optionValue = targetValue || host.id;
+      const isChecked = optionValue === currentTarget && !missingHostId;
       const radio = h('input', {
         type: 'radio',
         name: 'handoffTarget',
-        value: host.id,
+        value: optionValue,
         'data-field': 'handoff-target',
         'data-host-id': host.id,
-        disabled: busy,
+        'data-canonical-host-id': targetValue,
+        disabled: currentBusy || missingHostId,
       });
       radio.checked = isChecked;
       radio.addEventListener('change', () => {
         if (radio.checked) {
-          currentTarget = host.id;
-          submitBtn.disabled = busy || !currentTarget;
-          onSelectTarget?.(host.id);
+          currentTarget = optionValue;
+          submitBtn.disabled = isBusy() || !currentTarget;
+          onSelectTarget?.(optionValue);
         }
       });
       const statusInfo = cloudHostStatusMeta(host.status);
+      const metaParts = [kindLabel, host.region, missingHostId ? 'Missing host ID — re-pair host' : ''].filter(Boolean);
       return h(
         'label',
         { class: 'ds-rc-handoff-option', 'data-host-id': host.id },
@@ -1205,7 +1232,7 @@ export function renderHandoffDialog({
           'span',
           { class: 'ds-rc-handoff-copy' },
           h('strong', {}, host.label || host.id),
-          h('span', { class: 'ds-rc-handoff-meta' }, [kindLabel, host.region].filter(Boolean).join(' · ')),
+          h('span', { class: 'ds-rc-handoff-meta' }, metaParts.join(' · ')),
         ),
         pill(host.statusLabel || statusInfo.label, { tone: statusInfo.tone }),
       );
@@ -1219,7 +1246,7 @@ export function renderHandoffDialog({
       'data-form': 'handoff-session',
       onsubmit: event => {
         event.preventDefault();
-        if (busy || !currentTarget) return;
+        if (isBusy() || !currentTarget) return;
         onSubmit?.(currentTarget);
       },
     },
@@ -1231,6 +1258,21 @@ export function renderHandoffDialog({
           description: error,
         })
       : null,
+    isMetadataOnly
+      ? banner({
+          tone: 'neutral',
+          glyph: icon('info', { size: 16 }),
+          title: 'Metadata-only handoff',
+          description: 'No live host connection is active. This creates a metadata record without transferring uncommitted git patches or running processes.',
+        })
+      : isDemo
+        ? banner({
+            tone: 'neutral',
+            glyph: icon('info', { size: 16 }),
+            title: 'Preview only',
+            description: 'Demo sessions never send a live handoff request.',
+          })
+        : null,
     options,
     h(
       'div',
@@ -1242,6 +1284,7 @@ export function renderHandoffDialog({
           class: 'ds-button',
           onclick: () => {
             dialog.close?.();
+            dialog.remove?.();
             onClose?.();
           },
         },
@@ -1251,6 +1294,14 @@ export function renderHandoffDialog({
     ),
   );
 
+  const descriptionText = isDemo
+    ? `Preview moving ${session?.label || 'this example session'} locally without calling the gateway.`
+    : isMetadataOnly
+      ? `Queue a metadata-only handoff record for ${session?.label || 'this session'}.`
+      : session
+        ? `Move ${session.label} to another host with its git state and context.`
+        : 'Choose a target host.';
+
   dialog.append(
     h(
       'div',
@@ -1259,7 +1310,7 @@ export function renderHandoffDialog({
         'div',
         { class: 'ds-heading-group' },
         h('h2', { id: 'rc-handoff-title' }, 'Hand off session'),
-        h('p', {}, session ? `Move ${session.label} to another host with its git state and context.` : 'Choose a target host.'),
+        h('p', {}, descriptionText),
       ),
       h(
         'button',
@@ -1269,6 +1320,7 @@ export function renderHandoffDialog({
           'aria-label': 'Close handoff dialog',
           onclick: () => {
             dialog.close?.();
+            dialog.remove?.();
             onClose?.();
           },
         },
@@ -1287,38 +1339,53 @@ export function renderHandoffDialog({
 export function renderHandoffStatusBanner(handoffState, hosts = [], { onSwitchHost = null } = {}) {
   if (!handoffState || !handoffState.phase || handoffState.phase === 'idle') return null;
   const targetHost = (Array.isArray(hosts) ? hosts : []).find(
-    h => h?.id && handoffState.targetHostId && h.id.toLowerCase() === String(handoffState.targetHostId).toLowerCase(),
+    h => handoffState.targetHostId && (
+      (h?.hostId && String(h.hostId).toLowerCase() === String(handoffState.targetHostId).toLowerCase())
+      || (h?.id && String(h.id).toLowerCase() === String(handoffState.targetHostId).toLowerCase())
+    ),
   ) || null;
   const hostLabel = targetHost?.label || handoffState.targetHostLabel || handoffState.targetHostId || 'target host';
+  const modeNote = handoffState.exampleOnly || handoffState.mode === 'demo_preview'
+    ? ' (preview only)'
+    : handoffState.mode === 'metadata_only'
+      ? ' (metadata only)'
+      : '';
 
   if (handoffState.phase === 'transferring') {
     return banner({
       tone: 'neutral',
       className: 'ds-rc-handoff-banner',
       glyph: icon('refresh-cw', { size: 16, class: 'ds-spin' }),
-      title: 'Transferring…',
+      title: `Transferring…${modeNote}`,
       description: `Moving session to ${hostLabel}.`,
     });
   }
   if (handoffState.phase === 'running') {
+    const description = handoffState.exampleOnly || handoffState.mode === 'demo_preview'
+      ? 'Local preview complete — no live handoff request was sent.'
+      : handoffState.mode === 'metadata_only'
+        ? 'Metadata handoff is active on the target host (no live git patch or process transfer).'
+        : 'Session handoff is ready on the target host.';
     return banner({
       tone: 'success',
       className: 'ds-rc-handoff-banner',
       glyph: icon('circle-check', { size: 16 }),
-      title: `Running on ${hostLabel}`,
-      description: 'Session handoff is ready on the target host.',
-      action: h(
-        'button',
-        {
-          type: 'button',
-          class: 'ds-button',
-          'data-action': 'handoff-switch-host',
-          'data-target-host-id': handoffState.targetHostId || '',
-          onclick: () => onSwitchHost?.(targetHost || { id: handoffState.targetHostId, label: hostLabel }),
-        },
-        icon('arrow-right', { size: 13 }),
-        'Switch host',
-      ),
+      title: `Running on ${hostLabel}${modeNote}`,
+      description,
+      action: handoffState.exampleOnly || handoffState.mode === 'demo_preview'
+        ? null
+        : h(
+            'button',
+            {
+              type: 'button',
+              class: 'ds-button',
+              'data-action': 'handoff-switch-host',
+              'data-target-host-id': handoffState.targetHostId || '',
+              onclick: () => onSwitchHost?.(targetHost || { id: handoffState.targetHostId, label: hostLabel }),
+            },
+            icon('arrow-right', { size: 13 }),
+            'Switch host',
+          ),
     });
   }
   return banner({
@@ -2417,6 +2484,10 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       ),
     );
     pairingDialog = dialog;
+    dialog.addEventListener?.('close', () => {
+      dialog.remove?.();
+      if (pairingDialog === dialog) pairingDialog = null;
+    });
     document.body?.append?.(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal();
   }
@@ -2536,6 +2607,10 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       },
     });
     addHostDialog = dialog;
+    dialog.addEventListener?.('close', () => {
+      dialog.remove?.();
+      if (addHostDialog === dialog) addHostDialog = null;
+    });
     document.body?.append?.(dialog);
     if ((open || wasOpen) && typeof dialog.showModal === 'function') {
       dialog.showModal();
@@ -2621,6 +2696,14 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       },
     });
     newSessionDialog = dialog;
+    dialog.addEventListener?.('close', () => {
+      dialog.remove?.();
+      if (newSessionDialog === dialog) {
+        newSessionDialog = null;
+        newSessionLocalError = '';
+        client.resetSpawnState?.();
+      }
+    });
     document.body?.append?.(dialog);
     if ((open || wasOpen) && typeof dialog.showModal === 'function') {
       dialog.showModal();
@@ -2633,35 +2716,54 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     renderNewSessionModal({ open: true });
   }
 
-  function openHandoffDialog(activeSession) {
+  function openHandoffDialog(activeSession, { preserveError = false } = {}) {
     handoffDialog?.remove();
     const state = client.getState();
-    handoffDialogError = '';
+    if (!preserveError) handoffDialogError = '';
+    const isLiveConnected = Boolean(state.connectionState === 'connected' && state.liveDeviceId && !state.demoMode);
+    const mode = activeSession?.example || (state.demoMode && !isLiveConnected)
+      ? 'demo_preview'
+      : isLiveConnected
+        ? 'live_control'
+        : 'metadata_only';
     const dialog = renderHandoffDialog({
       session: activeSession,
       hosts: state.hosts,
       activeHostId: state.liveDeviceId || state.selectedHostId,
       selectedTargetId: handoffTargetId,
       busy: handoffBusy,
+      getBusy: () => handoffBusy,
       error: handoffDialogError,
+      mode,
       onSelectTarget: id => {
         handoffTargetId = id;
       },
       onSubmit: async targetId => {
+        if (handoffBusy) return;
         handoffBusy = true;
         handoffDialogError = '';
+        if (handoffDialog?.open) openHandoffDialog(activeSession, { preserveError: true });
         const res = await Promise.resolve(client.handoffSession?.(activeSession?.id || '', targetId));
         handoffBusy = false;
         if (res?.ok) {
-          dialog.close?.();
+          handoffDialog?.close?.();
+          handoffDialog?.remove?.();
           handoffDialog = null;
-          safeToast('Handoff started.');
+          handoffDialogError = '';
+          safeToast(
+            res.exampleOnly || res.mode === 'demo_preview'
+              ? 'Preview handoff only — no live request sent.'
+              : res.mode === 'metadata_only'
+                ? 'Metadata handoff created.'
+                : 'Handoff started.',
+          );
         } else {
           handoffDialogError = res?.error || 'Could not hand off session.';
-          if (handoffDialog?.open) openHandoffDialog(activeSession);
+          if (handoffDialog?.open) openHandoffDialog(activeSession, { preserveError: true });
         }
       },
       onClose: () => {
+        handoffDialog?.remove?.();
         handoffDialog = null;
         handoffDialogError = '';
       },
@@ -2954,7 +3056,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
     const canSpawn = canSpawnSessions(state);
     const spawnHint = spawnDisabledHint(state);
-    const canHandOff = Array.isArray(state.hosts) && state.hosts.length >= 2;
+    const canHandOff = Array.isArray(state.hosts) && state.hosts.length >= 2 && !active.example;
 
     const controlsBar = h(
       'div',
@@ -3206,6 +3308,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       if (newSessionDialog?.open) {
         if (state.spawnState?.phase === 'succeeded') {
           newSessionDialog.close?.();
+          newSessionDialog.remove?.();
           newSessionDialog = null;
           newSessionLocalError = '';
           newSessionDraft = { agentId: '', repoId: '', useCustomPath: false, customPath: '', initialPrompt: '' };

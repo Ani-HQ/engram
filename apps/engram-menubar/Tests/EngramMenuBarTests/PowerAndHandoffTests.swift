@@ -296,17 +296,129 @@ final class PowerAndHandoffTests: XCTestCase {
         XCTAssertNil(controller.handoffError)
     }
 
+    func testHandoffHostTargetDecodesStatusAndProviderAndDefaultsOffline() throws {
+        let missingOnlineJSON = """
+        {"id":"host-unknown","label":"Mystery Host"}
+        """
+        let unknown = try JSONDecoder().decode(HandoffHostTarget.self, from: Data(missingOnlineJSON.utf8))
+        XCTAssertFalse(unknown.online)
+        XCTAssertNil(unknown.status)
+        XCTAssertNil(unknown.provider)
+
+        let stoppedCloudJSON = """
+        {"id":"ch_123","label":"Cloud Box","provider":"cloudrun","status":"stopped"}
+        """
+        let stopped = try JSONDecoder().decode(HandoffHostTarget.self, from: Data(stoppedCloudJSON.utf8))
+        XCTAssertFalse(stopped.online)
+        XCTAssertEqual(stopped.provider, "cloudrun")
+        XCTAssertEqual(stopped.status, "stopped")
+        XCTAssertEqual(stopped.kindCaption, "Cloud")
+
+        let runningCloudJSON = """
+        {"id":"ch_456","label":"Active Cloud","provider":"cloudrun","status":"running"}
+        """
+        let running = try JSONDecoder().decode(HandoffHostTarget.self, from: Data(runningCloudJSON.utf8))
+        XCTAssertTrue(running.online)
+        XCTAssertEqual(running.status, "running")
+        XCTAssertEqual(running.kindCaption, "Cloud")
+    }
+
+    @MainActor
+    func testDisappearingTargetDisarmsSleepHandoffWithoutSilentReassign() throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send, defaults: defaults)
+
+        controller.refreshHandoffTargets()
+        let initialJSON = """
+        {"ok":true,"targets":[
+          {"id":"host-a","label":"Host A","provider":"mac","status":"running"},
+          {"id":"host-b","label":"Host B","provider":"cloudrun","status":"running"}
+        ]}
+        """
+        try admin.take("GET", "/admin/handoff/targets")(200, Data(initialJSON.utf8), nil)
+        controller.selectHandoffTarget("host-a")
+        controller.setAutoHandoffOnSleep(true)
+        XCTAssertTrue(controller.autoHandoffOnSleep)
+
+        // Refresh returns only host-b: host-a disappeared!
+        controller.refreshHandoffTargets()
+        let updatedJSON = """
+        {"ok":true,"targets":[
+          {"id":"host-b","label":"Host B","provider":"cloudrun","status":"running"}
+        ]}
+        """
+        try admin.take("GET", "/admin/handoff/targets")(200, Data(updatedJSON.utf8), nil)
+        XCTAssertFalse(controller.autoHandoffOnSleep)
+        XCTAssertNil(controller.selectedHandoffTargetId)
+        XCTAssertFalse(defaults.bool(forKey: DaemonController.autoHandoffKey))
+        XCTAssertNil(defaults.string(forKey: DaemonController.handoffTargetKey))
+    }
+
+    @MainActor
+    func testDispatchZeroCountReportsTruthfulError() throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send, defaults: defaults)
+
+        controller.refreshHandoffTargets()
+        let targetsJSON = """
+        {"ok":true,"targets":[{"id":"host-b","label":"Host B","provider":"cloudrun","status":"running"}]}
+        """
+        try admin.take("GET", "/admin/handoff/targets")(200, Data(targetsJSON.utf8), nil)
+        controller.selectHandoffTarget("host-b")
+
+        var callbackOK: Bool?
+        controller.dispatchActiveSessionsHandoff { callbackOK = $0 }
+        let zeroJSON = """
+        {"ok":true,"dispatchedCount":0,"errors":["No running sessions found."]}
+        """
+        try admin.take("POST", "/admin/handoff/dispatch", ["targetHostId": "host-b"])(200, Data(zeroJSON.utf8), nil)
+        XCTAssertEqual(callbackOK, false)
+        XCTAssertNil(controller.handoffStatusMessage)
+        XCTAssertEqual(controller.handoffError, "No running sessions found.")
+    }
+
+    @MainActor
+    func testAcceptIncomingHandoffsSettingsToggleAnd404() throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send, defaults: defaults)
+        XCTAssertFalse(controller.acceptIncomingHandoffs)
+
+        // 404 on older daemon disables cleanly without error.
+        controller.refreshHandoffSettings()
+        try admin.take("GET", "/admin/handoff/settings")(404, Data("{}".utf8), nil)
+        XCTAssertTrue(controller.handoffSettingsUnavailable)
+        XCTAssertFalse(controller.acceptIncomingHandoffs)
+        XCTAssertNil(controller.handoffError)
+
+        // 200 GET loads opt-in state.
+        controller.refreshHandoffSettings()
+        try admin.take("GET", "/admin/handoff/settings")(200, Data(#"{"ok":true,"acceptHandoffs":false}"#.utf8), nil)
+        XCTAssertFalse(controller.handoffSettingsUnavailable)
+        XCTAssertFalse(controller.acceptIncomingHandoffs)
+
+        // POST toggles ON and persists confirmed daemon state.
+        controller.setAcceptIncomingHandoffs(true)
+        XCTAssertTrue(controller.isUpdatingAcceptHandoffs)
+        try admin.take("POST", "/admin/handoff/settings", ["acceptHandoffs": true])(
+            200,
+            Data(#"{"ok":true,"acceptHandoffs":true}"#.utf8),
+            nil
+        )
+        XCTAssertFalse(controller.isUpdatingAcceptHandoffs)
+        XCTAssertTrue(controller.acceptIncomingHandoffs)
+    }
+
     func testRemotePowerAndHandoffCardLightAndDarkSnapshots() async throws {
         try await MainActor.run {
             let targets = [
                 HandoffHostTarget(id: "host-mini", label: "Mac mini", kind: "always_on", online: true),
-                HandoffHostTarget(id: "host-cloud", label: "Cloud Computer", kind: "cloud_computer", online: true),
+                HandoffHostTarget(id: "host-cloud", label: "Cloud Computer", kind: "cloud_computer", online: false),
             ]
 
             let states: [(String, CGSize, AnyView)] = [
                 (
                     "power-handoff-idle",
-                    CGSize(width: 392, height: 156),
+                    CGSize(width: 392, height: 212),
                     AnyView(
                         VStack {
                             RemotePowerAndHandoffCard(
@@ -322,11 +434,14 @@ final class PowerAndHandoffTests: XCTestCase {
                                 handoffUnavailable: true,
                                 handoffStatusMessage: nil,
                                 handoffError: nil,
+                                acceptIncomingHandoffs: false,
+                                handoffSettingsUnavailable: false,
                                 onToggleKeepAwake: { _ in },
                                 onToggleAutoHandoff: { _ in },
                                 onSelectTarget: { _ in },
                                 onDispatchNow: {},
-                                onRetryTargets: {}
+                                onRetryTargets: {},
+                                onToggleAcceptIncomingHandoffs: { _ in }
                             )
                         }
                         .padding(16)
@@ -334,7 +449,7 @@ final class PowerAndHandoffTests: XCTestCase {
                 ),
                 (
                     "power-handoff-awake-ready",
-                    CGSize(width: 392, height: 224),
+                    CGSize(width: 392, height: 280),
                     AnyView(
                         VStack {
                             RemotePowerAndHandoffCard(
@@ -350,11 +465,14 @@ final class PowerAndHandoffTests: XCTestCase {
                                 handoffUnavailable: false,
                                 handoffStatusMessage: nil,
                                 handoffError: nil,
+                                acceptIncomingHandoffs: true,
+                                handoffSettingsUnavailable: false,
                                 onToggleKeepAwake: { _ in },
                                 onToggleAutoHandoff: { _ in },
                                 onSelectTarget: { _ in },
                                 onDispatchNow: {},
-                                onRetryTargets: {}
+                                onRetryTargets: {},
+                                onToggleAcceptIncomingHandoffs: { _ in }
                             )
                         }
                         .padding(16)
@@ -362,7 +480,7 @@ final class PowerAndHandoffTests: XCTestCase {
                 ),
                 (
                     "power-handoff-error",
-                    CGSize(width: 392, height: 296),
+                    CGSize(width: 392, height: 356),
                     AnyView(
                         VStack {
                             RemotePowerAndHandoffCard(
@@ -378,11 +496,14 @@ final class PowerAndHandoffTests: XCTestCase {
                                 handoffUnavailable: false,
                                 handoffStatusMessage: nil,
                                 handoffError: "Gateway unreachable. Check your connection and retry.",
+                                acceptIncomingHandoffs: false,
+                                handoffSettingsUnavailable: true,
                                 onToggleKeepAwake: { _ in },
                                 onToggleAutoHandoff: { _ in },
                                 onSelectTarget: { _ in },
                                 onDispatchNow: {},
-                                onRetryTargets: {}
+                                onRetryTargets: {},
+                                onToggleAcceptIncomingHandoffs: { _ in }
                             )
                         }
                         .padding(16)

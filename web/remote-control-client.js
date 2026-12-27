@@ -2047,7 +2047,8 @@ export function buildFleetHosts({
       (isLive && hostCatalog?.host) || binding.label || dev?.label || dev?.name || `Paired host`,
       80,
     ) || 'Paired host';
-    const relayHostId = cleanHostText(binding.hostId || binding.routingId || '', 128) || null;
+    const canonicalHostId = cleanHostText(binding.hostId || dev?.hostId || '', 128) || '';
+    const relayHostId = cleanHostText(canonicalHostId || binding.routingId || '', 128) || null;
     if (relayHostId) seenRelayHostIds.add(relayHostId.toLowerCase());
 
     const active = selectedHostId
@@ -2056,6 +2057,7 @@ export function buildFleetHosts({
 
     hosts.push({
       id: deviceId,
+      hostId: canonicalHostId,
       source: 'paired',
       label: hostLabel,
       provider: hostKind === 'cloud' ? 'cloudrun' : hostKind,
@@ -2088,6 +2090,7 @@ export function buildFleetHosts({
 
     hosts.push({
       id: ch.id,
+      hostId: ch.id,
       source: 'cloud',
       label: ch.label,
       provider: ch.provider,
@@ -2186,10 +2189,14 @@ export function createRemoteControlClient({
   let lastConnectedDeviceId = null;
   let gateTimer = null;
   let reconnectTimer = null;
+  let handoffPollTimer = null;
+  let handoffLivePollAttempts = 0;
   let connectGen = 0;
   let handoffGen = 0;
   let pendingSpawnDelivery = null;
   let disposed = false;
+  const HANDOFF_POLL_INTERVAL_MS = 3000;
+  const MAX_LIVE_HANDOFF_POLL_ATTEMPTS = 20;
 
   let state = {
     sessions: [],
@@ -2225,9 +2232,12 @@ export function createRemoteControlClient({
     handoffState: {
       phase: 'idle',
       handoffId: null,
+      commandId: null,
       sessionId: null,
       targetHostId: null,
       targetHostLabel: '',
+      mode: null,
+      exampleOnly: false,
       error: '',
     },
     pairingOffer: null,
@@ -2339,7 +2349,7 @@ export function createRemoteControlClient({
     ]);
     wasmMod = loadedWasm;
     commit({ signingStatus: keyInfo.status });
-    await Promise.allSettled([loadDevices(), loadDemoSessions(), fetchCloudHosts()]);
+    await Promise.allSettled([loadDevices(), loadDemoSessions(), fetchCloudHosts(), listHandoffs()]);
     return state;
   }
 
@@ -3594,6 +3604,7 @@ export function createRemoteControlClient({
                 hostCatalog: null, sessions: [], activeSessionId: null, pendingSnapshotSessions: [], viewMode: 'cards',
                 spawnState: { phase: 'idle', commandId: null, pendingPrompt: '', sessionId: null, error: '' },
               });
+              void listHandoffs();
               settle({ ok: true, deviceId: cleanDeviceId });
             }
             handleIncomingEnvelope(conn, env, plainHex);
@@ -4151,11 +4162,79 @@ export function createRemoteControlClient({
     return sent.ok ? { ok: true } : sent;
   }
 
-  function handoffStateFromRecord(record) {
-    if (!record) {
-      return { phase: 'idle', handoffId: null, sessionId: null, targetHostId: null, targetHostLabel: '', error: '' };
+  function findHostByIdOrHostId(rawId) {
+    const key = String(rawId || '').trim().toLowerCase();
+    if (!key) return null;
+    return state.hosts.find(h => (
+      (h.hostId && h.hostId.toLowerCase() === key)
+      || (h.id && h.id.toLowerCase() === key)
+    )) || null;
+  }
+
+  function resolveCanonicalHostId(rawId) {
+    const clean = cleanHostText(rawId, 128);
+    if (!clean) return { host: null, hostId: '' };
+    const matched = findHostByIdOrHostId(clean);
+    if (matched) {
+      // Never substitute deviceId for a missing canonical hostId on a paired host.
+      return {
+        host: matched,
+        hostId: cleanHostText(matched.hostId || '', 128) || '',
+      };
     }
-    const targetHost = state.hosts.find(h => h.id.toLowerCase() === String(record.targetHostId || '').toLowerCase()) || null;
+    return { host: null, hostId: clean };
+  }
+
+  function isPendingHandoffStatus(status) {
+    return status === 'pending' || status === 'claimed' || status === 'transferring';
+  }
+
+  function stopHandoffPolling() {
+    if (handoffPollTimer !== null) {
+      clearTimeout(handoffPollTimer);
+      handoffPollTimer = null;
+    }
+  }
+
+  function scheduleHandoffPolling() {
+    stopHandoffPolling();
+    if (disposed || state.handoffState?.exampleOnly) return;
+    const hasPendingRecord = Array.isArray(state.handoffs)
+      && state.handoffs.some(h => isPendingHandoffStatus(h?.status));
+    const awaitingLiveCorrelation = state.handoffState?.phase === 'transferring'
+      && !state.handoffState?.handoffId
+      && handoffLivePollAttempts < MAX_LIVE_HANDOFF_POLL_ATTEMPTS;
+    if (!hasPendingRecord && !awaitingLiveCorrelation) {
+      handoffLivePollAttempts = 0;
+      return;
+    }
+    handoffPollTimer = setTimeout(() => {
+      handoffPollTimer = null;
+      if (disposed) return;
+      if (awaitingLiveCorrelation && !hasPendingRecord) {
+        handoffLivePollAttempts += 1;
+      }
+      void listHandoffs();
+    }, HANDOFF_POLL_INTERVAL_MS);
+  }
+
+  function idleHandoffState() {
+    return {
+      phase: 'idle',
+      handoffId: null,
+      commandId: null,
+      sessionId: null,
+      targetHostId: null,
+      targetHostLabel: '',
+      mode: null,
+      exampleOnly: false,
+      error: '',
+    };
+  }
+
+  function handoffStateFromRecord(record, extra = {}) {
+    if (!record) return idleHandoffState();
+    const targetHost = findHostByIdOrHostId(record.targetHostId);
     const phase = (record.status === 'running' || record.status === 'completed')
       ? 'running'
       : (record.status === 'failed' || record.status === 'expired')
@@ -4164,9 +4243,12 @@ export function createRemoteControlClient({
     return {
       phase,
       handoffId: record.id,
+      commandId: extra.commandId ?? null,
       sessionId: record.sourceSessionId || null,
       targetHostId: record.targetHostId || null,
       targetHostLabel: targetHost?.label || record.targetHostId || '',
+      mode: extra.mode ?? (state.handoffState?.handoffId === record.id ? state.handoffState?.mode : null),
+      exampleOnly: false,
       error: record.errorMessage || '',
     };
   }
@@ -4182,34 +4264,66 @@ export function createRemoteControlClient({
       if (gen !== handoffGen) return { ok: false, stale: true };
       const rawList = Array.isArray(data?.handoffs) ? data.handoffs : Array.isArray(data) ? data : [];
       const handoffs = rawList.map(normalizeHandoff).filter(Boolean);
-      const latest = handoffs[0] || null;
-      commit({
-        handoffs,
-        handoffState: latest ? handoffStateFromRecord(latest) : {
-          phase: 'idle', handoffId: null, sessionId: null, targetHostId: null, targetHostLabel: '', error: '',
-        },
-      });
+      const prevHandoff = state.handoffState;
+      let matched = null;
+      if (prevHandoff?.handoffId) {
+        matched = handoffs.find(h => h.id === prevHandoff.handoffId) || null;
+      } else if (prevHandoff?.phase === 'transferring' && !prevHandoff?.exampleOnly) {
+        matched = handoffs.find(h => (
+          (!prevHandoff.sessionId || h.sourceSessionId === prevHandoff.sessionId)
+          && (!prevHandoff.targetHostId || h.targetHostId.toLowerCase() === String(prevHandoff.targetHostId).toLowerCase())
+        )) || null;
+      }
+      if (!matched && !prevHandoff?.exampleOnly) {
+        matched = handoffs[0] || null;
+      }
+      const nextHandoffState = prevHandoff?.exampleOnly
+        ? prevHandoff
+        : matched
+          ? handoffStateFromRecord(matched, {
+              commandId: prevHandoff?.commandId || null,
+              mode: prevHandoff?.mode || null,
+            })
+          : (prevHandoff?.phase === 'transferring' && !prevHandoff?.handoffId)
+            ? prevHandoff
+            : idleHandoffState();
+      if (matched && !isPendingHandoffStatus(matched.status)) {
+        handoffLivePollAttempts = 0;
+      }
+      commit({ handoffs, handoffState: nextHandoffState });
+      scheduleHandoffPolling();
       return { ok: true, handoffs };
     } catch (error) {
       if (gen !== handoffGen) return { ok: false, stale: true };
       const msg = formatHostApiError(error, 'Could not load handoffs.');
+      stopHandoffPolling();
       return { ok: false, error: msg, status: Number(error?.status) || 0 };
     }
   }
 
   async function createHandoff(payload = {}) {
-    const targetHostId = cleanHostText(payload.targetHostId ?? payload.target_host_id, 128);
-    if (!targetHostId) return { ok: false, error: 'Choose a target host.', status: 400 };
+    const rawTarget = cleanHostText(payload.targetHostId ?? payload.target_host_id, 128);
+    if (!rawTarget) return { ok: false, error: 'Choose a target host.', status: 400 };
+    const resolvedTarget = resolveCanonicalHostId(rawTarget);
+    const targetHost = resolvedTarget.host;
+    const targetHostId = resolvedTarget.hostId;
+    if (!targetHostId) {
+      return { ok: false, error: 'Selected host is missing a canonical host ID. Re-pair the host first.', status: 400 };
+    }
     const sourceSessionId = cleanHostText(payload.sourceSessionId ?? payload.source_session_id, 128);
-    const sourceHostId = cleanHostText(payload.sourceHostId ?? payload.source_host_id ?? state.liveDeviceId ?? state.selectedHostId, 128) || 'local';
+    const explicitSource = cleanHostText(payload.sourceHostId ?? payload.source_host_id, 128);
+    const activeHost = findHostByIdOrHostId(state.liveDeviceId || state.selectedHostId);
+    const sourceHostId = explicitSource
+      ? (resolveCanonicalHostId(explicitSource).hostId || explicitSource)
+      : (cleanHostText(activeHost?.hostId || '', 128) || 'local');
     const harness = normalizeHandoffHarness(payload.harness);
-    const targetHost = state.hosts.find(h => h.id.toLowerCase() === targetHostId.toLowerCase()) || null;
+    const repoName = cleanHostText(payload.repoName ?? payload.repo_name, 160);
     const body = {
       sourceHostId,
       targetHostId,
-      sourceSessionId: sourceSessionId || 'session',
+      ...(sourceSessionId ? { sourceSessionId } : {}),
       harness,
-      ...(payload.repoName ? { repoName: cleanHostText(payload.repoName, 160) } : {}),
+      ...(repoName ? { repoName } : {}),
       ...(payload.repoUrl ? { repoUrl: cleanHostText(payload.repoUrl, 512) } : {}),
       ...(payload.gitBranch ? { gitBranch: cleanHostText(payload.gitBranch, 160) } : {}),
       ...(payload.gitHeadSha ? { gitHeadSha: cleanHostText(payload.gitHeadSha, 40) } : {}),
@@ -4218,13 +4332,17 @@ export function createRemoteControlClient({
     };
 
     const gen = ++handoffGen;
+    stopHandoffPolling();
     commit({
       handoffState: {
         phase: 'transferring',
         handoffId: null,
+        commandId: null,
         sessionId: sourceSessionId || null,
         targetHostId,
         targetHostLabel: targetHost?.label || targetHostId,
+        mode: 'metadata_only',
+        exampleOnly: false,
         error: '',
       },
     });
@@ -4241,9 +4359,12 @@ export function createRemoteControlClient({
           handoffState: {
             phase: 'failed',
             handoffId: null,
+            commandId: null,
             sessionId: sourceSessionId || null,
             targetHostId,
             targetHostLabel: targetHost?.label || targetHostId,
+            mode: 'metadata_only',
+            exampleOnly: false,
             error: msg,
           },
         });
@@ -4252,9 +4373,10 @@ export function createRemoteControlClient({
       commit(prev => ({
         ...prev,
         handoffs: [record, ...prev.handoffs.filter(h => h.id !== record.id)],
-        handoffState: handoffStateFromRecord(record),
+        handoffState: handoffStateFromRecord(record, { mode: 'metadata_only' }),
       }));
-      return { ok: true, handoff: record };
+      scheduleHandoffPolling();
+      return { ok: true, mode: 'metadata_only', handoff: record };
     } catch (error) {
       if (gen !== handoffGen) return { ok: false, stale: true };
       const msg = formatHostApiError(error, 'Could not start handoff.');
@@ -4262,9 +4384,12 @@ export function createRemoteControlClient({
         handoffState: {
           phase: 'failed',
           handoffId: null,
+          commandId: null,
           sessionId: sourceSessionId || null,
           targetHostId,
           targetHostLabel: targetHost?.label || targetHostId,
+          mode: 'metadata_only',
+          exampleOnly: false,
           error: msg,
         },
       });
@@ -4296,19 +4421,85 @@ export function createRemoteControlClient({
     if (!cleanTarget) {
       return { ok: false, reason: 'missing_target', error: 'Choose a target host.' };
     }
-    const targetHost = state.hosts.find(h => h.id.toLowerCase() === cleanTarget.toLowerCase()) || null;
-    const targetHostLabel = targetHost?.label || cleanTarget;
+    const resolvedTarget = resolveCanonicalHostId(cleanTarget);
+    const targetHost = resolvedTarget.host;
+    const canonicalTarget = resolvedTarget.hostId;
+    const targetHostLabel = targetHost?.label || canonicalTarget || cleanTarget;
+
+    // Demo/example sessions must stay local preview only — never POST /api/remote/handoffs.
+    if (session?.example || (state.demoMode && !liveConn?.hostConfirmed)) {
+      stopHandoffPolling();
+      handoffGen += 1;
+      const previewTargetId = canonicalTarget || cleanTarget;
+      commit({
+        handoffState: {
+          phase: 'running',
+          handoffId: null,
+          commandId: null,
+          sessionId: session?.id || sessionId || null,
+          targetHostId: previewTargetId,
+          targetHostLabel,
+          mode: 'demo_preview',
+          exampleOnly: true,
+          error: '',
+        },
+      });
+      return {
+        ok: true,
+        exampleOnly: true,
+        mode: 'demo_preview',
+        targetHostId: previewTargetId,
+      };
+    }
+
+    if (!canonicalTarget) {
+      const error = 'Selected host is missing a canonical host ID. Re-pair the host first.';
+      commit({
+        handoffState: {
+          phase: 'failed',
+          handoffId: null,
+          commandId: null,
+          sessionId: session?.id || sessionId || null,
+          targetHostId: null,
+          targetHostLabel,
+          mode: null,
+          exampleOnly: false,
+          error,
+        },
+      });
+      return { ok: false, reason: 'missing_host_id', error };
+    }
+
     const hasSpawnCap = ((state.hostCatalog?.caps ?? 0) & DEVICE_CAP_SPAWN) !== 0;
 
-    if (liveConn?.hostConfirmed && hasSpawnCap && session && !session.example) {
+    if (liveConn?.hostConfirmed && session && !session.example) {
+      // Never silently bypass missing SPAWN capability on a live handoff.
+      if (!hasSpawnCap) {
+        const error = SPAWN_FAILURE_MESSAGES.not_permitted;
+        commit({
+          handoffState: {
+            phase: 'failed',
+            handoffId: null,
+            commandId: null,
+            sessionId: session.id,
+            targetHostId: canonicalTarget,
+            targetHostLabel,
+            mode: 'live_control',
+            exampleOnly: false,
+            error,
+          },
+        });
+        return { ok: false, reason: 'not_permitted', error };
+      }
       const cmdBytes = Array.from(randomBytes(16, cryptoImpl));
       const commandId = bytesToHex(cmdBytes);
       handoffGen += 1;
+      handoffLivePollAttempts = 0;
       const sent = sendEncryptedEnvelope(liveConn, session.id, {
         Control: {
           Handoff: {
             command_id: cmdBytes,
-            target: cleanTarget,
+            target: canonicalTarget,
           },
         },
       });
@@ -4316,10 +4507,13 @@ export function createRemoteControlClient({
         commit({
           handoffState: {
             phase: 'failed',
-            handoffId: commandId,
+            handoffId: null,
+            commandId,
             sessionId: session.id,
-            targetHostId: cleanTarget,
+            targetHostId: canonicalTarget,
             targetHostLabel,
+            mode: 'live_control',
+            exampleOnly: false,
             error: SPAWN_FAILURE_MESSAGES.undelivered,
           },
         });
@@ -4328,20 +4522,26 @@ export function createRemoteControlClient({
       commit({
         handoffState: {
           phase: 'transferring',
-          handoffId: commandId,
+          handoffId: null,
+          commandId,
           sessionId: session.id,
-          targetHostId: cleanTarget,
+          targetHostId: canonicalTarget,
           targetHostLabel,
+          mode: 'live_control',
+          exampleOnly: false,
           error: '',
         },
       });
-      return { ok: true, mode: 'live_control', commandId, targetHostId: cleanTarget };
+      scheduleHandoffPolling();
+      return { ok: true, mode: 'live_control', commandId, targetHostId: canonicalTarget };
     }
 
+    const activeHost = findHostByIdOrHostId(state.liveDeviceId || state.selectedHostId);
+    const sourceHostId = cleanHostText(activeHost?.hostId || '', 128) || 'local';
     return createHandoff({
-      sourceHostId: state.liveDeviceId || state.selectedHostId || 'local',
-      targetHostId: cleanTarget,
-      sourceSessionId: session?.id || sessionId || 'session',
+      sourceHostId,
+      targetHostId: canonicalTarget,
+      sourceSessionId: session?.id || sessionId || '',
       harness: normalizeHandoffHarness(session?.agent || extra?.harness),
       repoName: session?.repo || extra?.repoName || '',
       gitBranch: session?.branch || extra?.gitBranch || '',
@@ -4598,6 +4798,7 @@ export function createRemoteControlClient({
     dispose() {
       disposed = true;
       connectGen += 1;
+      stopHandoffPolling();
       disconnectLive();
       if (cachedX25519Secret instanceof Uint8Array) {
         cachedX25519Secret.fill(0);

@@ -842,7 +842,18 @@ struct ActiveHandoffBanner: View {
         model.handoffDestinationHost(for: handoff.targetHostId)
     }
 
+    private var matchedCloudHost: CloudHostRecord? {
+        model.cloudHosts.first(where: { $0.id == handoff.targetHostId || $0.hostId == handoff.targetHostId })
+    }
+
+    private var destinationLabel: String {
+        matchedCloudHost?.label ?? destinationBinding?.hostID ?? handoff.targetHostId
+    }
+
     private var destinationKind: HostKind {
+        if let matchedCloudHost {
+            return matchedCloudHost.hostKind
+        }
         if let binding = destinationBinding {
             return HostKindInference.kind(
                 for: binding,
@@ -850,9 +861,6 @@ struct ActiveHandoffBanner: View {
                 catalog: relay.hostCatalog,
                 cloudHosts: model.cloudHosts
             )
-        }
-        if let matched = model.cloudHosts.first(where: { $0.hostId == handoff.targetHostId }) {
-            return matched.hostKind
         }
         return .mac
     }
@@ -865,25 +873,37 @@ struct ActiveHandoffBanner: View {
         return parts.joined(separator: " · ")
     }
 
+    private var isRunning: Bool {
+        handoff.isRunning
+    }
+
     var body: some View {
         SurfaceCard(
-            background: Theme.accentTint,
-            borderColor: Theme.accent.opacity(0.28),
+            background: isRunning ? Theme.successTint : Theme.accentTint,
+            borderColor: (isRunning ? Theme.success : Theme.accent).opacity(0.28),
             cornerRadius: DS.rPanel,
             padding: DS.s3
         ) {
             HStack(spacing: DS.s3) {
-                HostKindTile(kind: destinationKind, size: 32, tone: .accent, iconSize: DS.iconSM)
+                HostKindTile(kind: destinationKind, size: 32, tone: isRunning ? .success : .accent, iconSize: DS.iconSM)
 
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     HStack(spacing: DS.s2) {
-                        Text("Handing off to \(handoff.targetHostId)")
+                        if isRunning {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.success)
+                                .accessibilityHidden(true)
+                        }
+                        Text(isRunning ? "Running on \(destinationLabel)" : "Moving to \(destinationLabel)")
                             .font(Theme.secondary.weight(.semibold))
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
-                            .truncationMode(.middle)
-                        EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
-                            .accessibilityHidden(true)
+                            .truncationMode(.tail)
+                        if handoff.isInProgress {
+                            EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                                .accessibilityHidden(true)
+                        }
                     }
                     Text(subtitle)
                         .font(Theme.meta)
@@ -902,19 +922,19 @@ struct ActiveHandoffBanner: View {
                             Glyph("chevron-right", size: 12)
                         }
                         .font(Theme.meta.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(isRunning ? Theme.success : Theme.accent)
                         .padding(.horizontal, DS.s3)
                         .padding(.vertical, 6)
                         .background(Theme.surface, in: Capsule())
                         .overlay {
                             Capsule()
-                                .strokeBorder(Theme.accent.opacity(0.32), lineWidth: DS.hairline)
+                                .strokeBorder((isRunning ? Theme.success : Theme.accent).opacity(0.32), lineWidth: DS.hairline)
                         }
                         .frame(minHeight: DS.minTap)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactilePressStyle(pressedBackground: Color.clear, cornerRadius: DS.rPill, scale: 0.96))
-                    .accessibilityLabel("Switch to \(binding.hostID)")
+                    .accessibilityLabel("Switch to \(destinationLabel)")
                 }
             }
         }
@@ -960,42 +980,51 @@ struct HandoffSheet: View {
                 catalog: relay.hostCatalog,
                 cloudHosts: model.cloudHosts
             )
-            let matchedCloud = model.cloudHosts.first(where: { $0.hostId == binding.hostID })
+            let matchedCloud = model.cloudHosts.first(where: { $0.id == binding.hostID || $0.hostId == binding.hostID })
+            let canonicalID = matchedCloud?.id ?? binding.hostID
             let detailParts = [
                 matchedCloud?.region,
                 binding.capabilitySummaryText
             ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             result.append(DestinationOption(
-                hostID: binding.hostID,
+                hostID: canonicalID,
                 label: matchedCloud?.label ?? binding.hostID,
                 kind: kind,
                 detail: detailParts.isEmpty ? "Paired host" : detailParts.joined(separator: " · "),
                 statusLabel: kind.label,
                 statusTone: kind == .cloud ? .accent : .neutral
             ))
+            seen.insert(canonicalID)
             seen.insert(binding.hostID)
         }
 
         for cloud in model.cloudHosts {
-            guard let hostID = cloud.hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !hostID.isEmpty,
-                  hostID != activeID,
-                  !seen.contains(hostID) else { continue }
+            let canonicalID = cloud.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !canonicalID.isEmpty,
+                  canonicalID != activeID,
+                  cloud.hostId != activeID,
+                  !seen.contains(canonicalID),
+                  !(cloud.hostId.map { seen.contains($0) } ?? false) else { continue }
             let detailParts = [cloud.providerLabel, cloud.region]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             result.append(DestinationOption(
-                hostID: hostID,
+                hostID: canonicalID,
                 label: cloud.label,
                 kind: cloud.hostKind,
                 detail: detailParts.joined(separator: " · "),
                 statusLabel: cloud.statusLabel,
                 statusTone: cloud.statusTone
             ))
-            seen.insert(hostID)
+            seen.insert(canonicalID)
+            if let relayID = cloud.hostId { seen.insert(relayID) }
         }
 
         return result
+    }
+
+    private var canonicalHarness: String? {
+        AppModel.canonicalHandoffHarness(from: session.displayTitle)
     }
 
     private var selectedOption: DestinationOption? {
@@ -1007,6 +1036,7 @@ struct HandoffSheet: View {
 
     private var canSubmit: Bool {
         !model.handoffInFlight
+            && canonicalHarness != nil
             && model.gateway?.workspaceID != nil
             && model.activeHost != nil
             && selectedOption != nil
@@ -1026,6 +1056,14 @@ struct HandoffSheet: View {
 
                     if let error = model.handoffError {
                         Notice(text: error, icon: "circle-alert", tone: .danger)
+                    }
+
+                    if canonicalHarness == nil {
+                        Notice(
+                            text: "Handoff is supported for Claude Code, Codex, and Gemini CLI sessions only.",
+                            icon: "info",
+                            tone: .warning
+                        )
                     }
 
                     destinationSection
@@ -1067,7 +1105,17 @@ struct HandoffSheet: View {
                 guard !hasSeededState else { return }
                 hasSeededState = true
                 summary = initialSummary
-                selectedHostID = initialTargetHostID ?? destinationOptions.first?.hostID
+                if let initial = initialTargetHostID {
+                    if destinationOptions.contains(where: { $0.hostID == initial }) {
+                        selectedHostID = initial
+                    } else if let matchedCloud = model.cloudHosts.first(where: { $0.hostId == initial || $0.id == initial }) {
+                        selectedHostID = matchedCloud.id
+                    } else {
+                        selectedHostID = destinationOptions.first?.hostID
+                    }
+                } else {
+                    selectedHostID = destinationOptions.first?.hostID
+                }
             }
             .task {
                 if !skipInitialRefresh, model.gateway?.workspaceID != nil {
