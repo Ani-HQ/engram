@@ -344,6 +344,8 @@ pub fn handle_admin_request(
             None => (500, json!({ "error": "home_unavailable" })),
         },
         ("GET", "/admin/handoff/status") => crate::session_handoff::handle_admin_status(state),
+        ("GET", "/admin/handoff/settings") => crate::session_handoff::handle_admin_get_settings(state),
+        ("POST", "/admin/handoff/settings") => crate::session_handoff::handle_admin_set_settings(state, &parsed_body),
         ("GET", "/admin/handoff/targets") => crate::session_handoff::handle_admin_targets(state),
         ("POST", "/admin/handoff/dispatch") => crate::session_handoff::handle_admin_dispatch(state, &parsed_body),
         _ => (404, json!({ "error": "not_found" })),
