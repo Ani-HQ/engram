@@ -13,11 +13,17 @@ struct SessionDetailView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmInterrupt = false
     @State private var showingReviews = false
     @State private var showingHandoff = false
     @State private var terminalPane: TerminalPane?
     @State private var hasAutoSelectedSurface = false
+    @State private var hasScrolledToInitialBottom = false
+    @State private var isNearBottom = true
+    @State private var scrollToBottomTrigger = 0
+
+    private static let bottomAnchorID = "edith-session-bottom-anchor"
 
     private var activeSessionHandoffs: [RemoteHandoff] {
         model.activeHandoffs.filter {
@@ -177,7 +183,9 @@ struct SessionDetailView: View {
                                             set: { model.setComposerDraft($0, for: draftKey) }
                                         )
                                     ) { text in
-                                        await model.send(.steer(text), to: session)
+                                        let result = await model.send(.steer(text), to: session)
+                                        scrollToBottomTrigger &+= 1
+                                        return result
                                     }
                                 }
                             }
@@ -395,80 +403,131 @@ struct SessionDetailView: View {
         .padding(.horizontal, DS.s1)
     }
 
+    private func hasScrollableContent(for session: LiveSession?) -> Bool {
+        guard let session else { return false }
+        if !session.transcript.isEmpty || !session.surfaces.isEmpty || !session.gates.isEmpty {
+            return true
+        }
+        if !visibleOutput(for: session).isEmpty {
+            return true
+        }
+        return model.requests.contains {
+            $0.sessionId == id && $0.host == model.activeHost?.hostID
+        }
+    }
+
+    private func scrollContentSignature(for session: LiveSession?) -> String {
+        guard let session else { return "\(id):\(epoch):none" }
+        let entries = visibleOutput(for: session)
+        let lastTranscriptID = session.transcript.last?.id ?? ""
+        let lastTranscriptLen = session.transcript.last?.body.count ?? 0
+        let lastEntryID = entries.last.map { String($0.id) } ?? ""
+        return "\(id):\(epoch):t\(session.transcript.count):\(lastTranscriptID):\(lastTranscriptLen):e\(entries.count):\(lastEntryID):s\(session.surfaces.count):g\(session.gates.count)"
+    }
+
+    private func scrollToLatest(using proxy: ScrollViewProxy, animated: Bool) {
+        if animated && !reduceMotion {
+            withAnimation(DS.springContent) {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        }
+    }
+
     private var scrollLayout: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DS.s5) {
-                if let session {
-                    let entries = visibleOutput(for: session)
-                    let showsTranscript = session.tier != "LivePty" && !session.transcript.isEmpty
-                    let sessionRequests = model.requests.filter {
-                        $0.sessionId == id && $0.host == model.activeHost?.hostID
-                    }
+        let contentSig = scrollContentSignature(for: session)
+        let canScroll = hasScrollableContent(for: session)
 
-                    identityHeader(session)
-
-                    if !activeSessionHandoffs.isEmpty {
-                        ForEach(activeSessionHandoffs) { handoff in
-                            ActiveHandoffBanner(handoff: handoff)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.s5) {
+                    if let session {
+                        let entries = visibleOutput(for: session)
+                        let showsTranscript = session.tier != "LivePty" && !session.transcript.isEmpty
+                        let sessionRequests = model.requests.filter {
+                            $0.sessionId == id && $0.host == model.activeHost?.hostID
                         }
-                    }
 
-                    if !session.taint.isEmpty {
-                        Notice(
-                            text: "Untrusted input · \(session.taint)",
-                            icon: "triangle-alert",
-                            tone: .warning
-                        )
-                    }
+                        identityHeader(session)
 
-                    ForEach(session.gates) { gate in
-                        GateReview(session: session, gate: gate)
-                    }
-
-                    ForEach(sessionRequests) { request in
-                        NativeReview(request: request).id(request.id)
-                    }
-
-                    if session.tier == "LivePty" || session.screen.revision != nil {
-                        TerminalView(screen: session.screen, recovering: session.awaitingSnapshot, cursor: .hidden)
-                            .frame(height: 320)
-                    }
-
-                    if !showsTranscript && session.surfaces.isEmpty && entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
-                        session.screen.revision == nil && session.tier != "LivePty" {
-                        EmptyStateCard(
-                            glyph: "terminal",
-                            title: "No output yet",
-                            message: "Output, diffs and approvals appear here.",
-                            centered: true
-                        )
-                    }
-
-                    if !session.surfaces.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.s3) {
-                            ForEach(session.surfaces) { surface in
-                                surfaceCard(surface, in: session)
+                        if !activeSessionHandoffs.isEmpty {
+                            ForEach(activeSessionHandoffs) { handoff in
+                                ActiveHandoffBanner(handoff: handoff)
                             }
                         }
-                    }
 
-                    if showsTranscript {
-                        let resolutions = entries.filter { $0.kind == .resolution }
-                        VStack(alignment: .leading, spacing: DS.s2) {
-                            SectionHeader("Transcript", count: session.transcript.count, uppercase: true)
-                            TranscriptView(
-                                items: session.transcript,
-                                presentations: model.messagePresentations,
-                                onAppearItem: { item in
-                                    model.requestPresentationIfNeeded(for: item, runtime: session.label)
-                                }
+                        if !session.taint.isEmpty {
+                            Notice(
+                                text: "Untrusted input · \(session.taint)",
+                                icon: "triangle-alert",
+                                tone: .warning
                             )
                         }
-                        if !resolutions.isEmpty {
+
+                        ForEach(session.gates) { gate in
+                            GateReview(session: session, gate: gate)
+                        }
+
+                        ForEach(sessionRequests) { request in
+                            NativeReview(request: request).id(request.id)
+                        }
+
+                        if session.tier == "LivePty" || session.screen.revision != nil {
+                            TerminalView(screen: session.screen, recovering: session.awaitingSnapshot, cursor: .hidden)
+                                .frame(height: 320)
+                        }
+
+                        if !showsTranscript && session.surfaces.isEmpty && entries.isEmpty && session.gates.isEmpty && sessionRequests.isEmpty &&
+                            session.screen.revision == nil && session.tier != "LivePty" {
+                            EmptyStateCard(
+                                glyph: "terminal",
+                                title: "No output yet",
+                                message: "Output, diffs and approvals appear here.",
+                                centered: true
+                            )
+                        }
+
+                        if !session.surfaces.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.s3) {
+                                ForEach(session.surfaces) { surface in
+                                    surfaceCard(surface, in: session)
+                                }
+                            }
+                        }
+
+                        if showsTranscript {
+                            let resolutions = entries.filter { $0.kind == .resolution }
                             VStack(alignment: .leading, spacing: DS.s2) {
-                                SectionHeader("Decisions", count: resolutions.count, uppercase: true)
+                                SectionHeader("Transcript", count: session.transcript.count, uppercase: true)
+                                TranscriptView(
+                                    items: session.transcript,
+                                    presentations: model.messagePresentations,
+                                    onAppearItem: { item in
+                                        model.requestPresentationIfNeeded(for: item, runtime: session.label)
+                                    }
+                                )
+                            }
+                            if !resolutions.isEmpty {
+                                VStack(alignment: .leading, spacing: DS.s2) {
+                                    SectionHeader("Decisions", count: resolutions.count, uppercase: true)
+                                    GroupedListCard {
+                                        ForEach(Array(resolutions.enumerated()), id: \.element.id) { index, entry in
+                                            if index > 0 {
+                                                InsetDivider(inset: DS.s4)
+                                            }
+                                            activityRow(entry)
+                                                .padding(DS.s4)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !entries.isEmpty {
+                            VStack(alignment: .leading, spacing: DS.s2) {
+                                SectionHeader("Activity", count: entries.count, uppercase: true)
                                 GroupedListCard {
-                                    ForEach(Array(resolutions.enumerated()), id: \.element.id) { index, entry in
+                                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                                         if index > 0 {
                                             InsetDivider(inset: DS.s4)
                                         }
@@ -479,54 +538,101 @@ struct SessionDetailView: View {
                                 }
                             }
                         }
-                    } else if !entries.isEmpty {
-                        VStack(alignment: .leading, spacing: DS.s2) {
-                            SectionHeader("Activity", count: entries.count, uppercase: true)
-                            GroupedListCard {
-                                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                                    if index > 0 {
-                                        InsetDivider(inset: DS.s4)
-                                    }
-                                    activityRow(entry)
-                                        .padding(DS.s4)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
+
+                        if session.tier == "ObservedHook" {
+                            HStack(alignment: .center, spacing: DS.s2) {
+                                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                                Text("Respond in the agent on your Mac.")
+                                    .font(Theme.secondary)
+                                    .foregroundStyle(Theme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
+                            .padding(.horizontal, DS.s1)
                         }
+                    } else if relay.state == .connecting || relay.state == .retrying {
+                        EmptyStateCard(
+                            glyph: "link",
+                            title: "Reconnecting to your Mac…",
+                            message: "Sessions return once the connection resumes.",
+                            centered: true,
+                            isLoading: true
+                        )
+                    } else {
+                        EmptyStateCard(
+                            glyph: "terminal",
+                            title: "Session disconnected",
+                            message: "Return to Sessions for the latest activity.",
+                            actionTitle: "Back to Sessions",
+                            action: { model.path.removeAll() },
+                            centered: true
+                        )
                     }
 
-                    if session.tier == "ObservedHook" {
-                        HStack(alignment: .center, spacing: DS.s2) {
-                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                            Text("Respond in the agent on your Mac.")
-                                .font(Theme.secondary)
-                                .foregroundStyle(Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchorID)
+                        .onAppear { isNearBottom = true }
+                        .onDisappear { isNearBottom = false }
+                }
+                .padding(.horizontal, DS.s5)
+                .padding(.vertical, DS.s4)
+                .edithContentWidth()
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isNearBottom && canScroll {
+                    Button {
+                        scrollToBottomTrigger &+= 1
+                    } label: {
+                        HStack(spacing: DS.s1) {
+                            Glyph("chevron-down", size: 14)
+                                .foregroundStyle(Theme.accent)
+                            Text("Latest")
+                                .font(Theme.meta.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, DS.s1)
+                        .padding(.horizontal, DS.s3)
+                        .padding(.vertical, DS.s2)
+                        .background(Theme.surface, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                        }
+                        .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
+                        .frame(minHeight: DS.minTap)
+                        .contentShape(Rectangle())
                     }
-                } else if relay.state == .connecting || relay.state == .retrying {
-                    EmptyStateCard(
-                        glyph: "link",
-                        title: "Reconnecting to your Mac…",
-                        message: "Sessions return once the connection resumes.",
-                        centered: true,
-                        isLoading: true
-                    )
-                } else {
-                    EmptyStateCard(
-                        glyph: "terminal",
-                        title: "Session disconnected",
-                        message: "Return to Sessions for the latest activity.",
-                        actionTitle: "Back to Sessions",
-                        action: { model.path.removeAll() },
-                        centered: true
-                    )
+                    .buttonStyle(TactilePressStyle(pressedBackground: Color.clear, cornerRadius: DS.rPill, scale: 0.96))
+                    .accessibilityLabel("Jump to latest message")
+                    .padding(DS.s4)
                 }
             }
-            .padding(.horizontal, DS.s5)
-            .padding(.vertical, DS.s4)
-            .edithContentWidth()
+            .task(id: "\(id):\(epoch)") {
+                hasScrolledToInitialBottom = false
+                isNearBottom = true
+                guard hasScrollableContent(for: session) else { return }
+                scrollToLatest(using: proxy, animated: false)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled else { return }
+                scrollToLatest(using: proxy, animated: false)
+                hasScrolledToInitialBottom = true
+            }
+            .onChange(of: contentSig) { _, _ in
+                if !hasScrolledToInitialBottom && hasScrollableContent(for: session) {
+                    scrollToLatest(using: proxy, animated: false)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 60_000_000)
+                        scrollToLatest(using: proxy, animated: false)
+                        hasScrolledToInitialBottom = true
+                    }
+                } else if isNearBottom && hasScrollableContent(for: session) {
+                    scrollToLatest(using: proxy, animated: true)
+                }
+            }
+            .onChange(of: scrollToBottomTrigger) { _, _ in
+                isNearBottom = true
+                scrollToLatest(using: proxy, animated: true)
+            }
         }
     }
 
