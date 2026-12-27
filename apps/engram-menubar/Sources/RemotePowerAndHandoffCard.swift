@@ -111,6 +111,63 @@ struct HandoffDispatchResponse: Decodable, Equatable {
     let message: String?
     let error: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case ok, handoffId, status, dispatchedCount, dispatched, count, errors, message, error
+    }
+
+    private struct ErrorItem: Decodable {
+        let error: String?
+        let message: String?
+        let repo: String?
+        let runtime: String?
+    }
+
+    init(
+        ok: Bool? = nil,
+        handoffId: String? = nil,
+        status: String? = nil,
+        dispatchedCount: Int? = nil,
+        dispatched: Int? = nil,
+        count: Int? = nil,
+        errors: [String]? = nil,
+        message: String? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.handoffId = handoffId
+        self.status = status
+        self.dispatchedCount = dispatchedCount
+        self.dispatched = dispatched
+        self.count = count
+        self.errors = errors
+        self.message = message
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        handoffId = try c.decodeIfPresent(String.self, forKey: .handoffId)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        dispatchedCount = try c.decodeIfPresent(Int.self, forKey: .dispatchedCount)
+        dispatched = try c.decodeIfPresent(Int.self, forKey: .dispatched)
+        count = try c.decodeIfPresent(Int.self, forKey: .count)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        if let strings = try? c.decodeIfPresent([String].self, forKey: .errors) {
+            errors = strings
+        } else if let objects = try? c.decodeIfPresent([ErrorItem].self, forKey: .errors) {
+            errors = objects.compactMap { item in
+                let msg = item.error ?? item.message
+                if let repo = item.repo, let msg { return "\(repo): \(msg)" }
+                if let runtime = item.runtime, let msg { return "\(runtime): \(msg)" }
+                return msg
+            }
+        } else {
+            errors = nil
+        }
+    }
+
     var resolvedDispatchedCount: Int? {
         dispatchedCount ?? dispatched ?? count
     }

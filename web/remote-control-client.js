@@ -3109,9 +3109,13 @@ export function createRemoteControlClient({
       }
       commit(changes, terminalPatch && current ? sessionId : null);
       if (pendingSpawnDelivery && pendingSpawnDelivery.sessionId === sessionId && pendingSpawnDelivery.prompt) {
+        const caps = state.hostCatalog?.caps ?? 0;
+        const tm = tierMeta(next.tier);
         const writable = !next.readOnly
           && next.status !== 'Exited'
-          && (tierMeta(next.tier).canSteer || tierMeta(next.tier).canPtyWrite);
+          && (next.tier === 'LivePty'
+            ? (tm.canPtyWrite && (caps & 0x04) !== 0 && (caps & 0x08) !== 0)
+            : tm.canSteer);
         if (writable) {
           const promptToDeliver = pendingSpawnDelivery.prompt;
           pendingSpawnDelivery = null;
@@ -4272,10 +4276,8 @@ export function createRemoteControlClient({
         matched = handoffs.find(h => (
           (!prevHandoff.sessionId || h.sourceSessionId === prevHandoff.sessionId)
           && (!prevHandoff.targetHostId || h.targetHostId.toLowerCase() === String(prevHandoff.targetHostId).toLowerCase())
+          && (!prevHandoff.startedAt || (h.createdAt && Date.parse(h.createdAt) >= prevHandoff.startedAt - 2000))
         )) || null;
-      }
-      if (!matched && !prevHandoff?.exampleOnly) {
-        matched = handoffs[0] || null;
       }
       const nextHandoffState = prevHandoff?.exampleOnly
         ? prevHandoff
@@ -4285,7 +4287,9 @@ export function createRemoteControlClient({
               mode: prevHandoff?.mode || null,
             })
           : (prevHandoff?.phase === 'transferring' && !prevHandoff?.handoffId)
-            ? prevHandoff
+            ? (handoffLivePollAttempts >= 10
+              ? { ...prevHandoff, phase: 'failed', error: 'Handoff dispatch timed out without confirmation from the host.' }
+              : prevHandoff)
             : idleHandoffState();
       if (matched && !isPendingHandoffStatus(matched.status)) {
         handoffLivePollAttempts = 0;

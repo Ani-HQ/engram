@@ -1444,6 +1444,12 @@ final class DaemonController: ObservableObject {
             }
         }
         probeAndStartIfNeeded(userInitiated: false)
+        if NSClassFromString("XCTestCase") == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.refreshHandoffTargets()
+                self?.refreshHandoffSettings()
+            }
+        }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.timerTick()

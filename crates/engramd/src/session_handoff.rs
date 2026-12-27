@@ -140,7 +140,12 @@ fn read_host_id_from_json(path: &Path) -> Option<String> {
     }
     if let Some(arr) = val.as_array() {
         for item in arr {
-            if let Some(id) = item.get("host_id").and_then(Value::as_str).and_then(clean_host_id) {
+            if let Some(id) = item
+                .get("host_id")
+                .or_else(|| item.get("hostId"))
+                .and_then(Value::as_str)
+                .and_then(clean_host_id)
+            {
                 return Some(id);
             }
         }
@@ -792,14 +797,15 @@ pub fn snapshot_repo(repo_dir: &Path) -> Result<GitHandoffSnapshot, String> {
         .unwrap_or_else(|| "repo".to_string());
     let repo_name = redact_secrets(&repo_name);
 
-    let diff_out = run_git(&git_root, &["diff", "HEAD"])?;
+    let diff_out = run_git(&git_root, &["diff", "HEAD", "--binary"])?;
     if !diff_out.status.success() {
         return Err(format!(
             "git_diff_failed: {}",
             redact_secrets(&String::from_utf8_lossy(&diff_out.stderr).trim())
         ));
     }
-    let raw_patch = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+    let raw_patch = String::from_utf8(diff_out.stdout)
+        .map_err(|_| "patch_invalid_utf8: uncommitted diff contains non-UTF-8 bytes".to_string())?;
     if raw_patch.len() > MAX_GIT_PATCH_BYTES {
         return Err(format!(
             "patch_too_large: uncommitted diff is {} bytes (limit {} bytes)",
@@ -856,6 +862,19 @@ pub fn read_transcript_excerpt(
     let raw = String::from_utf8_lossy(&buf);
     let redacted = redact_secrets(&raw);
     tail_utf8_bytes(&redacted, MAX_TRANSCRIPT_EXCERPT_BYTES)
+}
+
+fn gateway_human_request(
+    cred: &RootCredential,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<HttpJsonResponse, String> {
+    if let Some(session) = cred.companion_session.as_deref().filter(|s| !s.is_empty()) {
+        console_request(&cred.host, session, cred.workspace_id, method, path, body)
+    } else {
+        Err("companion_relink_required: relink Edith in the menu bar to dispatch handoffs".into())
+    }
 }
 
 fn gateway_request(
@@ -958,7 +977,7 @@ pub fn dispatch_handoff(state: &HubState, req: HandoffDispatchRequest) -> Result
         "resumePrompt": resume_prompt,
     });
 
-    let resp = gateway_request(&cred, "POST", "/api/remote/handoffs", Some(&payload))?;
+    let resp = gateway_human_request(&cred, "POST", "/api/remote/handoffs", Some(&payload))?;
     if resp.status != 200 && resp.status != 201 {
         let msg = resp
             .body
@@ -1064,7 +1083,11 @@ pub fn apply_git_patch_in_worktree(
     ensure_safe_dir(worktrees_root)?;
     let wt_path = worktrees_root.join(&safe_short);
     if wt_path.symlink_metadata().is_ok() {
-        return Err("handoff_worktree_exists".into());
+        // Reclaim retries may find a leftover worktree from an interrupted attempt.
+        cleanup_handoff_worktree(&git_root, &wt_path, &branch_name);
+        if wt_path.symlink_metadata().is_ok() {
+            return Err("handoff_worktree_exists".into());
+        }
     }
     let wt_str = wt_path.to_string_lossy().to_string();
 
@@ -1089,7 +1112,7 @@ pub fn apply_git_patch_in_worktree(
 
     let co_out = run_git(
         &wt_path,
-        &["checkout", "--no-overwrite-ignore", &start_sha],
+        &["checkout", "--no-overwrite-ignore", &branch_name],
     );
     if !co_out.as_ref().is_ok_and(|o| o.status.success()) {
         cleanup_handoff_worktree(&git_root, &wt_path, &branch_name);
@@ -1282,6 +1305,21 @@ pub fn resolve_or_clone_repo(
     ensure_safe_dir(&repos_root)?;
     let dst = repos_root.join(&safe_name);
     if dst.symlink_metadata().is_ok() {
+        if let Ok(existing_root) = resolve_git_root(&dst) {
+            if let Ok(origin) = run_git(&existing_root, &["remote", "get-url", "origin"]) {
+                if origin.status.success() {
+                    let existing_raw = String::from_utf8_lossy(&origin.stdout);
+                    if let (Some(a), Some(b)) = (
+                        canonical_origin_key(existing_raw.trim()),
+                        canonical_origin_key(&valid_url),
+                    ) {
+                        if a == b {
+                            return Ok(existing_root);
+                        }
+                    }
+                }
+            }
+        }
         return Err("clone_destination_exists".into());
     }
 

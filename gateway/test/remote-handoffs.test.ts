@@ -413,13 +413,26 @@ describe("remote handoffs API", () => {
     const fakeGh = "ghp_" + "1234567890abcdefghij123456";
     const fakeDb = "postgresql://admin:supersecret@db.example.com:5432/app";
 
-    const createRes = await send(
+    const secretPatchRes = await send(
       makeRequest(
         "/api/remote/handoffs",
         "POST",
         {
           ...VALID_CREATE_BODY,
           gitPatch: `+const key = "${fakeKey}";\n+const db = "${fakeDb}";\n`,
+        },
+      ),
+      alice,
+    );
+    expect(secretPatchRes.status).toBe(422);
+
+    const createRes = await send(
+      makeRequest(
+        "/api/remote/handoffs",
+        "POST",
+        {
+          ...VALID_CREATE_BODY,
+          gitPatch: "+const ok = true;\n",
           contextSummary: `Used token ${fakeGh}`,
           resumePrompt: `Rotate Bearer eyJhbGciOiJSUzI1NiJ9.abcdefghijklmno`,
         },
@@ -429,8 +442,7 @@ describe("remote handoffs API", () => {
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as { ok: boolean; handoff: Record<string, any> };
     expect(created.ok).toBe(true);
-    expect(created.handoff.gitPatch).not.toContain(fakeKey);
-    expect(created.handoff.gitPatch).not.toContain("supersecret");
+    expect(created.handoff.gitPatch).toBe("+const ok = true;\n");
     expect(created.handoff.contextSummary).not.toContain(fakeGh);
     expect(created.handoff.resumePrompt).toContain("REDACTED_TOKEN");
 

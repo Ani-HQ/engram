@@ -86,6 +86,20 @@ export function validateGitHeadSha(value: unknown): string | null {
   return trimmed.toLowerCase();
 }
 
+function validateRejectSecretsPatch(value: unknown, maxBytes: number): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" || value.includes("\0")) {
+    throw new RemoteHandoffError("Invalid gitPatch", 400);
+  }
+  if (Buffer.byteLength(value, "utf8") > maxBytes) {
+    throw new RemoteHandoffError(`gitPatch exceeds maximum size of ${maxBytes} bytes`, 413);
+  }
+  if (redactSecrets(value) !== value) {
+    throw new RemoteHandoffError("gitPatch contains secret-like values; remove or commit redacted code before handoff", 422);
+  }
+  return value;
+}
+
 function validateRedactedMultiline(value: unknown, name: string, maxBytes: number): string {
   if (value === undefined || value === null) return "";
   if (typeof value !== "string") {
@@ -241,7 +255,10 @@ export async function listRemoteHandoffs(
         WHERE org_id = ${actor.orgId}
           AND owner_email = ${email}
           AND target_host_id = ${targetHostId}
-          AND status = 'pending'
+          AND (
+            status = 'pending'
+            OR (status = 'claimed' AND claimed_at < clock_timestamp() - interval '5 minutes')
+          )
           AND expires_at > clock_timestamp()
         ORDER BY created_at ASC, id ASC
         LIMIT 50`;
@@ -338,7 +355,7 @@ export async function createRemoteHandoff(
   const repoUrl = validateRepoUrl(body.repoUrl);
   const gitBranch = validateOptionalSingleLine(body.gitBranch, "gitBranch", 256);
   const gitHeadSha = validateGitHeadSha(body.gitHeadSha);
-  const gitPatch = validateRedactedMultiline(body.gitPatch, "gitPatch", MAX_GIT_PATCH_BYTES);
+  const gitPatch = validateRejectSecretsPatch(body.gitPatch, MAX_GIT_PATCH_BYTES);
   const contextSummary = validateRedactedMultiline(body.contextSummary, "contextSummary", MAX_CONTEXT_SUMMARY_BYTES);
   const resumePrompt = validateRedactedMultiline(body.resumePrompt, "resumePrompt", MAX_RESUME_PROMPT_BYTES);
 

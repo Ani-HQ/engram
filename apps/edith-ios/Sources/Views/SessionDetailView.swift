@@ -1058,6 +1058,12 @@ struct HandoffSheet: View {
                         Notice(text: error, icon: "circle-alert", tone: .danger)
                     }
 
+                    Notice(
+                        text: "Transfers session context and instructions. Uncommitted local edits stay on the source Mac unless pushed or dispatched from the Mac menu bar.",
+                        icon: "info",
+                        tone: .neutral
+                    )
+
                     if canonicalHarness == nil {
                         Notice(
                             text: "Handoff is supported for Claude Code, Codex, and Gemini CLI sessions only.",
