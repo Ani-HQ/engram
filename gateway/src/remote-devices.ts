@@ -9,6 +9,13 @@ import { ensurePersonalOrg, getOrg, memberInOrg } from "./orgs";
 import { canDelete, canWrite, isHuman, type TokenRecord } from "./policies";
 import { processingOrg } from "./privacy";
 import { classifyRemoteMessage } from "./remote-format";
+import {
+  CloudHostError,
+  createCloudHost,
+  listCloudHosts,
+  setCloudHostPowerState,
+  terminateCloudHost,
+} from "./cloud-hosts";
 import { authenticateCookie, hasConsoleHeader } from "./web";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -445,9 +452,22 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (actor.kind === "oauth") return reply({ error: "forbidden" }, 403);
     const approveOfferId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})\/approve$/)?.[1];
     const offerId = path.match(/^\/api\/remote\/pairing\/offer\/([0-9a-f]{32})$/)?.[1];
+    const hostActionMatch = path.match(/^\/api\/remote\/hosts\/([a-zA-Z0-9_-]{1,128})\/(wake|sleep)$/);
+    const hostId = path.match(/^\/api\/remote\/hosts\/([a-zA-Z0-9_-]{1,128})$/)?.[1];
+    const isHostsRoot = path === "/api/remote/hosts";
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
     const method = approveOfferId ? "POST" : offerId ? "GET" : METHODS.get(path);
-    const allowed = id ? ["DELETE", "PATCH"] : method ? [method] : [];
+    const allowed = isHostsRoot
+      ? ["GET", "POST"]
+      : hostActionMatch
+        ? ["POST"]
+        : hostId
+          ? ["DELETE"]
+          : id
+            ? ["DELETE", "PATCH"]
+            : method
+              ? [method]
+              : [];
     if (!allowed.length) return reply({ error: "not found" }, 404);
     if (!allowed.includes(req.method)) {
       return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: allowed.join(", ") } });
@@ -457,6 +477,9 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (req.method !== "GET" && (!writer || actor.canWrite !== true)) return reply({ error: "forbidden" }, 403);
     const org = await getOrg(actor.orgId, db);
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
+    if (isHostsRoot && req.method === "GET") {
+      return await listCloudHosts({ db, actor, orgPolicies: org.policies as unknown as Record<string, unknown>, fetchImpl: deps.fetchImpl });
+    }
     if (req.method === "GET") {
       if (offerId) {
         const email = actorEmail(actor);
@@ -522,6 +545,17 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
       return reply({ devices: rows.map(displayDevice) });
     }
     if (!canWrite(actor, org.policies)) return reply({ error: "forbidden" }, 403);
+    const hostCtx = { db, actor, orgPolicies: org.policies as unknown as Record<string, unknown>, fetchImpl: deps.fetchImpl };
+    if (isHostsRoot && req.method === "POST") {
+      const body = await readBody(req);
+      return await createCloudHost(hostCtx, body);
+    }
+    if (hostActionMatch) {
+      return await setCloudHostPowerState(hostCtx, hostActionMatch[1], hostActionMatch[2] as "wake" | "sleep");
+    }
+    if (hostId && req.method === "DELETE") {
+      return await terminateCloudHost(hostCtx, hostId);
+    }
     if (approveOfferId) {
       const email = actorEmail(actor);
       if (!email) return reply({ error: "forbidden" }, 403);
@@ -605,7 +639,7 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     });
     return reply(result);
   } catch (error) {
-    if (error instanceof RemoteError) return reply({ error: error.message }, error.status);
+    if (error instanceof RemoteError || error instanceof CloudHostError) return reply({ error: error.message }, error.status);
     console.error("[remote-devices] request failed");
     return reply({ error: "Remote devices are temporarily unavailable" }, 503);
   }
