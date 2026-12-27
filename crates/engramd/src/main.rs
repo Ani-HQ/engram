@@ -208,7 +208,11 @@ fn main() {
         "wrap" => wrap::cli(&default_data_dir(), &args).map_err(|err| err.to_string()),
         "ide-bridge" => ide_bridge_install::cli(&args),
         "host-bootstrap" => run_host_bootstrap(&args),
-        "handoff-status" => open_state(None).and_then(|state| session_handoff::handoff_status_cli(&state)),
+        "handoff-status" => {
+            let data_dir = default_data_dir();
+            let socket_path = default_socket_path(&data_dir);
+            session_handoff::handoff_status_cli(&data_dir, &socket_path)
+        }
         "serve" => {
             let mut port: Option<u16> = Some(41937);
             let mut i = 1;

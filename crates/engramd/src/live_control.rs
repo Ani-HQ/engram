@@ -1304,26 +1304,93 @@ impl DeviceTrustStore {
 }
 
 /// Combine the protocol's minimum grants with the actual adapter. In
-/// particular STEER alone cannot inject VINTR into a terminal.
+/// particular STEER alone cannot inject VINTR or raw PTY input into a terminal.
 pub fn authorize_command(caps: DeviceCaps, tier: ControlTier, cmd: &ControlCmd) -> LiveResult<()> {
     use ControlCmd::*;
     use ControlTier::*;
     let supported = match cmd {
         PtyInput { .. } | Resize { .. } | RequestSnapshot { .. } => tier == LivePty,
-        Interrupt { .. } => {
+        Interrupt { .. } | Steer { .. } => {
             tier == NativeRpc || (tier == LivePty && caps.contains(DeviceCaps::PTY_WRITE))
         }
-        Decide { .. }
-        | ClearTaint { .. }
-        | Steer { .. }
-        | SetAutonomy { .. }
-        | Spawn { .. }
-        | Handoff { .. } => tier == NativeRpc,
+        Handoff { .. } => tier == NativeRpc || tier == LivePty,
+        Decide { .. } | ClearTaint { .. } | SetAutonomy { .. } | Spawn { .. } => tier == NativeRpc,
         RevokeDevice { .. } => true,
     };
     if !supported || !caps.contains(cmd.required_caps()) {
         return Err("command not permitted for this device and session tier".into());
     }
+    Ok(())
+}
+
+/// Sanitize a steering prompt before writing it to a live PTY holder's stdin.
+/// Strips control/escape bytes, collapses newlines/tabs to spaces, caps length,
+/// and appends a single `\r` to submit the prompt.
+pub(crate) fn sanitize_pty_steer_input(text: &str) -> LiveResult<Vec<u8>> {
+    const MAX_PTY_STEER_BYTES: usize = 4096;
+    let mut cleaned = String::with_capacity(text.len().min(MAX_PTY_STEER_BYTES));
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if ch == ' ' && prev_space {
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_PTY_STEER_BYTES {
+            break;
+        }
+        prev_space = ch == ' ';
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("empty steering text".into());
+    }
+    let mut bytes = trimmed.as_bytes().to_vec();
+    bytes.push(b'\r');
+    Ok(bytes)
+}
+
+/// Deliver a sanitized resume prompt directly to a live PTY holder socket.
+/// Waits briefly for the detached holder to bind its socket, verifies peer UID,
+/// and writes a single `ControlMessage::Input` frame ending in `\r`.
+pub(crate) fn send_pty_prompt(data_dir: &Path, session_id: &str, text: &str) -> LiveResult<()> {
+    validate_pty_session_id(session_id)?;
+    let bytes = sanitize_pty_steer_input(text)?;
+    pty::ensure_secure_dir(&pty::pty_socket_dir(data_dir))?;
+    let sock_path = pty::socket_path(data_dir, session_id)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut socket = loop {
+        match UnixStream::connect(&sock_path) {
+            Ok(s) => break s,
+            Err(e) if Instant::now() < deadline => {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) {
+                    return Err(e.into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    pty::verify_peer_uid(&socket, pty::current_euid())?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    pty::write_frame(&mut socket, &pty::ControlMessage::Attach)?;
+    // Give the interactive agent a short moment to initialize stdin before injecting.
+    std::thread::sleep(Duration::from_millis(250));
+    pty::write_frame(&mut socket, &pty::ControlMessage::Input { bytes })?;
+    let _ = socket.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
 
@@ -2261,6 +2328,17 @@ impl LiveSessionEngine {
                 effect = Some(Effect::Snapshot);
                 ack
             }
+            Steer { text, command_id } if self.tier() == ControlTier::LivePty => {
+                let data = sanitize_pty_steer_input(text)?;
+                effect = Some(Effect::PtyWrite(
+                    device.device_id,
+                    PtyInput {
+                        command_id: *command_id,
+                        data,
+                    },
+                ));
+                ack
+            }
             Steer { .. } | Interrupt { .. } if self.tier() == ControlTier::NativeRpc => {
                 effect = Some(Effect::NativeInput(self.native_line(&cmd)?));
                 ack
@@ -2433,7 +2511,7 @@ impl LiveSessionEngine {
 }
 
 pub(crate) use hub_mux::HubMux;
-pub(crate) use hub_mux::launch_remote_holder;
+pub(crate) use hub_mux::{check_spawn_capacity_gated, spawn_remote_holder_gated};
 
 mod hub_mux {
     use super::*;
@@ -3110,6 +3188,36 @@ mod hub_mux {
     /// Process-wide gate serializing remote session count checks with holder launch
     /// so concurrent `Spawn` commands cannot exceed `MAX_TOTAL_SESSIONS` / `MAX_REMOTE_SESSIONS`.
     static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
+    /// Preflight capacity check under the shared `SPAWN_GATE`.
+    pub(crate) fn check_spawn_capacity_gated(data_dir: &Path) -> Result<(), SpawnError> {
+        let _gate = SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let live = discover_live_pty_sessions(data_dir);
+        if live.len() >= host_catalog::MAX_TOTAL_SESSIONS
+            || live.iter().filter(|m| m.spawned_by.is_some()).count()
+                >= host_catalog::MAX_REMOTE_SESSIONS
+        {
+            return Err(SpawnError::LimitReached);
+        }
+        Ok(())
+    }
+
+    /// Atomically check capacity and launch a detached remote PTY holder under `SPAWN_GATE`.
+    pub(crate) fn spawn_remote_holder_gated(
+        data_dir: &Path,
+        plan: &SpawnPlan,
+        device_id: &DeviceId,
+    ) -> Result<String, SpawnError> {
+        let _gate = SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let live = discover_live_pty_sessions(data_dir);
+        if live.len() >= host_catalog::MAX_TOTAL_SESSIONS
+            || live.iter().filter(|m| m.spawned_by.is_some()).count()
+                >= host_catalog::MAX_REMOTE_SESSIONS
+        {
+            return Err(SpawnError::LimitReached);
+        }
+        launch_remote_holder(data_dir, plan, device_id).map_err(|_| SpawnError::SpawnFailed)
+    }
 
     /// Production launcher: a detached `__pty-holder` running the vetted
     /// absolute binary in the canonical cwd. No shell, no inherited loader or
@@ -4394,7 +4502,14 @@ mod hub_mux {
                 ControlCmd::Steer { text, command_id } => {
                     drop(lock);
                     let cmd_hex = hex::encode(command_id);
-                    let status_msg = if let Source::Mac {
+                    let status_msg = if session.engine.tier() == ControlTier::LivePty {
+                        let data = sanitize_pty_steer_input(&text)?;
+                        session.engine.write_pty(
+                            device.device_id,
+                            &ControlCmd::PtyInput { command_id, data },
+                        )?;
+                        "Sent to live terminal session"
+                    } else if let Source::Mac {
                         runtime,
                         sid: Some(sid),
                         ..
@@ -4503,7 +4618,30 @@ mod hub_mux {
                             });
                             (runtime.clone(), sid.clone(), cwd)
                         }
-                        _ => ("claude-code".to_string(), Some(env.session_id.clone()), None),
+                        Source::Pty(_) => {
+                            let meta = discover_live_pty_sessions(&self.hub.data_dir)
+                                .into_iter()
+                                .find(|m| m.session_id == env.session_id);
+                            match meta {
+                                Some(m) => {
+                                    let bin = Path::new(&m.command)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&m.command)
+                                        .to_ascii_lowercase();
+                                    let h = match bin.as_str() {
+                                        "claude" | "claude-code" => "claude-code".to_string(),
+                                        "codex" => "codex".to_string(),
+                                        "gemini" | "gemini-cli" => "gemini-cli".to_string(),
+                                        other => other.to_string(),
+                                    };
+                                    (h, Some(m.session_id), Some(PathBuf::from(m.cwd)))
+                                }
+                                None => {
+                                    return Err("live PTY session metadata unavailable".into());
+                                }
+                            }
+                        }
                     };
                     let hub_bg = Arc::clone(&self.hub);
                     let notice_sid = source_session_id
@@ -6046,6 +6184,16 @@ mod tests {
             assert!(authorize_command(DeviceCaps::all() - cap, NativeRpc, &cmd).is_err());
             assert!(authorize_command(cap, NativeRpc, &cmd).is_ok());
         }
+        assert!(authorize_command(DeviceCaps::all() - DeviceCaps::SPAWN, LivePty, &ControlCmd::Handoff { command_id, target: "host".into() }).is_err());
+        assert!(authorize_command(DeviceCaps::SPAWN, LivePty, &ControlCmd::Handoff { command_id, target: "host".into() }).is_ok());
+        assert!(authorize_command(DeviceCaps::STEER, LivePty, &ControlCmd::Steer { command_id, text: "hello".into() }).is_err());
+        assert!(authorize_command(DeviceCaps::PTY_WRITE, LivePty, &ControlCmd::Steer { command_id, text: "hello".into() }).is_err());
+        assert!(authorize_command(DeviceCaps::STEER | DeviceCaps::PTY_WRITE, LivePty, &ControlCmd::Steer { command_id, text: "hello".into() }).is_ok());
+        assert_eq!(
+            sanitize_pty_steer_input("  fix\nthe\x1b[31m\tbug\r\n  ").unwrap(),
+            b"fix the[31m bug\r".to_vec()
+        );
+        assert!(sanitize_pty_steer_input("   \r\n\x00  ").is_err());
     }
 
     #[test]
@@ -7541,6 +7689,9 @@ mod tests {
     fn steer_failure_notice_emits_to_rich_mobile_only_and_never_epaper() {
         use crate::hub::{ActiveSessionInfo, HubState};
         use crate::live_relay::RelaySource;
+        let _guard = crate::remote_control::TEST_STEER_FAILURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = TestDir::new();
         let mut store = dir.store();
         let mut phone = Controller::phone(&mut store);

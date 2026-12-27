@@ -50,6 +50,10 @@ struct PendingSteerFailure {
 static STEER_FAILURES: LazyLock<Mutex<VecDeque<PendingSteerFailure>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
+#[cfg(test)]
+pub(crate) static TEST_STEER_FAILURE_LOCK: LazyLock<Mutex<()>> =
+    LazyLock::new(|| Mutex::new(()));
+
 fn push_steer_failure(
     session_id: String,
     repo_key: Option<String>,
@@ -5198,6 +5202,9 @@ mod tests {
 
     #[test]
     fn steer_failure_notice_queue_is_bounded_and_matches_session() {
+        let _guard = TEST_STEER_FAILURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sid_a = random_hex_id("sf_a");
         let sid_b = random_hex_id("sf_b");
         let cmd_a = random_hex_id("cmd_a");
