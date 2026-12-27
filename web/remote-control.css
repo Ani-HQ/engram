@@ -185,6 +185,14 @@
   box-shadow: var(--ds-shadow-inset-field);
 }
 
+.ds-rc .ds-rc-gate-prose {
+  padding: var(--ds-space-3);
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface-inset);
+  box-shadow: var(--ds-shadow-hairline);
+}
+
 .ds-rc :is(.ds-rc-pty-input, .ds-rc-gate-reply) > input {
   border: 0;
   border-radius: var(--ds-radius-control);

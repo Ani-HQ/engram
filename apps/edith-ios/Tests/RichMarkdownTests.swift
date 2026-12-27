@@ -104,4 +104,34 @@ final class RichMarkdownTests: XCTestCase {
         let unclosed = MarkdownBlockParser.parse("```bash\necho hi")
         XCTAssertEqual(unclosed, [.codeBlock(language: "bash", code: "echo hi")])
     }
+
+    func testBalancesTruncatedInlineTokensAndFormatsPreviewHeadline() {
+        let truncated = #"**Next:** follow-up questions (so "make that 3" works after "buy 2..."#
+        let balanced = MarkdownBlockParser.balanceInlineTokens(truncated)
+        XCTAssertEqual(balanced, #"**Next:** follow-up questions (so "make that 3" works after "buy 2..."#)
+
+        let oddBold = #"**Next: follow-up questions after "buy 2..."#
+        XCTAssertEqual(MarkdownBlockParser.balanceInlineTokens(oddBold), #"**Next: follow-up questions after "buy 2**..."#)
+
+        let oddTick = "Check `foo.swift and retry"
+        XCTAssertEqual(MarkdownBlockParser.balanceInlineTokens(oddTick), "Check foo.swift and retry")
+
+        let preview = MarkdownBlockParser.previewAttributed(
+            "### **Next:** follow-up with `buy 2` and [docs](https://engram.ani.computer)\n- second line",
+            font: Theme.rowTitle,
+            color: Theme.ink
+        )
+        let previewString = String(preview.characters)
+        XCTAssertFalse(previewString.contains("**"))
+        XCTAssertFalse(previewString.contains("###"))
+        XCTAssertFalse(previewString.contains("`"))
+        XCTAssertTrue(previewString.contains("Next:"))
+        XCTAssertTrue(previewString.contains("buy 2"))
+        XCTAssertTrue(previewString.contains("docs"))
+        XCTAssertTrue(previewString.contains("second line"))
+        XCTAssertTrue(preview.runs.allSatisfy { $0.link == nil })
+
+        let plain = MarkdownBlockParser.plainSummary("> [!WARNING] **Deploy** `cd10ab0` [link](https://example.com)")
+        XCTAssertEqual(plain, "Deploy cd10ab0 link")
+    }
 }

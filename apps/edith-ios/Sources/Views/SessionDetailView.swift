@@ -212,7 +212,7 @@ struct SessionDetailView: View {
                             Text(reviewCount == 1 ? "Request to review" : "\(reviewCount) requests to review")
                                 .font(Theme.rowTitle)
                                 .foregroundStyle(Theme.ink)
-                            Text(firstHeadline)
+                            Text(MarkdownBlockParser.previewAttributed(firstHeadline, font: Theme.meta, color: Theme.muted))
                                 .font(Theme.meta)
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
@@ -580,7 +580,7 @@ struct SessionDetailView: View {
             if isCodeLike(entry.text) {
                 CodeBlock(text: entry.text, copyable: true, maxHeight: 280, inset: true)
             } else {
-                RichInlineText(entry.text)
+                RichMarkdownView(entry.text, compact: false)
             }
         case .terminal:
             // Raw PTY output is never interpreted as Markdown.

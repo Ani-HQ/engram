@@ -2421,4 +2421,29 @@ describe('Cloud Host metadata in HostCatalog', () => {
     const mergedLate = mergeTranscriptEntries(existing, lateIncoming);
     expect(mergedLate.map(e => e.id)).toEqual([`steer-${cmdId}`, `steer-status-${cmdId}`, 'cc-1-20-0']);
   });
+
+  test('renders prose and Question gates with rich Markdown while preserving command pre blocks', () => {
+    const proseGate = renderDecisionGateCard({
+      gate_id: 'g-prose',
+      kind: 'Question',
+      summary: 'Stop · **Next:** confirm `cd10ab0` deploy?\n- **Tests:** passed',
+      state: 'pending',
+    }) as unknown as MockElement;
+    const proseEl = walk(proseGate).find(n => (n.attrs.class || '').includes('ds-rc-gate-prose'));
+    expect(proseEl).toBeDefined();
+    expect(walk(proseGate).some(n => (n.attrs.class || '').includes('ds-rc-gate-cmd'))).toBe(false);
+    expect(proseEl!.textContent).toContain('Next:');
+    expect(proseEl!.textContent).not.toContain('**');
+    expect(proseEl!.textContent).not.toContain('Stop · ');
+
+    const cmdGate = renderDecisionGateCard({
+      gate_id: 'g-cmd',
+      kind: 'Permission',
+      summary: 'Bash · cargo test --workspace',
+      state: 'pending',
+    }) as unknown as MockElement;
+    const cmdEl = walk(cmdGate).find(n => (n.attrs.class || '').includes('ds-rc-gate-cmd'));
+    expect(cmdEl).toBeDefined();
+    expect(cmdEl!.textContent).toBe('Bash · cargo test --workspace');
+  });
 });

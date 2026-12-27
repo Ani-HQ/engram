@@ -1036,28 +1036,8 @@ struct RichInlineText: View {
         self.text = text
     }
 
-    private var rendered: Text {
-        if let attributed = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            var clean = attributed
-            for run in attributed.runs where run.inlinePresentationIntent?.contains(.emphasized) == true {
-                clean[run.range].inlinePresentationIntent = run.inlinePresentationIntent?.subtracting(.emphasized)
-            }
-            return Text(clean)
-        }
-        return Text(text)
-    }
-
     var body: some View {
-        rendered
-            .font(Theme.body)
-            .lineSpacing(3)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+        RichFormattedInline(text)
     }
 }
 

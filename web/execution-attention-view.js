@@ -279,9 +279,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       h('div', { class: 'ds-focus-content' },
         h('div', { class: 'ds-focus-meta' }, statusPill(attentionKinds[item.kind] || 'Needs attention', { tone: item.kind === 'permission' ? 'warning' : item.kind === 'question' ? 'accent' : 'neutral', live: false, dot: true }), item.project && h('span', {}, item.project)),
         h('h3', { class: 'ds-focus-title' }, item.title || 'Request details unavailable'),
-        item.summary && (item.kind === 'question'
-          ? markdownBlock(item.summary, 'ds-focus-description work-board-markdown work-board-markdown--compact')
-          : h('p', { class: 'ds-focus-description' }, item.summary)),
+        item.summary && (markdownBlock(item.summary, 'ds-focus-description work-board-markdown work-board-markdown--compact')
+          || h('p', { class: 'ds-focus-description' }, item.summary)),
         h('div', { class: 'ds-focus-meta' }, workIdentity(item, { presence: '', liveLabel: '' }), h('span', {}, provenanceLabel)),
         h('div', { class: 'ds-focus-meta' }, item.status !== 'pending' && h('span', {}, attentionStatus(item)), h('time', { datetime: item.createdAt, title: workTime(item.createdAt), 'data-work-relative': item.createdAt, 'data-work-prefix': item.status === 'pending' ? 'Waiting' : 'Received' }, item.status === 'pending' ? `Waiting ${workAgo(item.createdAt, clock()).replace(/ ago$/, '')}` : `Received ${workAgo(item.createdAt, clock())}`), item.source === 'native' && item.lastConfirmedAt && h('time', { datetime: item.lastConfirmedAt, title: workTime(item.lastConfirmedAt), 'data-work-relative': item.lastConfirmedAt, 'data-work-prefix': 'Confirmed' }, `Confirmed ${workAgo(item.lastConfirmedAt, clock())}`), item.kind === 'permission' && h('span', { title: item.expiresAt ? workTime(item.expiresAt) : undefined, 'data-work-deadline': item.expiresAt || '' }, workDeadline(item.expiresAt, clock()))),
         h('div', { class: 'work-board-actions' }, button(item.kind === 'permission' ? 'Review request' : 'View details', open, { class: 'small', 'data-work-focus': `request-${item.id}` }), item.taskId && jobLink(item.taskId))));
@@ -518,7 +517,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         : 'Unverified context · Read-only';
     const sessionSourceNote = item.source === 'native' ? 'Native request' : item.source === 'reported' ? 'Agent-reported' : 'Unverified';
     const content = [
-      h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, status), h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && h('p', {}, item.summary), workIdentity(item, { presence: '', liveLabel: '' })),
+      h('div', { class: 'ds-heading-group work-board-detail-head' }, h('div', { class: 'ds-heading-label' }, close, status), h('h2', { tabindex: '-1', 'data-work-heading': '', 'data-work-focus': `request-heading-${item.id}:${item.operationDigest}` }, item.title || 'Request'), !isQuestionItem && item.summary && (markdownBlock(item.summary, 'work-board-markdown work-board-markdown--compact') || h('p', {}, item.summary)), workIdentity(item, { presence: '', liveLabel: '' })),
       detailError ? workNotice(detailError, { tone: 'danger' }) : null,
       item.scopeRedacted ? workNotice('Review this request in the native agent.', { tone: 'warning' }) : null,
       primaryScopeSection,
@@ -526,7 +525,8 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       item.steeringNote ? workSection('Steering instruction', h('p', {}, item.steeringNote), h('p', { class: 'field-hint' }, steeringMetaNote)) : (captureState === 'failed' ? workNotice('Decision saved, but memory save failed.', { tone: 'warning' }) : null),
       (isQuestionItem ? cleanedQuestionReason : item.reason) ? workSection(
         isQuestionItem ? 'Recent context' : 'Why it stopped',
-        isQuestionItem ? markdownBlock(cleanedQuestionReason, 'work-board-markdown work-board-reason-body') : h('p', {}, item.reason),
+        markdownBlock(isQuestionItem ? cleanedQuestionReason : item.reason, 'work-board-markdown work-board-reason-body')
+          || h('p', {}, isQuestionItem ? cleanedQuestionReason : item.reason),
         h('p', { class: 'field-hint' }, contextProvenance),
       ) : null,
       item.taskId ? workSection('Linked job', linkedJob?.job ? h('div', { class: 'ds-heading-group' }, h('h4', {}, linkedJob.job.title), h('p', {}, linkedJob.job.objective || 'No objective supplied.'), linkedJob.job.currentStep && h('p', {}, `Current step: ${linkedJob.job.currentStep}`), linkedJob.job.next && h('p', {}, `Next: ${linkedJob.job.next}`)) : h('p', { class: 'field-hint' }, 'View saved context and contributors.'), jobLink(item.taskId)) : null,

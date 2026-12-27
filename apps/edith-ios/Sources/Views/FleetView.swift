@@ -432,7 +432,9 @@ struct FleetView: View {
                 InsetDivider(color: Theme.lineSoft)
                 NavigationLink(value: Destination.inbox(.actionable)) {
                     HStack(spacing: DS.s2) {
-                        Text("View all \(model.actionableCount)\(model.moreRequests ? "+" : "") requests")
+                        Text(model.actionableCount > 3
+                            ? "View all \(model.actionableCount)\(model.moreRequests ? "+" : "") requests"
+                            : "View all requests")
                             .font(Theme.secondary.weight(.semibold))
                             .foregroundStyle(Theme.accent)
                         Spacer(minLength: DS.s2)
@@ -552,28 +554,53 @@ struct FleetView: View {
     private func sessionListRow(_ session: LiveSession) -> some View {
         let tone = session.statusTone
         let isObserved = session.tier == "ObservedHook"
+        let trimmedRepo = session.repo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repoLabel = (trimmedRepo?.isEmpty == false) ? trimmedRepo : nil
         NavigationLink(value: Destination.session(session.id, session.epoch)) {
-            HStack(spacing: DS.s3) {
+            HStack(alignment: .center, spacing: DS.s3) {
                 BrandMark(
                     name: session.displayTitle,
                     size: DS.markLG,
                     fallbackGlyph: isObserved ? "eye" : "terminal"
                 )
                 VStack(alignment: .leading, spacing: DS.s1) {
-                    Text(session.displayTitle)
-                        .font(Theme.rowTitle)
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
+                    HStack(alignment: .center, spacing: DS.s2) {
+                        Text(session.displayTitle)
+                            .font(Theme.rowTitle)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        Spacer(minLength: DS.s1)
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            StatusPill(
+                                label: session.statusText,
+                                tone: tone,
+                                pulsing: tone == .accent,
+                                compact: true
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                     HStack(spacing: DS.s1) {
                         Glyph(isObserved ? "eye" : "terminal", size: 11)
                             .foregroundStyle(Theme.muted)
-                        Text(sessionRowSubtitle(session))
+                        if let repoLabel {
+                            Text(repoLabel)
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("·")
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize()
+                        }
+                        Text(session.tierName)
                             .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if dynamicTypeSize.isAccessibilitySize {
                         StatusPill(
@@ -584,20 +611,9 @@ struct FleetView: View {
                         )
                     }
                 }
-                Spacer(minLength: DS.s1)
-                HStack(spacing: DS.s2) {
-                    if !dynamicTypeSize.isAccessibilitySize {
-                        StatusPill(
-                            label: session.statusText,
-                            tone: tone,
-                            pulsing: tone == .accent,
-                            compact: true
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Glyph("chevron-right", size: DS.iconSM)
-                        .foregroundStyle(Theme.muted)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Glyph("chevron-right", size: DS.iconSM)
+                    .foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)

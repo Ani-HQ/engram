@@ -41,11 +41,19 @@ struct AttentionRow: View {
                     }
                 }
 
-                Text(headline)
-                    .font(isCommand ? Theme.mono.weight(.medium) : Theme.rowTitle)
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                if isCommand {
+                    Text(headline)
+                        .font(Theme.mono.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                } else {
+                    Text(MarkdownBlockParser.previewAttributed(headline, font: Theme.rowTitle, color: Theme.ink))
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
 
                 HStack(alignment: .center, spacing: DS.s2) {
                     if kindLabel == nil {
@@ -450,10 +458,17 @@ struct NativeReview: View {
                 HStack(alignment: .top, spacing: DS.s3) {
                     BrandMark(name: request.product, size: DS.markMD, fallbackGlyph: "inbox")
                     VStack(alignment: .leading, spacing: DS.s1) {
-                        Text(request.title)
-                            .font(Theme.sectionTitle)
-                            .foregroundStyle(Theme.ink)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if request.isCommandHeadline {
+                            Text(request.title)
+                                .font(Theme.sectionTitle)
+                                .foregroundStyle(Theme.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(MarkdownBlockParser.previewAttributed(request.title, font: Theme.sectionTitle, color: Theme.ink))
+                                .font(Theme.sectionTitle)
+                                .foregroundStyle(Theme.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         MetadataFlow(
                             segments: request.detailMetadataSegments(),
                             font: Theme.meta,
@@ -470,14 +485,11 @@ struct NativeReview: View {
                 }
 
                 if request.summary != request.title {
-                    RichInlineText(request.summary)
+                    RichMarkdownView(request.summary, compact: false)
                 }
 
                 if let reason = request.reason, !reason.isEmpty {
-                    Text(reason)
-                        .font(Theme.secondary)
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    RichMarkdownView(reason, compact: true, allowDiff: false, structuredKv: false)
                 }
 
                 if let cmd = request.commandPreview {
@@ -863,7 +875,7 @@ struct GateReview: View {
                             wrap: true
                         )
                     } else {
-                        RichInlineText(gate.parsedSummary.body)
+                        RichMarkdownView(gate.parsedSummary.body, compact: false)
                     }
 
                     if expired {

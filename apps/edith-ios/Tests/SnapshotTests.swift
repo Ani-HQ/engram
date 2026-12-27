@@ -1342,4 +1342,81 @@ final class SnapshotTests: XCTestCase {
 
         try await renderPair(view, baseName: "rich-markdown-permutations", size: CGSize(width: 393, height: 920))
     }
+
+    func testRenderMarkdownHeadlineAndLongRepoFleet() async throws {
+        let gateway = try await makeSignedInGateway()
+        let host = CapabilityTests.binding(caps: 31)
+        let model = AppModel()
+
+        var commerce = try makeNativeRpcSession(id: "cc-commerce", withGate: false)
+        commerce.label = "Claude Code"
+        commerce.repo = "commerce"
+        commerce.status = "WaitingQuestion"
+        commerce.gates = [try makeGate(
+            kind: "Question",
+            summary: #"**Next:** follow-up questions (so "make that 3" works after "buy 2`...`)"#
+        )]
+
+        var longRepo = try makeNativeRpcSession(id: "cc-pipeline", withGate: false)
+        longRepo.label = "Claude Code"
+        longRepo.repo = "v2-home-signal-pipeline"
+        longRepo.status = "Running"
+
+        var idle = try makeNativeRpcSession(id: "cc-idle", withGate: false)
+        idle.label = "Claude Code"
+        idle.repo = "inference"
+        idle.status = "Idle"
+
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [host],
+            activeHost: host,
+            requests: [],
+            hasLoadedRequests: true
+        )
+        model.relay.installForTesting(
+            binding: host,
+            state: .connected,
+            sessions: [commerce, longRepo, idle]
+        )
+
+        let fleet = FleetView()
+            .environmentObject(model)
+            .environmentObject(model.relay)
+            .environmentObject(model.notifications)
+        try await renderPair(fleet, baseName: "fleet-markdown-long-repo")
+
+        let mdGate = try makeGate(
+            kind: "Question",
+            summary: """
+            Stop · ### Plan
+            - **Status:** ready (`cd10ab0`)
+            - **Action:** deploy after review
+
+            ```bash
+            cargo test --workspace
+            ```
+            """
+        )
+        var gateSession = try makeNativeRpcSession(id: "cc-gate", withGate: false)
+        gateSession.label = "Claude Code"
+        gateSession.gates = [mdGate]
+        let gateModel = AppModel()
+        gateModel.installForTesting(gateway: gateway, hosts: [host], activeHost: host, hasLoadedRequests: true)
+        gateModel.relay.installForTesting(binding: host, state: .connected, sessions: [gateSession])
+
+        let gateView = NavigationStack {
+            ScrollView {
+                GateReview(session: gateSession, gate: mdGate, initialSendState: .idle)
+                    .padding(.horizontal, DS.s5)
+                    .padding(.vertical, DS.s4)
+            }
+            .background(Theme.paper)
+            .navigationTitle("Claude Code")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .environmentObject(gateModel)
+        .environmentObject(gateModel.relay)
+        try await renderPair(gateView, baseName: "gate-markdown-prose", size: CGSize(width: 393, height: 760))
+    }
 }

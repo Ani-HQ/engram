@@ -203,6 +203,39 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
   return strip;
 }
 
+function renderGateSummary(gate) {
+  const raw = String(gate?.summary || '').trim();
+  if (!raw) {
+    return h('pre', { class: 'ds-rc-gate-cmd' }, 'No command summary supplied.');
+  }
+  const sepIdx = raw.indexOf(' · ');
+  let prefix = '';
+  let body = raw;
+  if (sepIdx > 0 && sepIdx <= 32) {
+    const candidatePrefix = raw.slice(0, sepIdx).trim();
+    const candidateBody = raw.slice(sepIdx + 3).trim();
+    if (candidatePrefix && candidateBody && !candidatePrefix.includes('\n')) {
+      prefix = candidatePrefix;
+      body = candidateBody;
+    }
+  }
+  const lowerPrefix = prefix.toLowerCase();
+  const isCodePrefix = ['bash', 'shell', 'terminal', 'exec', 'command', 'run_command'].includes(lowerPrefix);
+  const isShellLine = body.trimStart().startsWith('$ ');
+  const isStopNote = lowerPrefix === 'stop';
+  const hasProseMarkdown = /(^|\n)\s{0,3}(#{1,4}\s+|[-*+]\s+|>\s+)|\*\*[^*]+\*\*|`[^`]+`/.test(body);
+  const shouldRenderMarkdown = !isCodePrefix && !isShellLine && (gate?.kind === 'Question' || isStopNote || hasProseMarkdown);
+  if (shouldRenderMarkdown) {
+    return renderRichText(isStopNote ? body : raw, {
+      compact: true,
+      allowDiff: true,
+      structuredKv: true,
+      className: 'ds-rc-gate-prose',
+    });
+  }
+  return h('pre', { class: 'ds-rc-gate-cmd' }, raw);
+}
+
 export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled = false, sessionId = '' } = {}) {
   const digestPrefix = formatDigestPrefix(gate.operation_digest, 12);
   const state = gate.state || 'pending';
@@ -249,7 +282,7 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
             : null,
         })
       : null,
-    h('pre', { class: 'ds-rc-gate-cmd' }, gate.summary || 'No command summary supplied.'),
+    renderGateSummary(gate),
     h(
       'div',
       { class: 'ds-rc-gate-meta' },

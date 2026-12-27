@@ -523,6 +523,162 @@ enum MarkdownBlockParser {
         guard !key.isEmpty && !value.isEmpty else { return nil }
         return MarkdownKeyValueRow(key: key, value: value, statusTone: detectLeadingStatusTone(value))
     }
+
+    // MARK: - Inline Balancing, Preview & Plain Summary Helpers
+
+    private static func countOccurrences(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var searchStart = haystack.startIndex
+        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            count += 1
+            searchStart = found.upperBound
+        }
+        return count
+    }
+
+    /// Balances truncated inline Markdown tokens (`**` and `` ` ``) so ellipsized
+    /// headlines and previews never leak raw syntax markers.
+    static func balanceInlineTokens(_ raw: String) -> String {
+        var out = raw
+        if out.filter({ $0 == "`" }).count % 2 == 1, let lastTick = out.lastIndex(of: "`") {
+            out.remove(at: lastTick)
+        }
+        if countOccurrences(of: "**", in: out) % 2 == 1 {
+            if out.hasSuffix("...") {
+                out = String(out.dropLast(3)) + "**..."
+            } else if out.hasSuffix("…") {
+                out = String(out.dropLast(1)) + "**…"
+            } else if let lastBold = out.range(of: "**", options: .backwards) {
+                out.removeSubrange(lastBold)
+            }
+        }
+        return out
+    }
+
+    private static func stripBlockPrefix(_ line: String) -> String {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if let headingRange = s.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+            s = String(s[headingRange.upperBound...])
+        } else if let quoteRange = s.range(of: #"^>\s?(?:\[![A-Z]+\]\s*)?"#, options: .regularExpression) {
+            s = String(s[quoteRange.upperBound...])
+        } else if let checkRange = s.range(of: #"^[-*+]\s+\[[xX ]\]\s+"#, options: .regularExpression) {
+            s = String(s[checkRange.upperBound...])
+        } else if let bulletRange = s.range(of: #"^[-*+•]\s+"#, options: .regularExpression) {
+            s = String(s[bulletRange.upperBound...])
+        } else if let ordRange = s.range(of: #"^\d+[.)]\s+"#, options: .regularExpression) {
+            s = String(s[ordRange.upperBound...])
+        }
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func flattenToPreviewText(_ raw: String) -> String {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        var parts: [String] = []
+        for rawLine in lines {
+            let trimmed = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { continue }
+            if isHorizontalRule(trimmed) { continue }
+            let cleaned = stripBlockPrefix(trimmed)
+            if !cleaned.isEmpty {
+                parts.append(cleaned)
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Plain-text summary with Markdown markers stripped for accessibility or non-attributed fallbacks.
+    static func plainSummary(_ raw: String) -> String {
+        var text = flattenToPreviewText(raw)
+        // [label](url) -> label
+        if let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = linkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1")
+        }
+        text = text.replacingOccurrences(of: "**", with: "")
+        text = text.replacingOccurrences(of: "__", with: "")
+        text = text.replacingOccurrences(of: "`", with: "")
+        text = text.replacingOccurrences(of: "*", with: "")
+        return text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isCommitSHA(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        guard (7...40).contains(t.count) else { return false }
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        guard t.unicodeScalars.allSatisfy({ hex.contains($0) }) else { return false }
+        return t.contains(where: { $0.isLetter }) && t.contains(where: { $0.isNumber })
+    }
+
+    /// Renders inline Markdown with balanced truncated tokens, Rule #5 emphasis
+    /// (zero italics), bold weight preservation, SHA-aware inline code chips,
+    /// and strict safe-URL filtering.
+    static func inlineAttributed(
+        _ raw: String,
+        font: Font,
+        color: Color,
+        allowLinks: Bool = true
+    ) -> AttributedString {
+        let balanced = balanceInlineTokens(raw)
+        let options = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        guard let parsed = try? AttributedString(markdown: balanced, options: options) else {
+            return AttributedString(plainSummary(balanced))
+        }
+        var out = parsed
+        out.foregroundColor = color
+        for run in parsed.runs {
+            if let intent = run.inlinePresentationIntent {
+                var updatedIntent = intent
+                if intent.contains(.emphasized) {
+                    // Rule #5: replace italic emphasis with medium weight.
+                    updatedIntent.remove(.emphasized)
+                    out[run.range].font = font.weight(intent.contains(.stronglyEmphasized) ? .bold : .medium)
+                } else if intent.contains(.stronglyEmphasized) {
+                    // Ensure **bold** stands out even inside semibold row titles.
+                    out[run.range].font = font.weight(.bold)
+                }
+                if updatedIntent != intent {
+                    out[run.range].inlinePresentationIntent = updatedIntent.isEmpty ? nil : updatedIntent
+                }
+                if intent.contains(.code) {
+                    let snippet = String(parsed[run.range].characters)
+                    out[run.range].font = Theme.monoSmall
+                    if isCommitSHA(snippet) {
+                        out[run.range].foregroundColor = Theme.accent
+                        out[run.range].backgroundColor = Theme.accentTint
+                    } else {
+                        out[run.range].foregroundColor = Theme.ink
+                        out[run.range].backgroundColor = Theme.surfaceInset
+                    }
+                }
+            }
+            if let url = run.link {
+                if allowLinks && isSafeHTTPURL(url) {
+                    out[run.range].foregroundColor = Theme.accent
+                    out[run.range].underlineStyle = .single
+                } else {
+                    out[run.range].link = nil
+                }
+            }
+        }
+        return out
+    }
+
+    /// Formats multi-line or heading/list Markdown as a clean single-paragraph
+    /// inline `AttributedString` for tappable row headlines and compact previews.
+    static func previewAttributed(_ raw: String, font: Font, color: Color) -> AttributedString {
+        let flattened = flattenToPreviewText(raw)
+        return inlineAttributed(flattened, font: font, color: color, allowLinks: false)
+    }
 }
 
 // MARK: - Inline Text Styling (Rule #5: Zero italics, styled inline code chips, safe links)
@@ -539,52 +695,7 @@ struct RichFormattedInline: View {
     }
 
     private var attributed: AttributedString {
-        guard let parsed = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) else {
-            return AttributedString(text)
-        }
-        var out = parsed
-        for run in parsed.runs {
-            if let intent = run.inlinePresentationIntent {
-                if intent.contains(.emphasized) {
-                    // Rule #5: replace italic emphasis with medium weight.
-                    out[run.range].inlinePresentationIntent = intent.subtracting(.emphasized)
-                    out[run.range].font = font.weight(.medium)
-                }
-                if intent.contains(.code) {
-                    let snippet = String(parsed[run.range].characters)
-                    out[run.range].font = Theme.monoSmall
-                    if isCommitSHA(snippet) {
-                        out[run.range].foregroundColor = Theme.accent
-                        out[run.range].backgroundColor = Theme.accentTint
-                    } else {
-                        out[run.range].foregroundColor = Theme.ink
-                        out[run.range].backgroundColor = Theme.surfaceInset
-                    }
-                }
-            }
-            if let url = run.link {
-                if MarkdownBlockParser.isSafeHTTPURL(url) {
-                    out[run.range].foregroundColor = Theme.accent
-                    out[run.range].underlineStyle = .single
-                } else {
-                    out[run.range].link = nil
-                }
-            }
-        }
-        return out
-    }
-
-    private func isCommitSHA(_ s: String) -> Bool {
-        let t = s.trimmingCharacters(in: .whitespaces)
-        guard (7...40).contains(t.count) else { return false }
-        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        guard t.unicodeScalars.allSatisfy({ hex.contains($0) }) else { return false }
-        return t.contains(where: { $0.isLetter }) && t.contains(where: { $0.isNumber })
+        MarkdownBlockParser.inlineAttributed(text, font: font, color: color, allowLinks: true)
     }
 
     var body: some View {
