@@ -866,10 +866,6 @@ struct StatusPill: View {
             Capsule().fill(Theme.surface)
             Capsule().fill(tone.background)
         }
-        .overlay {
-            Capsule()
-                .strokeBorder(tone.border, lineWidth: DS.hairline)
-        }
         .accessibilityElement(children: .combine)
     }
 
@@ -1072,25 +1068,28 @@ struct CopyChip: View {
     var glyph: String? = nil
     var alignment: Alignment = .trailing
     var accessibilityLabel: String? = nil
+    var quiet: Bool = false
 
     @State private var copied = false
     @State private var copyCount = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(text: String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil) {
+    init(text: String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil, quiet: Bool = false) {
         self.textProvider = { text }
         self.title = title
         self.glyph = glyph
         self.alignment = alignment
         self.accessibilityLabel = accessibilityLabel
+        self.quiet = quiet
     }
 
-    init(textProvider: @escaping () -> String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil) {
+    init(textProvider: @escaping () -> String, title: String = "Copy", glyph: String? = nil, alignment: Alignment = .trailing, accessibilityLabel: String? = nil, quiet: Bool = false) {
         self.textProvider = textProvider
         self.title = title
         self.glyph = glyph
         self.alignment = alignment
         self.accessibilityLabel = accessibilityLabel
+        self.quiet = quiet
     }
 
     var body: some View {
@@ -1109,10 +1108,15 @@ struct CopyChip: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
+            .background(
+                quiet ? (copied ? Theme.successTint : Color.clear) : Theme.surface,
+                in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
+            )
             .overlay {
-                RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
-                    .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                if !quiet {
+                    RoundedRectangle(cornerRadius: DS.rChip, style: .continuous)
+                        .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                }
             }
             .frame(minWidth: DS.minTap, minHeight: DS.minTap, alignment: alignment)
             .contentShape(Rectangle())
@@ -1166,23 +1170,29 @@ struct CodeBlock: View {
             if label != nil || resolvedCopyText != nil {
                 HStack(spacing: DS.s2) {
                     if let label {
-                        Text(label)
-                            .font(Theme.monoSmall)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Glyph("terminal", size: 12)
+                                .foregroundStyle(Theme.muted)
+                            Text(label)
+                                .font(Theme.monoSmall)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: DS.s2)
                     if let payload = resolvedCopyText {
                         CopyChip(
                             text: payload,
                             title: copyTitle,
-                            accessibilityLabel: copyAccessibilityLabel ?? "Copy \(label ?? "code")"
+                            glyph: "copy",
+                            accessibilityLabel: copyAccessibilityLabel ?? "Copy \(label ?? "code")",
+                            quiet: true
                         )
                     }
                 }
                 .padding(.horizontal, DS.s3)
                 .padding(.vertical, resolvedCopyText != nil ? 0 : DS.s2)
-                InsetDivider(color: Theme.line)
+                InsetDivider(color: Theme.lineSoft)
             }
 
             codeScrollArea
@@ -1197,32 +1207,55 @@ struct CodeBlock: View {
 
     @ViewBuilder
     private var codeScrollArea: some View {
-        let codeText = Text(text)
-            .font(Theme.mono)
-            .foregroundStyle(Theme.ink)
-            .lineSpacing(3)
-            .textSelection(.enabled)
-            .padding(DS.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let lines = text.components(separatedBy: "\n")
+        let showGutter = !wrap && lines.count >= 2
+        let codeContent: AnyView = showGutter
+            ? AnyView(
+                HStack(alignment: .top, spacing: DS.s3) {
+                    Text(lines.indices.map { "\($0 + 1)" }.joined(separator: "\n"))
+                        .font(Theme.mono.monospacedDigit())
+                        .foregroundStyle(Theme.muted.opacity(0.65))
+                        .lineSpacing(3)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .accessibilityHidden(true)
+                    Text(text)
+                        .font(Theme.mono)
+                        .foregroundStyle(Theme.ink)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(DS.s3)
+            )
+            : AnyView(
+                Text(text)
+                    .font(Theme.mono)
+                    .foregroundStyle(Theme.ink)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .padding(DS.s3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            )
 
         if let maxHeight {
             ScrollView(.vertical, showsIndicators: true) {
                 if wrap {
-                    codeText
+                    codeContent
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     ScrollView(.horizontal, showsIndicators: true) {
-                        codeText
+                        codeContent
                     }
                 }
             }
             .frame(maxHeight: maxHeight)
         } else if wrap {
-            codeText
+            codeContent
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             ScrollView(.horizontal, showsIndicators: true) {
-                codeText
+                codeContent
             }
         }
     }

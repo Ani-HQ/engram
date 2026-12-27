@@ -769,15 +769,57 @@ struct GateReview: View {
             let pending = !expired && !isSending && !isUnconfirmed && !isFailed && !isSent
             let urgent = pending && gate.expiresAt.timeIntervalSince(time.date) < 60
 
-            SurfaceCard(
-                background: Theme.surface,
-                borderColor: pending ? Theme.warning.opacity(0.35) : Theme.line,
-                borderWidth: pending ? DS.borderWidth : DS.hairline,
-                cornerRadius: DS.rPanel,
-                padding: DS.s4
-            ) {
-                VStack(alignment: .leading, spacing: DS.s3) {
-                    VStack(alignment: .leading, spacing: DS.s2) {
+            let drawerText: String? = {
+                if expired { return "Expired · Nobody answered in time" }
+                if isSent { return "Decision sent" }
+                if pending {
+                    if let repoName = gate.shortRepoName {
+                        return "Pending review · \(repoName)"
+                    }
+                    return "Pending review"
+                }
+                return nil
+            }()
+            let drawerColor: Color = expired ? Theme.muted : isSent ? Theme.success : Theme.warning
+            let drawerBg: Color = expired ? Theme.sunken : isSent ? Theme.successTint : Theme.warningTint
+
+            VStack(spacing: 0) {
+                if let drawerText {
+                    HStack(spacing: DS.s2) {
+                        StatusDot(color: drawerColor, size: 6, pulsing: pending)
+                        Text(drawerText)
+                            .font(Theme.micro.weight(.medium))
+                            .foregroundStyle(drawerColor)
+                            .lineLimit(1)
+                        Spacer(minLength: DS.s1)
+                        if pending {
+                            timerChip(urgent: urgent)
+                        }
+                    }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.top, DS.s2 + 1)
+                    .padding(.bottom, DS.s2 + 8)
+                    .background(
+                        drawerBg,
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: DS.rPanel,
+                            bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0,
+                            topTrailingRadius: DS.rPanel,
+                            style: .continuous
+                        )
+                    )
+                    .padding(.bottom, -10)
+                }
+
+                SurfaceCard(
+                    background: Theme.surface,
+                    borderColor: Theme.line,
+                    borderWidth: DS.hairline,
+                    cornerRadius: DS.rPanel,
+                    padding: DS.s4
+                ) {
+                    VStack(alignment: .leading, spacing: DS.s3) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: DS.s2) {
                                 Text(gate.displayKindTitle)
@@ -788,41 +830,21 @@ struct GateReview: View {
                                     toolBadgeChip(badge)
                                 }
                                 Spacer(minLength: DS.s1)
-                                if pending {
-                                    timerChip(urgent: urgent)
-                                }
                             }
                             VStack(alignment: .leading, spacing: DS.s1) {
-                                HStack(spacing: DS.s2) {
-                                    Text(gate.displayKindTitle)
-                                        .font(Theme.cardTitle)
-                                        .foregroundStyle(Theme.ink)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Spacer(minLength: DS.s1)
-                                    if pending {
-                                        timerChip(urgent: urgent)
-                                    }
-                                }
+                                Text(gate.displayKindTitle)
+                                    .font(Theme.cardTitle)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 if let badge = gate.toolBadge {
                                     toolBadgeChip(badge)
                                 }
                             }
                         }
 
-                        if let repoName = gate.shortRepoName {
-                            HStack(spacing: DS.s1) {
-                                Glyph("terminal", size: DS.iconSM)
-                                    .foregroundStyle(Theme.muted)
-                                Text(repoName)
-                                    .font(Theme.meta)
-                                    .foregroundStyle(Theme.muted)
-                                    .lineLimit(1)
-                            }
+                        if drawerText == nil {
+                            statusTimeline(expired: expired, sendState: sendState, submitted: gate.submitted)
                         }
-                    }
-
-                    // Single authoritative state display for the gate
-                    statusTimeline(expired: expired, sendState: sendState, submitted: gate.submitted)
 
                     if !gate.taint.isEmpty {
                         Notice(
@@ -962,6 +984,7 @@ struct GateReview: View {
                     .tint(Theme.muted)
                 }
             }
+            }
         }
     }
 
@@ -972,9 +995,6 @@ struct GateReview: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(Theme.sunken, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(Theme.line, lineWidth: DS.hairline)
-            }
             .fixedSize()
     }
 
@@ -982,13 +1002,6 @@ struct GateReview: View {
         Text(gate.expiresAt, style: .timer)
             .font(Theme.micro.monospacedDigit())
             .foregroundStyle(urgent ? Theme.warning : Theme.muted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(urgent ? Theme.warningTint : Theme.sunken, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(urgent ? Theme.warning.opacity(0.32) : Theme.line, lineWidth: DS.hairline)
-            }
             .fixedSize()
     }
 
@@ -1129,8 +1142,12 @@ struct ApprovalActionPair: View {
     private var denyButton: some View {
         Button(action: onDeny) {
             LoadingLabel(title: denyTitle, loadingTitle: "Sending…", isLoading: denyLoading, tint: Theme.danger)
+                .font(Theme.rowTitle)
+                .frame(maxWidth: .infinity, minHeight: DS.minTap)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(DestructiveAction(isLoading: denyLoading))
+        .buttonStyle(.plain)
+        .foregroundStyle(Theme.danger)
         .disabled(loadingSide != nil)
         .accessibilityValue(denyLoading ? "Submitting…" : "")
     }
@@ -1138,8 +1155,12 @@ struct ApprovalActionPair: View {
     private var approveButton: some View {
         Button(action: onApprove) {
             LoadingLabel(title: approveTitle, loadingTitle: "Sending…", isLoading: approveLoading, tint: Theme.accentInk)
+                .font(Theme.rowTitle)
+                .frame(maxWidth: .infinity, minHeight: DS.minTap)
+                .foregroundStyle(Theme.accentInk)
+                .background(Theme.accent.opacity(approveDisabled ? 0.45 : 1), in: Capsule())
         }
-        .buttonStyle(PrimaryAction(isLoading: approveLoading))
+        .buttonStyle(.plain)
         .disabled(approveDisabled || loadingSide != nil)
         .accessibilityValue(approveLoading ? "Submitting…" : "")
     }

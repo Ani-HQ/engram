@@ -267,7 +267,7 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
       'button',
       {
         type: 'button',
-        class: 'ds-button primary',
+        class: 'ds-button primary ds-rc-gate-approve',
         'data-action': 'approve',
         'data-focus-key': `approve:${sessionId}:${gate.gate_id}`,
         disabled,
@@ -279,7 +279,7 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
       'button',
       {
         type: 'button',
-        class: 'ds-button',
+        class: 'ds-button text ds-rc-gate-deny',
         'data-variant': 'danger',
         'data-action': 'deny',
         'data-focus-key': `deny:${sessionId}:${gate.gate_id}`,
@@ -288,10 +288,10 @@ export function renderDecisionGateCard(gate, { onDecide, onClearTaint, disabled 
       },
       'Deny',
     );
+    actions.append(denyBtn);
     if (gate.kind !== 'Question') {
       actions.append(approveBtn);
     }
-    actions.append(denyBtn);
     card.append(actions);
 
     if (gate.kind === 'Question') {
@@ -449,17 +449,19 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
             'data-role': role,
             'data-entry-id': entryId,
           },
-          h(
-            'header',
-            { class: 'ds-rc-transcript-head' },
-            h(
-              'span',
-              { class: 'ds-rc-transcript-role' },
-              icon(isUser ? 'user' : 'sparkles', { size: 14 }),
-              roleLabel,
-            ),
-            timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
-          ),
+          isUser
+            ? h('span', { class: 'ds-sr-only' }, roleLabel)
+            : h(
+                'header',
+                { class: 'ds-rc-transcript-head' },
+                h(
+                  'span',
+                  { class: 'ds-rc-transcript-role' },
+                  icon('sparkles', { size: 13 }),
+                  roleLabel,
+                ),
+                timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+              ),
           renderRichText(body, {
             compact: isUser,
             allowDiff: true,
@@ -469,23 +471,25 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
         ),
       );
     } else if (role === 'ToolUse') {
+      const firstLine = body.split('\n').map(l => l.trim()).find(Boolean) || '';
+      const chipText = firstLine.length > 64 ? `${firstLine.slice(0, 61)}…` : firstLine;
       container.append(
         wireDisclosure(
           h(
             'details',
             {
-              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure ds-rc-tool-chip',
               'data-role': 'ToolUse',
               'data-entry-id': entryId,
             },
             h(
               'summary',
               { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
-              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
               icon('terminal', { size: 14 }),
               h('span', { class: 'ds-rc-transcript-title' }, title || 'Tool call'),
-              pill('Tool call', { tone: 'neutral' }),
+              chipText ? h('code', { class: 'ds-rc-tool-target' }, chipText) : pill('Tool call', { tone: 'neutral' }),
               timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
             ),
             h('pre', { class: 'ds-rc-transcript-code' }, body),
           ),
@@ -494,12 +498,14 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
       );
     } else if (role === 'ToolResult') {
       const isError = Boolean(entry.is_error);
+      const firstLine = body.split('\n').map(l => l.trim()).find(Boolean) || '';
+      const chipText = firstLine.length > 64 ? `${firstLine.slice(0, 61)}…` : firstLine;
       container.append(
         wireDisclosure(
           h(
             'details',
             {
-              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure ds-rc-tool-chip',
               'data-role': 'ToolResult',
               'data-error': isError ? 'true' : 'false',
               'data-tone': isError ? 'danger' : 'neutral',
@@ -508,11 +514,13 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
             h(
               'summary',
               { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
-              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
               icon(isError ? 'circle-alert' : 'circle-check', { size: 14 }),
               h('span', { class: 'ds-rc-transcript-title' }, title || (isError ? 'Tool error' : 'Tool result')),
-              pill(isError ? 'Error' : 'Result', { tone: isError ? 'danger' : 'neutral' }),
+              isError
+                ? pill('Error', { tone: 'danger' })
+                : chipText ? h('code', { class: 'ds-rc-tool-target' }, chipText) : pill('Result', { tone: 'neutral' }),
               timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
             ),
             h('pre', { class: 'ds-rc-transcript-code' }, body),
           ),
@@ -525,17 +533,17 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
           h(
             'details',
             {
-              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure',
+              class: 'ds-rc-transcript-entry ds-rc-transcript-disclosure ds-rc-thinking-inline',
               'data-role': 'Thinking',
               'data-entry-id': entryId,
             },
             h(
               'summary',
               { class: 'ds-rc-transcript-summary', 'data-focus-key': entryId ? `tx:${sessionId}:${entryId}` : null },
-              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
-              icon('brain', { size: 14 }),
+              icon('sparkles', { size: 13 }),
               h('span', { class: 'ds-rc-transcript-title' }, title || 'Thinking'),
               timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
+              icon('chevron-right', { size: 13, class: 'ds-rc-transcript-chevron' }),
             ),
             renderRichText(body, { compact: true, allowDiff: true, structuredKv: false }),
           ),

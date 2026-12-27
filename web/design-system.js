@@ -2451,9 +2451,12 @@ function buildCodeBlockEl(code, language) {
 
   const head = document.createElement('div');
   head.setAttribute('class', 'ds-rich-codeblock-head');
-  const langSpan = document.createElement('span');
-  langSpan.setAttribute('class', 'ds-rich-codeblock-lang');
-  langSpan.textContent = language || 'code';
+  const langWrap = document.createElement('span');
+  langWrap.setAttribute('class', 'ds-rich-codeblock-lang');
+  langWrap.append(surfaceIcon('code'));
+  const langText = document.createElement('span');
+  langText.textContent = language || 'code';
+  langWrap.append(langText);
 
   const copyBtn = document.createElement('button');
   copyBtn.setAttribute('type', 'button');
@@ -2482,12 +2485,30 @@ function buildCodeBlockEl(code, language) {
       done();
     }
   });
-  head.append(langSpan, copyBtn);
+  head.append(langWrap, copyBtn);
 
   const pre = document.createElement('pre');
   pre.setAttribute('class', 'ds-rich-codeblock-body');
   const codeEl = document.createElement('code');
-  codeEl.textContent = code;
+  const lines = String(code ?? '').split('\n');
+  if (lines.length >= 2) {
+    codeEl.setAttribute('class', 'ds-rich-codeblock-lines');
+    lines.forEach((line, idx) => {
+      const row = document.createElement('span');
+      row.setAttribute('class', 'ds-rich-code-line');
+      const ln = document.createElement('span');
+      ln.setAttribute('class', 'ds-rich-code-ln');
+      ln.setAttribute('aria-hidden', 'true');
+      ln.textContent = String(idx + 1);
+      const txt = document.createElement('span');
+      txt.setAttribute('class', 'ds-rich-code-txt');
+      txt.textContent = line.length ? line : ' ';
+      row.append(ln, txt);
+      codeEl.append(row);
+    });
+  } else {
+    codeEl.textContent = code;
+  }
   pre.append(codeEl);
 
   wrap.append(head, pre);

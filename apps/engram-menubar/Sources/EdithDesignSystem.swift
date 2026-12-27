@@ -403,6 +403,7 @@ struct EdithCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.displayScale) private var scale
+    @Environment(\.colorScheme) private var colorScheme
 
     private var fillColor: Color {
         switch fill {
@@ -431,6 +432,12 @@ struct EdithCard<Content: View>: View {
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1 / max(1, scale))
+        )
+        .shadow(
+            color: fill == .surface && colorScheme == .light ? Color.black.opacity(0.045) : .clear,
+            radius: 3,
+            x: 0,
+            y: 1
         )
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
     }
@@ -565,9 +572,7 @@ struct EdithPill: View {
     private var border: Color {
         switch tone {
         case .neutral, .readOnly, .unverified, .reported: return EdithBrand.hairline
-        case .accent, .observed, .success: return EdithBrand.accent.opacity(0.30)
-        case .warning: return EdithBrand.warning.opacity(0.32)
-        case .danger: return EdithBrand.danger.opacity(0.32)
+        case .accent, .observed, .success, .warning, .danger: return .clear
         }
     }
 
@@ -610,11 +615,13 @@ struct EdithPill: View {
             }
         }
         .overlay {
-            if shape == .capsule {
-                Capsule().strokeBorder(border, lineWidth: hairline)
-            } else {
-                RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
-                    .strokeBorder(border, lineWidth: hairline)
+            if border != .clear {
+                if shape == .capsule {
+                    Capsule().strokeBorder(border, lineWidth: hairline)
+                } else {
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                        .strokeBorder(border, lineWidth: hairline)
+                }
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -921,6 +928,10 @@ private struct EdithStyledButtonBody: View {
         }
     }
 
+    private var isPillButton: Bool {
+        variant == .primary || variant == .secondary || variant == .danger
+    }
+
     var body: some View {
         let hairline = 1 / max(1, scale)
         let shouldScale = pressed && !reduceMotion && !renderContext.frozen
@@ -941,18 +952,29 @@ private struct EdithStyledButtonBody: View {
         }
         .font(variant == .primary ? EdithTokens.Typography.actionStrong : size.font)
         .foregroundStyle(foregroundColor)
-        .padding(.horizontal, size.horizontalPadding)
+        .padding(.horizontal, isPillButton ? max(size.horizontalPadding, 12) : size.horizontalPadding)
         .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: size.minHeight, maxHeight: size.minHeight)
         .fixedSize(horizontal: !fullWidth, vertical: true)
-        .background(backgroundColor, in: RoundedRectangle(cornerRadius: size.radius, style: .continuous))
-        .overlay {
-            if borderColor != .clear {
+        .background {
+            if isPillButton {
+                Capsule().fill(backgroundColor)
+            } else {
                 RoundedRectangle(cornerRadius: size.radius, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: hairline)
+                    .fill(backgroundColor)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: size.radius, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: size.radius, style: .continuous))
+        .overlay {
+            if borderColor != .clear {
+                if isPillButton {
+                    Capsule().strokeBorder(borderColor, lineWidth: hairline)
+                } else {
+                    RoundedRectangle(cornerRadius: size.radius, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: hairline)
+                }
+            }
+        }
+        .clipShape(isPillButton ? AnyShape(Capsule()) : AnyShape(RoundedRectangle(cornerRadius: size.radius, style: .continuous)))
+        .contentShape(isPillButton ? AnyShape(Capsule()) : AnyShape(RoundedRectangle(cornerRadius: size.radius, style: .continuous)))
         .scaleEffect(shouldScale ? 0.985 : 1.0)
         .animation(
             reduceMotion || renderContext.frozen ? nil : EdithTokens.Motion.press,

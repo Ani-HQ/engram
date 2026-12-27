@@ -50,25 +50,18 @@ private struct UserTranscriptCard: View {
     let item: TranscriptItem
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s2) {
-            HStack(spacing: DS.s1) {
-                Glyph("user", size: 12)
-                    .foregroundStyle(Theme.accent)
-                Text(item.title ?? "User")
-                    .font(Theme.micro.weight(.semibold))
-                    .foregroundStyle(Theme.accent)
-                    .lineLimit(1)
-            }
+        HStack {
+            Spacer(minLength: DS.s8)
             RichMarkdownView(item.body, compact: true, structuredKv: false)
+                .padding(.horizontal, DS.s4)
+                .padding(.vertical, DS.s3)
+                .background(Theme.surfaceInset, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
+                }
+                .accessibilityLabel("\(item.title ?? "You"): \(item.body)")
         }
-        .padding(DS.s4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.accentTint, in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
-                .strokeBorder(Theme.accent.opacity(0.24), lineWidth: DS.hairline)
-        }
-        .padding(.leading, DS.s6)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
@@ -78,22 +71,18 @@ private struct AssistantTranscriptCard: View {
     var presentation: MessagePresentation? = nil
 
     var body: some View {
-        SurfaceCard(
-            background: Theme.surface,
-            borderColor: Theme.line,
-            cornerRadius: DS.rCard,
-            padding: DS.s4
-        ) {
-            VStack(alignment: .leading, spacing: DS.s2) {
-                if let title = item.title {
-                    Text(title)
-                        .font(Theme.micro.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                }
-                RichMarkdownView(item.body, presentation: presentation)
+        VStack(alignment: .leading, spacing: DS.s2) {
+            if let title = item.title {
+                Text(title)
+                    .font(Theme.micro.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
             }
+            RichMarkdownView(item.body, presentation: presentation)
         }
+        .padding(.horizontal, DS.s1)
+        .padding(.vertical, DS.s1)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -169,35 +158,35 @@ private struct ToolTranscriptCard: View {
                     withAnimation(DS.springContent) { isExpanded.toggle() }
                 }
             } label: {
-                HStack(alignment: .center, spacing: DS.s3) {
+                HStack(alignment: .center, spacing: DS.s2) {
                     Glyph(iconName, size: DS.iconSM)
                         .foregroundStyle(iconColor)
 
-                    VStack(alignment: .leading, spacing: DS.s0_5) {
-                        HStack(spacing: DS.s2) {
-                            Text(item.title ?? defaultTitle)
-                                .font(Theme.secondary.weight(.semibold))
-                                .foregroundStyle(item.isError ? Theme.danger : Theme.ink)
-                                .lineLimit(1)
-                            if item.isError {
-                                StatusPill(label: "Error", tone: .danger, dot: false, compact: true)
-                            }
-                        }
-                        if let previewLine {
-                            Text(previewLine)
-                                .font(Theme.monoSmall)
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
+                    Text(item.title ?? defaultTitle)
+                        .font(Theme.secondary.weight(.semibold))
+                        .foregroundStyle(item.isError ? Theme.danger : Theme.ink)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    if item.isError {
+                        StatusPill(label: "Error", tone: .danger, dot: false, compact: true)
+                    } else if let previewLine {
+                        Text(previewLine)
+                            .font(Theme.monoSmall)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rChip, style: .continuous))
                     }
 
-                    Spacer(minLength: DS.s2)
+                    Spacer(minLength: DS.s1)
 
                     Glyph(isExpanded ? "chevron-down" : "chevron-right", size: DS.iconSM)
                         .foregroundStyle(Theme.muted)
                 }
-                .padding(.horizontal, DS.s4)
+                .padding(.horizontal, DS.s3)
                 .padding(.vertical, DS.s2)
                 .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
                 .contentShape(Rectangle())
@@ -251,32 +240,32 @@ private struct ThinkingTranscriptCard: View {
                         .font(Theme.meta.weight(.medium))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
-                    Spacer(minLength: DS.s2)
-                    Glyph(isExpanded ? "chevron-down" : "chevron-right", size: DS.iconSM)
+                    Glyph(isExpanded ? "chevron-down" : "chevron-right", size: 12)
                         .foregroundStyle(Theme.muted)
+                    Spacer(minLength: DS.s2)
                 }
-                .padding(.horizontal, DS.s3)
+                .padding(.horizontal, DS.s1)
                 .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(TactilePressStyle(cornerRadius: DS.rControl))
+            .buttonStyle(.plain)
             .accessibilityLabel("\(item.title ?? "Thinking"), \(isExpanded ? "expanded" : "collapsed")")
             .accessibilityHint(isExpanded ? "Collapses reasoning" : "Expands reasoning")
 
             if isExpanded && !item.body.isEmpty {
-                InsetDivider(color: Theme.lineSoft)
-                RichMarkdownView(item.body, compact: true, structuredKv: false)
-                    .padding(DS.s3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: DS.s3) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Theme.line)
+                        .frame(width: 1.5)
+                    RichMarkdownView(item.body, compact: true, structuredKv: false)
+                        .foregroundStyle(Theme.muted)
+                }
+                .padding(.leading, DS.s2)
+                .padding(.bottom, DS.s2)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surfaceInset, in: RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: DS.rControl, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.rControl, style: .continuous)
-                .strokeBorder(Theme.lineSoft, lineWidth: DS.hairline)
-        }
     }
 }
 
