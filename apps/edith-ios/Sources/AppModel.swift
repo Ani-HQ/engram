@@ -39,6 +39,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var refreshError: String?
     @Published private(set) var refreshErrorTone: StatusTone = .danger
     @Published private(set) var capsRefreshError: String?
+    @Published private(set) var cloudHosts: [CloudHostRecord] = []
+    @Published private(set) var cloudHostsRunnerConfigured = false
+    @Published private(set) var cloudHostsLoading = false
+    @Published private(set) var cloudHostsError: String?
     @Published private(set) var uncertain: Set<String> = []
     @Published var path: [Destination] = []
     @Published var problem: String?
@@ -51,6 +55,7 @@ final class AppModel: ObservableObject {
     private var resolveTask: Task<Bool, Never>?
     private var capsGeneration: UInt64 = 0
     private var requestsGeneration: UInt64 = 0
+    private var cloudHostsGeneration: UInt64 = 0
     private var fetchedRequestsByID: [String: AttentionRequest] = [:]
     private var requestGenerations: [String: UInt64] = [:]
     @Published private var composerDrafts: [String: String] = [:]
@@ -125,6 +130,7 @@ final class AppModel: ObservableObject {
         resolveTask = nil
         capsGeneration &+= 1
         requestsGeneration &+= 1
+        cloudHostsGeneration &+= 1
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         path = []
@@ -138,6 +144,10 @@ final class AppModel: ObservableObject {
         refreshError = nil
         refreshErrorTone = .danger
         capsRefreshError = nil
+        cloudHosts = []
+        cloudHostsRunnerConfigured = false
+        cloudHostsLoading = false
+        cloudHostsError = nil
         uncertain.removeAll()
         composerDrafts.removeAll()
         lastRegisteredAPNsKey = nil
@@ -206,6 +216,154 @@ final class AppModel: ObservableObject {
         approval = nil
         activeHost = current
         relay.connect(current, gateway: gateway)
+    }
+
+    // MARK: - Cloud & SSH Hosts
+
+    func refreshCloudHosts() async {
+        guard let gateway, gateway.workspaceID != nil else {
+            cloudHosts = []
+            cloudHostsRunnerConfigured = false
+            cloudHostsLoading = false
+            cloudHostsError = nil
+            return
+        }
+        let original = scope
+        cloudHostsGeneration &+= 1
+        let gen = cloudHostsGeneration
+        cloudHostsLoading = true
+        defer {
+            if original == scope, gen == cloudHostsGeneration {
+                cloudHostsLoading = false
+            }
+        }
+        do {
+            let response = try await gateway.cloudHosts()
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return }
+            cloudHostsRunnerConfigured = response.runnerConfigured
+            cloudHosts = response.hosts
+            cloudHostsError = nil
+        } catch {
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return }
+            cloudHostsError = gatewayProblem(error)
+        }
+    }
+
+    @discardableResult
+    func createCloudHost(
+        label: String,
+        provider: String,
+        region: String? = nil,
+        repoUrl: String? = nil,
+        idleTimeoutSec: Int? = nil
+    ) async -> CloudHostMutationResponse? {
+        guard let gateway, gateway.workspaceID != nil else {
+            cloudHostsError = GatewayError.signInRequired.localizedDescription
+            return nil
+        }
+        let original = scope
+        do {
+            let response = try await gateway.createCloudHost(
+                label: label,
+                provider: provider,
+                region: region,
+                repoUrl: repoUrl,
+                idleTimeoutSec: idleTimeoutSec
+            )
+            guard original == scope, !Task.isCancelled else { return nil }
+            if let configured = response.runnerConfigured {
+                cloudHostsRunnerConfigured = configured
+            }
+            let merged = response.host.withProvisioning(
+                mode: response.provisioningMode,
+                instructions: response.instructions
+            )
+            upsertCloudHost(merged)
+            cloudHostsError = nil
+            return response
+        } catch {
+            guard original == scope, !Task.isCancelled else { return nil }
+            cloudHostsError = gatewayProblem(error)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func wakeCloudHost(_ id: String) async -> Bool {
+        guard let gateway, gateway.workspaceID != nil else {
+            cloudHostsError = GatewayError.signInRequired.localizedDescription
+            return false
+        }
+        let original = scope
+        do {
+            let response = try await gateway.wakeCloudHost(id: id)
+            guard original == scope, !Task.isCancelled else { return false }
+            let merged = response.host.withProvisioning(
+                mode: response.provisioningMode,
+                instructions: response.instructions
+            )
+            upsertCloudHost(merged)
+            cloudHostsError = nil
+            return true
+        } catch {
+            guard original == scope, !Task.isCancelled else { return false }
+            cloudHostsError = gatewayProblem(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func sleepCloudHost(_ id: String) async -> Bool {
+        guard let gateway, gateway.workspaceID != nil else {
+            cloudHostsError = GatewayError.signInRequired.localizedDescription
+            return false
+        }
+        let original = scope
+        do {
+            let response = try await gateway.sleepCloudHost(id: id)
+            guard original == scope, !Task.isCancelled else { return false }
+            let merged = response.host.withProvisioning(
+                mode: response.provisioningMode,
+                instructions: response.instructions
+            )
+            upsertCloudHost(merged)
+            cloudHostsError = nil
+            return true
+        } catch {
+            guard original == scope, !Task.isCancelled else { return false }
+            cloudHostsError = gatewayProblem(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func terminateCloudHost(_ id: String) async -> Bool {
+        guard let gateway, gateway.workspaceID != nil else {
+            cloudHostsError = GatewayError.signInRequired.localizedDescription
+            return false
+        }
+        let original = scope
+        do {
+            let ok = try await gateway.terminateCloudHost(id: id)
+            guard original == scope, !Task.isCancelled else { return false }
+            if ok {
+                cloudHosts.removeAll { $0.id == id }
+                cloudHostsError = nil
+            }
+            return ok
+        } catch {
+            guard original == scope, !Task.isCancelled else { return false }
+            cloudHostsError = gatewayProblem(error)
+            return false
+        }
+    }
+
+    private func upsertCloudHost(_ host: CloudHostRecord) {
+        if let index = cloudHosts.firstIndex(where: { $0.id == host.id }) {
+            cloudHosts[index] = host
+        } else {
+            cloudHosts.insert(host, at: 0)
+        }
     }
 
     // MARK: - Capabilities
@@ -771,7 +929,10 @@ final class AppModel: ObservableObject {
         refreshError: String? = nil,
         hasLoadedRequests: Bool = true,
         moreRequests: Bool = false,
-        moreReported: Bool = false
+        moreReported: Bool = false,
+        cloudHosts: [CloudHostRecord] = [],
+        cloudHostsRunnerConfigured: Bool = false,
+        cloudHostsError: String? = nil
     ) {
         scope = UUID()
         refreshTask?.cancel()
@@ -782,6 +943,7 @@ final class AppModel: ObservableObject {
         resolveTask = nil
         capsGeneration &+= 1
         requestsGeneration &+= 1
+        cloudHostsGeneration &+= 1
         fetchedRequestsByID.removeAll()
         requestGenerations.removeAll()
         relay.disconnect()
@@ -798,6 +960,10 @@ final class AppModel: ObservableObject {
         self.refreshError = refreshError
         self.refreshErrorTone = refreshError == "The gateway is taking longer than usual." ? .warning : .danger
         self.capsRefreshError = nil
+        self.cloudHosts = cloudHosts
+        self.cloudHostsRunnerConfigured = cloudHostsRunnerConfigured
+        self.cloudHostsLoading = false
+        self.cloudHostsError = cloudHostsError
         self.hasLoadedRequests = hasLoadedRequests
         self.refreshing = false
         self.resolving = nil
