@@ -10,6 +10,7 @@ final class RemoteWrapTests: XCTestCase {
         let off = #"{"dir":"~/.edith/bin","agents":[{"id":"claude","installed":false,"modified":false,"realBinary":true}],"shellRc":false,"onPath":false}"#
         try admin.take("GET", "/admin/remote/wrap")(200, Data(off.utf8), nil)
         let poll = try admin.take("GET", "/admin/remote/status")
+        try admin.take("GET", "/admin/ide-bridge/status")(404, Data("{}".utf8), nil)
         let install: [String: Any] = ["action": "install", "shellRc": true]
         controller.toggleAutoWrap(enabled: true)
         XCTAssertTrue(controller.isWrapBusy)

@@ -9,6 +9,7 @@ struct FleetView: View {
     @State private var signingIn = false
     @State private var settings = false
     @State private var spawning = false
+    @State private var showingCloudHosts = false
     @State private var selectedID: String?
     @State private var confirmingApproval = false
     @State private var showBackgroundBots = false
@@ -47,6 +48,10 @@ struct FleetView: View {
                     if model.actionableCount > 0 {
                         attention
                             .padding(.horizontal, DS.s5)
+                    }
+
+                    if model.hosts.count > 1 {
+                        hostSwitcher
                     }
 
                     if let host = model.activeHost {
@@ -90,6 +95,7 @@ struct FleetView: View {
             .sheet(isPresented: $scanningQR) { QRPairFlowSheet() }
             .sheet(isPresented: $signingIn) { SignInSheetView() }
             .sheet(isPresented: $settings) { SettingsView() }
+            .sheet(isPresented: $showingCloudHosts) { CloudHostSheet() }
             .sheet(isPresented: $spawning, onDismiss: {
                 if let destination = model.spawner.consumeDestination() { model.path.append(destination) }
             }) {
@@ -671,6 +677,9 @@ struct FleetView: View {
                         }
                     }
                     Spacer(minLength: DS.s2)
+                    if model.hosts.count == 1 {
+                        addHostMenu(compact: true)
+                    }
                     if relay.state == .connected || relay.state == .retrying {
                         Button("Disconnect") { relay.disconnect() }
                             .buttonStyle(QuietAction(foreground: Theme.muted))
@@ -828,6 +837,97 @@ struct FleetView: View {
                     .buttonStyle(SecondaryAction())
             }
         }
+    }
+
+    // MARK: - Host Switcher
+
+    private var hostSwitcher: some View {
+        HStack(spacing: DS.s2) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DS.s2) {
+                    ForEach(model.hosts) { host in
+                        let isActive = host.id == model.activeHost?.id
+                        let kind = HostKindInference.kind(
+                            for: host,
+                            activeHost: model.activeHost,
+                            catalog: relay.hostCatalog,
+                            cloudHosts: model.cloudHosts
+                        )
+                        Button {
+                            if !isActive { model.select(host) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                HostKindIcon(
+                                    kind: kind,
+                                    size: 12,
+                                    color: isActive ? Theme.accent : Theme.muted
+                                )
+                                Text(host.hostID)
+                                    .font(Theme.meta.weight(isActive ? .semibold : .medium))
+                                    .foregroundStyle(isActive ? Theme.accent : Theme.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, DS.s3)
+                            .padding(.vertical, 8)
+                            .background(
+                                isActive ? Theme.accentTint : Theme.surface,
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        isActive ? Theme.accent.opacity(0.38) : Theme.line,
+                                        lineWidth: DS.hairline
+                                    )
+                            }
+                            .frame(minHeight: DS.minTap)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressStyle(pressedBackground: Color.clear, cornerRadius: DS.rPill, scale: 0.97))
+                        .accessibilityLabel("Switch to \(host.hostID)")
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                    }
+                }
+            }
+
+            addHostMenu(compact: false)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, DS.s5)
+    }
+
+    private func addHostMenu(compact: Bool) -> some View {
+        Menu {
+            Button {
+                scanningQR = true
+            } label: {
+                Label("Pair Mac / Linux", systemImage: "qrcode.viewfinder")
+            }
+            Button {
+                showingCloudHosts = true
+            } label: {
+                Label("Cloud computer", systemImage: "cloud")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Glyph("plus", size: 11)
+                    .foregroundStyle(Theme.accent)
+                Text(compact ? "Host" : "Host")
+                    .font(Theme.meta.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, compact ? DS.s2 + 2 : DS.s3)
+            .padding(.vertical, compact ? 5 : 8)
+            .background(Theme.surface, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Theme.line, lineWidth: DS.hairline)
+            }
+            .frame(minHeight: DS.minTap)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Add host")
     }
 
     // MARK: - Quick Steer

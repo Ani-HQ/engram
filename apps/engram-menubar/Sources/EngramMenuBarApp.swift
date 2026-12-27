@@ -1193,6 +1193,10 @@ final class DaemonController: ObservableObject {
     @Published var remoteWrapStatus: RemoteWrapStatus?
     @Published var isWrapBusy = false
     @Published var wrapError: String?
+    @Published var ideBridgeStatus: IdeBridgeStatus?
+    @Published var isIdeBridgeBusy = false
+    @Published var ideBridgeUnavailable = false
+    @Published var ideBridgeError: String?
     @Published var remoteSyncNotice: String?
     @Published var revokingDeviceIds: Set<String> = []
 
@@ -1200,6 +1204,7 @@ final class DaemonController: ObservableObject {
     private var remotePollID: UUID?
     private var wrapGeneration: UInt64 = 0
     private var wrapRetryTarget: Bool?
+    private var ideBridgeGeneration: UInt64 = 0
 
     typealias RemoteReply = @MainActor (Int, Data?, Error?) -> Void
     typealias RemoteRequest = @MainActor (String, String, [String: Any]?, @escaping RemoteReply) -> Void
@@ -2911,6 +2916,7 @@ final class DaemonController: ObservableObject {
             remoteActionError = nil
             refreshWrapStatus()
             refreshRemoteStatus()
+            refreshIdeBridgeStatus()
         }
         updateRemotePolling()
     }
@@ -3016,6 +3022,55 @@ final class DaemonController: ObservableObject {
     func refreshWrapStatus() {
         guard !isWrapBusy else { return }
         requestWrapStatus(target: nil)
+    }
+
+    func refreshIdeBridgeStatus() {
+        guard !isIdeBridgeBusy else { return }
+        requestIdeBridge(install: false)
+    }
+
+    func installIdeBridge() {
+        guard !isIdeBridgeBusy else { return }
+        requestIdeBridge(install: true)
+    }
+
+    private func requestIdeBridge(install: Bool) {
+        ideBridgeGeneration += 1
+        let generation = ideBridgeGeneration
+        isIdeBridgeBusy = install
+        ideBridgeError = nil
+        ideBridgeUnavailable = false
+        let method = install ? "POST" : "GET"
+        let path = install ? "/admin/ide-bridge/install" : "/admin/ide-bridge/status"
+        let body: [String: Any]? = install ? [:] : nil
+        remoteAdmin(method, path, body) { [weak self] code, data, error in
+            guard let self, generation == self.ideBridgeGeneration else { return }
+            self.isIdeBridgeBusy = false
+            if code == 404 {
+                self.ideBridgeUnavailable = true
+                self.ideBridgeError = nil
+                return
+            }
+            if code == 200, let data, let status = try? JSONDecoder().decode(IdeBridgeStatus.self, from: data) {
+                self.ideBridgeStatus = status
+                self.ideBridgeUnavailable = false
+                if let err = status.error, !err.isEmpty {
+                    self.ideBridgeError = err
+                } else {
+                    self.ideBridgeError = nil
+                }
+            } else if error != nil || code == 0 {
+                self.ideBridgeError = "Daemon offline. Start Edith and retry."
+            } else {
+                self.ideBridgeError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: install
+                        ? "Couldn’t install IDE bridge (HTTP \(code))."
+                        : "Couldn’t check IDE bridge status (HTTP \(code))."
+                )
+            }
+        }
     }
 
     func toggleAutoWrap(enabled: Bool) {
@@ -3746,6 +3801,15 @@ struct MenuBarPopoverView: View {
                 error: controller.wrapError,
                 onToggle: controller.toggleAutoWrap,
                 onRetry: controller.retryWrap
+            )
+
+            RemoteIdeBridgeCard(
+                status: controller.ideBridgeStatus,
+                isBusy: controller.isIdeBridgeBusy,
+                unavailable: controller.ideBridgeUnavailable,
+                error: controller.ideBridgeError,
+                onInstall: controller.installIdeBridge,
+                onRetry: controller.refreshIdeBridgeStatus
             )
         }
     }
