@@ -95,12 +95,30 @@ function isPrivateOrReservedIpv6(raw: string): boolean {
   if (allZeroPrefix && (groups[7] === 0 || groups[7] === 1)) return true; // :: or ::1
   if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  // ::ffff:0:0/96 IPv4-mapped
-  if (groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff) {
+  // ::/96 IPv4-compatible (deprecated) and ::ffff:0:0/96 IPv4-mapped
+  const isV4Compat = groups.slice(0, 6).every(g => g === 0);
+  const isV4Mapped = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
+  if (isV4Compat || isV4Mapped) {
     const a = groups[6] >> 8;
     const b = groups[6] & 0xff;
     const c = groups[7] >> 8;
     const d = groups[7] & 0xff;
+    return isPrivateOrReservedIpv4(a, b, c, d);
+  }
+  // 64:ff9b::/96 NAT64 well-known prefix
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0)) {
+    const a = groups[6] >> 8;
+    const b = groups[6] & 0xff;
+    const c = groups[7] >> 8;
+    const d = groups[7] & 0xff;
+    return isPrivateOrReservedIpv4(a, b, c, d);
+  }
+  // 2002::/16 6to4 prefix (encapsulates IPv4 in groups[1..2])
+  if (groups[0] === 0x2002) {
+    const a = groups[1] >> 8;
+    const b = groups[1] & 0xff;
+    const c = groups[2] >> 8;
+    const d = groups[2] & 0xff;
     return isPrivateOrReservedIpv4(a, b, c, d);
   }
   if ((groups[0] & 0xff00) === 0xff00) return true; // multicast
@@ -235,32 +253,50 @@ export function buildManualBootstrapInstructions(
       summary: "No cloud host runner is configured. Build and run Dockerfile.host manually, then pair it over the relay.",
       commands: [
         "docker build -f Dockerfile.host -t edith-host .",
-        `docker run -d --name edith-host-${safeId} --restart unless-stopped -v edith-host-data-${safeId}:/home/edith/.local/share/engram -e EDITH_HOST_KIND=cloud -e ENGRAMD_RELAY_URL=<wss-relay-url> edith-host`,
+        `docker run -d --name edith-host-${safeId} --restart unless-stopped -v edith-host-data-${safeId}:/home/edith/.local/share/engram -e EDITH_HOST_KIND=cloud -e ENGRAMD_RELAY_URL="wss://your-relay-host/ws" edith-host`,
         `docker exec -it edith-host-${safeId} engramd pair --label "${safeLabel}" --qr-ascii`,
       ],
-      docsPath: "docs/CLOUD-HOST.md",
+      docsPath: "docs/DISTRIBUTION.md",
     };
   }
   const hostKind = provider === "mac" ? "mac" : "linux";
   return {
     mode: "manual_ssh",
-    summary: "Run engramd host-serve on your target machine and pair it with your workspace.",
+    summary: "Run scripts/edith-host-add.sh on your Mac to probe the remote host and pair it over the relay.",
     commands: [
-      `./scripts/edith-host-add.sh --label "${safeLabel}" --provider ${provider}`,
+      `./scripts/edith-host-add.sh user@your-host --label "${safeLabel}"`,
       `EDITH_HOST_KIND=${hostKind} ENGRAMD_USE_FILE_VAULT=1 engramd host-serve --port 41937 --health-port 41938`,
-      `engramd pair --label "${safeLabel}" --qr-ascii`,
+      `ENGRAMD_RELAY_URL="wss://your-relay-host/ws" engramd pair --label "${safeLabel}" --qr-ascii`,
     ],
-    docsPath: "docs/CLOUD-HOST.md",
+    docsPath: "docs/DISTRIBUTION.md",
   };
 }
 
-export function displayHost(row: postgres.Row, actorEmail?: string | null) {
+function formatInstructionsText(bootstrap: BootstrapInstructions): string {
+  return bootstrap.commands.join("\n");
+}
+
+export function displayHost(row: postgres.Row, actorEmail?: string | null, runnerConfigured = false) {
+  const provider = String(row.provider) as CloudHostProvider;
+  const rawStatus = String(row.status) as CloudHostStatus;
+  const status: CloudHostStatus = !runnerConfigured && provider === "cloudrun" && rawStatus === "running"
+    ? "stopped"
+    : rawStatus;
+  const isManual = provider !== "cloudrun" || (!runnerConfigured && status === "stopped");
+  const bootstrap = isManual
+    ? buildManualBootstrapInstructions(provider, {
+        id: String(row.id),
+        label: String(row.label),
+        region: String(row.region),
+        repoUrl: row.repo_url == null ? null : String(row.repo_url),
+      })
+    : undefined;
   return {
     id: String(row.id),
     label: String(row.label),
-    provider: String(row.provider) as CloudHostProvider,
+    provider,
     region: String(row.region),
-    status: String(row.status) as CloudHostStatus,
+    status,
     relayHostId: row.relay_host_id == null ? null : String(row.relay_host_id),
     repoUrl: row.repo_url == null ? null : String(row.repo_url),
     idleTimeoutSec: Number(row.idle_timeout_sec),
@@ -268,6 +304,7 @@ export function displayHost(row: postgres.Row, actorEmail?: string | null) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     terminatedAt: row.terminated_at ?? null,
+    ...(bootstrap ? { provisioningMode: bootstrap.mode, instructions: formatInstructionsText(bootstrap), bootstrap } : {}),
     ...(actorEmail ? { isMine: row.owner_email === actorEmail } : {}),
   };
 }
@@ -350,7 +387,7 @@ export async function listCloudHosts(ctx: CloudHostContext): Promise<Response> {
   return reply({
     ok: true,
     runnerConfigured,
-    hosts: hostRows.map(row => displayHost(row, actor.email)),
+    hosts: hostRows.map(row => displayHost(row, actor.email, runnerConfigured)),
     pairedHosts: pairedRows.map(row => ({
       hostId: String(row.host_id),
       deviceCount: Number(row.device_count),
@@ -370,11 +407,13 @@ export async function createCloudHost(ctx: CloudHostContext, body: Record<string
   const idleTimeoutSec = validateIdleTimeoutSec(body.idleTimeoutSec);
   const runnerUrl = getConfiguredRunnerUrl();
   const runnerConfigured = runnerUrl !== null;
+  const usesRunner = provider === "cloudrun" && runnerUrl !== null;
   const id = `ch_${randomBytes(12).toString("hex")}`;
-  const initialStatus: CloudHostStatus = runnerConfigured ? "provisioning" : "stopped";
+  const initialStatus: CloudHostStatus = usesRunner ? "provisioning" : "stopped";
 
   const created = await db.begin(async tx => {
     if (provider === "cloudrun") {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`cloud_hosts:${actor.orgId}`}))`;
       const [countRow] = await tx`SELECT count(*) AS count FROM cloud_hosts
         WHERE org_id = ${actor.orgId} AND provider = 'cloudrun' AND terminated_at IS NULL`;
       if (Number(countRow?.count ?? 0) >= MAX_ACTIVE_CLOUDRUN_HOSTS_PER_ORG) {
@@ -390,19 +429,21 @@ export async function createCloudHost(ctx: CloudHostContext, body: Record<string
     return row;
   });
 
-  if (!runnerUrl) {
-    const provisioningMode: ProvisioningMode = provider === "cloudrun" ? "manual_docker" : "manual_ssh";
+  if (!usesRunner) {
+    const bootstrap = buildManualBootstrapInstructions(provider, { id, label, region, repoUrl });
+    const instructions = formatInstructionsText(bootstrap);
     return reply({
       ok: true,
-      runnerConfigured: false,
-      provisioningMode,
-      host: displayHost(created, actor.email),
-      bootstrap: buildManualBootstrapInstructions(provider, { id, label, region, repoUrl }),
+      runnerConfigured,
+      provisioningMode: bootstrap.mode,
+      instructions,
+      bootstrap,
+      host: displayHost(created, actor.email, runnerConfigured),
     }, 201);
   }
 
   const result = await callRunner(
-    runnerUrl,
+    runnerUrl!,
     "/hosts",
     "POST",
     { id, orgId: actor.orgId, label, provider, region, repoUrl, idleTimeoutSec },
@@ -419,7 +460,7 @@ export async function createCloudHost(ctx: CloudHostContext, body: Record<string
       error: result.error ?? "Cloud host runner failed",
       runnerConfigured: true,
       provisioningMode: "runner" as ProvisioningMode,
-      host: displayHost(failed ?? created, actor.email),
+      host: displayHost(failed ?? created, actor.email, true),
     }, 502);
   }
 
@@ -435,7 +476,7 @@ export async function createCloudHost(ctx: CloudHostContext, body: Record<string
     ok: true,
     runnerConfigured: true,
     provisioningMode: "runner" as ProvisioningMode,
-    host: displayHost(updated ?? created, actor.email),
+    host: displayHost(updated ?? created, actor.email, true),
   }, 201);
 }
 
@@ -458,19 +499,32 @@ export async function setCloudHostPowerState(
   if (row.terminated_at != null) return reply({ error: "Host has been terminated" }, 409);
 
   const runnerUrl = getConfiguredRunnerUrl();
-  if (!runnerUrl) {
+  const provider = String(row.provider) as CloudHostProvider;
+  const usesRunner = provider === "cloudrun" && runnerUrl !== null;
+  if (!usesRunner) {
+    const bootstrap = buildManualBootstrapInstructions(provider, {
+      id: String(row.id),
+      label: String(row.label),
+      region: String(row.region),
+      repoUrl: row.repo_url == null ? null : String(row.repo_url),
+    });
     return reply({
       ok: true,
-      runnerConfigured: false,
-      host: displayHost(row, actor.email),
-      message: action === "wake"
-        ? "No cloud host runner is configured. Start the host manually using its bootstrap instructions."
-        : "No cloud host runner is configured; host power state was not changed.",
+      runnerConfigured: runnerUrl !== null,
+      changed: false,
+      instructions: formatInstructionsText(bootstrap),
+      bootstrap,
+      host: displayHost(row, actor.email, runnerUrl !== null),
+      message: provider !== "cloudrun"
+        ? "SSH and local hosts are managed directly on that machine."
+        : action === "wake"
+          ? "No cloud host runner is configured. Start the host manually using its bootstrap instructions."
+          : "No cloud host runner is configured; host power state was not changed.",
     });
   }
 
   const result = await callRunner(
-    runnerUrl,
+    runnerUrl!,
     `/hosts/${encodeURIComponent(id)}/${action}`,
     "POST",
     undefined,
@@ -486,7 +540,7 @@ export async function setCloudHostPowerState(
       ok: false,
       error: result.error ?? "Cloud host runner failed",
       runnerConfigured: true,
-      host: displayHost(failed ?? row, actor.email),
+      host: displayHost(failed ?? row, actor.email, true),
     }, 502);
   }
 
@@ -502,7 +556,7 @@ export async function setCloudHostPowerState(
   return reply({
     ok: true,
     runnerConfigured: true,
-    host: displayHost(updated ?? row, actor.email),
+    host: displayHost(updated ?? row, actor.email, true),
   });
 }
 
@@ -512,6 +566,43 @@ export async function terminateCloudHost(ctx: CloudHostContext, id: string): Pro
     return reply({ error: "forbidden" }, 403);
   }
   if (!HOST_ID_PATTERN.test(id)) throw new CloudHostError("Invalid host id", 400);
+  const [existing] = actor.role === "owner"
+    ? await db`SELECT id, owner_email, label, provider, region, status, relay_host_id, repo_url,
+          idle_timeout_sec, last_active_at, created_at, updated_at, terminated_at
+        FROM cloud_hosts WHERE org_id = ${actor.orgId} AND id = ${id}`
+    : await db`SELECT id, owner_email, label, provider, region, status, relay_host_id, repo_url,
+          idle_timeout_sec, last_active_at, created_at, updated_at, terminated_at
+        FROM cloud_hosts WHERE org_id = ${actor.orgId} AND id = ${id} AND owner_email = ${actor.email}`;
+  if (!existing) return reply({ error: "Host not found" }, 404);
+  if (existing.terminated_at != null) {
+    return reply({ ok: true, id: String(existing.id), terminated: true });
+  }
+
+  const runnerUrl = getConfiguredRunnerUrl();
+  if (runnerUrl && String(existing.provider) === "cloudrun") {
+    const result = await callRunner(
+      runnerUrl,
+      `/hosts/${encodeURIComponent(id)}`,
+      "DELETE",
+      undefined,
+      ctx.fetchImpl ?? globalThis.fetch,
+    );
+    if (!result.ok) {
+      const [failed] = await db`UPDATE cloud_hosts
+        SET status = 'error', updated_at = clock_timestamp()
+        WHERE org_id = ${actor.orgId} AND id = ${id} AND terminated_at IS NULL
+        RETURNING id, owner_email, label, provider, region, status, relay_host_id, repo_url,
+          idle_timeout_sec, last_active_at, created_at, updated_at, terminated_at`;
+      return reply({
+        ok: false,
+        terminated: false,
+        error: result.error ?? "Cloud host runner failed to terminate host",
+        runnerConfigured: true,
+        host: displayHost(failed ?? existing, actor.email, true),
+      }, 502);
+    }
+  }
+
   const [row] = actor.role === "owner"
     ? await db`UPDATE cloud_hosts
         SET status = 'stopped', terminated_at = COALESCE(terminated_at, clock_timestamp()), updated_at = clock_timestamp()
@@ -522,16 +613,5 @@ export async function terminateCloudHost(ctx: CloudHostContext, id: string): Pro
         WHERE org_id = ${actor.orgId} AND id = ${id} AND owner_email = ${actor.email}
         RETURNING id`;
   if (!row) return reply({ error: "Host not found" }, 404);
-
-  const runnerUrl = getConfiguredRunnerUrl();
-  if (runnerUrl) {
-    await callRunner(
-      runnerUrl,
-      `/hosts/${encodeURIComponent(id)}`,
-      "DELETE",
-      undefined,
-      ctx.fetchImpl ?? globalThis.fetch,
-    ).catch(() => {});
-  }
   return reply({ ok: true, id: String(row.id), terminated: true });
 }

@@ -127,8 +127,12 @@ struct RemoteIdeBridgeCard: View {
         if unavailable { return "Requires updated daemon" }
         if error != nil { return "Couldn’t verify IDE bridge" }
         if let status, status.hasAnyInstalled {
+            let connected = status.entries.filter(\.connected).count
+            if connected > 0 {
+                return "Connected in \(connected) IDE\(connected == 1 ? "" : "s")"
+            }
             let count = status.installedCount
-            return "Active in \(count) IDE\(count == 1 ? "" : "s")"
+            return "Installed in \(count) IDE\(count == 1 ? "" : "s")"
         }
         return "Connect Cursor, Antigravity & VS Code"
     }

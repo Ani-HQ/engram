@@ -95,12 +95,11 @@ scripts/release-macos-dmg.sh \
   --dmg-url https://engram.ani.computer/downloads/Edith.dmg
 ```
 
-Build, sign, notarize, checksum, and generate `appcast.xml`:
+Build, sign, notarize, and staple the DMG first, then sign the final stapled DMG with Sparkle's `sign_update` and emit `appcast.xml` with `--skip-build`:
 
 ```bash
 export APPLE_SIGNING_IDENTITY="Developer ID Application: <Name> (3ST4L4QFU7)"
 export APPLE_NOTARY_PROFILE="<keychain-profile>"
-export SPARKLE_ED_SIGNATURE="<eddsa-signature-of-dmg>"
 
 scripts/release-macos-dmg.sh \
   --version 0.2.1 \
@@ -108,7 +107,19 @@ scripts/release-macos-dmg.sh \
   --dmg-url https://engram.ani.computer/downloads/Edith.dmg \
   --output-dir dist/macos \
   --notes "Release notes summary"
+
+# Compute EdDSA signature over the final stapled DMG, then regenerate appcast.xml:
+export SPARKLE_ED_SIGNATURE="<eddsa-signature-of-final-stapled-dmg>"
+scripts/release-macos-dmg.sh \
+  --skip-build \
+  --version 0.2.1 \
+  --build 5 \
+  --dmg-url https://engram.ani.computer/downloads/Edith.dmg \
+  --output-dir dist/macos \
+  --notes "Release notes summary"
 ```
+
+> Note: Sparkle 2's macOS framework (`SUFeedURL` / `SUPublicEDKey`) is not yet embedded in `Edith.app`; `appcast.xml` prepares the signed feed contract ahead of client integration.
 
 You can also regenerate `appcast.xml` standalone from an existing DMG:
 

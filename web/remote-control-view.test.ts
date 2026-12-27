@@ -2784,11 +2784,11 @@ describe('multi-host fleet switcher, SSH bootstrap, and Cloud Computer managemen
     expect(walk(dialog).some(n => n.getAttribute('data-action') === 'wake-cloud-host')).toBe(true);
     expect(walk(dialog).some(n => n.getAttribute('data-action') === 'terminate-cloud-host')).toBe(true);
 
-    // Select cloud host without binding returns requiresPairing
+    // Select cloud host without binding returns requiresPairing and never falsely switches active live host
     const sel = await client.selectHost('ch-1');
     expect(sel.ok).toBe(true);
     expect(sel.requiresPairing).toBe(true);
-    expect(client.getState().selectedHostId).toBe('ch-1');
+    expect(client.getState().selectedHostId).toBeNull();
 
     // Terminate removes host
     const term = await client.terminateCloudHost('ch-1');

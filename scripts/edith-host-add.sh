@@ -195,7 +195,7 @@ print_setup_steps() {
   echo ""
   echo "3. Generate a 5-minute pairing invitation on the remote host:"
   if [[ -n "$RELAY" ]]; then
-    echo "   engramd pair --label '$LABEL' --relay '$RELAY' --qr-ascii"
+    echo "   ENGRAMD_RELAY_URL='$RELAY' engramd pair --label '$LABEL' --qr-ascii"
   else
     echo "   engramd pair --label '$LABEL' --qr-ascii"
   fi

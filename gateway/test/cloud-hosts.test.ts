@@ -98,6 +98,9 @@ function createFixture(fetchImpl?: typeof fetch) {
       .join("?")
       .replaceAll("clock_timestamp()", "CURRENT_TIMESTAMP")
       .replaceAll("now()", "CURRENT_TIMESTAMP");
+    if (stmt.includes("pg_advisory_xact_lock")) {
+      return Promise.resolve([]);
+    }
     return db.query(stmt).all(...values);
   };
   const sql = Object.assign(query, {
@@ -185,6 +188,9 @@ describe("cloud-hosts validation helpers", () => {
       "https://[fe80::1]/org/repo",
       "https://[::ffff:127.0.0.1]/org/repo",
       "https://[::ffff:169.254.169.254]/org/repo",
+      "https://[::127.0.0.1]/org/repo",
+      "https://[64:ff9b::127.0.0.1]/org/repo",
+      "https://[2002:7f00:0001::]/org/repo",
     ];
     for (const url of rejected) {
       expect(() => validateHostRepoUrl(url)).toThrow();
@@ -414,14 +420,27 @@ describe("cloud-hosts API lifecycle and authorization", () => {
     failNext = true;
     const errRes = await f.send(makeRequest(`/api/remote/hosts/${id}/wake`, "POST"), alice);
     expect(errRes.status).toBe(502);
-    const errData = await errRes.json() as any;
-    expect(errData.ok).toBe(false);
-    expect(errData.host.status).toBe("error");
+    expect(((await errRes.json()) as any).host.status).toBe("error");
 
-    // DELETE still soft-terminates even when runner returns 500.
-    const delRes = await f.send(makeRequest(`/api/remote/hosts/${id}`, "DELETE"), alice);
-    expect(delRes.status).toBe(200);
-    expect(await delRes.json()).toEqual({ ok: true, id, terminated: true });
+    // Failed runner DELETE keeps row visible (terminated: false, HTTP 502).
+    const failDel = await f.send(makeRequest(`/api/remote/hosts/${id}`, "DELETE"), alice);
+    expect(failDel.status).toBe(502);
+    const failDelBody = await failDel.json() as any;
+    expect(failDelBody.terminated).toBe(false);
+    const afterFailDel = await (await f.send(makeRequest("/api/remote/hosts"), alice)).json() as any;
+    expect(afterFailDel.hosts.map((h: any) => h.id)).toEqual([id]);
+
+    // Non-cloudrun host never calls cloud runner even when runner URL is configured.
+    failNext = false;
+    const callsBeforeSsh = calls.length;
+    const sshRes = await f.send(makeRequest("/api/remote/hosts", "POST", { label: "My Box", provider: "linux" }), alice);
+    expect(sshRes.status).toBe(201);
+    const sshBody = await sshRes.json() as any;
+    expect(sshBody.provisioningMode).toBe("manual_ssh");
+    expect(sshBody.host.status).toBe("stopped");
+    expect(sshBody.instructions).toContain("user@your-host");
+    expect(sshBody.instructions).not.toContain("--provider");
+    expect(calls.length).toBe(callsBeforeSsh);
   });
 
   test("enforces auth, CSRF header, oauth rejection, workspace pin, canWrite, and method guards", async () => {

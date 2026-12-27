@@ -33,7 +33,7 @@ extract_plist_default() {
   local fallback="$2"
   local val
   val="$(sed -n "s/.*<key>${key}<\/key><string>\([^<]*\)<\/string>.*/\1/p" "$BUILD_DMG_SCRIPT" | head -n 1 || true)"
-  if [[ -n "$val" ]]; then
+  if [[ -n "$val" && "$val" != *'$'* ]]; then
     printf '%s' "$val"
   else
     printf '%s' "$fallback"
@@ -41,6 +41,7 @@ extract_plist_default() {
 }
 
 DRY_RUN=false
+SKIP_BUILD=false
 VERSION=""
 BUILD=""
 DMG_URL=""
@@ -53,6 +54,9 @@ while (($#)); do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      ;;
+    --skip-build)
+      SKIP_BUILD=true
       ;;
     --version)
       if [[ -z "${2:-}" || "$2" == -* ]]; then
@@ -186,7 +190,11 @@ if $DRY_RUN; then
   echo "  Signing ID:    ${APPLE_SIGNING_IDENTITY:+configured}${APPLE_SIGNING_IDENTITY:-unset (unsigned)}"
   echo "  EdDSA sig:     ${ED_SIGNATURE:+configured}${ED_SIGNATURE:-unset (omitted)}"
   echo "Plan:"
-  echo "  1. BUILD_RELEASE_ASSETS=1 bash packaging/macos/build-dmg.sh \"$DMG_PATH\""
+  if $SKIP_BUILD; then
+    echo "  1. (skipped) reuse existing DMG at \"$DMG_PATH\""
+  else
+    echo "  1. EDITH_VERSION=\"$VERSION\" EDITH_BUILD=\"$BUILD\" BUILD_RELEASE_ASSETS=1 bash packaging/macos/build-dmg.sh \"$DMG_PATH\""
+  fi
   if [[ -n "$ED_SIGNATURE" ]]; then
     echo "  2. ${APPCAST_CMD[*]} --ed-signature <redacted>"
   else
@@ -197,8 +205,10 @@ fi
 
 mkdir -p "$OUTPUT_DIR"
 
-echo "== Building Edith DMG, tarball, and SHA256SUMS.txt"
-BUILD_RELEASE_ASSETS=1 bash "$BUILD_DMG_SCRIPT" "$DMG_PATH"
+if ! $SKIP_BUILD; then
+  echo "== Building Edith DMG, tarball, and SHA256SUMS.txt"
+  EDITH_VERSION="$VERSION" EDITH_BUILD="$BUILD" BUILD_RELEASE_ASSETS=1 bash "$BUILD_DMG_SCRIPT" "$DMG_PATH"
+fi
 
 if [[ -n "$ED_SIGNATURE" ]]; then
   APPCAST_CMD+=(--ed-signature "$ED_SIGNATURE")

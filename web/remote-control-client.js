@@ -2177,10 +2177,14 @@ export function createRemoteControlClient({
     return data;
   }
 
+  let cloudHostsGen = 0;
+
   async function fetchCloudHosts() {
+    const gen = ++cloudHostsGen;
     commit({ cloudHostsLoading: true, cloudHostsError: '' });
     try {
       const data = await requestHostJson('/api/remote/hosts');
+      if (gen !== cloudHostsGen) return { ok: false, stale: true };
       const rawHosts = Array.isArray(data?.hosts) ? data.hosts : Array.isArray(data) ? data : [];
       const cloudHosts = rawHosts.map(normalizeCloudHost).filter(Boolean).filter(h => !h.terminatedAt);
       const pairedHosts = Array.isArray(data?.pairedHosts) ? data.pairedHosts : [];
@@ -2194,6 +2198,7 @@ export function createRemoteControlClient({
       });
       return { ok: true, hosts: cloudHosts, pairedHosts, runnerConfigured };
     } catch (error) {
+      if (gen !== cloudHostsGen) return { ok: false, stale: true };
       const msg = formatHostApiError(error, 'Could not load cloud hosts.');
       commit({ cloudHostsLoading: false, cloudHostsError: msg });
       return { ok: false, error: msg, status: Number(error?.status) || 0 };
@@ -2223,14 +2228,16 @@ export function createRemoteControlClient({
       ...(idleTimeoutSec !== undefined ? { idleTimeoutSec } : {}),
     };
 
+    const gen = ++cloudHostsGen;
     try {
       const data = await requestHostJson('/api/remote/hosts', {
         method: 'POST',
         body: JSON.stringify(body),
       });
+      if (gen !== cloudHostsGen) return { ok: false, stale: true };
       const runnerConfigured = data?.runnerConfigured === true;
       const instructions = cleanMultilineInstructions(
-        data?.instructions || data?.host?.instructions || '',
+        data?.instructions || data?.bootstrap?.commands?.join?.('\n') || data?.host?.instructions || '',
         4096,
       ) || '';
       const rawHost = data?.host && typeof data.host === 'object'
@@ -2270,11 +2277,13 @@ export function createRemoteControlClient({
   async function mutateCloudHostLifecycle(id, action) {
     const cleanId = typeof id === 'string' ? id.trim() : '';
     if (!cleanId) return { ok: false, error: 'Missing host id.', status: 400 };
+    const gen = ++cloudHostsGen;
     try {
       const data = await requestHostJson(`/api/remote/hosts/${encodeURIComponent(cleanId)}/${action}`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
+      if (gen !== cloudHostsGen) return { ok: false, stale: true };
       const runnerConfigured = typeof data?.runnerConfigured === 'boolean'
         ? data.runnerConfigured
         : state.cloudRunnerConfigured;
@@ -2302,10 +2311,15 @@ export function createRemoteControlClient({
   async function terminateCloudHost(id) {
     const cleanId = typeof id === 'string' ? id.trim() : '';
     if (!cleanId) return { ok: false, error: 'Missing host id.', status: 400 };
+    const gen = ++cloudHostsGen;
     try {
-      await requestHostJson(`/api/remote/hosts/${encodeURIComponent(cleanId)}`, {
+      const data = await requestHostJson(`/api/remote/hosts/${encodeURIComponent(cleanId)}`, {
         method: 'DELETE',
       });
+      if (gen !== cloudHostsGen) return { ok: false, stale: true };
+      if (data?.terminated === false) {
+        return { ok: false, error: data?.error || 'Could not terminate host.', terminated: false };
+      }
       commit(prev => ({
         ...prev,
         cloudHosts: prev.cloudHosts.filter(h => h.id !== cleanId),
@@ -2346,7 +2360,6 @@ export function createRemoteControlClient({
       return { ...res, hostId: directBinding.deviceId || targetId };
     }
     if (matched) {
-      commit({ selectedHostId: matched.id });
       return { ok: true, host: matched, requiresPairing: true };
     }
     return { ok: false, error: 'Host not found.' };

@@ -262,6 +262,8 @@ final class AppModel: ObservableObject {
             return nil
         }
         let original = scope
+        cloudHostsGeneration &+= 1
+        let gen = cloudHostsGeneration
         do {
             let response = try await gateway.createCloudHost(
                 label: label,
@@ -270,7 +272,7 @@ final class AppModel: ObservableObject {
                 repoUrl: repoUrl,
                 idleTimeoutSec: idleTimeoutSec
             )
-            guard original == scope, !Task.isCancelled else { return nil }
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return nil }
             if let configured = response.runnerConfigured {
                 cloudHostsRunnerConfigured = configured
             }
@@ -295,9 +297,11 @@ final class AppModel: ObservableObject {
             return false
         }
         let original = scope
+        cloudHostsGeneration &+= 1
+        let gen = cloudHostsGeneration
         do {
             let response = try await gateway.wakeCloudHost(id: id)
-            guard original == scope, !Task.isCancelled else { return false }
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return false }
             let merged = response.host.withProvisioning(
                 mode: response.provisioningMode,
                 instructions: response.instructions
@@ -319,9 +323,11 @@ final class AppModel: ObservableObject {
             return false
         }
         let original = scope
+        cloudHostsGeneration &+= 1
+        let gen = cloudHostsGeneration
         do {
             let response = try await gateway.sleepCloudHost(id: id)
-            guard original == scope, !Task.isCancelled else { return false }
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return false }
             let merged = response.host.withProvisioning(
                 mode: response.provisioningMode,
                 instructions: response.instructions
@@ -343,9 +349,11 @@ final class AppModel: ObservableObject {
             return false
         }
         let original = scope
+        cloudHostsGeneration &+= 1
+        let gen = cloudHostsGeneration
         do {
             let ok = try await gateway.terminateCloudHost(id: id)
-            guard original == scope, !Task.isCancelled else { return false }
+            guard original == scope, gen == cloudHostsGeneration, !Task.isCancelled else { return false }
             if ok {
                 cloudHosts.removeAll { $0.id == id }
                 cloudHostsError = nil

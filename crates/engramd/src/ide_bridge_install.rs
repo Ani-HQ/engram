@@ -66,7 +66,7 @@ const IDE_TARGETS: &[IdeTarget] = &[
         only_if_exists: false,
     },
     IdeTarget {
-        ide: "antigravity",
+        ide: "antigravity-gemini",
         label: "Antigravity (Gemini)",
         parent_rel: &[".gemini", "antigravity"],
         ext_rel: &[".gemini", "antigravity", "extensions"],
@@ -181,8 +181,16 @@ fn resolve_bundle_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
             return resolve_bundle_dir(Some(Path::new(trimmed)));
         }
     }
-    let rel = Path::new("packages/edith-ide-bridge/extension");
     if let Ok(exe) = std::env::current_exe() {
+        // 1. Shipped macOS app bundle: Edith.app/Contents/MacOS/engramd -> ../Resources/ide-bridge-extension
+        if let Some(macos_dir) = exe.parent() {
+            let bundled = macos_dir.join("../Resources/ide-bridge-extension");
+            if bundled.join("package.json").is_file() {
+                return resolve_bundle_dir(Some(&bundled));
+            }
+        }
+        // 2. Development cargo target tree ancestor (never untrusted current_dir).
+        let rel = Path::new("packages/edith-ide-bridge/extension");
         let mut cursor = exe.parent();
         while let Some(dir) = cursor {
             let candidate = dir.join(rel);
@@ -192,13 +200,7 @@ fn resolve_bundle_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
             cursor = dir.parent();
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join(rel);
-        if candidate.join("package.json").is_file() {
-            return resolve_bundle_dir(Some(&candidate));
-        }
-    }
-    Err("ide_bridge_bundle_not_found: expected packages/edith-ide-bridge/extension".to_string())
+    Err("ide_bridge_bundle_not_found: expected Edith.app/Contents/Resources/ide-bridge-extension or EDITH_IDE_BRIDGE_BUNDLE_DIR".to_string())
 }
 
 fn validate_rel_safe(rel: &Path) -> Result<(), String> {
@@ -368,11 +370,22 @@ pub fn install_extensions(
     let mut ok = true;
 
     for target in IDE_TARGETS {
-        if want.is_some_and(|w| w != target.ide) {
+        let matches_filter = match want {
+            Some("antigravity") => target.ide == "antigravity" || target.ide == "antigravity-gemini",
+            Some(w) => w == target.ide,
+            None => true,
+        };
+        if !matches_filter {
             continue;
         }
+        let parent_dir = join_rel(home, target.parent_rel);
         let ext_dir = join_rel(home, target.ext_rel);
+        let detected = path_exists_no_follow(&parent_dir) || path_exists_no_follow(&ext_dir);
         if target.only_if_exists && !path_exists_no_follow(&ext_dir) {
+            continue;
+        }
+        // On "all" (want == None), never mkdir directories for absent IDEs.
+        if want.is_none() && !detected {
             continue;
         }
         let target_path = ext_dir.join(EXTENSION_DIR_NAME);
@@ -576,7 +589,6 @@ mod tests {
 
         for rel in [
             ".cursor/extensions",
-            ".antigravity/extensions",
             ".gemini/antigravity/extensions",
             ".vscode/extensions",
         ] {
@@ -584,9 +596,11 @@ mod tests {
             assert!(dst.join("package.json").is_file(), "missing {}", dst.display());
             assert!(dst.join("dist/extension.js").is_file());
         }
+        // Absent .antigravity must not be fabricated by "all" install.
+        assert!(!home.join(".antigravity").exists());
 
         let after = inspect_status(&home, None);
-        assert!(after.iter().all(|s| s.installed));
+        assert!(after.iter().filter(|s| s.detected).all(|s| s.installed));
         let _ = fs::remove_dir_all(&root);
     }
 

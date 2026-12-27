@@ -2508,6 +2508,7 @@ mod hub_mux {
         transcript_watcher: crate::transcript_watch::TranscriptWatcher,
         sent_surfaces: HashMap<(String, String), u64>,
         ide_transcript_cursors: HashMap<String, u64>,
+        emitted_steer_failures: HashSet<String>,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -3192,6 +3193,7 @@ mod hub_mux {
                 transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
                 sent_surfaces: HashMap::new(),
                 ide_transcript_cursors: HashMap::new(),
+                emitted_steer_failures: HashSet::new(),
             }
         }
 
@@ -3485,14 +3487,24 @@ mod hub_mux {
                     }
                 }
             }
-            let notices = remote_control::take_steer_failures_matching(&active_keys);
+            let notices = remote_control::peek_steer_failures_matching(&active_keys);
             for notice in notices {
+                let dedup_key = format!("{}::{}", notice.session_id, notice.command_id_hex);
+                if self.emitted_steer_failures.contains(&dedup_key) {
+                    continue;
+                }
                 let target = self.sessions.iter().find(|(wire_id, session)| {
                     match &session.view.source {
-                        Source::Mac { key, sid, .. } => {
-                            sid.as_deref() == Some(notice.session_id.as_str())
-                                || key.as_deref() == Some(notice.session_id.as_str())
-                                || wire_id.as_str() == notice.session_id.as_str()
+                        Source::Mac { key, sid, repo, .. } => {
+                            let repo_ok = notice
+                                .repo_key
+                                .as_deref()
+                                .map(|rk| rk == repo.as_str())
+                                .unwrap_or(true);
+                            repo_ok
+                                && (sid.as_deref() == Some(notice.session_id.as_str())
+                                    || key.as_deref() == Some(notice.session_id.as_str())
+                                    || wire_id.as_str() == notice.session_id.as_str())
                         }
                         _ => wire_id.as_str() == notice.session_id.as_str(),
                     }
@@ -3509,10 +3521,18 @@ mod hub_mux {
                             timestamp_ms: now_ms(),
                         }],
                     };
-                    let _ = output.body(
-                        &session.engine,
-                        MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
-                    );
+                    if output
+                        .body(
+                            &session.engine,
+                            MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                        )
+                        .is_ok()
+                    {
+                        if self.emitted_steer_failures.len() >= 256 {
+                            self.emitted_steer_failures.clear();
+                        }
+                        self.emitted_steer_failures.insert(dedup_key);
+                    }
                 }
             }
         }

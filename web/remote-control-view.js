@@ -466,7 +466,7 @@ export function renderAddHostDialog({
       tone: 'neutral',
       glyph: icon('lock', { size: 16 }),
       title: 'Zero Tailscale required',
-      description: 'Installs engramd host-serve with outbound relay connectivity only. No Tailscale or open inbound firewall ports needed.',
+      description: 'Probes the remote machine over SSH and prints setup and pairing commands. No Tailscale or open inbound firewall ports needed.',
     }),
     h(
       'div',
@@ -1887,7 +1887,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
 
   async function copyCommandText(text, key) {
     try {
-      await globalThis.navigator?.clipboard?.writeText?.(String(text || ''));
+      const writeText = globalThis.navigator?.clipboard?.writeText;
+      if (typeof writeText !== 'function') {
+        throw new Error('clipboard_unavailable');
+      }
+      await writeText.call(globalThis.navigator.clipboard, String(text || ''));
       addHostCopiedKey = key;
       clearTimeout(addHostCopyTimer);
       addHostCopyTimer = setTimeout(() => {

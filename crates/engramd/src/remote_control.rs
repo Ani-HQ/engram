@@ -37,6 +37,7 @@ const STEER_FAILURE_TTL_MS: i64 = 120_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SteerFailureNotice {
     pub session_id: String,
+    pub repo_key: Option<String>,
     pub command_id_hex: String,
     pub message: String,
 }
@@ -49,7 +50,12 @@ struct PendingSteerFailure {
 static STEER_FAILURES: LazyLock<Mutex<VecDeque<PendingSteerFailure>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-fn push_steer_failure(session_id: String, command_id_hex: String, message: &'static str) {
+fn push_steer_failure(
+    session_id: String,
+    repo_key: Option<String>,
+    command_id_hex: String,
+    message: &'static str,
+) {
     if let Ok(mut g) = STEER_FAILURES.lock() {
         let now = now_ms();
         g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
@@ -59,12 +65,33 @@ fn push_steer_failure(session_id: String, command_id_hex: String, message: &'sta
         g.push_back(PendingSteerFailure {
             notice: SteerFailureNotice {
                 session_id,
+                repo_key,
                 command_id_hex,
                 message: message.to_string(),
             },
             created_at_ms: now,
         });
     }
+}
+
+/// Non-destructive TTL-filtered snapshot so every attached `RichMobile` viewer
+/// receives the failure notice once (deduplicated per-peer by `command_id_hex`)
+/// instead of the first poller stealing it from the originating device.
+pub(crate) fn peek_steer_failures_matching(
+    session_ids: &HashSet<String>,
+) -> Vec<SteerFailureNotice> {
+    let Ok(mut g) = STEER_FAILURES.lock() else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+    if session_ids.is_empty() {
+        return Vec::new();
+    }
+    g.iter()
+        .filter(|item| session_ids.contains(&item.notice.session_id))
+        .map(|item| item.notice.clone())
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -107,7 +134,7 @@ pub(crate) fn push_steer_failure_for_test(
     command_id_hex: String,
     message: &'static str,
 ) {
-    push_steer_failure(session_id, command_id_hex, message);
+    push_steer_failure(session_id, None, command_id_hex, message);
 }
 
 fn push_failed_claude_steer(entry: QueuedSteer) {
@@ -1061,6 +1088,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                     {
                         Ok(mut child) => {
                             let sid_wait = sid_owned.clone();
+                            let rk_wait = want_rk.map(str::to_string);
                             let cmd_hex_owned = command_id_hex.map(str::to_string);
                             thread::spawn(move || {
                                 let _guard = guard;
@@ -1099,7 +1127,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                                         } else {
                                             "Claude Code steering turn failed — queued for next tool turn"
                                         };
-                                        push_steer_failure(sid_wait.clone(), cmd_hex, msg);
+                                        push_steer_failure(sid_wait.clone(), rk_wait.clone(), cmd_hex, msg);
                                     }
                                     push_failed_claude_steer(fallback_entry);
                                 }
@@ -5118,16 +5146,23 @@ mod tests {
         let cmd_b = random_hex_id("cmd_b");
         push_steer_failure(
             sid_a.clone(),
+            Some("org/a".into()),
             cmd_a.clone(),
             "Claude Code steering turn failed — queued for next tool turn",
         );
         push_steer_failure(
             sid_b.clone(),
+            Some("org/b".into()),
             cmd_b.clone(),
             "Claude Code steering turn timed out — queued for next tool turn",
         );
         let mut only_a = HashSet::new();
         only_a.insert(sid_a.clone());
+        let peeked_a = peek_steer_failures_matching(&only_a);
+        assert_eq!(peeked_a.len(), 1);
+        assert_eq!(peeked_a[0].repo_key.as_deref(), Some("org/a"));
+        // Non-destructive peek preserves notice for other attached peers.
+        assert_eq!(peek_steer_failures_matching(&only_a).len(), 1);
         let drained_a = take_steer_failures_matching(&only_a);
         assert_eq!(drained_a.len(), 1);
         assert_eq!(drained_a[0].session_id, sid_a);
@@ -5148,6 +5183,7 @@ mod tests {
         for i in 0..(MAX_STEER_FAILURES + 10) {
             push_steer_failure(
                 overflow_sid.clone(),
+                None,
                 format!("cmd{i:04}"),
                 "Claude Code steering turn failed — queued for next tool turn",
             );

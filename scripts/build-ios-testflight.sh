@@ -230,9 +230,10 @@ echo "Exported $IPA_PATH ($(wc -c < "$IPA_PATH" | tr -d ' ') bytes)"
 
 if $UPLOAD; then
   echo "== Uploading IPA to App Store Connect / TestFlight"
+  KEY_ABS="$(cd "$(dirname "$APP_STORE_CONNECT_API_KEY_PATH")" && pwd)/$(basename "$APP_STORE_CONNECT_API_KEY_PATH")"
   KEY_DIR="$(mktemp -d)"
   trap 'rm -rf "$KEY_DIR"' EXIT
-  ln -s "$APP_STORE_CONNECT_API_KEY_PATH" "$KEY_DIR/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+  ln -s "$KEY_ABS" "$KEY_DIR/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
   API_PRIVATE_KEYS_DIR="$KEY_DIR" xcrun altool --upload-app \
     --type ios \
     --file "$IPA_PATH" \

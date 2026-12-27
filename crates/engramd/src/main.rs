@@ -509,7 +509,7 @@ fn build_ssh_bootstrap_plan(
         remote_probe.to_string(),
     ];
     let pairing_cmd = match &valid_relay {
-        Some(r) => format!("engramd pair --label '{}' --relay '{}' --qr-ascii", valid_label, r),
+        Some(r) => format!("ENGRAMD_RELAY_URL='{}' engramd pair --label '{}' --qr-ascii", r, valid_label),
         None => format!("engramd pair --label '{}' --qr-ascii", valid_label),
     };
     Ok(json!({
