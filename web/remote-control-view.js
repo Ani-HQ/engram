@@ -21,15 +21,18 @@ import {
 import {
   CLOUD_HOST_REGIONS,
   buildSshBootstrapCommand,
+  canSpawnSessions,
   cloudHostStatusMeta,
   createRemoteControlClient,
   formatDigestPrefix,
   formatHostUptime,
   hostKindMeta,
   hostProviderMeta,
+  inferHomeFromCatalog,
   statusMeta,
   tierMeta,
   validateCloudRepoUrl,
+  validateCustomSpawnPath,
 } from './remote-control-client.js';
 
 function h(tag, attrs = {}, ...children) {
@@ -300,7 +303,7 @@ export function renderAddHostDialog({
       {
         type: 'button',
         id: `rc-tab-${tab.id}`,
-        class: 'ds-tab ds-rc-tab',
+        class: 'ds-tab ds-rc-tab ds-rc-modal-tab',
         role: 'tab',
         'data-tab': tab.id,
         'aria-selected': String(selected),
@@ -800,6 +803,531 @@ export function renderAddHostDialog({
   );
 
   return dialog;
+}
+
+function handoffHostKindLabel(host) {
+  if (host?.hostKind === 'cloud' || host?.provider === 'cloudrun') return 'Cloud Computer';
+  return 'Always-on host';
+}
+
+/**
+ * Renders the accessible `+ New session` dialog with agent picker, repo picker,
+ * live-validated custom path toggle, optional initial instruction (sent via steer),
+ * loading state, and inline error banner.
+ */
+export function renderNewSessionDialog({
+  state = {},
+  draft = { agentId: '', repoId: '', useCustomPath: false, customPath: '', initialPrompt: '' },
+  localError = '',
+  onDraftChange = null,
+  onSubmit = null,
+  onRefreshCatalog = null,
+  onClose = null,
+} = {}) {
+  const catalog = state.hostCatalog || null;
+  const agents = Array.isArray(catalog?.agents) ? catalog.agents : [];
+  const repos = Array.isArray(catalog?.repos) ? catalog.repos : [];
+  const home = inferHomeFromCatalog(catalog);
+  const spawnState = state.spawnState || { phase: 'idle', error: '' };
+  const isStarting = spawnState.phase === 'starting';
+  const defaultAgent = agents.find(a => a.installed)?.id || agents[0]?.id || '';
+  const selectedAgent = draft.agentId && agents.some(a => a.id === draft.agentId) ? draft.agentId : defaultAgent;
+  const useCustomPath = Boolean(draft.useCustomPath || repos.length === 0);
+  const defaultRepo = repos[0]?.id || '';
+  const selectedRepo = draft.repoId && repos.some(r => r.id === draft.repoId) ? draft.repoId : defaultRepo;
+  const errorText = localError || (spawnState.phase === 'failed' ? spawnState.error : '');
+
+  const dialog = h('dialog', {
+    class: 'ds-dialog ds-rc-new-session-dialog',
+    'data-dialog': 'new-session',
+    'aria-labelledby': 'rc-new-session-title',
+  });
+
+  const agentSelect = h(
+    'select',
+    {
+      id: 'rc-spawn-agent',
+      name: 'agentId',
+      'data-field': 'spawn-agent',
+      disabled: isStarting || agents.every(a => !a.installed),
+    },
+    ...(agents.length > 0
+      ? agents.map(agent => {
+          const opt = h(
+            'option',
+            { value: agent.id, disabled: !agent.installed },
+            agent.installed ? agent.label : `${agent.label} (Not installed)`,
+          );
+          if (agent.id === selectedAgent) opt.setAttribute('selected', '');
+          return opt;
+        })
+      : [h('option', { value: '' }, 'No agents reported by host')]),
+  );
+  agentSelect.value = selectedAgent;
+
+  const repoSelect = h(
+    'select',
+    {
+      id: 'rc-spawn-repo',
+      name: 'repoId',
+      'data-field': 'spawn-repo',
+      disabled: isStarting || repos.length === 0,
+    },
+    ...(repos.length > 0
+      ? repos.map(repo => {
+          const opt = h('option', { value: repo.id }, `${repo.name} — ${repo.path}`);
+          if (repo.id === selectedRepo) opt.setAttribute('selected', '');
+          return opt;
+        })
+      : [h('option', { value: '' }, 'No recent repositories')]),
+  );
+  repoSelect.value = selectedRepo;
+
+  const customToggle = h('input', {
+    id: 'rc-spawn-custom-toggle',
+    type: 'checkbox',
+    'data-action': 'toggle-custom-path',
+    'data-field': 'spawn-custom-toggle',
+    disabled: isStarting || repos.length === 0,
+  });
+  customToggle.checked = useCustomPath;
+
+  const customPathInput = h('input', {
+    id: 'rc-spawn-custom-path',
+    name: 'customPath',
+    type: 'text',
+    value: draft.customPath || '',
+    placeholder: home ? `${home}/repos/project` : '/Users/you/repos/project',
+    autocomplete: 'off',
+    'data-field': 'spawn-custom-path',
+    disabled: isStarting,
+  });
+  customPathInput.value = draft.customPath || '';
+
+  const customPathError = h('p', {
+    id: 'rc-spawn-custom-path-error',
+    class: 'ds-field-error ds-rc-field-error',
+    role: 'alert',
+    hidden: true,
+  });
+
+  const repoField = h('label', { class: 'ds-field', for: 'rc-spawn-repo', hidden: useCustomPath }, 'Repository', repoSelect);
+  const customPathField = h(
+    'div',
+    { class: 'ds-rc-custom-path-group', hidden: !useCustomPath },
+    h('label', { class: 'ds-field', for: 'rc-spawn-custom-path' }, 'Folder path', customPathInput),
+    customPathError,
+  );
+
+  const promptInput = h('textarea', {
+    id: 'rc-spawn-prompt',
+    name: 'initialPrompt',
+    rows: 3,
+    placeholder: 'Optional first instruction (sent after session starts)…',
+    'data-field': 'spawn-prompt',
+    disabled: isStarting,
+  });
+  promptInput.value = draft.initialPrompt || '';
+
+  const submitBtn = h(
+    'button',
+    {
+      type: 'submit',
+      class: 'ds-button primary',
+      'data-action': 'submit-new-session',
+      disabled: isStarting || !selectedAgent,
+    },
+    icon(isStarting ? 'loader-circle' : 'plus', { size: 14, class: isStarting ? 'ds-spin' : '' }),
+    isStarting ? 'Starting…' : 'Start session',
+  );
+
+  function syncDraft() {
+    onDraftChange?.({
+      agentId: String(agentSelect.value || ''),
+      repoId: String(repoSelect.value || ''),
+      useCustomPath: Boolean(customToggle.checked),
+      customPath: String(customPathInput.value || ''),
+      initialPrompt: String(promptInput.value || ''),
+    });
+  }
+
+  function updatePathValidation() {
+    const activeCustom = Boolean(customToggle.checked);
+    repoField.hidden = activeCustom;
+    customPathField.hidden = !activeCustom;
+    if (!activeCustom) {
+      customPathInput.removeAttribute('aria-invalid');
+      customPathInput.removeAttribute('aria-describedby');
+      customPathError.hidden = true;
+      customPathError.textContent = '';
+      submitBtn.disabled = isStarting || !agentSelect.value || repos.length === 0;
+      return true;
+    }
+    const raw = String(customPathInput.value || '');
+    if (!raw.trim()) {
+      customPathInput.removeAttribute('aria-invalid');
+      customPathInput.removeAttribute('aria-describedby');
+      customPathError.hidden = true;
+      customPathError.textContent = '';
+      submitBtn.disabled = true;
+      return false;
+    }
+    const check = validateCustomSpawnPath(raw, home);
+    if (!check.ok) {
+      customPathInput.setAttribute('aria-invalid', 'true');
+      customPathInput.setAttribute('aria-describedby', 'rc-spawn-custom-path-error');
+      customPathError.hidden = false;
+      customPathError.textContent = check.error;
+      submitBtn.disabled = true;
+      return false;
+    }
+    customPathInput.removeAttribute('aria-invalid');
+    customPathInput.removeAttribute('aria-describedby');
+    customPathError.hidden = true;
+    customPathError.textContent = '';
+    submitBtn.disabled = isStarting || !agentSelect.value;
+    return true;
+  }
+
+  agentSelect.addEventListener('change', () => {
+    syncDraft();
+    updatePathValidation();
+  });
+  repoSelect.addEventListener('change', syncDraft);
+  customToggle.addEventListener('change', () => {
+    syncDraft();
+    updatePathValidation();
+  });
+  customPathInput.addEventListener('input', () => {
+    syncDraft();
+    updatePathValidation();
+  });
+  promptInput.addEventListener('input', syncDraft);
+  updatePathValidation();
+
+  const errorBanner = errorText
+    ? banner({
+        tone: 'danger',
+        glyph: icon('circle-alert', { size: 16 }),
+        title: 'Could not start session',
+        description: errorText,
+      })
+    : null;
+
+  const form = h(
+    'form',
+    {
+      class: 'ds-rc-dialog-form',
+      'data-form': 'new-session',
+      onsubmit: event => {
+        event.preventDefault();
+        if (isStarting) return;
+        const agentId = String(agentSelect.value || '').trim();
+        if (!agentId) return;
+        const activeCustom = Boolean(customToggle.checked);
+        let cwd = '';
+        let repoId = null;
+        if (activeCustom) {
+          const check = validateCustomSpawnPath(String(customPathInput.value || ''), home);
+          if (!check.ok) {
+            customPathInput.setAttribute('aria-invalid', 'true');
+            customPathInput.setAttribute('aria-describedby', 'rc-spawn-custom-path-error');
+            customPathError.hidden = false;
+            customPathError.textContent = check.error;
+            submitBtn.disabled = true;
+            return;
+          }
+          cwd = check.path;
+        } else {
+          const repo = repos.find(r => r.id === String(repoSelect.value || ''));
+          if (!repo) return;
+          cwd = repo.path;
+          repoId = repo.id;
+        }
+        onSubmit?.({
+          agentId,
+          cwd,
+          repoId,
+          initialPrompt: String(promptInput.value || '').trim(),
+        });
+      },
+    },
+    errorBanner,
+    h('label', { class: 'ds-field', for: 'rc-spawn-agent' }, 'Agent', agentSelect),
+    h(
+      'label',
+      { class: 'ds-rc-toggle-row', for: 'rc-spawn-custom-toggle' },
+      customToggle,
+      h('span', {}, 'Use custom folder path'),
+    ),
+    repoField,
+    customPathField,
+    h(
+      'label',
+      { class: 'ds-field', for: 'rc-spawn-prompt' },
+      'Initial instruction (optional)',
+      promptInput,
+      h('span', { class: 'ds-rc-inline-status' }, 'Delivered via steering after the session starts — never passed in argv.'),
+    ),
+    h(
+      'div',
+      { class: 'ds-rc-dialog-actions' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button',
+          'data-action': 'refresh-catalog',
+          disabled: isStarting,
+          onclick: () => onRefreshCatalog?.(),
+        },
+        icon('refresh-cw', { size: 13 }),
+        'Refresh catalog',
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button',
+          onclick: () => {
+            dialog.close?.();
+            onClose?.();
+          },
+        },
+        'Cancel',
+      ),
+      submitBtn,
+    ),
+  );
+
+  dialog.append(
+    h(
+      'div',
+      { class: 'ds-rc-dialog-head' },
+      h(
+        'div',
+        { class: 'ds-heading-group' },
+        h('h2', { id: 'rc-new-session-title' }, 'New session'),
+        h('p', {}, catalog?.host ? `Start an installed agent on ${catalog.host}.` : 'Start an installed agent on the connected host.'),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-icon-button',
+          'aria-label': 'Close new session dialog',
+          onclick: () => {
+            dialog.close?.();
+            onClose?.();
+          },
+        },
+        icon('x', { size: 16 }),
+      ),
+    ),
+    form,
+  );
+
+  return dialog;
+}
+
+/**
+ * Renders the compact target-host handoff dialog (`Always-on host` / `Cloud Computer`).
+ */
+export function renderHandoffDialog({
+  session = null,
+  hosts = [],
+  activeHostId = null,
+  selectedTargetId = '',
+  busy = false,
+  error = '',
+  onSelectTarget = null,
+  onSubmit = null,
+  onClose = null,
+} = {}) {
+  const candidates = (Array.isArray(hosts) ? hosts : []).filter(host => {
+    if (!host?.id) return false;
+    if (activeHostId && String(host.id).toLowerCase() === String(activeHostId).toLowerCase()) return false;
+    return true;
+  });
+  const list = candidates.length > 0 ? candidates : (Array.isArray(hosts) ? hosts : []);
+  const initialTarget = selectedTargetId && list.some(h => h.id === selectedTargetId)
+    ? selectedTargetId
+    : (list[0]?.id || '');
+
+  const dialog = h('dialog', {
+    class: 'ds-dialog ds-rc-handoff-dialog',
+    'data-dialog': 'handoff',
+    'aria-labelledby': 'rc-handoff-title',
+  });
+
+  let currentTarget = initialTarget;
+  const submitBtn = h(
+    'button',
+    {
+      type: 'submit',
+      class: 'ds-button primary',
+      'data-action': 'confirm-handoff',
+      disabled: busy || !currentTarget,
+    },
+    icon(busy ? 'loader-circle' : 'route', { size: 14, class: busy ? 'ds-spin' : '' }),
+    busy ? 'Transferring…' : 'Hand off',
+  );
+
+  const options = h(
+    'div',
+    { class: 'ds-rc-handoff-list', role: 'radiogroup', 'aria-label': 'Target host' },
+    ...list.map(host => {
+      const kindLabel = handoffHostKindLabel(host);
+      const isChecked = host.id === currentTarget;
+      const radio = h('input', {
+        type: 'radio',
+        name: 'handoffTarget',
+        value: host.id,
+        'data-field': 'handoff-target',
+        'data-host-id': host.id,
+        disabled: busy,
+      });
+      radio.checked = isChecked;
+      radio.addEventListener('change', () => {
+        if (radio.checked) {
+          currentTarget = host.id;
+          submitBtn.disabled = busy || !currentTarget;
+          onSelectTarget?.(host.id);
+        }
+      });
+      const statusInfo = cloudHostStatusMeta(host.status);
+      return h(
+        'label',
+        { class: 'ds-rc-handoff-option', 'data-host-id': host.id },
+        radio,
+        icon(host.glyph || (host.hostKind === 'cloud' ? 'cloud' : 'terminal'), { size: 15 }),
+        h(
+          'span',
+          { class: 'ds-rc-handoff-copy' },
+          h('strong', {}, host.label || host.id),
+          h('span', { class: 'ds-rc-handoff-meta' }, [kindLabel, host.region].filter(Boolean).join(' · ')),
+        ),
+        pill(host.statusLabel || statusInfo.label, { tone: statusInfo.tone }),
+      );
+    }),
+  );
+
+  const form = h(
+    'form',
+    {
+      class: 'ds-rc-dialog-form',
+      'data-form': 'handoff-session',
+      onsubmit: event => {
+        event.preventDefault();
+        if (busy || !currentTarget) return;
+        onSubmit?.(currentTarget);
+      },
+    },
+    error
+      ? banner({
+          tone: 'danger',
+          glyph: icon('circle-alert', { size: 16 }),
+          title: 'Handoff failed',
+          description: error,
+        })
+      : null,
+    options,
+    h(
+      'div',
+      { class: 'ds-rc-dialog-actions' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button',
+          onclick: () => {
+            dialog.close?.();
+            onClose?.();
+          },
+        },
+        'Cancel',
+      ),
+      submitBtn,
+    ),
+  );
+
+  dialog.append(
+    h(
+      'div',
+      { class: 'ds-rc-dialog-head' },
+      h(
+        'div',
+        { class: 'ds-heading-group' },
+        h('h2', { id: 'rc-handoff-title' }, 'Hand off session'),
+        h('p', {}, session ? `Move ${session.label} to another host with its git state and context.` : 'Choose a target host.'),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-icon-button',
+          'aria-label': 'Close handoff dialog',
+          onclick: () => {
+            dialog.close?.();
+            onClose?.();
+          },
+        },
+        icon('x', { size: 16 }),
+      ),
+    ),
+    form,
+  );
+
+  return dialog;
+}
+
+/**
+ * Renders the active handoff status banner (`Transferring…` / `Running on <host>` / error).
+ */
+export function renderHandoffStatusBanner(handoffState, hosts = [], { onSwitchHost = null } = {}) {
+  if (!handoffState || !handoffState.phase || handoffState.phase === 'idle') return null;
+  const targetHost = (Array.isArray(hosts) ? hosts : []).find(
+    h => h?.id && handoffState.targetHostId && h.id.toLowerCase() === String(handoffState.targetHostId).toLowerCase(),
+  ) || null;
+  const hostLabel = targetHost?.label || handoffState.targetHostLabel || handoffState.targetHostId || 'target host';
+
+  if (handoffState.phase === 'transferring') {
+    return banner({
+      tone: 'neutral',
+      className: 'ds-rc-handoff-banner',
+      glyph: icon('refresh-cw', { size: 16, class: 'ds-spin' }),
+      title: 'Transferring…',
+      description: `Moving session to ${hostLabel}.`,
+    });
+  }
+  if (handoffState.phase === 'running') {
+    return banner({
+      tone: 'success',
+      className: 'ds-rc-handoff-banner',
+      glyph: icon('circle-check', { size: 16 }),
+      title: `Running on ${hostLabel}`,
+      description: 'Session handoff is ready on the target host.',
+      action: h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button',
+          'data-action': 'handoff-switch-host',
+          'data-target-host-id': handoffState.targetHostId || '',
+          onclick: () => onSwitchHost?.(targetHost || { id: handoffState.targetHostId, label: hostLabel }),
+        },
+        icon('arrow-right', { size: 13 }),
+        'Switch host',
+      ),
+    });
+  }
+  return banner({
+    tone: 'danger',
+    className: 'ds-rc-handoff-banner',
+    glyph: icon('circle-alert', { size: 16 }),
+    title: 'Handoff failed',
+    description: handoffState.error || `Could not move session to ${hostLabel}.`,
+  });
 }
 
 export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {}) {
@@ -1567,6 +2095,14 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   let hostActionBusyId = '';
   let lastCloudDialogSig = '';
   let startDialog = null;
+  let newSessionDialog = null;
+  let newSessionDraft = { agentId: '', repoId: '', useCustomPath: false, customPath: '', initialPrompt: '' };
+  let newSessionLocalError = '';
+  let lastSpawnSig = '';
+  let handoffDialog = null;
+  let handoffTargetId = '';
+  let handoffBusy = false;
+  let handoffDialogError = '';
   let lastPairedBinding = null;
   const hostRevocationWarnings = new Map();
   let disposeViewSwitchIndicator = null;
@@ -2037,6 +2573,104 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     }
   }
 
+  function spawnDisabledHint(state) {
+    if (state.connectionState !== 'connected' || !state.liveDeviceId) {
+      return 'Connect a paired host to start a new session.';
+    }
+    if (!canSpawnSessions(state)) {
+      return 'Enable Start sessions for this browser in the Edith menu bar.';
+    }
+    return '';
+  }
+
+  function spawnDialogSig(st) {
+    const sp = st.spawnState || {};
+    const agentsLen = Array.isArray(st.hostCatalog?.agents) ? st.hostCatalog.agents.length : 0;
+    const reposLen = Array.isArray(st.hostCatalog?.repos) ? st.hostCatalog.repos.length : 0;
+    return `${sp.phase || 'idle'}:${sp.commandId || ''}:${sp.error || ''}:${agentsLen}:${reposLen}`;
+  }
+
+  function renderNewSessionModal({ open = false } = {}) {
+    const wasOpen = Boolean(newSessionDialog?.open);
+    newSessionDialog?.remove();
+    const state = client.getState();
+    lastSpawnSig = spawnDialogSig(state);
+    const dialog = renderNewSessionDialog({
+      state,
+      draft: newSessionDraft,
+      localError: newSessionLocalError,
+      onDraftChange: next => {
+        newSessionDraft = next;
+      },
+      onRefreshCatalog: () => {
+        const res = client.refreshHostCatalog?.();
+        if (!res?.ok) safeToast('Connect a paired host to refresh the catalog.', 'warning');
+      },
+      onSubmit: payload => {
+        newSessionLocalError = '';
+        const res = client.spawnSession?.(payload);
+        if (res && !res.ok) {
+          newSessionLocalError = res.error || 'Could not start session.';
+          renderNewSessionModal();
+        }
+      },
+      onClose: () => {
+        newSessionDialog = null;
+        newSessionLocalError = '';
+        client.resetSpawnState?.();
+      },
+    });
+    newSessionDialog = dialog;
+    document.body?.append?.(dialog);
+    if ((open || wasOpen) && typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    }
+  }
+
+  function openNewSessionDialog() {
+    newSessionLocalError = '';
+    client.resetSpawnState?.();
+    renderNewSessionModal({ open: true });
+  }
+
+  function openHandoffDialog(activeSession) {
+    handoffDialog?.remove();
+    const state = client.getState();
+    handoffDialogError = '';
+    const dialog = renderHandoffDialog({
+      session: activeSession,
+      hosts: state.hosts,
+      activeHostId: state.liveDeviceId || state.selectedHostId,
+      selectedTargetId: handoffTargetId,
+      busy: handoffBusy,
+      error: handoffDialogError,
+      onSelectTarget: id => {
+        handoffTargetId = id;
+      },
+      onSubmit: async targetId => {
+        handoffBusy = true;
+        handoffDialogError = '';
+        const res = await Promise.resolve(client.handoffSession?.(activeSession?.id || '', targetId));
+        handoffBusy = false;
+        if (res?.ok) {
+          dialog.close?.();
+          handoffDialog = null;
+          safeToast('Handoff started.');
+        } else {
+          handoffDialogError = res?.error || 'Could not hand off session.';
+          if (handoffDialog?.open) openHandoffDialog(activeSession);
+        }
+      },
+      onClose: () => {
+        handoffDialog = null;
+        handoffDialogError = '';
+      },
+    });
+    handoffDialog = dialog;
+    document.body?.append?.(dialog);
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+  }
+
   function openStartHandoffDialog(activeSession) {
     if (!client.getState().demoMode) return;
     startDialog?.remove();
@@ -2156,19 +2790,41 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     if (!active) {
       draftValues.clear();
       openDisclosures.clear();
+      const canSpawn = canSpawnSessions(state);
+      const hint = spawnDisabledHint(state);
       const emptyCopy = state.connectionState === 'connected'
         ? 'Connected · No sessions yet.'
         : state.connectionState === 'connecting'
           ? 'Connecting to host…'
           : 'Pair a device to view sessions.';
+      const emptyActions = h(
+        'div',
+        { class: 'ds-rc-empty-actions' },
+        state.connectionState === 'connected'
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button primary',
+                'data-action': 'new-session',
+                disabled: !canSpawn,
+                title: hint || 'Start a new session',
+                onclick: openNewSessionDialog,
+              },
+              icon('plus', { size: 14 }),
+              'New session',
+            )
+          : null,
+        h('button', { type: 'button', class: canSpawn ? 'ds-button' : 'ds-button primary', onclick: openPairingDialog },
+          state.liveDeviceId ? 'Manage connection' : 'Pair a device'),
+      );
       nodes.push(
         emptyState({
           glyph: icon('radio', { size: 22 }),
           title: 'No remote sessions yet',
-          description: emptyCopy,
+          description: hint && state.connectionState === 'connected' ? `${emptyCopy} ${hint}` : emptyCopy,
           variant: 'dashed',
-          action: h('button', { type: 'button', class: 'ds-button primary', onclick: openPairingDialog },
-            state.liveDeviceId ? 'Manage connection' : 'Pair a device'),
+          action: emptyActions,
         }),
       );
       root.replaceChildren(...nodes);
@@ -2291,6 +2947,15 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       ),
     );
 
+    const handoffBanner = renderHandoffStatusBanner(state.handoffState, state.hosts, {
+      onSwitchHost: handleSelectHost,
+    });
+    if (handoffBanner) nodes.push(handoffBanner);
+
+    const canSpawn = canSpawnSessions(state);
+    const spawnHint = spawnDisabledHint(state);
+    const canHandOff = Array.isArray(state.hosts) && state.hosts.length >= 2;
+
     const controlsBar = h(
       'div',
       { class: 'ds-rc-controls' },
@@ -2308,6 +2973,33 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           'button',
           {
             type: 'button',
+            class: 'ds-button primary',
+            'data-action': 'new-session',
+            disabled: !canSpawn,
+            title: spawnHint || 'Start a new session',
+            'aria-describedby': !canSpawn && spawnHint ? 'rc-new-session-hint' : null,
+            onclick: openNewSessionDialog,
+          },
+          icon('plus', { size: 14 }),
+          'New session',
+        ),
+        canHandOff
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button',
+                'data-action': 'handoff-host',
+                onclick: () => openHandoffDialog(active),
+              },
+              icon('route', { size: 14 }),
+              'Hand off',
+            )
+          : null,
+        h(
+          'button',
+          {
+            type: 'button',
             class: 'ds-button',
             'data-action': 'voice-ptt',
             'aria-pressed': String(voiceState === 'recording'),
@@ -2316,7 +3008,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           icon(voiceState === 'recording' ? 'mic-off' : 'mic', { size: 14 }),
           voiceState === 'recording' ? 'Stop voice' : 'Push to talk',
         ),
-        state.demoMode && !active.hubSession && h(
+        state.demoMode && !active.hubSession && !canHandOff && h(
           'button',
           {
             type: 'button',
@@ -2337,6 +3029,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       ),
     );
     nodes.push(controlsBar);
+    if (!canSpawn && spawnHint) {
+      nodes.push(h('p', { id: 'rc-new-session-hint', class: 'ds-rc-btn-hint' }, icon('info', { size: 12 }), spawnHint));
+    }
 
     nodes.push(
       h(
@@ -2508,6 +3203,18 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         const nextSig = cloudDialogSignature(state);
         if (nextSig !== lastCloudDialogSig) renderAddHostModal();
       }
+      if (newSessionDialog?.open) {
+        if (state.spawnState?.phase === 'succeeded') {
+          newSessionDialog.close?.();
+          newSessionDialog = null;
+          newSessionLocalError = '';
+          newSessionDraft = { agentId: '', repoId: '', useCustomPath: false, customPath: '', initialPrompt: '' };
+          safeToast('Session started.');
+        } else {
+          const nextSpawnSig = spawnDialogSig(state);
+          if (nextSpawnSig !== lastSpawnSig) renderNewSessionModal();
+        }
+      }
       render();
       const activeSess = state.sessions?.find(s => s.id === state.activeSessionId) || null;
       requestPresentationsForSession(activeSess, Boolean(state.demoMode));
@@ -2550,6 +3257,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       pairingDialog?.remove();
       addHostDialog?.remove();
       startDialog?.remove();
+      newSessionDialog?.remove();
+      handoffDialog?.remove();
       if (ownsClient) client.dispose();
     },
   };
