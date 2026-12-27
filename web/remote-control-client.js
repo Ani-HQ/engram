@@ -1530,6 +1530,396 @@ export function normalizeHostCatalog(raw) {
   };
 }
 
+export const CLOUD_HOST_PROVIDERS = Object.freeze({
+  cloudrun: Object.freeze({ id: 'cloudrun', label: 'Cloud computer', shortLabel: 'Cloud', hostKind: 'cloud', glyph: 'cloud', tone: 'accent' }),
+  ssh_host: Object.freeze({ id: 'ssh_host', label: 'SSH host', shortLabel: 'SSH', hostKind: 'linux', glyph: 'terminal', tone: 'neutral' }),
+  mac: Object.freeze({ id: 'mac', label: 'Mac', shortLabel: 'Mac', hostKind: 'mac', glyph: 'command', tone: 'neutral' }),
+  linux: Object.freeze({ id: 'linux', label: 'Linux', shortLabel: 'Linux', hostKind: 'linux', glyph: 'terminal', tone: 'neutral' }),
+});
+
+export const CLOUD_HOST_STATUSES = Object.freeze({
+  provisioning: Object.freeze({ id: 'provisioning', label: 'Provisioning', tone: 'warning', glyph: 'loader-circle' }),
+  running: Object.freeze({ id: 'running', label: 'Running', tone: 'accent', glyph: 'circle-check' }),
+  sleeping: Object.freeze({ id: 'sleeping', label: 'Sleeping', tone: 'neutral', glyph: 'pause' }),
+  stopped: Object.freeze({ id: 'stopped', label: 'Stopped', tone: 'neutral', glyph: 'square' }),
+  error: Object.freeze({ id: 'error', label: 'Error', tone: 'danger', glyph: 'circle-alert' }),
+});
+
+export const CLOUD_HOST_REGIONS = Object.freeze([
+  'us-central1',
+  'us-east1',
+  'us-west1',
+  'europe-west1',
+  'asia-northeast1',
+]);
+
+export function hostProviderMeta(provider) {
+  if (typeof provider !== 'string' || !Object.hasOwn(CLOUD_HOST_PROVIDERS, provider)) return null;
+  return CLOUD_HOST_PROVIDERS[provider];
+}
+
+export function cloudHostStatusMeta(status) {
+  if (typeof status !== 'string' || !Object.hasOwn(CLOUD_HOST_STATUSES, status)) {
+    return CLOUD_HOST_STATUSES.stopped;
+  }
+  return CLOUD_HOST_STATUSES[status];
+}
+
+function cleanMultilineInstructions(value, maxLen = 4096) {
+  if (typeof value !== 'string') return null;
+  let cleaned = '';
+  for (let i = 0; i < value.length; i++) {
+    const cp = value.charCodeAt(i);
+    if ((cp < 0x20 && cp !== 0x0a && cp !== 0x09) || (cp >= 0x7f && cp <= 0x9f)) {
+      continue;
+    }
+    cleaned += value[i];
+  }
+  const trimmed = cleaned.trim().slice(0, maxLen);
+  return trimmed || null;
+}
+
+/**
+ * Strictly validates an RFC-safe SSH target (`user@host`).
+ * Rejects leading `-`, whitespace, quotes, backticks, `;`, `|`, `&`, `$`, and shell metacharacters.
+ */
+export function validateSshTarget(target) {
+  if (typeof target !== 'string') {
+    return { ok: false, error: 'Enter an SSH target as user@host.' };
+  }
+  const trimmed = target.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter an SSH target as user@host.' };
+  }
+  if (trimmed.length > 318) {
+    return { ok: false, error: 'SSH target is too long.' };
+  }
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'SSH target cannot start with a hyphen.' };
+  }
+  if (/[\s\x00-\x1f\x7f;|&$`'"\\(){}[\]<>!*?~#:/]/.test(trimmed)) {
+    return { ok: false, error: 'SSH target contains invalid characters. Use user@host only.' };
+  }
+  const parts = trimmed.split('@');
+  if (parts.length !== 2) {
+    return { ok: false, error: 'Use exact user@host format with a single @.' };
+  }
+  const [user, host] = parts;
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(user) || user.startsWith('-') || user === '.' || user === '..') {
+    return { ok: false, error: 'Username must be 1–64 safe characters (letters, numbers, ., _, -).' };
+  }
+  if (!/^[A-Za-z0-9.-]{1,253}$/.test(host) || host.startsWith('-') || host.endsWith('-') || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+    return { ok: false, error: 'Hostname must be a valid DNS name or IPv4 address.' };
+  }
+  const labels = host.split('.');
+  for (const label of labels) {
+    if (!label || label.length > 63 || label.startsWith('-') || label.endsWith('-')) {
+      return { ok: false, error: 'Hostname contains an invalid label.' };
+    }
+  }
+  if (labels.length === 4 && labels.every(l => /^\d+$/.test(l))) {
+    for (const octet of labels) {
+      const n = Number(octet);
+      if (!Number.isInteger(n) || n < 0 || n > 255) {
+        return { ok: false, error: 'IPv4 octet must be between 0 and 255.' };
+      }
+    }
+  }
+  return { ok: true, target: `${user}@${host}`, user, host };
+}
+
+export function validateHostLabel(label, { maxLen = 64, required = false } = {}) {
+  if (label == null || label === '') {
+    return required ? { ok: false, error: 'Host label is required.' } : { ok: true, label: '' };
+  }
+  if (typeof label !== 'string') {
+    return { ok: false, error: 'Host label must be text.' };
+  }
+  const trimmed = label.trim();
+  if (!trimmed) {
+    return required ? { ok: false, error: 'Host label is required.' } : { ok: true, label: '' };
+  }
+  if (hasDisallowedTitleControlChar(trimmed)) {
+    return { ok: false, error: 'Host label cannot contain control characters.' };
+  }
+  if (trimmed.length > maxLen) {
+    return { ok: false, error: `Host label must be ${maxLen} characters or fewer.` };
+  }
+  return { ok: true, label: trimmed };
+}
+
+export function validateSshRelayUrl(relayUrl) {
+  if (relayUrl == null || String(relayUrl).trim() === '') {
+    return { ok: true, relayUrl: '' };
+  }
+  if (typeof relayUrl !== 'string') {
+    return { ok: false, error: 'Relay URL must be text.' };
+  }
+  const trimmed = relayUrl.trim();
+  if (/\s/.test(trimmed) || hasDisallowedTitleControlChar(trimmed) || trimmed.length > 2048) {
+    return { ok: false, error: 'Relay URL must not contain whitespace or control characters.' };
+  }
+  if (!/^wss:\/\//i.test(trimmed)) {
+    return { ok: false, error: 'Relay URL must use wss://.' };
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { ok: false, error: 'Relay URL must not include query strings or fragments.' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'wss:' || !parsed.hostname) {
+      return { ok: false, error: 'Relay URL must be a valid wss:// URL.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'Relay URL must not include embedded credentials.' };
+    }
+    return { ok: true, relayUrl: trimmed };
+  } catch {
+    return { ok: false, error: 'Relay URL must be a valid wss:// URL.' };
+  }
+}
+
+function isPrivateOrLocalHostname(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (/^(fc|fd|fe80)/i.test(h) && h.includes(':')) return true;
+  return false;
+}
+
+export function validateCloudRepoUrl(repoUrl) {
+  if (repoUrl == null || String(repoUrl).trim() === '') {
+    return { ok: true, repoUrl: null };
+  }
+  if (typeof repoUrl !== 'string') {
+    return { ok: false, error: 'Repository URL must be text.' };
+  }
+  const trimmed = repoUrl.trim();
+  if (hasDisallowedTitleControlChar(trimmed) || /\s/.test(trimmed) || trimmed.length > 512) {
+    return { ok: false, error: 'Repository URL contains invalid characters.' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Repository URL must use https://.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'Repository URL must not include embedded credentials.' };
+    }
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return { ok: false, error: 'Repository URL cannot point to localhost or a private network address.' };
+    }
+    return { ok: true, repoUrl: parsed.toString() };
+  } catch {
+    return { ok: false, error: 'Enter a valid https:// repository URL.' };
+  }
+}
+
+export function shellQuoteSingle(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Builds a shell-safe bootstrap command referencing `scripts/edith-host-add.sh`
+ * and `engramd host-bootstrap`. Returns `{ ok: false, error }` when invalid.
+ */
+export function buildSshBootstrapCommand({ target, label = '', relayUrl = '' } = {}) {
+  const targetCheck = validateSshTarget(target);
+  if (!targetCheck.ok) return targetCheck;
+
+  const labelCheck = validateHostLabel(label, { maxLen: 64, required: false });
+  if (!labelCheck.ok) return labelCheck;
+  if (labelCheck.label && !/^[A-Za-z0-9._ -]{1,64}$/.test(labelCheck.label)) {
+    return { ok: false, error: 'Label may only contain letters, numbers, spaces, dots, hyphens, and underscores.' };
+  }
+
+  const relayCheck = validateSshRelayUrl(relayUrl);
+  if (!relayCheck.ok) return relayCheck;
+
+  const scriptArgs = [shellQuoteSingle(targetCheck.target)];
+  const cliArgs = [shellQuoteSingle(targetCheck.target)];
+  if (labelCheck.label) {
+    scriptArgs.push('--label', shellQuoteSingle(labelCheck.label));
+    cliArgs.push('--label', shellQuoteSingle(labelCheck.label));
+  }
+  if (relayCheck.relayUrl) {
+    scriptArgs.push('--relay', shellQuoteSingle(relayCheck.relayUrl));
+    cliArgs.push('--relay', shellQuoteSingle(relayCheck.relayUrl));
+  }
+
+  return {
+    ok: true,
+    target: targetCheck.target,
+    label: labelCheck.label,
+    relayUrl: relayCheck.relayUrl,
+    command: `scripts/edith-host-add.sh ${scriptArgs.join(' ')}`,
+    cliCommand: `engramd host-bootstrap ${cliArgs.join(' ')}`,
+  };
+}
+
+/**
+ * Validates and normalizes a `/api/remote/hosts` host record.
+ * Whitelists known fields so unexpected credentials or tokens are never retained.
+ */
+export function normalizeCloudHost(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id || id.length > 128 || hasDisallowedTitleControlChar(id)) return null;
+  const provider = typeof raw.provider === 'string' && Object.hasOwn(CLOUD_HOST_PROVIDERS, raw.provider)
+    ? raw.provider
+    : null;
+  if (!provider) return null;
+  const label = cleanHostText(raw.label, 80);
+  if (!label) return null;
+  const status = typeof raw.status === 'string' && Object.hasOwn(CLOUD_HOST_STATUSES, raw.status)
+    ? raw.status
+    : 'stopped';
+  const region = cleanHostText(raw.region, 32) || (provider === 'cloudrun' ? 'us-central1' : '');
+  const relayHostId = cleanHostText(raw.relayHostId ?? raw.relay_host_id, 128) || null;
+  const repoUrlRaw = raw.repoUrl ?? raw.repo_url;
+  const repoUrl = typeof repoUrlRaw === 'string' && repoUrlRaw.trim() ? cleanHostText(repoUrlRaw, 512) : null;
+  const idleRaw = raw.idleTimeoutSec ?? raw.idle_timeout_sec;
+  const idleTimeoutSec = typeof idleRaw === 'number' && Number.isSafeInteger(idleRaw) && idleRaw >= 300 && idleRaw <= 86400
+    ? idleRaw
+    : null;
+  const lastActiveAt = cleanHostText(raw.lastActiveAt ?? raw.last_active_at, 64) || null;
+  const createdAt = cleanHostText(raw.createdAt ?? raw.created_at, 64) || null;
+  const updatedAt = cleanHostText(raw.updatedAt ?? raw.updated_at, 64) || null;
+  const terminatedAt = cleanHostText(raw.terminatedAt ?? raw.terminated_at, 64) || null;
+  const provisioningMode = cleanHostText(raw.provisioningMode ?? raw.provisioning_mode, 32) || null;
+  const instructions = cleanMultilineInstructions(raw.instructions, 4096);
+  const message = cleanHostText(raw.message, 400) || null;
+  const hostKind = CLOUD_HOST_PROVIDERS[provider].hostKind;
+
+  return {
+    id,
+    label,
+    provider,
+    hostKind,
+    region,
+    status,
+    relayHostId,
+    repoUrl,
+    idleTimeoutSec,
+    lastActiveAt,
+    createdAt,
+    updatedAt,
+    terminatedAt,
+    provisioningMode,
+    instructions,
+    message,
+  };
+}
+
+/**
+ * Combines locally paired bindings and fetched `/api/remote/hosts` records into a unified fleet list.
+ */
+export function buildFleetHosts({
+  bindings = {},
+  devices = [],
+  cloudHosts = [],
+  hostCatalog = null,
+  liveDeviceId = null,
+  connectionState = 'idle',
+  selectedHostId = null,
+} = {}) {
+  const hosts = [];
+  const seenIds = new Set();
+  const seenRelayHostIds = new Set();
+  const deviceById = new Map();
+  for (const dev of Array.isArray(devices) ? devices : []) {
+    const devId = String(dev?.id || dev?.device_id || '').trim().toLowerCase();
+    if (devId) deviceById.set(devId, dev);
+  }
+  const activeLiveId = liveDeviceId ? String(liveDeviceId).trim().toLowerCase() : '';
+
+  for (const [key, binding] of Object.entries(bindings && typeof bindings === 'object' ? bindings : {})) {
+    if (!binding || typeof binding !== 'object') continue;
+    const deviceId = String(binding.deviceId || key || '').trim();
+    if (!deviceId) continue;
+    const lowerId = deviceId.toLowerCase();
+    if (seenIds.has(lowerId)) continue;
+    const dev = deviceById.get(lowerId);
+    if (dev?.revokedAt) continue;
+
+    seenIds.add(lowerId);
+    const isLive = Boolean(activeLiveId && lowerId === activeLiveId && connectionState === 'connected');
+    const isConnecting = Boolean(activeLiveId && lowerId === activeLiveId && connectionState === 'connecting');
+    const catalogKind = isLive ? hostKindMeta(hostCatalog?.hostKind)?.id : null;
+    const hostKind = catalogKind || (binding.hostKind && Object.hasOwn(HOST_KINDS, binding.hostKind) ? binding.hostKind : 'mac');
+    const kindInfo = HOST_KINDS[hostKind] || HOST_KINDS.mac;
+    const hostLabel = cleanHostText(
+      (isLive && hostCatalog?.host) || binding.label || dev?.label || dev?.name || `Paired host`,
+      80,
+    ) || 'Paired host';
+    const relayHostId = cleanHostText(binding.hostId || binding.routingId || '', 128) || null;
+    if (relayHostId) seenRelayHostIds.add(relayHostId.toLowerCase());
+
+    const active = selectedHostId
+      ? String(selectedHostId).toLowerCase() === lowerId
+      : isLive || isConnecting;
+
+    hosts.push({
+      id: deviceId,
+      source: 'paired',
+      label: hostLabel,
+      provider: hostKind === 'cloud' ? 'cloudrun' : hostKind,
+      hostKind,
+      glyph: kindInfo.glyph,
+      status: isLive ? 'running' : isConnecting ? 'provisioning' : 'stopped',
+      statusLabel: isLive ? 'Connected' : isConnecting ? 'Connecting' : 'Paired',
+      active,
+      connected: isLive,
+      deviceId,
+      routingId: binding.routingId || '',
+      region: '',
+      repoUrl: null,
+      binding,
+      cloudHost: null,
+    });
+  }
+
+  for (const rawHost of Array.isArray(cloudHosts) ? cloudHosts : []) {
+    const ch = normalizeCloudHost(rawHost);
+    if (!ch || ch.terminatedAt) continue;
+    const lowerId = ch.id.toLowerCase();
+    if (seenIds.has(lowerId)) continue;
+    if (ch.relayHostId && seenRelayHostIds.has(ch.relayHostId.toLowerCase())) continue;
+    seenIds.add(lowerId);
+
+    const statusInfo = cloudHostStatusMeta(ch.status);
+    const kindInfo = HOST_KINDS[ch.hostKind] || HOST_KINDS.linux;
+    const active = selectedHostId ? String(selectedHostId).toLowerCase() === lowerId : false;
+
+    hosts.push({
+      id: ch.id,
+      source: 'cloud',
+      label: ch.label,
+      provider: ch.provider,
+      hostKind: ch.hostKind,
+      glyph: kindInfo.glyph,
+      status: ch.status,
+      statusLabel: statusInfo.label,
+      active,
+      connected: ch.status === 'running',
+      deviceId: '',
+      routingId: ch.relayHostId || '',
+      region: ch.region,
+      repoUrl: ch.repoUrl,
+      binding: null,
+      cloudHost: ch,
+    });
+  }
+
+  return hosts;
+}
+
 function sessionDisplay(raw) {
   const clean = value => typeof value === 'string' ? value.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim() : '';
   const label = clean(raw?.label) || clean(raw?.title);
@@ -1623,6 +2013,14 @@ export function createRemoteControlClient({
     },
     devices: [],
     bindings: readStoredBindings(keyScope),
+    hosts: [],
+    pairedHosts: [],
+    cloudHosts: [],
+    cloudHostsLoading: false,
+    cloudHostsError: '',
+    cloudRunnerConfigured: false,
+    cloudInstructions: '',
+    selectedHostId: null,
     liveDeviceId: null,
     hostCatalog: null,
     pairingOffer: null,
@@ -1640,8 +2038,18 @@ export function createRemoteControlClient({
       nextState.metrics.meanInteractionMs,
       wasmMod,
     );
+    const hosts = buildFleetHosts({
+      bindings: nextState.bindings,
+      devices: nextState.devices,
+      cloudHosts: nextState.cloudHosts,
+      hostCatalog: nextState.hostCatalog,
+      liveDeviceId: nextState.liveDeviceId,
+      connectionState: nextState.connectionState,
+      selectedHostId: nextState.selectedHostId,
+    });
     return {
       ...nextState,
+      hosts,
       metrics: {
         ...nextState.metrics,
         maxParallelAgents: fanOut,
@@ -1724,8 +2132,224 @@ export function createRemoteControlClient({
     ]);
     wasmMod = loadedWasm;
     commit({ signingStatus: keyInfo.status });
-    await Promise.allSettled([loadDevices(), loadDemoSessions()]);
+    await Promise.allSettled([loadDevices(), loadDemoSessions(), fetchCloudHosts()]);
     return state;
+  }
+
+  function formatHostApiError(error, fallback) {
+    const status = Number(error?.status) || 0;
+    if (status === 401) return 'Sign in again to manage hosts.';
+    if (status === 403) return 'Managing hosts requires write access in this workspace.';
+    if (status === 404) return 'Cloud hosts API is unavailable on this gateway.';
+    if (status === 409) return error?.message && !error.message.startsWith('Request failed') ? error.message : 'Host limit reached or conflict detected.';
+    if (status === 503) return 'Cloud host runner is temporarily unavailable.';
+    return error?.message || fallback;
+  }
+
+  async function requestHostJson(url, options = {}) {
+    if (typeof apiFetch !== 'function') throw new Error('Network client unavailable.');
+    const method = String(options.method || 'GET').toUpperCase();
+    const headers = {
+      Accept: 'application/json',
+      ...(method !== 'GET' && method !== 'HEAD' ? { 'X-Engram-Console': '1' } : {}),
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    };
+    const response = await apiFetch(url, {
+      ...options,
+      credentials: 'same-origin',
+      headers,
+    });
+    if (response?.status === 401) {
+      onAuthError?.();
+    }
+    let data = null;
+    if (response?.status !== 204) {
+      try { data = await response.json(); } catch { data = null; }
+    }
+    if (!response?.ok) {
+      const serverMsg = typeof data?.error === 'string' && data.error.trim() ? data.error.trim() : '';
+      const err = new Error(serverMsg || `Request failed (${response?.status || 'network'})`);
+      err.status = response?.status || 0;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function fetchCloudHosts() {
+    commit({ cloudHostsLoading: true, cloudHostsError: '' });
+    try {
+      const data = await requestHostJson('/api/remote/hosts');
+      const rawHosts = Array.isArray(data?.hosts) ? data.hosts : Array.isArray(data) ? data : [];
+      const cloudHosts = rawHosts.map(normalizeCloudHost).filter(Boolean).filter(h => !h.terminatedAt);
+      const pairedHosts = Array.isArray(data?.pairedHosts) ? data.pairedHosts : [];
+      const runnerConfigured = data?.runnerConfigured === true;
+      commit({
+        cloudHosts,
+        pairedHosts,
+        cloudRunnerConfigured: runnerConfigured,
+        cloudHostsLoading: false,
+        cloudHostsError: '',
+      });
+      return { ok: true, hosts: cloudHosts, pairedHosts, runnerConfigured };
+    } catch (error) {
+      const msg = formatHostApiError(error, 'Could not load cloud hosts.');
+      commit({ cloudHostsLoading: false, cloudHostsError: msg });
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  async function createCloudHost(payload = {}) {
+    const provider = typeof payload.provider === 'string' && Object.hasOwn(CLOUD_HOST_PROVIDERS, payload.provider)
+      ? payload.provider
+      : 'cloudrun';
+    const labelCheck = validateHostLabel(payload.label, { maxLen: 80, required: true });
+    if (!labelCheck.ok) return { ok: false, error: labelCheck.error, status: 400 };
+    const repoCheck = validateCloudRepoUrl(payload.repoUrl);
+    if (!repoCheck.ok) return { ok: false, error: repoCheck.error, status: 400 };
+    const region = typeof payload.region === 'string' && /^[a-z0-9-]{2,32}$/.test(payload.region.trim())
+      ? payload.region.trim()
+      : 'us-central1';
+    const idleTimeoutSec = typeof payload.idleTimeoutSec === 'number' && Number.isSafeInteger(payload.idleTimeoutSec)
+      ? Math.min(86400, Math.max(300, payload.idleTimeoutSec))
+      : undefined;
+
+    const body = {
+      label: labelCheck.label,
+      provider,
+      ...(provider === 'cloudrun' ? { region } : {}),
+      ...(repoCheck.repoUrl ? { repoUrl: repoCheck.repoUrl } : {}),
+      ...(idleTimeoutSec !== undefined ? { idleTimeoutSec } : {}),
+    };
+
+    try {
+      const data = await requestHostJson('/api/remote/hosts', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const runnerConfigured = data?.runnerConfigured === true;
+      const instructions = cleanMultilineInstructions(
+        data?.instructions || data?.host?.instructions || '',
+        4096,
+      ) || '';
+      const rawHost = data?.host && typeof data.host === 'object'
+        ? {
+            ...data.host,
+            ...(data.provisioningMode && !data.host.provisioningMode ? { provisioningMode: data.provisioningMode } : {}),
+            ...(instructions && !data.host.instructions ? { instructions } : {}),
+          }
+        : null;
+      const host = rawHost ? normalizeCloudHost(rawHost) : null;
+      commit(prev => {
+        const nextCloud = host
+          ? [host, ...prev.cloudHosts.filter(h => h.id !== host.id)]
+          : prev.cloudHosts;
+        return {
+          ...prev,
+          cloudHosts: nextCloud,
+          cloudRunnerConfigured: runnerConfigured,
+          cloudInstructions: instructions || prev.cloudInstructions,
+          cloudHostsError: '',
+        };
+      });
+      return {
+        ok: true,
+        runnerConfigured,
+        provisioningMode: data?.provisioningMode || host?.provisioningMode || null,
+        instructions,
+        host,
+      };
+    } catch (error) {
+      const msg = formatHostApiError(error, 'Could not create host.');
+      commit({ cloudHostsError: msg });
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  async function mutateCloudHostLifecycle(id, action) {
+    const cleanId = typeof id === 'string' ? id.trim() : '';
+    if (!cleanId) return { ok: false, error: 'Missing host id.', status: 400 };
+    try {
+      const data = await requestHostJson(`/api/remote/hosts/${encodeURIComponent(cleanId)}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const runnerConfigured = typeof data?.runnerConfigured === 'boolean'
+        ? data.runnerConfigured
+        : state.cloudRunnerConfigured;
+      const host = data?.host ? normalizeCloudHost(data.host) : null;
+      const message = cleanHostText(data?.message, 400) || '';
+      commit(prev => ({
+        ...prev,
+        cloudRunnerConfigured: runnerConfigured,
+        cloudHosts: host
+          ? prev.cloudHosts.map(h => (h.id === host.id ? { ...host, ...(message && !host.message ? { message } : {}) } : h))
+          : prev.cloudHosts,
+        cloudHostsError: '',
+      }));
+      return { ok: true, runnerConfigured, host, message };
+    } catch (error) {
+      const msg = formatHostApiError(error, `Could not ${action} host.`);
+      commit({ cloudHostsError: msg });
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  const wakeCloudHost = id => mutateCloudHostLifecycle(id, 'wake');
+  const sleepCloudHost = id => mutateCloudHostLifecycle(id, 'sleep');
+
+  async function terminateCloudHost(id) {
+    const cleanId = typeof id === 'string' ? id.trim() : '';
+    if (!cleanId) return { ok: false, error: 'Missing host id.', status: 400 };
+    try {
+      await requestHostJson(`/api/remote/hosts/${encodeURIComponent(cleanId)}`, {
+        method: 'DELETE',
+      });
+      commit(prev => ({
+        ...prev,
+        cloudHosts: prev.cloudHosts.filter(h => h.id !== cleanId),
+        selectedHostId: prev.selectedHostId === cleanId ? null : prev.selectedHostId,
+        cloudHostsError: '',
+      }));
+      return { ok: true, id: cleanId, terminated: true };
+    } catch (error) {
+      const msg = formatHostApiError(error, 'Could not terminate host.');
+      commit({ cloudHostsError: msg });
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  async function selectHost(bindingOrId) {
+    if (bindingOrId && typeof bindingOrId === 'object') {
+      const deviceId = String(bindingOrId.deviceId || '').trim();
+      if (!deviceId || !bindingOrId.relayUrl) {
+        return { ok: false, error: 'Host binding is incomplete.' };
+      }
+      commit({ selectedHostId: deviceId });
+      const res = await connectLive(bindingOrId);
+      return { ...res, hostId: deviceId };
+    }
+    const targetId = typeof bindingOrId === 'string' ? bindingOrId.trim() : '';
+    if (!targetId) return { ok: false, error: 'Missing host id.' };
+    const lowerId = targetId.toLowerCase();
+    const matched = state.hosts.find(h => h.id.toLowerCase() === lowerId) || null;
+    if (matched?.binding?.relayUrl) {
+      commit({ selectedHostId: matched.id });
+      const res = await connectLive(matched.binding);
+      return { ...res, host: matched };
+    }
+    const directBinding = state.bindings?.[targetId] || state.bindings?.[lowerId] || null;
+    if (directBinding?.relayUrl) {
+      commit({ selectedHostId: directBinding.deviceId || targetId });
+      const res = await connectLive(directBinding);
+      return { ...res, hostId: directBinding.deviceId || targetId };
+    }
+    if (matched) {
+      commit({ selectedHostId: matched.id });
+      return { ok: true, host: matched, requiresPairing: true };
+    }
+    return { ok: false, error: 'Host not found.' };
   }
 
   async function loadDevices() {
@@ -3354,6 +3978,12 @@ export function createRemoteControlClient({
     init,
     loadDevices,
     loadDemoSessions,
+    fetchCloudHosts,
+    createCloudHost,
+    wakeCloudHost,
+    sleepCloudHost,
+    terminateCloudHost,
+    selectHost,
     requestPairingOffer,
     completePairing,
     fetchRelayToken,

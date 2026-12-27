@@ -19,12 +19,17 @@ import {
   terminalGrid,
 } from './design-system.js';
 import {
+  CLOUD_HOST_REGIONS,
+  buildSshBootstrapCommand,
+  cloudHostStatusMeta,
   createRemoteControlClient,
   formatDigestPrefix,
   formatHostUptime,
   hostKindMeta,
+  hostProviderMeta,
   statusMeta,
   tierMeta,
+  validateCloudRepoUrl,
 } from './remote-control-client.js';
 
 function h(tag, attrs = {}, ...children) {
@@ -118,6 +123,683 @@ export function renderHostBadge(hostCatalog) {
     hostPill,
     caption ? h('span', { class: 'ds-rc-host-meta' }, caption) : null,
   );
+}
+
+/**
+ * Renders the sleek Multi-Host Switcher bar with compact host pills
+ * (kind icon, status dot, active state) and a trailing `+ Add host` button.
+ */
+export function renderHostSwitcher(hosts, activeHostId, { onSelectHost, onAddHost, loading = false } = {}) {
+  const list = Array.isArray(hosts) ? hosts : [];
+  const bar = h('section', {
+    class: 'ds-rc-host-switcher',
+    role: 'region',
+    'aria-label': 'Fleet hosts',
+  });
+  const pills = h('div', {
+    class: 'ds-rc-host-pills',
+    role: 'group',
+    'aria-label': 'Select host',
+  });
+
+  if (list.length === 0) {
+    pills.append(
+      h(
+        'span',
+        { class: 'ds-rc-host-switcher-empty' },
+        icon('terminal', { size: 13 }),
+        loading ? 'Loading hosts…' : 'No hosts connected yet',
+      ),
+    );
+  } else {
+    for (const host of list) {
+      if (!host || typeof host !== 'object') continue;
+      const hostId = String(host.id || '');
+      const kind = hostKindMeta(host.hostKind) || hostKindMeta('linux');
+      const glyph = host.glyph || kind?.glyph || 'terminal';
+      const status = String(host.status || 'stopped');
+      const statusLabel = String(host.statusLabel || cloudHostStatusMeta(status).label);
+      const isActive = activeHostId != null
+        ? String(activeHostId).toLowerCase() === hostId.toLowerCase()
+        : Boolean(host.active);
+      const titleParts = [host.label || hostId, kind?.label, statusLabel, host.region].filter(Boolean);
+
+      pills.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'ds-rc-host-chip',
+            'data-host-id': hostId,
+            'data-host-kind': kind?.id || 'linux',
+            'data-host-status': status,
+            'data-focus-key': `host:${hostId}`,
+            'aria-pressed': String(isActive),
+            'aria-label': `${host.label || hostId} (${statusLabel})`,
+            title: titleParts.join(' · '),
+            onclick: () => onSelectHost?.(host),
+          },
+          icon(glyph, { size: 13, class: 'ds-rc-host-chip-icon' }),
+          h('span', { class: 'ds-rc-host-dot', 'data-status': status, 'aria-hidden': 'true' }),
+          h('span', { class: 'ds-rc-host-chip-label' }, host.label || hostId),
+          h('span', { class: 'ds-rc-host-chip-status' }, statusLabel),
+        ),
+      );
+    }
+  }
+
+  const addBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'ds-button ds-rc-host-add',
+      'data-action': 'add-host',
+      'data-focus-key': 'host:add',
+      onclick: () => onAddHost?.(),
+    },
+    icon('plus', { size: 14 }),
+    'Add host',
+  );
+
+  bar.append(pills, addBtn);
+  return bar;
+}
+
+const ADD_HOST_TABS = Object.freeze([
+  Object.freeze({ id: 'pair', label: 'Pair Mac / Linux', glyph: 'key-round' }),
+  Object.freeze({ id: 'ssh', label: 'SSH Host (No Tailscale)', glyph: 'terminal' }),
+  Object.freeze({ id: 'cloud', label: 'Cloud Computer', glyph: 'cloud' }),
+]);
+
+function renderCommandBlock({ label, command, copyKey, copiedKey, onCopy }) {
+  const isCopied = Boolean(copiedKey && copiedKey === copyKey);
+  return h(
+    'div',
+    { class: 'ds-rc-cmd-wrap', 'data-cmd-key': copyKey },
+    h(
+      'div',
+      { class: 'ds-rc-cmd-head' },
+      h('span', { class: 'ds-rc-cmd-label' }, label),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-button ds-rc-cmd-copy',
+          'data-action': 'copy-command',
+          'data-copy-key': copyKey,
+          onclick: () => onCopy?.(command, copyKey),
+        },
+        icon(isCopied ? 'check' : 'copy', { size: 13 }),
+        isCopied ? 'Copied' : 'Copy',
+      ),
+    ),
+    h('pre', { class: 'ds-rc-cmd-box' }, h('code', {}, command)),
+  );
+}
+
+/**
+ * Renders the accessible `+ Add host` dialog with 3 keyboard-navigable tabs:
+ * Pair Mac / Linux, SSH Host (No Tailscale), and Cloud Computer.
+ */
+export function renderAddHostDialog({
+  state = {},
+  initialTab = 'pair',
+  sshDraft = { target: '', label: '', relayUrl: '' },
+  cloudDraft = { label: '', region: 'us-central1', repoUrl: '' },
+  copiedKey = '',
+  cloudFormError = '',
+  cloudBusy = false,
+  hostActionBusyId = '',
+  pairingPanel = null,
+  onTabChange = null,
+  onClose = null,
+  onOpenPairing = null,
+  onCopy = null,
+  onSshDraftChange = null,
+  onCloudDraftChange = null,
+  onCreateCloudHost = null,
+  onWakeCloudHost = null,
+  onSleepCloudHost = null,
+  onTerminateCloudHost = null,
+  onRefreshCloudHosts = null,
+} = {}) {
+  const validTab = ADD_HOST_TABS.some(t => t.id === initialTab) ? initialTab : 'pair';
+  const dialog = h('dialog', {
+    class: 'ds-dialog ds-rc-add-host-dialog',
+    'data-dialog': 'add-host',
+    'aria-labelledby': 'rc-add-host-title',
+  });
+
+  const tabButtons = [];
+  const tabPanels = new Map();
+
+  function activateTab(tabId, { focus = false } = {}) {
+    if (!ADD_HOST_TABS.some(t => t.id === tabId)) return;
+    for (const btn of tabButtons) {
+      const selected = btn.getAttribute('data-tab') === tabId;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
+      if (selected && focus) btn.focus?.();
+    }
+    for (const [id, panel] of tabPanels.entries()) {
+      panel.hidden = id !== tabId;
+    }
+    onTabChange?.(tabId);
+  }
+
+  const tabList = h('div', {
+    class: 'ds-tabs ds-rc-tabs',
+    role: 'tablist',
+    'aria-label': 'Add host options',
+  });
+
+  ADD_HOST_TABS.forEach((tab, index) => {
+    const selected = tab.id === validTab;
+    const btn = h(
+      'button',
+      {
+        type: 'button',
+        id: `rc-tab-${tab.id}`,
+        class: 'ds-tab ds-rc-tab',
+        role: 'tab',
+        'data-tab': tab.id,
+        'aria-selected': String(selected),
+        'aria-controls': `rc-panel-${tab.id}`,
+        tabindex: selected ? '0' : '-1',
+        onclick: () => activateTab(tab.id),
+        onkeydown: event => {
+          const key = event?.key;
+          let nextIdx = -1;
+          if (key === 'ArrowRight') nextIdx = (index + 1) % ADD_HOST_TABS.length;
+          else if (key === 'ArrowLeft') nextIdx = (index - 1 + ADD_HOST_TABS.length) % ADD_HOST_TABS.length;
+          else if (key === 'Home') nextIdx = 0;
+          else if (key === 'End') nextIdx = ADD_HOST_TABS.length - 1;
+          if (nextIdx >= 0) {
+            event.preventDefault?.();
+            activateTab(ADD_HOST_TABS[nextIdx].id, { focus: true });
+          }
+        },
+      },
+      icon(tab.glyph, { size: 14 }),
+      tab.label,
+    );
+    tabButtons.push(btn);
+    tabList.append(btn);
+  });
+
+  // Tab 1: Pair Mac / Linux
+  const pairPanel = h(
+    'section',
+    {
+      id: 'rc-panel-pair',
+      class: 'ds-rc-tabpanel',
+      role: 'tabpanel',
+      'aria-labelledby': 'rc-tab-pair',
+      hidden: validTab !== 'pair',
+    },
+    pairingPanel || h(
+      'div',
+      { class: 'ds-rc-pair-summary' },
+      banner({
+        tone: 'neutral',
+        glyph: icon('shield-check', { size: 16 }),
+        title: 'Pair a Mac or Linux host',
+        description: 'End-to-end encrypted Noise IK pairing using a short-lived host code. Compare fingerprints before approving.',
+        action: h(
+          'button',
+          {
+            type: 'button',
+            class: 'ds-button primary',
+            'data-action': 'open-pairing-flow',
+            onclick: () => onOpenPairing?.(),
+          },
+          icon('key-round', { size: 14 }),
+          'Open pairing flow',
+        ),
+      }),
+    ),
+  );
+  tabPanels.set('pair', pairPanel);
+
+  // Tab 2: SSH Host (No Tailscale)
+  const sshTargetInput = h('input', {
+    id: 'rc-ssh-target',
+    name: 'target',
+    type: 'text',
+    value: sshDraft.target || '',
+    placeholder: 'ani@dev-box.example.com',
+    autocomplete: 'off',
+    'data-field': 'ssh-target',
+  });
+  sshTargetInput.value = sshDraft.target || '';
+  const sshLabelInput = h('input', {
+    id: 'rc-ssh-label',
+    name: 'label',
+    type: 'text',
+    value: sshDraft.label || '',
+    placeholder: 'dev-box-1',
+    autocomplete: 'off',
+    'data-field': 'ssh-label',
+  });
+  sshLabelInput.value = sshDraft.label || '';
+  const sshRelayInput = h('input', {
+    id: 'rc-ssh-relay',
+    name: 'relayUrl',
+    type: 'url',
+    value: sshDraft.relayUrl || '',
+    placeholder: 'wss://relay.example.com/ws',
+    autocomplete: 'off',
+    'data-field': 'ssh-relay',
+  });
+  sshRelayInput.value = sshDraft.relayUrl || '';
+  const sshErrorEl = h('p', {
+    id: 'rc-ssh-error',
+    class: 'ds-field-error ds-rc-field-error',
+    role: 'alert',
+    hidden: true,
+  });
+  const sshOutputEl = h('div', { class: 'ds-rc-ssh-output' });
+
+  function updateSshPreview() {
+    const draft = {
+      target: String(sshTargetInput.value || ''),
+      label: String(sshLabelInput.value || ''),
+      relayUrl: String(sshRelayInput.value || ''),
+    };
+    onSshDraftChange?.(draft);
+    if (!draft.target.trim()) {
+      sshTargetInput.removeAttribute('aria-invalid');
+      sshTargetInput.removeAttribute('aria-describedby');
+      sshErrorEl.hidden = true;
+      sshErrorEl.textContent = '';
+      sshOutputEl.replaceChildren(
+        h('p', { class: 'ds-rc-inline-status' }, 'Enter user@host above to generate a shell-safe bootstrap command.'),
+      );
+      return;
+    }
+    const result = buildSshBootstrapCommand(draft);
+    if (!result.ok) {
+      sshTargetInput.setAttribute('aria-invalid', 'true');
+      sshTargetInput.setAttribute('aria-describedby', 'rc-ssh-error');
+      sshErrorEl.hidden = false;
+      sshErrorEl.textContent = result.error;
+      sshOutputEl.replaceChildren();
+      return;
+    }
+    sshTargetInput.removeAttribute('aria-invalid');
+    sshTargetInput.removeAttribute('aria-describedby');
+    sshErrorEl.hidden = true;
+    sshErrorEl.textContent = '';
+    sshOutputEl.replaceChildren(
+      renderCommandBlock({
+        label: 'Bootstrap script (zero inbound ports)',
+        command: result.command,
+        copyKey: 'ssh-script',
+        copiedKey,
+        onCopy,
+      }),
+      renderCommandBlock({
+        label: 'Or via engramd CLI',
+        command: result.cliCommand,
+        copyKey: 'ssh-cli',
+        copiedKey,
+        onCopy,
+      }),
+    );
+  }
+
+  sshTargetInput.addEventListener('input', updateSshPreview);
+  sshLabelInput.addEventListener('input', updateSshPreview);
+  sshRelayInput.addEventListener('input', updateSshPreview);
+  updateSshPreview();
+
+  const sshPanel = h(
+    'section',
+    {
+      id: 'rc-panel-ssh',
+      class: 'ds-rc-tabpanel',
+      role: 'tabpanel',
+      'aria-labelledby': 'rc-tab-ssh',
+      hidden: validTab !== 'ssh',
+    },
+    banner({
+      tone: 'neutral',
+      glyph: icon('lock', { size: 16 }),
+      title: 'Zero Tailscale required',
+      description: 'Installs engramd host-serve with outbound relay connectivity only. No Tailscale or open inbound firewall ports needed.',
+    }),
+    h(
+      'div',
+      { class: 'ds-rc-field-grid' },
+      h('label', { class: 'ds-field', for: 'rc-ssh-target' }, 'SSH target (user@host)', sshTargetInput),
+      h('label', { class: 'ds-field', for: 'rc-ssh-label' }, 'Label (optional)', sshLabelInput),
+    ),
+    h('label', { class: 'ds-field', for: 'rc-ssh-relay' }, 'Relay URL (optional, wss://)', sshRelayInput),
+    sshErrorEl,
+    sshOutputEl,
+  );
+  tabPanels.set('ssh', sshPanel);
+
+  // Tab 3: Cloud Computer
+  const cloudLabelInput = h('input', {
+    id: 'rc-cloud-label',
+    name: 'label',
+    type: 'text',
+    value: cloudDraft.label || '',
+    placeholder: 'Build box',
+    required: true,
+    autocomplete: 'off',
+    'data-field': 'cloud-label',
+  });
+  cloudLabelInput.value = cloudDraft.label || '';
+  const regionSelect = h(
+    'select',
+    { id: 'rc-cloud-region', name: 'region', 'data-field': 'cloud-region' },
+    ...CLOUD_HOST_REGIONS.map(reg => {
+      const opt = h('option', { value: reg }, reg);
+      if (reg === (cloudDraft.region || 'us-central1')) opt.setAttribute('selected', '');
+      return opt;
+    }),
+  );
+  regionSelect.value = cloudDraft.region || 'us-central1';
+  const cloudRepoInput = h('input', {
+    id: 'rc-cloud-repo',
+    name: 'repoUrl',
+    type: 'url',
+    value: cloudDraft.repoUrl || '',
+    placeholder: 'https://github.com/org/repo',
+    autocomplete: 'off',
+    'data-field': 'cloud-repo',
+  });
+  cloudRepoInput.value = cloudDraft.repoUrl || '';
+  const cloudErrorEl = h('p', {
+    id: 'rc-cloud-error',
+    class: 'ds-field-error ds-rc-field-error',
+    role: 'alert',
+    hidden: !cloudFormError,
+  }, cloudFormError || '');
+
+  const syncCloudDraft = () => {
+    onCloudDraftChange?.({
+      label: String(cloudLabelInput.value || ''),
+      region: String(regionSelect.value || 'us-central1'),
+      repoUrl: String(cloudRepoInput.value || ''),
+    });
+  };
+  cloudLabelInput.addEventListener('input', syncCloudDraft);
+  regionSelect.addEventListener('change', syncCloudDraft);
+  cloudRepoInput.addEventListener('input', syncCloudDraft);
+
+  const cloudForm = h(
+    'form',
+    {
+      class: 'ds-rc-dialog-form',
+      'data-form': 'create-cloud-host',
+      onsubmit: event => {
+        event.preventDefault();
+        const label = String(cloudLabelInput.value || '').trim();
+        const region = String(regionSelect.value || 'us-central1').trim();
+        const repoUrl = String(cloudRepoInput.value || '').trim();
+        if (!label) {
+          cloudErrorEl.hidden = false;
+          cloudErrorEl.textContent = 'Host label is required.';
+          cloudLabelInput.setAttribute('aria-invalid', 'true');
+          return;
+        }
+        const repoCheck = validateCloudRepoUrl(repoUrl);
+        if (!repoCheck.ok) {
+          cloudErrorEl.hidden = false;
+          cloudErrorEl.textContent = repoCheck.error;
+          cloudRepoInput.setAttribute('aria-invalid', 'true');
+          return;
+        }
+        cloudErrorEl.hidden = true;
+        cloudErrorEl.textContent = '';
+        cloudLabelInput.removeAttribute('aria-invalid');
+        cloudRepoInput.removeAttribute('aria-invalid');
+        onCreateCloudHost?.({
+          label,
+          provider: 'cloudrun',
+          region,
+          repoUrl: repoCheck.repoUrl || '',
+        });
+      },
+    },
+    h(
+      'div',
+      { class: 'ds-rc-field-grid' },
+      h('label', { class: 'ds-field', for: 'rc-cloud-label' }, 'Host label', cloudLabelInput),
+      h('label', { class: 'ds-field', for: 'rc-cloud-region' }, 'Region', regionSelect),
+    ),
+    h('label', { class: 'ds-field', for: 'rc-cloud-repo' }, 'Repository URL (optional, https://)', cloudRepoInput),
+    cloudErrorEl,
+    h(
+      'div',
+      { class: 'ds-rc-dialog-actions' },
+      h(
+        'button',
+        {
+          type: 'submit',
+          class: 'ds-button primary',
+          'data-action': 'create-cloud-host',
+          disabled: cloudBusy,
+        },
+        icon('plus', { size: 14 }),
+        cloudBusy ? 'Creating…' : 'Create cloud host',
+      ),
+    ),
+  );
+
+  const cloudNodes = [];
+  if (!state.cloudRunnerConfigured) {
+    cloudNodes.push(
+      banner({
+        tone: 'warning',
+        glyph: icon('info', { size: 16 }),
+        title: 'Cloud runner not configured',
+        description: 'New cloud hosts are registered in stopped state until ENGRAM_CLOUD_HOST_RUNNER_URL is configured. Run the Docker command below to start a host manually.',
+      }),
+    );
+  }
+  if (state.cloudInstructions) {
+    cloudNodes.push(
+      renderCommandBlock({
+        label: 'Manual fallback command',
+        command: state.cloudInstructions,
+        copyKey: 'cloud-instructions',
+        copiedKey,
+        onCopy,
+      }),
+    );
+  }
+  cloudNodes.push(cloudForm);
+
+  const listHeader = h(
+    'div',
+    { class: 'ds-rc-cloud-list-head' },
+    h('h3', { class: 'ds-rc-card-title' }, 'Registered cloud & SSH hosts'),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'ds-button',
+        'data-action': 'refresh-cloud-hosts',
+        disabled: Boolean(state.cloudHostsLoading),
+        onclick: () => onRefreshCloudHosts?.(),
+      },
+      icon('refresh-cw', { size: 13, class: state.cloudHostsLoading ? 'ds-spin' : '' }),
+      'Refresh',
+    ),
+  );
+  cloudNodes.push(listHeader);
+
+  if (state.cloudHostsError) {
+    cloudNodes.push(
+      banner({
+        tone: 'danger',
+        glyph: icon('circle-alert', { size: 16 }),
+        title: 'Could not load cloud hosts',
+        description: state.cloudHostsError,
+        action: h(
+          'button',
+          {
+            type: 'button',
+            class: 'ds-button',
+            onclick: () => onRefreshCloudHosts?.(),
+          },
+          'Retry',
+        ),
+      }),
+    );
+  }
+
+  const cloudHosts = Array.isArray(state.cloudHosts) ? state.cloudHosts : [];
+  if (state.cloudHostsLoading && cloudHosts.length === 0) {
+    cloudNodes.push(pixelLoader({ variant: 'orbit', label: 'Loading registered hosts…' }));
+  } else if (cloudHosts.length === 0 && !state.cloudHostsError) {
+    cloudNodes.push(
+      emptyState({
+        glyph: icon('cloud', { size: 20 }),
+        title: 'No cloud hosts yet',
+        description: 'Create a cloud computer above or bootstrap an SSH host.',
+        variant: 'dashed',
+      }),
+    );
+  } else if (cloudHosts.length > 0) {
+    const hostList = h('ul', { class: 'ds-rc-cloud-list', 'aria-label': 'Registered cloud and SSH hosts' });
+    for (const host of cloudHosts) {
+      const prov = hostProviderMeta(host.provider) || hostProviderMeta('linux');
+      const st = cloudHostStatusMeta(host.status);
+      const isBusy = Boolean(hostActionBusyId && hostActionBusyId === host.id);
+      const canWake = host.status === 'stopped' || host.status === 'sleeping' || host.status === 'error';
+      const canSleep = host.status === 'running';
+      const metaParts = [prov?.shortLabel, host.region, host.provisioningMode === 'manual_docker' ? 'Manual Docker' : host.provisioningMode === 'manual_ssh' ? 'Manual SSH' : ''].filter(Boolean);
+
+      hostList.append(
+        h(
+          'li',
+          { class: 'ds-rc-cloud-card', 'data-cloud-host-id': host.id, 'data-status': host.status },
+          h(
+            'div',
+            { class: 'ds-rc-cloud-head' },
+            h(
+              'span',
+              { class: 'ds-rc-card-title' },
+              icon(prov?.glyph || 'terminal', { size: 15 }),
+              host.label,
+            ),
+            pill(st.label, { tone: st.tone }),
+          ),
+          metaParts.length > 0 ? h('p', { class: 'ds-rc-cloud-meta' }, metaParts.join(' · ')) : null,
+          host.repoUrl ? h('p', { class: 'ds-rc-cloud-meta' }, host.repoUrl) : null,
+          host.message ? h('p', { class: 'ds-rc-inline-status' }, host.message) : null,
+          host.instructions && host.status !== 'running'
+            ? renderCommandBlock({
+                label: 'Fallback instructions',
+                command: host.instructions,
+                copyKey: `host-cmd-${host.id}`,
+                copiedKey,
+                onCopy,
+              })
+            : null,
+          h(
+            'div',
+            { class: 'ds-rc-cloud-actions' },
+            canWake
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'ds-button',
+                    'data-action': 'wake-cloud-host',
+                    'data-host-id': host.id,
+                    disabled: isBusy,
+                    onclick: () => onWakeCloudHost?.(host.id),
+                  },
+                  icon('play', { size: 13 }),
+                  'Wake',
+                )
+              : null,
+            canSleep
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'ds-button',
+                    'data-action': 'sleep-cloud-host',
+                    'data-host-id': host.id,
+                    disabled: isBusy,
+                    onclick: () => onSleepCloudHost?.(host.id),
+                  },
+                  icon('pause', { size: 13 }),
+                  'Sleep',
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button text',
+                'data-variant': 'danger',
+                'data-action': 'terminate-cloud-host',
+                'data-host-id': host.id,
+                disabled: isBusy,
+                onclick: () => onTerminateCloudHost?.(host.id),
+              },
+              icon('trash-2', { size: 13 }),
+              'Terminate',
+            ),
+          ),
+        ),
+      );
+    }
+    cloudNodes.push(hostList);
+  }
+
+  const cloudPanel = h(
+    'section',
+    {
+      id: 'rc-panel-cloud',
+      class: 'ds-rc-tabpanel',
+      role: 'tabpanel',
+      'aria-labelledby': 'rc-tab-cloud',
+      hidden: validTab !== 'cloud',
+    },
+    ...cloudNodes,
+  );
+  tabPanels.set('cloud', cloudPanel);
+
+  dialog.append(
+    h(
+      'div',
+      { class: 'ds-rc-add-host-head' },
+      h(
+        'div',
+        { class: 'ds-heading-group' },
+        h('h2', { id: 'rc-add-host-title' }, 'Add host'),
+        h('p', {}, 'Pair a local machine, bootstrap an SSH box without Tailscale, or manage cloud computers.'),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'ds-icon-button',
+          'aria-label': 'Close add host dialog',
+          onclick: () => {
+            dialog.close?.();
+            onClose?.();
+          },
+        },
+        icon('x', { size: 16 }),
+      ),
+    ),
+    tabList,
+    pairPanel,
+    sshPanel,
+    cloudPanel,
+  );
+
+  return dialog;
 }
 
 export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {}) {
@@ -874,6 +1556,16 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   let voiceRequestSeq = 0;
   let voiceMaxTimer = null;
   let pairingDialog = null;
+  let addHostDialog = null;
+  let addHostTab = 'pair';
+  let sshDraft = { target: '', label: '', relayUrl: '' };
+  let cloudDraft = { label: '', region: 'us-central1', repoUrl: '' };
+  let addHostCopiedKey = '';
+  let addHostCopyTimer = null;
+  let cloudFormError = '';
+  let cloudBusy = false;
+  let hostActionBusyId = '';
+  let lastCloudDialogSig = '';
   let startDialog = null;
   let lastPairedBinding = null;
   const hostRevocationWarnings = new Map();
@@ -1193,6 +1885,154 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     if (typeof dialog.showModal === 'function') dialog.showModal();
   }
 
+  async function copyCommandText(text, key) {
+    try {
+      await globalThis.navigator?.clipboard?.writeText?.(String(text || ''));
+      addHostCopiedKey = key;
+      clearTimeout(addHostCopyTimer);
+      addHostCopyTimer = setTimeout(() => {
+        addHostCopiedKey = '';
+        if (addHostDialog?.open) renderAddHostModal();
+      }, 2000);
+      safeToast('Command copied');
+      if (addHostDialog?.open) renderAddHostModal();
+    } catch {
+      safeToast('Select and copy the command manually', 'warning');
+    }
+  }
+
+  function cloudDialogSignature(st) {
+    const hostsSig = (st.cloudHosts || [])
+      .map(h => `${h.id}:${h.status}:${h.label}:${h.message || ''}:${h.instructions || ''}`)
+      .join('|');
+    return `${st.cloudHostsLoading ? 1 : 0}:${st.cloudRunnerConfigured ? 1 : 0}:${st.cloudHostsError || ''}:${st.cloudInstructions || ''}:${hostsSig}`;
+  }
+
+  function renderAddHostModal({ open = false } = {}) {
+    const wasOpen = Boolean(addHostDialog?.open);
+    const prevFocus = wasOpen ? globalThis.document?.activeElement : null;
+    const prevField = prevFocus?.getAttribute?.('data-field') || '';
+    const prevStart = prevFocus?.selectionStart;
+    const prevEnd = prevFocus?.selectionEnd;
+    addHostDialog?.remove();
+    const state = client.getState();
+    lastCloudDialogSig = cloudDialogSignature(state);
+    const dialog = renderAddHostDialog({
+      state,
+      initialTab: addHostTab,
+      sshDraft,
+      cloudDraft,
+      copiedKey: addHostCopiedKey,
+      cloudFormError,
+      cloudBusy,
+      hostActionBusyId,
+      onTabChange: tab => {
+        addHostTab = tab;
+        if (tab === 'cloud' && !state.cloudHostsLoading && state.cloudHosts.length === 0 && !state.cloudHostsError) {
+          client.fetchCloudHosts?.();
+        }
+      },
+      onClose: () => {
+        addHostDialog = null;
+      },
+      onOpenPairing: () => {
+        addHostDialog?.close?.();
+        addHostDialog = null;
+        openPairingDialog();
+      },
+      onCopy: copyCommandText,
+      onSshDraftChange: next => {
+        sshDraft = next;
+      },
+      onCloudDraftChange: next => {
+        cloudDraft = next;
+      },
+      onRefreshCloudHosts: () => client.fetchCloudHosts?.(),
+      onCreateCloudHost: async payload => {
+        cloudBusy = true;
+        cloudFormError = '';
+        renderAddHostModal();
+        const res = await client.createCloudHost?.(payload);
+        cloudBusy = false;
+        if (res?.ok) {
+          cloudDraft = { label: '', region: payload.region || 'us-central1', repoUrl: '' };
+          safeToast(res.runnerConfigured ? 'Cloud host created.' : 'Cloud host registered (manual setup required).', res.runnerConfigured ? 'success' : 'warning');
+        } else {
+          cloudFormError = res?.error || 'Could not create host.';
+          safeToast(cloudFormError, 'danger');
+        }
+        if (addHostDialog?.open) renderAddHostModal();
+      },
+      onWakeCloudHost: async id => {
+        hostActionBusyId = id;
+        renderAddHostModal();
+        const res = await client.wakeCloudHost?.(id);
+        hostActionBusyId = '';
+        if (res?.ok) safeToast(res.message || 'Wake requested.');
+        else safeToast(res?.error || 'Could not wake host.', 'danger');
+        if (addHostDialog?.open) renderAddHostModal();
+      },
+      onSleepCloudHost: async id => {
+        hostActionBusyId = id;
+        renderAddHostModal();
+        const res = await client.sleepCloudHost?.(id);
+        hostActionBusyId = '';
+        if (res?.ok) safeToast(res.message || 'Sleep requested.');
+        else safeToast(res?.error || 'Could not sleep host.', 'danger');
+        if (addHostDialog?.open) renderAddHostModal();
+      },
+      onTerminateCloudHost: async id => {
+        const confirmFn = globalThis.window?.confirm ?? globalThis.confirm;
+        if (typeof confirmFn === 'function' && !confirmFn('Terminate this host registration?')) {
+          return;
+        }
+        hostActionBusyId = id;
+        renderAddHostModal();
+        const res = await client.terminateCloudHost?.(id);
+        hostActionBusyId = '';
+        if (res?.ok) safeToast('Host terminated.');
+        else safeToast(res?.error || 'Could not terminate host.', 'danger');
+        if (addHostDialog?.open) renderAddHostModal();
+      },
+    });
+    addHostDialog = dialog;
+    document.body?.append?.(dialog);
+    if ((open || wasOpen) && typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    }
+    if (prevField && typeof dialog.querySelectorAll === 'function') {
+      const target = [...dialog.querySelectorAll('[data-field]')].find(el => el.getAttribute('data-field') === prevField);
+      if (target) {
+        target.focus?.({ preventScroll: true });
+        if (prevStart != null && typeof target.setSelectionRange === 'function') {
+          try { target.setSelectionRange(prevStart, prevEnd); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  function openAddHostDialog(tab = 'pair') {
+    addHostTab = tab;
+    cloudFormError = '';
+    if (tab === 'cloud') client.fetchCloudHosts?.();
+    renderAddHostModal({ open: true });
+  }
+
+  async function handleSelectHost(host) {
+    if (!host?.id) return;
+    const res = await client.selectHost?.(host.id);
+    if (!res?.ok) {
+      safeToast(res?.error || 'Could not switch host.', 'danger');
+      return;
+    }
+    if (res.requiresPairing) {
+      safeToast(`${host.label} needs pairing before streaming sessions.`, 'warning');
+      openAddHostDialog('cloud');
+    } else {
+      safeToast(`Switched to ${host.label}.`);
+    }
+  }
+
   function openStartHandoffDialog(activeSession) {
     if (!client.getState().demoMode) return;
     startDialog?.remove();
@@ -1297,6 +2137,14 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
         }),
       );
     }
+
+    nodes.push(
+      renderHostSwitcher(state.hosts, state.selectedHostId ?? state.liveDeviceId, {
+        onSelectHost: handleSelectHost,
+        onAddHost: () => openAddHostDialog('pair'),
+        loading: Boolean(state.cloudHostsLoading),
+      }),
+    );
 
     const hostBadge = renderHostBadge(state.hostCatalog);
     if (hostBadge) nodes.push(hostBadge);
@@ -1652,6 +2500,10 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   // on the selected PTY, update only the screen and keep the input mounted.
   const unsubscribe = client.subscribe((state, terminalUpdateId) => {
     if (!terminalUpdateId) {
+      if (addHostDialog?.open) {
+        const nextSig = cloudDialogSignature(state);
+        if (nextSig !== lastCloudDialogSig) renderAddHostModal();
+      }
       render();
       const activeSess = state.sessions?.find(s => s.id === state.activeSessionId) || null;
       requestPresentationsForSession(activeSess, Boolean(state.demoMode));
@@ -1687,9 +2539,12 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       surfaceNotes.clear();
       surfaceFeedback.clear();
       lastPairedBinding = null;
+      clearTimeout(addHostCopyTimer);
+      addHostCopyTimer = null;
       stopRecording({ cancel: true });
       unsubscribe();
       pairingDialog?.remove();
+      addHostDialog?.remove();
       startDialog?.remove();
       if (ownsClient) client.dispose();
     },
