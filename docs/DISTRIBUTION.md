@@ -119,15 +119,26 @@ scripts/release-macos-dmg.sh \
   --notes "Release notes summary"
 ```
 
-> Note: Sparkle 2's macOS framework (`SUFeedURL` / `SUPublicEDKey`) is not yet embedded in `Edith.app`; `appcast.xml` prepares the signed feed contract ahead of client integration.
+> Built-in update checker: `Edith.app` ships a zero-dependency Sparkle 2 appcast update checker (`apps/engram-menubar/Sources/EngramMenuBar/AppUpdateChecker.swift`) that reads `SUFeedURL` from `Info.plist` (`https://engram.ani.computer/appcast.xml`). Both `packaging/macos/build-dmg.sh` and `scripts/build-macos-app.sh` embed `SUFeedURL` and default to `EDITH_VERSION=0.2.2` / `EDITH_BUILD=6`.
+
+### Gateway Distribution Redirects
+
+The gateway exposes two `GET`/`HEAD` `302` redirect routes with `Cache-Control: no-store`:
+
+| Route | Env Override | Default Target |
+| --- | --- | --- |
+| `/download/macos` | `EDITH_MACOS_DMG_URL` | `https://github.com/Ani-HQ/engram/releases/latest/download/Edith-macOS-arm64.dmg` |
+| `/appcast.xml` | `EDITH_MACOS_APPCAST_URL` | `https://github.com/Ani-HQ/engram/releases/latest/download/appcast.xml` |
+
+Both resolvers (`resolveMacosDownloadUrl` and `resolveMacosAppcastUrl` in `gateway/src/config.ts`) allow only credential-free `https://` URLs and fall back to the default GitHub Releases latest URL otherwise.
 
 You can also regenerate `appcast.xml` standalone from an existing DMG:
 
 ```bash
 bun packaging/macos/generate-appcast.ts \
-  --version 0.2.1 \
-  --build 5 \
-  --dmg-url https://engram.ani.computer/downloads/Edith.dmg \
+  --version 0.2.2 \
+  --build 6 \
+  --dmg-url https://github.com/Ani-HQ/engram/releases/latest/download/Edith-macOS-arm64.dmg \
   --dmg-path dist/macos/Edith.dmg \
   --output dist/macos/appcast.xml
 ```
@@ -171,6 +182,16 @@ environment variables:
 | --- | --- |
 | `ENGRAM_CLOUD_HOST_RUNNER_URL` | Optional `https://` base URL of an external cloud-host runner service. When unset, no VM provisioning is claimed. |
 | `ENGRAM_CLOUD_HOST_RUNNER_TOKEN` | Optional bearer token sent to the runner on provisioning/lifecycle calls. |
+
+### Provisioning the Cloud Computer Runner
+
+To deploy the Cloud Computer runner service and wire it to the gateway, run:
+
+```bash
+deploy/deploy-cloud-runner.sh
+```
+
+Once deployed, set `ENGRAM_CLOUD_HOST_RUNNER_URL` (and `ENGRAM_CLOUD_HOST_RUNNER_TOKEN`) on the gateway so `POST /api/remote/hosts` provisions managed Cloud Computers instead of falling back to manual Docker commands.
 
 ### Behavior When Runner Is Configured
 

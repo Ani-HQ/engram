@@ -1533,4 +1533,82 @@ final class SnapshotTests: XCTestCase {
             .environmentObject(model)
         try await renderPair(view, baseName: "cloud-host-sheet", size: CGSize(width: 393, height: 1380))
     }
+
+    func testRenderHandoffSheet() async throws {
+        let gateway = try await makeSignedInGateway()
+        let macHost = HostBinding(
+            deviceBytes: Data(repeating: 0x11, count: 16),
+            hostID: "mac-studio",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 1, count: 32),
+            hostEd25519: Data(repeating: 2, count: 32),
+            hostX25519: Data(repeating: 3, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let linuxHost = HostBinding(
+            deviceBytes: Data(repeating: 0x22, count: 16),
+            hostID: "build-linux-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 4, count: 32),
+            hostEd25519: Data(repeating: 5, count: 32),
+            hostX25519: Data(repeating: 6, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 15
+        )
+        let cloudHost = HostBinding(
+            deviceBytes: Data(repeating: 0x33, count: 16),
+            hostID: "cloud-dev-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 7, count: 32),
+            hostEd25519: Data(repeating: 8, count: 32),
+            hostX25519: Data(repeating: 9, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [macHost, linuxHost, cloudHost],
+            activeHost: macHost,
+            hasLoadedRequests: true,
+            cloudHosts: [
+                CloudHostRecord(
+                    id: "ch_linux",
+                    label: "Build Linux",
+                    provider: "ssh_linux",
+                    status: "running",
+                    hostId: "build-linux-1"
+                ),
+                CloudHostRecord(
+                    id: "ch_cloud",
+                    label: "Cloud Dev",
+                    provider: "cloudrun",
+                    status: "running",
+                    region: "us-central1",
+                    hostId: "cloud-dev-1"
+                )
+            ],
+            cloudHostsRunnerConfigured: true
+        )
+        var session = try makeLivePtySession(id: "pty-handoff", label: "Claude Code")
+        session.repo = "engram"
+        model.relay.installForTesting(
+            binding: macHost,
+            state: .connected,
+            sessions: [session]
+        )
+        let view = HandoffSheet(
+            session: session,
+            initialTargetHostID: "cloud-dev-1",
+            initialSummary: "Continue running the full release packaging checks on the cloud runner.",
+            skipInitialRefresh: true
+        )
+        .environmentObject(model)
+        .environmentObject(model.relay)
+        try await renderPair(view, baseName: "handoff-sheet", size: CGSize(width: 393, height: 852))
+    }
 }
