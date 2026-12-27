@@ -8,6 +8,16 @@ const REGION_PATTERN = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
 const HOST_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 const RUNNER_TIMEOUT_MS = 8000;
 
+export const ALLOWED_CLOUDRUN_REGIONS = [
+  "us-central1",
+  "us-east1",
+  "us-west1",
+  "europe-west1",
+  "asia-southeast1",
+  "asia-northeast1",
+] as const;
+const ALLOWED_CLOUDRUN_REGION_SET = new Set<string>(ALLOWED_CLOUDRUN_REGIONS);
+
 export const MAX_ACTIVE_CLOUDRUN_HOSTS_PER_ORG = 3;
 export const DEFAULT_HOST_REGION = "us-central1";
 export const DEFAULT_IDLE_TIMEOUT_SEC = 1800;
@@ -403,6 +413,12 @@ export async function createCloudHost(ctx: CloudHostContext, body: Record<string
   const label = validateHostLabel(body.label);
   const provider = validateHostProvider(body.provider);
   const region = validateHostRegion(body.region);
+  if (provider === "cloudrun" && !ALLOWED_CLOUDRUN_REGION_SET.has(region)) {
+    throw new CloudHostError(
+      `Unsupported region for cloudrun host (allowed: ${ALLOWED_CLOUDRUN_REGIONS.join(", ")})`,
+      400,
+    );
+  }
   const repoUrl = validateHostRepoUrl(body.repoUrl);
   const idleTimeoutSec = validateIdleTimeoutSec(body.idleTimeoutSec);
   const runnerUrl = getConfiguredRunnerUrl();
@@ -525,7 +541,7 @@ export async function setCloudHostPowerState(
 
   const result = await callRunner(
     runnerUrl!,
-    `/hosts/${encodeURIComponent(id)}/${action}`,
+    `/hosts/${encodeURIComponent(id)}/${action}?region=${encodeURIComponent(String(row.region))}`,
     "POST",
     undefined,
     ctx.fetchImpl ?? globalThis.fetch,
@@ -582,7 +598,7 @@ export async function terminateCloudHost(ctx: CloudHostContext, id: string): Pro
   if (runnerUrl && String(existing.provider) === "cloudrun") {
     const result = await callRunner(
       runnerUrl,
-      `/hosts/${encodeURIComponent(id)}`,
+      `/hosts/${encodeURIComponent(id)}?region=${encodeURIComponent(String(existing.region))}`,
       "DELETE",
       undefined,
       ctx.fetchImpl ?? globalThis.fetch,

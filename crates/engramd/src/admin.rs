@@ -343,6 +343,11 @@ pub fn handle_admin_request(
             Some(home) => crate::ide_bridge_install::handle_admin_install(&home, &parsed_body),
             None => (500, json!({ "error": "home_unavailable" })),
         },
+        ("GET", "/admin/handoff/status") => crate::session_handoff::handle_admin_status(state),
+        ("GET", "/admin/handoff/settings") => crate::session_handoff::handle_admin_get_settings(state),
+        ("POST", "/admin/handoff/settings") => crate::session_handoff::handle_admin_set_settings(state, &parsed_body),
+        ("GET", "/admin/handoff/targets") => crate::session_handoff::handle_admin_targets(state),
+        ("POST", "/admin/handoff/dispatch") => crate::session_handoff::handle_admin_dispatch(state, &parsed_body),
         _ => (404, json!({ "error": "not_found" })),
     };
 
@@ -352,6 +357,7 @@ pub fn handle_admin_request(
         && path != "/admin/sessions/dismiss"
         && !path.starts_with("/admin/remote/")
         && !path.starts_with("/admin/ide-bridge/")
+        && !path.starts_with("/admin/handoff/")
     {
         if path == "/admin/auth/unlink" {
             invalidate_cloud_overview(state, true);

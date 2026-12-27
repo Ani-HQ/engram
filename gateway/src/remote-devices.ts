@@ -16,6 +16,16 @@ import {
   setCloudHostPowerState,
   terminateCloudHost,
 } from "./cloud-hosts";
+import {
+  HANDOFF_MAX_BODY_BYTES,
+  RemoteHandoffError,
+  claimRemoteHandoff,
+  completeRemoteHandoff,
+  createRemoteHandoff,
+  failRemoteHandoff,
+  listRemoteHandoffTargets,
+  listRemoteHandoffs,
+} from "./remote-handoffs";
 import { authenticateCookie, hasConsoleHeader } from "./web";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -72,14 +82,14 @@ class RemoteError extends Error {
 
 type Body = Record<string, unknown>;
 
-async function readBody(req: Request): Promise<Body> {
-  if (Number(req.headers.get("content-length")) > MAX_BODY_BYTES) throw new RemoteError("Request is too large", 413);
+async function readBody(req: Request, maxBytes = MAX_BODY_BYTES): Promise<Body> {
+  if (Number(req.headers.get("content-length")) > maxBytes) throw new RemoteError("Request is too large", 413);
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (req.body) {
     for await (const chunk of req.body) {
       size += chunk.byteLength;
-      if (size > MAX_BODY_BYTES) throw new RemoteError("Request is too large", 413);
+      if (size > maxBytes) throw new RemoteError("Request is too large", 413);
       chunks.push(chunk);
     }
   }
@@ -455,19 +465,24 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const hostActionMatch = path.match(/^\/api\/remote\/hosts\/([a-zA-Z0-9_-]{1,128})\/(wake|sleep)$/);
     const hostId = path.match(/^\/api\/remote\/hosts\/([a-zA-Z0-9_-]{1,128})$/)?.[1];
     const isHostsRoot = path === "/api/remote/hosts";
+    const handoffActionMatch = path.match(/^\/api\/remote\/handoffs\/([a-zA-Z0-9_-]{1,128})\/(claim|complete|fail)$/);
+    const isHandoffTargets = path === "/api/remote/handoffs/targets";
+    const isHandoffsRoot = path === "/api/remote/handoffs";
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
     const method = approveOfferId ? "POST" : offerId ? "GET" : METHODS.get(path);
-    const allowed = isHostsRoot
+    const allowed = isHostsRoot || isHandoffsRoot
       ? ["GET", "POST"]
-      : hostActionMatch
-        ? ["POST"]
-        : hostId
-          ? ["DELETE"]
-          : id
-            ? ["DELETE", "PATCH"]
-            : method
-              ? [method]
-              : [];
+      : isHandoffTargets
+        ? ["GET"]
+        : hostActionMatch || handoffActionMatch
+          ? ["POST"]
+          : hostId
+            ? ["DELETE"]
+            : id
+              ? ["DELETE", "PATCH"]
+              : method
+                ? [method]
+                : [];
     if (!allowed.length) return reply({ error: "not found" }, 404);
     if (!allowed.includes(req.method)) {
       return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: allowed.join(", ") } });
@@ -479,6 +494,12 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
     if (isHostsRoot && req.method === "GET") {
       return await listCloudHosts({ db, actor, orgPolicies: org.policies as unknown as Record<string, unknown>, fetchImpl: deps.fetchImpl });
+    }
+    if (isHandoffTargets && req.method === "GET") {
+      return await listRemoteHandoffTargets({ db, actor });
+    }
+    if (isHandoffsRoot && req.method === "GET") {
+      return await listRemoteHandoffs({ db, actor }, new URL(req.url).searchParams);
     }
     if (req.method === "GET") {
       if (offerId) {
@@ -549,6 +570,18 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (isHostsRoot && req.method === "POST") {
       const body = await readBody(req);
       return await createCloudHost(hostCtx, body);
+    }
+    if (isHandoffsRoot && req.method === "POST") {
+      if (!isHuman(actor)) return reply({ error: "Human authentication required to create a handoff" }, 403);
+      const body = await readBody(req, HANDOFF_MAX_BODY_BYTES);
+      return await createRemoteHandoff({ db, actor }, body);
+    }
+    if (handoffActionMatch) {
+      const body = await readBody(req);
+      const [, handoffId, action] = handoffActionMatch;
+      if (action === "claim") return await claimRemoteHandoff({ db, actor }, handoffId, body);
+      if (action === "complete") return await completeRemoteHandoff({ db, actor }, handoffId, body);
+      return await failRemoteHandoff({ db, actor }, handoffId, body);
     }
     if (hostActionMatch) {
       return await setCloudHostPowerState(hostCtx, hostActionMatch[1], hostActionMatch[2] as "wake" | "sleep");
@@ -639,7 +672,7 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     });
     return reply(result);
   } catch (error) {
-    if (error instanceof RemoteError || error instanceof CloudHostError) return reply({ error: error.message }, error.status);
+    if (error instanceof RemoteError || error instanceof CloudHostError || error instanceof RemoteHandoffError) return reply({ error: error.message }, error.status);
     console.error("[remote-devices] request failed");
     return reply({ error: "Remote devices are temporarily unavailable" }, 503);
   }

@@ -12,6 +12,7 @@ pub mod live_control;
 pub mod live_relay;
 pub mod qr_ascii;
 mod remote_control;
+mod session_handoff;
 mod store;
 pub mod surface;
 mod transcript_watch;
@@ -108,6 +109,7 @@ fn print_usage() {
              Inspect or install the local Edith IDE Bridge extension bundle\n  \
            engramd host-bootstrap <user@host> [--label <name>] [--relay <url>] [--dry-run]\n    \
              Validate and bootstrap a zero-Tailscale outbound host over SSH\n  \
+           engramd handoff-status                 Show cross-machine session handoff status\n  \
            engramd auth set --host URL --token T  Save single root credential in OS Keychain\n  \
            engramd auth status                    Show configured host & Keychain backend\n  \
            engramd auth logout                    Remove root credential from OS Keychain\n  \
@@ -206,6 +208,11 @@ fn main() {
         "wrap" => wrap::cli(&default_data_dir(), &args).map_err(|err| err.to_string()),
         "ide-bridge" => ide_bridge_install::cli(&args),
         "host-bootstrap" => run_host_bootstrap(&args),
+        "handoff-status" => {
+            let data_dir = default_data_dir();
+            let socket_path = default_socket_path(&data_dir);
+            session_handoff::handoff_status_cli(&data_dir, &socket_path)
+        }
         "serve" => {
             let mut port: Option<u16> = Some(41937);
             let mut i = 1;
@@ -231,7 +238,10 @@ fn main() {
                 }
                 i += 1;
             }
-            open_state(port).and_then(run_hub)
+            open_state(port).and_then(|state| {
+                session_handoff::spawn_handoff_poller(Arc::clone(&state));
+                run_hub(state)
+            })
         }
         "host-serve" => {
             let mut port: Option<u16> = Some(41937);
@@ -291,6 +301,7 @@ fn main() {
                     std::env::consts::ARCH,
                     state.credentials.backend().as_str()
                 );
+                session_handoff::spawn_handoff_poller(Arc::clone(&state));
                 run_hub(state)
             })
         }

@@ -10,6 +10,7 @@ struct FleetView: View {
     @State private var settings = false
     @State private var spawning = false
     @State private var showingCloudHosts = false
+    @State private var handoffSessionTarget: LiveSession?
     @State private var selectedID: String?
     @State private var confirmingApproval = false
     @State private var showBackgroundBots = false
@@ -41,6 +42,15 @@ struct FleetView: View {
                     if model.refreshing && !model.hasLoadedRequests && model.refreshError == nil {
                         InlineLoader("Checking for requests…")
                             .padding(.horizontal, DS.s5)
+                    }
+
+                    if !model.activeHandoffs.isEmpty {
+                        VStack(spacing: DS.s2) {
+                            ForEach(model.activeHandoffs) { handoff in
+                                ActiveHandoffBanner(handoff: handoff)
+                            }
+                        }
+                        .padding(.horizontal, DS.s5)
                     }
 
                     let isSignedInUnpaired = model.activeHost == nil && model.gateway?.workspaceName != nil
@@ -83,6 +93,14 @@ struct FleetView: View {
             .refreshable {
                 await model.refresh()
                 await model.refreshCapabilities()
+                if model.hosts.count >= 2 || !model.cloudHosts.isEmpty {
+                    await model.refreshHandoffs()
+                }
+            }
+            .task(id: model.gateway?.workspaceID) {
+                if model.gateway?.workspaceID != nil {
+                    await model.refreshHandoffs()
+                }
             }
             .navigationDestination(for: Destination.self) { destination in
                 switch destination {
@@ -96,6 +114,9 @@ struct FleetView: View {
             .sheet(isPresented: $signingIn) { SignInSheetView() }
             .sheet(isPresented: $settings) { SettingsView() }
             .sheet(isPresented: $showingCloudHosts) { CloudHostSheet() }
+            .sheet(item: $handoffSessionTarget) { target in
+                HandoffSheet(session: target)
+            }
             .sheet(isPresented: $spawning, onDismiss: {
                 if let destination = model.spawner.consumeDestination() { model.path.append(destination) }
             }) {
@@ -627,6 +648,15 @@ struct FleetView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressStyle(cornerRadius: 0))
+        .contextMenu {
+            if model.hosts.count >= 2 {
+                Button {
+                    handoffSessionTarget = session
+                } label: {
+                    Label("Hand off", systemImage: "arrow.left.arrow.right")
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -634,19 +664,38 @@ struct FleetView: View {
         VStack(alignment: .leading, spacing: DS.s3) {
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 SectionHeader("Sessions", count: relay.sessions.isEmpty ? nil : relay.sessions.count) {
-                    if relay.canSpawn {
-                        Button { spawning = true } label: {
-                            HStack(spacing: DS.s1) {
-                                Glyph("plus", size: DS.iconSM)
-                                if !dynamicTypeSize.isAccessibilitySize {
-                                    Text("New session")
-                                        .fixedSize()
+                    HStack(spacing: DS.s2) {
+                        if model.hosts.count >= 2,
+                           let target = steerable.first(where: { $0.id == selectedID }) ?? primarySessions.first ?? sortedSessions.first {
+                            Button {
+                                handoffSessionTarget = target
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.left.arrow.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    if !dynamicTypeSize.isAccessibilitySize {
+                                        Text("Hand off")
+                                            .fixedSize()
+                                    }
                                 }
                             }
+                            .buttonStyle(QuietAction(foreground: Theme.accent))
+                            .accessibilityLabel("Hand off session")
                         }
-                        .buttonStyle(QuietAction())
-                        .padding(.trailing, -DS.s3)
-                        .accessibilityLabel("New session")
+                        if relay.canSpawn {
+                            Button { spawning = true } label: {
+                                HStack(spacing: DS.s1) {
+                                    Glyph("plus", size: DS.iconSM)
+                                    if !dynamicTypeSize.isAccessibilitySize {
+                                        Text("New session")
+                                            .fixedSize()
+                                    }
+                                }
+                            }
+                            .buttonStyle(QuietAction())
+                            .padding(.trailing, -DS.s3)
+                            .accessibilityLabel("New session")
+                        }
                     }
                 }
                 HStack(alignment: .center, spacing: DS.s2) {

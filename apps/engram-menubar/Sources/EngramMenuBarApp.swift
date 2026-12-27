@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
@@ -1197,14 +1198,37 @@ final class DaemonController: ObservableObject {
     @Published var isIdeBridgeBusy = false
     @Published var ideBridgeUnavailable = false
     @Published var ideBridgeError: String?
+    @Published var autoHandoffOnSleep: Bool = false
+    @Published var selectedHandoffTargetId: String?
+    @Published var handoffHostTargets: [HandoffHostTarget] = []
+    @Published var isLoadingHandoffTargets = false
+    @Published var isDispatchingHandoff = false
+    @Published var handoffUnavailable = false
+    @Published var handoffStatusMessage: String?
+    @Published var handoffError: String?
+    @Published var acceptIncomingHandoffs: Bool = false
+    @Published var isUpdatingAcceptHandoffs: Bool = false
+    @Published var handoffSettingsUnavailable: Bool = false
     @Published var remoteSyncNotice: String?
     @Published var revokingDeviceIds: Set<String> = []
+
+    static let autoHandoffKey = "edith.autoHandoffOnSleep"
+    static let handoffTargetKey = "edith.handoffTargetHostId"
+    static let sleepHandoffTimeout: TimeInterval = 3.0
+
+    private let defaults: UserDefaults
+    let powerKeepAwake: PowerKeepAwakeManager
+    let updateChecker = AppUpdateChecker()
 
     private var actionFeedbackClearTask: Task<Void, Never>?
     private var remotePollID: UUID?
     private var wrapGeneration: UInt64 = 0
     private var wrapRetryTarget: Bool?
     private var ideBridgeGeneration: UInt64 = 0
+    private var handoffGeneration: UInt64 = 0
+    private var handoffSettingsGeneration: UInt64 = 0
+    private var sleepObserver: NSObjectProtocol?
+    private var childCancellables: Set<AnyCancellable> = []
 
     typealias RemoteReply = @MainActor (Int, Data?, Error?) -> Void
     typealias RemoteRequest = @MainActor (String, String, [String: Any]?, @escaping RemoteReply) -> Void
@@ -1240,9 +1264,27 @@ final class DaemonController: ObservableObject {
     }
 
     // An injected remote transport can run without launching the daemon or notification UI.
-    init(remoteAdmin: @escaping RemoteRequest) {
+    init(remoteAdmin: @escaping RemoteRequest, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.powerKeepAwake = PowerKeepAwakeManager(defaults: defaults)
+        self.autoHandoffOnSleep = defaults.bool(forKey: Self.autoHandoffKey)
+        self.selectedHandoffTargetId = defaults.string(forKey: Self.handoffTargetKey)
         self.injectedRemoteAdmin = remoteAdmin
         self.remoteAdmin = remoteAdmin
+        bindChildPublishers()
+    }
+
+    private func bindChildPublishers() {
+        powerKeepAwake.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &childCancellables)
+        updateChecker.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &childCancellables)
     }
 
     func attachHUDControllerForTesting(_ hud: AlertHUDController) {
@@ -1273,6 +1315,10 @@ final class DaemonController: ObservableObject {
     }
 
     init() {
+        self.defaults = .standard
+        self.powerKeepAwake = PowerKeepAwakeManager(defaults: .standard)
+        self.autoHandoffOnSleep = UserDefaults.standard.bool(forKey: Self.autoHandoffKey)
+        self.selectedHandoffTargetId = UserDefaults.standard.string(forKey: Self.handoffTargetKey)
         if Self.isRunningInsideAppBundle {
             let bridge = AlertNotificationBridge { [weak self] actionId, userText, payload in
                 Task { @MainActor in
@@ -1387,7 +1433,23 @@ final class DaemonController: ObservableObject {
             }
         )
         self.hudController = hud
+        bindChildPublishers()
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemWillSleep()
+            }
+        }
         probeAndStartIfNeeded(userInitiated: false)
+        if NSClassFromString("XCTestCase") == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.refreshHandoffTargets()
+                self?.refreshHandoffSettings()
+            }
+        }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.timerTick()
@@ -1396,6 +1458,10 @@ final class DaemonController: ObservableObject {
     }
 
     deinit {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        powerKeepAwake.releaseForShutdown()
         pollTimer?.invalidate()
         remotePollTimer?.invalidate()
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
@@ -1570,6 +1636,7 @@ final class DaemonController: ObservableObject {
         method: String,
         path: String,
         body: [String: Any]? = nil,
+        timeout: TimeInterval? = nil,
         completion: @escaping @Sendable (Int, Data?, Error?) -> Void
     ) {
         if let transport = injectedRemoteAdmin {
@@ -1588,7 +1655,8 @@ final class DaemonController: ObservableObject {
             completion(0, nil, err)
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: path.hasPrefix("/admin/handoffs/") ? 18.0 : 10.0)
+        let defaultTimeout: TimeInterval = path.hasPrefix("/admin/handoffs/") ? 18.0 : 10.0
+        var req = URLRequest(url: url, timeoutInterval: timeout ?? defaultTimeout)
         req.httpMethod = method
         req.setValue(token, forHTTPHeaderField: "X-Engram-Hub-Token")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1626,6 +1694,7 @@ final class DaemonController: ObservableObject {
                         self.pendingScopeOverrides.removeAll()
                     }
                     self.overview = decoded
+                    self.powerKeepAwake.updateActiveSessionCount(decoded.activeSessions.count)
                     if !self.pendingScopeOverrides.isEmpty {
                         self.reconcilePendingScopeOverrides(with: decoded)
                     }
@@ -1671,6 +1740,7 @@ final class DaemonController: ObservableObject {
                         withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.overview = nil
                         }
+                        self.powerKeepAwake.updateActiveSessionCount(0)
                         self.lastMessage = "Hub offline: \(detail)"
                     }
                 }
@@ -3034,6 +3104,257 @@ final class DaemonController: ObservableObject {
         requestIdeBridge(install: true)
     }
 
+    func setKeepAwakeEnabled(_ enabled: Bool) {
+        powerKeepAwake.keepAwakeEnabled = enabled
+    }
+
+    func setAutoHandoffOnSleep(_ enabled: Bool) {
+        autoHandoffOnSleep = enabled
+        defaults.set(enabled, forKey: Self.autoHandoffKey)
+    }
+
+    func selectHandoffTarget(_ hostId: String) {
+        selectedHandoffTargetId = hostId
+        defaults.set(hostId, forKey: Self.handoffTargetKey)
+    }
+
+    private func clearSelectedHandoffTarget(disarmReason: String? = nil) {
+        let wasArmed = autoHandoffOnSleep
+        selectedHandoffTargetId = nil
+        defaults.removeObject(forKey: Self.handoffTargetKey)
+        if wasArmed {
+            setAutoHandoffOnSleep(false)
+            if let disarmReason {
+                handoffStatusMessage = disarmReason
+            }
+        }
+    }
+
+    func refreshHandoffSettings() {
+        handoffSettingsGeneration &+= 1
+        let generation = handoffSettingsGeneration
+        remoteAdmin("GET", "/admin/handoff/settings", nil) { [weak self] code, data, error in
+            guard let self, generation == self.handoffSettingsGeneration else { return }
+            if code == 404 {
+                self.handoffSettingsUnavailable = true
+                self.acceptIncomingHandoffs = false
+                return
+            }
+            if code == 200, let data, let decoded = try? JSONDecoder().decode(HandoffSettingsResponse.self, from: data) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = decoded.acceptHandoffs
+            } else if code != 0 && error == nil {
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t load incoming handoff setting (HTTP \(code))."
+                )
+            }
+        }
+    }
+
+    func setAcceptIncomingHandoffs(_ enabled: Bool) {
+        guard !isUpdatingAcceptHandoffs else { return }
+        handoffSettingsGeneration &+= 1
+        let generation = handoffSettingsGeneration
+        isUpdatingAcceptHandoffs = true
+        handoffError = nil
+        remoteAdmin("POST", "/admin/handoff/settings", ["acceptHandoffs": enabled]) { [weak self] code, data, error in
+            guard let self, generation == self.handoffSettingsGeneration else { return }
+            self.isUpdatingAcceptHandoffs = false
+            if code == 404 {
+                self.handoffSettingsUnavailable = true
+                self.acceptIncomingHandoffs = false
+                return
+            }
+            if code == 200, let data, let decoded = try? JSONDecoder().decode(HandoffSettingsResponse.self, from: data) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = decoded.acceptHandoffs
+            } else if Self.isHTTPSuccess(code, error: error) {
+                self.handoffSettingsUnavailable = false
+                self.acceptIncomingHandoffs = enabled
+            } else {
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t update incoming handoff setting (HTTP \(code))."
+                )
+            }
+        }
+    }
+
+    func refreshHandoffTargets() {
+        handoffGeneration &+= 1
+        let generation = handoffGeneration
+        isLoadingHandoffTargets = true
+        handoffError = nil
+        remoteAdmin("GET", "/admin/handoff/targets", nil) { [weak self] code, data, error in
+            guard let self, generation == self.handoffGeneration else { return }
+            self.isLoadingHandoffTargets = false
+            if code == 404 || code == 0 || error != nil {
+                self.handoffHostTargets = []
+                self.handoffUnavailable = true
+                self.handoffError = nil
+                self.clearSelectedHandoffTarget(
+                    disarmReason: "Handoff targets unavailable. Sleep handoff was turned off."
+                )
+                return
+            }
+            if code == 200, let data, let decoded = try? HandoffTargetsResponse.decode(from: data) {
+                self.handoffHostTargets = decoded.targets
+                self.handoffUnavailable = decoded.targets.isEmpty
+                if let err = decoded.error, !err.isEmpty {
+                    self.handoffError = err
+                } else {
+                    self.handoffError = nil
+                }
+                if decoded.targets.isEmpty {
+                    self.clearSelectedHandoffTarget(
+                        disarmReason: "No verified handoff targets remain. Sleep handoff was turned off."
+                    )
+                    return
+                }
+                if let current = self.selectedHandoffTargetId {
+                    if decoded.targets.contains(where: { $0.id == current }) {
+                        return
+                    }
+                    // Selected target disappeared: disarm & clear instead of silently reassigning.
+                    self.clearSelectedHandoffTarget(
+                        disarmReason: "Selected handoff target disappeared. Sleep handoff was turned off."
+                    )
+                    return
+                }
+                if let first = decoded.targets.first?.id {
+                    self.selectHandoffTarget(first)
+                }
+            } else {
+                self.handoffUnavailable = false
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t check handoff targets (HTTP \(code))."
+                )
+            }
+        }
+    }
+
+    func dispatchActiveSessionsHandoff(
+        timeout: TimeInterval? = nil,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        guard !isDispatchingHandoff else {
+            completion?(false)
+            return
+        }
+        guard let targetId = selectedHandoffTargetId,
+              !targetId.isEmpty,
+              handoffHostTargets.contains(where: { $0.id == targetId }) else {
+            clearSelectedHandoffTarget(
+                disarmReason: "Selected handoff target is unavailable. Sleep handoff was turned off."
+            )
+            handoffUnavailable = handoffHostTargets.isEmpty
+            handoffError = "Choose an available handoff target before dispatching."
+            completion?(false)
+            return
+        }
+        let body: [String: Any] = ["targetHostId": targetId]
+        isDispatchingHandoff = true
+        handoffError = nil
+        handoffStatusMessage = nil
+
+        let handleReply: RemoteReply = { [weak self] code, data, error in
+            guard let self else { return }
+            self.isDispatchingHandoff = false
+            if code == 404 {
+                self.handoffUnavailable = true
+                self.handoffError = nil
+                completion?(false)
+                return
+            }
+            if Self.isHTTPSuccess(code, error: error) {
+                let decoded = data.flatMap { try? JSONDecoder().decode(HandoffDispatchResponse.self, from: $0) }
+                if let err = decoded?.error, !err.isEmpty {
+                    self.handoffError = err
+                    completion?(false)
+                    return
+                }
+                if let count = decoded?.resolvedDispatchedCount {
+                    if count > 0 {
+                        if let msg = decoded?.message, !msg.isEmpty {
+                            self.handoffStatusMessage = msg
+                        } else {
+                            self.handoffStatusMessage = "Dispatched \(count) \(count == 1 ? "session" : "sessions") for handoff."
+                        }
+                        if let errs = decoded?.errors, !errs.isEmpty {
+                            self.handoffError = errs.joined(separator: " ")
+                        }
+                        completion?(true)
+                        return
+                    }
+                    // Never claim "Handoff dispatched" when dispatchedCount == 0.
+                    self.handoffStatusMessage = nil
+                    self.handoffError = decoded?.errors?.first
+                        ?? decoded?.message
+                        ?? "No eligible active sessions were dispatched."
+                    completion?(false)
+                    return
+                }
+                if let msg = decoded?.message, !msg.isEmpty {
+                    self.handoffStatusMessage = msg
+                    completion?(true)
+                } else if decoded?.handoffId != nil {
+                    self.handoffStatusMessage = "Handoff queued for target host."
+                    completion?(true)
+                } else {
+                    self.handoffStatusMessage = nil
+                    self.handoffError = "Daemon did not report how many sessions were dispatched."
+                    completion?(false)
+                }
+                return
+            }
+            if code == 0 || error != nil {
+                self.handoffError = "Update daemon or pair another host to enable handoff."
+            } else {
+                self.handoffError = self.remoteFailure(
+                    error,
+                    data,
+                    fallback: "Couldn’t dispatch handoff (HTTP \(code))."
+                )
+            }
+            completion?(false)
+        }
+
+        if let timeout, injectedRemoteAdmin == nil {
+            sendAdmin(method: "POST", path: "/admin/handoff/dispatch", body: body, timeout: timeout) { code, data, error in
+                Task { @MainActor in handleReply(code, data, error) }
+            }
+        } else {
+            remoteAdmin("POST", "/admin/handoff/dispatch", body, handleReply)
+        }
+    }
+
+    func handleSystemWillSleep() {
+        guard autoHandoffOnSleep,
+              let targetId = selectedHandoffTargetId,
+              !targetId.isEmpty,
+              handoffHostTargets.contains(where: { $0.id == targetId }),
+              let count = overview?.activeSessions.count,
+              count > 0 else {
+            return
+        }
+        // Bounded 3s timeout; async URLSession never blocks macOS sleep.
+        dispatchActiveSessionsHandoff(timeout: Self.sleepHandoffTimeout)
+    }
+
+    func checkForUpdates() {
+        updateChecker.checkForUpdates()
+    }
+
+    func openVerifiedUpdateURL(_ url: URL) {
+        guard AppUpdateChecker.validateHTTPSURL(url.absoluteString) != nil else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func requestIdeBridge(install: Bool) {
         ideBridgeGeneration += 1
         let generation = ideBridgeGeneration
@@ -3277,6 +3598,7 @@ final class DaemonController: ObservableObject {
     }
 
     func shutdownForQuit() {
+        powerKeepAwake.releaseForShutdown()
         pollTimer?.invalidate()
         remotePollTimer?.invalidate()
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
@@ -3570,6 +3892,8 @@ struct MenuBarPopoverView: View {
                 syncIssueBanner(failedCount)
             }
 
+            updateStatusBanner
+
             if let feedback = controller.actionFeedback {
                 let noticeTone: EdithNotice<EmptyView>.Tone = {
                     switch feedback.tone {
@@ -3811,6 +4135,105 @@ struct MenuBarPopoverView: View {
                 onInstall: controller.installIdeBridge,
                 onRetry: controller.refreshIdeBridgeStatus
             )
+
+            RemotePowerAndHandoffCard(
+                keepAwakeEnabled: controller.powerKeepAwake.keepAwakeEnabled,
+                keepAwakeStatusText: controller.powerKeepAwake.statusText,
+                keepAwakeError: controller.powerKeepAwake.lastError,
+                activeSessionCount: controller.overview?.activeSessions.count ?? 0,
+                autoHandoffOnSleep: controller.autoHandoffOnSleep,
+                targets: controller.handoffHostTargets,
+                selectedTargetId: controller.selectedHandoffTargetId,
+                isLoadingTargets: controller.isLoadingHandoffTargets,
+                isDispatching: controller.isDispatchingHandoff,
+                handoffUnavailable: controller.handoffUnavailable,
+                handoffStatusMessage: controller.handoffStatusMessage,
+                handoffError: controller.handoffError,
+                acceptIncomingHandoffs: controller.acceptIncomingHandoffs,
+                isUpdatingAcceptHandoffs: controller.isUpdatingAcceptHandoffs,
+                handoffSettingsUnavailable: controller.handoffSettingsUnavailable,
+                onToggleKeepAwake: controller.setKeepAwakeEnabled,
+                onToggleAutoHandoff: controller.setAutoHandoffOnSleep,
+                onSelectTarget: controller.selectHandoffTarget,
+                onDispatchNow: { controller.dispatchActiveSessionsHandoff() },
+                onRetryTargets: {
+                    controller.refreshHandoffTargets()
+                    controller.refreshHandoffSettings()
+                },
+                onToggleAcceptIncomingHandoffs: controller.setAcceptIncomingHandoffs
+            )
+            .onAppear {
+                if !renderContext.frozen {
+                    controller.refreshHandoffTargets()
+                    controller.refreshHandoffSettings()
+                }
+            }
+
+            HStack(spacing: EdithTokens.Space.sm) {
+                Text("Edith v\(controller.updateChecker.currentShortVersion) (\(controller.updateChecker.currentBuildVersion))")
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button(controller.updateChecker.isChecking ? "Checking…" : "Check for Updates…") {
+                    controller.checkForUpdates()
+                }
+                .buttonStyle(EdithQuietButtonStyle(size: .compact, isLoading: controller.updateChecker.isChecking, loadingVariant: .dots))
+                .disabled(controller.updateChecker.isChecking)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusBanner: some View {
+        switch controller.updateChecker.state {
+        case .idle:
+            EmptyView()
+        case .checking:
+            EdithNotice(tone: .neutral, title: "Checking for updates…")
+        case .upToDate(let current):
+            EdithNotice(
+                tone: .accent,
+                title: "Edith \(current) is up to date.",
+                onDismiss: { controller.updateChecker.dismissNotice() }
+            )
+        case .updateAvailable(let release):
+            EdithNotice(
+                tone: .accent,
+                title: "Edith \(release.shortVersion) available",
+                message: release.sha256 != nil ? "SHA-256 digest published · HTTPS download" : "HTTPS download · opens in browser",
+                onDismiss: { controller.updateChecker.dismissNotice() }
+            ) {
+                HStack(spacing: EdithTokens.Space.sm) {
+                    if let notesURL = release.releaseNotesURL {
+                        Button("Release notes") {
+                            controller.openVerifiedUpdateURL(notesURL)
+                        }
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                    }
+                    Spacer()
+                    Button("Download") {
+                        controller.openVerifiedUpdateURL(release.downloadURL)
+                    }
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                }
+            }
+        case .failed(let message):
+            EdithNotice(
+                tone: .warning,
+                title: "Update check failed",
+                message: message,
+                onDismiss: { controller.updateChecker.dismissNotice() }
+            ) {
+                HStack {
+                    Spacer()
+                    Button("Retry") {
+                        controller.checkForUpdates()
+                    }
+                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                }
+            }
         }
     }
 
@@ -6863,7 +7286,7 @@ private struct QuickLinkButton: View {
     }
 }
 
-private enum NativeMenuEntry {
+enum NativeMenuEntry {
     case item(title: String, checked: Bool = false, disabled: Bool = false, action: @MainActor () -> Void)
     case divider
 }
@@ -6901,7 +7324,7 @@ private struct MenuAnchorRepresentable: NSViewRepresentable {
     }
 }
 
-private struct NativeMenuButton<Label: View>: View {
+struct NativeMenuButton<Label: View>: View {
     let entries: () -> [NativeMenuEntry]
     @ViewBuilder let label: () -> Label
     @Environment(\.edithRenderContext) private var renderContext

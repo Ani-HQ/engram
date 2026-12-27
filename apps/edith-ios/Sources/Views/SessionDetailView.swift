@@ -15,8 +15,15 @@ struct SessionDetailView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var confirmInterrupt = false
     @State private var showingReviews = false
+    @State private var showingHandoff = false
     @State private var terminalPane: TerminalPane?
     @State private var hasAutoSelectedSurface = false
+
+    private var activeSessionHandoffs: [RemoteHandoff] {
+        model.activeHandoffs.filter {
+            $0.sourceSessionId == id || $0.targetSessionId == id
+        }
+    }
 
     private var session: LiveSession? {
         relay.sessions.first { $0.id == id && $0.epoch == epoch }
@@ -110,11 +117,30 @@ struct SessionDetailView: View {
             .navigationTitle(session?.displayTitle ?? id)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if let session, relay.permits(.interrupt, in: session) {
-                    Button("Interrupt", role: .destructive) {
-                        confirmInterrupt = true
+                if let session {
+                    if model.hosts.count >= 2 {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                showingHandoff = true
+                            } label: {
+                                Label("Hand off", systemImage: "arrow.left.arrow.right")
+                            }
+                            .accessibilityLabel("Hand off session")
+                        }
                     }
-                    .tint(Theme.danger)
+                    if relay.permits(.interrupt, in: session) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Interrupt", role: .destructive) {
+                                confirmInterrupt = true
+                            }
+                            .tint(Theme.danger)
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showingHandoff) {
+                if let session {
+                    HandoffSheet(session: session)
                 }
             }
             .confirmationDialog(
@@ -203,6 +229,11 @@ struct SessionDetailView: View {
             }
             if !session.taint.isEmpty {
                 Notice(text: "Untrusted input · \(session.taint)", icon: "triangle-alert", tone: .warning)
+            }
+            if !activeSessionHandoffs.isEmpty {
+                ForEach(activeSessionHandoffs) { handoff in
+                    ActiveHandoffBanner(handoff: handoff)
+                }
             }
             if reviewCount > 0 {
                 Button { showingReviews = true } label: {
@@ -375,6 +406,12 @@ struct SessionDetailView: View {
                     }
 
                     identityHeader(session)
+
+                    if !activeSessionHandoffs.isEmpty {
+                        ForEach(activeSessionHandoffs) { handoff in
+                            ActiveHandoffBanner(handoff: handoff)
+                        }
+                    }
 
                     if !session.taint.isEmpty {
                         Notice(
@@ -791,5 +828,472 @@ private struct LiveTerminalPanel: View {
                 scrollbackState = .failed("Couldn’t load earlier output.")
             }
         }
+    }
+}
+
+// MARK: - Active Handoff Banner
+
+struct ActiveHandoffBanner: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var relay: EdithRelaySession
+    let handoff: RemoteHandoff
+
+    private var destinationBinding: HostBinding? {
+        model.handoffDestinationHost(for: handoff.targetHostId)
+    }
+
+    private var matchedCloudHost: CloudHostRecord? {
+        model.cloudHosts.first(where: { $0.id == handoff.targetHostId || $0.hostId == handoff.targetHostId })
+    }
+
+    private var destinationLabel: String {
+        matchedCloudHost?.label ?? destinationBinding?.hostID ?? handoff.targetHostId
+    }
+
+    private var destinationKind: HostKind {
+        if let matchedCloudHost {
+            return matchedCloudHost.hostKind
+        }
+        if let binding = destinationBinding {
+            return HostKindInference.kind(
+                for: binding,
+                activeHost: model.activeHost,
+                catalog: relay.hostCatalog,
+                cloudHosts: model.cloudHosts
+            )
+        }
+        return .mac
+    }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if let repo = handoff.repoName, !repo.isEmpty { parts.append(repo) }
+        if let branch = handoff.gitBranch, !branch.isEmpty { parts.append(branch) }
+        parts.append(handoff.statusLabel)
+        return parts.joined(separator: " · ")
+    }
+
+    private var isRunning: Bool {
+        handoff.isRunning
+    }
+
+    var body: some View {
+        SurfaceCard(
+            background: isRunning ? Theme.successTint : Theme.accentTint,
+            borderColor: (isRunning ? Theme.success : Theme.accent).opacity(0.28),
+            cornerRadius: DS.rPanel,
+            padding: DS.s3
+        ) {
+            HStack(spacing: DS.s3) {
+                HostKindTile(kind: destinationKind, size: 32, tone: isRunning ? .success : .accent, iconSize: DS.iconSM)
+
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    HStack(spacing: DS.s2) {
+                        if isRunning {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.success)
+                                .accessibilityHidden(true)
+                        }
+                        Text(isRunning ? "Running on \(destinationLabel)" : "Moving to \(destinationLabel)")
+                            .font(Theme.secondary.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if handoff.isInProgress {
+                            EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    Text(subtitle)
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let binding = destinationBinding, binding.id != model.activeHost?.id {
+                    Button {
+                        model.select(binding)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Switch")
+                                .lineLimit(1)
+                            Glyph("chevron-right", size: 12)
+                        }
+                        .font(Theme.meta.weight(.semibold))
+                        .foregroundStyle(isRunning ? Theme.success : Theme.accent)
+                        .padding(.horizontal, DS.s3)
+                        .padding(.vertical, 6)
+                        .background(Theme.surface, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder((isRunning ? Theme.success : Theme.accent).opacity(0.32), lineWidth: DS.hairline)
+                        }
+                        .frame(minHeight: DS.minTap)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(pressedBackground: Color.clear, cornerRadius: DS.rPill, scale: 0.96))
+                    .accessibilityLabel("Switch to \(destinationLabel)")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Handoff Target Host Sheet
+
+struct HandoffSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var relay: EdithRelaySession
+    @Environment(\.dismiss) private var dismiss
+
+    let session: LiveSession
+    var initialTargetHostID: String? = nil
+    var initialSummary: String = ""
+    var skipInitialRefresh: Bool = false
+
+    @State private var selectedHostID: String?
+    @State private var summary: String = ""
+    @State private var hasSeededState = false
+    @FocusState private var summaryFocused: Bool
+
+    private struct DestinationOption: Identifiable, Equatable {
+        let hostID: String
+        let label: String
+        let kind: HostKind
+        let detail: String
+        let statusLabel: String
+        let statusTone: StatusTone
+        var id: String { hostID }
+    }
+
+    private var destinationOptions: [DestinationOption] {
+        let activeID = model.activeHost?.hostID
+        var seen = Set<String>()
+        var result: [DestinationOption] = []
+
+        for binding in model.hosts where binding.id != model.activeHost?.id {
+            let kind = HostKindInference.kind(
+                for: binding,
+                activeHost: model.activeHost,
+                catalog: relay.hostCatalog,
+                cloudHosts: model.cloudHosts
+            )
+            let matchedCloud = model.cloudHosts.first(where: { $0.id == binding.hostID || $0.hostId == binding.hostID })
+            let canonicalID = matchedCloud?.id ?? binding.hostID
+            let detailParts = [
+                matchedCloud?.region,
+                binding.capabilitySummaryText
+            ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            result.append(DestinationOption(
+                hostID: canonicalID,
+                label: matchedCloud?.label ?? binding.hostID,
+                kind: kind,
+                detail: detailParts.isEmpty ? "Paired host" : detailParts.joined(separator: " · "),
+                statusLabel: kind.label,
+                statusTone: kind == .cloud ? .accent : .neutral
+            ))
+            seen.insert(canonicalID)
+            seen.insert(binding.hostID)
+        }
+
+        for cloud in model.cloudHosts {
+            let canonicalID = cloud.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !canonicalID.isEmpty,
+                  canonicalID != activeID,
+                  cloud.hostId != activeID,
+                  !seen.contains(canonicalID),
+                  !(cloud.hostId.map { seen.contains($0) } ?? false) else { continue }
+            let detailParts = [cloud.providerLabel, cloud.region]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            result.append(DestinationOption(
+                hostID: canonicalID,
+                label: cloud.label,
+                kind: cloud.hostKind,
+                detail: detailParts.joined(separator: " · "),
+                statusLabel: cloud.statusLabel,
+                statusTone: cloud.statusTone
+            ))
+            seen.insert(canonicalID)
+            if let relayID = cloud.hostId { seen.insert(relayID) }
+        }
+
+        return result
+    }
+
+    private var canonicalHarness: String? {
+        AppModel.canonicalHandoffHarness(from: session.displayTitle)
+    }
+
+    private var selectedOption: DestinationOption? {
+        if let selectedHostID, let match = destinationOptions.first(where: { $0.hostID == selectedHostID }) {
+            return match
+        }
+        return destinationOptions.first
+    }
+
+    private var canSubmit: Bool {
+        !model.handoffInFlight
+            && canonicalHarness != nil
+            && model.gateway?.workspaceID != nil
+            && model.activeHost != nil
+            && selectedOption != nil
+    }
+
+    private var sourceRepoLabel: String? {
+        let repo = session.repo ?? session.gates.compactMap(\.shortRepoName).first
+        let trimmed = repo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.s5) {
+                    sessionSummaryCard
+
+                    if let error = model.handoffError {
+                        Notice(text: error, icon: "circle-alert", tone: .danger)
+                    }
+
+                    Notice(
+                        text: "Transfers session context and instructions. Uncommitted local edits stay on the source Mac unless pushed or dispatched from the Mac menu bar.",
+                        icon: "info",
+                        tone: .neutral
+                    )
+
+                    if canonicalHarness == nil {
+                        Notice(
+                            text: "Handoff is supported for Claude Code, Codex, and Gemini CLI sessions only.",
+                            icon: "info",
+                            tone: .warning
+                        )
+                    }
+
+                    destinationSection
+
+                    if !destinationOptions.isEmpty {
+                        noteSection
+                    }
+
+                    if !destinationOptions.isEmpty {
+                        Button {
+                            submitHandoff()
+                        } label: {
+                            LoadingLabel(
+                                title: selectedOption.map { "Hand off to \($0.label)" } ?? "Hand off session",
+                                loadingTitle: "Handing off…",
+                                isLoading: model.handoffInFlight
+                            )
+                        }
+                        .buttonStyle(PrimaryAction(isLoading: model.handoffInFlight))
+                        .disabled(!canSubmit)
+                    }
+                }
+                .padding(.horizontal, DS.s5)
+                .padding(.vertical, DS.s4)
+                .edithContentWidth()
+            }
+            .background(Theme.paper.ignoresSafeArea())
+            .foregroundStyle(Theme.ink)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Hand off session")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(model.handoffInFlight)
+                }
+            }
+            .onAppear {
+                guard !hasSeededState else { return }
+                hasSeededState = true
+                summary = initialSummary
+                if let initial = initialTargetHostID {
+                    if destinationOptions.contains(where: { $0.hostID == initial }) {
+                        selectedHostID = initial
+                    } else if let matchedCloud = model.cloudHosts.first(where: { $0.hostId == initial || $0.id == initial }) {
+                        selectedHostID = matchedCloud.id
+                    } else {
+                        selectedHostID = destinationOptions.first?.hostID
+                    }
+                } else {
+                    selectedHostID = destinationOptions.first?.hostID
+                }
+            }
+            .task {
+                if !skipInitialRefresh, model.gateway?.workspaceID != nil {
+                    await model.refreshHandoffs()
+                }
+            }
+        }
+        .tint(Theme.accent)
+        .interactiveDismissDisabled(model.handoffInFlight)
+    }
+
+    private var sessionSummaryCard: some View {
+        SurfaceCard(
+            background: Theme.surface,
+            borderColor: Theme.line,
+            cornerRadius: DS.rPanel,
+            padding: DS.s4
+        ) {
+            HStack(alignment: .center, spacing: DS.s3) {
+                BrandMark(
+                    name: session.displayTitle,
+                    size: 36,
+                    fallbackGlyph: "terminal"
+                )
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    Text(session.displayTitle)
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    let parts: [String] = [
+                        model.activeHost.map { "From \($0.hostID)" },
+                        sourceRepoLabel
+                    ].compactMap { $0 }
+                    if !parts.isEmpty {
+                        MetadataFlow(segments: parts, font: Theme.meta, color: Theme.muted)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.accentTint, in: Circle())
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var destinationSection: some View {
+        VStack(alignment: .leading, spacing: DS.s2) {
+            SectionHeader(
+                "Destination host",
+                count: destinationOptions.isEmpty ? nil : destinationOptions.count,
+                uppercase: true
+            )
+            .padding(.horizontal, DS.s1)
+
+            if destinationOptions.isEmpty {
+                EmptyStateCard(
+                    glyph: "cloud",
+                    title: "No other hosts available",
+                    message: "Pair another Mac, Linux host, or cloud computer in Fleet to hand off sessions."
+                )
+            } else {
+                GroupedListCard {
+                    ForEach(Array(destinationOptions.enumerated()), id: \.element.id) { index, option in
+                        if index > 0 { InsetDivider(inset: DS.s4 + 36 + DS.s3) }
+                        let isSelected = selectedOption?.hostID == option.hostID
+                        Button {
+                            selectedHostID = option.hostID
+                        } label: {
+                            HStack(spacing: DS.s3) {
+                                HostKindTile(
+                                    kind: option.kind,
+                                    size: 36,
+                                    tone: isSelected ? .accent : .neutral,
+                                    iconSize: DS.iconMD
+                                )
+                                VStack(alignment: .leading, spacing: DS.s0_5) {
+                                    HStack(spacing: DS.s2) {
+                                        Text(option.label)
+                                            .font(Theme.rowTitle)
+                                            .foregroundStyle(Theme.ink)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        StatusPill(
+                                            label: option.statusLabel,
+                                            tone: option.statusTone,
+                                            dot: false,
+                                            compact: true
+                                        )
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    Text(option.detail)
+                                        .font(Theme.meta)
+                                        .foregroundStyle(Theme.muted)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                ZStack {
+                                    Circle()
+                                        .strokeBorder(isSelected ? Theme.accent : Theme.line, lineWidth: isSelected ? 0 : DS.borderWidth)
+                                        .frame(width: 22, height: 22)
+                                    if isSelected {
+                                        Circle()
+                                            .fill(Theme.accent)
+                                            .frame(width: 22, height: 22)
+                                        Glyph("check", size: 12)
+                                            .foregroundStyle(Theme.accentInk)
+                                    }
+                                }
+                                .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, DS.s4)
+                            .padding(.vertical, DS.s3)
+                            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+                            .background(isSelected ? Theme.accentTint.opacity(0.45) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactilePressStyle(cornerRadius: 0))
+                        .disabled(model.handoffInFlight)
+                        .accessibilityLabel("\(option.label), \(option.statusLabel)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+
+    private var noteSection: some View {
+        VStack(alignment: .leading, spacing: DS.s2) {
+            SectionHeader("Context note (optional)", uppercase: true)
+                .padding(.horizontal, DS.s1)
+
+            RecessedTextInput(
+                placeholder: "Summarize what the resumed agent should pick up…",
+                text: $summary,
+                focused: $summaryFocused,
+                lineLimit: 2...5
+            )
+            .accessibilityLabel("Context note")
+            .disabled(model.handoffInFlight)
+        }
+    }
+
+    private func submitHandoff() {
+        guard let target = selectedOption, canSubmit else { return }
+        summaryFocused = false
+        let note = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let result = await model.handoffSession(
+                session: session,
+                targetHostId: target.hostID,
+                summary: note.isEmpty ? nil : note
+            )
+            if result != nil {
+                dismiss()
+            }
+        }
+    }
+}
+
+private extension HostBinding {
+    var capabilitySummaryText: String? {
+        let caps = DeviceCapabilities(mask: capsMask)
+        if caps.contains(.ptyWrite) || caps.contains(.spawn) { return "Live control" }
+        if caps.contains(.decide) && caps.contains(.steer) { return "Approve & steer" }
+        if caps.contains(.decide) { return "View & approve" }
+        if caps.contains(.steer) { return "View & steer" }
+        return "View only"
     }
 }

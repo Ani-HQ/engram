@@ -1411,6 +1411,195 @@ export function buildDemoSessions(nowMs = Date.now()) {
 const SESSION_RECORD = '\x1eedith-session:';
 const HOST_SESSION_ID = 'edith-host';
 const HOST_CATALOG_PREFIX = '\x1eedith-host-catalog:';
+const SPAWN_RESULT_PREFIX = '\x1eedith-spawn-result:';
+export const DEVICE_CAP_SPAWN = 0x10;
+const MAX_SPAWN_RESULT_BYTES = 4096;
+const MAX_SPAWN_PATH_BYTES = 1024;
+const MAX_HANDOFF_TEXT_BYTES = 16384;
+const HANDOFF_HARNESS_SET = new Set(['claude-code', 'codex', 'gemini-cli']);
+
+export const SPAWN_FAILURE_MESSAGES = Object.freeze({
+  rate_limited: 'Your Mac is limiting new sessions. Wait about 20 seconds, then try again.',
+  agent_unavailable: 'That agent isn’t installed or trusted on your Mac. Choose another agent.',
+  repo_not_allowed: 'Your Mac didn’t allow that folder. Choose a Git repository under your home folder.',
+  limit_reached: 'Your Mac has reached its live session limit. End a session, then try again.',
+  spawn_failed: 'Your Mac couldn’t start the session. Check the agent on your Mac.',
+  not_permitted: 'This browser can’t start sessions. Enable Start sessions for it in the Edith menu bar.',
+  undelivered: 'Couldn’t reach your Mac. Check the Sessions list before trying again.',
+  unknown: 'Your Mac didn’t start the session. Check the Edith menu bar on your Mac.',
+});
+
+export const CUSTOM_PATH_ERROR_MESSAGES = Object.freeze({
+  empty: 'Enter a folder path.',
+  notAbsolute: 'Start the path with / or ~/.',
+  unknownHome: 'Enter the full path, starting with /Users/.',
+  traversal: 'Remove . and .. from the path.',
+  invalidCharacters: 'The path contains characters your Mac won’t accept.',
+  tooLong: 'The path is too long.',
+  outsideHome: 'Choose a folder under your home folder.',
+});
+
+function isUnsafeTerminalScalar(cp) {
+  return cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)
+    || (cp >= 0x200b && cp <= 0x200f)
+    || (cp >= 0x2028 && cp <= 0x202e)
+    || (cp >= 0x2066 && cp <= 0x2069)
+    || cp === 0x061c || cp === 0xfeff
+    || (cp >= 0xe0000 && cp <= 0xe007f);
+}
+
+function hasUnsafeTerminalScalar(text) {
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    if (isUnsafeTerminalScalar(cp)) return true;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return false;
+}
+
+/**
+ * Mirrors `SpawnResult.decode` in `SpawnOperation.swift`.
+ * Returns null if the frame is malformed or violates session-ID safety rules.
+ */
+export function decodeSpawnResult(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    if (UTF8_ENCODER.encode(raw).byteLength > MAX_SPAWN_RESULT_BYTES) return null;
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (typeof obj.commandId !== 'string') return null;
+  const commandId = obj.commandId.toLowerCase();
+  if (commandId.length !== 32 || !/^[0-9a-f]{32}$/.test(commandId)) return null;
+  if (typeof obj.ok !== 'boolean') return null;
+  if (obj.ok) {
+    if (typeof obj.sessionId !== 'string') return null;
+    const sessionId = obj.sessionId;
+    const byteLen = UTF8_ENCODER.encode(sessionId).byteLength;
+    if (byteLen < 1 || byteLen > 96 || sessionId === HOST_SESSION_ID) return null;
+    for (let i = 0; i < sessionId.length; ) {
+      const cp = sessionId.codePointAt(i);
+      if (cp > 0x7f || isUnsafeTerminalScalar(cp)) return null;
+      i += cp > 0xffff ? 2 : 1;
+    }
+    return { commandId, ok: true, sessionId, errorCode: null, error: null };
+  }
+  const rawCode = typeof obj.error === 'string' ? obj.error : '';
+  const errorCode = Object.hasOwn(SPAWN_FAILURE_MESSAGES, rawCode) ? rawCode : 'unknown';
+  return {
+    commandId,
+    ok: false,
+    sessionId: null,
+    errorCode,
+    error: SPAWN_FAILURE_MESSAGES[errorCode],
+  };
+}
+
+/**
+ * Infers `/Users/<name>` or `/home/<name>` from a host catalog's repo list,
+ * used strictly to expand `~/` custom paths before host-side canonicalization.
+ */
+export function inferHomeFromCatalog(hostCatalog) {
+  const repos = Array.isArray(hostCatalog?.repos) ? hostCatalog.repos : [];
+  for (const repo of repos) {
+    if (typeof repo?.path !== 'string') continue;
+    const parts = repo.path.split('/').filter(Boolean);
+    if (parts.length >= 2 && (parts[0] === 'Users' || parts[0] === 'home')) {
+      return `/${parts[0]}/${parts[1]}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Mirrors `CustomPath.validate` in `SpawnOperation.swift`.
+ * Client-side check only; the host canonicalizes and enforces Git work tree & denylist.
+ */
+export function validateCustomSpawnPath(raw, home = null) {
+  if (typeof raw !== 'string') {
+    return { ok: false, issue: 'empty', error: CUSTOM_PATH_ERROR_MESSAGES.empty };
+  }
+  let path = raw.trim();
+  if (!path) {
+    return { ok: false, issue: 'empty', error: CUSTOM_PATH_ERROR_MESSAGES.empty };
+  }
+  if (hasUnsafeTerminalScalar(path)) {
+    return { ok: false, issue: 'invalidCharacters', error: CUSTOM_PATH_ERROR_MESSAGES.invalidCharacters };
+  }
+  const cleanHome = typeof home === 'string' && home.trim() ? home.trim() : null;
+  if (path === '~' || path.startsWith('~/')) {
+    if (!cleanHome) {
+      return { ok: false, issue: 'unknownHome', error: CUSTOM_PATH_ERROR_MESSAGES.unknownHome };
+    }
+    path = cleanHome + path.slice(1);
+  }
+  if (!path.startsWith('/')) {
+    return { ok: false, issue: 'notAbsolute', error: CUSTOM_PATH_ERROR_MESSAGES.notAbsolute };
+  }
+  const components = path.split('/').filter(Boolean);
+  if (components.some(part => part === '.' || part === '..')) {
+    return { ok: false, issue: 'traversal', error: CUSTOM_PATH_ERROR_MESSAGES.traversal };
+  }
+  const normalized = `/${components.join('/')}`;
+  if (UTF8_ENCODER.encode(normalized).byteLength > MAX_SPAWN_PATH_BYTES) {
+    return { ok: false, issue: 'tooLong', error: CUSTOM_PATH_ERROR_MESSAGES.tooLong };
+  }
+  if (cleanHome) {
+    const homeParts = cleanHome.split('/').filter(Boolean);
+    const matchesHome = components.length > homeParts.length
+      && homeParts.every((part, idx) => components[idx] === part);
+    if (!matchesHome) {
+      return { ok: false, issue: 'outsideHome', error: CUSTOM_PATH_ERROR_MESSAGES.outsideHome };
+    }
+  }
+  return { ok: true, path: normalized };
+}
+
+/** Returns true when the live connected host advertises the SPAWN capability (`0x10`). */
+export function canSpawnSessions(state) {
+  return Boolean(
+    state?.connectionState === 'connected'
+    && state?.liveDeviceId
+    && (((state?.hostCatalog?.caps ?? 0) & DEVICE_CAP_SPAWN) !== 0),
+  );
+}
+
+/** Normalizes a `/api/remote/handoffs` record, whitelisting known fields. */
+export function normalizeHandoff(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = cleanHostText(raw.id, 128);
+  if (!id) return null;
+  const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'pending';
+  const status = ['pending', 'claimed', 'transferring', 'running', 'completed', 'failed', 'expired'].includes(rawStatus)
+    ? rawStatus
+    : 'pending';
+  const harnessRaw = cleanHostText(raw.harness, 32);
+  return {
+    id,
+    sourceHostId: cleanHostText(raw.sourceHostId ?? raw.source_host_id, 128) || '',
+    targetHostId: cleanHostText(raw.targetHostId ?? raw.target_host_id, 128) || '',
+    sourceSessionId: cleanHostText(raw.sourceSessionId ?? raw.source_session_id, 128) || '',
+    targetSessionId: cleanHostText(raw.targetSessionId ?? raw.target_session_id, 128) || null,
+    harness: harnessRaw || 'claude-code',
+    repoName: cleanHostText(raw.repoName ?? raw.repo_name, 160) || '',
+    repoUrl: cleanHostText(raw.repoUrl ?? raw.repo_url, 512) || null,
+    gitBranch: cleanHostText(raw.gitBranch ?? raw.git_branch, 160) || null,
+    gitHeadSha: cleanHostText(raw.gitHeadSha ?? raw.git_head_sha, 64) || null,
+    status,
+    errorMessage: cleanHostText(raw.errorMessage ?? raw.error_message, 400) || null,
+    createdAt: cleanHostText(raw.createdAt ?? raw.created_at, 64) || null,
+    updatedAt: cleanHostText(raw.updatedAt ?? raw.updated_at, 64) || null,
+    expiresAt: cleanHostText(raw.expiresAt ?? raw.expires_at, 64) || null,
+  };
+}
+
+function normalizeHandoffHarness(agent) {
+  const lower = String(agent || '').trim().toLowerCase();
+  if (HANDOFF_HARNESS_SET.has(lower)) return lower;
+  if (lower.includes('codex')) return 'codex';
+  if (lower.includes('gemini')) return 'gemini-cli';
+  return 'claude-code';
+}
 
 export const HOST_KINDS = Object.freeze({
   mac: Object.freeze({ id: 'mac', label: 'Mac', glyph: 'command', tone: 'neutral' }),
@@ -1858,7 +2047,8 @@ export function buildFleetHosts({
       (isLive && hostCatalog?.host) || binding.label || dev?.label || dev?.name || `Paired host`,
       80,
     ) || 'Paired host';
-    const relayHostId = cleanHostText(binding.hostId || binding.routingId || '', 128) || null;
+    const canonicalHostId = cleanHostText(binding.hostId || dev?.hostId || '', 128) || '';
+    const relayHostId = cleanHostText(canonicalHostId || binding.routingId || '', 128) || null;
     if (relayHostId) seenRelayHostIds.add(relayHostId.toLowerCase());
 
     const active = selectedHostId
@@ -1867,6 +2057,7 @@ export function buildFleetHosts({
 
     hosts.push({
       id: deviceId,
+      hostId: canonicalHostId,
       source: 'paired',
       label: hostLabel,
       provider: hostKind === 'cloud' ? 'cloudrun' : hostKind,
@@ -1899,6 +2090,7 @@ export function buildFleetHosts({
 
     hosts.push({
       id: ch.id,
+      hostId: ch.id,
       source: 'cloud',
       label: ch.label,
       provider: ch.provider,
@@ -1997,8 +2189,14 @@ export function createRemoteControlClient({
   let lastConnectedDeviceId = null;
   let gateTimer = null;
   let reconnectTimer = null;
+  let handoffPollTimer = null;
+  let handoffLivePollAttempts = 0;
   let connectGen = 0;
+  let handoffGen = 0;
+  let pendingSpawnDelivery = null;
   let disposed = false;
+  const HANDOFF_POLL_INTERVAL_MS = 3000;
+  const MAX_LIVE_HANDOFF_POLL_ATTEMPTS = 20;
 
   let state = {
     sessions: [],
@@ -2023,6 +2221,25 @@ export function createRemoteControlClient({
     selectedHostId: null,
     liveDeviceId: null,
     hostCatalog: null,
+    spawnState: {
+      phase: 'idle',
+      commandId: null,
+      pendingPrompt: '',
+      sessionId: null,
+      error: '',
+    },
+    handoffs: [],
+    handoffState: {
+      phase: 'idle',
+      handoffId: null,
+      commandId: null,
+      sessionId: null,
+      targetHostId: null,
+      targetHostLabel: '',
+      mode: null,
+      exampleOnly: false,
+      error: '',
+    },
     pairingOffer: null,
     relayToken: null,
     connectionState: 'idle',
@@ -2132,7 +2349,7 @@ export function createRemoteControlClient({
     ]);
     wasmMod = loadedWasm;
     commit({ signingStatus: keyInfo.status });
-    await Promise.allSettled([loadDevices(), loadDemoSessions(), fetchCloudHosts()]);
+    await Promise.allSettled([loadDevices(), loadDemoSessions(), fetchCloudHosts(), listHandoffs()]);
     return state;
   }
 
@@ -2614,10 +2831,20 @@ export function createRemoteControlClient({
       }
     }
     if (!disposed) {
+      pendingSpawnDelivery = null;
       commit(prev => ({
         ...prev,
         liveDeviceId: null,
         hostCatalog: null,
+        spawnState: prev.spawnState?.phase === 'starting'
+          ? {
+              phase: 'failed',
+              commandId: prev.spawnState.commandId,
+              pendingPrompt: '',
+              sessionId: null,
+              error: SPAWN_FAILURE_MESSAGES.undelivered,
+            }
+          : prev.spawnState,
         connectionState: prev.connectionState === 'connected' || prev.connectionState === 'connecting'
           ? 'disconnected'
           : prev.connectionState,
@@ -2791,6 +3018,56 @@ export function createRemoteControlClient({
           const catalog = normalizeHostCatalog(parsed);
           if (catalog) commit({ hostCatalog: catalog });
         } catch { /* ignore malformed host catalog */ }
+      } else if (typeof text === 'string' && text.startsWith(SPAWN_RESULT_PREFIX)) {
+        const result = decodeSpawnResult(text.slice(SPAWN_RESULT_PREFIX.length));
+        if (!result) return;
+        const activeSpawn = state.spawnState;
+        if (!activeSpawn || activeSpawn.phase !== 'starting' || activeSpawn.commandId !== result.commandId) {
+          return;
+        }
+        if (!result.ok) {
+          pendingSpawnDelivery = null;
+          commit({
+            spawnState: {
+              phase: 'failed',
+              commandId: result.commandId,
+              pendingPrompt: '',
+              sessionId: null,
+              error: result.error,
+            },
+          });
+          return;
+        }
+        const pendingPrompt = activeSpawn.pendingPrompt || '';
+        const existingSession = state.sessions.find(s => s.id === result.sessionId) || null;
+        commit(prev => ({
+          ...prev,
+          activeSessionId: existingSession ? result.sessionId : prev.activeSessionId,
+          ...(existingSession ? { viewMode: sessionViewMode(existingSession) } : {}),
+          spawnState: {
+            phase: 'succeeded',
+            commandId: result.commandId,
+            pendingPrompt: '',
+            sessionId: result.sessionId,
+            error: '',
+          },
+        }));
+        if (pendingPrompt) {
+          const canDeliverNow = Boolean(
+            existingSession
+            && !existingSession.readOnly
+            && existingSession.status !== 'Exited'
+            && (tierMeta(existingSession.tier).canSteer || tierMeta(existingSession.tier).canPtyWrite),
+          );
+          if (canDeliverNow) {
+            pendingSpawnDelivery = null;
+            sendSteer(result.sessionId, pendingPrompt);
+          } else {
+            pendingSpawnDelivery = { sessionId: result.sessionId, prompt: pendingPrompt, selectPending: !existingSession };
+          }
+        } else if (!existingSession) {
+          pendingSpawnDelivery = { sessionId: result.sessionId, prompt: '', selectPending: true };
+        }
       }
       return;
     }
@@ -2817,7 +3094,8 @@ export function createRemoteControlClient({
       const sessions = current
         ? state.sessions.map(s => s.id === sessionId ? next : s)
         : [...state.sessions, next];
-      const activeSessionId = state.activeSessionId || sessionId;
+      const shouldAutoSelect = Boolean(pendingSpawnDelivery && pendingSpawnDelivery.sessionId === sessionId && pendingSpawnDelivery.selectPending);
+      const activeSessionId = shouldAutoSelect ? sessionId : (state.activeSessionId || sessionId);
       const changes = { sessions, activeSessionId };
       if (activeSessionId === sessionId) changes.viewMode = sessionViewMode(next);
       if (terminalPatch) {
@@ -2826,7 +3104,26 @@ export function createRemoteControlClient({
         else pending.delete(sessionId);
         changes.pendingSnapshotSessions = [...pending];
       }
+      if (shouldAutoSelect && pendingSpawnDelivery) {
+        pendingSpawnDelivery = { ...pendingSpawnDelivery, selectPending: false };
+      }
       commit(changes, terminalPatch && current ? sessionId : null);
+      if (pendingSpawnDelivery && pendingSpawnDelivery.sessionId === sessionId && pendingSpawnDelivery.prompt) {
+        const caps = state.hostCatalog?.caps ?? 0;
+        const tm = tierMeta(next.tier);
+        const writable = !next.readOnly
+          && next.status !== 'Exited'
+          && (next.tier === 'LivePty'
+            ? (tm.canPtyWrite && (caps & 0x04) !== 0 && (caps & 0x08) !== 0)
+            : tm.canSteer);
+        if (writable) {
+          const promptToDeliver = pendingSpawnDelivery.prompt;
+          pendingSpawnDelivery = null;
+          sendSteer(sessionId, promptToDeliver);
+        }
+      } else if (pendingSpawnDelivery && pendingSpawnDelivery.sessionId === sessionId && !pendingSpawnDelivery.prompt && !pendingSpawnDelivery.selectPending) {
+        pendingSpawnDelivery = null;
+      }
     }
 
     if (surfaceExt) {
@@ -3305,10 +3602,13 @@ export function createRemoteControlClient({
               }, 20_000);
               // A fresh authenticated connection is authoritative. Session IDs
               // and gate IDs can recur on another host or a replacement holder.
+              pendingSpawnDelivery = null;
               commit({
                 connectionState: 'connected', demoMode: false, liveDeviceId: cleanDeviceId, error: '',
                 hostCatalog: null, sessions: [], activeSessionId: null, pendingSnapshotSessions: [], viewMode: 'cards',
+                spawnState: { phase: 'idle', commandId: null, pendingPrompt: '', sessionId: null, error: '' },
               });
+              void listHandoffs();
               settle({ ok: true, deviceId: cleanDeviceId });
             }
             handleIncomingEnvelope(conn, env, plainHex);
@@ -3768,16 +4068,490 @@ export function createRemoteControlClient({
     return { ok: true, exampleOnly: true, session: newSession };
   }
 
-  function handoffSession({ fromSessionId, targetHarness = 'codex', note = '' } = {}) {
-    if (!state.demoMode) return { ok: false, reason: 'example_only' };
-    const source = state.sessions.find(s => s.id === fromSessionId);
-    const created = startSession({
-      harness: targetHarness,
-      repo: source?.repo || 'workspace',
-      prompt: note || `Continued from ${source?.label || 'previous session'}.`,
+  function spawnSession({ agentId, cwd, repoId = null, initialPrompt = '' } = {}) {
+    if (!liveConn?.hostConfirmed) {
+      const error = SPAWN_FAILURE_MESSAGES.undelivered;
+      commit({
+        spawnState: { phase: 'failed', commandId: null, pendingPrompt: '', sessionId: null, error },
+      });
+      return { ok: false, reason: 'no_live_transport', error };
+    }
+    if (((state.hostCatalog?.caps ?? 0) & DEVICE_CAP_SPAWN) === 0) {
+      const error = SPAWN_FAILURE_MESSAGES.not_permitted;
+      commit({
+        spawnState: { phase: 'failed', commandId: null, pendingPrompt: '', sessionId: null, error },
+      });
+      return { ok: false, reason: 'not_permitted', error };
+    }
+    const cleanAgentId = typeof agentId === 'string' ? agentId.trim() : '';
+    if (!/^[a-z0-9_-]{1,32}$/.test(cleanAgentId)) {
+      const error = SPAWN_FAILURE_MESSAGES.agent_unavailable;
+      commit({
+        spawnState: { phase: 'failed', commandId: null, pendingPrompt: '', sessionId: null, error },
+      });
+      return { ok: false, reason: 'invalid_agent', error };
+    }
+    const cleanRepoId = repoId != null && String(repoId).trim() ? String(repoId).trim() : null;
+    let normalizedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+    if (!cleanRepoId) {
+      const check = validateCustomSpawnPath(normalizedCwd, inferHomeFromCatalog(state.hostCatalog));
+      if (!check.ok) {
+        commit({
+          spawnState: { phase: 'failed', commandId: null, pendingPrompt: '', sessionId: null, error: check.error },
+        });
+        return { ok: false, reason: 'invalid_path', issue: check.issue, error: check.error };
+      }
+      normalizedCwd = check.path;
+    } else if (!normalizedCwd || !normalizedCwd.startsWith('/') || hasUnsafeTerminalScalar(normalizedCwd) || UTF8_ENCODER.encode(normalizedCwd).byteLength > MAX_SPAWN_PATH_BYTES) {
+      const error = SPAWN_FAILURE_MESSAGES.repo_not_allowed;
+      commit({
+        spawnState: { phase: 'failed', commandId: null, pendingPrompt: '', sessionId: null, error },
+      });
+      return { ok: false, reason: 'invalid_path', error };
+    }
+
+    const cleanPrompt = typeof initialPrompt === 'string' ? initialPrompt.trim() : '';
+    const cmdBytes = Array.from(randomBytes(16, cryptoImpl));
+    const commandId = bytesToHex(cmdBytes);
+    const controlBody = {
+      Control: {
+        Spawn: {
+          command_id: cmdBytes,
+          operation: {
+            harness: cleanAgentId,
+            tool_name: 'Spawn',
+            argv: [cleanAgentId],
+            cwd: normalizedCwd,
+            repo: cleanRepoId,
+            target_path: null,
+            content_sha256: null,
+            env_delta: [],
+          },
+        },
+      },
+    };
+    pendingSpawnDelivery = null;
+    commit({
+      spawnState: { phase: 'starting', commandId, pendingPrompt: cleanPrompt, sessionId: null, error: '' },
     });
-    if (!created.ok) return created;
-    return { ok: true, exampleOnly: true, fromSessionId, session: created.session };
+    const sent = sendEncryptedEnvelope(liveConn, HOST_SESSION_ID, controlBody);
+    if (!sent.ok) {
+      const error = SPAWN_FAILURE_MESSAGES.undelivered;
+      commit({
+        spawnState: { phase: 'failed', commandId, pendingPrompt: '', sessionId: null, error },
+      });
+      return { ok: false, reason: sent.reason, error };
+    }
+    return { ok: true, commandId };
+  }
+
+  function resetSpawnState() {
+    if (state.spawnState?.phase === 'idle' && !state.spawnState.error) return;
+    commit({
+      spawnState: { phase: 'idle', commandId: null, pendingPrompt: '', sessionId: null, error: '' },
+    });
+  }
+
+  function refreshHostCatalog() {
+    if (!liveConn?.hostConfirmed) {
+      return { ok: false, reason: 'no_live_transport' };
+    }
+    const sent = sendEncryptedEnvelope(liveConn, HOST_SESSION_ID, {
+      Control: {
+        RequestSnapshot: {
+          command_id: Array.from(randomBytes(16, cryptoImpl)),
+        },
+      },
+    });
+    return sent.ok ? { ok: true } : sent;
+  }
+
+  function findHostByIdOrHostId(rawId) {
+    const key = String(rawId || '').trim().toLowerCase();
+    if (!key) return null;
+    return state.hosts.find(h => (
+      (h.hostId && h.hostId.toLowerCase() === key)
+      || (h.id && h.id.toLowerCase() === key)
+    )) || null;
+  }
+
+  function resolveCanonicalHostId(rawId) {
+    const clean = cleanHostText(rawId, 128);
+    if (!clean) return { host: null, hostId: '' };
+    const matched = findHostByIdOrHostId(clean);
+    if (matched) {
+      // Never substitute deviceId for a missing canonical hostId on a paired host.
+      return {
+        host: matched,
+        hostId: cleanHostText(matched.hostId || '', 128) || '',
+      };
+    }
+    return { host: null, hostId: clean };
+  }
+
+  function isPendingHandoffStatus(status) {
+    return status === 'pending' || status === 'claimed' || status === 'transferring';
+  }
+
+  function stopHandoffPolling() {
+    if (handoffPollTimer !== null) {
+      clearTimeout(handoffPollTimer);
+      handoffPollTimer = null;
+    }
+  }
+
+  function scheduleHandoffPolling() {
+    stopHandoffPolling();
+    if (disposed || state.handoffState?.exampleOnly) return;
+    const hasPendingRecord = Array.isArray(state.handoffs)
+      && state.handoffs.some(h => isPendingHandoffStatus(h?.status));
+    const awaitingLiveCorrelation = state.handoffState?.phase === 'transferring'
+      && !state.handoffState?.handoffId
+      && handoffLivePollAttempts < MAX_LIVE_HANDOFF_POLL_ATTEMPTS;
+    if (!hasPendingRecord && !awaitingLiveCorrelation) {
+      handoffLivePollAttempts = 0;
+      return;
+    }
+    handoffPollTimer = setTimeout(() => {
+      handoffPollTimer = null;
+      if (disposed) return;
+      if (awaitingLiveCorrelation && !hasPendingRecord) {
+        handoffLivePollAttempts += 1;
+      }
+      void listHandoffs();
+    }, HANDOFF_POLL_INTERVAL_MS);
+  }
+
+  function idleHandoffState() {
+    return {
+      phase: 'idle',
+      handoffId: null,
+      commandId: null,
+      sessionId: null,
+      targetHostId: null,
+      targetHostLabel: '',
+      mode: null,
+      exampleOnly: false,
+      error: '',
+    };
+  }
+
+  function handoffStateFromRecord(record, extra = {}) {
+    if (!record) return idleHandoffState();
+    const targetHost = findHostByIdOrHostId(record.targetHostId);
+    const phase = (record.status === 'running' || record.status === 'completed')
+      ? 'running'
+      : (record.status === 'failed' || record.status === 'expired')
+        ? 'failed'
+        : 'transferring';
+    return {
+      phase,
+      handoffId: record.id,
+      commandId: extra.commandId ?? null,
+      sessionId: record.sourceSessionId || null,
+      targetHostId: record.targetHostId || null,
+      targetHostLabel: targetHost?.label || record.targetHostId || '',
+      mode: extra.mode ?? (state.handoffState?.handoffId === record.id ? state.handoffState?.mode : null),
+      exampleOnly: false,
+      error: record.errorMessage || '',
+    };
+  }
+
+  async function listHandoffs(params = {}) {
+    const gen = ++handoffGen;
+    const query = new URLSearchParams();
+    if (params?.targetHostId) query.set('targetHostId', String(params.targetHostId));
+    if (params?.status) query.set('status', String(params.status));
+    const url = query.toString() ? `/api/remote/handoffs?${query.toString()}` : '/api/remote/handoffs';
+    try {
+      const data = await requestHostJson(url);
+      if (gen !== handoffGen) return { ok: false, stale: true };
+      const rawList = Array.isArray(data?.handoffs) ? data.handoffs : Array.isArray(data) ? data : [];
+      const handoffs = rawList.map(normalizeHandoff).filter(Boolean);
+      const prevHandoff = state.handoffState;
+      let matched = null;
+      if (prevHandoff?.handoffId) {
+        matched = handoffs.find(h => h.id === prevHandoff.handoffId) || null;
+      } else if (prevHandoff?.phase === 'transferring' && !prevHandoff?.exampleOnly) {
+        matched = handoffs.find(h => (
+          (!prevHandoff.sessionId || h.sourceSessionId === prevHandoff.sessionId)
+          && (!prevHandoff.targetHostId || h.targetHostId.toLowerCase() === String(prevHandoff.targetHostId).toLowerCase())
+          && (!prevHandoff.startedAt || (h.createdAt && Date.parse(h.createdAt) >= prevHandoff.startedAt - 2000))
+        )) || null;
+      }
+      const nextHandoffState = prevHandoff?.exampleOnly
+        ? prevHandoff
+        : matched
+          ? handoffStateFromRecord(matched, {
+              commandId: prevHandoff?.commandId || null,
+              mode: prevHandoff?.mode || null,
+            })
+          : (prevHandoff?.phase === 'transferring' && !prevHandoff?.handoffId)
+            ? (handoffLivePollAttempts >= 10
+              ? { ...prevHandoff, phase: 'failed', error: 'Handoff dispatch timed out without confirmation from the host.' }
+              : prevHandoff)
+            : idleHandoffState();
+      if (matched && !isPendingHandoffStatus(matched.status)) {
+        handoffLivePollAttempts = 0;
+      }
+      commit({ handoffs, handoffState: nextHandoffState });
+      scheduleHandoffPolling();
+      return { ok: true, handoffs };
+    } catch (error) {
+      if (gen !== handoffGen) return { ok: false, stale: true };
+      const msg = formatHostApiError(error, 'Could not load handoffs.');
+      stopHandoffPolling();
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  async function createHandoff(payload = {}) {
+    const rawTarget = cleanHostText(payload.targetHostId ?? payload.target_host_id, 128);
+    if (!rawTarget) return { ok: false, error: 'Choose a target host.', status: 400 };
+    const resolvedTarget = resolveCanonicalHostId(rawTarget);
+    const targetHost = resolvedTarget.host;
+    const targetHostId = resolvedTarget.hostId;
+    if (!targetHostId) {
+      return { ok: false, error: 'Selected host is missing a canonical host ID. Re-pair the host first.', status: 400 };
+    }
+    const sourceSessionId = cleanHostText(payload.sourceSessionId ?? payload.source_session_id, 128);
+    const explicitSource = cleanHostText(payload.sourceHostId ?? payload.source_host_id, 128);
+    const activeHost = findHostByIdOrHostId(state.liveDeviceId || state.selectedHostId);
+    const sourceHostId = explicitSource
+      ? (resolveCanonicalHostId(explicitSource).hostId || explicitSource)
+      : (cleanHostText(activeHost?.hostId || '', 128) || 'local');
+    const harness = normalizeHandoffHarness(payload.harness);
+    const repoName = cleanHostText(payload.repoName ?? payload.repo_name, 160);
+    const body = {
+      sourceHostId,
+      targetHostId,
+      ...(sourceSessionId ? { sourceSessionId } : {}),
+      harness,
+      ...(repoName ? { repoName } : {}),
+      ...(payload.repoUrl ? { repoUrl: cleanHostText(payload.repoUrl, 512) } : {}),
+      ...(payload.gitBranch ? { gitBranch: cleanHostText(payload.gitBranch, 160) } : {}),
+      ...(payload.gitHeadSha ? { gitHeadSha: cleanHostText(payload.gitHeadSha, 40) } : {}),
+      ...(payload.contextSummary ? { contextSummary: String(payload.contextSummary).slice(0, MAX_HANDOFF_TEXT_BYTES) } : {}),
+      ...(payload.resumePrompt ? { resumePrompt: String(payload.resumePrompt).slice(0, 8192) } : {}),
+    };
+
+    const gen = ++handoffGen;
+    stopHandoffPolling();
+    commit({
+      handoffState: {
+        phase: 'transferring',
+        handoffId: null,
+        commandId: null,
+        sessionId: sourceSessionId || null,
+        targetHostId,
+        targetHostLabel: targetHost?.label || targetHostId,
+        mode: 'metadata_only',
+        exampleOnly: false,
+        error: '',
+      },
+    });
+    try {
+      const data = await requestHostJson('/api/remote/handoffs', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (gen !== handoffGen) return { ok: false, stale: true };
+      const record = normalizeHandoff(data?.handoff || data);
+      if (!record) {
+        const msg = 'Unexpected handoff response from gateway.';
+        commit({
+          handoffState: {
+            phase: 'failed',
+            handoffId: null,
+            commandId: null,
+            sessionId: sourceSessionId || null,
+            targetHostId,
+            targetHostLabel: targetHost?.label || targetHostId,
+            mode: 'metadata_only',
+            exampleOnly: false,
+            error: msg,
+          },
+        });
+        return { ok: false, error: msg };
+      }
+      commit(prev => ({
+        ...prev,
+        handoffs: [record, ...prev.handoffs.filter(h => h.id !== record.id)],
+        handoffState: handoffStateFromRecord(record, { mode: 'metadata_only' }),
+      }));
+      scheduleHandoffPolling();
+      return { ok: true, mode: 'metadata_only', handoff: record };
+    } catch (error) {
+      if (gen !== handoffGen) return { ok: false, stale: true };
+      const msg = formatHostApiError(error, 'Could not start handoff.');
+      commit({
+        handoffState: {
+          phase: 'failed',
+          handoffId: null,
+          commandId: null,
+          sessionId: sourceSessionId || null,
+          targetHostId,
+          targetHostLabel: targetHost?.label || targetHostId,
+          mode: 'metadata_only',
+          exampleOnly: false,
+          error: msg,
+        },
+      });
+      return { ok: false, error: msg, status: Number(error?.status) || 0 };
+    }
+  }
+
+  function handoffSession(sessionIdOrOptions, targetHostId, extra = {}) {
+    // Legacy demo-preview object signature kept for compatibility.
+    if (sessionIdOrOptions && typeof sessionIdOrOptions === 'object') {
+      const { fromSessionId, targetHarness = 'codex', note = '' } = sessionIdOrOptions;
+      if (!state.demoMode) return { ok: false, reason: 'example_only' };
+      const source = state.sessions.find(s => s.id === fromSessionId);
+      const created = startSession({
+        harness: targetHarness,
+        repo: source?.repo || 'workspace',
+        prompt: note || `Continued from ${source?.label || 'previous session'}.`,
+      });
+      if (!created.ok) return created;
+      return { ok: true, exampleOnly: true, fromSessionId, session: created.session };
+    }
+
+    const sessionId = typeof sessionIdOrOptions === 'string' ? sessionIdOrOptions.trim() : '';
+    const cleanTarget = typeof targetHostId === 'string' ? targetHostId.trim() : '';
+    const session = state.sessions.find(s => s.id === sessionId) || null;
+    if (!state.demoMode && !liveConn?.hostConfirmed && !session) {
+      return { ok: false, reason: 'example_only' };
+    }
+    if (!cleanTarget) {
+      return { ok: false, reason: 'missing_target', error: 'Choose a target host.' };
+    }
+    const resolvedTarget = resolveCanonicalHostId(cleanTarget);
+    const targetHost = resolvedTarget.host;
+    const canonicalTarget = resolvedTarget.hostId;
+    const targetHostLabel = targetHost?.label || canonicalTarget || cleanTarget;
+
+    // Demo/example sessions must stay local preview only — never POST /api/remote/handoffs.
+    if (session?.example || (state.demoMode && !liveConn?.hostConfirmed)) {
+      stopHandoffPolling();
+      handoffGen += 1;
+      const previewTargetId = canonicalTarget || cleanTarget;
+      commit({
+        handoffState: {
+          phase: 'running',
+          handoffId: null,
+          commandId: null,
+          sessionId: session?.id || sessionId || null,
+          targetHostId: previewTargetId,
+          targetHostLabel,
+          mode: 'demo_preview',
+          exampleOnly: true,
+          error: '',
+        },
+      });
+      return {
+        ok: true,
+        exampleOnly: true,
+        mode: 'demo_preview',
+        targetHostId: previewTargetId,
+      };
+    }
+
+    if (!canonicalTarget) {
+      const error = 'Selected host is missing a canonical host ID. Re-pair the host first.';
+      commit({
+        handoffState: {
+          phase: 'failed',
+          handoffId: null,
+          commandId: null,
+          sessionId: session?.id || sessionId || null,
+          targetHostId: null,
+          targetHostLabel,
+          mode: null,
+          exampleOnly: false,
+          error,
+        },
+      });
+      return { ok: false, reason: 'missing_host_id', error };
+    }
+
+    const hasSpawnCap = ((state.hostCatalog?.caps ?? 0) & DEVICE_CAP_SPAWN) !== 0;
+
+    if (liveConn?.hostConfirmed && session && !session.example) {
+      // Never silently bypass missing SPAWN capability on a live handoff.
+      if (!hasSpawnCap) {
+        const error = SPAWN_FAILURE_MESSAGES.not_permitted;
+        commit({
+          handoffState: {
+            phase: 'failed',
+            handoffId: null,
+            commandId: null,
+            sessionId: session.id,
+            targetHostId: canonicalTarget,
+            targetHostLabel,
+            mode: 'live_control',
+            exampleOnly: false,
+            error,
+          },
+        });
+        return { ok: false, reason: 'not_permitted', error };
+      }
+      const cmdBytes = Array.from(randomBytes(16, cryptoImpl));
+      const commandId = bytesToHex(cmdBytes);
+      handoffGen += 1;
+      handoffLivePollAttempts = 0;
+      const sent = sendEncryptedEnvelope(liveConn, session.id, {
+        Control: {
+          Handoff: {
+            command_id: cmdBytes,
+            target: canonicalTarget,
+          },
+        },
+      });
+      if (!sent.ok) {
+        commit({
+          handoffState: {
+            phase: 'failed',
+            handoffId: null,
+            commandId,
+            sessionId: session.id,
+            targetHostId: canonicalTarget,
+            targetHostLabel,
+            mode: 'live_control',
+            exampleOnly: false,
+            error: SPAWN_FAILURE_MESSAGES.undelivered,
+          },
+        });
+        return { ok: false, reason: sent.reason, error: SPAWN_FAILURE_MESSAGES.undelivered };
+      }
+      commit({
+        handoffState: {
+          phase: 'transferring',
+          handoffId: null,
+          commandId,
+          sessionId: session.id,
+          targetHostId: canonicalTarget,
+          targetHostLabel,
+          mode: 'live_control',
+          exampleOnly: false,
+          error: '',
+        },
+      });
+      scheduleHandoffPolling();
+      return { ok: true, mode: 'live_control', commandId, targetHostId: canonicalTarget };
+    }
+
+    const activeHost = findHostByIdOrHostId(state.liveDeviceId || state.selectedHostId);
+    const sourceHostId = cleanHostText(activeHost?.hostId || '', 128) || 'local';
+    return createHandoff({
+      sourceHostId,
+      targetHostId: canonicalTarget,
+      sourceSessionId: session?.id || sessionId || '',
+      harness: normalizeHandoffHarness(session?.agent || extra?.harness),
+      repoName: session?.repo || extra?.repoName || '',
+      gitBranch: session?.branch || extra?.gitBranch || '',
+      contextSummary: extra?.contextSummary || `Handed off from ${session?.label || 'session'}.`,
+      resumePrompt: extra?.resumePrompt || '',
+    });
   }
 
   function applyTranscriptBatch(sessionId, rawBatch) {
@@ -4016,12 +4790,19 @@ export function createRemoteControlClient({
     clearTaint,
     sendPtyInput,
     sendSteer,
+    steerSession: sendSteer,
     sendSurfaceInteraction,
+    spawnSession,
+    resetSpawnState,
+    refreshHostCatalog,
+    listHandoffs,
+    createHandoff,
     startSession,
     handoffSession,
     dispose() {
       disposed = true;
       connectGen += 1;
+      stopHandoffPolling();
       disconnectLive();
       if (cachedX25519Secret instanceof Uint8Array) {
         cachedX25519Secret.fill(0);

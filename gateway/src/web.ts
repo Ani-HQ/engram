@@ -211,6 +211,15 @@ async function routeWeb(req: Request): Promise<Response> {
       },
     });
   }
+  if (url.pathname === "/appcast.xml" && ["GET", "HEAD"].includes(req.method)) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: config.macosAppcastUrl,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
   if (url.pathname.startsWith("/api/execution-runtime/")) return handleExecutionRuntimeApi(req);
   if (url.pathname === "/api/billing/webhook") return handleBillingWebhook(req);
   if (url.pathname === "/api/e") return handleSiteEvent(req);

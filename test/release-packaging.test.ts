@@ -229,6 +229,21 @@ describe("release shell scripts", () => {
     expect(out).toContain("engram-darwin-aarch64.tar.gz");
   });
 
+  test("scripts/release-macos-dmg.sh extracts ${VAR:-default} plist version defaults (0.2.2 build 6)", () => {
+    const dryRun = runCmd([
+      "bash",
+      MACOS_SCRIPT_PATH,
+      "--dry-run",
+      "--dmg-url",
+      "https://github.com/Ani-HQ/engram/releases/download/v0.2.2/Edith-macOS-arm64.dmg",
+    ]);
+    expect(dryRun.exitCode).toBe(0);
+    const out = dryRun.stdout.toString();
+    expect(out).toContain("Version:       0.2.2 (6)");
+    expect(out).toContain('EDITH_VERSION="0.2.2" EDITH_BUILD="6"');
+    expect(out).toContain("--version 0.2.2 --build 6");
+  });
+
   test("scripts/release-macos-dmg.sh rejects non-HTTPS --dmg-url", () => {
     const res = runCmd([
       "bash",
@@ -239,5 +254,69 @@ describe("release shell scripts", () => {
     ]);
     expect(res.exitCode).not.toBe(0);
     expect(res.stderr.toString()).toContain("https://");
+  });
+
+  test("macOS build scripts embed SUFeedURL and default to 0.2.2 build 6", () => {
+    for (const relPath of ["packaging/macos/build-dmg.sh", "scripts/build-macos-app.sh"]) {
+      const fullPath = join(REPO_ROOT, relPath);
+      const syntax = runCmd(["bash", "-n", fullPath]);
+      expect(syntax.exitCode).toBe(0);
+
+      const content = readFileSync(fullPath, "utf8");
+      expect(content).toContain("<key>SUFeedURL</key><string>https://engram.ani.computer/appcast.xml</string>");
+      expect(content).toContain("${EDITH_VERSION:-0.2.2}");
+      expect(content).toContain("${EDITH_BUILD:-6}");
+    }
+  });
+});
+
+describe("public macOS download & appcast distribution", () => {
+  test("gateway/src/web.ts redirects GET/HEAD /appcast.xml with no-store", () => {
+    const webTs = readFileSync(join(REPO_ROOT, "gateway/src/web.ts"), "utf8");
+    expect(webTs).toContain('url.pathname === "/appcast.xml" && ["GET", "HEAD"].includes(req.method)');
+    expect(webTs).toContain("Location: config.macosAppcastUrl");
+    expect(webTs).toContain('"Cache-Control": "no-store"');
+  });
+
+  test("DEFAULT_MACOS_DMG_URL and resolveMacosAppcastUrl enforce credential-free HTTPS", async () => {
+    const prevDb = process.env.ENGRAM_DB_URL_TEMPLATE;
+    const prevLegacy = process.env.ENGRAM_ALLOW_LEGACY_DB_CREDENTIALS;
+    const prevMode = process.env.ENGRAM_DEPLOYMENT_MODE;
+    process.env.ENGRAM_DEPLOYMENT_MODE = "self-hosted";
+    process.env.ENGRAM_ALLOW_LEGACY_DB_CREDENTIALS = "1";
+    process.env.ENGRAM_DB_URL_TEMPLATE = "postgresql://demo:demo@127.0.0.1:1/__DB__";
+    try {
+      const {
+        DEFAULT_MACOS_DMG_URL,
+        DEFAULT_MACOS_APPCAST_URL,
+        resolveMacosAppcastUrl,
+        config,
+      } = await import("../gateway/src/config.ts");
+      expect(DEFAULT_MACOS_DMG_URL).toBe(
+        "https://github.com/Ani-HQ/engram/releases/latest/download/Edith-macOS-arm64.dmg",
+      );
+      expect(DEFAULT_MACOS_APPCAST_URL).toBe(
+        "https://github.com/Ani-HQ/engram/releases/latest/download/appcast.xml",
+      );
+      expect(config.macosAppcastUrl).toBe(resolveMacosAppcastUrl(process.env.EDITH_MACOS_APPCAST_URL));
+      expect(resolveMacosAppcastUrl("")).toBe(DEFAULT_MACOS_APPCAST_URL);
+      expect(resolveMacosAppcastUrl("   ")).toBe(DEFAULT_MACOS_APPCAST_URL);
+      expect(resolveMacosAppcastUrl("http://engram.ani.computer/appcast.xml")).toBe(DEFAULT_MACOS_APPCAST_URL);
+      expect(resolveMacosAppcastUrl("file:///tmp/appcast.xml")).toBe(DEFAULT_MACOS_APPCAST_URL);
+      expect(resolveMacosAppcastUrl("https://user:pass@engram.ani.computer/appcast.xml")).toBe(
+        DEFAULT_MACOS_APPCAST_URL,
+      );
+      expect(resolveMacosAppcastUrl("not-a-url")).toBe(DEFAULT_MACOS_APPCAST_URL);
+      expect(resolveMacosAppcastUrl("https://cdn.example.com/edith/appcast.xml")).toBe(
+        "https://cdn.example.com/edith/appcast.xml",
+      );
+    } finally {
+      if (prevDb === undefined) delete process.env.ENGRAM_DB_URL_TEMPLATE;
+      else process.env.ENGRAM_DB_URL_TEMPLATE = prevDb;
+      if (prevLegacy === undefined) delete process.env.ENGRAM_ALLOW_LEGACY_DB_CREDENTIALS;
+      else process.env.ENGRAM_ALLOW_LEGACY_DB_CREDENTIALS = prevLegacy;
+      if (prevMode === undefined) delete process.env.ENGRAM_DEPLOYMENT_MODE;
+      else process.env.ENGRAM_DEPLOYMENT_MODE = prevMode;
+    }
   });
 });

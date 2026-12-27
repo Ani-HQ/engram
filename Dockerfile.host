@@ -19,23 +19,70 @@ RUN cargo build --release --locked -p engramd
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home edith \
-    && install -d -o edith -g edith -m 0700 /home/edith/.local/share/engram
+    && install -d -o edith -g edith -m 0700 /home/edith/.local/share/engram \
+    && install -d -o edith -g edith -m 0755 /home/edith/workspace \
+    && install -d -o edith -g edith -m 0755 /home/edith/repos
+
+COPY --from=builder /src/target/release/engramd /usr/local/bin/engramd
+
+RUN cat <<'EOF' > /usr/local/bin/edith-host-entrypoint.sh
+#!/usr/bin/env sh
+set -eu
+
+PORT="${PORT:-41938}"
+export EDITH_HEALTH_BIND="0.0.0.0:${PORT}"
+
+clone_repo_bg() {
+  url="$1"
+  case "$url" in
+    https://*)
+      stripped="${url%%#*}"
+      stripped="${stripped%%\?*}"
+      stripped="${stripped%/}"
+      raw_name="$(basename "$stripped")"
+      raw_name="${raw_name%.git}"
+      safe_name="$(printf '%s' "$raw_name" | tr -cd 'A-Za-z0-9._-' | cut -c1-128)"
+      case "$safe_name" in
+        ""|"."|".."|-*)
+          safe_name="repo"
+          ;;
+      esac
+      dest="/home/edith/repos/${safe_name}"
+      mkdir -p /home/edith/repos
+      if [ ! -e "$dest" ]; then
+        if ! GIT_TERMINAL_PROMPT=0 timeout 60 git -c http.followRedirects=false clone -- "$url" "$dest"; then
+          echo "warning: failed to clone EDITH_CLONE_REPO_URL into ${dest}" >&2
+        fi
+      fi
+      ;;
+    *)
+      echo "warning: ignoring EDITH_CLONE_REPO_URL because it does not start with https://" >&2
+      ;;
+  esac
+}
+
+if [ -n "${EDITH_CLONE_REPO_URL:-}" ]; then
+  clone_repo_bg "${EDITH_CLONE_REPO_URL}" &
+fi
+
+exec engramd host-serve --health-port "${PORT}" "$@"
+EOF
+RUN chmod 0755 /usr/local/bin/edith-host-entrypoint.sh
 
 USER edith
 WORKDIR /home/edith
-COPY --from=builder /src/target/release/engramd /usr/local/bin/engramd
 
 ENV EDITH_HOST_KIND=cloud \
     ENGRAMD_USE_FILE_VAULT=1 \
-    ENGRAMD_DATA_DIR=/home/edith/.local/share/engram
+    ENGRAMD_DATA_DIR=/home/edith/.local/share/engram \
+    PORT=41938
 
 EXPOSE 41938
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:41938/healthz || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-41938}/healthz" || exit 1
 
-ENTRYPOINT ["engramd", "host-serve"]
-CMD ["--health-port", "41938"]
+ENTRYPOINT ["/usr/local/bin/edith-host-entrypoint.sh"]

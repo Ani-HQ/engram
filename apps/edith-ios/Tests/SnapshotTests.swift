@@ -1533,4 +1533,166 @@ final class SnapshotTests: XCTestCase {
             .environmentObject(model)
         try await renderPair(view, baseName: "cloud-host-sheet", size: CGSize(width: 393, height: 1380))
     }
+
+    func testRenderHandoffSheet() async throws {
+        let gateway = try await makeSignedInGateway()
+        let macHost = HostBinding(
+            deviceBytes: Data(repeating: 0x11, count: 16),
+            hostID: "mac-studio",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 1, count: 32),
+            hostEd25519: Data(repeating: 2, count: 32),
+            hostX25519: Data(repeating: 3, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let linuxHost = HostBinding(
+            deviceBytes: Data(repeating: 0x22, count: 16),
+            hostID: "build-linux-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 4, count: 32),
+            hostEd25519: Data(repeating: 5, count: 32),
+            hostX25519: Data(repeating: 6, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 15
+        )
+        let cloudHost = HostBinding(
+            deviceBytes: Data(repeating: 0x33, count: 16),
+            hostID: "cloud-dev-1",
+            label: "Ani’s iPhone",
+            routingID: Data(repeating: 7, count: 32),
+            hostEd25519: Data(repeating: 8, count: 32),
+            hostX25519: Data(repeating: 9, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [macHost, linuxHost, cloudHost],
+            activeHost: macHost,
+            hasLoadedRequests: true,
+            cloudHosts: [
+                CloudHostRecord(
+                    id: "ch_linux",
+                    label: "Build Linux",
+                    provider: "ssh_linux",
+                    status: "running",
+                    hostId: "build-linux-1"
+                ),
+                CloudHostRecord(
+                    id: "ch_cloud",
+                    label: "Cloud Dev",
+                    provider: "cloudrun",
+                    status: "running",
+                    region: "us-central1",
+                    hostId: "cloud-dev-1"
+                )
+            ],
+            cloudHostsRunnerConfigured: true
+        )
+        var session = try makeLivePtySession(id: "pty-handoff", label: "Claude Code")
+        session.repo = "engram"
+        model.relay.installForTesting(
+            binding: macHost,
+            state: .connected,
+            sessions: [session]
+        )
+        let view = HandoffSheet(
+            session: session,
+            initialTargetHostID: "cloud-dev-1",
+            initialSummary: "Continue running the full release packaging checks on the cloud runner.",
+            skipInitialRefresh: true
+        )
+        .environmentObject(model)
+        .environmentObject(model.relay)
+        try await renderPair(view, baseName: "handoff-sheet", size: CGSize(width: 393, height: 852))
+    }
+
+    func testActiveHandoffBannerAndDecoding() async throws {
+        // sourceSessionId is nullable in gateway responses (e.g., Mac sleep dispatch).
+        let json = """
+        {"id":"ho-null-sid","sourceHostId":"mac-1","targetHostId":"ch_cloud","sourceSessionId":null,"harness":"claude-code","repoName":"engram","status":"claimed"}
+        """
+        let decoded = try JSONDecoder().decode(RemoteHandoff.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.sourceSessionId)
+        XCTAssertTrue(decoded.isActive)
+        XCTAssertTrue(decoded.isInProgress)
+        XCTAssertFalse(decoded.isRunning)
+
+        // Canonical harness mapping disables unsupported runtimes.
+        XCTAssertEqual(AppModel.canonicalHandoffHarness(from: "Claude Code"), "claude-code")
+        XCTAssertEqual(AppModel.canonicalHandoffHarness(from: "Gemini CLI"), "gemini-cli")
+        XCTAssertEqual(AppModel.canonicalHandoffHarness(from: "Codex"), "codex")
+        XCTAssertNil(AppModel.canonicalHandoffHarness(from: "Cursor"))
+        XCTAssertNil(AppModel.canonicalHandoffHarness(from: "Antigravity"))
+
+        let gateway = try await makeSignedInGateway()
+        let macHost = HostBinding(
+            deviceBytes: Data(repeating: 0x11, count: 16),
+            hostID: "mac-studio",
+            label: "Mac Studio",
+            routingID: Data(repeating: 1, count: 32),
+            hostEd25519: Data(repeating: 2, count: 32),
+            hostX25519: Data(repeating: 3, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let cloudBinding = HostBinding(
+            deviceBytes: Data(repeating: 0x33, count: 16),
+            hostID: "cloud-dev-1",
+            label: "Cloud Dev",
+            routingID: Data(repeating: 7, count: 32),
+            hostEd25519: Data(repeating: 8, count: 32),
+            hostX25519: Data(repeating: 9, count: 32),
+            relayURL: URL(string: "wss://relay.invalid/ws"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        let model = AppModel()
+        model.installForTesting(
+            gateway: gateway,
+            hosts: [macHost, cloudBinding],
+            activeHost: macHost,
+            hasLoadedRequests: true,
+            cloudHosts: [
+                CloudHostRecord(
+                    id: "ch_cloud",
+                    label: "Cloud Dev",
+                    provider: "cloudrun",
+                    status: "running",
+                    region: "us-central1",
+                    hostId: "cloud-dev-1"
+                )
+            ],
+            cloudHostsRunnerConfigured: true
+        )
+        let running = RemoteHandoff(
+            id: "ho-run",
+            sourceHostId: "mac-studio",
+            targetHostId: "ch_cloud",
+            sourceSessionId: nil,
+            harness: "claude-code",
+            repoName: "engram",
+            status: "running"
+        )
+        XCTAssertTrue(running.isActive)
+        XCTAssertFalse(running.isInProgress)
+        XCTAssertTrue(running.isRunning)
+
+        let stack = VStack(spacing: DS.s3) {
+            ActiveHandoffBanner(handoff: decoded)
+            ActiveHandoffBanner(handoff: running)
+        }
+        .padding(DS.s4)
+        .background(Theme.paper)
+        .environmentObject(model)
+        .environmentObject(model.relay)
+
+        try await renderPair(stack, baseName: "handoff-banners", size: CGSize(width: 393, height: 220))
+    }
 }

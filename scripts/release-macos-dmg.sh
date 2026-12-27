@@ -33,7 +33,9 @@ extract_plist_default() {
   local fallback="$2"
   local val
   val="$(sed -n "s/.*<key>${key}<\/key><string>\([^<]*\)<\/string>.*/\1/p" "$BUILD_DMG_SCRIPT" | head -n 1 || true)"
-  if [[ -n "$val" && "$val" != *'$'* ]]; then
+  if [[ "$val" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]+)\}$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ -n "$val" && "$val" != *'$'* ]]; then
     printf '%s' "$val"
   else
     printf '%s' "$fallback"
