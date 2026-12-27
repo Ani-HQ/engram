@@ -4,11 +4,17 @@ import SwiftUI
 /// for non-PTY (`NativeRpc` and `ObservedHook`) sessions.
 struct TranscriptView: View {
     let items: [TranscriptItem]
+    var presentations: [String: MessagePresentation] = [:]
+    var onAppearItem: ((TranscriptItem) -> Void)? = nil
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: DS.s3) {
             ForEach(items) { item in
-                TranscriptCard(item: item)
+                TranscriptCard(
+                    item: item,
+                    presentation: presentations[item.id],
+                    onAppearItem: onAppearItem
+                )
             }
         }
     }
@@ -16,13 +22,16 @@ struct TranscriptView: View {
 
 private struct TranscriptCard: View {
     let item: TranscriptItem
+    var presentation: MessagePresentation? = nil
+    var onAppearItem: ((TranscriptItem) -> Void)? = nil
 
     var body: some View {
         switch item.role {
         case .user:
             UserTranscriptCard(item: item)
         case .assistant:
-            AssistantTranscriptCard(item: item)
+            AssistantTranscriptCard(item: item, presentation: presentation)
+                .onAppear { onAppearItem?(item) }
         case .toolUse:
             ToolTranscriptCard(item: item)
         case .toolResult:
@@ -50,8 +59,7 @@ private struct UserTranscriptCard: View {
                     .foregroundStyle(Theme.accent)
                     .lineLimit(1)
             }
-            RichInlineText(item.body)
-                .foregroundStyle(Theme.ink)
+            RichMarkdownView(item.body, compact: true, structuredKv: false)
         }
         .padding(DS.s4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -67,6 +75,7 @@ private struct UserTranscriptCard: View {
 
 private struct AssistantTranscriptCard: View {
     let item: TranscriptItem
+    var presentation: MessagePresentation? = nil
 
     var body: some View {
         SurfaceCard(
@@ -82,8 +91,7 @@ private struct AssistantTranscriptCard: View {
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                 }
-                RichInlineText(item.body)
-                    .foregroundStyle(Theme.ink)
+                RichMarkdownView(item.body, presentation: presentation)
             }
         }
     }
@@ -257,12 +265,7 @@ private struct ThinkingTranscriptCard: View {
 
             if isExpanded && !item.body.isEmpty {
                 InsetDivider(color: Theme.lineSoft)
-                Text(item.body)
-                    .font(Theme.secondary)
-                    .foregroundStyle(Theme.muted)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                RichMarkdownView(item.body, compact: true, structuredKv: false)
                     .padding(DS.s3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

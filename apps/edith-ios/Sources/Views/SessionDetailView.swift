@@ -41,22 +41,49 @@ struct SessionDetailView: View {
         )
     }
 
+    private static let internalEventTags: Set<String> = [
+        "liveprocess",
+        "preinvocation",
+        "posttooluse",
+        "posttoolusefailure",
+        "pretooluse",
+        "sessionstart",
+        "sessionend",
+        "idebridge",
+        "stop",
+        "userpromptsubmit",
+        "notification",
+        "subagentstop"
+    ]
+
     private func visibleOutput(for session: LiveSession) -> [LiveSession.Entry] {
         let activePrefixes = Set(
             session.gates
                 .filter { !$0.submitted && $0.expiresAt > .now }
                 .compactMap { $0.parsedSummary.prefix?.lowercased() }
         )
-        return session.output.filter { entry in
+        var filtered: [LiveSession.Entry] = []
+        var lastTextNormalized: String?
+        for entry in session.output {
             switch entry.kind {
             case .diff, .resolution, .terminal:
-                return true
+                lastTextNormalized = nil
+                filtered.append(entry)
             case .text:
                 let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { return false }
-                return !activePrefixes.contains(trimmed.lowercased())
+                let normalized = trimmed.lowercased()
+                if trimmed.isEmpty
+                    || Self.internalEventTags.contains(normalized)
+                    || activePrefixes.contains(normalized)
+                    || lastTextNormalized == normalized
+                {
+                    continue
+                }
+                lastTextNormalized = normalized
+                filtered.append(entry)
             }
         }
+        return filtered
     }
 
     private func isCodeLike(_ text: String) -> Bool {
@@ -392,7 +419,13 @@ struct SessionDetailView: View {
                         let resolutions = entries.filter { $0.kind == .resolution }
                         VStack(alignment: .leading, spacing: DS.s2) {
                             SectionHeader("Transcript", count: session.transcript.count, uppercase: true)
-                            TranscriptView(items: session.transcript)
+                            TranscriptView(
+                                items: session.transcript,
+                                presentations: model.messagePresentations,
+                                onAppearItem: { item in
+                                    model.requestPresentationIfNeeded(for: item, runtime: session.label)
+                                }
+                            )
                         }
                         if !resolutions.isEmpty {
                             VStack(alignment: .leading, spacing: DS.s2) {

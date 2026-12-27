@@ -304,22 +304,43 @@ fn codex_filename_matches_sid(name: &str, sid: &str) -> bool {
     false
 }
 
-/// Locate an Antigravity JSONL transcript under `$HOME/.gemini/antigravity/brain/<sid>/`.
+/// Locate an Antigravity JSONL transcript across `$HOME/.gemini/<variant>/brain/<sid>/`.
 pub fn discover_antigravity_transcript(home: &Path, sid: &str) -> Option<PathBuf> {
     if !validate_session_id(sid) {
         return None;
     }
-    let root = home.join(".gemini").join("antigravity").join("brain");
-    let canonical_root = fs::canonicalize(&root).ok()?;
-    if !canonical_root.is_dir() {
-        return None;
+    const VARIANTS: &[&str] = &[
+        "antigravity",
+        "antigravity-cli",
+        "antigravity-ide",
+        "antigravity-unified-session",
+    ];
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for variant in VARIANTS {
+        let root = home.join(".gemini").join(variant).join("brain");
+        let Ok(canonical_root) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if !canonical_root.is_dir() {
+            continue;
+        }
+        let candidate = canonical_root
+            .join(sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Some(verified) = verify_contained_regular_file(&canonical_root, &candidate) else {
+            continue;
+        };
+        let modified = verified
+            .symlink_metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, verified));
+        }
     }
-    let candidate = canonical_root
-        .join(sid)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
-    verify_contained_regular_file(&canonical_root, &candidate)
+    best.map(|(_, p)| p)
 }
 
 pub fn discover_transcript(
@@ -2000,5 +2021,47 @@ mod tests {
         assert_eq!(recovered[0].entries.len(), 2);
         assert_eq!(recovered[0].entries[0].body, "Earlier user question");
         assert_eq!(recovered[0].entries[1].body, "Earlier assistant reply");
+    }
+
+    #[test]
+    fn antigravity_discovery_checks_cli_and_ide_variants_and_rejects_symlinks() {
+        let home = TempDir::new("agy-variants");
+        let sid = "568dd87f-577c-47bb-bbcc-84c2a1bfb224";
+        let cli_logs = home
+            .0
+            .join(format!(".gemini/antigravity-cli/brain/{sid}/.system_generated/logs"));
+        fs::create_dir_all(&cli_logs).unwrap();
+        let cli_path = cli_logs.join("transcript.jsonl");
+        fs::write(&cli_path, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"from cli\"}\n").unwrap();
+
+        let found = discover_antigravity_transcript(&home.0, sid).unwrap();
+        assert_eq!(found, fs::canonicalize(&cli_path).unwrap());
+
+        // A second variant with a newer mtime wins.
+        let ide_logs = home
+            .0
+            .join(format!(".gemini/antigravity-ide/brain/{sid}/.system_generated/logs"));
+        fs::create_dir_all(&ide_logs).unwrap();
+        let ide_path = ide_logs.join("transcript.jsonl");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&ide_path, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"from ide\"}\n").unwrap();
+        let newer = discover_antigravity_transcript(&home.0, sid).unwrap();
+        assert_eq!(newer, fs::canonicalize(&ide_path).unwrap());
+
+        // Path traversal session IDs are rejected.
+        assert!(discover_antigravity_transcript(&home.0, "../escape").is_none());
+
+        // Symlinked transcript files are rejected.
+        #[cfg(unix)]
+        {
+            let target = home.0.join("outside.jsonl");
+            fs::write(&target, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"outside\"}\n").unwrap();
+            let sym_logs = home
+                .0
+                .join(".gemini/antigravity/brain/sym-sid/.system_generated/logs");
+            fs::create_dir_all(&sym_logs).unwrap();
+            std::os::unix::fs::symlink(&target, sym_logs.join("transcript.jsonl")).unwrap();
+            assert!(discover_antigravity_transcript(&home.0, "sym-sid").is_none());
+        }
     }
 }

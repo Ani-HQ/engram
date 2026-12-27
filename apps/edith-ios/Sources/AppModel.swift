@@ -54,6 +54,10 @@ final class AppModel: ObservableObject {
     private var fetchedRequestsByID: [String: AttentionRequest] = [:]
     private var requestGenerations: [String: UInt64] = [:]
     @Published private var composerDrafts: [String: String] = [:]
+    @Published private(set) var messagePresentations: [String: MessagePresentation] = [:]
+    private var messagePresentationOrder: [String] = []
+    private var inFlightPresentationKeys: Set<String> = []
+    private static let maxCachedPresentations = 128
     var pollingID: UUID { scope }
 
     var isPartialInbox: Bool { moreRequests || moreReported }
@@ -729,6 +733,35 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func presentation(for item: TranscriptItem) -> MessagePresentation? {
+        messagePresentations[item.id]
+    }
+
+    func requestPresentationIfNeeded(for item: TranscriptItem, runtime: String? = nil) {
+        guard item.role == .assistant,
+              item.body.count >= 120,
+              let gateway,
+              gateway.workspaceID != nil,
+              messagePresentations[item.id] == nil,
+              !inFlightPresentationKeys.contains(item.id)
+        else { return }
+        let key = item.id
+        let text = item.body
+        inFlightPresentationKeys.insert(key)
+        Task { [weak self] in
+            let result = await gateway.structureMessage(text: text, runtime: runtime)
+            guard let self else { return }
+            self.inFlightPresentationKeys.remove(key)
+            guard let result else { return }
+            self.messagePresentations[key] = result
+            self.messagePresentationOrder.append(key)
+            while self.messagePresentationOrder.count > Self.maxCachedPresentations {
+                let oldest = self.messagePresentationOrder.removeFirst()
+                self.messagePresentations.removeValue(forKey: oldest)
+            }
+        }
+    }
+
     #if DEBUG
     func installForTesting(
         gateway: GatewayClient? = nil,
@@ -770,6 +803,9 @@ final class AppModel: ObservableObject {
         self.resolving = nil
         self.uncertain.removeAll()
         self.composerDrafts.removeAll()
+        self.messagePresentations.removeAll()
+        self.messagePresentationOrder.removeAll()
+        self.inFlightPresentationKeys.removeAll()
     }
     #endif
 }

@@ -1289,4 +1289,57 @@ final class SnapshotTests: XCTestCase {
 
         try await renderPair(view, baseName: "surface-decision", size: CGSize(width: 393, height: 960))
     }
+
+    func testRichMarkdownAllPermutationsSnapshots() async throws {
+        let sample = """
+        ### Verification & Deploy Status
+        - **Tests:** passed (`cargo test --workspace`, 129/129 iOS simulator)
+        - **Local Mac:** ok on `cd10ab0` (`crates/engramd/src/transcript_watch.rs`)
+        - **Cloud Run:** pending `gcloud auth login`
+
+        > [!NOTE] Deterministic markdown parsing renders instantly with zero external calls.
+
+        - [x] Filter Claude background spare workers
+        - [ ] Pair desktop browser
+
+        | Surface | State | Checks |
+        | --- | :---: | ---: |
+        | Web | Passed | 62 |
+        | iOS | Passed | 129 |
+
+        ```swift
+        discoverAntigravityTranscript(home, sid)
+        ```
+        """
+
+        let view = NavigationStack {
+            ScrollView {
+                SurfaceCard(
+                    background: Theme.surface,
+                    borderColor: Theme.line,
+                    cornerRadius: DS.rCard,
+                    padding: DS.s4
+                ) {
+                    RichMarkdownView(
+                        sample,
+                        presentation: MessagePresentation(
+                            source: "jev",
+                            model: "jev-latest",
+                            layout: .statusReport,
+                            label: "Status report",
+                            tone: .success,
+                            needsUserAction: true
+                        )
+                    )
+                }
+                .padding(.horizontal, DS.s4)
+                .padding(.vertical, DS.s4)
+            }
+            .background(Theme.paper)
+            .navigationTitle("Antigravity")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+
+        try await renderPair(view, baseName: "rich-markdown-permutations", size: CGSize(width: 393, height: 920))
+    }
 }

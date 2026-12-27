@@ -11,6 +11,7 @@ import {
   pill,
   pixelLoader,
   qrPairCard,
+  renderRichText,
   showToast,
   slidingIndicator,
   surfaceCard,
@@ -408,7 +409,7 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
   return wrap;
 }
 
-export function renderTranscript(entries, session = null, { openDisclosures = null } = {}) {
+export function renderTranscript(entries, session = null, { openDisclosures = null, presentations = null } = {}) {
   const container = h(
     'section',
     {
@@ -459,7 +460,12 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
             ),
             timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
           ),
-          h('p', { class: 'ds-rc-transcript-body' }, body),
+          renderRichText(body, {
+            compact: isUser,
+            allowDiff: true,
+            structuredKv: !isUser,
+            presentation: !isUser && presentations instanceof Map ? presentations.get(entryId || body) ?? null : null,
+          }),
         ),
       );
     } else if (role === 'ToolUse') {
@@ -531,7 +537,7 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
               h('span', { class: 'ds-rc-transcript-title' }, title || 'Thinking'),
               timeLabel ? h('span', { class: 'ds-rc-transcript-time' }, timeLabel) : null,
             ),
-            h('p', { class: 'ds-rc-transcript-body' }, body),
+            renderRichText(body, { compact: true, allowDiff: true, structuredKv: false }),
           ),
           entryId,
         ),
@@ -693,6 +699,7 @@ export function renderCardsStream(session, {
   onClearTaint,
   onSteer,
   openDisclosures = null,
+  presentations = null,
   surfaceHandlers = null,
 } = {}) {
   const tier = tierMeta(session.tier);
@@ -711,7 +718,7 @@ export function renderCardsStream(session, {
 
   const hasTranscript = tier.id !== 'LivePty' && Array.isArray(session.transcript) && session.transcript.length > 0;
   if (hasTranscript) {
-    stream.append(renderTranscript(session.transcript, session, { openDisclosures }));
+    stream.append(renderTranscript(session.transcript, session, { openDisclosures, presentations }));
     // Keep operator steering notes sent locally visible alongside live transcript.
     for (const item of session.items || []) {
       if (item.role !== 'user') continue;
@@ -813,6 +820,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const root = h('div', { class: 'ds-rc', 'data-view': 'remote' });
   const draftValues = new Map();
   const openDisclosures = new Set();
+  const presentations = new Map();
+  const inFlightPresentations = new Set();
+  const MAX_PRESENTATIONS = 128;
   const surfaceSelections = new Map();
   const surfaceNotes = new Map();
   const surfaceFeedback = new Map();
@@ -1499,6 +1509,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       nodes.push(
         renderCardsStream(active, {
           openDisclosures,
+          presentations,
           surfaceHandlers,
           onDecide: async (gateId, decision, replyText) => {
             if (!isSelected()) return;
@@ -1558,10 +1569,53 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     }
   }
 
+  function requestPresentationsForSession(session, isDemoMode) {
+    if (isDemoMode || disposed || !session || !Array.isArray(session.transcript)) return;
+    if (typeof globalThis.fetch !== 'function') return;
+    for (const entry of session.transcript) {
+      if (!entry || entry.role !== 'Assistant') continue;
+      const body = typeof entry.body === 'string' ? entry.body.trim() : '';
+      if (body.length < 120 || body.length > 8192) continue;
+      const key = typeof entry.id === 'string' && entry.id ? entry.id : body;
+      if (presentations.has(key) || inFlightPresentations.has(key)) continue;
+      inFlightPresentations.add(key);
+      Promise.resolve(
+        globalThis.fetch('/api/remote/structure-message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Engram-Console': '1' },
+          body: JSON.stringify({
+            text: body,
+            runtime: typeof session.label === 'string' ? session.label.slice(0, 64) : undefined,
+          }),
+        }),
+      )
+        .then(res => (res && res.ok ? res.json() : null))
+        .then(data => {
+          if (disposed || !data?.ok || !data.presentation) return;
+          presentations.set(key, data.presentation);
+          while (presentations.size > MAX_PRESENTATIONS) {
+            const oldest = presentations.keys().next().value;
+            if (oldest === undefined) break;
+            presentations.delete(oldest);
+          }
+          render();
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightPresentations.delete(key);
+        });
+    }
+  }
+
   // A busy background PTY must not interrupt typing in another session. Even
   // on the selected PTY, update only the screen and keep the input mounted.
   const unsubscribe = client.subscribe((state, terminalUpdateId) => {
-    if (!terminalUpdateId) return render();
+    if (!terminalUpdateId) {
+      render();
+      const activeSess = state.sessions?.find(s => s.id === state.activeSessionId) || null;
+      requestPresentationsForSession(activeSess, Boolean(state.demoMode));
+      return;
+    }
     if (state.activeSessionId !== terminalUpdateId || state.viewMode !== 'terminal') return;
     const grid = root.querySelector('.ds-terminal-grid');
     if (!grid) return render();
@@ -1586,6 +1640,8 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
       disposeViewSwitchIndicator = null;
       draftValues.clear();
       openDisclosures.clear();
+      presentations.clear();
+      inFlightPresentations.clear();
       surfaceSelections.clear();
       surfaceNotes.clear();
       surfaceFeedback.clear();

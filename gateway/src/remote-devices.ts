@@ -1,11 +1,14 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type postgres from "postgres";
 import { authenticateRequest, createSession } from "./auth";
+import { runWithContext } from "./context";
 import { serializeSessionCookie } from "./cookies";
 import { sql } from "./db";
 import { sha256 } from "./hash";
 import { ensurePersonalOrg, getOrg, memberInOrg } from "./orgs";
 import { canDelete, canWrite, isHuman, type TokenRecord } from "./policies";
+import { processingOrg } from "./privacy";
+import { classifyRemoteMessage } from "./remote-format";
 import { authenticateCookie, hasConsoleHeader } from "./web";
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -22,6 +25,7 @@ const METHODS = new Map([
   ["/api/remote/pairing/exchange", "POST"],
   ["/api/remote/relay-token", "POST"],
   ["/api/remote/wakeup", "POST"],
+  ["/api/remote/structure-message", "POST"],
 ]);
 const reply = (data: unknown, status = 200) => Response.json(data, { status, headers: HEADERS });
 
@@ -568,6 +572,20 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
       });
     }
     const body = await readBody(req);
+    if (path === "/api/remote/structure-message") {
+      if (!isHuman(actor)) return reply({ error: "forbidden" }, 403);
+      const rawText = typeof body.text === "string" ? body.text : "";
+      if (!rawText.trim() || rawText.length > 8192) {
+        throw new RemoteError("Invalid text", 400);
+      }
+      const runtime = typeof body.runtime === "string" ? body.runtime.slice(0, 64) : undefined;
+      const effectiveOrg = await processingOrg(org, actor);
+      const presentation = await runWithContext(
+        { org: effectiveOrg, token: actor, dataSql: db },
+        () => classifyRemoteMessage({ text: rawText, runtime }, { orgId: effectiveOrg.id }),
+      );
+      return reply({ ok: true, presentation });
+    }
     if (path === "/api/remote/pairing/offer") return await offerPairing(db, actor, body);
     if (path === "/api/remote/pairing/complete") return await completePairing(db, actor, body);
     const deviceId = field(body.deviceId, "deviceId", 256);

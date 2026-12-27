@@ -2644,7 +2644,19 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
             }
         }
         "claude" => {
-            if matches!(first_sub, "mcp" | "doctor" | "config" | "update" | "auth") {
+            if matches!(
+                first_sub,
+                "mcp"
+                    | "doctor"
+                    | "config"
+                    | "update"
+                    | "auth"
+                    | "bg-pty-host"
+                    | "bg-spare"
+                    | "daemon"
+            ) || lower_args.contains("--bg-pty-host")
+                || lower_args.contains("--bg-spare")
+            {
                 None
             } else {
                 Some("claude-code")
@@ -2738,6 +2750,7 @@ struct AntigravityLiveSession {
     workspace_path: String,
     seen_ms: i64,
     status_badge: Option<&'static str>,
+    title: Option<String>,
 }
 
 fn file_uri_to_local_path(uri: &str) -> Option<PathBuf> {
@@ -2975,6 +2988,7 @@ fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiv
                                     workspace_path: ws.to_string(),
                                     seen_ms,
                                     status_badge: badge,
+                                    title: None,
                                 });
                             }
                         }
@@ -3138,6 +3152,7 @@ fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiv
                             .to_string(),
                         seen_ms,
                         status_badge: badge,
+                        title: None,
                     });
                 }
             }
@@ -3159,6 +3174,7 @@ fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiv
                         .to_string(),
                     seen_ms,
                     status_badge: badge,
+                    title: None,
                 });
             }
         }
@@ -3196,6 +3212,7 @@ fn lookup_grok_bot_live_sessions(home: &Path, now_ms: i64) -> Vec<AntigravityLiv
                 .to_string(),
             seen_ms,
             status_badge: badge,
+            title: None,
         });
     }
 
@@ -3297,7 +3314,8 @@ fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<Antigra
             workspace_uris,
             status,
             CASE WHEN not_fully_idle != 0 THEN 1 ELSE 0 END AS busy,
-            COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) AS mod_sec
+            COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) AS mod_sec,
+            COALESCE(title, '') AS conv_title
          FROM conversation_summaries
          WHERE killed = 0
            AND parent_conversation_id = ''
@@ -3319,6 +3337,7 @@ fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<Antigra
             row.get::<_, String>(2).unwrap_or_default(),
             row.get::<_, i64>(3).unwrap_or(0),
             row.get::<_, i64>(4).unwrap_or(0),
+            row.get::<_, String>(5).unwrap_or_default(),
         ))
     }) else {
         return out;
@@ -3326,7 +3345,11 @@ fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<Antigra
 
     let mut seen_workspaces: HashSet<String> = HashSet::new();
     for row in rows.flatten() {
-        let (conv_id, uris_json, status, busy, mod_sec) = row;
+        let (conv_id, uris_json, status, busy, mod_sec, conv_title) = row;
+        let title = {
+            let trimmed = conv_title.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_json) else {
             continue;
         };
@@ -3362,6 +3385,7 @@ fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<Antigra
                     workspace_path: local_dir.to_string_lossy().to_string(),
                     seen_ms,
                     status_badge,
+                    title: title.clone(),
                 });
             }
         }
@@ -3550,6 +3574,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         seen_ms: i64,
         status_badge: Option<&'static str>,
         os_pid: Option<u32>,
+        title: Option<String>,
     }
 
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
@@ -3621,6 +3646,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                         seen_ms: now,
                         status_badge: None,
                         os_pid: pid.parse::<u32>().ok(),
+                        title: None,
                     });
                 }
             }
@@ -3671,6 +3697,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                 seen_ms: sess.seen_ms,
                 status_badge: sess.status_badge,
                 os_pid: None,
+                title: sess.title,
             });
         }
     }
@@ -3706,6 +3733,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                 seen_ms: sess.seen_ms,
                 status_badge: sess.status_badge,
                 os_pid: None,
+                title: sess.title,
             });
         }
     }
@@ -3740,6 +3768,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                     seen_ms,
                     status_badge: None,
                     os_pid: None,
+                    title: None,
                 });
             }
         }
@@ -3844,6 +3873,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             let seen_ms = item.seen_ms;
             let status_badge = item.status_badge;
             let os_pid = item.os_pid;
+            let title = item.title;
 
             let clean_sid = sid.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if clean_sid.is_none() {
@@ -3912,7 +3942,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                 last_head_sha: head_sha.clone(),
                 terminal: None,
                 session_state: initial_state,
-                last_summary: None,
+                last_summary: title.clone(),
                 subagent_count: 0,
                 dismissed_at_ms: None,
             });
@@ -3926,7 +3956,17 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             if entry.last_event == "SessionEnd" {
                 entry.last_event = "LiveProcess".to_string();
                 entry.session_state = "working".to_string();
-                entry.last_summary = None;
+                entry.last_summary = title.clone();
+            }
+            if let Some(ref conv_title) = title {
+                let needs_summary = entry
+                    .last_summary
+                    .as_deref()
+                    .map(|s| s.trim().is_empty() || crate::live_control::is_internal_hook_event_name(s))
+                    .unwrap_or(true);
+                if needs_summary {
+                    entry.last_summary = Some(conv_title.clone());
+                }
             }
             if matches!(rt, "antigravity" | "grok-bot") {
                 entry
@@ -3941,7 +3981,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                             entry.session_state = "waiting".to_string();
                         } else if matches!(badge, "Running" | "Working") {
                             entry.session_state = "working".to_string();
-                            entry.last_summary = None;
+                            entry.last_summary = title.clone();
                         }
                     }
                 }
@@ -5625,6 +5665,23 @@ mod tests {
         ));
         assert_eq!(classify_os_agent_process("agy", "agy chat"), Some("antigravity"));
         assert_eq!(classify_os_agent_process("agy", "agy mcp list"), None);
+        assert_eq!(
+            classify_os_agent_process(
+                "claude",
+                "claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/spare/a.pty.sock 200 50 -- /opt/claude --bg-spare /tmp/a.claim.sock"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_os_agent_process("claude", "claude bg-spare --bg-spare /tmp/cc-daemon-501/a.claim.sock"),
+            None
+        );
+        assert_eq!(classify_os_agent_process("claude", "claude daemon run"), None);
+        assert_eq!(classify_os_agent_process("claude", "claude"), Some("claude-code"));
+        assert_eq!(
+            classify_os_agent_process("claude", "claude --resume 12345678-1234-1234-1234-1234567890ab"),
+            Some("claude-code")
+        );
 
         let tmp = std::env::temp_dir().join(format!("engram-agy-live-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -5638,6 +5695,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE conversation_summaries (
                 conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
                 workspace_uris text NOT NULL,
                 status text NOT NULL DEFAULT '',
                 parent_conversation_id text NOT NULL DEFAULT '',
@@ -5654,19 +5712,19 @@ mod tests {
         );
         let stale_uri = format!("file://{}", ws_stale.to_string_lossy());
         conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', 1, 0, '2026-12-13 18:25:00+00:00')",
-            rusqlite::params!["conv-running", serde_json::to_string(&vec![&encoded_uri]).unwrap(), "CASCADE_RUN_STATUS_RUNNING"],
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, '', 1, 0, '2026-12-13 18:25:00+00:00')",
+            rusqlite::params!["conv-running", "Factory OS Vision", serde_json::to_string(&vec![&encoded_uri]).unwrap(), "CASCADE_RUN_STATUS_RUNNING"],
         )
         .unwrap();
         // Subagent row (`parent_conversation_id != ''`) must be ignored.
         conn.execute(
-            "INSERT INTO conversation_summaries VALUES ('conv-sub', ?1, 'CASCADE_RUN_STATUS_RUNNING', 'conv-running', 1, 0, '2026-12-13 18:25:00+00:00')",
+            "INSERT INTO conversation_summaries VALUES ('conv-sub', 'Sub', ?1, 'CASCADE_RUN_STATUS_RUNNING', 'conv-running', 1, 0, '2026-12-13 18:25:00+00:00')",
             rusqlite::params![serde_json::to_string(&vec![&stale_uri]).unwrap()],
         )
         .unwrap();
         // Stale idle row (> 10 minutes old) must be ignored.
         conn.execute(
-            "INSERT INTO conversation_summaries VALUES ('conv-stale', ?1, 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '2026-12-11 10:00:00+00:00')",
+            "INSERT INTO conversation_summaries VALUES ('conv-stale', 'Stale', ?1, 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '2026-12-11 10:00:00+00:00')",
             rusqlite::params![serde_json::to_string(&vec![&stale_uri]).unwrap()],
         )
         .unwrap();
@@ -5678,6 +5736,7 @@ mod tests {
         assert_eq!(found[0].conversation_id, "conv-running");
         assert_eq!(found[0].workspace_path, ws_space.to_string_lossy());
         assert_eq!(found[0].status_badge, Some("Running"));
+        assert_eq!(found[0].title.as_deref(), Some("Factory OS Vision"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

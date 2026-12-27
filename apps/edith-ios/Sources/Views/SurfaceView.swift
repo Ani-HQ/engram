@@ -223,8 +223,7 @@ struct SurfaceView: View {
     private func blockView(_ block: SurfaceBlock) -> some View {
         switch block {
         case .markdown(let text):
-            RichInlineText(text)
-                .foregroundStyle(Theme.ink)
+            RichMarkdownView(text, compact: true)
 
         case .metrics(let items):
             metricsBlock(items)

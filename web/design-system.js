@@ -1985,108 +1985,734 @@ function surfaceIcon(name, extraClass = '') {
   return el;
 }
 
-function appendInlineMarkdown(target, line) {
-  const text = String(line ?? '');
+const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:']);
+
+function isSafeHttpUrl(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return SAFE_URL_PROTOCOLS.has(parsed.protocol) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function classifyInlineCodeKind(code) {
+  const trimmed = code.trim();
+  if (!trimmed || /\s/.test(trimmed)) return 'code';
+  if (/^[0-9a-f]{7,40}$/i.test(trimmed) && /[a-f]/i.test(trimmed) && /[0-9]/.test(trimmed)) return 'sha';
+  if (/^(?:[./~]|(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+)(?::\d+(?::\d+)?)?$/.test(trimmed)) return 'path';
+  return 'code';
+}
+
+function detectLeadingStatusTone(value) {
+  const clean = String(value ?? '').replace(/^\*\*|\*\*$/g, '').trim().toLowerCase();
+  if (!clean) return null;
+  if (/^(?:passed|pass|ok|installed|deployed|healthy|connected|verified|done|complete|completed|ready)\b/.test(clean)) {
+    return { tone: 'success' };
+  }
+  if (/^(?:failed|fail|error|blocked|denied|expired|broken|crash|crashed|timeout|timed out)\b/.test(clean)) {
+    return { tone: 'danger' };
+  }
+  if (/^(?:pending|warning|needs\b|paused|waiting|stale|partial|unverified|reconnecting)\b/.test(clean)) {
+    return { tone: 'warning' };
+  }
+  return null;
+}
+
+function createTextNode(text) {
+  return document.createTextNode ? document.createTextNode(text) : text;
+}
+
+/**
+ * Safe inline Markdown renderer (bold, emphasis without italics, strikethrough,
+ * inline code / SHA / file path chips, safe http(s) links, and bare URL auto-links).
+ * Never parses HTML and never emits italic styling (Design System Rule #5).
+ */
+function appendInlineMarkdown(target, input) {
+  const text = String(input ?? '');
   let i = 0;
+
   while (i < text.length) {
-    if (text[i] === '`') {
+    const ch = text[i];
+
+    // 1. Inline code span: `...`
+    if (ch === '`') {
       const end = text.indexOf('`', i + 1);
       if (end > i + 1) {
+        const snippet = text.slice(i + 1, end);
         const code = document.createElement('code');
-        code.textContent = text.slice(i + 1, end);
+        code.setAttribute('class', 'ds-rich-code-inline');
+        const kind = classifyInlineCodeKind(snippet);
+        if (kind !== 'code') code.setAttribute('data-kind', kind);
+        code.textContent = snippet;
         target.append(code);
         i = end + 1;
         continue;
       }
     }
-    if (text[i] === '*' && text[i + 1] === '*') {
+
+    // 2. Markdown link: [label](url) — http/https only
+    if (ch === '[') {
+      const closeBracket = text.indexOf(']', i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === '(') {
+        const closeParen = text.indexOf(')', closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const url = text.slice(closeBracket + 2, closeParen).trim();
+          if (isSafeHttpUrl(url)) {
+            const a = document.createElement('a');
+            a.setAttribute('class', 'ds-rich-link');
+            a.setAttribute('href', url);
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+            appendInlineMarkdown(a, label);
+            target.append(a);
+          } else {
+            target.append(createTextNode(label));
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // 3. Bold: **...**
+    if (ch === '*' && text[i + 1] === '*') {
       const end = text.indexOf('**', i + 2);
       if (end > i + 2) {
         const strong = document.createElement('strong');
-        strong.textContent = text.slice(i + 2, end);
+        strong.setAttribute('class', 'ds-rich-strong');
+        appendInlineMarkdown(strong, text.slice(i + 2, end));
         target.append(strong);
         i = end + 2;
         continue;
       }
     }
+
+    // 4. Strikethrough: ~~...~~
+    if (ch === '~' && text[i + 1] === '~') {
+      const end = text.indexOf('~~', i + 2);
+      if (end > i + 2) {
+        const del = document.createElement('del');
+        del.setAttribute('class', 'ds-rich-strike');
+        appendInlineMarkdown(del, text.slice(i + 2, end));
+        target.append(del);
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 5. Emphasis without italics (DS Rule #5): *...* -> medium-weight span
+    if (ch === '*' && text[i + 1] !== ' ' && text[i + 1] !== '*' && text[i + 1] !== undefined) {
+      const end = text.indexOf('*', i + 1);
+      if (end > i + 1 && text[end - 1] !== ' ') {
+        const span = document.createElement('span');
+        span.setAttribute('class', 'ds-rich-emph');
+        appendInlineMarkdown(span, text.slice(i + 1, end));
+        target.append(span);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 6. Bare http(s) URL auto-link
+    if ((ch === 'h' || ch === 'H') && /^https?:\/\//i.test(text.slice(i))) {
+      const prev = i > 0 ? text[i - 1] : '';
+      if (!prev || /[\s([<>"']/.test(prev)) {
+        const match = /^https?:\/\/[^\s<>"')\]]+/i.exec(text.slice(i));
+        if (match) {
+          let rawUrl = match[0];
+          while (/[.,;:!?]$/.test(rawUrl)) rawUrl = rawUrl.slice(0, -1);
+          if (isSafeHttpUrl(rawUrl)) {
+            const a = document.createElement('a');
+            a.setAttribute('class', 'ds-rich-link');
+            a.setAttribute('href', rawUrl);
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+            a.textContent = rawUrl;
+            target.append(a);
+            i += rawUrl.length;
+            continue;
+          }
+        }
+      }
+    }
+
     let next = i + 1;
-    while (next < text.length && text[next] !== '`' && !(text[next] === '*' && text[next + 1] === '*')) {
+    while (next < text.length) {
+      const nc = text[next];
+      if (
+        nc === '`'
+        || nc === '['
+        || nc === '*'
+        || (nc === '~' && text[next + 1] === '~')
+        || ((nc === 'h' || nc === 'H') && /^https?:\/\//i.test(text.slice(next)))
+      ) {
+        break;
+      }
       next += 1;
     }
-    const chunk = text.slice(i, next);
-    target.append(document.createTextNode ? document.createTextNode(chunk) : chunk);
+    target.append(createTextNode(text.slice(i, next)));
     i = next;
   }
 }
 
-/** Safe subset Markdown renderer (headings, lists, inline code, bold, fenced code). Never parses HTML. */
-export function renderSurfaceMarkdown(text) {
-  const root = document.createElement('div');
-  root.setAttribute('class', 'ds-surface-markdown');
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
-  let listEl = null;
-  let codeLines = null;
-
-  const flushList = () => {
-    if (listEl) {
-      root.append(listEl);
-      listEl = null;
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i += 1;
+    } else if (trimmed[i] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += trimmed[i];
     }
-  };
-  const flushCode = () => {
-    if (codeLines) {
-      const pre = document.createElement('pre');
-      const code = document.createElement('code');
-      code.textContent = codeLines.join('\n');
-      pre.append(code);
-      root.append(pre);
-      codeLines = null;
-    }
-  };
-
-  for (const rawLine of lines) {
-    if (rawLine.trimStart().startsWith('```')) {
-      flushList();
-      if (codeLines) flushCode();
-      else codeLines = [];
-      continue;
-    }
-    if (codeLines) {
-      codeLines.push(rawLine);
-      continue;
-    }
-    const trimmed = rawLine.trim();
-    if (!trimmed) {
-      flushList();
-      continue;
-    }
-    const headingMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed);
-    if (headingMatch) {
-      flushList();
-      const heading = document.createElement('h4');
-      appendInlineMarkdown(heading, headingMatch[2]);
-      root.append(heading);
-      continue;
-    }
-    const bulletMatch = /^[-*]\s+(.*)$/.exec(trimmed);
-    if (bulletMatch) {
-      if (!listEl) {
-        listEl = document.createElement('ul');
-        listEl.setAttribute('role', 'list');
-      }
-      const li = document.createElement('li');
-      appendInlineMarkdown(li, bulletMatch[1]);
-      listEl.append(li);
-      continue;
-    }
-    flushList();
-    const p = document.createElement('p');
-    appendInlineMarkdown(p, rawLine);
-    root.append(p);
   }
-  flushCode();
-  flushList();
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableSeparator(line) {
+  if (!line || !line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(':') && cell.endsWith(':')) aligns.push('center');
+    else if (cell.endsWith(':')) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+function isHorizontalRule(trimmed) {
+  return /^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed);
+}
+
+function parseKvBulletText(text) {
+  const t = text.trim();
+  const match = /^\*\*([^*\n]{1,64}):\*\*\s+(.+)$/.exec(t)
+    || /^\*\*([^*\n]{1,64})\*\*:\s+(.+)$/.exec(t);
+  if (!match) return null;
+  const key = match[1].trim();
+  const value = match[2].trim();
+  if (!key || !value) return null;
+  return { key, value, tone: detectLeadingStatusTone(value)?.tone ?? null };
+}
+
+function countLeadingIndent(rawLine) {
+  let spaces = 0;
+  for (let i = 0; i < rawLine.length; i += 1) {
+    if (rawLine[i] === ' ') spaces += 1;
+    else if (rawLine[i] === '\t') spaces += 2;
+    else break;
+  }
+  return Math.min(3, Math.floor(spaces / 2));
+}
+
+function looksLikeUnifiedDiff(lines, lang) {
+  const lowerLang = String(lang || '').toLowerCase();
+  if (lowerLang === 'diff' || lowerLang === 'patch') return true;
+  if (lines.length < 2) return false;
+  const hasHeader = lines.some(l => l.startsWith('diff --git ') || l.startsWith('@@ '));
+  const hasChanges = lines.some(l => l.startsWith('+') || l.startsWith('-'));
+  return hasHeader && hasChanges;
+}
+
+const CALLOUT_META = Object.freeze({
+  NOTE: { title: 'Note', tone: 'neutral', icon: 'info' },
+  TIP: { title: 'Tip', tone: 'accent', icon: 'sparkles' },
+  IMPORTANT: { title: 'Important', tone: 'accent', icon: 'info' },
+  WARNING: { title: 'Warning', tone: 'warning', icon: 'triangle-alert' },
+  CAUTION: { title: 'Caution', tone: 'danger', icon: 'circle-alert' },
+});
+
+/**
+ * Parses Markdown into structured block AST nodes without HTML parsing.
+ * Supports headings, paragraphs, nested bullet lists, ordered lists, checklists,
+ * structured key-value summary cards, fenced code blocks, unified diffs,
+ * tables with alignment, blockquotes, GitHub callouts, and horizontal rules.
+ */
+export function parseRichBlocks(input, { allowDiff = true, structuredKv = true } = {}) {
+  const lines = String(input ?? '').replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Fenced code block (```lang ... ```)
+    const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)?/.exec(trimmed);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const lang = fenceMatch[2] ? fenceMatch[2].trim() : '';
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      if (allowDiff && looksLikeUnifiedDiff(codeLines, lang)) {
+        blocks.push({ type: 'diff', patch: codeLines.join('\n') });
+      } else {
+        blocks.push({ type: 'code', language: lang || null, code: codeLines.join('\n') });
+      }
+      continue;
+    }
+
+    // 2. Bare unified diff block (diff --git ... or @@ ... @@)
+    if (allowDiff && (trimmed.startsWith('diff --git ') || (trimmed.startsWith('@@ ') && trimmed.includes(' @@')))) {
+      const diffLines = [];
+      while (i < lines.length) {
+        const l = lines[i];
+        const lt = l.trim();
+        if (diffLines.length > 0 && !lt) break;
+        if (
+          diffLines.length === 0
+          || l.startsWith('diff --git ')
+          || l.startsWith('index ')
+          || l.startsWith('--- ')
+          || l.startsWith('+++ ')
+          || l.startsWith('@@ ')
+          || l.startsWith('+')
+          || l.startsWith('-')
+          || l.startsWith(' ')
+          || l.startsWith('\\')
+        ) {
+          diffLines.push(l);
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ type: 'diff', patch: diffLines.join('\n') });
+      continue;
+    }
+
+    // 3. Heading (# .. ####)
+    const headingMatch = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({ type: 'heading', level: headingMatch[1].length, text: headingMatch[2].trim() });
+      i += 1;
+      continue;
+    }
+
+    // 4. Horizontal rule
+    if (isHorizontalRule(trimmed)) {
+      blocks.push({ type: 'hr' });
+      i += 1;
+      continue;
+    }
+
+    // 5. Blockquote / GitHub-style callout (> [!NOTE])
+    if (trimmed.startsWith('>')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        const nextContent = lines[i].trim().replace(/^>\s?/, '');
+        if (quoteLines.length > 0 && /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s|$)/i.test(nextContent.trim())) {
+          break;
+        }
+        quoteLines.push(nextContent);
+        i += 1;
+      }
+      const firstLine = quoteLines[0]?.trim() || '';
+      const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i.exec(firstLine);
+      if (calloutMatch) {
+        const kind = calloutMatch[1].toUpperCase();
+        const rest = [];
+        if (calloutMatch[2]?.trim()) rest.push(calloutMatch[2].trim());
+        rest.push(...quoteLines.slice(1));
+        blocks.push({ type: 'callout', kind, text: rest.join('\n').trim() });
+      } else {
+        blocks.push({ type: 'quote', text: quoteLines.join('\n').trim() });
+      }
+      continue;
+    }
+
+    // 6. Markdown table (header | header + separator row)
+    if (trimmed.includes('|') && i + 1 < lines.length) {
+      const alignments = parseTableSeparator(lines[i + 1]);
+      if (alignments) {
+        const headers = splitTableRow(raw);
+        if (headers.length === alignments.length) {
+          i += 2;
+          const rows = [];
+          while (i < lines.length && lines[i].trim().includes('|')) {
+            const rowTrim = lines[i].trim();
+            if (!rowTrim) break;
+            const cells = splitTableRow(lines[i]);
+            while (cells.length < headers.length) cells.push('');
+            rows.push(cells.slice(0, headers.length));
+            i += 1;
+          }
+          blocks.push({ type: 'table', headers, alignments, rows });
+          continue;
+        }
+      }
+    }
+
+    // 7. Task checklist (- [x] / - [ ])
+    if (/^[-*+]\s+\[[ xX]\]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length) {
+        const lm = /^[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(lines[i].trim());
+        if (!lm) break;
+        items.push({ checked: lm[1].toLowerCase() === 'x', text: lm[2].trim() });
+        i += 1;
+      }
+      blocks.push({ type: 'checklist', items });
+      continue;
+    }
+
+    // 8. Ordered list (1. item)
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length) {
+        const lm = /^(\d+)[.)]\s+(.*)$/.exec(lines[i].trim());
+        if (!lm) break;
+        items.push({ index: Number(lm[1]), text: lm[2].trim(), indent: countLeadingIndent(lines[i]) });
+        i += 1;
+      }
+      blocks.push({ type: 'orderedList', items });
+      continue;
+    }
+
+    // 9. Unordered list (possibly nested, or upgraded to structured KV card)
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length) {
+        const curRaw = lines[i];
+        const curTrim = curRaw.trim();
+        if (!curTrim) break;
+        if (/^[-*+]\s+\[[ xX]\]\s+/.test(curTrim)) break;
+        const bm = /^[-*+]\s+(.*)$/.exec(curTrim);
+        if (!bm) break;
+        items.push({ text: bm[1].trim(), indent: countLeadingIndent(curRaw) });
+        i += 1;
+      }
+      const allTopLevel = items.length >= 2 && items.every(it => it.indent === 0);
+      const kvRows = allTopLevel && structuredKv ? items.map(it => parseKvBulletText(it.text)) : null;
+      if (kvRows && kvRows.every(Boolean)) {
+        blocks.push({ type: 'kv', rows: kvRows });
+      } else {
+        blocks.push({ type: 'list', items });
+      }
+      continue;
+    }
+
+    // 10. Paragraph (collect contiguous plain lines)
+    const pLines = [trimmed];
+    i += 1;
+    while (i < lines.length) {
+      const nextRaw = lines[i];
+      const nextTrim = nextRaw.trim();
+      if (!nextTrim) break;
+      if (
+        /^(`{3,}|~{3,})/.test(nextTrim)
+        || /^#{1,4}\s+/.test(nextTrim)
+        || nextTrim.startsWith('>')
+        || isHorizontalRule(nextTrim)
+        || /^[-*+]\s+/.test(nextTrim)
+        || /^\d+[.)]\s+/.test(nextTrim)
+        || (allowDiff && nextTrim.startsWith('diff --git '))
+        || (nextTrim.includes('|') && i + 1 < lines.length && parseTableSeparator(lines[i + 1]) !== null)
+      ) {
+        break;
+      }
+      pLines.push(nextTrim);
+      i += 1;
+    }
+    blocks.push({ type: 'paragraph', text: pLines.join('\n') });
+  }
+
+  return blocks;
+}
+
+function buildCodeBlockEl(code, language) {
+  const wrap = document.createElement('div');
+  wrap.setAttribute('class', 'ds-rich-codeblock');
+
+  const head = document.createElement('div');
+  head.setAttribute('class', 'ds-rich-codeblock-head');
+  const langSpan = document.createElement('span');
+  langSpan.setAttribute('class', 'ds-rich-codeblock-lang');
+  langSpan.textContent = language || 'code';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.setAttribute('type', 'button');
+  copyBtn.setAttribute('class', 'ds-rich-codeblock-copy');
+  copyBtn.setAttribute('aria-label', `Copy ${language || 'code'} snippet`);
+  const copyIcon = surfaceIcon('copy');
+  const copyLabel = document.createElement('span');
+  copyLabel.textContent = 'Copy';
+  copyBtn.append(copyIcon, copyLabel);
+  let copyTimer = null;
+  copyBtn.addEventListener('click', () => {
+    const done = () => {
+      copyBtn.setAttribute('data-copied', 'true');
+      copyIcon.setAttribute('data-icon', 'check');
+      copyLabel.textContent = 'Copied';
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyBtn.removeAttribute('data-copied');
+        copyIcon.setAttribute('data-icon', 'copy');
+        copyLabel.textContent = 'Copy';
+      }, 1600);
+    };
+    if (globalThis.navigator?.clipboard?.writeText) {
+      Promise.resolve(globalThis.navigator.clipboard.writeText(code)).then(done).catch(() => {});
+    } else {
+      done();
+    }
+  });
+  head.append(langSpan, copyBtn);
+
+  const pre = document.createElement('pre');
+  pre.setAttribute('class', 'ds-rich-codeblock-body');
+  const codeEl = document.createElement('code');
+  codeEl.textContent = code;
+  pre.append(codeEl);
+
+  wrap.append(head, pre);
+  return wrap;
+}
+
+const PRESENTATION_TONES = new Set(['neutral', 'accent', 'success', 'warning', 'danger']);
+
+/**
+ * Full Edith Design System rich chat / message renderer.
+ * Pure DOM, zero innerHTML, zero inline styles, strict CSP, no italics (Rule #5).
+ */
+export function renderRichText(
+  text,
+  { compact = false, allowDiff = true, structuredKv = true, presentation = null, className = '' } = {},
+) {
+  const root = document.createElement('div');
+  const classes = ['ds-rich'];
+  if (compact) classes.push('ds-rich-compact');
+  if (className) classes.push(className);
+  root.setAttribute('class', classes.join(' '));
+
+  if (presentation && typeof presentation === 'object' && presentation.label && presentation.layout !== 'plain') {
+    const bar = document.createElement('div');
+    bar.setAttribute('class', 'ds-rich-presentation-bar');
+    const tone = PRESENTATION_TONES.has(presentation.tone) ? presentation.tone : 'neutral';
+    bar.append(pill(String(presentation.label), { tone }));
+    if (presentation.needsUserAction) {
+      bar.append(pill('Needs action', { tone: 'warning' }));
+    }
+    if (presentation.source === 'jev') {
+      const hint = document.createElement('span');
+      hint.setAttribute('class', 'ds-rich-presentation-source');
+      hint.textContent = 'Structured with jev';
+      bar.append(hint);
+    }
+    root.append(bar);
+  }
+
+  const blocks = parseRichBlocks(text, { allowDiff, structuredKv });
+  for (const block of blocks) {
+    if (block.type === 'heading') {
+      const tag = block.level === 1 ? 'h3' : block.level === 2 ? 'h4' : block.level === 3 ? 'h5' : 'h6';
+      const el = document.createElement(tag);
+      el.setAttribute('class', `ds-rich-heading ds-rich-h${block.level}`);
+      appendInlineMarkdown(el, block.text);
+      root.append(el);
+    } else if (block.type === 'paragraph') {
+      const p = document.createElement('p');
+      p.setAttribute('class', 'ds-rich-p');
+      const pLines = block.text.split('\n');
+      pLines.forEach((line, idx) => {
+        if (idx > 0) p.append(document.createElement('br'));
+        appendInlineMarkdown(p, line);
+      });
+      root.append(p);
+    } else if (block.type === 'list') {
+      const ul = document.createElement('ul');
+      ul.setAttribute('class', 'ds-rich-list');
+      ul.setAttribute('role', 'list');
+      for (const item of block.items) {
+        const li = document.createElement('li');
+        li.setAttribute('class', 'ds-rich-list-item');
+        if (item.indent > 0) li.setAttribute('data-indent', String(item.indent));
+        const dot = document.createElement('span');
+        dot.setAttribute('class', 'ds-rich-bullet');
+        dot.setAttribute('aria-hidden', 'true');
+        const copy = document.createElement('span');
+        copy.setAttribute('class', 'ds-rich-item-copy');
+        appendInlineMarkdown(copy, item.text);
+        li.append(dot, copy);
+        ul.append(li);
+      }
+      root.append(ul);
+    } else if (block.type === 'orderedList') {
+      const ol = document.createElement('ol');
+      ol.setAttribute('class', 'ds-rich-olist');
+      for (const item of block.items) {
+        const li = document.createElement('li');
+        li.setAttribute('class', 'ds-rich-olist-item');
+        if (item.indent > 0) li.setAttribute('data-indent', String(item.indent));
+        const num = document.createElement('span');
+        num.setAttribute('class', 'ds-rich-order-num');
+        num.textContent = `${item.index}.`;
+        const copy = document.createElement('span');
+        copy.setAttribute('class', 'ds-rich-item-copy');
+        appendInlineMarkdown(copy, item.text);
+        li.append(num, copy);
+        ol.append(li);
+      }
+      root.append(ol);
+    } else if (block.type === 'checklist') {
+      const ul = document.createElement('ul');
+      ul.setAttribute('class', 'ds-rich-checklist');
+      ul.setAttribute('role', 'list');
+      for (const item of block.items) {
+        const li = document.createElement('li');
+        li.setAttribute('class', 'ds-rich-check-item');
+        li.setAttribute('data-checked', item.checked ? 'true' : 'false');
+        const mark = document.createElement('span');
+        mark.setAttribute('class', 'ds-rich-check-icon');
+        mark.setAttribute('aria-hidden', 'true');
+        mark.append(surfaceIcon(item.checked ? 'circle-check' : 'circle-dashed'));
+        const copy = document.createElement('span');
+        copy.setAttribute('class', 'ds-rich-item-copy');
+        appendInlineMarkdown(copy, item.text);
+        const sr = document.createElement('span');
+        sr.setAttribute('class', 'ds-sr-only');
+        sr.textContent = item.checked ? 'Completed: ' : 'Pending: ';
+        li.append(sr, mark, copy);
+        ul.append(li);
+      }
+      root.append(ul);
+    } else if (block.type === 'kv') {
+      const dl = document.createElement('dl');
+      dl.setAttribute('class', 'ds-rich-kv');
+      for (const row of block.rows) {
+        const wrap = document.createElement('div');
+        wrap.setAttribute('class', 'ds-rich-kv-row');
+        if (row.tone) wrap.setAttribute('data-tone', row.tone);
+        const dt = document.createElement('dt');
+        dt.textContent = row.key;
+        const dd = document.createElement('dd');
+        if (row.tone) {
+          const dot = document.createElement('span');
+          dot.setAttribute('class', 'ds-rich-kv-dot');
+          dot.setAttribute('data-tone', row.tone);
+          dot.setAttribute('aria-hidden', 'true');
+          dd.append(dot);
+        }
+        const valWrap = document.createElement('span');
+        valWrap.setAttribute('class', 'ds-rich-kv-val');
+        appendInlineMarkdown(valWrap, row.value);
+        dd.append(valWrap);
+        wrap.append(dt, dd);
+        dl.append(wrap);
+      }
+      root.append(dl);
+    } else if (block.type === 'code') {
+      root.append(buildCodeBlockEl(block.code, block.language));
+    } else if (block.type === 'diff') {
+      const pathMatch = /^diff --git a\/(\S+) b\/(\S+)/m.exec(block.patch);
+      root.append(diffView({ filePath: pathMatch ? pathMatch[2] : 'patch.diff', patch: block.patch }));
+    } else if (block.type === 'table') {
+      const wrap = document.createElement('div');
+      wrap.setAttribute('class', 'ds-rich-table-wrap');
+      wrap.setAttribute('role', 'region');
+      wrap.setAttribute('tabindex', '0');
+      wrap.setAttribute('aria-label', 'Data table');
+      const table = document.createElement('table');
+      table.setAttribute('class', 'ds-rich-table');
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      block.headers.forEach((cell, idx) => {
+        const th = document.createElement('th');
+        th.setAttribute('scope', 'col');
+        th.setAttribute('data-align', block.alignments[idx] || 'left');
+        appendInlineMarkdown(th, cell);
+        htr.append(th);
+      });
+      thead.append(htr);
+      const tbody = document.createElement('tbody');
+      for (const row of block.rows) {
+        const tr = document.createElement('tr');
+        row.forEach((cell, idx) => {
+          const td = document.createElement('td');
+          td.setAttribute('data-align', block.alignments[idx] || 'left');
+          appendInlineMarkdown(td, cell);
+          tr.append(td);
+        });
+        tbody.append(tr);
+      }
+      table.append(thead, tbody);
+      wrap.append(table);
+      root.append(wrap);
+    } else if (block.type === 'quote') {
+      const bq = document.createElement('blockquote');
+      bq.setAttribute('class', 'ds-rich-quote');
+      block.text.split('\n').forEach((line, idx) => {
+        if (idx > 0) bq.append(document.createElement('br'));
+        appendInlineMarkdown(bq, line);
+      });
+      root.append(bq);
+    } else if (block.type === 'callout') {
+      const meta = CALLOUT_META[block.kind] || CALLOUT_META.NOTE;
+      const box = document.createElement('aside');
+      box.setAttribute('class', 'ds-rich-callout');
+      box.setAttribute('data-kind', block.kind);
+      box.setAttribute('data-tone', meta.tone);
+      box.setAttribute('role', 'note');
+      const head = document.createElement('div');
+      head.setAttribute('class', 'ds-rich-callout-head');
+      head.append(surfaceIcon(meta.icon));
+      const title = document.createElement('strong');
+      title.textContent = meta.title;
+      head.append(title);
+      box.append(head);
+      if (block.text) {
+        const body = document.createElement('p');
+        body.setAttribute('class', 'ds-rich-callout-body');
+        block.text.split('\n').forEach((line, idx) => {
+          if (idx > 0) body.append(document.createElement('br'));
+          appendInlineMarkdown(body, line);
+        });
+        box.append(body);
+      }
+      root.append(box);
+    } else if (block.type === 'hr') {
+      const hr = document.createElement('hr');
+      hr.setAttribute('class', 'ds-rich-hr');
+      root.append(hr);
+    }
+  }
+
   return root;
+}
+
+/** Safe subset Markdown renderer delegating to renderRichText. Never parses HTML. */
+export function renderSurfaceMarkdown(text) {
+  return renderRichText(text, {
+    compact: true,
+    allowDiff: true,
+    structuredKv: true,
+    className: 'ds-surface-markdown',
+  });
 }
 
 const SURFACE_KIND_LABELS = Object.freeze({

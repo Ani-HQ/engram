@@ -231,6 +231,25 @@ final class GatewayClient {
         guard try JSONDecoder().decode(Delivery.self, from: data).sent else { throw GatewayError.invalidResponse }
     }
 
+    /// Optional AI-assisted message layout classification (Typesafe Jev when enabled for the org).
+    /// Returns nil when signed out, offline, or the gateway cannot respond.
+    func structureMessage(text: String, runtime: String? = nil) async -> MessagePresentation? {
+        guard let session else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 120, trimmed.count <= 8192 else { return nil }
+        struct ResponsePayload: Decodable {
+            let ok: Bool
+            let presentation: MessagePresentation
+        }
+        var payload: [String: String] = ["text": trimmed]
+        if let runtime, !runtime.isEmpty { payload["runtime"] = String(runtime.prefix(64)) }
+        guard let (data, _) = try? await send("/api/remote/structure-message", method: "POST", body: payload, cookie: session.token),
+              let decoded = try? JSONDecoder().decode(ResponsePayload.self, from: data),
+              decoded.ok
+        else { return nil }
+        return decoded.presentation
+    }
+
     func signIn(email: String, code: String) async throws {
         let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cleanEmail.isEmpty, cleanEmail.contains("@"),

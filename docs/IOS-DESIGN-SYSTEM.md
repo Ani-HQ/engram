@@ -320,3 +320,10 @@ SpawnSessionForm(catalog: catalog, catalogTimedOut: false, allowed: true, canTyp
 - **`SteerBar.swift`:** Fix send and dictating mic foregrounds from `Theme.surface` to `Theme.accentInk`, use `.continuous` `DS.rBar` with `.cardElevation(.floating)`, color `voice.errorMessage` with `Theme.danger`, add `tactilePress` feedback on mic.
 - **`SignInView.swift` / `PairDeviceView.swift` / `QRScannerView.swift`:** Remove `.accentColor(.clear)` (keep `.tint(.clear)`), style `FourDigitCodeField` with `Theme.codeDisplay.monospacedDigit()`, keep horizontal inset on `Notice` inside `Form`, unify pairing confirmation states with `SurfaceCard` / `InlineLoader`, add darkened `Theme.overlayScrim` viewfinder cutout in `QRScannerView`.
 - **`SettingsView.swift`:** Use `StatusPill` for active Mac / revoked devices / notification permission status, color errors with `Theme.danger`, replace `Glyph`+SF Symbol mix cleanly, tint active check `Glyph` with `Theme.accent`.
+
+## Rich Chat Markdown (`RichMarkdownView`, `MarkdownBlockParser`)
+
+Shared block-level Markdown renderer in `apps/edith-ios/Sources/Views/RichMarkdownView.swift`, wired into `TranscriptView.swift` (`UserTranscriptCard`, `AssistantTranscriptCard`, `ThinkingTranscriptCard`) and `SurfaceView.swift` (`.markdown`):
+
+- **Supported blocks:** Headings (`#`–`####`), paragraphs, nested bullet lists, ordered lists with tabular digits, task checklists (`- [x]` / `- [ ]`), auto-detected key-value summary cards (`GroupedListCard` with semantic status dots for explicit leading `passed`/`failed`/`pending` tokens), copyable fenced code blocks (`CodeBlock`), unified diff blocks (`DiffView`), horizontally scrollable bordered tables with column alignments, blockquotes, GitHub-style callouts (`Notice`), horizontal dividers, and optional Jev `MessagePresentation` header bars.
+- **Inline rules:** Styled inline code / commit SHA highlights, safe `http:`/`https:` links only (other schemes stripped), bold, strikethrough, and Rule #5 compliance (no italics — emphasis renders as `.weight(.medium)`).

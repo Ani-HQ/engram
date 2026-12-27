@@ -740,3 +740,11 @@ Repurposed from `beautifului.dev` (MIT license) into Edith's native vanilla-JS/C
 
 ### 28 Primitives (`/design-system#ui-primitives-live`, `/design-system#ui-primitives-data`)
 `glideMenu` (+ `attachGlideHighlight`), `pixelLoader`, `thinkingTrace`, `streamingAnswer`, `approvalCard` (+ `rollingDigits`), `approvalLapsedCard`, `agentAskStack`, `toolChipRun`, `taskRows`, `taskPlanCard`, `chatPanel`, `promptBar`, `recommendationCard`, `contextCards`, `diffTable`, `recordsTable`, `filterTable`, `sidebarNav`, `searchList`, `workflowFlowchart`, `insightCards` (pure SVG, zero chart dependencies), `codeBlock`, `fineTuneCard`, `selectionActions`, `agentScreenCard`, `agentMarbleAvatar` (deterministic SVG), `credentialSetupCard`, `automationSentence`.
+
+## Rich Agent Chat & Markdown Renderer (`renderRichText`, `parseRichBlocks`, `.ds-rich*`)
+
+Shared pure-DOM block markdown renderer used by Live Remote Control transcripts (`web/remote-control-view.js`) and `renderSurfaceMarkdown()` inside ephemeral visual surfaces, showcased at `/design-system#rich-chat`:
+
+- **Block permutations:** Headings (`#`–`####`), paragraphs, unordered & nested bullet lists, ordered lists with tabular numerals, task checklists (`- [x]` / `- [ ]`), auto-detected structured key-value summary cards (`.ds-rich-kv` with truthful leading status dots for explicit `passed`/`failed`/`pending` tokens), fenced code blocks with language header and copy feedback, unified diffs (delegated to `diffView()`), horizontally scrollable bordered tables with column alignment (`data-align`), blockquotes, GitHub-style callout alerts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), horizontal rules, and optional Jev presentation header bar (`Status report`, `Decision needed`, `Needs action`).
+- **Inline permutations:** **Bold**, emphasis without italics (`.ds-rich-emph` at weight `500`, honoring Rule #5), strikethrough, inline code chips (with `data-kind="sha"` and `data-kind="path"` styling), safe `http:`/`https:` links, and bare URL auto-links.
+- **Safety & CSP:** Zero `innerHTML`, zero inline `style` attributes, unsafe URL schemes stripped to plain text, local vendored Lucide icons only, `forced-colors` borders, reduced-motion transitions disabled, and `44px` mobile copy button target at `<= 600px`.

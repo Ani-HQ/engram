@@ -2716,12 +2716,9 @@ mod hub_mux {
                 "error" | "failed" => SessionStatus::Error,
                 _ => SessionStatus::Running,
             };
-            let output = info
-                .last_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&info.last_event);
-            let mut text = redact_secrets(output);
+            let mut text = sanitize_observed_summary(info.last_summary.as_deref())
+                .map(|s| redact_secrets(&s))
+                .unwrap_or_default();
             if text.starts_with('\u{1e}') {
                 text.insert(0, '\u{1e}');
             }
@@ -5268,6 +5265,38 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> LiveResult<()> {
     Ok(())
 }
 
+/// Internal lifecycle / hook event names that must never be displayed as
+/// user-facing session activity summaries.
+pub(crate) fn is_internal_hook_event_name(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "liveprocess"
+            | "preinvocation"
+            | "posttooluse"
+            | "posttoolusefailure"
+            | "pretooluse"
+            | "sessionstart"
+            | "sessionend"
+            | "idebridge"
+            | "stop"
+            | "userpromptsubmit"
+            | "notification"
+            | "subagentstop"
+    )
+}
+
+fn sanitize_observed_summary(summary: Option<&str>) -> Option<String> {
+    let raw = summary?.trim();
+    if raw.is_empty() || is_internal_hook_event_name(raw) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7326,5 +7355,33 @@ mod adapter_tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sanitize_observed_summary_filters_internal_hook_event_names() {
+        for tag in [
+            "LiveProcess",
+            "liveprocess",
+            "PreInvocation",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PreToolUse",
+            "SessionStart",
+            "SessionEnd",
+            "IdeBridge",
+            "Stop",
+            "UserPromptSubmit",
+            "Notification",
+            "SubagentStop",
+            "   ",
+            "",
+        ] {
+            assert_eq!(sanitize_observed_summary(Some(tag)), None, "should filter {tag:?}");
+        }
+        assert_eq!(sanitize_observed_summary(None), None);
+        assert_eq!(
+            sanitize_observed_summary(Some("Factory OS Vision")),
+            Some("Factory OS Vision".into())
+        );
     }
 }

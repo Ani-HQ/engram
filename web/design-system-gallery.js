@@ -1,7 +1,7 @@
 import {
   resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard,
   uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill, busyButtonContent,
-  glideMenu, pixelLoader, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence,
+  glideMenu, pixelLoader, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence, renderRichText,
 } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
@@ -1196,5 +1196,88 @@ if (buiDataGrid) {
       suggestions: [{ label: 'matching acquisitions', kind: 'filter' }, { label: 'unless approved-summary', kind: 'allow' }],
       enabled: false,
     })),
+  );
+}
+
+const richChatGallery = document.getElementById('rich-chat-gallery');
+if (richChatGallery) {
+  richChatGallery.append(
+    panelCard('Verification & deploy status (KV + presentation header)', [
+      renderRichText([
+        '### Verification & Deploy Status',
+        '- **Tests:** passed (`cargo test --workspace`, 45/45 web & IDE bridge, 129/129 iOS simulator).',
+        '- **Local Mac:** ok on `cd10ab0` (`crates/engramd/src/transcript_watch.rs`).',
+        '- **Physical iPhone:** installed (`databaseSequenceNumber: 24392`). Screen auto-locked before launch.',
+        '- **Cloud Run:** pending `gcloud auth login` to activate the new revision.',
+      ].join('\n'), {
+        presentation: {
+          source: 'jev',
+          layout: 'status_report',
+          label: 'Status report',
+          tone: 'success',
+          needsUserAction: true,
+        },
+      }),
+    ]),
+    panelCard('Typography, inline chips & safe links', [
+      renderRichText([
+        '# Heading level 1',
+        '## Heading level 2',
+        '### Heading level 3',
+        '#### Heading level 4',
+        'Plain text with **bold emphasis**, *non-italic emphasis*, ~~removed text~~, `inline_code()`, SHA `cd10ab0`, path `web/design-system.js:200`, and [Edith docs](https://engram.ani.computer) plus bare https://typesafe.ai.',
+        '---',
+        '> Multi-line blockquote explaining why we avoid italics and raw HTML inside transcripts.',
+      ].join('\n')),
+    ]),
+    panelCard('Lists, nesting, ordered steps & checklists', [
+      renderRichText([
+        '- Top-level finding',
+        '  - Nested root cause detail',
+        '    - Deep trace reference',
+        '',
+        '1. Stop emitting `LiveProcess` as output text',
+        '2. Discover `antigravity-cli` transcript paths',
+        '3. Render every markdown block cleanly',
+        '',
+        '- [x] Filter Claude background spare workers',
+        '- [x] Add `#rich-chat` design-system gallery',
+        '- [ ] Pair desktop browser for live web steering',
+      ].join('\n')),
+    ]),
+    panelCard('Code block, unified diff & table', [
+      renderRichText([
+        '```rust',
+        'const VARIANTS: &[&str] = &["antigravity", "antigravity-cli"];',
+        'discover_antigravity_transcript(&home, sid)',
+        '```',
+        '',
+        '```diff',
+        'diff --git a/crates/engramd/src/live_control.rs b/crates/engramd/src/live_control.rs',
+        '@@ -2702,3 +2702,3 @@',
+        '- let output = info.last_summary.as_deref().unwrap_or(&info.last_event);',
+        '+ let text = sanitize_observed_summary(info.last_summary.as_deref()).unwrap_or_default();',
+        '```',
+        '',
+        '| Surface | Status | Checks |',
+        '| --- | :---: | ---: |',
+        '| Web | Passed | 45 |',
+        '| iOS Simulator | Passed | 129 |',
+        '| Cloud Run | Pending | 0 |',
+      ].join('\n')),
+    ]),
+    panelCard('GitHub-style callout alerts', [
+      renderRichText([
+        '> [!NOTE] Deterministic parsing runs locally in 0ms before any optional Jev request.',
+        '',
+        '> [!TIP] Use `structuredKv: true` to promote consecutive `**Key:** Value` bullets into a summary card.',
+        '',
+        '> [!IMPORTANT] Only `http:` and `https:` links are allowed; unsafe schemes render as plain text.',
+        '',
+        '> [!WARNING] Cloud Run revision activation waits for `gcloud auth login` on `ani@vibetm.ai`.',
+        '',
+        '> [!CAUTION] Never emit raw HTML or internal hook event names into user transcripts.',
+      ].join('\n'), { compact: true }),
+    ]),
   );
 }
