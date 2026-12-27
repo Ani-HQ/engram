@@ -2433,6 +2433,7 @@ impl LiveSessionEngine {
 }
 
 pub(crate) use hub_mux::HubMux;
+pub(crate) use hub_mux::launch_remote_holder;
 
 mod hub_mux {
     use super::*;
@@ -2509,6 +2510,7 @@ mod hub_mux {
         sent_surfaces: HashMap<(String, String), u64>,
         ide_transcript_cursors: HashMap<String, u64>,
         emitted_steer_failures: HashSet<String>,
+        emitted_handoff_notices: HashSet<String>,
     }
 
     // Status has no display fields. A record separator distinguishes this
@@ -3194,6 +3196,7 @@ mod hub_mux {
                 sent_surfaces: HashMap::new(),
                 ide_transcript_cursors: HashMap::new(),
                 emitted_steer_failures: HashSet::new(),
+                emitted_handoff_notices: HashSet::new(),
             }
         }
 
@@ -3537,6 +3540,69 @@ mod hub_mux {
             }
         }
 
+        /// Emit handoff status notices ONLY to `RichMobile` peers with `DeviceCaps::VIEW`.
+        /// Never emitted to `Epaper296x128`.
+        fn emit_handoff_notices(&mut self, output: &mut Output<'_>) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
+                return;
+            }
+            let mut active_keys: HashSet<String> = HashSet::new();
+            for (wire_id, session) in &self.sessions {
+                active_keys.insert(wire_id.clone());
+                if let Source::Mac { key, sid, .. } = &session.view.source {
+                    if let Some(k) = key {
+                        active_keys.insert(k.clone());
+                    }
+                    if let Some(s) = sid {
+                        active_keys.insert(s.clone());
+                    }
+                }
+            }
+            for notice in remote_control::peek_handoff_notices_matching(&active_keys) {
+                let dedup_key = format!("{}::{}", notice.session_id, notice.notice_id);
+                if self.emitted_handoff_notices.contains(&dedup_key) {
+                    continue;
+                }
+                let target = self.sessions.iter().find(|(wire_id, session)| {
+                    match &session.view.source {
+                        Source::Mac { key, sid, .. } => {
+                            sid.as_deref() == Some(notice.session_id.as_str())
+                                || key.as_deref() == Some(notice.session_id.as_str())
+                                || wire_id.as_str() == notice.session_id.as_str()
+                        }
+                        _ => wire_id.as_str() == notice.session_id.as_str(),
+                    }
+                });
+                if let Some((_wire_id, session)) = target {
+                    let batch = proto::TranscriptBatch {
+                        cursor: 0,
+                        entries: vec![proto::TranscriptEntry {
+                            id: format!("handoff-{}", notice.notice_id),
+                            role: proto::TranscriptRole::System,
+                            title: None,
+                            body: notice.message,
+                            is_error: notice.is_error,
+                            timestamp_ms: now_ms(),
+                        }],
+                    };
+                    if output
+                        .body(
+                            &session.engine,
+                            MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                        )
+                        .is_ok()
+                    {
+                        if self.emitted_handoff_notices.len() >= 256 {
+                            self.emitted_handoff_notices.clear();
+                        }
+                        self.emitted_handoff_notices.insert(dedup_key);
+                    }
+                }
+            }
+        }
+
         fn emit_transcripts(
             &mut self,
             output: &mut Output<'_>,
@@ -3874,6 +3940,7 @@ mod hub_mux {
             }
             self.emit_transcripts(output, fresh, &new_ids);
             self.emit_steer_failures(output);
+            self.emit_handoff_notices(output);
             self.emit_surfaces(output, fresh);
             self.emit_catalog(output, &snapshot.cwds, fresh || caps_changed)?;
             self.last_scan = Some(Instant::now());
@@ -4416,6 +4483,75 @@ mod hub_mux {
                 {
                     // Excess resizes are dropped; clients debounce >= 250 ms.
                     return Err("resize rate limited".into());
+                }
+                ControlCmd::Handoff { command_id, target } => {
+                    let target_host_id = crate::session_handoff::validate_target_host_id(&target)
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                    store.data.record_receipt((device.device_id, command_id));
+                    store.data.save(&store.dir)?;
+                    drop(lock);
+
+                    let cmd_hex = hex::encode(command_id);
+                    let (harness, source_session_id, repo_dir) = match &session.view.source {
+                        Source::Mac { key, runtime, sid, .. } => {
+                            let cwd = key.as_ref().and_then(|k| {
+                                self.hub
+                                    .active_sessions
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(k).map(|s| PathBuf::from(&s.cwd)))
+                            });
+                            (runtime.clone(), sid.clone(), cwd)
+                        }
+                        _ => ("claude-code".to_string(), Some(env.session_id.clone()), None),
+                    };
+                    let hub_bg = Arc::clone(&self.hub);
+                    let notice_sid = source_session_id
+                        .clone()
+                        .unwrap_or_else(|| env.session_id.clone());
+                    let target_bg = target_host_id.clone();
+                    let cmd_bg = cmd_hex.clone();
+                    std::thread::spawn(move || {
+                        let req = crate::session_handoff::HandoffDispatchRequest {
+                            target_host_id: target_bg.clone(),
+                            source_session_id,
+                            harness,
+                            repo_dir,
+                            repo_name: None,
+                            context_summary: None,
+                            resume_prompt: None,
+                        };
+                        match crate::session_handoff::dispatch_handoff(&hub_bg, req) {
+                            Ok(_) => remote_control::push_handoff_status_notice(
+                                &notice_sid,
+                                &format!("{cmd_bg}-done"),
+                                &format!("Handoff queued for {target_bg}"),
+                                false,
+                            ),
+                            Err(err) => remote_control::push_handoff_status_notice(
+                                &notice_sid,
+                                &format!("{cmd_bg}-err"),
+                                &format!("Handoff failed: {err}"),
+                                true,
+                            ),
+                        }
+                    });
+                    if profile == DisplayProfile::RichMobile
+                        && device.caps.contains(DeviceCaps::VIEW)
+                    {
+                        extra_transcript = Some(proto::TranscriptBatch {
+                            cursor: 0,
+                            entries: vec![proto::TranscriptEntry {
+                                id: format!("handoff-init-{cmd_hex}"),
+                                role: proto::TranscriptRole::System,
+                                title: None,
+                                body: format!("Dispatching handoff to {target_host_id}…"),
+                                is_error: false,
+                                timestamp_ms: now_ms(),
+                            }],
+                        });
+                    }
+                    ack
                 }
                 ControlCmd::PtyInput { .. }
                 | ControlCmd::Resize { .. }

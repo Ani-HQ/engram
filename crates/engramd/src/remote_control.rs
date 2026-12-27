@@ -137,6 +137,64 @@ pub(crate) fn push_steer_failure_for_test(
     push_steer_failure(session_id, None, command_id_hex, message);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffStatusNotice {
+    pub session_id: String,
+    pub notice_id: String,
+    pub message: String,
+    pub is_error: bool,
+}
+
+struct PendingHandoffNotice {
+    notice: HandoffStatusNotice,
+    created_at_ms: i64,
+}
+
+static HANDOFF_NOTICES: LazyLock<Mutex<VecDeque<PendingHandoffNotice>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+pub(crate) fn push_handoff_status_notice(
+    session_id: &str,
+    notice_id: &str,
+    message: &str,
+    is_error: bool,
+) {
+    if let Ok(mut g) = HANDOFF_NOTICES.lock() {
+        let now = now_ms();
+        g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+        while g.len() >= MAX_STEER_FAILURES {
+            g.pop_front();
+        }
+        g.push_back(PendingHandoffNotice {
+            notice: HandoffStatusNotice {
+                session_id: session_id.to_string(),
+                notice_id: notice_id.to_string(),
+                message: redact_secrets(message),
+                is_error,
+            },
+            created_at_ms: now,
+        });
+    }
+}
+
+/// Non-destructive TTL-filtered snapshot delivered ONLY to `RichMobile` viewers.
+pub(crate) fn peek_handoff_notices_matching(
+    session_ids: &HashSet<String>,
+) -> Vec<HandoffStatusNotice> {
+    let Ok(mut g) = HANDOFF_NOTICES.lock() else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    g.retain(|item| now.saturating_sub(item.created_at_ms) <= STEER_FAILURE_TTL_MS);
+    if session_ids.is_empty() {
+        return Vec::new();
+    }
+    g.iter()
+        .filter(|item| session_ids.contains(&item.notice.session_id))
+        .map(|item| item.notice.clone())
+        .collect()
+}
+
 fn push_failed_claude_steer(entry: QueuedSteer) {
     if let Ok(mut g) = FAILED_CLAUDE_STEERS.lock() {
         let now = now_ms();
