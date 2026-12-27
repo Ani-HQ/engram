@@ -3369,7 +3369,123 @@ fn lookup_antigravity_sessions_in_db(db_path: &Path, now_ms: i64) -> Vec<Antigra
     out
 }
 
-fn sync_live_os_sessions_if_due(state: &HubState) {
+fn extract_claude_sid_from_args(args: &str) -> Option<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let parse_candidate = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim_matches(|c| c == '"' || c == '\'');
+        let stem = if trimmed.ends_with(".jsonl") {
+            if trimmed.contains("..") {
+                return None;
+            }
+            Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())?
+                .strip_suffix(".jsonl")?
+        } else {
+            trimmed
+        };
+        crate::transcript_watch::validate_session_id(stem).then(|| stem.to_string())
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--session-id" {
+            if let Some(next) = tokens.get(i + 1) {
+                if let Some(sid) = parse_candidate(next) {
+                    return Some(sid);
+                }
+            }
+        } else if let Some(val) = tok.strip_prefix("--session-id=") {
+            if let Some(sid) = parse_candidate(val) {
+                return Some(sid);
+            }
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < tokens.len() {
+        let tok = tokens[j];
+        if tok == "--resume" {
+            if let Some(next) = tokens.get(j + 1) {
+                if let Some(sid) = parse_candidate(next) {
+                    return Some(sid);
+                }
+            }
+        } else if let Some(val) = tok.strip_prefix("--resume=") {
+            if let Some(sid) = parse_candidate(val) {
+                return Some(sid);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn lookup_recent_claude_sid_for_cwd(home: &Path, cwd: &str, now: i64) -> Option<String> {
+    if cwd.trim().is_empty() {
+        return None;
+    }
+    let projects_root = home.join(".claude").join("projects");
+    let canonical_root = fs::canonicalize(&projects_root).ok()?;
+    let encoded_slash = cwd.replace('/', "-");
+    let encoded_strict: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let max_age_ms: i64 = 2 * 60 * 60 * 1000;
+    let mut best: Option<(i64, String)> = None;
+    for dir_name in [encoded_slash.as_str(), encoded_strict.as_str()] {
+        if dir_name.is_empty() || dir_name.contains("..") || dir_name.contains('/') {
+            continue;
+        }
+        let dir_path = canonical_root.join(dir_name);
+        let Ok(meta) = dir_path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            let Some(stem) = name_str.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !crate::transcript_watch::validate_session_id(stem) {
+                continue;
+            }
+            let Ok(fmeta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            let Ok(modified) = fmeta.modified() else {
+                continue;
+            };
+            let m_ms = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if now.saturating_sub(m_ms) > max_age_ms {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(t, _)| m_ms > *t) {
+                best = Some((m_ms, stem.to_string()));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(_, sid)| sid)
+}
+
+pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
     // Keep isolated unit tests (`http_port: None`) strictly hermetic.
     if state.http_port.is_none() || !cfg!(target_os = "macos") {
         return;
@@ -3397,6 +3513,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
     let cursor_ide_running = is_cursor_ide_running(&ps_text);
     let windsurf_ide_running = is_windsurf_ide_running(&ps_text);
     let mut pid_to_rt: HashMap<String, &'static str> = HashMap::new();
+    let mut pid_to_args: HashMap<String, String> = HashMap::new();
     for line in ps_text.lines() {
         let trimmed = line.trim_start();
         let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
@@ -3412,6 +3529,7 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
             .unwrap_or((rest_trimmed, rest_trimmed));
         if let Some(rt) = classify_os_agent_process(comm, args) {
             pid_to_rt.insert(pid_str.to_string(), rt);
+            pid_to_args.insert(pid_str.to_string(), args.to_string());
         }
     }
     if pid_to_rt.is_empty()
@@ -3479,6 +3597,11 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                             codex_threads.get(&repo_key).map(|(tid, _)| tid.clone()),
                             git.as_ref().and_then(|g| g.head_sha.clone()),
                         )
+                    } else if rt == "claude-code" {
+                        let from_args = pid_to_args
+                            .get(pid)
+                            .and_then(|a| extract_claude_sid_from_args(a));
+                        (from_args, git.as_ref().and_then(|g| g.head_sha.clone()))
                     } else {
                         (None, git.as_ref().and_then(|g| g.head_sha.clone()))
                     };
@@ -3499,6 +3622,22 @@ fn sync_live_os_sessions_if_due(state: &HubState) {
                         status_badge: None,
                         os_pid: pid.parse::<u32>().ok(),
                     });
+                }
+            }
+            // Fall back to the most recent active JSONL for a unique unwrapped
+            // Claude Code process in a repo when `ps` args lacked `--session-id`/`--resume`.
+            let mut claude_counts: HashMap<String, usize> = HashMap::new();
+            for item in &discovered {
+                if item.rt == "claude-code" {
+                    *claude_counts.entry(item.repo_key.clone()).or_insert(0) += 1;
+                }
+            }
+            for item in &mut discovered {
+                if item.rt == "claude-code"
+                    && item.sid.is_none()
+                    && claude_counts.get(&item.repo_key).copied().unwrap_or(0) == 1
+                {
+                    item.sid = lookup_recent_claude_sid_for_cwd(&home, &item.ws_root, now);
                 }
             }
         }
@@ -6259,5 +6398,27 @@ mod tests {
         }), None);
         assert!(cat.harnesses.iter().any(|h| h.harness == "muse-code"));
         let _ = fs::remove_file(std::env::temp_dir().join(format!("engram-muse-cat-{}.sqlite", std::process::id())));
+    }
+
+    #[test]
+    fn resolves_claude_sid_from_args_and_recent_jsonl() {
+        assert_eq!(
+            extract_claude_sid_from_args("claude --session-id c1f09c1a-6d0f-4298-95b2-fc7d39e7f2e0 --model opus").as_deref(),
+            Some("c1f09c1a-6d0f-4298-95b2-fc7d39e7f2e0")
+        );
+        assert_eq!(
+            extract_claude_sid_from_args("claude --resume /Users/dev/.claude/projects/-repo/df8a34ea-6a2c-4e5c-bf5e-e5e9596d6105.jsonl").as_deref(),
+            Some("df8a34ea-6a2c-4e5c-bf5e-e5e9596d6105")
+        );
+        assert_eq!(extract_claude_sid_from_args("claude --session-id ../escape"), None);
+
+        let tmp = std::env::temp_dir().join(format!("engram-cc-sid-{}-{}", std::process::id(), rand::random::<u64>()));
+        let proj = tmp.join(".claude/projects/-Users-dev-myapp");
+        fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("aabbccdd-1122-3344-5566-77889900aabb.jsonl");
+        fs::write(&file, "{}\n").unwrap();
+        let found = lookup_recent_claude_sid_for_cwd(&tmp, "/Users/dev/myapp", now_ms());
+        assert_eq!(found.as_deref(), Some("aabbccdd-1122-3344-5566-77889900aabb"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

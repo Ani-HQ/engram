@@ -11,6 +11,7 @@ struct FleetView: View {
     @State private var spawning = false
     @State private var selectedID: String?
     @State private var confirmingApproval = false
+    @State private var showBackgroundBots = false
 
     private var steerable: [LiveSession] {
         relay.sessions.filter { relay.permits(.steer(""), in: $0) }
@@ -506,19 +507,104 @@ struct FleetView: View {
 
     // MARK: - Sessions
 
-    private var sortedSessions: [LiveSession] {
-        relay.sessions.enumerated().sorted { lhs, rhs in
+    static func isBackgroundBot(_ session: LiveSession) -> Bool {
+        session.tier == "ObservedHook"
+            && session.gates.isEmpty
+            && session.displayTitle.localizedCaseInsensitiveContains("grok")
+    }
+
+    static func sortSessions(_ sessions: [LiveSession]) -> [LiveSession] {
+        sessions.enumerated().sorted { lhs, rhs in
             func rank(_ session: LiveSession) -> Int {
-                switch session.statusTone {
-                case .warning: 0
-                case .danger: 1
-                case .accent: 2
-                default: 3
+                if !session.gates.isEmpty || session.statusTone == .warning || session.statusTone == .danger {
+                    return 0
                 }
+                if session.tier == "LivePty" { return 1 }
+                if session.tier == "NativeRpc" { return 2 }
+                if isBackgroundBot(session) { return 4 }
+                return 3
             }
             let lr = rank(lhs.element), rr = rank(rhs.element)
             return lr != rr ? lr < rr : lhs.offset < rhs.offset
         }.map(\.element)
+    }
+
+    private var sortedSessions: [LiveSession] {
+        Self.sortSessions(relay.sessions)
+    }
+
+    private var primarySessions: [LiveSession] {
+        sortedSessions.filter { !Self.isBackgroundBot($0) }
+    }
+
+    private var backgroundBotSessions: [LiveSession] {
+        sortedSessions.filter { Self.isBackgroundBot($0) }
+    }
+
+    private func sessionRowSubtitle(_ session: LiveSession) -> String {
+        if let repo = session.repo?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+            return "\(repo) · \(session.tierName)"
+        }
+        return session.tierName
+    }
+
+    @ViewBuilder
+    private func sessionListRow(_ session: LiveSession) -> some View {
+        let tone = session.statusTone
+        let isObserved = session.tier == "ObservedHook"
+        NavigationLink(value: Destination.session(session.id, session.epoch)) {
+            HStack(spacing: DS.s3) {
+                BrandMark(
+                    name: session.displayTitle,
+                    size: DS.markLG,
+                    fallbackGlyph: isObserved ? "eye" : "terminal"
+                )
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    Text(session.displayTitle)
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                    HStack(spacing: DS.s1) {
+                        Glyph(isObserved ? "eye" : "terminal", size: 11)
+                            .foregroundStyle(Theme.muted)
+                        Text(sessionRowSubtitle(session))
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        StatusPill(
+                            label: session.statusText,
+                            tone: tone,
+                            pulsing: tone == .accent,
+                            compact: true
+                        )
+                    }
+                }
+                Spacer(minLength: DS.s1)
+                HStack(spacing: DS.s2) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        StatusPill(
+                            label: session.statusText,
+                            tone: tone,
+                            pulsing: tone == .accent,
+                            compact: true
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Glyph("chevron-right", size: DS.iconSM)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            .padding(.horizontal, DS.s4)
+            .padding(.vertical, DS.s3)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePressStyle(cornerRadius: 0))
     }
 
     @ViewBuilder
@@ -580,69 +666,52 @@ struct FleetView: View {
             if relay.sessions.isEmpty {
                 emptySessionsCard(host)
             } else {
-                GroupedListCard(
-                    background: Theme.surface,
-                    borderColor: Theme.line,
-                    cornerRadius: DS.rPanel
-                ) {
-                    ForEach(Array(sortedSessions.enumerated()), id: \.element.id) { index, session in
-                        let tone = session.statusTone
-                        let isObserved = session.tier == "ObservedHook"
-                        if index > 0 {
-                            InsetDivider(inset: DS.s4 + DS.markLG + DS.s3)
+                if !primarySessions.isEmpty {
+                    GroupedListCard(
+                        background: Theme.surface,
+                        borderColor: Theme.line,
+                        cornerRadius: DS.rPanel
+                    ) {
+                        ForEach(Array(primarySessions.enumerated()), id: \.element.id) { index, session in
+                            if index > 0 {
+                                InsetDivider(inset: DS.s4 + DS.markLG + DS.s3)
+                            }
+                            sessionListRow(session)
                         }
-                        NavigationLink(value: Destination.session(session.id, session.epoch)) {
+                    }
+                }
+
+                if !backgroundBotSessions.isEmpty {
+                    GroupedListCard(
+                        background: Theme.surface,
+                        borderColor: Theme.line,
+                        cornerRadius: DS.rPanel
+                    ) {
+                        Button {
+                            withAnimation(DS.springContent) { showBackgroundBots.toggle() }
+                        } label: {
                             HStack(spacing: DS.s3) {
-                                BrandMark(
-                                    name: session.displayTitle,
-                                    size: DS.markLG,
-                                    fallbackGlyph: isObserved ? "eye" : "terminal"
-                                )
-                                VStack(alignment: .leading, spacing: DS.s1) {
-                                    Text(session.displayTitle)
-                                        .font(Theme.rowTitle)
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .layoutPriority(1)
-                                    HStack(spacing: DS.s1) {
-                                        Glyph(isObserved ? "eye" : "terminal", size: 11)
-                                            .foregroundStyle(Theme.muted)
-                                        Text(session.tierName)
-                                            .font(Theme.meta)
-                                            .foregroundStyle(Theme.muted)
-                                            .lineLimit(1)
-                                    }
-                                    if dynamicTypeSize.isAccessibilitySize {
-                                        StatusPill(
-                                            label: session.statusText,
-                                            tone: tone,
-                                            pulsing: tone == .accent,
-                                            compact: true
-                                        )
-                                    }
-                                }
-                                Spacer(minLength: DS.s1)
-                                HStack(spacing: DS.s2) {
-                                    if !dynamicTypeSize.isAccessibilitySize {
-                                        StatusPill(
-                                            label: session.statusText,
-                                            tone: tone,
-                                            pulsing: tone == .accent,
-                                            compact: true
-                                        )
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    Glyph("chevron-right", size: DS.iconSM)
-                                        .foregroundStyle(Theme.muted)
-                                }
+                                IconTile("cpu", size: 32, tone: .neutral, iconSize: DS.iconSM)
+                                Text("Background bots (\(backgroundBotSessions.count))")
+                                    .font(Theme.rowTitle)
+                                    .foregroundStyle(Theme.muted)
+                                Spacer(minLength: DS.s2)
+                                Glyph(showBackgroundBots ? "chevron-down" : "chevron-right", size: DS.iconSM)
+                                    .foregroundStyle(Theme.muted)
                             }
                             .padding(.horizontal, DS.s4)
                             .padding(.vertical, DS.s3)
-                            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressStyle(cornerRadius: 0))
+
+                        if showBackgroundBots {
+                            ForEach(Array(backgroundBotSessions.enumerated()), id: \.element.id) { _, session in
+                                InsetDivider(inset: DS.s4 + DS.markLG + DS.s3)
+                                sessionListRow(session)
+                            }
+                        }
                     }
                 }
             }

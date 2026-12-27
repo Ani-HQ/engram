@@ -2384,4 +2384,21 @@ describe('Cloud Host metadata in HostCatalog', () => {
     view.dispose();
     client.dispose();
   });
+
+  test('orders interactive sessions (pending gates, LivePty, NativeRpc) ahead of ObservedHook', () => {
+    const strip = renderSessionStrip(
+      [
+        { id: 'obs-1', label: 'Grok Bot', agent: 'other', repo: 'bots', tier: 'ObservedHook', status: 'Running', gates: [] },
+        { id: 'rpc-1', label: 'Claude Code', agent: 'claude-code', repo: 'commerce', tier: 'NativeRpc', status: 'Running', gates: [] },
+        { id: 'pty-1', label: 'Codex', agent: 'codex', repo: 'engram', tier: 'LivePty', status: 'Running', gates: [] },
+        { id: 'gate-1', label: 'Claude Code', agent: 'claude-code', repo: 'infra', tier: 'NativeRpc', status: 'WaitingPermission', gates: [{ gate_id: 'g1', state: 'pending' }] },
+      ],
+      'pty-1',
+      null,
+    ) as unknown as MockElement;
+    const ids = walk(strip)
+      .map(n => n.getAttribute('data-session-id'))
+      .filter(Boolean);
+    expect(ids).toEqual(['gate-1', 'pty-1', 'rpc-1', 'obs-1']);
+  });
 });

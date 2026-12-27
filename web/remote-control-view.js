@@ -123,11 +123,22 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
   const strip = h('section', { class: 'ds-rc-strip', 'aria-label': 'Connected agent sessions' });
   const list = h('div', { class: 'ds-rc-sessions', role: 'group', 'aria-label': 'Select session' });
 
+  const sessionRank = s => {
+    if ((s.gates || []).some(g => g.state === 'pending')) return 0;
+    if (s.tier === 'LivePty') return 1;
+    if (s.tier === 'NativeRpc') return 2;
+    return 3;
+  };
+  const ordered = [...sessions]
+    .map((s, idx) => ({ s, idx }))
+    .sort((a, b) => (sessionRank(a.s) - sessionRank(b.s)) || (a.idx - b.idx))
+    .map(item => item.s);
+
   const counts = new Map();
   const titleFor = s => s.repo ? (s.label + ' · ' + s.repo) : s.label;
-  for (const s of sessions) counts.set(titleFor(s), (counts.get(titleFor(s)) || 0) + 1);
+  for (const s of ordered) counts.set(titleFor(s), (counts.get(titleFor(s)) || 0) + 1);
 
-  for (const session of sessions) {
+  for (const session of ordered) {
     const title = titleFor(session);
     const identify = counts.get(title) > 1;
     const tier = tierMeta(session.tier);

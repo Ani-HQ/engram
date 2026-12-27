@@ -2614,6 +2614,7 @@ mod hub_mux {
         device: &DeviceEnrollment,
         ids: &mut WireIds,
     ) -> LiveResult<Snapshot> {
+        crate::handoff::sync_live_os_sessions_if_due(hub);
         let now = now_ms();
         let mut views = HashMap::new();
         let mut active_sessions: Vec<_> = hub

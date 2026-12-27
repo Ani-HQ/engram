@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 /// Max bytes read from EOF on initial attach or per incremental poll.
 const MAX_TAIL_BYTES: u64 = 256 * 1024;
+/// Upper bound when expanding backward on initial attach to recover real turns
+/// in metadata-heavy JSONL logs (e.g. long Claude Code sessions with attachments).
+const MAX_INITIAL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 /// Max entries returned on initial attach (most recent N in chronological order).
 const INITIAL_MAX_ENTRIES: usize = 24;
 /// Max directory recursion depth when searching `~/.codex/sessions`.
@@ -301,6 +304,24 @@ fn codex_filename_matches_sid(name: &str, sid: &str) -> bool {
     false
 }
 
+/// Locate an Antigravity JSONL transcript under `$HOME/.gemini/antigravity/brain/<sid>/`.
+pub fn discover_antigravity_transcript(home: &Path, sid: &str) -> Option<PathBuf> {
+    if !validate_session_id(sid) {
+        return None;
+    }
+    let root = home.join(".gemini").join("antigravity").join("brain");
+    let canonical_root = fs::canonicalize(&root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let candidate = canonical_root
+        .join(sid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    verify_contained_regular_file(&canonical_root, &candidate)
+}
+
 pub fn discover_transcript(
     home: &Path,
     runtime: &str,
@@ -310,7 +331,136 @@ pub fn discover_transcript(
     match runtime {
         "claude-code" => discover_claude_transcript(home, repo_or_cwd, sid),
         "codex" => discover_codex_transcript(home, sid),
+        "antigravity" => discover_antigravity_transcript(home, sid),
         _ => None,
+    }
+}
+
+fn strip_xml_envelope(text: &str, open: &str, close: &str) -> Option<String> {
+    let start = text.find(open)?;
+    let after = &text[start + open.len()..];
+    let end = after.find(close)?;
+    Some(after[..end].trim().to_string())
+}
+
+fn strip_antigravity_metadata_lines(text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Created At:")
+            || trimmed.starts_with("Completed At:")
+            || trimmed.is_empty()
+        {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Parse a single Antigravity `transcript.jsonl` record into zero or one sanitized entry.
+pub fn parse_antigravity_line(
+    line: &[u8],
+    generation: u64,
+    line_offset: u64,
+) -> Vec<TranscriptEntry> {
+    let Ok(record) = serde_json::from_slice::<Value>(line) else {
+        return Vec::new();
+    };
+    let source = record.get("source").and_then(Value::as_str).unwrap_or("");
+    let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+    if source == "SYSTEM_SDK" || kind == "SYSTEM_MESSAGE" {
+        return Vec::new();
+    }
+    let content = match record.get("content").and_then(Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => return Vec::new(),
+    };
+    let ts = record
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_ms)
+        .unwrap_or_else(now_ms);
+    let id = make_entry_id("ag", generation, line_offset, 0);
+
+    match kind {
+        "USER_INPUT" => {
+            let extracted = strip_xml_envelope(content, "<USER_REQUEST>", "</USER_REQUEST>")
+                .unwrap_or_else(|| {
+                    if let Some(idx) = content.find("<ADDITIONAL_METADATA>") {
+                        content[..idx].trim().to_string()
+                    } else {
+                        content.trim().to_string()
+                    }
+                });
+            if extracted.is_empty() {
+                return Vec::new();
+            }
+            vec![TranscriptEntry {
+                id,
+                role: TranscriptRole::User,
+                title: None,
+                body: sanitize_body(&extracted),
+                is_error: false,
+                timestamp_ms: ts,
+            }]
+        }
+        "PLANNER_RESPONSE" => vec![TranscriptEntry {
+            id,
+            role: TranscriptRole::Assistant,
+            title: None,
+            body: sanitize_body(content.trim()),
+            is_error: false,
+            timestamp_ms: ts,
+        }],
+        "GENERIC" => {
+            let cleaned = strip_antigravity_metadata_lines(content);
+            if cleaned.trim().is_empty() {
+                return Vec::new();
+            }
+            let body = sanitize_body(&cleaned);
+            if let Some(exit_code) = record.get("exit_code").and_then(Value::as_i64) {
+                let is_error = exit_code != 0;
+                let raw_title = if is_error {
+                    format!("Command (exit {exit_code})")
+                } else {
+                    "Command".to_string()
+                };
+                vec![TranscriptEntry {
+                    id,
+                    role: TranscriptRole::ToolResult,
+                    title: sanitize_title(&raw_title),
+                    body,
+                    is_error,
+                    timestamp_ms: ts,
+                }]
+            } else if is_unified_diff(&body) {
+                vec![TranscriptEntry {
+                    id,
+                    role: TranscriptRole::Diff,
+                    title: sanitize_title("Diff"),
+                    body,
+                    is_error: false,
+                    timestamp_ms: ts,
+                }]
+            } else {
+                let label = if cleaned.trim_start().starts_with("Showing lines") {
+                    "Read file"
+                } else {
+                    "Tool output"
+                };
+                vec![TranscriptEntry {
+                    id,
+                    role: TranscriptRole::ToolResult,
+                    title: sanitize_title(label),
+                    body,
+                    is_error: false,
+                    timestamp_ms: ts,
+                }]
+            }
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1212,7 +1362,7 @@ impl TranscriptWatcher {
         sid: &str,
         initial: bool,
     ) -> Vec<TranscriptBatch> {
-        if !matches!(runtime, "claude-code" | "codex") || !validate_session_id(sid) {
+        if !matches!(runtime, "claude-code" | "codex" | "antigravity") || !validate_session_id(sid) {
             return Vec::new();
         }
         let state = self
@@ -1354,11 +1504,91 @@ impl TranscriptWatcher {
                     }
                     parse_codex_line(line, state.generation, line_offset, &mut state.tool_names)
                 }
+                "antigravity" => parse_antigravity_line(line, state.generation, line_offset),
                 _ => Vec::new(),
             };
             for entry in entries {
                 parsed.push((line_end, entry));
             }
+        }
+        // Adaptive backward expansion on initial attach: if a large JSONL has
+        // heavy non-display metadata (e.g. Claude attachments/api-request rows)
+        // in the final 256 KiB, walk further back up to 2 MiB to fill ~24 turns.
+        if is_initial_read
+            && parsed.len() < INITIAL_MAX_ENTRIES
+            && file_len > MAX_TAIL_BYTES
+        {
+            let final_offset = state.offset;
+            for window in [512 * 1024u64, 1024 * 1024u64, MAX_INITIAL_SCAN_BYTES] {
+                let start = file_len.saturating_sub(window);
+                let mut scan_offset = start;
+                let mut skipping = offset_starts_mid_line(&mut file, scan_offset);
+                if file.seek(SeekFrom::Start(scan_offset)).is_err() {
+                    break;
+                }
+                let to_read = final_offset.saturating_sub(scan_offset);
+                if to_read == 0 {
+                    break;
+                }
+                let mut wider_buf = Vec::new();
+                if (&mut file).take(to_read).read_to_end(&mut wider_buf).is_err() {
+                    break;
+                }
+                let mut wider_parsed: Vec<(u64, TranscriptEntry)> = Vec::new();
+                let mut tmp_tools: HashMap<String, String> = HashMap::new();
+                let mut saw_resp_msg = false;
+                for line in wider_buf.split_inclusive(|b| *b == b'\n') {
+                    let complete = line.ends_with(b"\n");
+                    let lo = scan_offset;
+                    scan_offset = scan_offset.saturating_add(line.len() as u64);
+                    let le = scan_offset;
+                    if skipping || !complete {
+                        skipping = !complete;
+                        continue;
+                    }
+                    let entries = match runtime {
+                        "claude-code" => {
+                            parse_claude_line(line, state.generation, lo, &mut tmp_tools)
+                        }
+                        "codex" => {
+                            if let Ok(rec) = serde_json::from_slice::<Value>(line) {
+                                let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
+                                if rtype == "response_item"
+                                    && matches!(
+                                        rec.get("payload").and_then(|p| p.get("type")).and_then(Value::as_str),
+                                        Some("message") | Some("") | None
+                                    )
+                                {
+                                    saw_resp_msg = true;
+                                } else if rtype == "event_msg"
+                                    && saw_resp_msg
+                                    && matches!(
+                                        rec.get("payload").and_then(|p| p.get("type")).and_then(Value::as_str),
+                                        Some("agent_message") | Some("user_message")
+                                    )
+                                {
+                                    continue;
+                                }
+                            }
+                            parse_codex_line(line, state.generation, lo, &mut tmp_tools)
+                        }
+                        "antigravity" => parse_antigravity_line(line, state.generation, lo),
+                        _ => Vec::new(),
+                    };
+                    for entry in entries {
+                        wider_parsed.push((le, entry));
+                    }
+                }
+                if wider_parsed.len() >= parsed.len() {
+                    parsed = wider_parsed;
+                    state.tool_names = tmp_tools;
+                    state.saw_response_item_msg = saw_resp_msg;
+                }
+                if parsed.len() >= INITIAL_MAX_ENTRIES || start == 0 {
+                    break;
+                }
+            }
+            state.offset = final_offset;
         }
         state.checkpoint = read_checkpoint(&mut file, state.offset);
 
@@ -1713,5 +1943,62 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].entries.len(), 2);
         assert!(second[0].entries[0].id.contains("-g1-"));
+    }
+
+    #[test]
+    fn antigravity_transcript_discovery_parsing_and_adaptive_initial_scan() {
+        let home = TempDir::new("agy");
+        let log_dir = home
+            .0
+            .join(".gemini/antigravity/brain/agy-sess-1/.system_generated/logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let path = log_dir.join("transcript.jsonl");
+        let lines = [
+            r#"{"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"ignore me","created_at":"2026-12-27T04:00:00Z"}"#,
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nFix streaming\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>","created_at":"2026-12-27T04:00:01Z"}"#,
+            r#"{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Checking sk-1234567890abcdefghijklmnop now.","created_at":"2026-12-27T04:00:02Z"}"#,
+            r#"{"source":"MODEL","type":"GENERIC","exit_code":1,"content":"Created At: 2026-12-27\nCompleted At: 2026-12-27\nCommand failed","created_at":"2026-12-27T04:00:03Z"}"#,
+        ];
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut watcher = TranscriptWatcher::new();
+        let batches = watcher.poll(&home.0, "w-agy", "antigravity", "/repo", "agy-sess-1", true);
+        assert_eq!(batches.len(), 1);
+        let entries = &batches[0].entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].role, TranscriptRole::User);
+        assert_eq!(entries[0].body, "Fix streaming");
+        assert_eq!(entries[1].role, TranscriptRole::Assistant);
+        assert!(!entries[1].body.contains("sk-1234567890abcdefghijklmnop"));
+        assert_eq!(entries[2].role, TranscriptRole::ToolResult);
+        assert!(entries[2].is_error);
+        assert_eq!(entries[2].title.as_deref(), Some("Command (exit 1)"));
+
+        // Adaptive backward scan recovers real Claude turns hidden behind >300 KiB of metadata.
+        let cc_dir = home.0.join(".claude/projects/-repo");
+        fs::create_dir_all(&cc_dir).unwrap();
+        let cc_path = cc_dir.join("cc-big-1.jsonl");
+        let mut content = String::new();
+        content.push_str(
+            r#"{"type":"user","timestamp":"2026-12-27T04:00:00Z","message":{"role":"user","content":"Earlier user question"}}"#,
+        );
+        content.push('\n');
+        content.push_str(
+            r#"{"type":"assistant","timestamp":"2026-12-27T04:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Earlier assistant reply"}]}}"#,
+        );
+        content.push('\n');
+        let filler = format!(
+            "{{\"type\":\"attachment\",\"pad\":\"{}\"}}\n",
+            "x".repeat(2000)
+        );
+        for _ in 0..170 {
+            content.push_str(&filler);
+        }
+        fs::write(&cc_path, content).unwrap();
+        let recovered = watcher.poll(&home.0, "w-cc-big", "claude-code", "/repo", "cc-big-1", true);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].entries.len(), 2);
+        assert_eq!(recovered[0].entries[0].body, "Earlier user question");
+        assert_eq!(recovered[0].entries[1].body, "Earlier assistant reply");
     }
 }

@@ -331,4 +331,32 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertEqual(relay.sessions[0].transcriptCursor, 42)
         XCTAssertEqual(relay.sessions[0].transcript.map(\.body), ["Ready."])
     }
+
+    func testFleetViewSortsInteractiveSessionsFirstAndFlagsBackgroundBots() throws {
+        var bot = LiveSession(id: "bot-1", epoch: epoch)
+        bot.label = "Grok Bot"
+        bot.tier = "ObservedHook"
+        bot.status = "Running"
+
+        var obs = LiveSession(id: "obs-1", epoch: epoch)
+        obs.label = "Antigravity"
+        obs.tier = "ObservedHook"
+        obs.status = "Running"
+
+        var rpc = LiveSession(id: "rpc-1", epoch: epoch)
+        rpc.label = "Claude Code"
+        rpc.tier = "NativeRpc"
+        rpc.status = "Running"
+
+        var pty = LiveSession(id: "pty-1", epoch: epoch)
+        pty.label = "Codex"
+        pty.tier = "LivePty"
+        pty.status = "Running"
+
+        let sorted = FleetView.sortSessions([bot, obs, rpc, pty])
+        XCTAssertEqual(sorted.map(\.id), ["pty-1", "rpc-1", "obs-1", "bot-1"])
+        XCTAssertTrue(FleetView.isBackgroundBot(bot))
+        XCTAssertFalse(FleetView.isBackgroundBot(obs))
+        XCTAssertFalse(FleetView.isBackgroundBot(rpc))
+    }
 }
