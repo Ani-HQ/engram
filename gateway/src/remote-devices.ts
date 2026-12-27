@@ -23,6 +23,7 @@ import {
   completeRemoteHandoff,
   createRemoteHandoff,
   failRemoteHandoff,
+  listRemoteHandoffTargets,
   listRemoteHandoffs,
 } from "./remote-handoffs";
 import { authenticateCookie, hasConsoleHeader } from "./web";
@@ -465,20 +466,23 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     const hostId = path.match(/^\/api\/remote\/hosts\/([a-zA-Z0-9_-]{1,128})$/)?.[1];
     const isHostsRoot = path === "/api/remote/hosts";
     const handoffActionMatch = path.match(/^\/api\/remote\/handoffs\/([a-zA-Z0-9_-]{1,128})\/(claim|complete|fail)$/);
+    const isHandoffTargets = path === "/api/remote/handoffs/targets";
     const isHandoffsRoot = path === "/api/remote/handoffs";
     const id = path.match(/^\/api\/remote\/devices\/([^/]+)$/)?.[1];
     const method = approveOfferId ? "POST" : offerId ? "GET" : METHODS.get(path);
     const allowed = isHostsRoot || isHandoffsRoot
       ? ["GET", "POST"]
-      : hostActionMatch || handoffActionMatch
-        ? ["POST"]
-        : hostId
-          ? ["DELETE"]
-          : id
-            ? ["DELETE", "PATCH"]
-            : method
-              ? [method]
-              : [];
+      : isHandoffTargets
+        ? ["GET"]
+        : hostActionMatch || handoffActionMatch
+          ? ["POST"]
+          : hostId
+            ? ["DELETE"]
+            : id
+              ? ["DELETE", "PATCH"]
+              : method
+                ? [method]
+                : [];
     if (!allowed.length) return reply({ error: "not found" }, 404);
     if (!allowed.includes(req.method)) {
       return Response.json({ error: "method not allowed" }, { status: 405, headers: { ...HEADERS, Allow: allowed.join(", ") } });
@@ -490,6 +494,9 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
     if (!org || org.provisioningStatus !== "ready") return reply({ error: "Workspace unavailable" }, 503);
     if (isHostsRoot && req.method === "GET") {
       return await listCloudHosts({ db, actor, orgPolicies: org.policies as unknown as Record<string, unknown>, fetchImpl: deps.fetchImpl });
+    }
+    if (isHandoffTargets && req.method === "GET") {
+      return await listRemoteHandoffTargets({ db, actor });
     }
     if (isHandoffsRoot && req.method === "GET") {
       return await listRemoteHandoffs({ db, actor }, new URL(req.url).searchParams);
@@ -565,6 +572,7 @@ export async function handleRemoteDevicesApi(req: Request, deps: RemoteDependenc
       return await createCloudHost(hostCtx, body);
     }
     if (isHandoffsRoot && req.method === "POST") {
+      if (!isHuman(actor)) return reply({ error: "Human authentication required to create a handoff" }, 403);
       const body = await readBody(req, HANDOFF_MAX_BODY_BYTES);
       return await createRemoteHandoff({ db, actor }, body);
     }

@@ -21,6 +21,7 @@ const SERVICE_NAME = serviceNameForHostId(HOST_ID);
 const PROJECT_ID = "test-proj";
 const REGION = "us-central1";
 const HOST_IMAGE = "gcr.io/test-proj/edith-host:latest";
+const TENANT_SA = `edith-cloud-tenant@${PROJECT_ID}.iam.gserviceaccount.com`;
 const BASE_URL = `https://run.googleapis.com/v2/projects/${PROJECT_ID}/locations/${REGION}/services`;
 
 function makeFetchMock(
@@ -45,12 +46,14 @@ function makeTestHandler(options: {
   runnerToken?: string;
   region?: string;
   allowedRegions?: string[];
+  hostServiceAccount?: string;
   fetchImpl: typeof fetch;
 }) {
   const client = createCloudRunClient({
     projectId: PROJECT_ID,
     hostImage: HOST_IMAGE,
     relayUrl: "wss://relay.example.com/ws",
+    hostServiceAccount: options.hostServiceAccount !== undefined ? options.hostServiceAccount : TENANT_SA,
     fetchImpl: options.fetchImpl,
     getAccessToken: async () => "gcp-access-token",
   });
@@ -98,6 +101,7 @@ describe("cloud-host-runner validators", () => {
       "us-west1",
       "europe-west1",
       "asia-southeast1",
+      "asia-northeast1",
     ]);
     expect(validateRegion("us-central1", defaults)).toBe("us-central1");
     expect(validateRegion(" EUROPE-WEST1 ", defaults)).toBe("europe-west1");
@@ -236,7 +240,7 @@ describe("cloud-host-runner lifecycle", () => {
     expect(await res.json()).toEqual({
       ok: true,
       status: "provisioning",
-      relayHostId: SERVICE_NAME,
+      relayHostId: HOST_ID,
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe("POST");
@@ -249,6 +253,7 @@ describe("cloud-host-runner lifecycle", () => {
       [HOST_ID_LABEL_KEY]: HOST_ID,
       [ORG_ID_LABEL_KEY]: "42",
     });
+    expect(payload.template.serviceAccount).toBe(TENANT_SA);
     expect(payload.template.scaling).toEqual({ minInstanceCount: 1, maxInstanceCount: 1 });
     const container = payload.template.containers[0];
     expect(container.image).toBe(HOST_IMAGE);
@@ -286,8 +291,32 @@ describe("cloud-host-runner lifecycle", () => {
     expect(await res.json()).toEqual({
       ok: true,
       status: "running",
-      relayHostId: SERVICE_NAME,
+      relayHostId: HOST_ID,
     });
+  });
+
+  test("POST /hosts refuses with HTTP 500 when EDITH_HOST_SERVICE_ACCOUNT is unset, empty, or default compute SA", async () => {
+    const { fetchImpl, calls } = makeFetchMock(() => Response.json({ done: true }));
+    for (const sa of ["", "   ", "1234567890-compute@developer.gserviceaccount.com"]) {
+      const handler = makeTestHandler({ runnerToken: TOKEN, hostServiceAccount: sa, fetchImpl });
+      const res = await handler(
+        new Request("http://runner.local/hosts", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            id: HOST_ID,
+            orgId: "1",
+            label: "Bad SA Host",
+            provider: "cloudrun",
+            region: REGION,
+            repoUrl: null,
+            idleTimeoutSec: 600,
+          }),
+        }),
+      );
+      expect(res.status).toBe(500);
+    }
+    expect(calls).toHaveLength(0);
   });
 
   test("POST /hosts rejects invalid host id, disallowed region, and bad repoUrl without calling Cloud Run", async () => {
@@ -334,7 +363,7 @@ describe("cloud-host-runner lifecycle", () => {
     const handler = makeTestHandler({ runnerToken: TOKEN, fetchImpl });
 
     const wakeRes = await handler(
-      new Request(`http://runner.local/hosts/${HOST_ID}/wake`, {
+      new Request(`http://runner.local/hosts/${HOST_ID}/wake?region=${REGION}`, {
         method: "POST",
         headers: authHeaders(),
       }),
@@ -343,7 +372,7 @@ describe("cloud-host-runner lifecycle", () => {
     expect(await wakeRes.json()).toEqual({ ok: true, status: "running" });
 
     const sleepRes = await handler(
-      new Request(`http://runner.local/hosts/${HOST_ID}/sleep`, {
+      new Request(`http://runner.local/hosts/${HOST_ID}/sleep?region=${REGION}`, {
         method: "POST",
         headers: authHeaders(),
       }),
@@ -354,6 +383,52 @@ describe("cloud-host-runner lifecycle", () => {
     expect(calls.map((c) => c.method)).toEqual(["GET", "PATCH", "GET", "PATCH"]);
     expect(calls[1].body).toEqual({ template: { scaling: { minInstanceCount: 1 } } });
     expect(calls[3].body).toEqual({ template: { scaling: { minInstanceCount: 0 } } });
+  });
+
+  test("wake, sleep, and delete require valid allowlisted ?region= and return 400 when missing or invalid", async () => {
+    const { fetchImpl, calls } = makeFetchMock(() => Response.json({ done: true }));
+    const handler = makeTestHandler({ runnerToken: TOKEN, fetchImpl });
+
+    const badRequests = [
+      new Request(`http://runner.local/hosts/${HOST_ID}/wake`, { method: "POST", headers: authHeaders() }),
+      new Request(`http://runner.local/hosts/${HOST_ID}/wake?region=`, { method: "POST", headers: authHeaders() }),
+      new Request(`http://runner.local/hosts/${HOST_ID}/sleep`, { method: "POST", headers: authHeaders() }),
+      new Request(`http://runner.local/hosts/${HOST_ID}/sleep?region=antarctica-south1`, { method: "POST", headers: authHeaders() }),
+      new Request(`http://runner.local/hosts/${HOST_ID}`, { method: "DELETE", headers: authHeaders() }),
+      new Request(`http://runner.local/hosts/${HOST_ID}?region=invalid-region`, { method: "DELETE", headers: authHeaders() }),
+    ];
+
+    for (const req of badRequests) {
+      const res = await handler(req);
+      expect(res.status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("wake, sleep, and delete honor non-default region asia-northeast1", async () => {
+    const tokyoBase = `https://run.googleapis.com/v2/projects/${PROJECT_ID}/locations/asia-northeast1/services`;
+    const { fetchImpl, calls } = makeFetchMock((url, init) => {
+      if (init?.method === "GET" && url === `${tokyoBase}/${SERVICE_NAME}`) {
+        return Response.json({
+          name: `${tokyoBase}/${SERVICE_NAME}`,
+          labels: {
+            [MANAGED_BY_LABEL_KEY]: MANAGED_BY_LABEL_VALUE,
+            [HOST_ID_LABEL_KEY]: HOST_ID,
+          },
+        });
+      }
+      return Response.json({ done: true });
+    });
+    const handler = makeTestHandler({ runnerToken: TOKEN, fetchImpl });
+    const res = await handler(
+      new Request(`http://runner.local/hosts/${HOST_ID}?region=asia-northeast1`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(calls[0].url).toBe(`${tokyoBase}/${SERVICE_NAME}`);
+    expect(calls[1].url).toBe(`${tokyoBase}/${SERVICE_NAME}`);
   });
 
   test("wake, sleep, and delete refuse unmanaged or mismatched services before mutating", async () => {
@@ -373,9 +448,9 @@ describe("cloud-host-runner lifecycle", () => {
       const handler = makeTestHandler({ runnerToken: TOKEN, fetchImpl });
 
       for (const req of [
-        new Request(`http://runner.local/hosts/${HOST_ID}/wake`, { method: "POST", headers: authHeaders() }),
-        new Request(`http://runner.local/hosts/${HOST_ID}/sleep`, { method: "POST", headers: authHeaders() }),
-        new Request(`http://runner.local/hosts/${HOST_ID}`, { method: "DELETE", headers: authHeaders() }),
+        new Request(`http://runner.local/hosts/${HOST_ID}/wake?region=${REGION}`, { method: "POST", headers: authHeaders() }),
+        new Request(`http://runner.local/hosts/${HOST_ID}/sleep?region=${REGION}`, { method: "POST", headers: authHeaders() }),
+        new Request(`http://runner.local/hosts/${HOST_ID}?region=${REGION}`, { method: "DELETE", headers: authHeaders() }),
       ]) {
         const res = await handler(req);
         expect(res.status).toBe(403);
@@ -401,7 +476,7 @@ describe("cloud-host-runner lifecycle", () => {
     });
     const foundHandler = makeTestHandler({ runnerToken: TOKEN, fetchImpl: foundFetch });
     const delRes = await foundHandler(
-      new Request(`http://runner.local/hosts/${HOST_ID}`, {
+      new Request(`http://runner.local/hosts/${HOST_ID}?region=${REGION}`, {
         method: "DELETE",
         headers: authHeaders(),
       }),
@@ -413,7 +488,7 @@ describe("cloud-host-runner lifecycle", () => {
     const { fetchImpl: missingFetch, calls: missingCalls } = makeFetchMock(() => new Response(null, { status: 404 }));
     const missingHandler = makeTestHandler({ runnerToken: TOKEN, fetchImpl: missingFetch });
     const missingRes = await missingHandler(
-      new Request(`http://runner.local/hosts/${HOST_ID}`, {
+      new Request(`http://runner.local/hosts/${HOST_ID}?region=${REGION}`, {
         method: "DELETE",
         headers: authHeaders(),
       }),

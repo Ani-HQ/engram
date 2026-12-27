@@ -14,6 +14,8 @@ export const MAX_CONTEXT_SUMMARY_BYTES = 16384;
 export const MAX_RESUME_PROMPT_BYTES = 8192;
 export const HANDOFF_MAX_BODY_BYTES = 524288;
 export const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
+export const HANDOFF_CLAIM_LEASE_MS = 5 * 60 * 1000;
+export const PAIRED_HOST_ONLINE_WINDOW_MS = 5 * 60 * 1000;
 
 export type HandoffHarness = "claude-code" | "codex" | "gemini-cli";
 export type HandoffStatus = "pending" | "claimed" | "running" | "completed" | "failed" | "expired";
@@ -114,20 +116,26 @@ function validateRepoUrl(value: unknown): string | null {
 }
 
 export function displayHandoff(row: postgres.Row) {
+  const rawStatus = String(row.status) as HandoffStatus;
+  const expiresAtMs = row.expires_at ? new Date(String(row.expires_at)).getTime() : NaN;
+  const status: HandoffStatus =
+    rawStatus === "pending" && Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()
+      ? "expired"
+      : rawStatus;
   return {
     id: String(row.id),
     sourceHostId: String(row.source_host_id),
     targetHostId: String(row.target_host_id),
     sourceSessionId: row.source_session_id == null ? null : String(row.source_session_id),
     harness: String(row.harness) as HandoffHarness,
-    repoName: String(row.repo_name),
+    repoName: row.repo_name == null ? null : String(row.repo_name),
     repoUrl: row.repo_url == null ? null : String(row.repo_url),
     gitBranch: row.git_branch == null ? null : String(row.git_branch),
     gitHeadSha: row.git_head_sha == null ? null : String(row.git_head_sha),
     gitPatch: row.git_patch == null ? "" : String(row.git_patch),
     contextSummary: row.context_summary == null ? "" : String(row.context_summary),
     resumePrompt: row.resume_prompt == null ? "" : String(row.resume_prompt),
-    status: String(row.status) as HandoffStatus,
+    status,
     targetSessionId: row.target_session_id == null ? null : String(row.target_session_id),
     errorMessage: row.error_message == null ? null : String(row.error_message),
     createdAt: row.created_at,
@@ -135,6 +143,72 @@ export function displayHandoff(row: postgres.Row) {
     claimedAt: row.claimed_at ?? null,
     expiresAt: row.expires_at,
   };
+}
+
+export interface HandoffTarget {
+  id: string;
+  label: string;
+  provider: string;
+  status: string;
+  online: boolean;
+}
+
+export async function listRemoteHandoffTargets(
+  ctx: RemoteHandoffContext,
+): Promise<Response> {
+  const { db, actor } = ctx;
+  const email = actorEmail(actor);
+  if (!email) return reply({ error: "forbidden" }, 403);
+
+  const cloudRows = await db`SELECT id, label, provider, status
+    FROM cloud_hosts
+    WHERE org_id = ${actor.orgId}
+      AND owner_email = ${email}
+      AND terminated_at IS NULL
+    ORDER BY created_at DESC, id`;
+
+  const pairedRows = await db`SELECT host_id, max(label) AS label, max(last_seen_at) AS last_seen_at, max(created_at) AS last_paired_at
+    FROM remote_paired_devices
+    WHERE org_id = ${actor.orgId}
+      AND user_email = ${email}
+      AND revoked_at IS NULL
+    GROUP BY host_id
+    ORDER BY last_paired_at DESC, host_id`;
+
+  const nowMs = Date.now();
+  const seen = new Set<string>();
+  const targets: HandoffTarget[] = [];
+
+  for (const row of cloudRows) {
+    const id = String(row.id);
+    const status = String(row.status);
+    seen.add(id);
+    targets.push({
+      id,
+      label: String(row.label),
+      provider: String(row.provider),
+      status,
+      online: status === "running",
+    });
+  }
+
+  for (const row of pairedRows) {
+    const id = String(row.host_id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const lastSeenMs = row.last_seen_at ? new Date(String(row.last_seen_at)).getTime() : NaN;
+    const online = Number.isFinite(lastSeenMs) && lastSeenMs >= nowMs - PAIRED_HOST_ONLINE_WINDOW_MS;
+    const rawLabel = row.label == null ? "" : String(row.label).trim();
+    targets.push({
+      id,
+      label: rawLabel || id,
+      provider: "paired",
+      status: online ? "running" : "offline",
+      online,
+    });
+  }
+
+  return reply({ ok: true, targets });
 }
 
 export async function listRemoteHandoffs(
@@ -171,6 +245,17 @@ export async function listRemoteHandoffs(
           AND expires_at > clock_timestamp()
         ORDER BY created_at ASC, id ASC
         LIMIT 50`;
+  } else if (targetHostId && statusFilter === "expired") {
+    rows = await db`SELECT id, source_host_id, target_host_id, source_session_id, harness, repo_name, repo_url,
+          git_branch, git_head_sha, git_patch, context_summary, resume_prompt, status, target_session_id,
+          error_message, created_at, updated_at, claimed_at, expires_at
+        FROM remote_handoffs
+        WHERE org_id = ${actor.orgId}
+          AND owner_email = ${email}
+          AND target_host_id = ${targetHostId}
+          AND (status = 'expired' OR (status = 'pending' AND expires_at <= clock_timestamp()))
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50`;
   } else if (targetHostId && statusFilter) {
     rows = await db`SELECT id, source_host_id, target_host_id, source_session_id, harness, repo_name, repo_url,
           git_branch, git_head_sha, git_patch, context_summary, resume_prompt, status, target_session_id,
@@ -203,6 +288,16 @@ export async function listRemoteHandoffs(
           AND expires_at > clock_timestamp()
         ORDER BY created_at ASC, id ASC
         LIMIT 50`;
+  } else if (statusFilter === "expired") {
+    rows = await db`SELECT id, source_host_id, target_host_id, source_session_id, harness, repo_name, repo_url,
+          git_branch, git_head_sha, git_patch, context_summary, resume_prompt, status, target_session_id,
+          error_message, created_at, updated_at, claimed_at, expires_at
+        FROM remote_handoffs
+        WHERE org_id = ${actor.orgId}
+          AND owner_email = ${email}
+          AND (status = 'expired' OR (status = 'pending' AND expires_at <= clock_timestamp()))
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50`;
   } else if (statusFilter) {
     rows = await db`SELECT id, source_host_id, target_host_id, source_session_id, harness, repo_name, repo_url,
           git_branch, git_head_sha, git_patch, context_summary, resume_prompt, status, target_session_id,
@@ -232,14 +327,14 @@ export async function createRemoteHandoff(
   body: Record<string, unknown>,
 ): Promise<Response> {
   const { db, actor } = ctx;
-  const email = actorEmail(actor);
-  if (!email) return reply({ error: "forbidden" }, 403);
+  if (!isHuman(actor) || !actor.email) return reply({ error: "forbidden" }, 403);
+  const email = actor.email;
 
   const sourceHostId = validateSingleLine(body.sourceHostId, "sourceHostId", 128);
   const targetHostId = validateSingleLine(body.targetHostId, "targetHostId", 128);
   const sourceSessionId = validateOptionalSingleLine(body.sourceSessionId, "sourceSessionId", 128);
   const harness = validateHandoffHarness(body.harness);
-  const repoName = validateSingleLine(body.repoName, "repoName", 256);
+  const repoName = validateOptionalSingleLine(body.repoName, "repoName", 256);
   const repoUrl = validateRepoUrl(body.repoUrl);
   const gitBranch = validateOptionalSingleLine(body.gitBranch, "gitBranch", 256);
   const gitHeadSha = validateGitHeadSha(body.gitHeadSha);
@@ -285,8 +380,11 @@ export async function claimRemoteHandoff(
       AND org_id = ${actor.orgId}
       AND owner_email = ${email}
       AND target_host_id = ${targetHostId}
-      AND status = 'pending'
       AND expires_at > clock_timestamp()
+      AND (
+        status = 'pending'
+        OR (status = 'claimed' AND claimed_at < clock_timestamp() - interval '5 minutes')
+      )
     RETURNING id, source_host_id, target_host_id, source_session_id, harness, repo_name, repo_url,
       git_branch, git_head_sha, git_patch, context_summary, resume_prompt, status, target_session_id,
       error_message, created_at, updated_at, claimed_at, expires_at`;

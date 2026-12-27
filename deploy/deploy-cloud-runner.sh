@@ -8,12 +8,14 @@ REGION="${REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-edith-cloud-runner}"
 SECRET_NAME="${RUNNER_TOKEN_SECRET_NAME:-engram-cloud-host-runner-token}"
 RUNNER_SA_NAME="${RUNNER_SA_NAME:-edith-cloud-runner}"
+TENANT_SA_NAME="${TENANT_SA_NAME:-edith-cloud-tenant}"
 RUNTIME_SA_EMAIL="${RUNTIME_SA_EMAIL:-engram-runtime@${PROJECT_ID}.iam.gserviceaccount.com}"
 ENGRAMD_RELAY_URL="${ENGRAMD_RELAY_URL:-}"
 SHA="$(git rev-parse --short HEAD)"
 HOST_IMAGE="gcr.io/${PROJECT_ID}/edith-host:latest"
 RUNNER_IMAGE="gcr.io/${PROJECT_ID}/${SERVICE_NAME}:${SHA}"
 RUNNER_SA_EMAIL="${RUNNER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+TENANT_SA_EMAIL="${TENANT_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 
 if [ -z "$PROJECT_ID" ]; then
   echo "Set PROJECT_ID or run 'gcloud config set project <id>'." >&2
@@ -63,13 +65,25 @@ if ! gcloud iam service-accounts describe "$RUNNER_SA_EMAIL" --project "$PROJECT
     --display-name="Edith Cloud Host Runner" >/dev/null
 fi
 
-for role in roles/run.admin roles/iam.serviceAccountUser; do
-  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-    --member="serviceAccount:${RUNNER_SA_EMAIL}" \
-    --role="$role" \
-    --condition=None \
-    --quiet >/dev/null
-done
+echo "== Ensuring zero-role tenant service account ${TENANT_SA_EMAIL}"
+if ! gcloud iam service-accounts describe "$TENANT_SA_EMAIL" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "$TENANT_SA_NAME" \
+    --project "$PROJECT_ID" \
+    --display-name="Edith Cloud Host Tenant (zero-role)" >/dev/null
+fi
+
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${RUNNER_SA_EMAIL}" \
+  --role="roles/run.admin" \
+  --condition=None \
+  --quiet >/dev/null
+
+# Grant serviceAccountUser strictly on the dedicated zero-role tenant SA (never project-wide).
+gcloud iam service-accounts add-iam-policy-binding "$TENANT_SA_EMAIL" \
+  --project "$PROJECT_ID" \
+  --member="serviceAccount:${RUNNER_SA_EMAIL}" \
+  --role="roles/iam.serviceAccountUser" \
+  --quiet >/dev/null
 
 gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
   --project "$PROJECT_ID" \
@@ -84,7 +98,7 @@ gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
   --role="roles/secretmanager.secretAccessor" \
   --quiet >/dev/null
 
-env_vars="GCP_PROJECT_ID=${PROJECT_ID},CLOUD_RUN_REGION=${REGION},EDITH_HOST_IMAGE=${HOST_IMAGE}"
+env_vars="GCP_PROJECT_ID=${PROJECT_ID},CLOUD_RUN_REGION=${REGION},EDITH_HOST_IMAGE=${HOST_IMAGE},EDITH_HOST_SERVICE_ACCOUNT=${TENANT_SA_EMAIL}"
 if [ -n "$ENGRAMD_RELAY_URL" ]; then
   env_vars="${env_vars},ENGRAMD_RELAY_URL=${ENGRAMD_RELAY_URL}"
 fi

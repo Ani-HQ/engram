@@ -18,6 +18,7 @@ export const DEFAULT_ALLOWED_REGIONS = [
   "us-west1",
   "europe-west1",
   "asia-southeast1",
+  "asia-northeast1",
 ] as const;
 export const DEFAULT_REGION = "us-central1";
 export const DEFAULT_IDLE_TIMEOUT_SEC = 1800;
@@ -115,6 +116,23 @@ export function validateRegion(
     throw new CloudRunApiError("Invalid region", 400);
   }
   const normalized = value.trim().toLowerCase();
+  if (!REGION_PATTERN.test(normalized) || !allowedRegions.includes(normalized)) {
+    throw new CloudRunApiError("Region is not in the allowed list", 400);
+  }
+  return normalized;
+}
+
+export function validateRequiredRegion(
+  value: unknown,
+  allowedRegions: readonly string[],
+): string {
+  if (typeof value !== "string" || INVALID_TEXT.test(value)) {
+    throw new CloudRunApiError("Query parameter 'region' is required", 400);
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) {
+    throw new CloudRunApiError("Query parameter 'region' is required", 400);
+  }
   if (!REGION_PATTERN.test(normalized) || !allowedRegions.includes(normalized)) {
     throw new CloudRunApiError("Region is not in the allowed list", 400);
   }
@@ -443,6 +461,15 @@ export function createCloudRunClient(options: CloudRunClientOptions): CloudRunCl
   return {
     async createHost(input: HostCreateInput): Promise<CreateHostResult> {
       assertConfigured();
+      if (
+        !hostServiceAccount ||
+        hostServiceAccount.toLowerCase().endsWith("-compute@developer.gserviceaccount.com")
+      ) {
+        throw new CloudRunApiError(
+          "EDITH_HOST_SERVICE_ACCOUNT must be set to a dedicated zero-role service account",
+          500,
+        );
+      }
       const id = validateHostId(input.id);
       const serviceName = serviceNameForHostId(id);
       const orgId = validateOrgId(input.orgId);
@@ -463,6 +490,7 @@ export function createCloudRunClient(options: CloudRunClientOptions): CloudRunCl
       }
 
       const template: Record<string, unknown> = {
+        serviceAccount: hostServiceAccount,
         scaling: {
           minInstanceCount: 1,
           maxInstanceCount: 1,
@@ -493,9 +521,6 @@ export function createCloudRunClient(options: CloudRunClientOptions): CloudRunCl
           },
         ],
       };
-      if (hostServiceAccount) {
-        template.serviceAccount = hostServiceAccount;
-      }
 
       const payload: Record<string, unknown> = {
         ingress: "INGRESS_TRAFFIC_INTERNAL_ONLY",
@@ -524,7 +549,7 @@ export function createCloudRunClient(options: CloudRunClientOptions): CloudRunCl
       const status: "provisioning" | "running" = data && data.done === true ? "running" : "provisioning";
       return {
         status,
-        relayHostId: serviceName,
+        relayHostId: id,
         serviceName,
       };
     },

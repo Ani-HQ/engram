@@ -229,6 +229,21 @@ describe("release shell scripts", () => {
     expect(out).toContain("engram-darwin-aarch64.tar.gz");
   });
 
+  test("scripts/release-macos-dmg.sh extracts ${VAR:-default} plist version defaults (0.2.2 build 6)", () => {
+    const dryRun = runCmd([
+      "bash",
+      MACOS_SCRIPT_PATH,
+      "--dry-run",
+      "--dmg-url",
+      "https://github.com/Ani-HQ/engram/releases/download/v0.2.2/Edith-macOS-arm64.dmg",
+    ]);
+    expect(dryRun.exitCode).toBe(0);
+    const out = dryRun.stdout.toString();
+    expect(out).toContain("Version:       0.2.2 (6)");
+    expect(out).toContain('EDITH_VERSION="0.2.2" EDITH_BUILD="6"');
+    expect(out).toContain("--version 0.2.2 --build 6");
+  });
+
   test("scripts/release-macos-dmg.sh rejects non-HTTPS --dmg-url", () => {
     const res = runCmd([
       "bash",

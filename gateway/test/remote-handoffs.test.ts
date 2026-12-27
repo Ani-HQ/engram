@@ -33,6 +33,15 @@ const owner = normalizeToken({
   canWrite: true,
   canDelete: true,
 });
+const aliceHumanBearer = normalizeToken({
+  name: "Alice CLI Human",
+  orgId: 7,
+  kind: "token",
+  email: "alice@example.test",
+  role: "member",
+  canWrite: true,
+  canDelete: true,
+});
 const aliceDaemon = normalizeToken({
   name: "Alice MacBook",
   orgId: 7,
@@ -110,6 +119,40 @@ function createFixture() {
     CREATE TABLE orgs (id PRIMARY KEY, brain_db, data_db, home_dir, created_at DEFAULT CURRENT_TIMESTAMP);
     INSERT INTO orgs (id, brain_db, data_db, home_dir) VALUES (7, 'brain_org_7', 'brain_org_7', 'org-7');
     INSERT INTO orgs (id, brain_db, data_db, home_dir) VALUES (8, 'brain_org_8', 'brain_org_8', 'org-8');
+    CREATE TABLE cloud_hosts (
+      id PRIMARY KEY,
+      org_id,
+      owner_email,
+      label,
+      provider,
+      region,
+      status,
+      relay_host_id,
+      repo_url,
+      idle_timeout_sec,
+      last_active_at,
+      created_at DEFAULT CURRENT_TIMESTAMP,
+      updated_at DEFAULT CURRENT_TIMESTAMP,
+      terminated_at
+    );
+    CREATE TABLE remote_paired_devices (
+      id PRIMARY KEY,
+      org_id,
+      user_email,
+      label,
+      kind,
+      display_profile,
+      sig_alg,
+      verify_key_hex,
+      x25519_pub_hex,
+      host_id,
+      caps_mask,
+      routing_id_hash,
+      host_bound_email,
+      created_at DEFAULT CURRENT_TIMESTAMP,
+      revoked_at,
+      last_seen_at
+    );
     CREATE TABLE remote_handoffs (
       id PRIMARY KEY,
       org_id,
@@ -136,10 +179,14 @@ function createFixture() {
   `);
 
   const nowIso = () => new Date().toISOString();
+  const fiveMinAgoIso = () => new Date(Date.now() - 5 * 60 * 1000).toISOString();
   const query = (strings: TemplateStringsArray, ...values: (string | number | null)[]) => {
     const raw = strings.join("?");
     const now = nowIso();
+    const fiveMinAgo = fiveMinAgoIso();
     const stmt = raw
+      .replaceAll("clock_timestamp() - interval '5 minutes'", `'${fiveMinAgo}'`)
+      .replaceAll("now() - interval '5 minutes'", `'${fiveMinAgo}'`)
       .replaceAll("clock_timestamp()", `'${now}'`)
       .replaceAll("now()", `'${now}'`);
     return db.query(stmt).all(...values);
@@ -265,10 +312,34 @@ describe("remote handoffs API", () => {
       ).status,
     ).toBe(403);
 
+    // Ordinary agent/MCP write token cannot POST /api/remote/handoffs -> 403
+    expect(
+      (
+        await send(
+          makeRequest("/api/remote/handoffs", "POST", VALID_CREATE_BODY, { Authorization: "Bearer eng_daemon" }),
+          aliceDaemon,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Human bearer token IS allowed to POST /api/remote/handoffs -> 201
+    expect(
+      (
+        await send(
+          makeRequest("/api/remote/handoffs", "POST", VALID_CREATE_BODY, { Authorization: "Bearer eng_human" }),
+          aliceHumanBearer,
+        )
+      ).status,
+    ).toBe(201);
+
     // Wrong HTTP method -> 405
     const wrongMethod = await send(makeRequest("/api/remote/handoffs", "DELETE"), alice);
     expect(wrongMethod.status).toBe(405);
     expect(wrongMethod.headers.get("Allow")).toBe("GET, POST");
+
+    const wrongTargetsMethod = await send(makeRequest("/api/remote/handoffs/targets", "POST", {}), alice);
+    expect(wrongTargetsMethod.status).toBe(405);
+    expect(wrongTargetsMethod.headers.get("Allow")).toBe("GET");
 
     const wrongActionMethod = await send(makeRequest("/api/remote/handoffs/ho_abc/claim", "GET"), alice);
     expect(wrongActionMethod.status).toBe(405);
@@ -352,9 +423,8 @@ describe("remote handoffs API", () => {
           contextSummary: `Used token ${fakeGh}`,
           resumePrompt: `Rotate Bearer eyJhbGciOiJSUzI1NiJ9.abcdefghijklmno`,
         },
-        { Authorization: "Bearer eng_daemon_token" },
       ),
-      aliceDaemon,
+      alice,
     );
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as { ok: boolean; handoff: Record<string, any> };
@@ -379,12 +449,18 @@ describe("remote handoffs API", () => {
   test("supports full lifecycle: create, list, atomic claim conflict, complete, fail, scoping, and expiry", async () => {
     const { db, send } = createFixture();
 
-    // Create via daemon bearer token
-    const createRes = await send(
+    // Create via human cookie session (agent bearer tokens are rejected with 403)
+    const agentCreate = await send(
       makeRequest("/api/remote/handoffs", "POST", VALID_CREATE_BODY, {
         Authorization: "Bearer eng_daemon",
       }),
       aliceDaemon,
+    );
+    expect(agentCreate.status).toBe(403);
+
+    const createRes = await send(
+      makeRequest("/api/remote/handoffs", "POST", VALID_CREATE_BODY),
+      alice,
     );
     expect(createRes.status).toBe(201);
     const { handoff } = (await createRes.json()) as { handoff: Record<string, any> };
@@ -438,7 +514,7 @@ describe("remote handoffs API", () => {
     expect(claimed.handoff.status).toBe("claimed");
     expect(claimed.handoff.claimedAt).toBeTruthy();
 
-    // Second claim conflicts with 409
+    // Second active claim conflicts with 409
     const claim2 = await send(
       makeRequest(`/api/remote/handoffs/${handoff.id}/claim`, "POST", {
         targetHostId: "ch_cloudbox1",
@@ -446,6 +522,20 @@ describe("remote handoffs API", () => {
       aliceDaemon,
     );
     expect(claim2.status).toBe(409);
+
+    // Stale claim (>5 minutes old) can be atomically reclaimed
+    const staleClaimedAt = new Date(Date.now() - 6 * 60 * 1000).toISOString();
+    db.query("UPDATE remote_handoffs SET claimed_at = ? WHERE id = ?").run(staleClaimedAt, handoff.id);
+    const reclaimRes = await send(
+      makeRequest(`/api/remote/handoffs/${handoff.id}/claim`, "POST", {
+        targetHostId: "ch_cloudbox1",
+      }, { Authorization: "Bearer eng_daemon" }),
+      aliceDaemon,
+    );
+    expect(reclaimRes.status).toBe(200);
+    const reclaimed = (await reclaimRes.json()) as { handoff: Record<string, any> };
+    expect(reclaimed.handoff.status).toBe("claimed");
+    expect(new Date(reclaimed.handoff.claimedAt).getTime()).toBeGreaterThan(new Date(staleClaimedAt).getTime());
 
     // Complete sets status = running and targetSessionId
     const completeRes = await send(
@@ -483,5 +573,189 @@ describe("remote handoffs API", () => {
       alice,
     );
     expect(claimExpired.status).toBe(409);
+
+    // Derived status on read returns "expired" when pending row is past expires_at
+    const allAfterExpiry = await (await send(makeRequest("/api/remote/handoffs"), alice)).json() as {
+      handoffs: Array<Record<string, any>>;
+    };
+    const expiredRow = allAfterExpiry.handoffs.find(h => h.id === expiredId);
+    expect(expiredRow?.status).toBe("expired");
+
+    const expiredFilter = await (
+      await send(makeRequest("/api/remote/handoffs?status=expired"), alice)
+    ).json() as { handoffs: Array<Record<string, any>> };
+    expect(expiredFilter.handoffs.map(h => h.id)).toEqual([expiredId]);
+    expect(expiredFilter.handoffs[0].status).toBe("expired");
+  });
+
+  test("GET /api/remote/handoffs/targets returns unified cloud and paired hosts for human cookie and org bearer", async () => {
+    const { db, send } = createFixture();
+    const recentIso = new Date(Date.now() - 60_000).toISOString();
+    const oldIso = new Date(Date.now() - 10 * 60_000).toISOString();
+
+    db.exec(`
+      INSERT INTO cloud_hosts (id, org_id, owner_email, label, provider, region, status, idle_timeout_sec)
+      VALUES
+        ('ch_running000000000000001', 7, 'alice@example.test', 'Alice Cloud Run', 'cloudrun', 'us-central1', 'running', 1800),
+        ('ch_sleep00000000000000002', 7, 'alice@example.test', 'Alice Sleeping', 'cloudrun', 'europe-west1', 'sleeping', 1800),
+        ('ch_bob0000000000000000003', 7, 'bob@example.test', 'Bob Cloud', 'cloudrun', 'us-central1', 'running', 1800);
+      INSERT INTO cloud_hosts (id, org_id, owner_email, label, provider, region, status, idle_timeout_sec, terminated_at)
+      VALUES
+        ('ch_dead0000000000000000004', 7, 'alice@example.test', 'Terminated', 'cloudrun', 'us-central1', 'stopped', 1800, '${recentIso}');
+      INSERT INTO remote_paired_devices (id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask, last_seen_at)
+      VALUES
+        ('dev1', 7, 'alice@example.test', 'MacBook Pro', 'desktop', 'RichMobile', 'Ed25519', '${"aa".repeat(32)}', '${"bb".repeat(32)}', 'host-mac-live', 7, '${recentIso}'),
+        ('dev2', 7, 'alice@example.test', 'Phone', 'phone', 'RichMobile', 'Ed25519', '${"cc".repeat(32)}', '${"dd".repeat(32)}', 'host-mac-live', 7, '${oldIso}'),
+        ('dev3', 7, 'alice@example.test', 'Old Linux', 'desktop', 'RichMobile', 'Ed25519', '${"ee".repeat(32)}', '${"ff".repeat(32)}', 'host-linux-off', 7, '${oldIso}'),
+        ('dev4', 7, 'bob@example.test', 'Bob Mac', 'desktop', 'RichMobile', 'Ed25519', '${"11".repeat(32)}', '${"22".repeat(32)}', 'host-bob-mac', 7, '${recentIso}');
+    `);
+
+    // Human cookie sees Alice's active cloud + paired hosts only.
+    const humanRes = await send(makeRequest("/api/remote/handoffs/targets"), alice);
+    expect(humanRes.status).toBe(200);
+    const humanBody = (await humanRes.json()) as { ok: boolean; targets: Array<Record<string, any>> };
+    expect(humanBody.ok).toBe(true);
+    expect(humanBody.targets).toHaveLength(4);
+    expect(humanBody.targets).toEqual(
+      expect.arrayContaining([
+        { id: "ch_running000000000000001", label: "Alice Cloud Run", provider: "cloudrun", status: "running", online: true },
+        { id: "ch_sleep00000000000000002", label: "Alice Sleeping", provider: "cloudrun", status: "sleeping", online: false },
+        expect.objectContaining({ id: "host-mac-live", provider: "paired", status: "running", online: true }),
+        expect.objectContaining({ id: "host-linux-off", provider: "paired", status: "offline", online: false }),
+      ]),
+    );
+
+    // Non-OAuth org bearer token gets the exact same scoped target list.
+    const bearerRes = await send(
+      makeRequest("/api/remote/handoffs/targets", "GET", undefined, { Authorization: "Bearer eng_daemon" }),
+      aliceDaemon,
+    );
+    expect(bearerRes.status).toBe(200);
+    expect(await bearerRes.json()).toEqual(humanBody);
+
+    // OAuth token is rejected with 403.
+    expect((await send(makeRequest("/api/remote/handoffs/targets"), oauthActor)).status).toBe(403);
+  });
+
+  test("contract test: Web, iOS, and Mac payloads flow through create -> targets -> poll -> claim -> complete", async () => {
+    const { db, send } = createFixture();
+    const recentIso = new Date(Date.now() - 30_000).toISOString();
+    const canonicalCloudId = "ch_0123456789abcdef01234567";
+    db.exec(`
+      INSERT INTO cloud_hosts (id, org_id, owner_email, label, provider, region, status, relay_host_id, idle_timeout_sec)
+      VALUES ('${canonicalCloudId}', 7, 'alice@example.test', 'Cloud Runner Box', 'cloudrun', 'us-central1', 'running', '${canonicalCloudId}', 1800);
+      INSERT INTO remote_paired_devices (id, org_id, user_email, label, kind, display_profile, sig_alg, verify_key_hex, x25519_pub_hex, host_id, caps_mask, last_seen_at)
+      VALUES ('mac_dev', 7, 'alice@example.test', 'Alice MacBook', 'desktop', 'RichMobile', 'Ed25519', '${"aa".repeat(32)}', '${"bb".repeat(32)}', 'alice-mac-host', 7, '${recentIso}');
+    `);
+
+    const targetsBody = (await (
+      await send(
+        makeRequest("/api/remote/handoffs/targets", "GET", undefined, { Authorization: "Bearer eng_daemon" }),
+        aliceDaemon,
+      )
+    ).json()) as { ok: boolean; targets: Array<{ id: string; online: boolean; provider: string; status: string }> };
+    expect(targetsBody.targets.find(t => t.id === canonicalCloudId)).toMatchObject({
+      provider: "cloudrun",
+      status: "running",
+      online: true,
+    });
+    expect(targetsBody.targets.find(t => t.id === "alice-mac-host")).toMatchObject({
+      provider: "paired",
+      status: "running",
+      online: true,
+    });
+
+    const cases = [
+      {
+        name: "Web (omitted repoName, metadata-only)",
+        actor: alice,
+        headers: {},
+        payload: {
+          sourceHostId: "alice-mac-host",
+          targetHostId: canonicalCloudId,
+          sourceSessionId: "web_sess_1",
+          harness: "claude-code",
+          contextSummary: "Hand off from web",
+        },
+        expectedRepoName: null,
+        expectedSourceSessionId: "web_sess_1",
+      },
+      {
+        name: "iOS (empty repoName, canonical harness)",
+        actor: alice,
+        headers: {},
+        payload: {
+          sourceHostId: "alice-mac-host",
+          targetHostId: canonicalCloudId,
+          sourceSessionId: "ios_sess_2",
+          harness: "gemini-cli",
+          repoName: "",
+          contextSummary: "Hand off from iOS",
+        },
+        expectedRepoName: null,
+        expectedSourceSessionId: "ios_sess_2",
+      },
+      {
+        name: "Mac (human bearer, null sourceSessionId, optional repoName)",
+        actor: aliceHumanBearer,
+        headers: { Authorization: "Bearer eng_human" },
+        payload: {
+          sourceHostId: "alice-mac-host",
+          targetHostId: canonicalCloudId,
+          sourceSessionId: null,
+          harness: "codex",
+          repoName: "Ani-HQ/engram",
+          gitHeadSha: VALID_SHA,
+          gitPatch: "diff --git a/README.md b/README.md\n+update\n",
+          resumePrompt: "Finish PR review",
+        },
+        expectedRepoName: "Ani-HQ/engram",
+        expectedSourceSessionId: null,
+      },
+    ];
+
+    for (const c of cases) {
+      const createRes = await send(makeRequest("/api/remote/handoffs", "POST", c.payload, c.headers), c.actor);
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { handoff: Record<string, any> };
+      expect(created.handoff.repoName).toBe(c.expectedRepoName);
+      expect(created.handoff.sourceSessionId).toBe(c.expectedSourceSessionId);
+      expect(created.handoff.status).toBe("pending");
+
+      // Target daemon polls pending queue
+      const pollRes = await send(
+        makeRequest(`/api/remote/handoffs?targetHostId=${canonicalCloudId}&status=pending`, "GET", undefined, {
+          Authorization: "Bearer eng_daemon",
+        }),
+        aliceDaemon,
+      );
+      expect(pollRes.status).toBe(200);
+      const polled = (await pollRes.json()) as { handoffs: Array<Record<string, any>> };
+      expect(polled.handoffs.some(h => h.id === created.handoff.id)).toBe(true);
+
+      // Target daemon claims and completes
+      const claimRes = await send(
+        makeRequest(`/api/remote/handoffs/${created.handoff.id}/claim`, "POST", { targetHostId: canonicalCloudId }, {
+          Authorization: "Bearer eng_daemon",
+        }),
+        aliceDaemon,
+      );
+      expect(claimRes.status).toBe(200);
+      expect(((await claimRes.json()) as { handoff: { status: string } }).handoff.status).toBe("claimed");
+
+      const completeRes = await send(
+        makeRequest(
+          `/api/remote/handoffs/${created.handoff.id}/complete`,
+          "POST",
+          { targetSessionId: `pty_${created.handoff.id}` },
+          { Authorization: "Bearer eng_daemon" },
+        ),
+        aliceDaemon,
+      );
+      expect(completeRes.status).toBe(200);
+      const completed = (await completeRes.json()) as { handoff: { status: string; targetSessionId: string } };
+      expect(completed.handoff.status).toBe("running");
+      expect(completed.handoff.targetSessionId).toBe(`pty_${created.handoff.id}`);
+    }
   });
 });
