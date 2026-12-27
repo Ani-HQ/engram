@@ -13,7 +13,7 @@ export async function ensureRemoteHandoffsSchema(db: postgres.Sql): Promise<void
     target_host_id text NOT NULL CHECK (octet_length(target_host_id) BETWEEN 1 AND 128),
     source_session_id text,
     harness text NOT NULL CHECK (harness IN ('claude-code', 'codex', 'gemini-cli')),
-    repo_name text NOT NULL CHECK (octet_length(repo_name) BETWEEN 1 AND 256),
+    repo_name text CHECK (repo_name IS NULL OR octet_length(repo_name) BETWEEN 1 AND 256),
     repo_url text,
     git_branch text,
     git_head_sha text,
