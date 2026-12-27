@@ -728,6 +728,8 @@ Declarative agent visual surfaces (`MessageBody::Surface`, outer tag 10) render 
 
 Repurposed from `beautifului.dev` (MIT license) into Edith's native vanilla-JS/CSS system with zero external runtime dependencies, zero CDN assets, zero inline HTML `style=` attributes, and Edith's emerald/mint Light & Dark palettes.
 
+> **Standing default rule:** Across **Web (`web/`)**, **iOS mobile (`apps/edith-ios/`)**, and **macOS Menu Bar (`apps/engram-menubar/`)**, take components **exact as-is** from `https://www.beautifului.dev/` (layout, proportions, spacing, radii, shadows, states, and motion) and **only update the colors to match Edith's semantic palette**.
+
 ### Foundation Upgrades (`web/design-system.css`, `web/theme.js`)
 - **Layered neutral surfaces & 3-step ink ramp:** `--ds-surface-inset`, `--ds-surface-field`, `--ds-surface-hover-2`, `--ds-ink-3`, `--ds-line-soft`, `--ds-accent-tint`, `--ds-success-tint`, `--ds-warning-tint`, `--ds-danger-tint`.
 - **Layered shadow stack (Light & Dark):** `--ds-shadow-hairline`, `--ds-shadow-btn`, `--ds-shadow-card-elevated`, `--ds-shadow-raised`, `--ds-shadow-overlay`, `--ds-shadow-inset-field` (using subtle light hairline rings dissolving into dark depth in dark mode).

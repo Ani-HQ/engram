@@ -4520,8 +4520,9 @@ button.ds-flow-node { cursor: pointer; }
   margin: 0;
   display: grid;
   border-radius: var(--ds-radius-card);
-  border: 1px solid var(--ds-line-soft);
+  border: 0;
   background: var(--ds-surface-inset);
+  box-shadow: var(--ds-shadow-hairline);
   overflow: hidden;
 }
 .ds-rich-kv-row {
@@ -4563,8 +4564,9 @@ button.ds-flow-node { cursor: pointer; }
 .ds-rich-kv-val { min-width: 0; }
 .ds-rich-codeblock {
   border-radius: var(--ds-radius-card);
-  border: 1px solid var(--ds-line);
-  background: var(--ds-surface-inset);
+  border: 0;
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card-elevated);
   overflow: hidden;
   min-width: 0;
 }
@@ -4623,9 +4625,10 @@ button.ds-flow-node { cursor: pointer; }
 .ds-rich-table-wrap {
   max-width: 100%;
   overflow-x: auto;
-  border: 1px solid var(--ds-line);
+  border: 0;
   border-radius: var(--ds-radius-card);
   background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card-elevated);
 }
 .ds-rich-table-wrap:focus-visible {
   outline: none;

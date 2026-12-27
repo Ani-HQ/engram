@@ -2,6 +2,13 @@
 
 For changes to any app view, public page, interaction, graphic or loading state:
 
+- **Default component source (`https://www.beautifului.dev/`):** By default across
+  **Web (`web/`)**, **iOS (`apps/edith-ios/`)**, and **macOS Menu Bar
+  (`apps/engram-menubar/`)**, take components **exact as-is** from
+  `https://www.beautifului.dev/` (preserving their exact layout, proportions,
+  spacing, radii, shadows, states, and motion) and **only update the colors to
+  Edith's emerald/mint Light & Dark semantic palette**. Do not invent custom
+  visual redesigns when a matching `beautifului.dev` atom or primitive exists.
 - Read `docs/DESIGN-SYSTEM.md` and inspect `/design-system` locally first.
 - Use `web/design-system.css` semantic tokens and existing primitives. Reuse
   `web/design-system.js` for shared visual elements.

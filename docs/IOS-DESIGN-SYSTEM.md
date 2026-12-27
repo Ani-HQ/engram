@@ -5,6 +5,7 @@ This document defines the visual tokens, component primitives, motion grammar, a
 ## Design Direction & Inspiration
 
 - **Edith web parity:** Reuses the exact Light and Dark semantic palette (`paper`, `surface`, `sunken`, `ink`, `muted`, `line`, emerald/mint accent `#0f7a53` / `#77d9ad`), Lucide icon pack, and truthful evidence labels (`Observed` eye vs. `Live` terminal).
+- **Standing default rule (`https://www.beautifului.dev/`):** By default across **iOS mobile (`apps/edith-ios/`)**, **macOS Menu Bar (`apps/engram-menubar/`)**, and **Web (`web/`)**, take components **exact as-is** from `https://www.beautifului.dev/` (layout, proportions, spacing, radii, shadows, states, and motion) and **only update the colors to Edith's `Theme.*` emerald/mint Light & Dark palette**.
 - **`beautifului.dev` patterns adapted to native SwiftUI:**
   - Dual-typeface hierarchy: SF Pro via Dynamic Type for UI/narrative, monospaced strictly for commands, diffs, pairing/OTP codes, digests, and IDs.
   - Hairline-framed flat cards with subtle surface stepping (`paper` → `surface` → `sunken`) and concentric continuous corner radii — no heavy drop shadows on cards.
