@@ -484,10 +484,40 @@ enum EdithSnapshotFixtures {
             ),
             EdithSnapshotFixture(
                 name: "alert-hud",
-                size: CGSize(width: 432, height: 610),
+                size: CGSize(width: 432, height: 540),
                 makeView: {
                     let hud = makeAlertHUD()
                     return AnyView(EdithSnapshotViews.alerts(hud: hud))
+                }
+            ),
+            EdithSnapshotFixture(
+                name: "alert-hud-multi-option",
+                size: CGSize(width: 432, height: 340),
+                makeView: {
+                    let hud = isolatedHUD()
+                    let multi = decode(ApprovalEntry.self, """
+                    {
+                      "kind": "permission",
+                      "id": "ear_perm_multi",
+                      "localId": "perm_multi",
+                      "title": "Approve Bash",
+                      "subtitle": "Run workspace unit tests",
+                      "harness": "claude-code",
+                      "agentLabel": "Claude Code",
+                      "project": "engram",
+                      "tool": "Bash",
+                      "command": "cargo test -p engramd -- --test-threads=1",
+                      "terminal": { "hostAppName": "Warp" },
+                      "nativeOptions": [
+                        { "id": "approve", "label": "Allow once", "description": "This command", "decision": "approve", "tone": "primary", "interactive": true },
+                        { "id": "suggestion:0", "label": "Always allow cargo test", "description": "In this project", "decision": "approve", "tone": "secondary", "interactive": true },
+                        { "id": "deny", "label": "Deny", "description": null, "decision": "deny", "tone": "danger", "interactive": true }
+                      ],
+                      "createdAt": "2026-12-18T04:59:00Z"
+                    }
+                    """)
+                    hud.items = [multi]
+                    return AnyView(EdithSnapshotViews.approval(hud: hud, item: multi))
                 }
             ),
             EdithSnapshotFixture(

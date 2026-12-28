@@ -7217,25 +7217,18 @@ private struct NativeOptionRowButton: View {
             HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
                 Text("\(index + 1)")
                     .font(EdithTokens.Typography.count)
-                    .foregroundStyle(
-                        tone == "primary"
-                            ? EdithBrand.accentInk
-                            : tone == "danger"
-                                ? EdithBrand.danger
-                                : EdithBrand.muted
+                    .foregroundStyle(keycapForeground)
+                    .frame(width: 18, height: 18)
+                    .background(keycapBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(keycapBorder, lineWidth: hairline)
                     )
-                    .frame(width: 14, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(option.label)
                         .font(tone == "primary" ? EdithTokens.Typography.actionStrong : EdithTokens.Typography.action)
-                        .foregroundStyle(
-                            tone == "primary"
-                                ? EdithBrand.accentInk
-                                : tone == "danger"
-                                    ? EdithBrand.danger
-                                    : EdithBrand.ink
-                        )
+                        .foregroundStyle(labelColor)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
@@ -7244,9 +7237,8 @@ private struct NativeOptionRowButton: View {
                         Text(desc)
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .multilineTextAlignment(.leading)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
 
@@ -7255,30 +7247,74 @@ private struct NativeOptionRowButton: View {
                 if let desc = option.description, !desc.isEmpty, tone == "primary" || tone == "danger" {
                     Text(desc)
                         .font(EdithTokens.Typography.compact)
-                        .foregroundStyle(tone == "primary" ? EdithBrand.accentInk : EdithBrand.danger)
+                        .foregroundStyle(tone == "primary" ? EdithBrand.accentText : EdithBrand.danger)
                         .lineLimit(1)
                 }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(chevronColor)
             }
-            .padding(.horizontal, EdithTokens.Space.md)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, minHeight: EdithTokens.Size.control, alignment: .leading)
-            .background(backgroundFill, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .background(backgroundFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: hairline)
             )
-            .contentShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
     }
 
+    private var labelColor: Color {
+        switch tone {
+        case "primary": return EdithBrand.accentText
+        case "danger": return EdithBrand.danger
+        default: return EdithBrand.ink
+        }
+    }
+
+    private var keycapForeground: Color {
+        switch tone {
+        case "primary": return EdithBrand.accentInk
+        case "danger": return EdithBrand.danger
+        default: return EdithBrand.muted
+        }
+    }
+
+    private var keycapBackground: Color {
+        switch tone {
+        case "primary": return EdithBrand.accent
+        case "danger": return EdithBrand.dangerTint
+        default: return EdithBrand.surface
+        }
+    }
+
+    private var keycapBorder: Color {
+        switch tone {
+        case "primary": return EdithBrand.accent
+        case "danger": return EdithBrand.danger.opacity(0.35)
+        default: return EdithBrand.hairlineStrong
+        }
+    }
+
+    private var chevronColor: Color {
+        switch tone {
+        case "primary": return EdithBrand.accentText.opacity(hovered ? 1 : 0.75)
+        case "danger": return EdithBrand.danger.opacity(hovered ? 1 : 0.7)
+        default: return EdithBrand.muted.opacity(hovered ? 0.9 : 0.55)
+        }
+    }
+
     private var backgroundFill: Color {
         switch tone {
         case "primary":
-            return hovered ? EdithBrand.accent.opacity(0.90) : EdithBrand.accent
+            return hovered ? EdithBrand.accentTint.opacity(1.0) : EdithBrand.accentTint.opacity(0.75)
         case "danger":
-            return hovered ? EdithBrand.dangerHover : EdithBrand.dangerTint
+            return hovered ? EdithBrand.dangerHover : EdithBrand.dangerTint.opacity(0.65)
         default:
             return hovered ? EdithBrand.hoverSurface : EdithBrand.raised
         }
@@ -7287,9 +7323,9 @@ private struct NativeOptionRowButton: View {
     private var borderColor: Color {
         switch tone {
         case "primary":
-            return EdithBrand.accent
+            return EdithBrand.accent.opacity(hovered ? 0.65 : 0.40)
         case "danger":
-            return EdithBrand.danger.opacity(hovered ? 0.55 : 0.35)
+            return EdithBrand.danger.opacity(hovered ? 0.55 : 0.30)
         default:
             return hovered ? EdithBrand.hoverBorder : EdithBrand.hairline
         }
@@ -8417,24 +8453,43 @@ private struct AlertHUDCardView: View {
         return "\(verb)\(host)"
     }
 
+    private var binaryApprovalPair: (approve: NativeOptionEntry, deny: NativeOptionEntry)? {
+        guard !item.isQuestion else { return nil }
+        let opts = item.displayNativeOptions
+        guard opts.count == 2,
+              opts[0].decision == "approve",
+              opts[1].decision == "deny"
+        else {
+            return nil
+        }
+        return (opts[0], opts[1])
+    }
+
     var body: some View {
         let hairline = 1 / max(1, scale)
-        VStack(alignment: .leading, spacing: EdithTokens.Space.md) {
-            HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
+        let cardRadius: CGFloat = 14
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
                 Button {
                     hud.dismiss(alertKey: alertKey)
                     hud.onJump(item)
                 } label: {
-                    HStack(alignment: .top, spacing: EdithTokens.Space.sm) {
-                        ProviderLogoMark(harness: item.harness, label: item.agentLabel, size: 32, isLive: false)
-                        VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
-                            HStack(spacing: EdithTokens.Space.xs) {
+                    HStack(alignment: .center, spacing: EdithTokens.Space.sm) {
+                        ProviderLogoMark(
+                            harness: item.harness,
+                            label: item.agentLabel,
+                            size: EdithTokens.Size.mark,
+                            isLive: false,
+                            fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
                                 Text(who)
-                                    .font(EdithTokens.Typography.title)
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(EdithBrand.ink)
                                     .lineLimit(1)
                                 if let shortProject {
-                                    EdithPill(shortProject, tone: .accent, shape: .chip)
+                                    EdithPill(shortProject, tone: .accent, shape: .capsule)
                                 }
                             }
                             Text(subtitleLine)
@@ -8453,9 +8508,9 @@ private struct AlertHUDCardView: View {
                     hud.dismiss(alertKey: alertKey)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
-                .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.control, radius: EdithTokens.Radius.control, quiet: true))
+                .buttonStyle(EdithIconButtonStyle(size: 24, radius: 7, quiet: true))
                 .help("Hide popup")
                 .accessibilityLabel("Hide popup")
             }
@@ -8467,12 +8522,13 @@ private struct AlertHUDCardView: View {
                         .font(EdithTokens.Typography.body)
                         .foregroundStyle(EdithBrand.ink)
                         .lineSpacing(2.5)
+                        .lineLimit(5)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !item.displayNativeOptions.isEmpty {
-                    VStack(spacing: EdithTokens.Space.xs) {
+                    VStack(spacing: 6) {
                         ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
                             NativeOptionRowButton(option: opt, index: idx) {
                                 if opt.interactive {
@@ -8491,24 +8547,32 @@ private struct AlertHUDCardView: View {
             } else {
                 let cmd = (item.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cmd.isEmpty {
-                    Text("$ \(cmd)")
-                        .font(EdithTokens.Typography.codeMedium)
-                        .foregroundStyle(EdithBrand.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(EdithTokens.Space.sm)
-                        .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
-                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
-                        )
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("$")
+                            .font(EdithTokens.Typography.codeMedium)
+                            .foregroundStyle(EdithBrand.accentText)
+                        Text(cmd)
+                            .font(EdithTokens.Typography.codeMedium)
+                            .foregroundStyle(EdithBrand.ink)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
                 }
                 let reasonText = MarkdownFormatter.notificationBody(item.cleanedContextNote ?? item.subtitle, maxChars: 140)
                 if !reasonText.isEmpty && reasonText != cmd {
                     Text(reasonText)
                         .font(EdithTokens.Typography.metadata)
                         .foregroundStyle(EdithBrand.muted)
+                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -8526,55 +8590,112 @@ private struct AlertHUDCardView: View {
             }
 
             if item.isQuestion {
-                HStack(spacing: EdithTokens.Space.sm) {
+                EdithHairline()
+                HStack(spacing: 6) {
                     Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
                         hud.dismiss(alertKey: alertKey)
                         hud.onJump(item)
                     }
                     .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isPending)
 
-                    Button(inputOpen ? "Hide reply" : "Reply…") {
+                    Button(inputOpen ? "Hide" : "Reply…") {
                         hud.toggleInput(for: alertKey)
                     }
                     .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isPending)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Button("Dismiss") {
                         hud.onDismiss(item)
                     }
                     .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isPending)
                 }
             } else if !inputOpen || trimmedDraft.isEmpty {
-                VStack(spacing: EdithTokens.Space.sm) {
-                    VStack(spacing: EdithTokens.Space.xs) {
-                        ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
-                            NativeOptionRowButton(option: opt, index: idx) {
-                                hud.selectNativeOption(for: item, option: opt)
-                            }
-                            .disabled(isPending)
-                        }
-                    }
-                    .opacity(isPending ? 0.55 : 1)
-
-                    HStack(spacing: EdithTokens.Space.sm) {
-                        Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
+                if let pair = binaryApprovalPair {
+                    EdithHairline()
+                    HStack(spacing: 6) {
+                        Button {
                             hud.dismiss(alertKey: alertKey)
                             hud.onJump(item)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(item.hostAppLabel ?? "Open")
+                                    .lineLimit(1)
+                            }
                         }
                         .buttonStyle(EdithQuietButtonStyle(size: .compact))
                         .disabled(isPending)
 
-                        Spacer()
-
-                        Button(inputOpen ? "Hide note" : "Add note…") {
+                        Button(inputOpen ? "Hide" : "Note") {
                             hud.toggleInput(for: alertKey)
                         }
                         .buttonStyle(EdithQuietButtonStyle(size: .compact, active: inputOpen))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(isPending)
+
+                        Spacer(minLength: 4)
+
+                        Button(pair.deny.label) {
+                            hud.selectNativeOption(for: item, option: pair.deny)
+                        }
+                        .buttonStyle(EdithDangerButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(isPending)
+
+                        Button(pair.approve.label) {
+                            hud.selectNativeOption(for: item, option: pair.approve)
+                        }
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(isPending)
+                    }
+                    .opacity(isPending ? 0.55 : 1)
+                } else {
+                    VStack(spacing: 8) {
+                        VStack(spacing: 6) {
+                            ForEach(Array(item.displayNativeOptions.prefix(6).enumerated()), id: \.element.id) { idx, opt in
+                                NativeOptionRowButton(option: opt, index: idx) {
+                                    hud.selectNativeOption(for: item, option: opt)
+                                }
+                                .disabled(isPending)
+                            }
+                        }
+                        .opacity(isPending ? 0.55 : 1)
+
+                        EdithHairline()
+
+                        HStack(spacing: 6) {
+                            Button {
+                                hud.dismiss(alertKey: alertKey)
+                                hud.onJump(item)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent")
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                            .disabled(isPending)
+
+                            Spacer(minLength: 4)
+
+                            Button(inputOpen ? "Hide note" : "Add note…") {
+                                hud.toggleInput(for: alertKey)
+                            }
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact, active: inputOpen))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(isPending)
+                        }
                     }
                 }
             }
@@ -8617,19 +8738,18 @@ private struct AlertHUDCardView: View {
                         }
                     } else if !trimmedDraft.isEmpty {
                         HStack(spacing: EdithTokens.Space.sm) {
-                            Button("Approve with note") {
-                                hud.submitSteer(for: item, decision: "approve")
-                            }
-                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isPending, loadingVariant: .drive))
-                            .disabled(isPending)
-
+                            Spacer()
                             Button("Deny with note") {
                                 hud.submitSteer(for: item, decision: "deny")
                             }
                             .buttonStyle(EdithDangerButtonStyle(size: .compact))
                             .disabled(isPending)
 
-                            Spacer()
+                            Button("Approve with note") {
+                                hud.submitSteer(for: item, decision: "approve")
+                            }
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: isPending, loadingVariant: .drive))
+                            .disabled(isPending)
                         }
                     }
                 }
@@ -8638,15 +8758,16 @@ private struct AlertHUDCardView: View {
                 }
             }
         }
-        .padding(EdithTokens.Space.md)
+        .padding(14)
         .frame(width: EdithTokens.Size.hudCard)
-        .background(HUDSurfaceBackdrop(cornerRadius: EdithTokens.Radius.card, opacity: 0.88))
-        .clipShape(RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous))
+        .background(HUDSurfaceBackdrop(cornerRadius: cardRadius, opacity: 0.92))
+        .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: EdithTokens.Radius.card, style: .continuous)
-                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+            RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                .strokeBorder(EdithBrand.hairlineStrong.opacity(0.65), lineWidth: hairline)
         )
-        .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 7)
+        .shadow(color: Color.black.opacity(0.14), radius: 18, x: 0, y: 8)
+        .shadow(color: Color.black.opacity(0.06), radius: 4, x: 0, y: 2)
         .onHover { hovering in
             hud.setHovered(alertKey, hovered: hovering)
         }
