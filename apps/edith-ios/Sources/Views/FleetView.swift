@@ -14,6 +14,8 @@ struct FleetView: View {
     @State private var selectedID: String?
     @State private var confirmingApproval = false
     @State private var showBackgroundBots = false
+    @State private var showSuperAgent = false
+    @State private var superAgentStartVoice = false
 
     private var steerable: [LiveSession] {
         relay.sessions.filter { relay.permits(.steer(""), in: $0) }
@@ -60,6 +62,11 @@ struct FleetView: View {
                             .padding(.horizontal, DS.s5)
                     }
 
+                    if !relay.liveFeed.isEmpty {
+                        liveFeedCard
+                            .padding(.horizontal, DS.s5)
+                    }
+
                     if model.hosts.count > 1 {
                         hostSwitcher
                     }
@@ -84,7 +91,7 @@ struct FleetView: View {
                     }
                 }
                 .padding(.top, DS.s2)
-                .padding(.bottom, DS.s8)
+                .padding(.bottom, 96)
                 .edithContentWidth(DS.maxContentWidth + DS.s10)
             }
             .background(Theme.paper)
@@ -121,6 +128,36 @@ struct FleetView: View {
                 if let destination = model.spawner.consumeDestination() { model.path.append(destination) }
             }) {
                 SpawnSessionSheet(spawner: model.spawner)
+            }
+            .overlay(alignment: .bottom) {
+                let workingCount = relay.sessions.filter { $0.status == "Running" || $0.effectiveActivity?.isWorking == true }.count
+                let waitingCount = relay.sessions.reduce(0) { $0 + $1.gates.filter { !$0.submitted && $0.expiresAt > .now }.count }
+                if model.path.isEmpty {
+                    EdithSuperAgentOrb(
+                        workingCount: workingCount,
+                        waitingCount: waitingCount,
+                        onTap: {
+                            superAgentStartVoice = false
+                            showSuperAgent = true
+                        },
+                        onLongPressVoice: {
+                            superAgentStartVoice = true
+                            showSuperAgent = true
+                        }
+                    )
+                    .padding(.bottom, DS.s4)
+                }
+            }
+            .fullScreenCover(isPresented: $showSuperAgent) {
+                EdithSuperAgentOverlay(
+                    startListeningImmediately: superAgentStartVoice,
+                    onOpenSession: { session in
+                        model.path.append(.session(session.id, session.epoch))
+                    },
+                    onDismiss: {
+                        showSuperAgent = false
+                    }
+                )
             }
         }
         .onChange(of: notifications.authorizationStatus) { model.syncNotifications() }
@@ -637,6 +674,26 @@ struct FleetView: View {
                             compact: true
                         )
                     }
+                    if let act = session.effectiveActivity, act.isWorking {
+                        HStack(spacing: DS.s1) {
+                            EdithPixelLoader(
+                                variant: act.phase == "running_tool" ? .orbit : .dots,
+                                size: .sm,
+                                tint: Theme.accent
+                            )
+                            Text(act.displayLabel)
+                                .font(Theme.micro.weight(.medium))
+                                .foregroundStyle(Theme.accent)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    } else if let latest = session.effectiveActivity?.latestFeed, !latest.isEmpty {
+                        Text(latest)
+                            .font(Theme.micro)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Glyph("chevron-right", size: DS.iconSM)
@@ -977,6 +1034,44 @@ struct FleetView: View {
             .contentShape(Rectangle())
         }
         .accessibilityLabel("Add host")
+    }
+
+    // MARK: - Live Feed Card
+
+    private var liveFeedCard: some View {
+        VStack(alignment: .leading, spacing: DS.s2) {
+            SectionHeader("Live feed", count: min(3, relay.liveFeed.count))
+            GroupedListCard {
+                ForEach(Array(relay.liveFeed.prefix(3).enumerated()), id: \.element.id) { idx, ev in
+                    if idx > 0 { InsetDivider(inset: DS.s4) }
+                    NavigationLink(value: Destination.session(ev.sessionID, ev.sessionEpoch)) {
+                        HStack(spacing: DS.s2) {
+                            Circle()
+                                .fill(ev.phase == "waiting" ? Theme.warning : Theme.accent)
+                                .frame(width: 7, height: 7)
+                            Text(ev.sessionLabel)
+                                .font(Theme.micro.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(ev.text)
+                                .font(Theme.micro)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                            Glyph("chevron-right", size: 12)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .padding(.horizontal, DS.s4)
+                        .padding(.vertical, DS.s2)
+                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressStyle(cornerRadius: 0))
+                }
+            }
+        }
     }
 
     // MARK: - Quick Steer

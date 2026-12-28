@@ -169,6 +169,7 @@ final class EdithRelaySession: ObservableObject {
 
     @Published private(set) var state: State = .offline
     @Published private(set) var sessions: [LiveSession] = []
+    @Published private(set) var liveFeed: [FleetFeedEvent] = []
     /// True once the host has sent its initial catalog or session state on this connection.
     @Published private(set) var hasCompletedDiscovery = false
     /// Gate keys (`sessionID:epoch:gateID`) currently awaiting wire transmission.
@@ -212,6 +213,7 @@ final class EdithRelaySession: ObservableObject {
         unconfirmedGateKeys.removeAll()
         state = .offline
         sessions = []
+        liveFeed = []
         onGatesChanged?()
     }
 
@@ -329,6 +331,7 @@ final class EdithRelaySession: ObservableObject {
                         }
                     }
                     self.sessions = []
+                    self.liveFeed = []
                     self.hostCatalog = nil
                     self.hostReportedCaps = false
                     self.hasCompletedDiscovery = false
@@ -355,12 +358,19 @@ final class EdithRelaySession: ObservableObject {
         var session = (current ?? previous).flatMap { $0.epoch == envelope.epoch ? $0 : nil }
             ?? LiveSession(id: envelope.id, epoch: envelope.epoch)
         if let last = session.lastSequence, last >= envelope.sequence { return }
+        let previousActivity = current?.liveActivity
+        let previousTranscriptID = current?.transcript.last?.id
         let recovery = try session.apply(envelope)
         if let index { sessions[index] = session }
         else {
             guard sessions.count < 100 else { throw RelayFailure.malformed }
             sessions.append(session)
         }
+        recordLiveFeedIfChanged(
+            session: session,
+            previousActivity: previousActivity,
+            previousTranscriptID: previousTranscriptID
+        )
         if session.reportedCapsSequence == envelope.sequence, let caps = session.reportedCaps {
             applyHostCaps(caps)
         }
@@ -372,6 +382,60 @@ final class EdithRelaySession: ObservableObject {
             onGatesChanged?()
         }
         if let recovery { try await channel.send(recovery, id: session.id, epoch: session.epoch) }
+    }
+
+    private func recordLiveFeedIfChanged(
+        session: LiveSession,
+        previousActivity: LiveSessionActivity?,
+        previousTranscriptID: String?
+    ) {
+        let nowMS = Int64(Date.now.timeIntervalSince1970 * 1000)
+        var candidate: FleetFeedEvent?
+        if let act = session.liveActivity, act != previousActivity {
+            let text = act.latestFeed ?? act.detail
+            if let text, !text.isEmpty, act.isWorking || act.latestFeed != nil {
+                candidate = FleetFeedEvent(
+                    id: "act:\(session.id):\(act.sinceMS):\(text.prefix(24))",
+                    sessionID: session.id,
+                    sessionEpoch: session.epoch,
+                    sessionLabel: session.displayTitle,
+                    repo: session.repo,
+                    phase: act.phase,
+                    text: text,
+                    timestampMS: act.sinceMS > 0 ? act.sinceMS : nowMS
+                )
+            }
+        } else if let last = session.transcript.last, last.id != previousTranscriptID {
+            let raw = (last.role == .toolUse ? last.title.map { "Running \($0)" } : nil)
+                ?? last.body.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init)
+                ?? ""
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                let phase: String = switch last.role {
+                case .toolUse: "running_tool"
+                case .thinking: "thinking"
+                default: "responding"
+                }
+                candidate = FleetFeedEvent(
+                    id: "tx:\(session.id):\(last.id)",
+                    sessionID: session.id,
+                    sessionEpoch: session.epoch,
+                    sessionLabel: session.displayTitle,
+                    repo: session.repo,
+                    phase: phase,
+                    text: String(cleaned.prefix(180)),
+                    timestampMS: last.timestampMS > 0 ? last.timestampMS : nowMS
+                )
+            }
+        }
+        guard let ev = candidate else { return }
+        if let first = liveFeed.first, first.sessionID == ev.sessionID && first.text == ev.text {
+            return
+        }
+        liveFeed.insert(ev, at: 0)
+        if liveFeed.count > 25 {
+            liveFeed.removeLast(liveFeed.count - 25)
+        }
     }
 
     enum Command {
@@ -539,10 +603,11 @@ final class EdithRelaySession: ObservableObject {
 
     #if DEBUG
     /// Test seam: install a connected binding and host records without a socket.
-    func installForTesting(binding: HostBinding, state: State = .connected, sessions: [LiveSession] = [], hasCompletedDiscovery: Bool = true) {
+    func installForTesting(binding: HostBinding, state: State = .connected, sessions: [LiveSession] = [], liveFeed: [FleetFeedEvent] = [], hasCompletedDiscovery: Bool = true) {
         self.binding = binding
         self.state = state
         self.sessions = sessions
+        self.liveFeed = liveFeed
         self.hasCompletedDiscovery = hasCompletedDiscovery
     }
 

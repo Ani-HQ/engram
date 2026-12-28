@@ -617,6 +617,10 @@ struct SessionDetailView: View {
                         )
                     }
 
+                    if let session, let act = session.effectiveActivity, act.isWorking {
+                        LiveActivityFooterView(activity: act)
+                    }
+
                     Color.clear
                         .frame(height: 1)
                         .id(Self.bottomAnchorID)
@@ -987,6 +991,49 @@ private struct LiveTerminalPanel: View {
 }
 
 // MARK: - Active Handoff Banner
+
+/// Live animated emerald footer at the bottom of active sessions showing phase, detail & elapsed timer.
+struct LiveActivityFooterView: View {
+    let activity: LiveSessionActivity
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let nowMS = Int64(context.date.timeIntervalSince1970 * 1000)
+            let secs = activity.sinceMS > 0 ? max(0, Int((nowMS - activity.sinceMS) / 1000)) : 0
+            HStack(spacing: DS.s2) {
+                EdithPixelLoader(
+                    variant: activity.phase == "running_tool" ? .orbit : .dots,
+                    size: .sm,
+                    tint: Theme.accent,
+                    pose: reduceMotion ? .still : .live
+                )
+                Text(activity.displayLabel)
+                    .font(Theme.secondary.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: DS.s2)
+                if secs > 0 && secs < 3600 {
+                    Text(String(format: "%d:%02d", secs / 60, secs % 60))
+                        .font(Theme.monoSmall)
+                        .foregroundStyle(Theme.muted)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, DS.s3)
+            .padding(.vertical, DS.s2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.accentTint, in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(0.28), lineWidth: DS.hairline)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(activity.displayLabel)\(secs > 0 ? ", \(secs) seconds" : "")")
+        }
+    }
+}
 
 struct ActiveHandoffBanner: View {
     @EnvironmentObject private var model: AppModel

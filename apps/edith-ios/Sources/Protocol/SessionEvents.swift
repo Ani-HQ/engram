@@ -226,6 +226,82 @@ struct TranscriptItem: Identifiable, Equatable, Sendable {
     }
 }
 
+struct LiveSessionActivity: Equatable, Sendable {
+    static let allowedPhases: Set<String> = [
+        "generating", "thinking", "running_tool", "responding", "waiting", "idle",
+    ]
+
+    let phase: String
+    let detail: String?
+    let tool: String?
+    let sinceMS: Int64
+    let latestFeed: String?
+
+    var isWorking: Bool {
+        switch phase.lowercased() {
+        case "working", "running", "generating", "thinking", "running_tool", "responding":
+            true
+        default:
+            false
+        }
+    }
+
+    var displayLabel: String {
+        if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return detail
+        }
+        switch phase.lowercased() {
+        case "running_tool":
+            return tool.map { "Running \($0)…" } ?? "Running tool…"
+        case "generating":
+            return "Generating…"
+        case "responding":
+            return "Responding…"
+        case "waiting":
+            return "Waiting for you"
+        default:
+            return "Thinking…"
+        }
+    }
+
+    static func decode(_ object: WireObject) -> Self? {
+        let rawPhase = (object["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "idle"
+        let phase = allowedPhases.contains(rawPhase) ? rawPhase : "idle"
+        let clean: (String?, Int) -> String? = { raw, maxLen in
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            let filtered = text.unicodeScalars.filter { !TerminalSanitizer.isUnsafe($0) }
+            let str = String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return str.isEmpty ? nil : String(str.prefix(maxLen))
+        }
+        let sinceMS: Int64
+        if let s = object["sinceMs"] as? NSNumber, CFGetTypeID(s) != CFBooleanGetTypeID() {
+            sinceMS = s.int64Value
+        } else if let str = object["sinceMs"] as? String, let parsed = Int64(str) {
+            sinceMS = parsed
+        } else {
+            sinceMS = Int64(Date.now.timeIntervalSince1970 * 1000)
+        }
+        return Self(
+            phase: phase,
+            detail: clean(object["detail"] as? String, 160),
+            tool: clean(object["tool"] as? String, 64),
+            sinceMS: sinceMS,
+            latestFeed: clean(object["latestFeed"] as? String, 240)
+        )
+    }
+}
+
+struct FleetFeedEvent: Identifiable, Equatable, Sendable {
+    let id: String
+    let sessionID: String
+    let sessionEpoch: UInt64
+    let sessionLabel: String
+    let repo: String?
+    let phase: String
+    let text: String
+    let timestampMS: Int64
+}
+
 struct LiveSession: Identifiable {
     static let maxTranscriptItems = 200
     static let maxSurfaces = SurfaceBounds.maxSurfacesPerSession
@@ -259,6 +335,7 @@ struct LiveSession: Identifiable {
     var output: [Entry] = []
     var transcript: [TranscriptItem] = []
     var transcriptCursor: UInt64 = 0
+    var liveActivity: LiveSessionActivity?
     var surfaces: [SurfaceDoc] = []
     var screen = TerminalScreen()
     var gates: [SessionGate] = []
@@ -296,6 +373,73 @@ struct LiveSession: Identifiable {
         case "WaitingQuestion": "Needs an answer"
         default: status ?? "Status unknown"
         }
+    }
+
+    /// Uses explicit daemon `\u{1e}edith-activity:` state when available, falling back
+    /// honestly to the newest transcript entry or `status == "Running"`.
+    var effectiveActivity: LiveSessionActivity? {
+        if let liveActivity {
+            if liveActivity.isWorking || liveActivity.latestFeed != nil || liveActivity.detail != nil {
+                return liveActivity
+            }
+        }
+        if let last = transcript.last {
+            switch last.role {
+            case .toolUse:
+                return LiveSessionActivity(
+                    phase: status == "Running" ? "running_tool" : "idle",
+                    detail: last.title.map { "Running \($0)…" } ?? "Running tool…",
+                    tool: last.title,
+                    sinceMS: last.timestampMS,
+                    latestFeed: last.title ?? last.body.split(separator: "\n").first.map(String.init)
+                )
+            case .thinking:
+                if status == "Running" {
+                    return LiveSessionActivity(
+                        phase: "thinking",
+                        detail: "Thinking…",
+                        tool: nil,
+                        sinceMS: last.timestampMS,
+                        latestFeed: "Thinking…"
+                    )
+                }
+            case .assistant:
+                let snippet = last.body
+                    .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
+                    .first
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if status == "Running" {
+                    return LiveSessionActivity(
+                        phase: "responding",
+                        detail: snippet.map { String($0.prefix(120)) } ?? "Responding…",
+                        tool: nil,
+                        sinceMS: last.timestampMS,
+                        latestFeed: snippet.map { String($0.prefix(200)) }
+                    )
+                }
+                if let snippet, !snippet.isEmpty {
+                    return LiveSessionActivity(
+                        phase: "idle",
+                        detail: nil,
+                        tool: nil,
+                        sinceMS: last.timestampMS,
+                        latestFeed: String(snippet.prefix(200))
+                    )
+                }
+            default:
+                break
+            }
+        }
+        if status == "Running" {
+            return LiveSessionActivity(
+                phase: "thinking",
+                detail: "Working…",
+                tool: nil,
+                sinceMS: Int64(Date.now.timeIntervalSince1970 * 1000),
+                latestFeed: nil
+            )
+        }
+        return nil
     }
 
     private mutating func append(_ text: String, kind: Entry.Kind, sequence: UInt64) {
@@ -406,6 +550,13 @@ struct LiveSession: Identifiable {
                        let mask = Int(exactly: caps), DeviceCapabilities.isValidReported(mask) {
                         reportedCaps = mask
                         reportedCapsSequence = seq
+                    }
+                } else if text.hasPrefix("\u{1e}edith-activity:") {
+                    let prefix = "\u{1e}edith-activity:"
+                    if let data = text.dropFirst(prefix.count).data(using: .utf8),
+                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? WireObject,
+                       let parsed = LiveSessionActivity.decode(obj) {
+                        liveActivity = parsed
                     }
                 } else if text.hasPrefix("\u{1e}\u{1e}") {
                     append(String(text.dropFirst()), kind: .text, sequence: seq)

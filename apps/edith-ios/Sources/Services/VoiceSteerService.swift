@@ -10,6 +10,7 @@ final class VoiceSteerService: ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var isFinishing = false
     @Published private(set) var transcript = ""
+    @Published private(set) var audioLevel: Float = 0
     @Published private(set) var errorMessage: String?
 
     private var attempt: UUID?
@@ -49,6 +50,13 @@ final class VoiceSteerService: ObservableObject {
         }
 
         let audio = MicrophoneCapture()
+        audio.onLevel = { @Sendable [weak self] level in
+            Task { @MainActor in
+                guard let self, self.attempt == id else { return }
+                // Smooth rise/fall for fluid 120 Hz Metal ribbon motion.
+                self.audioLevel = self.audioLevel * 0.55 + level * 0.45
+            }
+        }
         capture = audio
         do {
             try audio.start()
@@ -114,6 +122,7 @@ final class VoiceSteerService: ObservableObject {
         capture?.stop()
         capture = nil
         isRecording = false
+        audioLevel = 0
     }
 
     private func finish(_ message: String?) {
@@ -141,6 +150,7 @@ final class VoiceSteerService: ObservableObject {
 /// One engine and one tap per press. The audio callback never touches UI state.
 private final class MicrophoneCapture {
     let request = SFSpeechAudioBufferRecognitionRequest()
+    var onLevel: (@Sendable (Float) -> Void)?
     private let session = AVAudioSession.sharedInstance()
     private let engine = AVAudioEngine()
     private var active = false
@@ -156,8 +166,27 @@ private final class MicrophoneCapture {
         guard format.channelCount > 0, format.sampleRate > 0 else { throw CaptureError.noInput }
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
+        let levelHandler = onLevel
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [request] buffer, _ in
             request.append(buffer)
+            if let levelHandler, let channel = buffer.floatChannelData?[0] {
+                let count = Int(buffer.frameLength)
+                if count > 0 {
+                    var sum: Float = 0
+                    let stride = max(1, count / 128)
+                    var samples = 0
+                    var i = 0
+                    while i < count {
+                        let s = channel[i]
+                        sum += s * s
+                        samples += 1
+                        i += stride
+                    }
+                    let rms = sqrt(sum / Float(max(1, samples)))
+                    let normalized = min(1.0, max(0.0, (rms * 14.0)))
+                    levelHandler(normalized)
+                }
+            }
         }
         tapped = true
         engine.prepare()
