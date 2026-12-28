@@ -1038,6 +1038,32 @@ struct FleetView: View {
 
     // MARK: - Live Feed Card
 
+    private static func stripInlineMarkdown(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix("#") || s.hasPrefix(">") {
+            s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        s = s.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        return s.replacingOccurrences(
+            of: #"\[([^\]]+)\]\([^)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+    }
+
+    private static func compactAge(timestampMS: Int64) -> String {
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let deltaSec = max(0, (nowMS - timestampMS) / 1000)
+        if deltaSec < 15 { return "Now" }
+        if deltaSec < 60 { return "\(deltaSec)s" }
+        let mins = deltaSec / 60
+        if mins < 60 { return "\(mins)m" }
+        let hrs = mins / 60
+        return "\(hrs)h"
+    }
+
     private var liveFeedCard: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader("Live feed", count: min(3, relay.liveFeed.count))
@@ -1054,12 +1080,17 @@ struct FleetView: View {
                                 .foregroundStyle(Theme.ink)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
-                            Text(ev.text)
+                            Text(Self.stripInlineMarkdown(ev.text))
                                 .font(Theme.micro)
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Spacer(minLength: 0)
+                            Text(Self.compactAge(timestampMS: ev.timestampMS))
+                                .font(Theme.micro)
+                                .foregroundStyle(Theme.muted)
+                                .monospacedDigit()
+                                .fixedSize(horizontal: true, vertical: false)
                             Glyph("chevron-right", size: 12)
                                 .foregroundStyle(Theme.muted)
                         }

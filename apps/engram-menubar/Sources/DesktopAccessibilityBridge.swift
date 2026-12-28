@@ -66,6 +66,11 @@ struct DetectedDesktopApp: Equatable, Identifiable, Sendable {
     }
 }
 
+struct DesktopTextSnippet: Equatable, Sendable {
+    let text: String
+    let frame: CGRect
+}
+
 struct DesktopActivityClassification: Equatable, Sendable {
     let isGenerating: Bool
     let activityPhase: String
@@ -104,6 +109,15 @@ enum DesktopActivityClassifier {
         "settings", "search", "close", "minimize", "maximize", "file", "view",
         "help", "window", "terminal", "explorer", "extensions", "debug",
         "source control", "problems", "output", "ports", "ok", "yes", "no",
+        "medium", "high", "low", "auto", "fast", "threads", "inbox", "projects",
+        "repositories", "changes", "history", "archived", "done", "idle",
+    ]
+    static let ignoredSnippetContains: [String] = [
+        "select a repository",
+        "tasks done",
+    ]
+    static let modelPillPrefixes: [String] = [
+        "opus ", "sonnet ", "haiku ", "gpt-", "gemini ",
     ]
 
     static func classify(
@@ -113,26 +127,77 @@ enum DesktopActivityClassifier {
         composerValue: String?,
         appLabel: String
     ) -> DesktopActivityClassification {
+        classify(
+            stopButtonDetected: stopButtonDetected,
+            hasBusyIndicator: hasBusyIndicator,
+            snippets: rawSnippets.map { DesktopTextSnippet(text: $0, frame: .zero) },
+            composerFrame: nil,
+            composerValue: composerValue,
+            appLabel: appLabel
+        )
+    }
+
+    static func classify(
+        stopButtonDetected: Bool,
+        hasBusyIndicator: Bool,
+        snippets: [DesktopTextSnippet],
+        composerFrame: CGRect?,
+        composerValue: String?,
+        appLabel: String
+    ) -> DesktopActivityClassification {
         let trimmedComposer = composerValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
+
+        let useSpatialFilter: Bool
+        if let cf = composerFrame, cf.width > 0, cf.height > 0 {
+            useSpatialFilter = true
+        } else {
+            useSpatialFilter = false
+        }
+
+        let orderedSnippets: [DesktopTextSnippet]
+        if useSpatialFilter, let cf = composerFrame {
+            orderedSnippets = snippets
+                .filter { snippet in
+                    guard snippet.frame.width > 0, snippet.frame.height > 0 else { return true }
+                    // Strictly above composer (small slack for rounded border padding)
+                    guard snippet.frame.maxY <= cf.minY + 12 else { return false }
+                    // Horizontally aligned with the chat column (excludes sidebars)
+                    return snippet.frame.maxX >= cf.minX - 48 && snippet.frame.minX <= cf.maxX + 48
+                }
+                .sorted { a, b in
+                    if abs(a.frame.minY - b.frame.minY) > 2 {
+                        return a.frame.minY < b.frame.minY
+                    }
+                    return a.frame.minX < b.frame.minX
+                }
+        } else {
+            orderedSnippets = snippets
+        }
 
         var cleaned: [String] = []
         var seen = Set<String>()
         var detectedPhase: String?
         var detectedDetail: String?
 
-        for raw in rawSnippets {
-            let line = normalizeLine(raw, maxChars: maxFeedLineChars)
-            guard line.count >= 6 else { continue }
+        for snippet in orderedSnippets {
+            let line = normalizeLine(snippet.text, maxChars: maxFeedLineChars)
+            guard !line.isEmpty else { continue }
             let lower = line.lowercased()
             if ignoredSnippetExact.contains(lower) { continue }
+            if ignoredSnippetContains.contains(where: { lower.contains($0) }) { continue }
+            if line.count <= 32 && modelPillPrefixes.contains(where: { lower.hasPrefix($0) }) {
+                continue
+            }
+            let hasStatusKeyword = statusKeywords.contains { lower.contains($0.needle) }
+            if line.count < 12 && !hasStatusKeyword { continue }
             // Never leak the user's unsent composer draft into live feeds.
             if !trimmedComposer.isEmpty {
                 if lower == trimmedComposer { continue }
                 if trimmedComposer.count >= 10 && lower.contains(trimmedComposer) { continue }
             }
-            if detectedPhase == nil && line.count <= 96 {
+            if detectedPhase == nil && line.count <= 96 && hasStatusKeyword {
                 for entry in statusKeywords where lower.contains(entry.needle) {
                     detectedPhase = entry.phase
                     detectedDetail = String(line.prefix(maxDetailChars))
@@ -644,7 +709,7 @@ enum DesktopAccessibilityEngine {
         var candidates: [DesktopComposerCandidate] = []
         var stopButtonDetected = false
         var hasBusyIndicator = false
-        var rawSnippets: [String] = []
+        var rawSnippets: [DesktopTextSnippet] = []
         let minChatY = windowFrame.height > 120 ? windowFrame.minY + 48 : windowFrame.minY
 
         while let (element, depth, insideExcluded) = stack.popLast(), visited < maxVisitedNodes {
@@ -711,13 +776,13 @@ enum DesktopAccessibilityEngine {
                     if frame.width >= 6 && frame.height >= 6 {
                         hasBusyIndicator = true
                     }
-                } else if !isExcludedBranch && rawSnippets.count < 48 && role == "AXStaticText" {
+                } else if !isExcludedBranch && rawSnippets.count < 200 && role == "AXStaticText" {
                     let frame = frameAttribute(element)
                     if frame.width >= 40 && frame.height >= 10 && frame.minY >= minChatY,
                        let val = stringAttribute(element, attribute: kAXValueAttribute as String) ?? title {
                         let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.count >= 6 {
-                            rawSnippets.append(trimmed)
+                            rawSnippets.append(DesktopTextSnippet(text: trimmed, frame: frame))
                         }
                     }
                 }
@@ -734,13 +799,15 @@ enum DesktopAccessibilityEngine {
             }
         }
 
-        let bestComposer = DesktopComposerCandidate.selectBest(from: candidates, in: windowFrame)
-            .map { elements[$0.index] }
+        let bestCandidate = DesktopComposerCandidate.selectBest(from: candidates, in: windowFrame)
+        let bestComposer = bestCandidate.map { elements[$0.index] }
+        let composerFrame = bestCandidate?.frame
         let composerValue = bestComposer.flatMap { stringAttribute($0, attribute: kAXValueAttribute as String) }
         let activity = DesktopActivityClassifier.classify(
             stopButtonDetected: stopButtonDetected,
             hasBusyIndicator: hasBusyIndicator,
-            rawSnippets: rawSnippets,
+            snippets: rawSnippets,
+            composerFrame: composerFrame,
             composerValue: composerValue,
             appLabel: appLabel
         )

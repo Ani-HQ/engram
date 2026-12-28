@@ -3663,6 +3663,37 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     if (focused) next.focus({ preventScroll: true });
   });
   render();
+  const handleSuperAgentKeydown = ev => {
+    if (disposed || !ev) return;
+    const key = typeof ev.key === 'string' ? ev.key : '';
+    const lower = key.toLowerCase();
+    const target = ev.target;
+    const tag = typeof target?.tagName === 'string' ? target.tagName.toUpperCase() : '';
+    const inEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable);
+    if ((ev.metaKey || ev.ctrlKey) && lower === 'k') {
+      const inputEl = root.querySelector('[data-draft-key="super-agent-prompt"]');
+      if (inputEl) {
+        ev.preventDefault?.();
+        inputEl.focus?.();
+      }
+      return;
+    }
+    if (key === '/' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !inEditable) {
+      const inputEl = root.querySelector('[data-draft-key="super-agent-prompt"]');
+      if (inputEl) {
+        ev.preventDefault?.();
+        inputEl.focus?.();
+      }
+      return;
+    }
+    if (key === 'Escape' && superAgentRoute) {
+      ev.preventDefault?.();
+      superAgentRoute = null;
+      superAgentState = 'idle';
+      render();
+    }
+  };
+  globalThis.document?.addEventListener?.('keydown', handleSuperAgentKeydown);
   client.init().catch(err => onError?.(err));
 
   return {
@@ -3671,6 +3702,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     refreshQuietly: () => client.loadDevices(),
     dispose() {
       disposed = true;
+      globalThis.document?.removeEventListener?.('keydown', handleSuperAgentKeydown);
+      if (superAgentRecognition) {
+        try { superAgentRecognition.stop(); } catch {}
+        superAgentRecognition = null;
+      }
       disposeViewSwitchIndicator?.();
       disposeViewSwitchIndicator = null;
       draftValues.clear();

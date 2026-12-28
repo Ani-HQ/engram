@@ -1,4 +1,33 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private enum EdithHaptics {
+    static func impact(_ style: Int = 1) {
+        #if canImport(UIKit)
+        let mapped: UIImpactFeedbackGenerator.FeedbackStyle
+        switch style {
+        case 0: mapped = .light
+        case 2: mapped = .soft
+        default: mapped = .medium
+        }
+        UIImpactFeedbackGenerator(style: mapped).impactOccurred()
+        #endif
+    }
+
+    static func selection() {
+        #if canImport(UIKit)
+        UISelectionFeedbackGenerator().selectionChanged()
+        #endif
+    }
+
+    static func notify(success: Bool) {
+        #if canImport(UIKit)
+        UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
+        #endif
+    }
+}
 
 /// Visual phase of the Siri-for-every-agent Edith liquid-glass overlay.
 enum SuperAgentPhase: Equatable {
@@ -62,7 +91,10 @@ struct EdithSuperAgentOrb: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            EdithHaptics.impact(1)
+            onTap()
+        } label: {
             HStack(spacing: DS.s2) {
                 ZStack {
                     Circle()
@@ -109,6 +141,7 @@ struct EdithSuperAgentOrb: View {
         .buttonStyle(TactilePressStyle(cornerRadius: 24))
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.38).onEnded { _ in
+                EdithHaptics.impact(0)
                 onLongPressVoice()
             }
         )
@@ -234,6 +267,18 @@ private struct EdithSilkVoiceRibbon: View {
             }
         }
         .drawingGroup()
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .black, location: 0.16),
+                    .init(color: .black, location: 0.84),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
     }
 }
 
@@ -466,6 +511,19 @@ struct EdithSuperAgentOverlay: View {
                 routeCurrentPrompt()
             }
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard previewPhase == nil else { return }
+                    let dy = value.translation.height
+                    let dx = abs(value.translation.width)
+                    if dy > 90 && dy > dx * 1.4 {
+                        EdithHaptics.impact(2)
+                        voice.cancel()
+                        onDismiss()
+                    }
+                }
+        )
         .onDisappear {
             if previewPhase == nil {
                 voice.cancel()
@@ -578,6 +636,42 @@ struct EdithSuperAgentOverlay: View {
                     .onSubmit { routeCurrentPrompt() }
             } else {
                 VStack(spacing: DS.s2) {
+                    if !relay.sessions.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: DS.s2) {
+                                ForEach(relay.sessions.prefix(3)) { session in
+                                    Button {
+                                        EdithHaptics.selection()
+                                        draft = "Tell \(session.displayTitle) to summarize progress"
+                                        routeCurrentPrompt()
+                                    } label: {
+                                        HStack(spacing: DS.s1) {
+                                            Circle()
+                                                .fill(
+                                                    !session.gates.isEmpty
+                                                        ? Theme.warning
+                                                        : (session.status == "Running" || session.effectiveActivity?.isWorking == true
+                                                            ? Theme.accent
+                                                            : Theme.muted)
+                                                )
+                                                .frame(width: 6, height: 6)
+                                            BrandMark(name: session.displayTitle, size: 16)
+                                            Text(session.repo ?? session.displayTitle)
+                                                .font(Theme.micro.weight(.medium))
+                                                .foregroundStyle(Theme.ink)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, DS.s2)
+                                        .padding(.vertical, DS.s1)
+                                        .background(Theme.surface.opacity(0.9), in: Capsule())
+                                        .overlay { Capsule().strokeBorder(Theme.line, lineWidth: DS.hairline) }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.bottom, DS.s1)
+                    }
                     suggestionChip("What’s running?")
                     if let first = relay.sessions.first {
                         suggestionChip("Tell \(first.displayTitle) to summarize progress")
@@ -884,6 +978,7 @@ struct EdithSuperAgentOverlay: View {
                         }
                     }
                     .onEnded { _ in
+                        EdithHaptics.impact(2)
                         voice.cancel()
                         withAnimation(.easeOut(duration: 0.25)) {
                             cancelTension = 0.0
@@ -914,16 +1009,19 @@ struct EdithSuperAgentOverlay: View {
     }
 
     private func beginListening() async {
+        EdithHaptics.impact(0)
         draft = ""
         keyboardMode = false
         phase = .listening
         await voice.start()
         if let err = voice.errorMessage, !voice.isRecording {
+            EdithHaptics.notify(success: false)
             phase = .error(err)
         }
     }
 
     private func routeCurrentPrompt() {
+        EdithHaptics.selection()
         let intent = SuperAgentRouter.route(draft, sessions: relay.sessions, liveFeed: relay.liveFeed)
         withAnimation(reduceMotion ? nil : DS.springContent) {
             phase = .routed(intent)
@@ -947,8 +1045,10 @@ struct EdithSuperAgentOverlay: View {
         let ok = await model.send(.steer(prompt), to: session)
         await sweep
         if !ok {
+            EdithHaptics.notify(success: false)
             phase = .error(model.problem ?? "Couldn’t send to \(session.displayTitle).")
         } else {
+            EdithHaptics.notify(success: true)
             draft = ""
             withAnimation(reduceMotion ? nil : DS.springContent) {
                 phase = .confirmed(message: "Sent to \(session.displayTitle)", target: session)
@@ -962,8 +1062,10 @@ struct EdithSuperAgentOverlay: View {
         let ok = await model.send(.decide(gate, approve ? .approve : .deny), to: session)
         await sweep
         if !ok {
+            EdithHaptics.notify(success: false)
             phase = .error(model.problem ?? "Couldn’t deliver decision to \(session.displayTitle).")
         } else {
+            EdithHaptics.notify(success: true)
             draft = ""
             withAnimation(reduceMotion ? nil : DS.springContent) {
                 phase = .confirmed(

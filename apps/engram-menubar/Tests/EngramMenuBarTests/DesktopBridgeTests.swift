@@ -195,6 +195,36 @@ final class DesktopBridgeTests: XCTestCase {
         XCTAssertFalse(DesktopActivityClassifier.looksLikeStopButton(title: "Nonstop mode", description: nil))
     }
 
+    func testActivityClassifierSpatialFilteringExcludesSidebarsAndFooter() {
+        let composerFrame = CGRect(x: 300, y: 680, width: 600, height: 64)
+        let snippets = [
+            // Left sidebar chrome (outside chat column)
+            DesktopTextSnippet(text: "50 of 58 tasks done", frame: CGRect(x: 16, y: 200, width: 180, height: 18)),
+            DesktopTextSnippet(text: "Threads", frame: CGRect(x: 16, y: 120, width: 120, height: 18)),
+            // Right git sidebar chrome (outside chat column)
+            DesktopTextSnippet(text: "Select a repository to see its changes", frame: CGRect(x: 980, y: 240, width: 220, height: 32)),
+            // Footer pills at or below composer top
+            DesktopTextSnippet(text: "Opus 5.5", frame: CGRect(x: 310, y: 748, width: 90, height: 18)),
+            DesktopTextSnippet(text: "Medium", frame: CGRect(x: 410, y: 748, width: 70, height: 18)),
+            // Real chat snippets above composer in the chat column (intentionally out of order)
+            DesktopTextSnippet(text: "Finished updating the spatial filter logic.", frame: CGRect(x: 320, y: 520, width: 420, height: 22)),
+            DesktopTextSnippet(text: "Running cargo test --workspace now.", frame: CGRect(x: 320, y: 310, width: 380, height: 22)),
+        ]
+        let result = DesktopActivityClassifier.classify(
+            stopButtonDetected: false,
+            hasBusyIndicator: false,
+            snippets: snippets,
+            composerFrame: composerFrame,
+            composerValue: nil,
+            appLabel: "Claude Desktop"
+        )
+        XCTAssertEqual(result.feedLines, [
+            "Running cargo test --workspace now.",
+            "Finished updating the spatial filter logic.",
+        ])
+        XCTAssertEqual(result.activityDetail, "Finished updating the spatial filter logic.")
+    }
+
     func testSuperAgentAndLiveFeedLightAndDarkSnapshots() throws {
         // Verify JSON decoding for liveActivity + recentFeed and SuperAgentRouteResponse.
         let sessionJSON = """

@@ -2589,6 +2589,7 @@ mod hub_mux {
         ide_transcript_cursors: HashMap<String, u64>,
         desktop_transcript_cursors: HashMap<String, u64>,
         sent_activity: HashMap<String, String>,
+        pty_feed: HashMap<String, (VecDeque<String>, i64)>,
         emitted_steer_failures: HashSet<String>,
         emitted_handoff_notices: HashSet<String>,
     }
@@ -3423,6 +3424,7 @@ mod hub_mux {
                 ide_transcript_cursors: HashMap::new(),
                 desktop_transcript_cursors: HashMap::new(),
                 sent_activity: HashMap::new(),
+                pty_feed: HashMap::new(),
                 emitted_steer_failures: HashSet::new(),
                 emitted_handoff_notices: HashSet::new(),
             }
@@ -3856,6 +3858,7 @@ mod hub_mux {
                     .retain(|k, _| active_ids.contains(k));
                 self.sent_activity.retain(|k, _| active_ids.contains(k));
             }
+            self.pty_feed.retain(|k, _| active_ids.contains(k));
             let home = self.home.clone();
             for (id, session) in &self.sessions {
                 let Source::Mac {
@@ -4018,7 +4021,7 @@ mod hub_mux {
                             line,
                             crate::super_agent::MAX_ACTIVITY_FEED_TEXT_BYTES,
                         );
-                        if !text.is_empty() {
+                        if !text.is_empty() && !crate::super_agent::is_trivial_feed_text(&text) {
                             feed.push(crate::super_agent::LiveFeedLine {
                                 role: "assistant".to_string(),
                                 title: Some(crate::desktop_bridge::desktop_runtime_label(&runtime).to_string()),
@@ -4052,7 +4055,7 @@ mod hub_mux {
                             raw,
                             crate::super_agent::MAX_ACTIVITY_FEED_TEXT_BYTES,
                         );
-                        if !text.is_empty() {
+                        if !text.is_empty() && !crate::super_agent::is_trivial_feed_text(&text) {
                             feed.push(crate::super_agent::LiveFeedLine {
                                 role: role.to_string(),
                                 title: entry.title.clone(),
@@ -4100,6 +4103,35 @@ mod hub_mux {
                             }
                             _ => {}
                         }
+                    }
+                }
+
+                if feed.is_empty()
+                    && matches!(session.view.source, Source::Pty { .. })
+                    && let Some((lines, last_ts)) = self.pty_feed.get(id)
+                    && !lines.is_empty()
+                {
+                    since_ms = (*last_ts).max(0);
+                    for line in lines {
+                        feed.push(crate::super_agent::LiveFeedLine {
+                            role: "tool_result".to_string(),
+                            title: Some("Terminal".to_string()),
+                            text: line.clone(),
+                            timestamp_ms: *last_ts,
+                        });
+                    }
+                    if session.view.status == SessionStatus::Running {
+                        phase = if now.saturating_sub(*last_ts) < 5_000 {
+                            "responding".to_string()
+                        } else {
+                            "thinking".to_string()
+                        };
+                    }
+                    if let Some(last) = lines.back() {
+                        detail = Some(crate::super_agent::sanitize_activity_text(
+                            last,
+                            crate::super_agent::MAX_ACTIVITY_DETAIL_BYTES,
+                        ));
                     }
                 }
 
@@ -4538,6 +4570,29 @@ mod hub_mux {
                         .is_ok()
                     {
                         s.revision = Some(rev);
+                        // Capture last non-empty ANSI-free redacted terminal lines for live feed loaders.
+                        let ts = now_ms();
+                        let entry = self
+                            .pty_feed
+                            .entry(id.clone())
+                            .or_insert_with(|| (VecDeque::new(), ts));
+                        for dirty in &frame.patch.dirty_rows {
+                            let clean = crate::super_agent::sanitize_activity_text(
+                                &dirty.text,
+                                crate::super_agent::MAX_ACTIVITY_FEED_TEXT_BYTES,
+                            );
+                            if clean.is_empty() || crate::super_agent::is_trivial_feed_text(&clean) {
+                                continue;
+                            }
+                            if entry.0.back().map(String::as_str) == Some(clean.as_str()) {
+                                continue;
+                            }
+                            if entry.0.len() >= crate::super_agent::MAX_ACTIVITY_FEED_LINES {
+                                entry.0.pop_front();
+                            }
+                            entry.0.push_back(clean);
+                            entry.1 = ts;
+                        }
                         // Best effort: a lost overlay never corrupts the text.
                         let _ = output.styles(&s.engine, &frame);
                     } else {

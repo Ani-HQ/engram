@@ -3477,4 +3477,97 @@ describe('remote session spawn and cross-host handoff', () => {
     expect(footer).toBeDefined();
     expect(footer!.textContent).toContain('Running cargo test --workspace');
   });
+
+  test('Super-Agent gate confirm calls selectSession + decideGate with Approve/Deny casing and Escape clears preview', async () => {
+    const calls: { selected: string[]; gates: Array<[string, string, string]> } = { selected: [], gates: [] };
+    const doc = globalThis.document as unknown as {
+      addEventListener?: (t: string, fn: (e: unknown) => void) => void;
+      removeEventListener?: (t: string, fn: (e: unknown) => void) => void;
+    };
+    const keyListeners: Array<(e: unknown) => void> = [];
+    const origAdd = doc.addEventListener;
+    const origRemove = doc.removeEventListener;
+    doc.addEventListener = (t: string, fn: (e: unknown) => void) => {
+      if (t === 'keydown') keyListeners.push(fn);
+    };
+    doc.removeEventListener = (t: string, fn: (e: unknown) => void) => {
+      if (t === 'keydown') {
+        const i = keyListeners.indexOf(fn);
+        if (i >= 0) keyListeners.splice(i, 1);
+      }
+    };
+
+    try {
+      const baseClient = createRemoteControlClient({ baseUrl: 'http://127.0.0.1:0', autoReconnect: false });
+      const fakeState = {
+        ...baseClient.getState(),
+        authState: 'ready',
+        paired: true,
+        sessions: [
+          {
+            id: 's-cc-1',
+            agent: 'claude-code',
+            label: 'Claude Code',
+            repo: 'commerce',
+            status: 'WaitingPermission',
+            gates: [{ gate_id: 'g-1', state: 'pending', summary: 'Run cargo test' }],
+            transcript: [],
+            items: [],
+          },
+        ],
+      };
+      const fakeClient = Object.assign(Object.create(baseClient), {
+        getState: () => fakeState,
+        selectSession: (id: string) => { calls.selected.push(id); },
+        decideGate: async (sid: string, gid: string, decision: string) => {
+          calls.gates.push([sid, gid, decision]);
+          return { ok: true };
+        },
+        init: async () => {},
+        loadDevices: async () => {},
+        dispose: () => {},
+      });
+      const view = remoteControlView({ client: fakeClient });
+      const root = view.element as unknown as MockElement;
+      const input = walk(root).find(el => el.getAttribute('data-draft-key') === 'super-agent-prompt');
+      expect(input).toBeDefined();
+
+      // Submit "approve claude" -> preview -> Escape clears it
+      input!.value = 'approve claude';
+      const form = walk(root).find(el => el.tag === 'form' && walk(el).includes(input!));
+      expect(form).toBeDefined();
+      form!.dispatch('submit', { preventDefault() {} });
+      expect(walk(root).find(el => el.getAttribute('data-route-kind') === 'decideGate')).toBeDefined();
+
+      for (const fn of [...keyListeners]) fn({ key: 'Escape', preventDefault() {} });
+      expect(walk(root).find(el => el.getAttribute('data-route-kind') === 'decideGate')).toBeUndefined();
+
+      // Submit "approve claude" -> Approve once -> exact 'Approve' casing + selectSession
+      input!.value = 'approve claude';
+      form!.dispatch('submit', { preventDefault() {} });
+      const approveBtn = walk(root).find(el => el.tag === 'button' && el.textContent.trim() === 'Approve once');
+      expect(approveBtn).toBeDefined();
+      await approveBtn!.dispatch('click');
+      expect(calls.selected).toEqual(['s-cc-1']);
+      expect(calls.gates).toEqual([['s-cc-1', 'g-1', 'Approve']]);
+
+      // Submit "deny claude" -> Deny -> exact 'Deny' casing
+      input!.value = 'deny claude';
+      form!.dispatch('submit', { preventDefault() {} });
+      const denyBtn = walk(root).find(el => el.tag === 'button' && el.textContent.trim() === 'Deny');
+      expect(denyBtn).toBeDefined();
+      await denyBtn!.dispatch('click');
+      expect(calls.gates).toEqual([
+        ['s-cc-1', 'g-1', 'Approve'],
+        ['s-cc-1', 'g-1', 'Deny'],
+      ]);
+
+      view.dispose();
+      expect(keyListeners.length).toBe(0);
+      baseClient.dispose();
+    } finally {
+      doc.addEventListener = origAdd;
+      doc.removeEventListener = origRemove;
+    }
+  });
 });

@@ -136,23 +136,87 @@ pub fn global_live_activity() -> &'static Mutex<LiveActivityStore> {
     &LIVE_ACTIVITY_STORE
 }
 
+pub(crate) fn strip_markdown_inline(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip leading heading hashes or blockquote markers
+    loop {
+        let next = if let Some(rest) = s.strip_prefix('#') {
+            rest.trim_start_matches('#').trim_start()
+        } else if let Some(rest) = s.strip_prefix('>') {
+            rest.trim_start()
+        } else {
+            break;
+        };
+        s = next.to_string();
+    }
+    // Convert markdown links [label](url) -> label
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        if let Some(close_bracket) = after_open.find("](") {
+            let label = &after_open[..close_bracket];
+            let after_paren = &after_open[close_bracket + 2..];
+            if let Some(close_paren) = after_paren.find(')') {
+                out.push_str(label);
+                rest = &after_paren[close_paren + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    // Strip inline emphasis / code delimiters (`**`, `__`, `` ` ``)
+    out.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+}
+
+pub(crate) fn is_trivial_feed_text(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < 3 {
+        return true;
+    }
+    let lower = trimmed
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | ',' | ':'))
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ok" | "done" | "true" | "false" | "null" | "{}" | "[]"
+    )
+}
+
 pub fn sanitize_activity_text(raw: &str, max_bytes: usize) -> String {
     let redacted = redact_secrets(raw);
-    let collapsed = redacted
-        .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\r' | '\t') {
-                ' '
-            } else {
-                c
+    // Strip ANSI CSI escape sequences and control chars before collapsing whitespace.
+    let mut cleaned = String::with_capacity(redacted.len());
+    let mut chars = redacted.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
             }
-        })
-        .filter(|c| {
-            let cp = *c as u32;
-            cp >= 0x20 && !(0x7f..=0x9f).contains(&cp)
-        })
-        .collect::<String>();
-    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+            cleaned.push(' ');
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            cleaned.push(' ');
+            continue;
+        }
+        let cp = ch as u32;
+        if cp >= 0x20 && !(0x7f..=0x9f).contains(&cp) {
+            cleaned.push(ch);
+        }
+    }
+    let stripped = strip_markdown_inline(&cleaned);
+    let trimmed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if trimmed.len() <= max_bytes {
         trimmed
     } else {
@@ -679,5 +743,26 @@ mod tests {
             }
             other => panic!("expected gate decision preview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sanitizes_markdown_ansi_and_detects_trivial_feed_text() {
+        assert_eq!(
+            sanitize_activity_text("### **Updated** [FleetView](https://example.com) with `Canvas`", 120),
+            "Updated FleetView with Canvas"
+        );
+        assert_eq!(
+            sanitize_activity_text("> __Note__: \x1b[32mgreen output\x1b[0m\nnext line", 120),
+            "Note: green output next line"
+        );
+        assert!(is_trivial_feed_text("OK"));
+        assert!(is_trivial_feed_text("done."));
+        assert!(is_trivial_feed_text("true"));
+        assert!(is_trivial_feed_text("false"));
+        assert!(is_trivial_feed_text("null"));
+        assert!(is_trivial_feed_text("{}"));
+        assert!(is_trivial_feed_text("[]"));
+        assert!(is_trivial_feed_text("hi"));
+        assert!(!is_trivial_feed_text("Compiling engramd v0.1.0"));
     }
 }

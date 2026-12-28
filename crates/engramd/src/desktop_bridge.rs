@@ -464,15 +464,18 @@ impl DesktopBridgeStore {
                 let activity_detail = item
                     .get("activityDetail")
                     .and_then(Value::as_str)
-                    .map(|d| sanitize_single_line(d, MAX_ACTIVITY_DETAIL_BYTES))
-                    .filter(|d| !d.is_empty());
+                    .map(|d| crate::super_agent::sanitize_activity_text(d, MAX_ACTIVITY_DETAIL_BYTES))
+                    .filter(|d| !d.is_empty() && !crate::super_agent::is_trivial_feed_text(d));
                 let mut feed_lines: Vec<String> = Vec::new();
                 let mut seen_lines: HashSet<String> = HashSet::new();
                 if let Some(raw_lines) = item.get("feedLines").and_then(Value::as_array) {
                     for line in raw_lines.iter().take(MAX_FEED_LINES * 2) {
                         if let Some(s) = line.as_str() {
-                            let clean = sanitize_single_line(s, MAX_FEED_LINE_BYTES);
-                            if !clean.is_empty() && seen_lines.insert(clean.to_ascii_lowercase()) {
+                            let clean = crate::super_agent::sanitize_activity_text(s, MAX_FEED_LINE_BYTES);
+                            if !clean.is_empty()
+                                && !crate::super_agent::is_trivial_feed_text(&clean)
+                                && seen_lines.insert(clean.to_ascii_lowercase())
+                            {
                                 feed_lines.push(clean);
                                 if feed_lines.len() >= MAX_FEED_LINES {
                                     break;

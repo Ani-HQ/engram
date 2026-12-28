@@ -2003,12 +2003,28 @@ fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoc
         }
 
         // Honest fallback from recentTools / lastSummary when no transcript feed exists yet.
-        let last_tool = obj
+        let raw_last_tool = obj
             .get("recentTools")
             .and_then(Value::as_array)
             .and_then(|a| a.last())
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (last_tool, tool_detail_override): (Option<String>, Option<String>) = match raw_last_tool {
+            Some(t) if t.eq_ignore_ascii_case("mcp active") => {
+                (None, Some("MCP connected".to_string()))
+            }
+            Some(t)
+                if matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "running" | "working" | "idle" | "active" | "thinking" | "generating" | "waiting"
+                ) =>
+            {
+                (None, None)
+            }
+            Some(t) => (Some(t.to_string()), None),
+            None => (None, None),
+        };
         let state_str = obj
             .get("sessionState")
             .and_then(Value::as_str)
@@ -2031,7 +2047,15 @@ fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoc
                 obj.get("lastSummary")
                     .and_then(Value::as_str)
                     .map(|s| crate::super_agent::sanitize_activity_text(s, 120))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !crate::super_agent::is_trivial_feed_text(s))
+            })
+            .or(tool_detail_override)
+            .or_else(|| {
+                if matches!(state_str, "working" | "running" | "active") {
+                    Some("Working…".to_string())
+                } else {
+                    None
+                }
             });
         obj.insert(
             "liveActivity".into(),

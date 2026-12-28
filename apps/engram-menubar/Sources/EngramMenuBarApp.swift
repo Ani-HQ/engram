@@ -6828,11 +6828,11 @@ struct ActiveSessionCard: View {
                     EdithPixelLoader(
                         variant: session.liveActivity?.phase == "running_tool" ? .drive : .dots,
                         size: 12,
-                        label: session.liveActivity?.displayLabel ?? "Working",
+                        label: MarkdownFormatter.stripSyntax(session.liveActivity?.displayLabel ?? "Working"),
                         fixedPhase: renderContext.frozen ? 0.35 : nil,
                         tint: EdithBrand.accent
                     )
-                    Text(session.liveActivity?.displayLabel ?? session.latestFeedText ?? "Working…")
+                    Text(MarkdownFormatter.stripSyntax(session.liveActivity?.displayLabel ?? session.latestFeedText ?? "Working…"))
                         .font(EdithTokens.Typography.metadata)
                         .foregroundStyle(EdithBrand.ink)
                         .lineLimit(1)
@@ -6846,7 +6846,7 @@ struct ActiveSessionCard: View {
                     in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
                 )
             } else if let latest = session.latestFeedText, !feedOpen {
-                Text(latest)
+                Text(MarkdownFormatter.stripSyntax(latest))
                     .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .lineLimit(1)
@@ -6857,18 +6857,26 @@ struct ActiveSessionCard: View {
                 VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
                     ForEach(feed.suffix(5)) { line in
                         HStack(alignment: .top, spacing: EdithTokens.Space.xs) {
-                            Circle()
-                                .fill(line.role == "tool_use" ? EdithBrand.warning : EdithBrand.accent)
-                                .frame(width: 5, height: 5)
-                                .padding(.top, 5)
+                            Image(systemName: Self.feedRoleSymbol(line.role))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(line.role == "tool_use" ? EdithBrand.warning : EdithBrand.accent)
+                                .frame(width: 12, height: 12)
+                                .padding(.top, 2)
                             VStack(alignment: .leading, spacing: 1) {
-                                if let title = line.title, !title.isEmpty {
-                                    Text(title)
+                                HStack(spacing: EdithTokens.Space.xs) {
+                                    if let title = line.title, !title.isEmpty {
+                                        Text(title)
+                                            .font(EdithTokens.Typography.compact)
+                                            .foregroundStyle(EdithBrand.muted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(Self.compactRelativeTime(timestampMs: line.timestampMs, now: renderContext.now ?? Date()))
                                         .font(EdithTokens.Typography.compact)
                                         .foregroundStyle(EdithBrand.muted)
-                                        .lineLimit(1)
+                                        .monospacedDigit()
                                 }
-                                Text(line.text)
+                                Text(MarkdownFormatter.stripSyntax(line.text))
                                     .font(EdithTokens.Typography.metadata)
                                     .foregroundStyle(EdithBrand.ink)
                                     .lineLimit(2)
@@ -6961,6 +6969,28 @@ struct ActiveSessionCard: View {
             }
         }
         .onHover { hovered = $0 }
+    }
+
+    static func feedRoleSymbol(_ role: String) -> String {
+        switch role.lowercased() {
+        case "tool_use":
+            return "terminal"
+        case "thinking":
+            return "brain"
+        default:
+            return "sparkles"
+        }
+    }
+
+    static func compactRelativeTime(timestampMs: Int64, now: Date) -> String {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let deltaSec = max(0, (nowMs - timestampMs) / 1000)
+        if deltaSec < 15 { return "Now" }
+        if deltaSec < 60 { return "\(deltaSec)s" }
+        let mins = deltaSec / 60
+        if mins < 60 { return "\(mins)m" }
+        let hrs = mins / 60
+        return "\(hrs)h"
     }
 }
 
