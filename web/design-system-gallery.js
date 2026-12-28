@@ -1,7 +1,7 @@
 import {
   resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard,
   uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill, busyButtonContent,
-  glideMenu, pixelLoader, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence, renderRichText,
+  glideMenu, pixelLoader, activityLoader, liveFeedStrip, superAgentBar, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence, renderRichText,
 } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
@@ -1279,5 +1279,17 @@ if (richChatGallery) {
         '> [!CAUTION] Never emit raw HTML or internal hook event names into user transcripts.',
       ].join('\n'), { compact: true }),
     ]),
+    panelCard('Live activity loader, cross-agent feed & super-agent bar', [
+      activityLoader('Running cargo test --workspace', { elapsed: '0:14' }),
+      liveFeedStrip([
+        { sessionId: 'demo-agy', label: 'Antigravity', phase: 'working', text: 'Compiling Metal refraction shaders', timeLabel: 'Now' },
+        { sessionId: 'demo-cc', label: 'Claude Code', phase: 'waiting', text: 'Waiting for approval: cargo test', timeLabel: '1m' },
+      ]),
+      superAgentBar({
+        state: 'confirmed',
+        statusText: '2 working · 1 waiting',
+        confirmedText: 'Sent to Antigravity · engram',
+      }),
+    ].filter(Boolean)),
   );
 }

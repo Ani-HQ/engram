@@ -3,17 +3,20 @@
 import { icon } from './icons.js';
 import { agentVisual, visualIcon } from './tooling.js';
 import {
+  activityLoader,
   autonomySwitch,
   banner,
   diffView,
   emptyState,
   identityMark,
+  liveFeedStrip,
   pill,
   pixelLoader,
   qrPairCard,
   renderRichText,
   showToast,
   slidingIndicator,
+  superAgentBar,
   surfaceCard,
   taintBanner,
   terminalGrid,
@@ -29,6 +32,7 @@ import {
   hostKindMeta,
   hostProviderMeta,
   inferHomeFromCatalog,
+  routeSuperAgentCommand,
   statusMeta,
   tierMeta,
   validateCloudRepoUrl,
@@ -1460,6 +1464,11 @@ export function renderSessionStrip(sessions, activeId, metrics, { onSelect } = {
           st.label,
           pill(tier.label, { tone: tier.tone }),
         ),
+        (session.liveActivity && ['working', 'running', 'generating', 'thinking', 'running_tool', 'responding'].includes(session.liveActivity.phase))
+          ? activityLoader(session.liveActivity.detail || session.liveActivity.latestFeed || 'Working…', { className: 'ds-rc-chip-loader' })
+          : (session.liveActivity?.latestFeed
+              ? h('span', { class: 'ds-rc-session-feed' }, session.liveActivity.latestFeed)
+              : null),
       ),
     );
     list.append(chip);
@@ -2103,6 +2112,29 @@ export function renderCardsStream(session, {
     }
   }
 
+  const isActivelyWorking = session.status === 'Running'
+    || (session.liveActivity && ['working', 'running', 'generating', 'thinking', 'running_tool', 'responding'].includes(session.liveActivity.phase));
+  if (isActivelyWorking && tier.id !== 'LivePty') {
+    const label = session.liveActivity?.detail
+      || (session.liveActivity?.tool ? `Running ${session.liveActivity.tool}…` : null)
+      || (session.liveActivity?.phase === 'running_tool' ? 'Running tool…' : null)
+      || (session.liveActivity?.phase === 'generating' ? 'Generating…' : null)
+      || (session.liveActivity?.phase === 'responding' ? 'Responding…' : null)
+      || 'Thinking…';
+    const sinceMs = Number(session.liveActivity?.sinceMs || 0);
+    const elapsedSec = sinceMs > 0 ? Math.max(0, Math.floor((Date.now() - sinceMs) / 1000)) : 0;
+    const elapsed = elapsedSec > 0 && elapsedSec < 3600
+      ? `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`
+      : '';
+    stream.append(
+      h(
+        'div',
+        { class: 'ds-rc-live-footer', 'data-live-footer': 'true' },
+        activityLoader(label, { elapsed }),
+      ),
+    );
+  }
+
   if (tier.id === 'ObservedHook') {
     const canContinue = Boolean(canSpawn && typeof onContinueInteractively === 'function');
     const customReason = typeof session?.readOnlyReason === 'string' ? session.readOnlyReason.trim() : '';
@@ -2183,6 +2215,12 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
   const surfaceNotes = new Map();
   const surfaceFeedback = new Map();
   let voiceState = 'idle';
+  let superAgentState = 'idle';
+  let superAgentPrompt = '';
+  let superAgentRoute = null;
+  let superAgentConfirmed = '';
+  let superAgentRecognition = null;
+  const SpeechRec = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition || null;
   let voiceStatusText = 'Local microphone preview · Audio stays here.';
   let mediaRecorder = null;
   let mediaStream = null;
@@ -3082,6 +3120,214 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     nodes.push(
       renderSessionStrip(state.sessions, active.id, state.demoMode ? state.metrics : null, {
         onSelect: id => client.selectSession(id),
+      }),
+    );
+
+    const feedEvents = (Array.isArray(state.liveFeed) ? state.liveFeed : []).map(ev => {
+      const secs = ev.timestampMs ? Math.max(0, Math.floor((Date.now() - ev.timestampMs) / 1000)) : 0;
+      const timeLabel = secs < 15 ? 'Now' : secs < 60 ? `${secs}s` : secs < 3600 ? `${Math.floor(secs / 60)}m` : `${Math.floor(secs / 3600)}h`;
+      return { ...ev, timeLabel };
+    });
+    const feedStripNode = liveFeedStrip(feedEvents, {
+      title: 'Live agent feed',
+      onSelect: sid => client.selectSession(sid),
+    });
+    if (feedStripNode) nodes.push(feedStripNode);
+
+    const workingCount = state.sessions.filter(s =>
+      s.status === 'Running' || ['working', 'running', 'generating', 'thinking', 'running_tool', 'responding'].includes(s.liveActivity?.phase),
+    ).length;
+    const waitingCount = state.sessions.reduce((acc, s) => acc + (s.gates || []).filter(g => g.state === 'pending').length, 0);
+    const superStatus = superAgentState === 'listening'
+      ? 'Listening…'
+      : superAgentState === 'dispatching'
+        ? 'Routing…'
+        : superAgentState === 'cancel'
+          ? 'Cancelled'
+          : workingCount > 0 && waitingCount > 0
+            ? `${workingCount} working · ${waitingCount} waiting`
+            : workingCount > 0
+              ? `${workingCount} working`
+              : waitingCount > 0
+                ? `${waitingCount} waiting`
+                : 'Ask or steer any agent';
+
+    const buildSuperAgentPreview = () => {
+      if (!superAgentRoute) return null;
+      const r = superAgentRoute;
+      if (r.kind === 'summary') {
+        return h(
+          'div',
+          { class: 'ds-super-agent-preview', 'data-route-kind': 'summary' },
+          h('strong', {}, r.headline),
+          ...(r.lines || []).slice(0, 5).map(line => h('span', { class: 'ds-rc-session-meta' }, line)),
+          h('div', { class: 'ds-super-agent-actions' },
+            h('button', { type: 'button', class: 'ds-button', onclick: () => { superAgentRoute = null; superAgentState = 'idle'; render(); } }, 'Close'),
+          ),
+        );
+      }
+      if (r.kind === 'steer') {
+        return h(
+          'div',
+          { class: 'ds-super-agent-preview', 'data-route-kind': 'steer' },
+          h('strong', {}, `${r.target.label}${r.target.repo ? ` · ${r.target.repo}` : ''}`),
+          h('span', { class: 'ds-rc-session-meta' }, r.prompt),
+          h('div', { class: 'ds-super-agent-actions' },
+            h('button', {
+              type: 'button',
+              class: 'ds-button ds-rc-gate-deny',
+              onclick: () => {
+                superAgentRoute = null;
+                superAgentState = 'cancel';
+                render();
+                setTimeout(() => { if (!disposed && superAgentState === 'cancel') { superAgentState = 'idle'; render(); } }, 650);
+              },
+            }, 'Cancel'),
+            h('button', {
+              type: 'button',
+              class: 'ds-button primary',
+              onclick: () => {
+                superAgentState = 'dispatching';
+                render();
+                const res = client.sendSteer(r.target.id, r.prompt);
+                if (res?.ok !== false) {
+                  superAgentRoute = null;
+                  superAgentPrompt = '';
+                  draftValues.delete('super-agent-prompt');
+                  superAgentState = 'confirmed';
+                  superAgentConfirmed = `Sent to ${r.target.label}${r.target.repo ? ` · ${r.target.repo}` : ''}`;
+                } else {
+                  superAgentState = 'idle';
+                  safeToast('Couldn’t steer that session tier.', 'warning');
+                }
+                render();
+              },
+            }, 'Send'),
+          ),
+        );
+      }
+      if (r.kind === 'decideGate') {
+        return h(
+          'div',
+          { class: 'ds-super-agent-preview', 'data-route-kind': 'decideGate' },
+          h('strong', {}, `${r.approve ? 'Approve' : 'Deny'} ${r.session.label}?`),
+          h('span', { class: 'ds-rc-session-meta' }, r.gate.summary || 'Pending permission'),
+          h('div', { class: 'ds-super-agent-actions' },
+            h('button', {
+              type: 'button',
+              class: 'ds-button ds-rc-gate-deny',
+              onclick: () => { superAgentRoute = null; superAgentState = 'cancel'; render(); },
+            }, 'Cancel'),
+            h('button', {
+              type: 'button',
+              class: 'ds-button primary',
+              onclick: async () => {
+                superAgentState = 'dispatching';
+                render();
+                const res = await client.decideGate(r.session.id, r.gate.gate_id, r.approve ? 'approve' : 'deny');
+                if (res?.ok !== false) {
+                  superAgentRoute = null;
+                  superAgentPrompt = '';
+                  draftValues.delete('super-agent-prompt');
+                  superAgentState = 'confirmed';
+                  superAgentConfirmed = `${r.approve ? 'Approved' : 'Denied'} ${r.session.label}`;
+                } else {
+                  superAgentState = 'idle';
+                  safeToast('Couldn’t decide that gate.', 'warning');
+                }
+                render();
+              },
+            }, r.approve ? 'Approve once' : 'Deny'),
+          ),
+        );
+      }
+      if (r.kind === 'ambiguous') {
+        return h(
+          'div',
+          { class: 'ds-super-agent-preview', 'data-route-kind': 'ambiguous' },
+          h('strong', {}, r.message),
+          h('div', { class: 'ds-super-agent-actions' },
+            ...(r.candidates || []).slice(0, 4).map(c => h('button', {
+              type: 'button',
+              class: 'ds-button',
+              onclick: () => {
+                superAgentRoute = { kind: 'steer', target: c, prompt: r.prompt, confidence: 'high' };
+                render();
+              },
+            }, `${c.label}${c.repo ? ` · ${c.repo}` : ''}`)),
+            h('button', { type: 'button', class: 'ds-button', onclick: () => { superAgentRoute = null; superAgentState = 'idle'; render(); } }, 'Cancel'),
+          ),
+        );
+      }
+      return h(
+        'div',
+        { class: 'ds-super-agent-preview', 'data-route-kind': 'empty' },
+        h('span', { class: 'ds-rc-session-meta' }, r.message),
+        h('div', { class: 'ds-super-agent-actions' },
+          h('button', { type: 'button', class: 'ds-button', onclick: () => { superAgentRoute = null; superAgentState = 'idle'; render(); } }, 'Close'),
+        ),
+      );
+    };
+
+    nodes.push(
+      superAgentBar({
+        state: superAgentState,
+        statusText: superStatus,
+        value: superAgentPrompt,
+        iconNode: icon('sparkles', { size: 14 }),
+        voiceSupported: Boolean(SpeechRec),
+        confirmedText: superAgentConfirmed,
+        previewNode: buildSuperAgentPreview(),
+        onSubmit: text => {
+          superAgentPrompt = text;
+          superAgentConfirmed = '';
+          superAgentRoute = routeSuperAgentCommand(text, state.sessions);
+          superAgentState = 'idle';
+          render();
+        },
+        onVoice: () => {
+          if (!SpeechRec) return;
+          if (superAgentState === 'listening' && superAgentRecognition) {
+            superAgentRecognition.stop();
+            return;
+          }
+          const rec = new SpeechRec();
+          superAgentRecognition = rec;
+          rec.continuous = false;
+          rec.interimResults = true;
+          superAgentState = 'listening';
+          superAgentConfirmed = '';
+          render();
+          rec.onresult = ev => {
+            const transcript = Array.from(ev.results || []).map(r => r[0]?.transcript || '').join('').trim();
+            if (transcript) {
+              superAgentPrompt = transcript;
+              draftValues.set('super-agent-prompt', transcript);
+              const inputEl = root.querySelector('[data-draft-key="super-agent-prompt"]');
+              if (inputEl) inputEl.value = transcript;
+            }
+          };
+          rec.onend = () => {
+            superAgentRecognition = null;
+            superAgentState = 'idle';
+            if (superAgentPrompt.trim()) {
+              superAgentRoute = routeSuperAgentCommand(superAgentPrompt, client.getState().sessions);
+            }
+            render();
+          };
+          rec.onerror = () => {
+            superAgentRecognition = null;
+            superAgentState = 'idle';
+            render();
+          };
+          try { rec.start(); } catch { superAgentState = 'idle'; render(); }
+        },
+        onCancel: () => {
+          superAgentRoute = null;
+          superAgentConfirmed = '';
+          superAgentState = 'idle';
+          render();
+        },
       }),
     );
 

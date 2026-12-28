@@ -1409,6 +1409,8 @@ export function buildDemoSessions(nowMs = Date.now()) {
 // to change a session ID, tier or gate. A read-only hint may disable input.
 // Device grants are enforced independently by the host.
 const SESSION_RECORD = '\x1eedith-session:';
+const ACTIVITY_RECORD = '\x1eedith-activity:';
+const MAX_LIVE_FEED_EVENTS = 25;
 const HOST_SESSION_ID = 'edith-host';
 const HOST_CATALOG_PREFIX = '\x1eedith-host-catalog:';
 const SPAWN_RESULT_PREFIX = '\x1eedith-spawn-result:';
@@ -2169,6 +2171,112 @@ function normalizeRemoteSession(raw, idx = 0) {
 /**
  * Controller state store for the Live Remote Control console (#remote).
  */
+export function routeSuperAgentCommand(rawPrompt, sessions = []) {
+  const cleaned = String(rawPrompt || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) {
+    return { kind: 'empty', message: 'Ask what’s running, approve a request, or tell an agent what to do.' };
+  }
+  const lower = cleaned.toLowerCase();
+  const normalized = lower.replace(/[?!.,]+$/g, '');
+  const list = Array.isArray(sessions) ? sessions : [];
+  const pendingGates = [];
+  for (const s of list) {
+    for (const g of s.gates || []) {
+      if (g.state === 'pending') pendingGates.push({ session: s, gate: g });
+    }
+  }
+  const isSummary = [
+    'status', 'summary', 'updates', 'update', 'fleet', 'agents',
+    "what's running", 'whats running', 'what is running',
+    "what's happening", 'whats happening', 'what is happening',
+    'who is waiting', "who's waiting", 'anything waiting',
+  ].includes(normalized) || normalized.startsWith("what's running") || normalized.startsWith('status of');
+
+  if (isSummary) {
+    const workingCount = list.filter(s =>
+      s.status === 'Running' || ['working', 'running', 'generating', 'thinking', 'running_tool', 'responding'].includes(s.liveActivity?.phase),
+    ).length;
+    const waitingCount = pendingGates.length + list.filter(s => s.status === 'WaitingPermission' || s.status === 'WaitingQuestion').length;
+    const headline = workingCount === 0 && waitingCount === 0
+      ? `${list.length} session${list.length === 1 ? '' : 's'} connected`
+      : workingCount > 0 && waitingCount === 0
+        ? `${workingCount} working · none waiting`
+        : workingCount === 0
+          ? `${waitingCount} waiting for you`
+          : `${workingCount} working · ${waitingCount} waiting for you`;
+    const lines = [
+      ...pendingGates.slice(0, 3).map(({ session, gate }) => `Needs approval · ${session.label} — ${gate.summary || 'Action'}`),
+      ...list.slice(0, 5).map(s => `${s.label}${s.repo ? ` · ${s.repo}` : ''} — ${s.liveActivity?.detail || s.liveActivity?.latestFeed || s.status || 'Idle'}`),
+    ];
+    return { kind: 'summary', headline, lines, workingCount, waitingCount };
+  }
+
+  const aliases = [
+    ['antigravity', ['antigravity', 'agy']],
+    ['claude-desktop', ['claude desktop']],
+    ['claude-code', ['claude code', 'claude']],
+    ['codex', ['codex']],
+    ['chatgpt', ['chatgpt', 'gpt']],
+    ['cursor', ['cursor app', 'cursor desktop', 'cursor']],
+    ['cursor-agent', ['cursor-agent', 'cursor agent']],
+    ['gemini', ['gemini cli', 'gemini']],
+  ];
+  const matchesAlias = (session, wanted) => {
+    const rt = String(session.agent || session.label || '').toLowerCase();
+    if (rt.includes(wanted)) return true;
+    if (wanted === 'claude-code') return rt.includes('claude');
+    if (wanted === 'antigravity') return rt.includes('agy') || rt.includes('antigravity');
+    if (wanted === 'chatgpt') return rt.includes('chat') || rt.includes('gpt');
+    return false;
+  };
+  const stripLead = text => text.replace(/^(hey edith[, ]*|edith[, ]*)/i, '')
+    .replace(/^(tell|ask|send to|message|ping|have|route to)\s+/i, '').trim();
+  const findAgent = text => {
+    const body = stripLead(text).replace(/^@/, '');
+    const bLower = body.toLowerCase();
+    for (const [rt, names] of aliases) {
+      for (const alias of names) {
+        if (bLower.startsWith(alias) && (bLower.length === alias.length || /[\s:,.\-]/.test(bLower[alias.length]))) {
+          const rest = body.slice(alias.length).replace(/^[\s:,\-—]+(to\s+|that\s+)?/i, '').trim();
+          return { rt, prompt: rest || cleaned };
+        }
+      }
+    }
+    return { rt: null, prompt: stripLead(text) || cleaned };
+  };
+
+  for (const [approve, verbs] of [[true, ['approve ', 'allow ', 'confirm ', 'accept ']], [false, ['deny ', 'reject ', 'decline ', 'block ']]]) {
+    const verb = verbs.find(v => lower.startsWith(v));
+    if (verb) {
+      const rest = lower.slice(verb.length).trim();
+      const { rt } = findAgent(rest);
+      const hit = pendingGates.find(({ session, gate }) =>
+        rt ? matchesAlias(session, rt) : (!rest || rest === 'it' || session.label.toLowerCase().includes(rest) || (gate.summary || '').toLowerCase().includes(rest)),
+      );
+      if (hit) {
+        return { kind: 'decideGate', session: hit.session, gate: hit.gate, approve, confidence: 'high' };
+      }
+      return { kind: 'empty', message: 'No matching pending approval found right now.' };
+    }
+  }
+
+  if (list.length === 0) return { kind: 'empty', message: 'No running sessions to route to yet.' };
+  const { rt, prompt } = findAgent(cleaned);
+  if (rt) {
+    const hits = list.filter(s => matchesAlias(s, rt));
+    if (hits.length === 1) return { kind: 'steer', target: hits[0], prompt, confidence: 'high' };
+    if (hits.length > 1) {
+      const byRepo = hits.find(s => s.repo && lower.includes(String(s.repo).toLowerCase()));
+      if (byRepo) return { kind: 'steer', target: byRepo, prompt, confidence: 'high' };
+      return { kind: 'ambiguous', prompt, message: `Multiple ${hits[0].label} sessions are running — pick one.`, candidates: hits };
+    }
+  }
+  const byRepo = list.find(s => s.repo && lower.includes(String(s.repo).toLowerCase()));
+  if (byRepo) return { kind: 'steer', target: byRepo, prompt, confidence: 'medium' };
+  if (list.length === 1) return { kind: 'steer', target: list[0], prompt, confidence: 'medium' };
+  return { kind: 'ambiguous', prompt, message: 'Which agent should receive this?', candidates: list.slice(0, 6) };
+}
+
 export function createRemoteControlClient({
   apiFetch = (...args) => globalThis.fetch(...args),
   now = () => Date.now(),
@@ -2247,6 +2355,7 @@ export function createRemoteControlClient({
     error: '',
     signingStatus: 'idle',
     pendingSnapshotSessions: [],
+    liveFeed: [],
   };
 
   function recomputeMetrics(nextState) {
@@ -3161,6 +3270,7 @@ export function createRemoteControlClient({
     if (transcriptBatch) {
       const normalized = normalizeTranscriptBatch(transcriptBatch);
       if (!normalized) return;
+      let pushedEv = null;
       updateSession(s => {
         const prevCursor = BigInt(parseUnsignedDecimalString(s.transcriptCursor) || '0');
         const nextCursor = BigInt(normalized.cursor);
@@ -3184,6 +3294,22 @@ export function createRemoteControlClient({
         if (unchanged) {
           return s;
         }
+        const latest = normalized.entries[normalized.entries.length - 1];
+        if (latest) {
+          const text = String(latest.body || latest.title || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+          if (text) {
+            const phase = latest.role === 'ToolUse' ? 'running_tool' : latest.role === 'Thinking' ? 'thinking' : 'responding';
+            pushedEv = {
+              id: `tx-${sessionId}-${latest.id || timestamp}`,
+              sessionId,
+              label: s.label || 'Agent',
+              repo: s.repo || '',
+              phase,
+              text: latest.role === 'ToolUse' && latest.title ? `Running ${latest.title}` : text,
+              timestampMs: Number(latest.timestamp_ms) || timestamp,
+            };
+          }
+        }
         return {
           ...s,
           transcript,
@@ -3191,6 +3317,14 @@ export function createRemoteControlClient({
           updatedAt: timestamp,
         };
       });
+      if (pushedEv) {
+        commit(prev => {
+          if (prev.liveFeed[0] && prev.liveFeed[0].sessionId === pushedEv.sessionId && prev.liveFeed[0].text === pushedEv.text) {
+            return prev;
+          }
+          return { ...prev, liveFeed: [pushedEv, ...prev.liveFeed].slice(0, MAX_LIVE_FEED_EVENTS) };
+        });
+      }
       return;
     }
 
@@ -3239,6 +3373,42 @@ export function createRemoteControlClient({
           }
           catch { return; }
           updateSession(s => ({ ...s, ...display, hubSession: true, updatedAt: timestamp }));
+          return;
+        }
+        if (!diff && out.Text.startsWith(ACTIVITY_RECORD)) {
+          let act;
+          try {
+            const raw = JSON.parse(out.Text.slice(ACTIVITY_RECORD.length));
+            const allowedPhases = new Set(['generating', 'thinking', 'running_tool', 'responding', 'waiting', 'idle']);
+            const phase = typeof raw?.phase === 'string' && allowedPhases.has(raw.phase) ? raw.phase : 'idle';
+            const detail = typeof raw?.detail === 'string' ? raw.detail.trim().slice(0, 160) : null;
+            const tool = typeof raw?.tool === 'string' ? raw.tool.trim().slice(0, 64) : null;
+            const latestFeed = typeof raw?.latestFeed === 'string' ? raw.latestFeed.trim().slice(0, 240) : null;
+            const sinceMs = Number.isFinite(Number(raw?.sinceMs)) ? Number(raw.sinceMs) : timestamp;
+            act = { phase, detail: detail || null, tool: tool || null, sinceMs, latestFeed: latestFeed || null };
+          } catch { return; }
+          commit(prev => {
+            const sessions = prev.sessions.map(s => (s.id === sessionId ? { ...s, liveActivity: act, updatedAt: timestamp } : s));
+            const target = sessions.find(s => s.id === sessionId);
+            const feedText = act.latestFeed || act.detail;
+            if (!target || !feedText || (act.phase === 'idle' && !act.latestFeed)) {
+              return { ...prev, sessions };
+            }
+            const dedupKey = `${sessionId}:${feedText}`;
+            if (prev.liveFeed[0] && `${prev.liveFeed[0].sessionId}:${prev.liveFeed[0].text}` === dedupKey) {
+              return { ...prev, sessions };
+            }
+            const ev = {
+              id: `${sessionId}-${timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+              sessionId,
+              label: target.label || 'Agent',
+              repo: target.repo || '',
+              phase: act.phase,
+              text: feedText,
+              timestampMs: timestamp,
+            };
+            return { ...prev, sessions, liveFeed: [ev, ...prev.liveFeed].slice(0, MAX_LIVE_FEED_EVENTS) };
+          });
           return;
         }
         // Single record separators introduce control records, including future ones.

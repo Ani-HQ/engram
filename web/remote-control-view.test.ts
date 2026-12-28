@@ -60,6 +60,7 @@ import {
   renderTerminalPanel,
   renderTranscript,
 } from './remote-control-view.js';
+import { routeSuperAgentCommand } from './remote-control-client.js';
 
 class MockTextNode {
   constructor(public data: string) {}
@@ -3428,5 +3429,52 @@ describe('remote session spawn and cross-host handoff', () => {
       doc.body = origBody;
       baseClient.dispose();
     }
+  });
+
+  test('routeSuperAgentCommand handles summary, steer, repo disambiguation, and gates', () => {
+    const sessions = [
+      { id: 's-agy', agent: 'antigravity', label: 'Antigravity', repo: 'engram', status: 'Running', liveActivity: { phase: 'thinking', detail: 'Checking shaders' }, gates: [] },
+      { id: 's-cc-1', agent: 'claude-code', label: 'Claude Code', repo: 'commerce', status: 'WaitingPermission', gates: [{ gate_id: 'g1', state: 'pending', summary: 'Run cargo test' }] },
+      { id: 's-cc-2', agent: 'claude-code', label: 'Claude Code', repo: 'inference', status: 'Idle', gates: [] },
+    ];
+    const sum = routeSuperAgentCommand("what's running?", sessions);
+    expect(sum.kind).toBe('summary');
+    expect(sum.workingCount).toBe(1);
+    expect(sum.waitingCount).toBe(2);
+
+    const steer = routeSuperAgentCommand('Tell Antigravity to run iOS tests', sessions);
+    expect(steer.kind).toBe('steer');
+    expect(steer.target.id).toBe('s-agy');
+    expect(steer.prompt).toBe('run iOS tests');
+
+    const disamb = routeSuperAgentCommand('ask claude on commerce to check tests', sessions);
+    expect(disamb.kind).toBe('steer');
+    expect(disamb.target.id).toBe('s-cc-1');
+
+    const ambig = routeSuperAgentCommand('tell claude to check logs', sessions);
+    expect(ambig.kind).toBe('ambiguous');
+    expect(ambig.candidates.length).toBe(2);
+
+    const gate = routeSuperAgentCommand('approve claude', sessions);
+    expect(gate.kind).toBe('decideGate');
+    expect(gate.approve).toBe(true);
+    expect(gate.gate.gate_id).toBe('g1');
+  });
+
+  test('renderCardsStream shows live activity loader footer when session is working', () => {
+    const stream = renderCardsStream({
+      id: 's-agy',
+      agent: 'antigravity',
+      label: 'Antigravity',
+      tier: 'NativeRpc',
+      status: 'Running',
+      gates: [],
+      transcript: [],
+      items: [],
+      liveActivity: { phase: 'running_tool', detail: 'Running cargo test --workspace', tool: 'cargo test', sinceMs: Date.now() - 4000 },
+    }) as unknown as MockElement;
+    const footer = walk(stream).find(el => el.getAttribute('data-live-footer') === 'true');
+    expect(footer).toBeDefined();
+    expect(footer!.textContent).toContain('Running cargo test --workspace');
   });
 });

@@ -4634,3 +4634,115 @@ export function automationSentence({
   render();
   return root;
 }
+
+/** Inline emerald activity loader with waveform bars and optional elapsed label. */
+export function activityLoader(label = 'Working…', { elapsed = '', className = '' } = {}) {
+  const bars = dsEl('span', { class: 'ds-activity-loader-bars', 'aria-hidden': 'true' }, [
+    dsEl('span', { class: 'ds-activity-loader-bar' }),
+    dsEl('span', { class: 'ds-activity-loader-bar' }),
+    dsEl('span', { class: 'ds-activity-loader-bar' }),
+  ]);
+  const parts = [bars, dsEl('span', { class: 'ds-activity-loader-label', text: String(label || 'Working…') })];
+  if (elapsed) parts.push(dsEl('span', { class: 'ds-activity-loader-time', text: String(elapsed) }));
+  return dsEl('span', { class: `ds-activity-loader${className ? ` ${className}` : ''}`, role: 'status', 'aria-live': 'polite' }, parts);
+}
+
+/** Compact cross-agent live feed rail showing real-time CLI & desktop events. */
+export function liveFeedStrip(events = [], { title = 'Live feed', onSelect = null, className = '' } = {}) {
+  const visible = Array.isArray(events) ? events.slice(0, 4) : [];
+  if (visible.length === 0) return null;
+  const list = dsEl('div', { class: 'ds-live-feed-list' });
+  for (const ev of visible) {
+    const row = dsEl('button', {
+      type: 'button',
+      class: 'ds-live-feed-row',
+      'data-feed-session': ev.sessionId || '',
+    }, [
+      dsEl('span', { class: 'ds-live-feed-dot', 'data-phase': ev.phase || 'working', 'aria-hidden': 'true' }),
+      dsEl('span', { class: 'ds-live-feed-text', text: `${ev.label ? `${ev.label}: ` : ''}${ev.text || ''}` }),
+      dsEl('span', { class: 'ds-live-feed-meta', text: ev.timeLabel || '' }),
+    ]);
+    if (typeof onSelect === 'function' && ev.sessionId) {
+      row.addEventListener('click', () => onSelect(ev.sessionId));
+    }
+    list.append(row);
+  }
+  return dsEl('section', { class: `ds-live-feed-strip${className ? ` ${className}` : ''}`, 'aria-label': title }, [
+    dsEl('div', { class: 'ds-live-feed-head' }, [
+      dsEl('span', { text: title }),
+      statusPill(`${visible.length} live`, { tone: 'accent', live: true }),
+    ]),
+    list,
+  ]);
+}
+
+/** Emerald/mint liquid-glass Super-Agent command bar primitive. */
+export function superAgentBar({
+  state = 'idle',
+  statusText = 'Ask or steer any agent',
+  value = '',
+  placeholder = 'Tell Antigravity, ask Claude, or type “status”…',
+  iconNode = null,
+  onSubmit = null,
+  onVoice = null,
+  voiceSupported = false,
+  previewNode = null,
+  confirmedText = '',
+  onCancel = null,
+  className = '',
+} = {}) {
+  const root = dsEl('section', {
+    class: `ds-super-agent-bar${className ? ` ${className}` : ''}`,
+    'data-state': state,
+    'aria-label': 'Edith super agent command bar',
+  });
+  const head = dsEl('div', { class: 'ds-super-agent-head' }, [
+    dsEl('span', { class: 'ds-super-agent-title' }, [
+      iconNode || dsEl('span', { class: 'ds-live-feed-dot', 'data-phase': state === 'cancel' ? 'waiting' : 'working', 'aria-hidden': 'true' }),
+      dsEl('span', { text: 'Edith' }),
+    ]),
+    statusPill(statusText, {
+      tone: state === 'cancel' ? 'danger' : state === 'confirmed' ? 'accent' : state === 'listening' ? 'accent' : 'neutral',
+      live: state === 'listening' || state === 'dispatching',
+    }),
+  ]);
+  const input = dsEl('input', {
+    type: 'text',
+    class: 'ds-super-agent-input',
+    placeholder,
+    value,
+    'data-draft-key': 'super-agent-prompt',
+    'aria-label': 'Command Edith',
+  });
+  const form = dsEl('form', { class: 'ds-super-agent-form' });
+  form.append(input);
+  if (voiceSupported && typeof onVoice === 'function') {
+    const micBtn = uiButton({
+      label: state === 'listening' ? 'Stop' : 'Speak',
+      variant: state === 'listening' ? 'accent' : 'quiet',
+      size: 'sm',
+      onClick: () => onVoice(),
+    });
+    micBtn.setAttribute('data-action', 'super-agent-voice');
+    form.append(micBtn);
+  }
+  const askBtn = uiButton({ label: 'Ask', variant: 'accent', size: 'sm' });
+  askBtn.type = 'submit';
+  form.append(askBtn);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (text && typeof onSubmit === 'function') onSubmit(text);
+  });
+  root.append(head, form);
+  if (confirmedText) {
+    const doneBtn = uiButton({ label: 'Done', variant: 'quiet', size: 'xs', onClick: () => onCancel?.() });
+    root.append(dsEl('div', { class: 'ds-super-agent-confirm', role: 'status' }, [
+      dsEl('span', { text: confirmedText }),
+      doneBtn,
+    ]));
+  } else if (previewNode) {
+    root.append(previewNode);
+  }
+  return root;
+}
