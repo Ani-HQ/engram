@@ -15,6 +15,27 @@ final class DesktopBridgeTests: XCTestCase {
         XCTAssertNil(DesktopAppSpec.spec(forBundleId: "com.spoofed.app"))
     }
 
+    func testParseScreenLockedMatchesMacOSCGSessionDictionary() {
+        // Nil dictionary or off-console fails closed (locked).
+        XCTAssertTrue(DesktopAccessibilityEngine.parseScreenLocked(from: nil))
+        XCTAssertTrue(DesktopAccessibilityEngine.parseScreenLocked(from: ["kCGSSessionOnConsoleKey": 0]))
+        XCTAssertTrue(DesktopAccessibilityEngine.parseScreenLocked(from: [:]))
+
+        // Live macOS omits CGSSessionScreenIsLocked while unlocked and sets kCGSSessionOnConsoleKey = 1.
+        XCTAssertFalse(DesktopAccessibilityEngine.parseScreenLocked(from: ["kCGSSessionOnConsoleKey": 1]))
+        XCTAssertFalse(DesktopAccessibilityEngine.parseScreenLocked(from: ["kCGSSessionOnConsoleKey": true]))
+
+        // Explicit locked flag returns true.
+        XCTAssertTrue(DesktopAccessibilityEngine.parseScreenLocked(from: [
+            "kCGSSessionOnConsoleKey": 1,
+            "CGSSessionScreenIsLocked": 1,
+        ]))
+        XCTAssertTrue(DesktopAccessibilityEngine.parseScreenLocked(from: [
+            "kCGSSessionOnConsoleKey": 1,
+            "CGSSessionScreenIsLocked": true,
+        ]))
+    }
+
     func testComposerSelectionRejectsSearchAndPrefersBottomComposer() {
         let win = CGRect(x: 0, y: 0, width: 1200, height: 800)
         let searchBar = DesktopComposerCandidate(

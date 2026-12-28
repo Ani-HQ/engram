@@ -160,8 +160,8 @@ struct DesktopComposerCandidate: Equatable, Sendable {
 // MARK: - Live macOS Accessibility & Lock-Screen Engine
 
 enum DesktopAccessibilityEngine {
-    private static let maxTreeDepth = 16
-    private static let maxVisitedNodes = 800
+    private static let maxTreeDepth = 48
+    private static let maxVisitedNodes = 4000
     private static let typingIdleThresholdSeconds: TimeInterval = 1.5
     private static let pasteboardSnapshotTypesLimit = 64
 
@@ -178,12 +178,28 @@ enum DesktopAccessibilityEngine {
         NSWorkspace.shared.open(url)
     }
 
-    static func isScreenLocked() -> Bool {
-        // Fail closed if WindowServer session dictionary is unavailable.
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+    /// Parse macOS `CGSessionCopyCurrentDictionary()` conservatively:
+    /// - `nil` or missing/false `kCGSSessionOnConsoleKey` fails closed (`true`).
+    /// - When on console, macOS omits `CGSSessionScreenIsLocked` while unlocked,
+    ///   and sets it to `true`/`1` while locked.
+    static func parseScreenLocked(from sessionDict: [String: Any]?) -> Bool {
+        guard let sessionDict else { return true }
+        guard (sessionDict["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue == true else {
             return true
         }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? true
+        return (sessionDict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
+    }
+
+    static func isScreenLocked() -> Bool {
+        parseScreenLocked(from: CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    private static func enableManualAccessibility(for axApp: AXUIElement) {
+        _ = AXUIElementSetAttributeValue(
+            axApp,
+            "AXManualAccessibility" as CFString,
+            kCFBooleanTrue
+        )
     }
 
     static func secondsSinceLastUserKeyEvent() -> TimeInterval {
@@ -204,6 +220,7 @@ enum DesktopAccessibilityEngine {
             var hasComposer = false
             if inspectAccessibility && !isScreenLocked() {
                 let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                enableManualAccessibility(for: axApp)
                 if let win = selectWindow(in: axApp, repoHint: nil, windowHint: nil) {
                     title = stringAttribute(win, attribute: kAXTitleAttribute as String)
                     let frame = frameAttribute(win)
@@ -257,6 +274,7 @@ enum DesktopAccessibilityEngine {
         }
 
         let axApp = AXUIElementCreateApplication(runningApp.processIdentifier)
+        enableManualAccessibility(for: axApp)
         guard let window = selectWindow(
             in: axApp,
             repoHint: command.repoHint,
@@ -460,32 +478,37 @@ enum DesktopAccessibilityEngine {
 
         while let (element, depth) = stack.popLast(), visited < maxVisitedNodes {
             visited += 1
-            if let role = stringAttribute(element, attribute: kAXRoleAttribute as String),
-               DesktopComposerCandidate.allowedRoles.contains(role) {
-                var valueSettable = DarwinBoolean(false)
-                let valSetErr = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable)
-                var focusedSettable = DarwinBoolean(false)
-                let focSetErr = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &focusedSettable)
-                let isFocused = (boolAttribute(element, attribute: kAXFocusedAttribute as String) == true)
-                let desc = [
-                    stringAttribute(element, attribute: kAXDescriptionAttribute as String),
-                    stringAttribute(element, attribute: kAXPlaceholderValueAttribute as String),
-                    stringAttribute(element, attribute: kAXTitleAttribute as String),
-                ]
-                .compactMap { $0 }
-                .joined(separator: " ")
+            if let role = stringAttribute(element, attribute: kAXRoleAttribute as String) {
+                let roleDesc = stringAttribute(element, attribute: kAXRoleDescriptionAttribute as String)?.lowercased() ?? ""
+                let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as String) ?? ""
+                let isEditableRole = DesktopComposerCandidate.allowedRoles.contains(role)
+                    || (role == "AXGroup" && (roleDesc == "text entry area" || subrole == "AXTextEntry"))
+                if isEditableRole {
+                    var valueSettable = DarwinBoolean(false)
+                    let valSetErr = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable)
+                    var focusedSettable = DarwinBoolean(false)
+                    let focSetErr = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &focusedSettable)
+                    let isFocused = (boolAttribute(element, attribute: kAXFocusedAttribute as String) == true)
+                    let desc = [
+                        stringAttribute(element, attribute: kAXDescriptionAttribute as String),
+                        stringAttribute(element, attribute: kAXPlaceholderValueAttribute as String),
+                        stringAttribute(element, attribute: kAXTitleAttribute as String),
+                    ]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
 
-                let candidate = DesktopComposerCandidate(
-                    index: elements.count,
-                    role: role,
-                    descriptionText: desc,
-                    frame: frameAttribute(element),
-                    isSettable: (valSetErr == .success && valueSettable.boolValue)
-                        || (focSetErr == .success && focusedSettable.boolValue),
-                    isFocused: isFocused
-                )
-                elements.append(element)
-                candidates.append(candidate)
+                    let candidate = DesktopComposerCandidate(
+                        index: elements.count,
+                        role: role == "AXGroup" ? "AXTextArea" : role,
+                        descriptionText: desc,
+                        frame: frameAttribute(element),
+                        isSettable: (valSetErr == .success && valueSettable.boolValue)
+                            || (focSetErr == .success && focusedSettable.boolValue),
+                        isFocused: isFocused
+                    )
+                    elements.append(element)
+                    candidates.append(candidate)
+                }
             }
 
             if depth < maxTreeDepth {
