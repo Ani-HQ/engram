@@ -992,25 +992,84 @@ pub fn touch_parent_subagent_activity(
     }
 }
 
-pub fn prune_antigravity_sessions_against_db(state: &HubState, db_path: &Path, now_ms: i64) {
-    let Some(conn) = open_sqlite_readonly(db_path) else {
-        return;
+/// Returns true only when `sid` is a validated session ID whose
+/// `~/.gemini/antigravity-cli/brain/<sid>` directory exists as a real,
+/// non-symlink directory contained within the canonical CLI brain root.
+pub fn is_antigravity_cli_session(home: &Path, sid: &str) -> bool {
+    if !crate::transcript_watch::validate_session_id(sid) {
+        return false;
+    }
+    let root = home.join(".gemini").join("antigravity-cli").join("brain");
+    let Ok(canonical_root) = fs::canonicalize(&root) else {
+        return false;
     };
+    if !canonical_root.is_dir() {
+        return false;
+    }
+    let candidate = canonical_root.join(sid);
+    let Ok(sym_meta) = fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(canon_candidate) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    canon_candidate.starts_with(&canonical_root) && canon_candidate != canonical_root
+}
+
+pub fn prune_antigravity_sessions_against_db(state: &HubState, db_path: &Path, now_ms: i64) {
+    prune_antigravity_sessions_against_dbs(state, &[db_path], now_ms);
+}
+
+pub fn prune_antigravity_sessions_against_dbs(state: &HubState, db_paths: &[&Path], now_ms: i64) {
+    struct DbMeta {
+        conn: rusqlite::Connection,
+        has_summaries: bool,
+        has_parents_table: bool,
+        summary_sql: String,
+    }
+    let mut dbs: Vec<DbMeta> = Vec::new();
+    for db_path in db_paths {
+        let Some(conn) = open_sqlite_readonly(db_path) else {
+            continue;
+        };
+        let has_summaries = sqlite_table_exists(&conn, "conversation_summaries");
+        let has_depth =
+            has_summaries && table_has_column(&conn, "conversation_summaries", "nesting_depth");
+        let has_agent_name =
+            has_summaries && table_has_column(&conn, "conversation_summaries", "agent_name");
+        let has_parents_table = sqlite_table_exists(&conn, "conversation_parents");
+        let depth_expr = if has_depth {
+            "COALESCE(nesting_depth, 0)"
+        } else {
+            "0"
+        };
+        let agent_expr = if has_agent_name {
+            "COALESCE(agent_name, '')"
+        } else {
+            "''"
+        };
+        let summary_sql = format!(
+            "SELECT COALESCE(parent_conversation_id, ''), {depth_expr}, {agent_expr}, \
+                    COALESCE(killed, 0), COALESCE(not_fully_idle, 0), COALESCE(status, ''), \
+                    COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) \
+             FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+        );
+        dbs.push(DbMeta {
+            conn,
+            has_summaries,
+            has_parents_table,
+            summary_sql,
+        });
+    }
+    if dbs.is_empty() {
+        return;
+    }
     let Ok(mut guard) = state.active_sessions.lock() else {
         return;
     };
-    let has_summaries = sqlite_table_exists(&conn, "conversation_summaries");
-    let has_depth = has_summaries && table_has_column(&conn, "conversation_summaries", "nesting_depth");
-    let has_agent_name = has_summaries && table_has_column(&conn, "conversation_summaries", "agent_name");
-    let has_parents_table = sqlite_table_exists(&conn, "conversation_parents");
-    let depth_expr = if has_depth { "COALESCE(nesting_depth, 0)" } else { "0" };
-    let agent_expr = if has_agent_name { "COALESCE(agent_name, '')" } else { "''" };
-    let summary_sql = format!(
-        "SELECT COALESCE(parent_conversation_id, ''), {depth_expr}, {agent_expr}, \
-                COALESCE(killed, 0), COALESCE(not_fully_idle, 0), COALESCE(status, ''), \
-                COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER), 0) \
-         FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
-    );
 
     guard.retain(|_, entry| {
         if entry.runtime != "antigravity" {
@@ -1023,44 +1082,64 @@ pub fn prune_antigravity_sessions_against_db(state: &HubState, db_path: &Path, n
         if clean_sid.is_empty() {
             return true;
         }
-        if has_summaries {
-            if let Ok((parent_id, depth, agent_name, killed, busy, status, mod_sec)) =
-                conn.query_row(&summary_sql, rusqlite::params![clean_sid], |row| {
-                    Ok((
-                        row.get::<_, String>(0).unwrap_or_default(),
-                        row.get::<_, i64>(1).unwrap_or(0),
-                        row.get::<_, String>(2).unwrap_or_default(),
-                        row.get::<_, i64>(3).unwrap_or(0),
-                        row.get::<_, i64>(4).unwrap_or(0),
-                        row.get::<_, String>(5).unwrap_or_default(),
-                        row.get::<_, i64>(6).unwrap_or(0),
-                    ))
-                })
-            {
-                if !parent_id.trim().is_empty() || depth > 0 || !agent_name.trim().is_empty() || killed != 0 {
-                    return false;
-                }
-                let is_idle = busy == 0 && status.to_ascii_uppercase().contains("IDLE");
-                if is_idle && mod_sec > 0 {
-                    let mod_ms = mod_sec.saturating_mul(1000).min(now_ms);
-                    if now_ms.saturating_sub(mod_ms) > WAITING_SUMMARY_WINDOW_MS {
-                        return false;
+        let mut found_in_any = false;
+        let mut keep_in_any = false;
+        for db in &dbs {
+            let mut db_found = false;
+            let mut db_keep = true;
+            if db.has_summaries {
+                if let Ok((parent_id, depth, agent_name, killed, busy, status, mod_sec)) =
+                    db.conn
+                        .query_row(&db.summary_sql, rusqlite::params![clean_sid], |row| {
+                            Ok((
+                                row.get::<_, String>(0).unwrap_or_default(),
+                                row.get::<_, i64>(1).unwrap_or(0),
+                                row.get::<_, String>(2).unwrap_or_default(),
+                                row.get::<_, i64>(3).unwrap_or(0),
+                                row.get::<_, i64>(4).unwrap_or(0),
+                                row.get::<_, String>(5).unwrap_or_default(),
+                                row.get::<_, i64>(6).unwrap_or(0),
+                            ))
+                        })
+                {
+                    db_found = true;
+                    if !parent_id.trim().is_empty()
+                        || depth > 0
+                        || !agent_name.trim().is_empty()
+                        || killed != 0
+                    {
+                        db_keep = false;
+                    } else {
+                        let is_idle = busy == 0 && status.to_ascii_uppercase().contains("IDLE");
+                        if is_idle && mod_sec > 0 {
+                            let mod_ms = mod_sec.saturating_mul(1000).min(now_ms);
+                            if now_ms.saturating_sub(mod_ms) > WAITING_SUMMARY_WINDOW_MS {
+                                db_keep = false;
+                            }
+                        }
                     }
                 }
             }
-        }
-        if has_parents_table {
-            if let Ok(parent_id) = conn.query_row(
-                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
-                rusqlite::params![clean_sid],
-                |row| row.get::<_, String>(0),
-            ) {
-                if !parent_id.trim().is_empty() {
-                    return false;
+            if db_keep && db.has_parents_table {
+                if let Ok(parent_id) = db.conn.query_row(
+                    "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+                    rusqlite::params![clean_sid],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    db_found = true;
+                    if !parent_id.trim().is_empty() {
+                        db_keep = false;
+                    }
+                }
+            }
+            if db_found {
+                found_in_any = true;
+                if db_keep {
+                    keep_in_any = true;
                 }
             }
         }
-        true
+        !found_in_any || keep_in_any
     });
 }
 
@@ -3556,8 +3635,12 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             pid_to_args.insert(pid_str.to_string(), args.to_string());
         }
     }
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let agy_cli_db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    let agy_cli_db_exists = agy_cli_db.is_file();
     if pid_to_rt.is_empty()
         && !antigravity_running
+        && !agy_cli_db_exists
         && !grok_bot_running
         && !cursor_ide_running
         && !windsurf_ide_running
@@ -3577,7 +3660,6 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         title: Option<String>,
     }
 
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
     let mut discovered: Vec<DiscoveredOsSession> = Vec::new();
 
     if !pid_to_rt.is_empty() {
@@ -3669,36 +3751,51 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         }
     }
 
-    if antigravity_running {
+    if antigravity_running || agy_cli_db_exists {
         let agy_db = home.join(".gemini/antigravity/conversation_summaries.db");
-        prune_antigravity_sessions_against_db(state, &agy_db, now);
-        for sess in lookup_antigravity_sessions_in_db(&agy_db, now) {
-            let p = Path::new(&sess.workspace_path);
-            let git = inspect_git_fast(p);
-            let ws_root = git
-                .as_ref()
-                .map(|g| g.repo_root.clone())
-                .unwrap_or_else(|| sess.workspace_path.clone());
-            let repo_key = canonical_repo_key(Path::new(&ws_root));
-            let head_sha = git.as_ref().and_then(|g| g.head_sha.clone());
-            if let Some(ref g) = git {
-                let _ = state.store.record_workspace(
-                    &ws_root,
-                    g.repo.as_deref(),
-                    g.branch.as_deref(),
-                );
+        let mut agy_dbs: Vec<&Path> = Vec::new();
+        if agy_cli_db_exists {
+            agy_dbs.push(&agy_cli_db);
+        }
+        if antigravity_running && agy_db.is_file() {
+            agy_dbs.push(&agy_db);
+        }
+        if !agy_dbs.is_empty() {
+            prune_antigravity_sessions_against_dbs(state, &agy_dbs, now);
+        }
+        let mut seen_agy_ids: HashSet<String> = HashSet::new();
+        for db in agy_dbs {
+            for sess in lookup_antigravity_sessions_in_db(db, now) {
+                if !seen_agy_ids.insert(sess.conversation_id.clone()) {
+                    continue;
+                }
+                let p = Path::new(&sess.workspace_path);
+                let git = inspect_git_fast(p);
+                let ws_root = git
+                    .as_ref()
+                    .map(|g| g.repo_root.clone())
+                    .unwrap_or_else(|| sess.workspace_path.clone());
+                let repo_key = canonical_repo_key(Path::new(&ws_root));
+                let head_sha = git.as_ref().and_then(|g| g.head_sha.clone());
+                if let Some(ref g) = git {
+                    let _ = state.store.record_workspace(
+                        &ws_root,
+                        g.repo.as_deref(),
+                        g.branch.as_deref(),
+                    );
+                }
+                discovered.push(DiscoveredOsSession {
+                    repo_key,
+                    ws_root,
+                    rt: "antigravity",
+                    sid: Some(sess.conversation_id),
+                    head_sha,
+                    seen_ms: sess.seen_ms,
+                    status_badge: sess.status_badge,
+                    os_pid: None,
+                    title: sess.title,
+                });
             }
-            discovered.push(DiscoveredOsSession {
-                repo_key,
-                ws_root,
-                rt: "antigravity",
-                sid: Some(sess.conversation_id),
-                head_sha,
-                seen_ms: sess.seen_ms,
-                status_badge: sess.status_badge,
-                os_pid: None,
-                title: sess.title,
-            });
         }
     }
 
@@ -5756,6 +5853,115 @@ mod tests {
         assert_eq!(found[0].workspace_path, ws_space.to_string_lossy());
         assert_eq!(found[0].status_badge, Some("Running"));
         assert_eq!(found[0].title.as_deref(), Some("Factory OS Vision"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_cli_session_check_rejects_symlinks_and_traversal() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("engram-agy-cli-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let brain = tmp.join(".gemini/antigravity-cli/brain");
+        let valid = brain.join("conv-cli-123");
+        let outside = tmp.join("outside-dir");
+        fs::create_dir_all(&valid).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, brain.join("conv-link")).unwrap();
+
+        assert!(is_antigravity_cli_session(&tmp, "conv-cli-123"));
+        assert!(!is_antigravity_cli_session(&tmp, "conv-link"));
+        assert!(!is_antigravity_cli_session(&tmp, "../outside-dir"));
+        assert!(!is_antigravity_cli_session(&tmp, "missing-conv"));
+        assert!(!is_antigravity_cli_session(&tmp, "bad/id"));
+
+        // Verify Desktop-only brain dirs do NOT qualify as CLI sessions.
+        let desktop = tmp.join(".gemini/antigravity/brain/conv-desktop-1");
+        fs::create_dir_all(&desktop).unwrap();
+        assert!(!is_antigravity_cli_session(&tmp, "conv-desktop-1"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_dual_db_pruning_preserves_live_cli_sessions() {
+        let tmp = std::env::temp_dir().join(format!("engram-agy-dual-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [7u8; 32]).unwrap();
+        let creds = CredentialStore::new(tmp.clone());
+        let state = HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(HashSet::new()),
+        };
+        let rk = canonical_repo_key(&tmp);
+        let dir_s = tmp.to_string_lossy().to_string();
+
+        let desktop_db = tmp.join("desktop.db");
+        let cli_db = tmp.join("cli.db");
+        let create_schema = |path: &Path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    title text NOT NULL DEFAULT '',
+                    workspace_uris text NOT NULL DEFAULT '[]',
+                    status text NOT NULL DEFAULT '',
+                    parent_conversation_id text NOT NULL DEFAULT '',
+                    not_fully_idle numeric NOT NULL DEFAULT 0,
+                    killed numeric NOT NULL DEFAULT 0,
+                    last_modified_time datetime NOT NULL
+                );",
+            )
+            .unwrap();
+            conn
+        };
+        let dconn = create_schema(&desktop_db);
+        let cconn = create_schema(&cli_db);
+        // Killed in desktop DB, active in CLI DB -> preserved!
+        dconn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-shared', '', '[]', 'IDLE', '', 0, 1, '2026-12-13 18:25:00+00:00')",
+            [],
+        ).unwrap();
+        cconn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-shared', '', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 1, 0, '2026-12-13 18:25:00+00:00')",
+            [],
+        ).unwrap();
+        // CLI-only active session -> preserved!
+        cconn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-cli-only', '', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 1, 0, '2026-12-13 18:25:00+00:00')",
+            [],
+        ).unwrap();
+        // Killed in desktop DB and absent from CLI DB -> pruned!
+        dconn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-dead', '', '[]', 'IDLE', '', 0, 1, '2026-12-13 18:25:00+00:00')",
+            [],
+        ).unwrap();
+        drop(dconn);
+        drop(cconn);
+
+        for sid in ["conv-shared", "conv-cli-only", "conv-dead"] {
+            record_active_session_from_hook(&state, &rk, &dir_s, "antigravity", Some(sid), "LiveProcess", None, None);
+        }
+        prune_antigravity_sessions_against_dbs(&state, &[&desktop_db, &cli_db], now_ms());
+        let active = list_active_sessions_json(&state);
+        assert!(active.iter().any(|s| s["sessionId"] == "conv-shared"));
+        assert!(active.iter().any(|s| s["sessionId"] == "conv-cli-only"));
+        assert!(!active.iter().any(|s| s["sessionId"] == "conv-dead"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

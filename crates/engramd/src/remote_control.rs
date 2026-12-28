@@ -235,13 +235,19 @@ impl Drop for ClaudeSteerGuard {
     }
 }
 
-fn try_reserve_claude_steer(sid: &str) -> Option<ClaudeSteerGuard> {
+fn try_reserve_idle_steer(runtime: &str, sid: &str) -> Option<ClaudeSteerGuard> {
+    let key = format!("{runtime}:{sid}");
     let mut g = CLAUDE_STEER_INFLIGHT.lock().ok()?;
-    if g.insert(sid.to_string()) {
-        Some(ClaudeSteerGuard(sid.to_string()))
+    if g.insert(key.clone()) {
+        Some(ClaudeSteerGuard(key))
     } else {
         None
     }
+}
+
+#[cfg(test)]
+fn try_reserve_claude_steer(sid: &str) -> Option<ClaudeSteerGuard> {
+    try_reserve_idle_steer("claude-code", sid)
 }
 
 /// Active-session predicate matching `live_control.rs::active`.
@@ -867,10 +873,45 @@ pub(crate) fn should_dispatch_claude_idle_steer(
     is_idle && !has_pending_gate && !has_active_taint
 }
 
+/// Pure guard deciding whether an active idle-prompt `agy --conversation <sid> --print <msg>`
+/// steer may be dispatched for an Antigravity CLI session.
+pub(crate) fn should_dispatch_antigravity_idle_steer(
+    runtime: Option<&str>,
+    sid: Option<&str>,
+    cwd: Option<&Path>,
+    session_state: Option<&str>,
+    has_pending_gate: bool,
+    has_active_taint: bool,
+    has_cli_brain: bool,
+) -> bool {
+    if runtime != Some("antigravity") || !has_cli_brain {
+        return false;
+    }
+    let Some(sid) = sid else { return false };
+    if !is_valid_session_id(sid) {
+        return false;
+    }
+    let Some(cwd) = cwd else { return false };
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return false;
+    }
+    let is_idle = matches!(session_state, Some("idle" | "waiting"));
+    is_idle && !has_pending_gate && !has_active_taint
+}
+
+/// Returns true only when `sid` belongs to Antigravity CLI (has a validated
+/// non-symlink brain dir under `~/.gemini/antigravity-cli/brain/<sid>`) AND
+/// an `agy` binary is installed locally.
+pub(crate) fn can_idle_steer_antigravity(home: &Path, sid: &str) -> bool {
+    crate::handoff::is_antigravity_cli_session(home, sid)
+        && find_binary("agy", home).is_some_and(|p| p.is_file())
+}
+
 /// How an accepted steering note was dispatched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SteerDispatchMode {
     DispatchedClaudeResume,
+    DispatchedAgyResume,
     DispatchedCodexQueue,
     QueuedForNextHook,
 }
@@ -880,6 +921,34 @@ pub(crate) enum SteerDispatchMode {
 pub(crate) struct SteerDispatchResult {
     pub id: String,
     pub mode: SteerDispatchMode,
+}
+
+fn transcript_is_likely_idle(
+    path: Option<std::path::PathBuf>,
+    session_state: &str,
+    last_event: &str,
+    now_ms: i64,
+) -> bool {
+    if matches!(session_state, "idle" | "waiting") {
+        return true;
+    }
+    if last_event != "LiveProcess" || session_state != "working" {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Some(mtime_ms) = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+    else {
+        return false;
+    };
+    now_ms.saturating_sub(mtime_ms) >= 5_000
 }
 
 /// Treat OS-discovered `LiveProcess` Claude Code sessions whose JSONL transcript
@@ -899,21 +968,81 @@ pub(crate) fn is_claude_session_likely_idle(
         return false;
     }
     let cwd_str = cwd.to_string_lossy();
-    let Some(path) = crate::transcript_watch::discover_claude_transcript(home, &cwd_str, sid)
-    else {
+    let path = crate::transcript_watch::discover_claude_transcript(home, &cwd_str, sid);
+    transcript_is_likely_idle(path, session_state, last_event, now_ms)
+}
+
+/// Treat OS-discovered `LiveProcess` Antigravity CLI sessions whose JSONL transcript
+/// is missing or has not changed for at least 5 seconds as idle at prompt.
+pub(crate) fn is_antigravity_cli_session_likely_idle(
+    home: &Path,
+    sid: &str,
+    session_state: &str,
+    last_event: &str,
+    now_ms: i64,
+) -> bool {
+    if matches!(session_state, "idle" | "waiting") {
         return true;
-    };
-    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-        return true;
-    };
-    let Some(mtime_ms) = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as i64)
-    else {
+    }
+    if last_event != "LiveProcess" || session_state != "working" {
         return false;
-    };
-    now_ms.saturating_sub(mtime_ms) >= 5_000
+    }
+    let path = crate::transcript_watch::discover_antigravity_transcript(home, sid);
+    transcript_is_likely_idle(path, session_state, last_event, now_ms)
+}
+
+/// Treat OS-discovered `LiveProcess` Codex sessions whose JSONL transcript
+/// is missing or has not changed for at least 5 seconds as idle at prompt.
+pub(crate) fn is_codex_session_likely_idle(
+    home: &Path,
+    sid: &str,
+    session_state: &str,
+    last_event: &str,
+    now_ms: i64,
+) -> bool {
+    if matches!(session_state, "idle" | "waiting") {
+        return true;
+    }
+    if last_event != "LiveProcess" || session_state != "working" {
+        return false;
+    }
+    let path = crate::transcript_watch::discover_codex_transcript(home, sid);
+    transcript_is_likely_idle(path, session_state, last_event, now_ms)
+}
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> &'static str {
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break if status.success() { "ok" } else { "exit_error" };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break "timeout";
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break "wait_error";
+            }
+        }
+    }
+}
+
+/// Decides whether Codex steering should fall back from `codex queue --resume`
+/// to `codex exec resume <sid> <msg>`. Never falls back on `"ok"` or `"timeout"`
+/// (delivery unknown), avoiding duplicate delivery.
+pub(crate) fn should_fallback_codex_exec_resume(queue_result: &str, likely_idle: bool) -> bool {
+    matches!(queue_result, "exit_error" | "spawn_error" | "wait_error") && likely_idle
 }
 
 /// Metadata-only audit line appended to `remote-audit.jsonl` with `O_NOFOLLOW`
@@ -1120,7 +1249,7 @@ pub(crate) fn enqueue_steer_note_detailed(
             ) {
                 let sid_owned = sid_ref.unwrap().to_string();
                 if let (Some(guard), Some(claude_bin)) = (
-                    try_reserve_claude_steer(&sid_owned),
+                    try_reserve_idle_steer("claude-code", &sid_owned),
                     find_binary("claude", &home).filter(|p| p.is_file()),
                 ) {
                     let cwd_owned = cwd_path.to_path_buf();
@@ -1145,7 +1274,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                         .env("EDITH_NO_WRAP", "1")
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::piped())
+                        .stderr(Stdio::null())
                         .spawn()
                     {
                         Ok(mut child) => {
@@ -1154,44 +1283,19 @@ pub(crate) fn enqueue_steer_note_detailed(
                             let cmd_hex_owned = command_id_hex.map(str::to_string);
                             thread::spawn(move || {
                                 let _guard = guard;
-                                use std::io::Read;
-                                use std::time::Instant;
-                                let mut stderr_pipe = child.stderr.take();
-                                let deadline = Instant::now() + CLAUDE_STEER_TIMEOUT;
-                                let result = loop {
-                                    match child.try_wait() {
-                                        Ok(Some(status)) => {
-                                            break if status.success() { "ok" } else { "exit_error" };
-                                        }
-                                        Ok(None) => {
-                                            if Instant::now() >= deadline {
-                                                let _ = child.kill();
-                                                let _ = child.wait();
-                                                break "timeout";
-                                            }
-                                            thread::sleep(Duration::from_millis(100));
-                                        }
-                                        Err(_) => {
-                                            let _ = child.kill();
-                                            let _ = child.wait();
-                                            break "wait_error";
-                                        }
-                                    }
-                                };
-                                if let Some(mut pipe) = stderr_pipe.take() {
-                                    let mut buf = [0u8; 4096];
-                                    let _ = pipe.read(&mut buf);
-                                }
+                                let result = wait_child_with_timeout(&mut child, CLAUDE_STEER_TIMEOUT);
                                 if result != "ok" {
                                     if let Some(cmd_hex) = cmd_hex_owned {
                                         let msg = if result == "timeout" {
-                                            "Claude Code steering turn timed out — queued for next tool turn"
+                                            "Claude Code steering turn timed out — check session before resending"
                                         } else {
                                             "Claude Code steering turn failed — queued for next tool turn"
                                         };
                                         push_steer_failure(sid_wait.clone(), rk_wait.clone(), cmd_hex, msg);
                                     }
-                                    push_failed_claude_steer(fallback_entry);
+                                    if result != "timeout" {
+                                        push_failed_claude_steer(fallback_entry);
+                                    }
                                 }
                                 audit_steer(&data_dir, "claude-code", &sid_wait, result);
                             });
@@ -1205,6 +1309,363 @@ pub(crate) fn enqueue_steer_note_detailed(
                             audit_steer(&data_dir, "claude-code", &sid_owned, "spawn_error");
                             // Fall through to queue in `pending_steers`.
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Safe active idle-prompt steering for Antigravity CLI (`agy --conversation <sid> --print`).
+    // Desktop-only Antigravity conversations (without a CLI brain directory) stay queued / read-only.
+    if norm_rt.as_deref() == Some("antigravity") {
+        let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
+        let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let want_project = project.map(str::trim).filter(|s| !s.is_empty());
+        let matched = state.active_sessions.lock().ok().and_then(|g| {
+            let active_agy: Vec<_> = g
+                .values()
+                .filter(|s| {
+                    normalize_runtime_id(&s.runtime) == "antigravity"
+                        && is_active_steer_session(
+                            s.last_seen_ms,
+                            &s.last_event,
+                            s.dismissed_at_ms,
+                            now,
+                        )
+                })
+                .collect();
+            select_claude_steer_target(
+                active_agy.iter().map(|s| {
+                    let verified_slug = if !s.repo_key.is_empty() && s.repo_key.contains('/') {
+                        Some(s.repo_key.rsplit('/').next().unwrap_or(s.repo_key.as_str()))
+                    } else if !s.repo_key.is_empty() {
+                        Some(s.repo_key.as_str())
+                    } else {
+                        None
+                    };
+                    (
+                        (
+                            s.session_id.clone(),
+                            s.cwd.clone(),
+                            s.session_state.clone(),
+                            s.last_event.clone(),
+                        ),
+                        s.session_id.as_deref(),
+                        s.repo_key.as_str(),
+                        verified_slug,
+                    )
+                }),
+                want_sid,
+                want_rk,
+                want_project,
+            )
+        });
+        if let Some((target_sid, target_cwd, target_state, target_last_event)) = matched {
+            let sid_ref = target_sid.as_deref().or(want_sid);
+            let has_pending_gate = sid_ref
+                .map(|sid_val| {
+                    state
+                        .pending_permissions
+                        .lock()
+                        .map(|g| {
+                            g.values().any(|t| {
+                                t.status == "pending"
+                                    && t.expires_at_ms > now
+                                    && t.session_id == sid_val
+                                    && normalize_runtime_id(&t.runtime) == "antigravity"
+                            })
+                        })
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            let cwd_path = Path::new(&target_cwd);
+            let home = std::path::PathBuf::from(
+                std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+            );
+            let has_cli_brain =
+                sid_ref.is_some_and(|s| crate::handoff::is_antigravity_cli_session(&home, s));
+            let effective_state = if sid_ref.is_some_and(|s| {
+                is_antigravity_cli_session_likely_idle(
+                    &home,
+                    s,
+                    target_state.as_str(),
+                    target_last_event.as_str(),
+                    now,
+                )
+            }) {
+                "idle"
+            } else {
+                target_state.as_str()
+            };
+            if should_dispatch_antigravity_idle_steer(
+                norm_rt.as_deref(),
+                sid_ref,
+                Some(cwd_path),
+                Some(effective_state),
+                has_pending_gate,
+                has_active_taint,
+                has_cli_brain,
+            ) {
+                let sid_owned = sid_ref.unwrap().to_string();
+                if let (Some(guard), Some(agy_bin)) = (
+                    try_reserve_idle_steer("antigravity", &sid_owned),
+                    find_binary("agy", &home).filter(|p| p.is_file()),
+                ) {
+                    let cwd_owned = cwd_path.to_path_buf();
+                    let msg = format!("[Operator steering via Engram]: {clipped}");
+                    let data_dir = state.data_dir.clone();
+                    let fallback_entry = QueuedSteer {
+                        id: steer_id.clone(),
+                        runtime: norm_rt.clone(),
+                        session_id: Some(sid_owned.clone()),
+                        repo_key: want_rk.map(str::to_string),
+                        project: want_project.map(str::to_string),
+                        note: clipped.clone(),
+                        created_at_ms: now,
+                        expires_at_ms: now + STEER_TTL_MS,
+                    };
+                    use std::process::Stdio;
+                    match Command::new(agy_bin)
+                        .args([
+                            "--conversation",
+                            &sid_owned,
+                            "--print",
+                            &msg,
+                            "--output-format",
+                            "text",
+                        ])
+                        .current_dir(&cwd_owned)
+                        .env("EDITH_NO_WRAP", "1")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            let sid_wait = sid_owned.clone();
+                            let rk_wait = want_rk.map(str::to_string);
+                            let cmd_hex_owned = command_id_hex.map(str::to_string);
+                            thread::spawn(move || {
+                                let _guard = guard;
+                                let result = wait_child_with_timeout(&mut child, CLAUDE_STEER_TIMEOUT);
+                                if result != "ok" {
+                                    if let Some(cmd_hex) = cmd_hex_owned {
+                                        let notice_msg = if result == "timeout" {
+                                            "Antigravity steering turn timed out — check session before resending"
+                                        } else {
+                                            "Antigravity steering turn failed — queued for next tool turn"
+                                        };
+                                        push_steer_failure(
+                                            sid_wait.clone(),
+                                            rk_wait.clone(),
+                                            cmd_hex,
+                                            notice_msg,
+                                        );
+                                    }
+                                    if result != "timeout" {
+                                        push_failed_claude_steer(fallback_entry);
+                                    }
+                                }
+                                audit_steer(&data_dir, "antigravity", &sid_wait, result);
+                            });
+                            return Some(SteerDispatchResult {
+                                id: steer_id,
+                                mode: SteerDispatchMode::DispatchedAgyResume,
+                            });
+                        }
+                        Err(_) => {
+                            drop(guard);
+                            audit_steer(&data_dir, "antigravity", &sid_owned, "spawn_error");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Hardened Codex CLI steering: try `codex queue --thread <sid> --resume` first,
+    // and if that fails on an idle session, fall back to `codex exec resume <sid> <msg>`.
+    // Returning immediately when spawned avoids double-delivering via `pending_steers`.
+    if norm_rt.as_deref() == Some("codex") && !has_active_taint {
+        let want_rk = repo_key.map(str::trim).filter(|s| !s.is_empty());
+        let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let want_project = project.map(str::trim).filter(|s| !s.is_empty());
+        let matched = state.active_sessions.lock().ok().and_then(|g| {
+            let active_codex: Vec<_> = g
+                .values()
+                .filter(|s| {
+                    normalize_runtime_id(&s.runtime) == "codex"
+                        && is_active_steer_session(
+                            s.last_seen_ms,
+                            &s.last_event,
+                            s.dismissed_at_ms,
+                            now,
+                        )
+                })
+                .collect();
+            select_claude_steer_target(
+                active_codex.iter().map(|s| {
+                    let verified_slug = if !s.repo_key.is_empty() && s.repo_key.contains('/') {
+                        Some(s.repo_key.rsplit('/').next().unwrap_or(s.repo_key.as_str()))
+                    } else if !s.repo_key.is_empty() {
+                        Some(s.repo_key.as_str())
+                    } else {
+                        None
+                    };
+                    (
+                        (
+                            s.session_id.clone(),
+                            s.cwd.clone(),
+                            s.session_state.clone(),
+                            s.last_event.clone(),
+                        ),
+                        s.session_id.as_deref(),
+                        s.repo_key.as_str(),
+                        verified_slug,
+                    )
+                }),
+                want_sid,
+                want_rk,
+                want_project,
+            )
+        });
+        if let Some((target_sid, target_cwd, target_state, target_last_event)) = matched {
+            let sid_ref = target_sid.as_deref().or(want_sid);
+            if let Some(sid_val) = sid_ref.filter(|s| is_valid_session_id(s)) {
+                let has_pending_gate = state
+                    .pending_permissions
+                    .lock()
+                    .map(|g| {
+                        g.values().any(|t| {
+                            t.status == "pending"
+                                && t.expires_at_ms > now
+                                && t.session_id == sid_val
+                                && normalize_runtime_id(&t.runtime) == "codex"
+                        })
+                    })
+                    .unwrap_or(true);
+                let cwd_path = Path::new(&target_cwd);
+                let home = std::path::PathBuf::from(
+                    std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                );
+                if !has_pending_gate && cwd_path.is_absolute() && cwd_path.is_dir() {
+                    if let (Some(guard), Some(codex_bin)) = (
+                        try_reserve_idle_steer("codex", sid_val),
+                        find_binary("codex", &home).filter(|p| p.is_file()),
+                    ) {
+                        let likely_idle = is_codex_session_likely_idle(
+                            &home,
+                            sid_val,
+                            target_state.as_str(),
+                            target_last_event.as_str(),
+                            now,
+                        );
+                        let dispatch_mode = SteerDispatchMode::DispatchedCodexQueue;
+                        let sid_owned = sid_val.to_string();
+                        let rk_wait = want_rk.map(str::to_string);
+                        let cwd_owned = cwd_path.to_path_buf();
+                        let msg = format!("[Operator steering via Engram]: {clipped}");
+                        let data_dir = state.data_dir.clone();
+                        let cmd_hex_owned = command_id_hex.map(str::to_string);
+                        let fallback_entry = QueuedSteer {
+                            id: steer_id.clone(),
+                            runtime: norm_rt.clone(),
+                            session_id: Some(sid_owned.clone()),
+                            repo_key: want_rk.map(str::to_string),
+                            project: want_project.map(str::to_string),
+                            note: clipped.clone(),
+                            created_at_ms: now,
+                            expires_at_ms: now + STEER_TTL_MS,
+                        };
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            use std::process::Stdio;
+                            let queue_res = match Command::new(&codex_bin)
+                                .args([
+                                    "queue",
+                                    "--thread",
+                                    &sid_owned,
+                                    "--resume",
+                                    "--message",
+                                    &msg,
+                                    "-C",
+                                ])
+                                .arg(&cwd_owned)
+                                .env("EDITH_NO_WRAP", "1")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                Ok(mut child) => {
+                                    wait_child_with_timeout(&mut child, Duration::from_secs(20))
+                                }
+                                Err(_) => "spawn_error",
+                            };
+                            if queue_res == "ok" {
+                                audit_steer(&data_dir, "codex", &sid_owned, "queue_ok");
+                                return;
+                            }
+                            if should_fallback_codex_exec_resume(queue_res, likely_idle) {
+                                let resume_res = match Command::new(&codex_bin)
+                                    .args(["exec", "resume", &sid_owned, &msg])
+                                    .current_dir(&cwd_owned)
+                                    .env("EDITH_NO_WRAP", "1")
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    Ok(mut child) => {
+                                        wait_child_with_timeout(&mut child, CLAUDE_STEER_TIMEOUT)
+                                    }
+                                    Err(_) => "spawn_error",
+                                };
+                                if resume_res == "ok" {
+                                    audit_steer(&data_dir, "codex", &sid_owned, "exec_resume_ok");
+                                    return;
+                                }
+                                if let Some(cmd_hex) = cmd_hex_owned {
+                                    let notice_msg = if resume_res == "timeout" {
+                                        "Codex steering turn timed out — check session before resending"
+                                    } else {
+                                        "Codex steering turn failed — queued for next tool turn"
+                                    };
+                                    push_steer_failure(
+                                        sid_owned.clone(),
+                                        rk_wait.clone(),
+                                        cmd_hex,
+                                        notice_msg,
+                                    );
+                                }
+                                if resume_res != "timeout" {
+                                    push_failed_claude_steer(fallback_entry);
+                                }
+                                audit_steer(&data_dir, "codex", &sid_owned, resume_res);
+                                return;
+                            }
+                            if let Some(cmd_hex) = cmd_hex_owned {
+                                let notice_msg = if queue_res == "timeout" {
+                                    "Codex steering turn timed out — check session before resending"
+                                } else {
+                                    "Codex steering turn failed — queued for next tool turn"
+                                };
+                                push_steer_failure(
+                                    sid_owned.clone(),
+                                    rk_wait.clone(),
+                                    cmd_hex,
+                                    notice_msg,
+                                );
+                            }
+                            if queue_res != "timeout" {
+                                push_failed_claude_steer(fallback_entry);
+                            }
+                            audit_steer(&data_dir, "codex", &sid_owned, queue_res);
+                        });
+                        return Some(SteerDispatchResult {
+                            id: steer_id,
+                            mode: dispatch_mode,
+                        });
                     }
                 }
             }
@@ -1227,64 +1688,9 @@ pub(crate) fn enqueue_steer_note_detailed(
         guard.push(entry);
     }
 
-    // For Codex CLI sessions with a known thread/session ID that are idle or paused at prompt,
-    // also dispatch `codex queue` in the background.
-    let mut dispatch_mode = SteerDispatchMode::QueuedForNextHook;
-    if norm_rt.as_deref() == Some("codex") {
-        let want_rk = repo_key.map(str::to_string);
-        let target_sid = session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                state.active_sessions.lock().ok().and_then(|g| {
-                    g.values()
-                        .filter(|s| {
-                            s.runtime == "codex"
-                                && want_rk.as_deref().map(|rk| s.repo_key == rk).unwrap_or(true)
-                        })
-                        .max_by_key(|s| s.last_seen_ms)
-                        .and_then(|s| s.session_id.clone())
-                })
-            });
-        let target_cwd = state.active_sessions.lock().ok().and_then(|g| {
-            g.values()
-                .filter(|s| {
-                    s.runtime == "codex"
-                        && want_rk.as_deref().map(|rk| s.repo_key == rk).unwrap_or(true)
-                })
-                .max_by_key(|s| s.last_seen_ms)
-                .map(|s| s.cwd.clone())
-        });
-        if let Some(sid_val) = target_sid {
-            if is_valid_session_id(&sid_val) {
-                dispatch_mode = SteerDispatchMode::DispatchedCodexQueue;
-                let steer_copy = clipped;
-                thread::spawn(move || {
-                    let home = std::path::PathBuf::from(
-                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
-                    );
-                    if let Some(codex_bin) = find_binary("codex", &home) {
-                        let mut cmd = Command::new(codex_bin);
-                        cmd.arg("queue")
-                            .arg("--thread")
-                            .arg(&sid_val)
-                            .arg("--message")
-                            .arg(format!("[Operator steering via Engram]: {steer_copy}"))
-                            .env("EDITH_NO_WRAP", "1");
-                        if let Some(dir) = target_cwd.filter(|d| Path::new(d).is_dir()) {
-                            cmd.arg("-C").arg(dir);
-                        }
-                        let _ = cmd.output();
-                    }
-                });
-            }
-        }
-    }
-
     Some(SteerDispatchResult {
         id: steer_id,
-        mode: dispatch_mode,
+        mode: SteerDispatchMode::QueuedForNextHook,
     })
 }
 
@@ -5262,5 +5668,98 @@ mod tests {
             drained_cap[MAX_STEER_FAILURES - 1].command_id_hex,
             format!("cmd{:04}", MAX_STEER_FAILURES + 9)
         );
+    }
+
+    #[test]
+    fn antigravity_and_codex_idle_steer_guards_and_concurrency() {
+        let tmp = std::env::temp_dir().join(format!("engramd-agy-codex-guards-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cwd = tmp.join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Antigravity guard requires CLI brain directory + idle state + no gate/taint.
+        assert!(should_dispatch_antigravity_idle_steer(
+            Some("antigravity"),
+            Some("conv-cli-1"),
+            Some(&cwd),
+            Some("idle"),
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_dispatch_antigravity_idle_steer(
+            Some("antigravity"),
+            Some("conv-desktop-1"),
+            Some(&cwd),
+            Some("idle"),
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_dispatch_antigravity_idle_steer(
+            Some("antigravity"),
+            Some("conv-cli-1"),
+            Some(&cwd),
+            Some("working"),
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_dispatch_antigravity_idle_steer(
+            Some("antigravity"),
+            Some("conv-cli-1"),
+            Some(&cwd),
+            Some("idle"),
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_dispatch_antigravity_idle_steer(
+            Some("antigravity"),
+            Some("conv-cli-1"),
+            Some(&cwd),
+            Some("idle"),
+            false,
+            true,
+            true,
+        ));
+
+        // Concurrency guards are isolated per runtime.
+        let g_claude = try_reserve_idle_steer("claude-code", "shared-sid");
+        assert!(g_claude.is_some());
+        assert!(try_reserve_idle_steer("claude-code", "shared-sid").is_none());
+        let g_agy = try_reserve_idle_steer("antigravity", "shared-sid");
+        assert!(g_agy.is_some());
+        let g_codex = try_reserve_idle_steer("codex", "shared-sid");
+        assert!(g_codex.is_some());
+        drop(g_claude);
+        drop(g_agy);
+        drop(g_codex);
+
+        // Codex fallback helper only falls back when queue definitively failed (never on timeout) AND session is idle.
+        assert!(!should_fallback_codex_exec_resume("ok", true));
+        assert!(!should_fallback_codex_exec_resume("ok", false));
+        assert!(!should_fallback_codex_exec_resume("exit_error", false));
+        assert!(!should_fallback_codex_exec_resume("timeout", true));
+        assert!(should_fallback_codex_exec_resume("exit_error", true));
+        assert!(should_fallback_codex_exec_resume("spawn_error", true));
+
+        // Transcript-based idle checks for Antigravity CLI and Codex.
+        let agy_log = tmp.join(".gemini/antigravity-cli/brain/conv-idle/.system_generated/logs");
+        fs::create_dir_all(&agy_log).unwrap();
+        fs::write(agy_log.join("transcript.jsonl"), "{}\n").unwrap();
+        let now = now_ms();
+        assert!(!is_antigravity_cli_session_likely_idle(&tmp, "conv-idle", "working", "LiveProcess", now));
+        assert!(is_antigravity_cli_session_likely_idle(&tmp, "conv-idle", "working", "LiveProcess", now + 6_000));
+        assert!(is_antigravity_cli_session_likely_idle(&tmp, "conv-missing", "working", "LiveProcess", now));
+
+        let codex_dir = tmp.join(".codex/sessions/2026/12/28");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(codex_dir.join("codex-idle.jsonl"), "{}\n").unwrap();
+        assert!(!is_codex_session_likely_idle(&tmp, "codex-idle", "working", "LiveProcess", now));
+        assert!(is_codex_session_likely_idle(&tmp, "codex-idle", "working", "LiveProcess", now + 6_000));
+        assert!(is_codex_session_likely_idle(&tmp, "codex-missing", "working", "LiveProcess", now));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

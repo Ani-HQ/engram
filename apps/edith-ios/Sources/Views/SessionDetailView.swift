@@ -17,6 +17,7 @@ struct SessionDetailView: View {
     @State private var confirmInterrupt = false
     @State private var showingReviews = false
     @State private var showingHandoff = false
+    @State private var showingContinueSheet = false
     @State private var terminalPane: TerminalPane?
     @State private var hasAutoSelectedSurface = false
     @State private var hasScrolledToInitialBottom = false
@@ -104,6 +105,15 @@ struct SessionDetailView: View {
         return trimmed.hasPrefix("$ ") || trimmed.hasPrefix("{") || trimmed.hasPrefix("diff --git")
     }
 
+    private func continuePrompt(for session: LiveSession) -> String {
+        let label = session.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repo = session.repo?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !repo.isEmpty {
+            return "Continue the read-only \(label) session in \(repo) interactively."
+        }
+        return "Continue the read-only \(label) session interactively."
+    }
+
     private func sessionSubtitle(for session: LiveSession) -> String? {
         let repo = session.repo ?? session.gates.compactMap(\.shortRepoName).first
         let parts = [model.activeHost?.hostID, repo]
@@ -147,6 +157,20 @@ struct SessionDetailView: View {
             .sheet(isPresented: $showingHandoff) {
                 if let session {
                     HandoffSheet(session: session)
+                }
+            }
+            .sheet(isPresented: $showingContinueSheet, onDismiss: {
+                if let destination = model.spawner.consumeDestination() {
+                    model.path.append(destination)
+                }
+            }) {
+                if let session {
+                    SpawnSessionSheet(
+                        spawner: model.spawner,
+                        initialRepoHint: session.repo,
+                        initialPrompt: continuePrompt(for: session),
+                        sheetTitle: "Continue interactively"
+                    )
                 }
             }
             .confirmationDialog(
@@ -540,14 +564,39 @@ struct SessionDetailView: View {
                         }
 
                         if session.tier == "ObservedHook" {
-                            HStack(alignment: .center, spacing: DS.s2) {
-                                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                                Text("Respond in the agent on your Mac.")
-                                    .font(Theme.secondary)
-                                    .foregroundStyle(Theme.muted)
-                                    .fixedSize(horizontal: false, vertical: true)
+                            VStack(alignment: .leading, spacing: DS.s3) {
+                                HStack(alignment: .center, spacing: DS.s2) {
+                                    StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                                    Text("Respond in the agent on your Mac.")
+                                        .font(Theme.secondary)
+                                        .foregroundStyle(Theme.muted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if relay.canSpawn && relay.state == .connected {
+                                    Button {
+                                        showingContinueSheet = true
+                                    } label: {
+                                        HStack(spacing: DS.s2) {
+                                            Glyph("terminal", size: DS.iconSM)
+                                            Text("Continue interactively")
+                                                .lineLimit(1)
+                                            Spacer(minLength: DS.s2)
+                                            Glyph("external-link", size: DS.iconSM)
+                                        }
+                                        .font(Theme.rowTitle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .buttonStyle(SecondaryAction())
+                                    .accessibilityLabel("Continue interactively")
+                                }
                             }
-                            .padding(.horizontal, DS.s1)
+                            .padding(DS.s4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                                    .strokeBorder(Theme.line, lineWidth: 1)
+                            )
                         }
                     } else if relay.state == .connecting || relay.state == .retrying {
                         EmptyStateCard(

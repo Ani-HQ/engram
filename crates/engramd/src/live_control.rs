@@ -2694,6 +2694,7 @@ mod hub_mux {
         hub: &HubState,
         device: &DeviceEnrollment,
         ids: &mut WireIds,
+        home_override: Option<&Path>,
     ) -> LiveResult<Snapshot> {
         crate::handoff::sync_live_os_sessions_if_due(hub);
         let now = now_ms();
@@ -2769,6 +2770,9 @@ mod hub_mux {
                         .collect()
                 })
                 .unwrap_or_default();
+        let effective_home = home_override
+            .map(Path::to_path_buf)
+            .or_else(host_catalog::home_dir);
         let mut seen_ide_keys: HashSet<(String, String, String)> = HashSet::new();
         active_sessions.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, info) in active_sessions {
@@ -2781,9 +2785,16 @@ mod hub_mux {
                 let ide_key = (runtime.clone(), info.repo_key.clone(), sid.to_owned());
                 // Truthfulness invariant: IDE sessions upgrade from ObservedHook to NativeRpc
                 // ONLY while the bridge heartbeat is fresh (<= 30 s TTL) for the canonical
-                // (runtime, repo, session_id) identity.
+                // (runtime, repo, session_id) identity, OR for Antigravity CLI sessions that
+                // have a validated local CLI brain dir and installed `agy` binary.
                 if ide_fresh.contains_key(&ide_key) {
                     seen_ide_keys.insert(ide_key);
+                    ControlTier::NativeRpc
+                } else if runtime == "antigravity"
+                    && effective_home
+                        .as_deref()
+                        .is_some_and(|h| remote_control::can_idle_steer_antigravity(h, sid))
+                {
                     ControlTier::NativeRpc
                 } else {
                     ControlTier::ObservedHook
@@ -4118,7 +4129,7 @@ mod hub_mux {
             };
             if due {
                 store.gates.observe_clock(now_ms())?;
-                let state = snapshot(&self.hub, &device, &mut self.ids)?;
+                let state = snapshot(&self.hub, &device, &mut self.ids, self.home.as_deref())?;
                 self.scan(store, &mut output, state, caps_changed)?;
             }
             if device.caps.contains(DeviceCaps::VIEW) {
@@ -4511,10 +4522,24 @@ mod hub_mux {
                         "Sent to live terminal session"
                     } else if let Source::Mac {
                         runtime,
+                        repo,
                         sid: Some(sid),
                         ..
                     } = &session.view.source
                         && crate::ide_bridge::is_allowed_ide(runtime)
+                        && crate::ide_bridge::global_ide_bridge()
+                            .lock()
+                            .ok()
+                            .is_some_and(|s| {
+                                s.list_fresh(now_ms()).iter().any(|snap| {
+                                    let rk = if snap.repo.is_empty() {
+                                        snap.cwd.as_str()
+                                    } else {
+                                        snap.repo.as_str()
+                                    };
+                                    snap.ide == *runtime && rk == *repo && snap.session_id == *sid
+                                })
+                            })
                     {
                         crate::ide_bridge::global_ide_bridge()
                             .lock()
@@ -4526,6 +4551,9 @@ mod hub_mux {
                         match session.steer(&self.hub, &text, Some(&cmd_hex))?.mode {
                             remote_control::SteerDispatchMode::DispatchedClaudeResume => {
                                 "Sent to Claude Code — resuming session…"
+                            }
+                            remote_control::SteerDispatchMode::DispatchedAgyResume => {
+                                "Sent to Antigravity — resuming session…"
                             }
                             remote_control::SteerDispatchMode::DispatchedCodexQueue => {
                                 "Sent to Codex"
@@ -7815,6 +7843,135 @@ mod tests {
             }
         }
         assert!(found, "expected RichMobile peer to receive steer failure notice");
+    }
+    #[test]
+    fn antigravity_cli_upgrades_to_native_rpc_while_desktop_stays_observed_hook() {
+        use crate::live_relay::RelaySource;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let home = TestDir::new();
+        let brain_cli = home.0.join(".gemini/antigravity-cli/brain/agy-cli-conv");
+        let brain_desktop = home.0.join(".gemini/antigravity/brain/agy-desktop-conv");
+        let mock_bin_dir = home.0.join(".local/bin");
+        std::fs::create_dir_all(&brain_cli).unwrap();
+        std::fs::create_dir_all(&brain_desktop).unwrap();
+        std::fs::create_dir_all(&mock_bin_dir).unwrap();
+        let mock_agy = mock_bin_dir.join("agy");
+        std::fs::write(&mock_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hub = Arc::new(crate::hub::HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                rand::random(),
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: String::new(),
+            shutdown: Default::default(),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: Default::default(),
+            active_sessions: Mutex::new(HashMap::from([
+                (
+                    "cli-key".to_string(),
+                    crate::hub::ActiveSessionInfo {
+                        repo_key: "/tmp/repo-a".into(),
+                        cwd: "/tmp/repo-a".into(),
+                        runtime: "antigravity".into(),
+                        label: "Antigravity".into(),
+                        session_id: Some("agy-cli-conv".into()),
+                        last_event: "LiveProcess".into(),
+                        last_seen_ms: now_ms(),
+                        recent_tools: vec![],
+                        last_head_sha: None,
+                        terminal: None,
+                        session_state: "idle".into(),
+                        last_summary: None,
+                        subagent_count: 0,
+                        dismissed_at_ms: None,
+                    },
+                ),
+                (
+                    "desktop-key".to_string(),
+                    crate::hub::ActiveSessionInfo {
+                        repo_key: "/tmp/repo-b".into(),
+                        cwd: "/tmp/repo-b".into(),
+                        runtime: "antigravity".into(),
+                        label: "Antigravity".into(),
+                        session_id: Some("agy-desktop-conv".into()),
+                        last_event: "LiveProcess".into(),
+                        last_seen_ms: now_ms(),
+                        recent_tools: vec![],
+                        last_head_sha: None,
+                        terminal: None,
+                        session_state: "idle".into(),
+                        last_summary: None,
+                        subagent_count: 0,
+                        dismissed_at_ms: None,
+                    },
+                ),
+            ])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let mut store = dir.store();
+        let mut phone = Controller::phone(&mut store);
+        let mut mux = HubMux::new(hub, Some(phone.device.device_id));
+        mux.set_home(home.0.clone());
+        let ping_env = proto::Envelope {
+            session_id: "control".into(),
+            session_epoch: mux.epoch(),
+            seq: 1,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Ping,
+        };
+        let ping_ct = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&ping_env, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        mux.command(&mut store, &mut phone.peer, &ping_ct, None).unwrap();
+        let frames = mux.updates(&mut store, &mut phone.peer).unwrap();
+
+        let mut tiers_by_sid: HashMap<String, ControlTier> = HashMap::new();
+        let mut meta_by_sid: HashMap<String, (String, bool)> = HashMap::new();
+        for ct in frames {
+            let plain = phone.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile).unwrap().unwrap();
+            match env.body {
+                MessageBody::Event(proto::AgentEvent::Status { tier, .. }) => {
+                    tiers_by_sid.insert(env.session_id, tier);
+                }
+                MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(text))) => {
+                    if let Some(meta) = text.strip_prefix("\u{1e}edith-session:") {
+                        let v: Value = serde_json::from_str(meta).unwrap();
+                        let ro = v["readOnly"].as_bool().unwrap_or(true);
+                        let repo = v["repo"].as_str().unwrap_or("").to_string();
+                        meta_by_sid.insert(env.session_id, (repo, ro));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (cli_id, (_, cli_ro)) = meta_by_sid
+            .iter()
+            .find(|(_, (r, _))| r == "repo-a")
+            .expect("cli session meta emitted");
+        let (desktop_id, (_, desktop_ro)) = meta_by_sid
+            .iter()
+            .find(|(_, (r, _))| r == "repo-b")
+            .expect("desktop session meta emitted");
+        assert_eq!(tiers_by_sid.get(cli_id), Some(&ControlTier::NativeRpc));
+        assert!(!*cli_ro);
+        assert_eq!(tiers_by_sid.get(desktop_id), Some(&ControlTier::ObservedHook));
+        assert!(*desktop_ro);
     }
 }
 

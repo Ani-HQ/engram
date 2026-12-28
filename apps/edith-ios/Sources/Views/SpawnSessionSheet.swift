@@ -12,6 +12,9 @@ struct SpawnSessionSheet: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var relay: EdithRelaySession
     @ObservedObject var spawner: SpawnSessionCoordinator
+    var initialRepoHint: String? = nil
+    var initialPrompt: String? = nil
+    var sheetTitle: String = "New session"
     @Environment(\.dismiss) private var dismiss
     @State private var agentID: String?
     @State private var directory: SpawnDirectoryChoice?
@@ -31,6 +34,7 @@ struct SpawnSessionSheet: View {
                 allowed: relay.canSpawn,
                 canTypePrompt: relay.caps.contains(.ptyWrite),
                 phase: spawner.phase,
+                initialRepoHint: initialRepoHint,
                 agentID: $agentID,
                 directory: $directory,
                 customPath: $customPath,
@@ -40,7 +44,7 @@ struct SpawnSessionSheet: View {
                 onCheckStatus: { Task { await spawner.checkStatus() } },
                 onReset: { spawner.reset() }
             )
-            .navigationTitle("New session")
+            .navigationTitle(sheetTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -74,6 +78,9 @@ struct SpawnSessionSheet: View {
         .interactiveDismissDisabled(spawner.isBusy || spawner.hasCurrentPendingPrompt)
         .onAppear {
             spawner.reset()
+            if prompt.isEmpty, let initialPrompt, !initialPrompt.isEmpty {
+                prompt = initialPrompt
+            }
             if relay.hostCatalog == nil { refreshCatalog() }
         }
         .task(id: catalogAttemptID) {
@@ -137,6 +144,7 @@ struct SpawnSessionForm: View {
     let allowed: Bool
     let canTypePrompt: Bool
     let phase: SpawnSessionCoordinator.Phase
+    var initialRepoHint: String? = nil
     @Binding var agentID: String?
     @Binding var directory: SpawnDirectoryChoice?
     @Binding var customPath: String
@@ -150,6 +158,28 @@ struct SpawnSessionForm: View {
     @FocusState private var promptFocused: Bool
     @State private var showAllRepos = false
     @State private var didApplyInitialDefaults = false
+
+    static func matchDirectory(hint: String?, catalog: HostCatalog) -> (choice: SpawnDirectoryChoice, customPath: String)? {
+        guard let raw = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let slug = (raw as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = catalog.repos.first(where: { $0.path == raw }) {
+            return (.repo(exact.id), "")
+        }
+        if !slug.isEmpty,
+           let matched = catalog.repos.first(where: {
+               $0.name.caseInsensitiveCompare(slug) == .orderedSame
+                   || $0.name.caseInsensitiveCompare(raw) == .orderedSame
+                   || $0.path.lowercased().hasSuffix("/\(slug.lowercased())")
+           }) {
+            return (.repo(matched.id), "")
+        }
+        if raw.hasPrefix("/"), case .success(let validated) = CustomPath.validate(raw, home: catalog.inferredHome) {
+            return (.custom, validated)
+        }
+        return nil
+    }
 
     static func resolve(_ choice: SpawnDirectoryChoice?, customPath: String,
                         catalog: HostCatalog) -> (path: String, repoID: String?)? {
@@ -289,7 +319,14 @@ struct SpawnSessionForm: View {
                 directory = nil
             }
             if directory == nil {
-                directory = catalog.repos.first.map { .repo($0.id) } ?? .custom
+                if let matched = Self.matchDirectory(hint: initialRepoHint, catalog: catalog) {
+                    directory = matched.choice
+                    if !matched.customPath.isEmpty {
+                        customPath = matched.customPath
+                    }
+                } else {
+                    directory = catalog.repos.first.map { .repo($0.id) } ?? .custom
+                }
             }
             return
         }

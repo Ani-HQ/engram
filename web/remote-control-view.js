@@ -2016,6 +2016,8 @@ export function renderCardsStream(session, {
   onDecide,
   onClearTaint,
   onSteer,
+  onContinueInteractively = null,
+  canSpawn = false,
   openDisclosures = null,
   presentations = null,
   surfaceHandlers = null,
@@ -2099,6 +2101,43 @@ export function renderCardsStream(session, {
         );
       }
     }
+  }
+
+  if (tier.id === 'ObservedHook') {
+    const canContinue = Boolean(canSpawn && typeof onContinueInteractively === 'function');
+    stream.append(
+      h(
+        'div',
+        { class: 'ds-rc-readonly-bar', 'data-readonly-bar': 'true' },
+        h(
+          'div',
+          { class: 'ds-rc-readonly-meta' },
+          pill('Read-only', { tone: 'neutral' }),
+          h(
+            'span',
+            { class: 'ds-rc-readonly-copy' },
+            canContinue
+              ? 'Respond in the agent on your Mac, or continue in a live terminal session.'
+              : 'Respond in the agent on your Mac.',
+          ),
+        ),
+        canContinue
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'ds-button ds-rc-continue-btn',
+                'data-action': 'continue-interactively',
+                onclick: () => onContinueInteractively(session),
+              },
+              icon('terminal', { size: 14 }),
+              'Continue interactively',
+              icon('arrow-up-right', { size: 13 }),
+            )
+          : null,
+      ),
+    );
+    return stream;
   }
 
   const steerInput = h('input', {
@@ -2716,6 +2755,44 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
     renderNewSessionModal({ open: true });
   }
 
+  function openNewSessionWithPrefill(session) {
+    const state = client.getState();
+    const repos = Array.isArray(state.hostCatalog?.repos) ? state.hostCatalog.repos : [];
+    const rawRepo = String(session?.repo || '').trim();
+    let repoId = '';
+    let useCustomPath = false;
+    let customPath = '';
+    if (rawRepo) {
+      const slug = rawRepo.split('/').filter(Boolean).pop() || rawRepo;
+      const matched = repos.find(r =>
+        r.path === rawRepo
+        || String(r.name || '').toLowerCase() === slug.toLowerCase()
+        || String(r.name || '').toLowerCase() === rawRepo.toLowerCase()
+        || String(r.path || '').toLowerCase().endsWith(`/${slug.toLowerCase()}`),
+      );
+      if (matched) {
+        repoId = matched.id;
+      } else if (rawRepo.startsWith('/')) {
+        useCustomPath = true;
+        customPath = rawRepo;
+      }
+    }
+    const label = String(session?.label || 'agent').trim() || 'agent';
+    const initialPrompt = rawRepo
+      ? `Continue the read-only ${label} session in ${rawRepo} interactively.`
+      : `Continue the read-only ${label} session interactively.`;
+    newSessionDraft = {
+      agentId: newSessionDraft.agentId || '',
+      repoId,
+      useCustomPath,
+      customPath,
+      initialPrompt,
+    };
+    newSessionLocalError = '';
+    client.resetSpawnState?.();
+    renderNewSessionModal({ open: true });
+  }
+
   function openHandoffDialog(activeSession, { preserveError = false } = {}) {
     handoffDialog?.remove();
     const state = client.getState();
@@ -3201,6 +3278,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
           openDisclosures,
           presentations,
           surfaceHandlers,
+          canSpawn: canSpawnSessions(state),
+          onContinueInteractively: session => {
+            if (!isSelected()) return;
+            openNewSessionWithPrefill(session);
+          },
           onDecide: async (gateId, decision, replyText) => {
             if (!isSelected()) return;
             const res = await client.decideGate(active.id, gateId, decision, replyText);

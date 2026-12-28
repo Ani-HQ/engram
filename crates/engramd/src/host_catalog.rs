@@ -76,6 +76,7 @@ pub const SPAWN_AGENTS: &[SpawnAgent] = &[
     SpawnAgent { id: "codex", binary: "codex", label: "Codex" },
     SpawnAgent { id: "gemini", binary: "gemini", label: "Gemini CLI" },
     SpawnAgent { id: "agy", binary: "agy", label: "Antigravity" },
+    SpawnAgent { id: "cursor-agent", binary: "cursor-agent", label: "Cursor Agent" },
     SpawnAgent { id: "opencode", binary: "opencode", label: "OpenCode" },
     SpawnAgent { id: "aider", binary: "aider", label: "Aider" },
 ];
@@ -828,7 +829,7 @@ mod tests {
             assert_eq!(validate_spawn_shape(&op).unwrap_err(), SpawnError::AgentUnavailable);
         }
         let ids: Vec<_> = SPAWN_AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["claude", "codex", "gemini", "agy", "opencode", "aider"]);
+        assert_eq!(ids, ["claude", "codex", "gemini", "agy", "cursor-agent", "opencode", "aider"]);
     }
 
     #[test]

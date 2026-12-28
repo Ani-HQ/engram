@@ -106,6 +106,31 @@ pub fn bypass(id: &str) -> (Vec<&'static str>, Vec<&'static str>) {
             subcmds.extend(["mcp", "extensions"]);
             flags.extend(["--prompt", "--prompt=*"]);
         }
+        "agy" => {
+            subcmds.extend([
+                "acp",
+                "agent",
+                "agents",
+                "changelog",
+                "conversations",
+                "install",
+                "login",
+                "logout",
+                "mcp",
+                "mic-serve",
+                "models",
+                "plugin",
+                "plugins",
+                "remote-control",
+                "server",
+                "update",
+                "usage",
+            ]);
+            flags.extend(["--prompt", "--prompt=*"]);
+        }
+        "cursor-agent" => {
+            flags.extend(["--list-models", "--mode", "--mode=*", "--plan"]);
+        }
         "opencode" => subcmds.extend(["run", "serve", "mcp"]),
         "aider" => flags.extend(["--message", "--message=*", "-m", "--message-file", "--yes-always"]),
         _ => {}
@@ -894,9 +919,23 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(body["ok"], true);
         assert_eq!(body["dir"], "~/.edith/bin");
-        assert_eq!(body["agents"].as_array().unwrap().len(), 6);
+        assert_eq!(body["agents"].as_array().unwrap().len(), 7);
         let st = status(&home.0, Some(&format!("/usr/bin:{}", host_catalog::edith_bin_dir(&home.0).display())));
         assert_eq!(st["onPath"], true);
         assert_eq!(status(&home.0, Some("/usr/bin"))["onPath"], false);
+    }
+
+    #[test]
+    fn agy_and_cursor_agent_shims_bypass_non_interactive_invocations() {
+        let home = Home::new();
+        let engramd = fake_engramd(&home.0);
+        let agy_shim = render_shim("agy", engramd.to_str().unwrap()).unwrap();
+        for token in ["acp", "conversations", "mcp", "server", "remote-control", "--prompt", "--prompt=*"] {
+            assert!(agy_shim.contains(token), "agy shim missing {token}");
+        }
+        let cursor_shim = render_shim("cursor-agent", engramd.to_str().unwrap()).unwrap();
+        for token in ["--list-models", "--mode", "--mode=*", "--plan"] {
+            assert!(cursor_shim.contains(token), "cursor-agent shim missing {token}");
+        }
     }
 }

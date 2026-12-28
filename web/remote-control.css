@@ -895,6 +895,40 @@
   }
 }
 
+.ds-rc-readonly-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-3);
+  padding: var(--ds-space-3) var(--ds-space-4);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-card);
+}
+
+.ds-rc-readonly-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-2);
+  min-inline-size: 0;
+}
+
+.ds-rc-readonly-copy {
+  color: var(--ds-muted);
+  font-size: var(--ds-text-sm);
+  line-height: 1.4;
+}
+
+.ds-rc-continue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ds-rc :is(.ds-rc-session-chip, .ds-rc-host-chip, .ds-rc-card, .ds-rc-thinking > summary, .ds-rc-key-btn, input, .ds-rc-transcript-summary, .ds-rc-transcript-chevron),
   .ds-rc-tab,

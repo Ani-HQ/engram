@@ -170,6 +170,7 @@ struct RemoteWrapStatus: Decodable, Equatable {
         case "codex": "Codex"
         case "gemini": "Gemini CLI"
         case "agy", "antigravity": "Antigravity"
+        case "cursor-agent": "Cursor Agent"
         case "opencode": "OpenCode"
         case "aider": "Aider"
         default: id

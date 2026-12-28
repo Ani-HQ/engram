@@ -61,6 +61,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
         case "codex": "Codex"
         case "openclaw": "OpenClaw"
         case "cursor": "Cursor"
+        case "cursor-agent": "Cursor Agent"
         case "gemini-cli": "Gemini CLI"
         case "devin": "Devin"
         case "antigravity": "Antigravity"
@@ -267,7 +268,7 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     var canDecide: Bool {
         guard authorized, source == "native", status == "pending", !scopeRedacted, !isExpired,
               kind == "permission" || (kind == "question" && !interactiveOptions.isEmpty),
-              ["claude-code", "codex", "openclaw", "cursor", "gemini-cli", "devin", "antigravity"].contains(product),
+              ["claude-code", "codex", "openclaw", "cursor", "cursor-agent", "gemini-cli", "devin", "antigravity"].contains(product),
               id.hasPrefix("ear_"), Data(gatewayHex: String(id.dropFirst(4)), count: 16) != nil,
               let operationDigest, Data(gatewayHex: operationDigest, count: 32) != nil,
               operation.complete, !operationText.isEmpty, nativeOptions.count <= 8,

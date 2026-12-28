@@ -1695,4 +1695,95 @@ final class SnapshotTests: XCTestCase {
 
         try await renderPair(stack, baseName: "handoff-banners", size: CGSize(width: 393, height: 220))
     }
+
+    func testReadOnlyContinueInteractivelyAndPrefillSnapshots() async throws {
+        let catalog = HostCatalog(
+            host: "Mac.lan",
+            hostKind: .mac,
+            caps: 31,
+            features: ["spawn", "wrap"],
+            maxRemoteSessions: 8,
+            agents: [
+                HostCatalog.Agent(id: "claude", label: "Claude Code", installed: true, wrapped: true),
+                HostCatalog.Agent(id: "agy", label: "Antigravity", installed: true, wrapped: true),
+                HostCatalog.Agent(id: "cursor-agent", label: "Cursor Agent", installed: true, wrapped: false),
+            ],
+            repos: [
+                HostCatalog.Repo(id: "0123456789abcdef", name: "engram", path: "/Users/dev/repos/os/engram", lastActiveMs: 1_798_000_000_000),
+                HostCatalog.Repo(id: "fedcba9876543210", name: "other", path: "/Users/dev/repos/other", lastActiveMs: 1_797_900_000_000),
+            ]
+        )
+
+        // Repo prefill matching tests.
+        let byName = SpawnSessionForm.matchDirectory(hint: "engram", catalog: catalog)
+        XCTAssertEqual(byName?.choice, .repo("0123456789abcdef"))
+        let byPath = SpawnSessionForm.matchDirectory(hint: "/Users/dev/repos/other", catalog: catalog)
+        XCTAssertEqual(byPath?.choice, .repo("fedcba9876543210"))
+        let byCustom = SpawnSessionForm.matchDirectory(hint: "/Users/dev/repos/new-app", catalog: catalog)
+        XCTAssertEqual(byCustom?.choice, .custom)
+        XCTAssertEqual(byCustom?.customPath, "/Users/dev/repos/new-app")
+        XCTAssertNil(SpawnSessionForm.matchDirectory(hint: "   ", catalog: catalog))
+
+        // Snapshot: Read-only session footer card with "Continue interactively" button.
+        let footer = VStack(alignment: .leading, spacing: DS.s3) {
+            HStack(alignment: .center, spacing: DS.s2) {
+                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                Text("Respond in the agent on your Mac.")
+                    .font(Theme.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {} label: {
+                HStack(spacing: DS.s2) {
+                    Glyph("terminal", size: DS.iconSM)
+                    Text("Continue interactively")
+                        .lineLimit(1)
+                    Spacer(minLength: DS.s2)
+                    Glyph("external-link", size: DS.iconSM)
+                }
+                .font(Theme.rowTitle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(SecondaryAction())
+        }
+        .padding(DS.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.rCard, style: .continuous)
+                .strokeBorder(Theme.line, lineWidth: 1)
+        )
+        .padding(DS.s4)
+        .background(Theme.paper)
+
+        try await renderPair(footer, baseName: "readonly-continue-card", size: CGSize(width: 393, height: 150))
+
+        // Snapshot: Pre-filled "Continue interactively" SpawnSessionForm.
+        struct PrefilledFormHost: View {
+            let catalog: HostCatalog
+            @State var agentID: String? = "agy"
+            @State var directory: SpawnDirectoryChoice? = nil
+            @State var customPath = ""
+            @State var prompt = "Continue the read-only Antigravity session in engram interactively."
+            var body: some View {
+                NavigationStack {
+                    SpawnSessionForm(
+                        catalog: catalog,
+                        catalogTimedOut: false,
+                        allowed: true,
+                        canTypePrompt: true,
+                        phase: .idle,
+                        initialRepoHint: "engram",
+                        agentID: $agentID,
+                        directory: $directory,
+                        customPath: $customPath,
+                        prompt: $prompt
+                    )
+                    .navigationTitle("Continue interactively")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+        }
+        try await renderPair(PrefilledFormHost(catalog: catalog), baseName: "continue-interactively-sheet", size: CGSize(width: 393, height: 852))
+    }
 }

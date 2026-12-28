@@ -193,7 +193,8 @@ describe('remote control tier truthfulness', () => {
     find('data-view-mode', 'cards').dispatch('click');
     select(observed.id);
     expect(find('data-session-id', observed.id).textContent).toContain('Observed + Hook');
-    expect(find('data-draft-key', `steer:${observed.id}`).disabled).toBe(true);
+    expect(find('data-readonly-bar', 'true').textContent).toContain('Read-only');
+    expect(find('data-draft-key', `steer:${observed.id}`)).toBeUndefined();
     select(pty.id);
     expect(client.getState().viewMode).toBe('cards');
     find('data-view-mode', 'terminal').dispatch('click');
@@ -3336,5 +3337,89 @@ describe('remote session spawn and cross-host handoff', () => {
 
     view.dispose();
     client.dispose();
+  });
+
+  test('ObservedHook read-only card replaces disabled steer form and prefills Continue interactively', () => {
+    const readOnlySession = {
+      id: 'ro-agy-1',
+      label: 'Antigravity',
+      tier: 'ObservedHook',
+      status: 'Running',
+      repo: 'engram',
+      readOnly: true,
+      items: [],
+      gates: [],
+      surfaces: [],
+      transcript: [],
+    };
+
+    // Without spawn capability: shows read-only copy, omits steer input and continue button.
+    const noSpawnStream = renderCardsStream(readOnlySession, { canSpawn: false }) as unknown as MockElement;
+    expect(walk(noSpawnStream).some(el => el.getAttribute('data-readonly-bar') === 'true')).toBe(true);
+    expect(walk(noSpawnStream).some(el => el.tagName === 'FORM')).toBe(false);
+    expect(walk(noSpawnStream).some(el => el.getAttribute('data-action') === 'continue-interactively')).toBe(false);
+    for (const el of walk(noSpawnStream)) expect(el.getAttribute('style')).toBeNull();
+
+    // With spawn capability: renders single-line Continue interactively button that invokes callback.
+    let continued: unknown = null;
+    const spawnStream = renderCardsStream(readOnlySession, {
+      canSpawn: true,
+      onContinueInteractively: s => { continued = s; },
+    }) as unknown as MockElement;
+    const btn = walk(spawnStream).find(el => el.getAttribute('data-action') === 'continue-interactively');
+    expect(btn).toBeDefined();
+    expect(btn!.textContent).toContain('Continue interactively');
+    btn!.dispatch('click');
+    expect(continued).toBe(readOnlySession);
+
+    // Full view integration: clicking Continue interactively opens New session dialog pre-filled with matched repo and prompt.
+    const baseClient = createRemoteControlClient({ fetch: async () => new Response('{}', { status: 200 }) });
+    const mockState = {
+      ...baseClient.getState(),
+      demoMode: false,
+      connectionState: 'connected',
+      liveDeviceId: 'dev-1',
+      deviceCaps: 31,
+      activeSessionId: 'ro-agy-1',
+      sessions: [readOnlySession],
+      hostCatalog: {
+        version: 1,
+        caps: 1 << 4,
+        agents: [{ id: 'claude', label: 'Claude Code', installed: true, wrapped: true }],
+        repos: [{ id: '0123456789abcdef', name: 'engram', path: '/Users/dev/repos/os/engram' }],
+      },
+    };
+    const fakeClient = {
+      ...baseClient,
+      init: async () => {},
+      getState: () => mockState,
+      subscribe: () => () => {},
+      resetSpawnState: () => {},
+      refreshHostCatalog: () => {},
+    };
+    const doc = globalThis.document as unknown as { body?: { children: MockElement[]; append: (...els: MockElement[]) => void } };
+    const origBody = doc.body;
+    const mockBody = {
+      children: [] as MockElement[],
+      append(...els: MockElement[]) { this.children.push(...els); },
+    };
+    doc.body = mockBody;
+    try {
+      const view = remoteControlView({ client: fakeClient });
+      const root = view.element as unknown as MockElement;
+      const viewBtn = walk(root).find(el => el.getAttribute('data-action') === 'continue-interactively');
+      expect(viewBtn).toBeDefined();
+      viewBtn!.dispatch('click');
+      const dlg = mockBody.children.find(el => el.getAttribute('data-dialog') === 'new-session');
+      expect(dlg).toBeDefined();
+      const repoField = walk(dlg!).find(el => el.getAttribute('data-field') === 'spawn-repo');
+      const promptField = walk(dlg!).find(el => el.getAttribute('data-field') === 'spawn-prompt');
+      expect(repoField?.value).toBe('0123456789abcdef');
+      expect(String(promptField?.value || '')).toContain('Continue the read-only Antigravity session in engram interactively.');
+      view.dispose();
+    } finally {
+      doc.body = origBody;
+      baseClient.dispose();
+    }
   });
 });
