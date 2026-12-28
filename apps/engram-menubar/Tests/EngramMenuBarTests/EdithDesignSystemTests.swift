@@ -209,6 +209,7 @@ final class EdithDesignSystemTests: XCTestCase {
         XCTAssertFalse(hud.pendingAlertKeys.contains(perm.stableAlertKey))
         XCTAssertEqual(hud.alertErrors[perm.stableAlertKey], "Could not apply decision (HTTP 0).")
         XCTAssertEqual(hud.items.count, 1)
+        XCTAssertFalse(hud.hasVisiblePanelForTesting, "Unit tests must never materialize a floating NSPanel on the user's desktop.")
     }
 
     @MainActor

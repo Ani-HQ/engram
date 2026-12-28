@@ -2688,7 +2688,9 @@ final class DaemonController: ObservableObject {
                     let alreadyShown = hudController?.items.contains(where: { $0.stableAlertKey == key }) == true
                     if !alreadyShown {
                         hudController?.present(item)
-                        NSSound(named: NSSound.Name("Pop"))?.play()
+                        if !AlertHUDController.isRunningUnderXCTest {
+                            NSSound(named: NSSound.Name("Pop"))?.play()
+                        }
                     }
                     // Mark seen once presented in the floating HUD so a denied macOS notification
                     // center permission cannot re-pop and chime on every subsequent refresh.
@@ -3254,7 +3256,9 @@ final class DaemonController: ObservableObject {
                 if self.notifiedPendingDeviceId != pending.id {
                     self.notifiedPendingDeviceId = pending.id
                     self.showRemotePairingCard = true
-                    NSSound(named: NSSound.Name("Glass"))?.play()
+                    if !AlertHUDController.isRunningUnderXCTest {
+                        NSSound(named: NSSound.Name("Glass"))?.play()
+                    }
                 }
             } else {
                 self.notifiedPendingDeviceId = nil
@@ -8182,8 +8186,15 @@ final class AlertHUDController: ObservableObject {
         }
     }
 
+    static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    var hasVisiblePanelForTesting: Bool { panel != nil }
+
     private func ensurePanel() {
-        guard panel == nil else { return }
+        guard !Self.isRunningUnderXCTest, panel == nil else { return }
         let p = AlertHUDPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 140),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -8205,7 +8216,7 @@ final class AlertHUDController: ObservableObject {
     }
 
     private func relayout() {
-        guard let panel, let host = hostingView else { return }
+        guard !Self.isRunningUnderXCTest, let panel, let host = hostingView else { return }
         if items.isEmpty && pendingPair == nil {
             panel.allowsKeyFocus = false
             panel.orderOut(nil)
