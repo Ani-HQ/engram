@@ -1312,6 +1312,11 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
                 "walPending": stats.wal_pending,
                 "walFailed": stats.wal_failed,
                 "catalogVersion": catalog.version,
+                "attentionReconciler": state
+                    .attention_reconciler
+                    .lock()
+                    .map(|r| r.snapshot_status())
+                    .unwrap_or_else(|_| json!({ "lastTickMs": 0, "activeAlerts": 0 })),
             },
             "workspace": workspace,
             "cloudSyncing": cloud_syncing,
@@ -3095,6 +3100,7 @@ mod voice_admin_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            attention_reconciler: std::sync::Mutex::new(Default::default()),
             pending_steers: std::sync::Mutex::new(Vec::new()),
             cloud_overview: std::sync::Mutex::new(Default::default()),
             pending_remote_offer: std::sync::Mutex::new(None),
@@ -3144,6 +3150,7 @@ mod voice_admin_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            attention_reconciler: std::sync::Mutex::new(Default::default()),
             pending_steers: std::sync::Mutex::new(Vec::new()),
             cloud_overview: std::sync::Mutex::new(Default::default()),
             pending_remote_offer: std::sync::Mutex::new(None),

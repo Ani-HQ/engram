@@ -1,4 +1,5 @@
 mod admin;
+mod attention_reconciler;
 mod catalog;
 mod cloud;
 mod config_patch;
@@ -64,6 +65,7 @@ fn open_state(http_port: Option<u16>) -> Result<Arc<HubState>, String> {
     let key = credentials.local_db_key()?;
     let store = EncryptedLocalStore::open(&data_dir.join("cache.sqlite"), key)?;
     let local_secret = load_or_create_hub_token(&data_dir)?;
+    let pending_permissions = crate::remote_control::load_persisted_alerts(&data_dir);
     Ok(Arc::new(HubState {
         data_dir,
         credentials,
@@ -76,7 +78,8 @@ fn open_state(http_port: Option<u16>) -> Result<Arc<HubState>, String> {
         last_catalog_refresh_ms: AtomicI64::new(0),
         active_sessions: Mutex::new(HashMap::new()),
         pending_drains: Mutex::new(HashMap::new()),
-        pending_permissions: Mutex::new(HashMap::new()),
+        pending_permissions: Mutex::new(pending_permissions),
+        attention_reconciler: Mutex::new(crate::attention_reconciler::AttentionReconciler::default()),
         pending_steers: Mutex::new(Vec::new()),
         cloud_overview: Mutex::new(Default::default()),
         pending_remote_offer: Mutex::new(None),

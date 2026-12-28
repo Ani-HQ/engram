@@ -216,6 +216,7 @@ pub struct HubState {
     pub active_sessions: Mutex<HashMap<String, ActiveSessionInfo>>,
     pub pending_drains: Mutex<HashMap<String, PendingHandoffDrain>>,
     pub pending_permissions: Mutex<HashMap<String, LocalPermissionTicket>>,
+    pub attention_reconciler: Mutex<crate::attention_reconciler::AttentionReconciler>,
     pub pending_steers: Mutex<Vec<QueuedSteer>>,
     pub cloud_overview: Mutex<crate::admin::CloudOverviewCache>,
     pub pending_remote_offer: Mutex<Option<PendingRemoteOffer>>,
@@ -589,6 +590,7 @@ impl HubState {
                         .collect()
                 })
                 .unwrap_or_default();
+            let is_permission_prompt = notif_type == "permission_prompt";
             let notif_title = q_header
                 .or_else(|| {
                     payload
@@ -597,21 +599,59 @@ impl HubState {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or("Agent needs input");
-            let should_notify = matches!(notif_type, "elicitation_dialog" | "idle_prompt")
-                || (!notif_msg.is_empty()
-                    && !matches!(notif_type, "auth_success" | "permission_prompt"));
+                .unwrap_or(if is_permission_prompt {
+                    "Approval needed"
+                } else {
+                    "Agent needs input"
+                });
+            let should_notify = matches!(
+                notif_type,
+                "elicitation_dialog" | "idle_prompt" | "permission_prompt"
+            ) || (!notif_msg.is_empty() && notif_type != "auth_success");
             if should_notify {
                 let is_generic_wait = notif_msg.is_empty()
                     || notif_msg
                         .to_ascii_lowercase()
                         .contains("waiting for your input")
                     || notif_msg.to_ascii_lowercase().contains("waiting for input");
-                let extracted_from_transcript = last_msg.and_then(|lm| {
-                    extract_direct_question_from_stop(lm)
-                        .or_else(|| extract_closing_summary_from_assistant(lm))
-                });
-                let body_text = if let Some(exact) = extracted_from_transcript {
+                let extracted_from_transcript = if is_permission_prompt {
+                    None
+                } else {
+                    last_msg.and_then(|lm| {
+                        extract_direct_question_from_stop(lm)
+                            .or_else(|| extract_closing_summary_from_assistant(lm))
+                    })
+                };
+                let body_text = if is_permission_prompt {
+                    let base = if !notif_msg.is_empty() {
+                        notif_msg.to_string()
+                    } else {
+                        format!(
+                            "{} needs permission to continue.",
+                            runtime_display_label(&norm_rt)
+                        )
+                    };
+                    let activity_preview = active_repo_key.as_deref().and_then(|rk| {
+                        crate::super_agent::global_live_activity()
+                            .lock()
+                            .ok()
+                            .and_then(|store| {
+                                store.lookup(&norm_rt, rk, sid).and_then(|a| {
+                                    a.snapshot
+                                        .detail
+                                        .clone()
+                                        .or_else(|| a.snapshot.latest_feed.clone())
+                                })
+                            })
+                            .map(|s| crate::super_agent::sanitize_activity_text(&s, 140))
+                            .filter(|s| !s.is_empty() && !base.contains(s.as_str()))
+                    });
+                    if let Some(preview) = activity_preview {
+                        format!("{base}\n{preview}")
+                    } else {
+                        base
+                    }
+                } else if let Some(exact) = extracted_from_transcript {
                     if !q_opts.is_empty() && !exact.contains("Options:") {
                         format!("{exact}\nOptions: {}", q_opts.join(" · "))
                     } else {
@@ -1843,6 +1883,24 @@ pub fn run_hub(state: Arc<HubState>) -> Result<(), String> {
     crate::admin::trigger_cloud_overview_refresh(&state);
 
     // Keep paired remote phone/browser routes connected to edith-relay automatically
+    // Background 3-second level-triggered attention reconciler (catches missed hooks,
+    // Antigravity waiting steps, unanswered transcript tools, Desktop AX waits, and PTY prompts).
+    let attn_state = Arc::clone(&state);
+    thread::spawn(move || {
+        while !attn_state.shutdown.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(3));
+            if attn_state.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                crate::attention_reconciler::reconcile_attention_once(
+                    &attn_state,
+                    Path::new(&home),
+                    now_ms(),
+                );
+            }
+        }
+    });
     crate::live_relay::spawn_hub_relay_manager(Arc::clone(&state));
 
     // Optional loopback-only TCP HTTP listener (requires local bearer except /health)
@@ -1936,6 +1994,7 @@ mod surface_http_tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),

@@ -102,7 +102,10 @@ enum DesktopActivityClassifier {
         ("working", "generating"),
         ("waiting for approval", "waiting"),
         ("needs approval", "waiting"),
-        ("permission", "waiting"),
+        ("needs your permission", "waiting"),
+        ("requires confirmation", "waiting"),
+        ("do you want to proceed", "waiting"),
+        ("allow once", "waiting"),
     ]
     static let ignoredSnippetExact: Set<String> = [
         "send", "stop", "cancel", "copy", "retry", "edit", "delete", "new chat",

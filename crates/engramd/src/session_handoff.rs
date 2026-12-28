@@ -2489,6 +2489,7 @@ mod tests {
             active_sessions: Default::default(),
             pending_drains: Default::default(),
             pending_permissions: Default::default(),
+            attention_reconciler: Default::default(),
             pending_steers: Default::default(),
             cloud_overview: Default::default(),
             pending_remote_offer: Default::default(),

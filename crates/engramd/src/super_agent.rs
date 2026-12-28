@@ -127,6 +127,10 @@ impl LiveActivityStore {
         self.order.retain(|k| keep.contains_key(k));
         self.by_session = keep;
     }
+
+    pub fn snapshot_all(&self) -> Vec<StoredSessionActivity> {
+        self.by_session.values().cloned().collect()
+    }
 }
 
 static LIVE_ACTIVITY_STORE: LazyLock<Mutex<LiveActivityStore>> =

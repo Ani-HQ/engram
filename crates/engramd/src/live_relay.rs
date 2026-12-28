@@ -1589,6 +1589,7 @@ mod tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_permissions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            attention_reconciler: std::sync::Mutex::new(Default::default()),
             pending_steers: std::sync::Mutex::new(Vec::new()),
             cloud_overview: std::sync::Mutex::new(Default::default()),
             pending_remote_offer: std::sync::Mutex::new(None),

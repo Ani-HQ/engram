@@ -225,6 +225,35 @@ final class DesktopBridgeTests: XCTestCase {
         XCTAssertEqual(result.activityDetail, "Finished updating the spatial filter logic.")
     }
 
+    func testActivityClassifierIgnoresBarePermissionCodeMentions() {
+        let mention = DesktopActivityClassifier.classify(
+            stopButtonDetected: false,
+            hasBusyIndicator: false,
+            rawSnippets: ["Notification(permission_prompt)"],
+            composerValue: nil,
+            appLabel: "Antigravity"
+        )
+        XCTAssertEqual(mention.activityPhase, "idle")
+
+        let realPrompt = DesktopActivityClassifier.classify(
+            stopButtonDetected: false,
+            hasBusyIndicator: false,
+            rawSnippets: ["Claude needs your permission to use Bash"],
+            composerValue: nil,
+            appLabel: "Claude Desktop"
+        )
+        XCTAssertEqual(realPrompt.activityPhase, "waiting")
+
+        let approvalPrompt = DesktopActivityClassifier.classify(
+            stopButtonDetected: false,
+            hasBusyIndicator: false,
+            rawSnippets: ["Waiting for approval to run npm test"],
+            composerValue: nil,
+            appLabel: "Cursor"
+        )
+        XCTAssertEqual(approvalPrompt.activityPhase, "waiting")
+    }
+
     func testSuperAgentAndLiveFeedLightAndDarkSnapshots() throws {
         // Verify JSON decoding for liveActivity + recentFeed and SuperAgentRouteResponse.
         let sessionJSON = """

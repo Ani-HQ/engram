@@ -306,6 +306,8 @@ fn select_claude_steer_target<'a, T>(
 }
 
 const PERMISSION_WAIT_MS: i64 = 85_000;
+const PENDING_ALERTS_FILE: &str = "pending-alerts.json";
+const MAX_PERSISTED_ALERTS: usize = 32;
 const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
@@ -1874,6 +1876,71 @@ fn spawn_native_ack_batch(
     });
 }
 
+/// Atomically persists the newest active pending alerts to `<data_dir>/pending-alerts.json`
+/// with private `0600` permissions so daemon restarts never lose unanswered waiting prompts.
+pub fn persist_pending_alerts(state: &HubState) {
+    let now = now_ms();
+    let mut active: Vec<LocalPermissionTicket> = match state.pending_permissions.lock() {
+        Ok(guard) => guard
+            .values()
+            .filter(|t| t.status == "pending" && t.expires_at_ms > now)
+            .cloned()
+            .collect(),
+        Err(_) => return,
+    };
+    active.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    active.truncate(MAX_PERSISTED_ALERTS);
+
+    let dest = state.data_dir.join(PENDING_ALERTS_FILE);
+    let tmp = state.data_dir.join(format!("{PENDING_ALERTS_FILE}.tmp"));
+    if std::fs::create_dir_all(&state.data_dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&active) else {
+        return;
+    };
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(&tmp, &dest);
+}
+
+/// Loads live pending alerts persisted before a daemon restart.
+/// Any blocking `permission` ticket is downgraded to a non-blocking `question` alert
+/// because its waiting hook socket closed when the previous daemon exited.
+pub fn load_persisted_alerts(data_dir: &Path) -> std::collections::HashMap<String, LocalPermissionTicket> {
+    let path = data_dir.join(PENDING_ALERTS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<LocalPermissionTicket>>(&raw) else {
+        return std::collections::HashMap::new();
+    };
+    let now = now_ms();
+    let mut out = std::collections::HashMap::new();
+    for mut ticket in items {
+        if ticket.status != "pending" || ticket.expires_at_ms <= now {
+            continue;
+        }
+        if ticket.kind == "permission" {
+            ticket.kind = "question".into();
+            ticket.interactive_answer = false;
+            if ticket.reason.is_none() {
+                ticket.reason = Some(
+                    "Restored after daemon restart — verify in the agent terminal.".into(),
+                );
+            }
+        }
+        out.insert(ticket.local_id.clone(), ticket);
+    }
+    out
+}
+
 pub fn on_lifecycle_hook_settle_permissions(
     state: &HubState,
     norm_rt: &str,
@@ -1909,6 +1976,7 @@ pub fn on_lifecycle_hook_settle_permissions(
     }
 
     let now = now_ms();
+    let mut settled_any = false;
     let mut acks: Vec<(String, String, String, String, Option<String>, &'static str, &'static str)> =
         Vec::new();
     if let Ok(mut guard) = state.pending_permissions.lock() {
@@ -1930,6 +1998,7 @@ pub fn on_lifecycle_hook_settle_permissions(
                         "Resolved directly in the terminal or native agent; the session advanced to the next step."
                     };
                     ticket.status = "answered_elsewhere".into();
+                    settled_any = true;
                     if let Some(ref prod) = ticket.cloud_runtime_product {
                         acks.push((
                             prod.clone(),
@@ -1999,6 +2068,9 @@ pub fn on_lifecycle_hook_settle_permissions(
         }
     }
 
+    if settled_any {
+        persist_pending_alerts(state);
+    }
     if !acks.is_empty() {
         if let Ok(Some(cred)) = state.credentials.load() {
             spawn_native_ack_batch(cred, acks);
@@ -2075,6 +2147,7 @@ pub fn on_mcp_call_settle_permissions(state: &HubState, harness: &str, args: &Va
         }
     }
     if !acks.is_empty() {
+        persist_pending_alerts(state);
         if let Ok(Some(cred)) = state.credentials.load() {
             spawn_native_ack_batch(cred, acks);
         }
@@ -2687,6 +2760,9 @@ pub fn resolve_local_or_cloud_permission(
             }
         }
     }
+    if matched_local.is_some() {
+        persist_pending_alerts(state);
+    }
 
     if let Some(ref ticket) = matched_local {
         if choice == "approve" && !ticket.interactive_answer {
@@ -3034,6 +3110,11 @@ fn line_requests_operator_decision(line: &str) -> bool {
         "want me to ",
         "should i ",
         "which option",
+        "do you want to proceed",
+        "requires confirmation",
+        "reply with",
+        "choose one",
+        "confirm before",
         "which approach",
         "which one",
     ]
@@ -3423,6 +3504,7 @@ pub fn publish_native_question_alert_with_options(
         };
         guard.insert(local_id.clone(), ticket);
     }
+    persist_pending_alerts(state_ref);
 
     if !superseded_acks.is_empty() {
         if let Ok(Some(cred_snap)) = state_ref.credentials.load() {
@@ -4206,6 +4288,7 @@ pub fn handle_permission_hook_with_probe(
         }
         guard.insert(local_id.clone(), ticket.clone());
     }
+    persist_pending_alerts(state);
     if !superseded_acks.is_empty() {
         if let Ok(Some(cred_snap)) = state.credentials.load() {
             thread::spawn(move || {
@@ -4674,6 +4757,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -4769,6 +4853,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -4878,6 +4963,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -5036,6 +5122,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -5165,6 +5252,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -5228,6 +5316,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
@@ -5316,6 +5405,7 @@ mod tests {
             active_sessions: Mutex::new(HashMap::new()),
             pending_drains: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
             pending_steers: Mutex::new(Vec::new()),
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
