@@ -30,7 +30,11 @@ const fixtureSql = (async (parts: TemplateStringsArray, ...values: unknown[]) =>
   const statement = parts.join("?");
   if (statement.includes("pg_advisory_xact_lock")) return [];
   if (statement.includes("INSERT INTO connection_lifecycle")) {
-    lifecycle={generation:(lifecycle?.generation??0)+1,archived_at:values[6]?new Date():lifecycle?.archived_at??null,deleted_at:values[7]?new Date():null}; return [];
+    const cols = /INSERT INTO connection_lifecycle\s*\(([^)]+)\)/.exec(statement)?.[1].split(",").map(s => s.trim()) ?? [];
+    const hasProfile = cols.includes("profile_slug");
+    const archIdx = hasProfile ? 7 : 6;
+    const delIdx = hasProfile ? 8 : 7;
+    lifecycle={generation:(lifecycle?.generation??0)+1,archived_at:values[archIdx]?new Date():lifecycle?.archived_at??null,deleted_at:values[delIdx]?new Date():null}; return [];
   }
   if (statement.includes("UPDATE connection_lifecycle")) { if(lifecycle){lifecycle.archived_at=null;if(statement.includes("deleted_at = NULL"))lifecycle.deleted_at=null;} return []; }
   if (statement.includes("FROM connection_lifecycle")) return lifecycle?[{...lifecycle}]:[];
@@ -61,7 +65,7 @@ const fixtureSql = (async (parts: TemplateStringsArray, ...values: unknown[]) =>
     if (!row) return [];
     row.used_at = new Date(); return [{ id: row.id }];
   }
-  if (statement.includes("SELECT DISTINCT email, client_id FROM oauth_refresh_tokens")) return refreshes.map(row=>({email:row.email,client_id:row.client_id}));
+  if (statement.includes("SELECT DISTINCT email, client_id")) return refreshes.map(row=>({email:row.email,client_id:row.client_id,profile_slug:row.profile_slug??null}));
   if (statement.includes("SET revoked_at = now(), replaced_by_hash =")) {
     const row = refreshes.find(r => r.id === values[1] && !r.revoked_at);
     if (!row) return [];

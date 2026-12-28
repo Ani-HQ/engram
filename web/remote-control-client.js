@@ -496,15 +496,27 @@ export function mergeTranscriptEntries(existing, incoming, maxEntries = MAX_TRAN
     }
   }
   if (realUserEntries.length > 0) {
+    const statusTsBySuffix = new Map();
+    for (const record of byId.values()) {
+      if (record.entry.id.startsWith('steer-status-')) {
+        statusTsBySuffix.set(record.entry.id.slice('steer-status-'.length), record.ts);
+      }
+    }
     const matchedSuffixes = new Set();
     for (const record of byId.values()) {
       if (record.entry.role !== 'User' || !record.entry.id.startsWith('steer-')) continue;
       const normalized = normalizeSteerBody(record.entry.body);
       if (!normalized) continue;
+      const suffix = record.entry.id.slice('steer-'.length);
+      const statusTs = statusTsBySuffix.get(suffix);
       for (const real of realUserEntries) {
-        const delta = real.ts >= record.ts ? real.ts - record.ts : record.ts - real.ts;
+        const deltaInitial = real.ts >= record.ts ? real.ts - record.ts : record.ts - real.ts;
+        const deltaStatus = statusTs !== undefined
+          ? (real.ts >= statusTs ? real.ts - statusTs : statusTs - real.ts)
+          : deltaInitial;
+        const delta = deltaStatus < deltaInitial ? deltaStatus : deltaInitial;
         if (delta <= STEER_DEDUP_WINDOW_MS && real.body === normalized) {
-          matchedSuffixes.add(record.entry.id.slice('steer-'.length));
+          matchedSuffixes.add(suffix);
           break;
         }
       }
@@ -4183,6 +4195,10 @@ export function createRemoteControlClient({
     return { ok: true, exampleOnly: true };
   }
 
+  function isValidSteerHex(id) {
+    return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
+  }
+
   function sendSteer(sessionId, text) {
     const session = state.sessions.find(s => s.id === sessionId);
     if (!session) return { ok: false, reason: 'session_not_found' };
@@ -4192,11 +4208,13 @@ export function createRemoteControlClient({
     }
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, reason: 'empty_message' };
+    const commandIdBytes = Array.from(randomBytes(16, cryptoImpl));
+    const commandIdHex = commandIdBytes.map(b => b.toString(16).padStart(2, '0')).join('');
     if (!session.example && liveConn?.hostConfirmed) {
       const sent = sendEncryptedEnvelope(liveConn, sessionId, {
         Control: {
           Steer: {
-            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            command_id: commandIdBytes,
             text: clean,
           },
         },
@@ -4205,12 +4223,118 @@ export function createRemoteControlClient({
     } else if (!session.example && !state.demoMode) {
       return { ok: false, reason: 'no_live_transport' };
     }
+    const ts = now();
+    commit(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(item => {
+        if (item.id !== sessionId) return item;
+        const useTranscript = tierMeta(item.tier).id !== 'LivePty'
+          && (!item.example || (Array.isArray(item.transcript) && item.transcript.length > 0));
+        if (useTranscript) {
+          const nextTranscript = mergeTranscriptEntries(item.transcript, [
+            { id: `steer-${commandIdHex}`, role: 'User', title: null, body: clean, is_error: false, timestamp_ms: ts },
+            { id: `steer-status-${commandIdHex}`, role: 'System', title: null, body: 'Queued…', is_error: false, timestamp_ms: ts + 1 },
+          ]);
+          return {
+            ...item,
+            updatedAt: new Date(ts).toISOString(),
+            transcript: nextTranscript,
+          };
+        }
+        return {
+          ...item,
+          updatedAt: new Date(ts).toISOString(),
+          items: [...item.items, { id: `steer-${ts}`, kind: 'text', role: 'user', text: clean, timestamp: new Date(ts).toISOString() }],
+        };
+      }),
+    }));
+    return { ok: true, commandIdHex, exampleOnly: Boolean(session.example || state.demoMode) };
+  }
+
+  function forceSendQueuedSteer(sessionId, steerSuffix, text) {
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session) return { ok: false, reason: 'session_not_found' };
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!(tierMeta(session.tier).canSteer || tierMeta(session.tier).canPtyWrite) || session.readOnly || session.status === 'Exited') {
+      return { ok: false, reason: 'tier_read_only' };
+    }
+    const suffix = String(steerSuffix || '').trim().toLowerCase();
+    const clean = String(text || '').trim();
+    if (!clean) return { ok: false, reason: 'empty_message' };
+    const isLive = !session.example && !state.demoMode;
+    if (isLive && !isValidSteerHex(suffix)) return { ok: false, reason: 'invalid_steer_id' };
+    if (!suffix) return { ok: false, reason: 'invalid_steer_id' };
+    if (!session.example && liveConn?.hostConfirmed) {
+      const sent = sendEncryptedEnvelope(liveConn, sessionId, {
+        Control: {
+          Steer: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            text: `\x1eedith-steer-now:${suffix}:${clean}`,
+          },
+        },
+      });
+      if (!sent.ok) return sent;
+    } else if (!session.example && !state.demoMode) {
+      return { ok: false, reason: 'no_live_transport' };
+    }
+    const ts = now();
+    const nextBody = (session.example || state.demoMode) ? 'Sent now (example)' : 'Sending now…';
     commit(prev => ({
       ...prev,
       sessions: prev.sessions.map(item => item.id === sessionId ? {
         ...item,
-        updatedAt: new Date(now()).toISOString(),
-        items: [...item.items, { id: `steer-${now()}`, kind: 'text', role: 'user', text: clean, timestamp: new Date(now()).toISOString() }],
+        updatedAt: new Date(ts).toISOString(),
+        transcript: mergeTranscriptEntries(item.transcript, [{
+          id: `steer-status-${suffix}`,
+          role: 'System',
+          title: null,
+          body: nextBody,
+          is_error: false,
+          timestamp_ms: ts,
+        }]),
+      } : item),
+    }));
+    return { ok: true, exampleOnly: Boolean(session.example || state.demoMode) };
+  }
+
+  function cancelQueuedSteer(sessionId, steerSuffix) {
+    const session = state.sessions.find(s => s.id === sessionId);
+    if (!session) return { ok: false, reason: 'session_not_found' };
+    if (session.hubSession && state.activeSessionId !== sessionId) return { ok: false, reason: 'inactive_session' };
+    if (!(tierMeta(session.tier).canSteer || tierMeta(session.tier).canPtyWrite) || session.readOnly || session.status === 'Exited') {
+      return { ok: false, reason: 'tier_read_only' };
+    }
+    const suffix = String(steerSuffix || '').trim().toLowerCase();
+    const isLive = !session.example && !state.demoMode;
+    if (isLive && !isValidSteerHex(suffix)) return { ok: false, reason: 'invalid_steer_id' };
+    if (!suffix) return { ok: false, reason: 'invalid_steer_id' };
+    if (!session.example && liveConn?.hostConfirmed) {
+      const sent = sendEncryptedEnvelope(liveConn, sessionId, {
+        Control: {
+          Steer: {
+            command_id: Array.from(randomBytes(16, cryptoImpl)),
+            text: `\x1eedith-steer-cancel:${suffix}`,
+          },
+        },
+      });
+      if (!sent.ok) return sent;
+    } else if (!session.example && !state.demoMode) {
+      return { ok: false, reason: 'no_live_transport' };
+    }
+    const ts = now();
+    commit(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(item => item.id === sessionId ? {
+        ...item,
+        updatedAt: new Date(ts).toISOString(),
+        transcript: mergeTranscriptEntries(item.transcript, [{
+          id: `steer-status-${suffix}`,
+          role: 'System',
+          title: 'cancelled',
+          body: 'Cancelled',
+          is_error: false,
+          timestamp_ms: ts,
+        }]),
       } : item),
     }));
     return { ok: true, exampleOnly: Boolean(session.example || state.demoMode) };
@@ -4964,6 +5088,8 @@ export function createRemoteControlClient({
     clearTaint,
     sendPtyInput,
     sendSteer,
+    forceSendQueuedSteer,
+    cancelQueuedSteer,
     steerSession: sendSteer,
     sendSurfaceInteraction,
     spawnSession,

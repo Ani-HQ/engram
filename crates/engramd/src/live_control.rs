@@ -3220,6 +3220,25 @@ mod hub_mux {
             text: &str,
             command_id_hex: Option<&str>,
         ) -> LiveResult<remote_control::SteerDispatchResult> {
+            self.steer_inner(hub, text, command_id_hex, false)
+        }
+
+        fn force_steer(
+            &self,
+            hub: &HubState,
+            text: &str,
+            command_id_hex: &str,
+        ) -> LiveResult<remote_control::SteerDispatchResult> {
+            self.steer_inner(hub, text, Some(command_id_hex), true)
+        }
+
+        fn steer_inner(
+            &self,
+            hub: &HubState,
+            text: &str,
+            command_id_hex: Option<&str>,
+            force_immediate: bool,
+        ) -> LiveResult<remote_control::SteerDispatchResult> {
             let Source::Mac {
                 key: Some(key),
                 runtime,
@@ -3245,17 +3264,30 @@ mod hub_mux {
             {
                 return Err("steering target changed".into());
             }
-            remote_control::enqueue_steer_note_detailed(
-                hub,
-                Some(runtime),
-                Some(sid),
-                Some(repo),
-                None,
-                text,
-                false,
-                !self.engine.taint().is_empty(),
-                command_id_hex,
-            )
+            if force_immediate {
+                remote_control::force_deliver_queued_steer(
+                    hub,
+                    Some(runtime),
+                    Some(sid),
+                    Some(repo),
+                    None,
+                    text,
+                    !self.engine.taint().is_empty(),
+                    command_id_hex,
+                )
+            } else {
+                remote_control::enqueue_steer_note_detailed(
+                    hub,
+                    Some(runtime),
+                    Some(sid),
+                    Some(repo),
+                    None,
+                    text,
+                    false,
+                    !self.engine.taint().is_empty(),
+                    command_id_hex,
+                )
+            }
             .ok_or_else(|| "empty steering note".into())
         }
     }
@@ -4954,6 +4986,160 @@ mod hub_mux {
                 }
                 ControlCmd::Steer { text, command_id } => {
                     drop(lock);
+                    let is_valid_cmd_hex = |s: &str| {
+                        s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    };
+                    if let Some(orig_hex) = text.strip_prefix("\u{1e}edith-steer-cancel:").map(str::trim) {
+                        if !is_valid_cmd_hex(orig_hex) {
+                            return Err("invalid steer command id".into());
+                        }
+                        if let Source::Mac { runtime, sid, .. } = &session.view.source {
+                            let _ = remote_control::cancel_queued_steer(
+                                &self.hub,
+                                Some(runtime),
+                                sid.as_deref(),
+                                orig_hex,
+                            );
+                            if let Some(sid_str) = sid.as_deref()
+                                && crate::ide_bridge::is_allowed_ide(runtime)
+                                && let Ok(mut ib) = crate::ide_bridge::global_ide_bridge().lock()
+                            {
+                                let _ = ib.cancel_queued_steer(sid_str, orig_hex);
+                            }
+                        }
+                        extra_transcript = Some(proto::TranscriptBatch {
+                            cursor: 0,
+                            entries: vec![proto::TranscriptEntry {
+                                id: format!("steer-status-{orig_hex}"),
+                                role: proto::TranscriptRole::System,
+                                title: Some("cancelled".to_string()),
+                                body: "Cancelled".to_string(),
+                                is_error: false,
+                                timestamp_ms: now_ms(),
+                            }],
+                        });
+                        ack
+                    } else if let Some(rest) = text.strip_prefix("\u{1e}edith-steer-now:") {
+                        let (orig_hex, fallback_text) = match rest.split_once(':') {
+                            Some((h, body)) => (h.trim(), body.trim()),
+                            None => (rest.trim(), ""),
+                        };
+                        if !is_valid_cmd_hex(orig_hex) {
+                            return Err("invalid steer command id".into());
+                        }
+                        let mut queued_note: Option<String> = None;
+                        if let Source::Mac { runtime, sid, .. } = &session.view.source {
+                            queued_note = remote_control::cancel_queued_steer(
+                                &self.hub,
+                                Some(runtime),
+                                sid.as_deref(),
+                                orig_hex,
+                            );
+                            if let Some(sid_str) = sid.as_deref()
+                                && crate::ide_bridge::is_allowed_ide(runtime)
+                                && let Ok(mut ib) = crate::ide_bridge::global_ide_bridge().lock()
+                            {
+                                if let Some(ide_note) = ib.cancel_queued_steer(sid_str, orig_hex) {
+                                    queued_note = queued_note.or(Some(ide_note));
+                                }
+                            }
+                        }
+                        let deliver_text = queued_note
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| (!fallback_text.is_empty()).then(|| fallback_text.to_string()))
+                            .ok_or("no queued message to send")?;
+
+                        let status_msg = if session.engine.tier() == ControlTier::LivePty {
+                            let data = sanitize_pty_steer_input(&deliver_text)?;
+                            session.engine.write_pty(
+                                device.device_id,
+                                &ControlCmd::PtyInput { command_id, data },
+                            )?;
+                            "Sent now to live terminal"
+                        } else if let Source::Mac {
+                            key,
+                            runtime,
+                            repo,
+                            sid,
+                        } = &session.view.source
+                            && crate::desktop_bridge::is_allowed_desktop_runtime(runtime)
+                            && match runtime.as_str() {
+                                "claude-desktop" | "chatgpt" => true,
+                                // Only route Antigravity to desktop AX when it is NOT an Antigravity CLI session.
+                                "antigravity" => key.is_none()
+                                    || !sid.as_deref().is_some_and(|s| {
+                                        self.home
+                                            .clone()
+                                            .or_else(host_catalog::home_dir)
+                                            .is_some_and(|h| {
+                                                remote_control::can_idle_steer_antigravity(&h, s)
+                                            })
+                                    }),
+                                "cursor" => true,
+                                _ => false,
+                            }
+                            && crate::desktop_bridge::with_desktop_bridge(|db| {
+                                db.can_control_runtime(runtime, now_ms())
+                            })
+                        {
+                            let dev_hex = hex::encode(device.device_id);
+                            let repo_hint = (!repo.is_empty()).then(|| {
+                                Path::new(repo.as_str())
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(repo.as_str())
+                            });
+                            crate::desktop_bridge::with_desktop_bridge_mut(|db| {
+                                db.enqueue_steer(
+                                    &dev_hex,
+                                    orig_hex,
+                                    runtime,
+                                    sid.as_deref().unwrap_or(""),
+                                    repo_hint,
+                                    None,
+                                    &deliver_text,
+                                    now_ms(),
+                                )
+                            })
+                            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                                crate::desktop_bridge::desktop_error_message(Some(e)).into()
+                            })?;
+                            match runtime.as_str() {
+                                "antigravity" => "Sent now to Antigravity on your Mac",
+                                "cursor" => "Sent now to Cursor on your Mac",
+                                "claude-desktop" => "Sent now to Claude Desktop on your Mac",
+                                "chatgpt" => "Sent now to ChatGPT on your Mac",
+                                _ => "Sent now to desktop app on your Mac",
+                            }
+                        } else {
+                            match session.force_steer(&self.hub, &deliver_text, orig_hex)?.mode {
+                                remote_control::SteerDispatchMode::DispatchedClaudeResume => {
+                                    "Sent now — delivering to Claude Code…"
+                                }
+                                remote_control::SteerDispatchMode::DispatchedAgyResume => {
+                                    "Sent now — delivering to Antigravity…"
+                                }
+                                remote_control::SteerDispatchMode::DispatchedCodexQueue => {
+                                    "Sent now to Codex"
+                                }
+                                remote_control::SteerDispatchMode::QueuedForNextHook => {
+                                    "Still queued — waiting for active turn or approval"
+                                }
+                            }
+                        };
+                        extra_transcript = Some(proto::TranscriptBatch {
+                            cursor: 0,
+                            entries: vec![proto::TranscriptEntry {
+                                id: format!("steer-status-{orig_hex}"),
+                                role: proto::TranscriptRole::System,
+                                title: None,
+                                body: status_msg.to_string(),
+                                is_error: false,
+                                timestamp_ms: now_ms(),
+                            }],
+                        });
+                        ack
+                    } else {
                     let cmd_hex = hex::encode(command_id);
                     let status_msg = if session.engine.tier() == ControlTier::LivePty {
                         let data = sanitize_pty_steer_input(&text)?;
@@ -5091,6 +5277,7 @@ mod hub_mux {
                         });
                     }
                     ack
+                    }
                 }
                 ControlCmd::Interrupt { command_id, .. }
                     if session.engine.tier() == ControlTier::NativeRpc

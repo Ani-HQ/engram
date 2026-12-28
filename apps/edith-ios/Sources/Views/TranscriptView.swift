@@ -5,17 +5,324 @@ import SwiftUI
 struct TranscriptView: View {
     let items: [TranscriptItem]
     var presentations: [String: MessagePresentation] = [:]
+    var canSteer: Bool = false
     var onAppearItem: ((TranscriptItem) -> Void)? = nil
+    var onSendQueuedNow: ((String, String) -> Void)? = nil
+    var onCancelQueued: ((String) -> Void)? = nil
+
+    private var pairedSteerState: (statusBySuffix: [String: TranscriptItem], pairedStatusIDs: Set<String>) {
+        var statuses: [String: TranscriptItem] = [:]
+        for item in items where item.role == .system && item.id.hasPrefix("steer-status-") {
+            let suffix = String(item.id.dropFirst("steer-status-".count))
+            if !suffix.isEmpty {
+                statuses[suffix] = item
+            }
+        }
+        var pairedIDs = Set<String>()
+        for item in items where item.role == .user && item.id.hasPrefix("steer-") {
+            let suffix = String(item.id.dropFirst("steer-".count))
+            if let status = statuses[suffix] {
+                pairedIDs.insert(status.id)
+            }
+        }
+        return (statuses, pairedIDs)
+    }
 
     var body: some View {
+        let pairing = pairedSteerState
         LazyVStack(alignment: .leading, spacing: DS.s3) {
             ForEach(items) { item in
-                TranscriptCard(
-                    item: item,
-                    presentation: presentations[item.id],
-                    onAppearItem: onAppearItem
-                )
+                if pairing.pairedStatusIDs.contains(item.id) {
+                    EmptyView()
+                } else if item.role == .user,
+                          item.id.hasPrefix("steer-"),
+                          let suffix = Optional(String(item.id.dropFirst("steer-".count))),
+                          let statusItem = pairing.statusBySuffix[suffix] {
+                    QueuedSteerCard(
+                        userItem: item,
+                        statusItem: statusItem,
+                        steerID: suffix,
+                        canSteer: canSteer,
+                        onSendNow: onSendQueuedNow,
+                        onCancel: onCancelQueued
+                    )
+                } else {
+                    TranscriptCard(
+                        item: item,
+                        presentation: presentations[item.id],
+                        onAppearItem: onAppearItem
+                    )
+                }
             }
+        }
+    }
+}
+
+enum QueuedSteerVisualState: Equatable {
+    case queued
+    case sending
+    case sent
+    case cancelled
+    case error
+
+    static func classify(_ status: TranscriptItem) -> QueuedSteerVisualState {
+        let titleLower = (status.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bodyLower = status.body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if titleLower == "cancelled" || bodyLower == "cancelled" || bodyLower.hasPrefix("cancelled") {
+            return .cancelled
+        }
+        if status.isError
+            || bodyLower.contains("failed")
+            || bodyLower.contains("timed out")
+            || bodyLower.contains("could not") {
+            return .error
+        }
+        if bodyLower.contains("sending now")
+            || bodyLower.contains("delivering to")
+            || bodyLower.contains("resuming session") {
+            return .sending
+        }
+        if bodyLower.contains("queued")
+            || bodyLower.contains("waiting for") {
+            return .queued
+        }
+        return .sent
+    }
+}
+
+struct QueuedSteerCard: View {
+    let userItem: TranscriptItem
+    let statusItem: TranscriptItem
+    let steerID: String
+    var canSteer: Bool = false
+    var onSendNow: ((String, String) -> Void)? = nil
+    var onCancel: ((String) -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var state: QueuedSteerVisualState {
+        QueuedSteerVisualState.classify(statusItem)
+    }
+
+    private var borderColor: Color {
+        switch state {
+        case .queued: Theme.warning.opacity(0.45)
+        case .sending: Theme.accent.opacity(0.45)
+        case .error: Theme.danger.opacity(0.45)
+        case .sent, .cancelled: Theme.line
+        }
+    }
+
+    private var headerHint: String {
+        let lower = statusItem.body.lowercased()
+        switch state {
+        case .queued:
+            return lower.contains("still queued") ? "Waiting for active turn" : "Next tool turn"
+        case .sending:
+            return "Delivering now"
+        case .error:
+            return "Delivery failed"
+        case .sent, .cancelled:
+            return ""
+        }
+    }
+
+    private var showsStatusDetail: Bool {
+        switch state {
+        case .error:
+            return !statusItem.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .queued:
+            return statusItem.body.lowercased().contains("still queued")
+        default:
+            return false
+        }
+    }
+
+    var body: some View {
+        switch state {
+        case .sent:
+            VStack(alignment: .trailing, spacing: DS.s1) {
+                UserTranscriptCard(item: userItem)
+                HStack(spacing: DS.s1) {
+                    Spacer(minLength: DS.s8)
+                    Glyph("circle-check", size: 11)
+                        .foregroundStyle(Theme.success)
+                    Text(statusItem.body)
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                .padding(.trailing, DS.s1)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+
+        case .cancelled:
+            VStack(alignment: .trailing, spacing: DS.s1) {
+                UserTranscriptCard(item: userItem)
+                    .opacity(0.55)
+                HStack(spacing: DS.s1) {
+                    Spacer(minLength: DS.s8)
+                    Glyph("circle-x", size: 11)
+                        .foregroundStyle(Theme.muted)
+                    Text("Cancelled")
+                        .font(Theme.micro)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                .padding(.trailing, DS.s1)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+
+        case .queued, .sending, .error:
+            HStack(spacing: 0) {
+                Spacer(minLength: DS.s4)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: DS.s2) {
+                        switch state {
+                        case .queued:
+                            StatusPill(
+                                label: "Queued",
+                                tone: .warning,
+                                dot: true,
+                                pulsing: !reduceMotion,
+                                compact: true
+                            )
+                        case .sending:
+                            StatusPill(
+                                label: "Sending now",
+                                tone: .accent,
+                                dot: false,
+                                loading: true,
+                                compact: true
+                            )
+                        case .error:
+                            StatusPill(
+                                label: "Needs retry",
+                                tone: .danger,
+                                icon: "circle-alert",
+                                dot: false,
+                                compact: true
+                            )
+                        default:
+                            EmptyView()
+                        }
+
+                        Spacer(minLength: DS.s2)
+
+                        Text(headerHint)
+                            .font(Theme.micro)
+                            .foregroundStyle(state == .error ? Theme.danger : Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, DS.s3)
+                    .padding(.top, DS.s3)
+                    .padding(.bottom, DS.s2)
+
+                    VStack(alignment: .leading, spacing: DS.s1) {
+                        RichMarkdownView(userItem.body, compact: true, structuredKv: false)
+                        if showsStatusDetail {
+                            Text(statusItem.body)
+                                .font(Theme.micro)
+                                .foregroundStyle(state == .error ? Theme.danger : Theme.warning)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, DS.s4)
+                    .padding(.bottom, DS.s3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    InsetDivider(color: borderColor.opacity(0.5))
+
+                    if state == .sending {
+                        HStack(spacing: DS.s2) {
+                            EdithPixelLoader(
+                                variant: .dots,
+                                size: .sm,
+                                tint: Theme.accent,
+                                pose: reduceMotion ? .still : .live
+                            )
+                            Text(statusItem.body)
+                                .font(Theme.meta.weight(.medium))
+                                .foregroundStyle(Theme.accent)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.s3)
+                        .padding(.vertical, DS.s2)
+                        .frame(minHeight: DS.minTap)
+                    } else if canSteer, onSendNow != nil || onCancel != nil {
+                        HStack(spacing: DS.s2) {
+                            if let onCancel {
+                                Button {
+                                    EdithHaptics.selection()
+                                    onCancel(steerID)
+                                } label: {
+                                    Text("Cancel")
+                                        .font(Theme.secondary.weight(.medium))
+                                        .foregroundStyle(Theme.muted)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, DS.s3)
+                                        .frame(minHeight: 34)
+                                        .background(Theme.surfaceInset, in: Capsule())
+                                        .overlay {
+                                            Capsule()
+                                                .strokeBorder(Theme.line, lineWidth: DS.hairline)
+                                        }
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactilePressStyle(pressedBackground: Theme.pressBg, cornerRadius: DS.rPill, scale: 0.97))
+                                .accessibilityLabel("Cancel queued message")
+                            }
+
+                            Spacer(minLength: DS.s2)
+
+                            if let onSendNow {
+                                Button {
+                                    EdithHaptics.impact(1)
+                                    onSendNow(steerID, userItem.body)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Glyph("arrow-up", size: 13)
+                                        Text(state == .error ? "Retry now" : "Send now")
+                                            .font(Theme.secondary.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(Theme.accentInk)
+                                    .padding(.horizontal, DS.s3)
+                                    .frame(minHeight: 34)
+                                    .background(Theme.accent, in: Capsule())
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactilePressStyle(pressedBackground: Theme.accentPress, cornerRadius: DS.rPill, scale: 0.97))
+                                .accessibilityLabel(state == .error ? "Retry sending message now" : "Send queued message now")
+                            }
+                        }
+                        .padding(.horizontal, DS.s3)
+                        .padding(.vertical, DS.s2)
+                    } else {
+                        HStack(spacing: DS.s1) {
+                            Glyph("info", size: 11)
+                                .foregroundStyle(Theme.muted)
+                            Text("Queued on host")
+                                .font(Theme.micro)
+                                .foregroundStyle(Theme.muted)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.s3)
+                        .padding(.vertical, DS.s2)
+                    }
+                }
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.rPanel, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: DS.borderWidth)
+                }
+                .shadow(color: Theme.shadowColor.opacity(0.65), radius: 8, x: 0, y: 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }

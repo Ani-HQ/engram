@@ -4746,3 +4746,124 @@ export function superAgentBar({
   }
   return root;
 }
+
+/** Classify a steer-status-* transcript entry into one of 5 queued-steer visual states. */
+export function classifyQueuedSteerState({ title = '', body = '', isError = false } = {}) {
+  const titleLower = String(title || '').trim().toLowerCase();
+  const bodyLower = String(body || '').trim().toLowerCase();
+  if (titleLower === 'cancelled' || bodyLower === 'cancelled' || bodyLower.startsWith('cancelled')) {
+    return 'cancelled';
+  }
+  if (isError || bodyLower.includes('failed') || bodyLower.includes('timed out') || bodyLower.includes('could not')) {
+    return 'error';
+  }
+  if (bodyLower.includes('sending now') || bodyLower.includes('delivering to') || bodyLower.includes('resuming session')) {
+    return 'sending';
+  }
+  if (bodyLower.includes('queued') || bodyLower.includes('waiting for')) {
+    return 'queued';
+  }
+  return 'sent';
+}
+
+/**
+ * Paired outgoing steer card for live transcripts: shows queued/sending/error/sent/cancelled
+ * states with Cancel and Send now / Retry now actions using Edith semantic tokens (zero inline styles).
+ */
+export function queuedSteerCard({
+  steerId = '',
+  body = '',
+  messageNode = null,
+  statusBody = 'Queued for agent’s next tool turn',
+  statusTitle = '',
+  isError = false,
+  canSteer = false,
+  onSendNow = null,
+  onCancel = null,
+  className = '',
+} = {}) {
+  const state = classifyQueuedSteerState({ title: statusTitle, body: statusBody, isError });
+  const contentNode = messageNode || renderRichText(String(body || ''), { compact: true, allowDiff: true, structuredKv: false });
+  const card = dsEl('article', {
+    class: `ds-queued-steer-card${className ? ` ${className}` : ''}`,
+    'data-state': state,
+    'data-steer-id': steerId || null,
+    'data-role': 'User',
+    'aria-label': `Outgoing steer (${state})`,
+  });
+
+  if (state === 'sent' || state === 'cancelled') {
+    const bubble = dsEl('div', { class: 'ds-queued-steer-bubble' }, [contentNode]);
+    const confirmIcon = dsEl('span', { class: 'ds-queued-steer-confirm-icon', 'aria-hidden': 'true' }, [
+      dsGlyph(state === 'sent' ? 'circle-check' : 'circle-x'),
+    ]);
+    const confirm = dsEl('div', { class: 'ds-queued-steer-confirm', role: 'status' }, [
+      confirmIcon,
+      dsEl('span', { text: state === 'cancelled' ? 'Cancelled' : String(statusBody || 'Sent') }),
+    ]);
+    card.append(bubble, confirm);
+    return card;
+  }
+
+  const lowerStatus = String(statusBody || '').toLowerCase();
+  const pillNode = state === 'queued'
+    ? statusPill('Queued', { tone: 'waiting', live: true })
+    : state === 'sending'
+      ? statusPill('Sending now', { tone: 'running', live: true })
+      : statusPill('Needs retry', { tone: 'failed' });
+  const hintText = state === 'queued'
+    ? (lowerStatus.includes('still queued') ? 'Waiting for active turn' : 'Next tool turn')
+    : state === 'sending'
+      ? 'Delivering now'
+      : 'Delivery failed';
+
+  const head = dsEl('header', { class: 'ds-queued-steer-head' }, [
+    pillNode,
+    dsEl('span', { class: 'ds-queued-steer-hint', text: hintText }),
+  ]);
+
+  const bodyChildren = [contentNode];
+  if (state === 'error' || (state === 'queued' && lowerStatus.includes('still queued'))) {
+    bodyChildren.push(dsEl('p', { class: 'ds-queued-steer-detail', text: String(statusBody || '') }));
+  }
+  const bodyEl = dsEl('div', { class: 'ds-queued-steer-body' }, bodyChildren);
+
+  const foot = dsEl('footer', { class: 'ds-queued-steer-foot' });
+  if (state === 'sending') {
+    foot.append(activityLoader(String(statusBody || 'Sending now…')));
+  } else if (canSteer && (typeof onSendNow === 'function' || typeof onCancel === 'function')) {
+    const actions = dsEl('div', { class: 'ds-queued-steer-actions' });
+    if (typeof onCancel === 'function') {
+      const cancelBtn = uiButton({
+        label: 'Cancel',
+        variant: 'secondary',
+        size: 'sm',
+        ariaLabel: 'Cancel queued message',
+        onClick: () => onCancel(steerId),
+      });
+      cancelBtn.setAttribute('data-action', 'cancel-queued-steer');
+      actions.append(cancelBtn);
+    }
+    if (typeof onSendNow === 'function') {
+      const sendBtn = uiButton({
+        label: state === 'error' ? 'Retry now' : 'Send now',
+        variant: 'accent',
+        size: 'sm',
+        icon: 'arrow-up',
+        ariaLabel: state === 'error' ? 'Retry sending message now' : 'Send queued message now',
+        onClick: () => onSendNow(steerId, String(body || '')),
+      });
+      sendBtn.setAttribute('data-action', 'send-queued-now');
+      actions.append(sendBtn);
+    }
+    foot.append(actions);
+  } else {
+    foot.append(dsEl('span', { class: 'ds-queued-steer-readonly' }, [
+      dsGlyph('info'),
+      dsEl('span', { text: 'Queued on host' }),
+    ]));
+  }
+
+  card.append(head, bodyEl, foot);
+  return card;
+}

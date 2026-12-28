@@ -147,4 +147,13 @@ describe("workspace connection inventory",()=>{
     const failure=await handleConnectionsApi(request(headers),owner,store.db);
     expect(failure.status).toBe(503);expect(await failure.text()).not.toContain("private database details");
   });
+  test("profile-scoped OAuth connections include profile in actor name and connection id for linked-workspace matching",async()=>{
+    const store=database();
+    (store.rows[1] as any).profile_slug="work";
+    const result=await listConnections(owner,store.db,now);
+    const profiled=result.connections[1];
+    expect(profiled.agent).toBe(oauthActorName({sub:"a+b'é@example.test",client_id:"https://chatgpt.com/client?a=b&v=(x)!",profile:"work"}));
+    expect(profiled.displayName).toBe("Codex (work)");
+    expect(store.calls[0].query).toContain("PARTITION BY email, client_id, coalesce(profile_slug, '')");
+  });
 });

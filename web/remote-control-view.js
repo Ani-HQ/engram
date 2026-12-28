@@ -13,6 +13,7 @@ import {
   pill,
   pixelLoader,
   qrPairCard,
+  queuedSteerCard,
   renderRichText,
   showToast,
   slidingIndicator,
@@ -1728,7 +1729,13 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
   return wrap;
 }
 
-export function renderTranscript(entries, session = null, { openDisclosures = null, presentations = null } = {}) {
+export function renderTranscript(entries, session = null, {
+  openDisclosures = null,
+  presentations = null,
+  canSteer = false,
+  onSendQueuedNow = null,
+  onCancelQueued = null,
+} = {}) {
   const container = h(
     'section',
     {
@@ -1749,6 +1756,29 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
     return node;
   };
 
+  // Pair steer-<suffix> user turns with steer-status-<suffix> system notes into a single QueuedSteerCard.
+  const steerStatusBySuffix = new Map();
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const role = String(entry.role || '');
+    const id = typeof entry.id === 'string' ? entry.id : '';
+    if (role === 'System' && id.startsWith('steer-status-')) {
+      const suffix = id.slice('steer-status-'.length);
+      if (suffix) steerStatusBySuffix.set(suffix, entry);
+    }
+  }
+  const pairedStatusIds = new Set();
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const role = String(entry.role || '');
+    const id = typeof entry.id === 'string' ? entry.id : '';
+    if (role === 'User' && id.startsWith('steer-')) {
+      const suffix = id.slice('steer-'.length);
+      const status = steerStatusBySuffix.get(suffix);
+      if (status) pairedStatusIds.add(status.id);
+    }
+  }
+
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
     const role = String(entry.role || 'Assistant');
@@ -1756,6 +1786,37 @@ export function renderTranscript(entries, session = null, { openDisclosures = nu
     const body = typeof entry.body === 'string' ? entry.body : '';
     const timeLabel = formatTranscriptTime(entry.timestamp_ms);
     const entryId = typeof entry.id === 'string' ? entry.id : '';
+
+    if (role === 'System' && pairedStatusIds.has(entryId)) continue;
+
+    if (role === 'User' && entryId.startsWith('steer-')) {
+      const suffix = entryId.slice('steer-'.length);
+      const statusEntry = steerStatusBySuffix.get(suffix);
+      if (statusEntry) {
+        container.append(
+          queuedSteerCard({
+            steerId: suffix,
+            body,
+            messageNode: renderRichText(body, {
+              compact: true,
+              allowDiff: true,
+              structuredKv: false,
+            }),
+            statusBody: typeof statusEntry.body === 'string' ? statusEntry.body : '',
+            statusTitle: typeof statusEntry.title === 'string' ? statusEntry.title : '',
+            isError: Boolean(statusEntry.is_error),
+            canSteer: Boolean(canSteer),
+            onSendNow: typeof onSendQueuedNow === 'function'
+              ? (id, text) => onSendQueuedNow(sessionId, id, text)
+              : null,
+            onCancel: typeof onCancelQueued === 'function'
+              ? id => onCancelQueued(sessionId, id)
+              : null,
+          }),
+        );
+        continue;
+      }
+    }
 
     if (role === 'User' || role === 'Assistant') {
       const isUser = role === 'User';
@@ -2025,6 +2086,8 @@ export function renderCardsStream(session, {
   onDecide,
   onClearTaint,
   onSteer,
+  onSendQueuedNow = null,
+  onCancelQueued = null,
   onContinueInteractively = null,
   canSpawn = false,
   openDisclosures = null,
@@ -2047,7 +2110,13 @@ export function renderCardsStream(session, {
 
   const hasTranscript = tier.id !== 'LivePty' && Array.isArray(session.transcript) && session.transcript.length > 0;
   if (hasTranscript) {
-    stream.append(renderTranscript(session.transcript, session, { openDisclosures, presentations }));
+    stream.append(renderTranscript(session.transcript, session, {
+      openDisclosures,
+      presentations,
+      canSteer,
+      onSendQueuedNow,
+      onCancelQueued,
+    }));
     // Keep operator steering notes sent locally visible alongside live transcript.
     for (const item of session.items || []) {
       if (item.role !== 'user') continue;
@@ -3559,6 +3628,20 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                 'warning',
               );
             }
+            return res;
+          },
+          onSendQueuedNow: (sessionId, steerId, text) => {
+            if (!isSelected()) return { ok: false };
+            const res = client.forceSendQueuedSteer(sessionId, steerId, text);
+            if (res.ok) safeToast('Sending queued instruction now…');
+            else safeToast('Connect a paired host to send queued instructions now.', 'warning');
+            return res;
+          },
+          onCancelQueued: (sessionId, steerId) => {
+            if (!isSelected()) return { ok: false };
+            const res = client.cancelQueuedSteer(sessionId, steerId);
+            if (res.ok) safeToast('Queued instruction cancelled');
+            else safeToast('Could not cancel queued instruction.', 'warning');
             return res;
           },
         }),

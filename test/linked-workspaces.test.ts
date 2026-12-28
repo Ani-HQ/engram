@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { linkedToken, planWorkspaceCall, runLinkedPlan, type LinkedTarget } from "../gateway/src/linked-workspaces";
+import { linkedToken, planWorkspaceCall, runLinkedPlan, workspaceChoices, type LinkedTarget } from "../gateway/src/linked-workspaces";
 import { coveredByTopic, requesterMember, topicWords } from "../gateway/src/share-requests";
 import { normalizeToken } from "../gateway/src/policies";
 
@@ -174,5 +174,24 @@ describe("suggestTopic", () => {
   test("keeps the first few specific words of the question", async () => {
     const { suggestTopic } = await import("../gateway/src/share-requests");
     expect(suggestTopic("What did we decide about the deploy pipeline rollback?")).toBe("deploy pipeline rollback");
+  });
+});
+
+describe("workspaceChoices", () => {
+  test("returns #connect linkUrl and accurate 'Let agents read your teams' instructions for unlinked teams", async () => {
+    const fakeDb = ((strings: TemplateStringsArray) => {
+      const q = strings.join("?");
+      if (q.includes("FROM connection_workspace_links")) return Promise.resolve([]);
+      if (q.includes("FROM orgs o")) {
+        return Promise.resolve([{ id: 1, name: "Ani HQ", slug: "ani-hq", policies: { linkedReads: true } }]);
+      }
+      return Promise.resolve([]);
+    }) as any;
+    const result = await workspaceChoices(home, actor, fakeDb, "https://engram.ani.computer");
+    expect(result.notLinked).toEqual([
+      { name: "Ani HQ", slug: "ani-hq", linkUrl: "https://engram.ani.computer/app#connect" },
+    ]);
+    expect(result.howToLink).toContain("/app#connect");
+    expect(result.howToLink).toContain("Let agents read your teams");
   });
 });

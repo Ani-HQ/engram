@@ -169,7 +169,7 @@ export async function workspaceChoices(home: { id: number; name: string; slug: s
       const allowed = parsePolicies(row.policies).linkedReads;
       return {
         name: String(row.name), slug: String(row.slug),
-        linkUrl: `${base}/app#connections`,
+        linkUrl: `${base}/app#connect`,
         ...(allowed ? {} : { note: "This team's owners have turned off linked reads." }),
       };
     });
@@ -181,7 +181,7 @@ export async function workspaceChoices(home: { id: number; name: string; slug: s
     howToLink: home.kind !== "personal"
       ? "Linking is available for connections to a personal workspace."
       : available.length
-        ? "Ask the person to open Connections in Engram and turn on \"Also read from\" for the team. This connection can't link itself."
+        ? "Ask the person to open Connections in Engram (/app#connect) and turn on the team under \"Let agents read your teams\". This connection can't link itself."
         : "There are no other teams to link.",
   };
 }

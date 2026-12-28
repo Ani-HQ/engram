@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 #endif
 
-private enum EdithHaptics {
+enum EdithHaptics {
     static func impact(_ style: Int = 1) {
         #if canImport(UIKit)
         let mapped: UIImpactFeedbackGenerator.FeedbackStyle

@@ -440,9 +440,15 @@ final class EdithRelaySession: ObservableObject {
 
     enum Command {
         case decide(SessionGate, GateChoice), pty(Data), interrupt, steer(String)
+        case steerNow(originalCommandID: String, text: String)
+        case cancelQueuedSteer(originalCommandID: String)
         case resize(cols: Int, rows: Int)
         case requestScrollback(beforeSeq: UInt64?, limit: Int)
         case surfaceInteract(surfaceID: String, rev: UInt64, actionID: String, selectedIDs: [String], note: String?)
+    }
+
+    static func isValidSteerCommandID(_ id: String) -> Bool {
+        id.count == 32 && id.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
     }
 
     func permits(_ command: Command, in session: LiveSession) -> Bool {
@@ -457,6 +463,15 @@ final class EdithRelaySession: ObservableObject {
                 && !gate.submitted && !unconfirmedGateKeys.contains(key)
                 && gate.expiresAt > .now && !gate.summary.isEmpty
         case .steer: return live.tier == "NativeRpc" && !live.readOnly && caps.contains(.steer)
+        case .steerNow(let origID, let text):
+            return (live.tier == "NativeRpc" || live.tier == "LivePty")
+                && !live.readOnly && caps.contains(.steer)
+                && Self.isValidSteerCommandID(origID)
+                && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .cancelQueuedSteer(let origID):
+            return (live.tier == "NativeRpc" || live.tier == "LivePty")
+                && !live.readOnly && caps.contains(.steer)
+                && Self.isValidSteerCommandID(origID)
         case .pty: return live.tier == "LivePty" && caps.contains(.ptyWrite) && !live.readOnly
         case .interrupt:
             // The host requires STEER and PTY_WRITE for Interrupt on a LivePty.
@@ -530,6 +545,7 @@ final class EdithRelaySession: ObservableObject {
         var decideKey: String?
         var decideGateID: String?
         var steerEcho: (text: String, commandID: String)?
+        var steerStatusUpdate: (commandID: String, body: String, title: String?)?
         switch command {
         case .decide(let gate, let choice):
             guard let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }),
@@ -553,6 +569,19 @@ final class EdithRelaySession: ObservableObject {
             let commandIDHex = commandIDBytes.map { String(format: "%02x", $0) }.joined()
             steerEcho = (text: text, commandID: commandIDHex)
             body = ["Control": ["Steer": ["text": text, "command_id": commandIDBytes] as WireObject]]
+        case .steerNow(let origID, let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wireText = "\u{1e}edith-steer-now:\(origID):\(trimmed)"
+            guard Self.isValidSteerCommandID(origID), !trimmed.isEmpty, wireText.utf8.count <= 32_768 else {
+                throw RelayFailure.malformed
+            }
+            steerStatusUpdate = (commandID: origID, body: "Sending now…", title: nil)
+            body = ["Control": ["Steer": ["text": wireText, "command_id": SessionEnvelope.randomID()] as WireObject]]
+        case .cancelQueuedSteer(let origID):
+            guard Self.isValidSteerCommandID(origID) else { throw RelayFailure.malformed }
+            let wireText = "\u{1e}edith-steer-cancel:\(origID)"
+            steerStatusUpdate = (commandID: origID, body: "Cancelled", title: "cancelled")
+            body = ["Control": ["Steer": ["text": wireText, "command_id": SessionEnvelope.randomID()] as WireObject]]
         case .resize(let cols, let rows):
             body = SessionEnvelope.control("Resize", ["cols": cols, "rows": rows])
         case .requestScrollback(let before, let limit):
@@ -579,6 +608,14 @@ final class EdithRelaySession: ObservableObject {
             if let steerEcho,
                let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }) {
                 sessions[i].appendLocalSteer(steerEcho.text, commandID: steerEcho.commandID)
+            }
+            if let steerStatusUpdate,
+               let i = sessions.firstIndex(where: { $0.id == session.id && $0.epoch == session.epoch }) {
+                sessions[i].updateLocalSteerStatus(
+                    commandID: steerStatusUpdate.commandID,
+                    body: steerStatusUpdate.body,
+                    title: steerStatusUpdate.title
+                )
             }
             if let decideKey, let decideGateID {
                 sendingGateKeys.remove(decideKey)

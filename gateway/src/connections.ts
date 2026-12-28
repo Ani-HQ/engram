@@ -89,18 +89,20 @@ export class ConnectionError extends Error { constructor(message: string, public
 
 function mapConnection(row: any, orgId: number): Connection {
   const oauth = row.kind === "oauth";
-  const agent = oauth ? oauthActorName({ sub: String(row.email), client_id: String(row.client_id) }) : String(row.name);
+  const profile = oauth && typeof row.profile_slug === "string" && row.profile_slug.trim() ? row.profile_slug.trim() : null;
+  const agent = oauth ? oauthActorName({ sub: String(row.email), client_id: String(row.client_id), ...(profile ? { profile } : {}) }) : String(row.name);
   const resolved = oauth ? oauthSource(row.client_name, row.client_host) : { source: undefined, overridden: false };
   const source = resolved.source;
   const harness = oauth ? source?.harness ?? null : safeText(row.harness, 80);
   const sourceLabel = oauth ? (resolved.overridden ? source!.label : safeText(row.client_name)) : safeText(row.source_label);
   const name = oauth ? sourceLabel ?? "OAuth connection" : safeText(row.name, 200) ?? "API connection";
-  const id = oauth ? oauthConnectionId(orgId, row.email, row.client_id) : `token:${row.id}`;
+  const id = oauth ? oauthConnectionId(orgId, row.email, row.client_id, profile) : `token:${row.id}`;
   const status: ConnectionStatus = ["authorized", "revoked", "membership_removed"].includes(row.status) ? row.status : "expired";
   const canWrite = oauth ? hasOauthScope(normalizeToken({ name: agent, orgId, kind: "oauth", scopes: parseScopes(row.scope) }), "memory:write") : row.can_write !== false;
+  const baseDisplay = oauth ? source?.label ?? "OAuth connection" : sourceLabel ?? (harness && Object.hasOwn(HARNESS_LABELS, harness) ? HARNESS_LABELS[harness] : null) ?? name;
   return {
     id, kind: oauth ? "oauth" : "token", name,
-    displayName: oauth ? source?.label ?? "OAuth connection" : sourceLabel ?? (harness && Object.hasOwn(HARNESS_LABELS, harness) ? HARNESS_LABELS[harness] : null) ?? name,
+    displayName: oauth && profile ? `${baseDisplay} (${profile})` : baseDisplay,
     agent, harness, sourceLabel, status, canWrite,
     client: connectionClient(oauth ? [resolved.overridden ? source!.label : row.client_name] : row.client_names),
     createdAt: date(row.created_at)!, archivedAt: date(row.archived_at), lastAuthenticatedAt: oauth ? null : date(row.last_authenticated_at),
@@ -120,7 +122,7 @@ export async function listConnections(token: TokenRecord, db: postgres.Sql = sql
     const inventory = await tx`
     WITH token_connections AS (
       SELECT t.id::text AS id, 'token'::text AS kind, t.name,
-        NULL::text AS email, NULL::text AS client_id, NULL::text AS client_name, NULL::text AS scope,
+        NULL::text AS email, NULL::text AS client_id, NULL::text AS profile_slug, NULL::text AS client_name, NULL::text AS scope,
         t.harness, t.source_label, t.client_names, t.can_write, t.created_at, t.last_used_at AS last_authenticated_at, l.archived_at,
         CASE WHEN t.issuer_kind = 'member' AND (m.id IS NULL OR m.role NOT IN ('owner', 'member')) THEN 'membership_removed'
           WHEN t.revoked_at IS NOT NULL THEN 'revoked' ELSE 'authorized' END AS status,
@@ -131,7 +133,7 @@ export async function listConnections(token: TokenRecord, db: postgres.Sql = sql
       WHERE t.org_id = ${actor.orgId} AND left(t.name, 25) <> 'operator-candidate-smoke-' AND l.deleted_at IS NULL
     ), oauth_grants AS (
       SELECT r.id::text AS id, 'oauth'::text AS kind, NULL::text AS name,
-        r.email, r.client_id, c.client_name, r.scope, NULL::text AS harness, NULL::text AS source_label, NULL::jsonb AS client_names,
+        r.email, r.client_id, r.profile_slug, c.client_name, r.scope, NULL::text AS harness, NULL::text AS source_label, NULL::jsonb AS client_names,
         true AS can_write, r.created_at, NULL::timestamptz AS last_authenticated_at, l.archived_at,
         CASE WHEN m.id IS NULL OR m.role NOT IN ('owner', 'member') THEN 'membership_removed'
           WHEN r.membership_id IS NULL THEN 'expired'
@@ -147,21 +149,23 @@ export async function listConnections(token: TokenRecord, db: postgres.Sql = sql
       FROM oauth_refresh_tokens r
       LEFT JOIN org_members m ON m.org_id = r.org_id AND m.email = r.email
       LEFT JOIN oauth_clients c ON c.client_id = r.client_id
-      LEFT JOIN connection_lifecycle l ON l.org_id = r.org_id AND l.kind = 'oauth' AND l.email = r.email AND l.client_id = r.client_id
+      LEFT JOIN connection_lifecycle l ON l.org_id = r.org_id AND l.kind = 'oauth' AND l.email = r.email AND l.client_id = r.client_id AND coalesce(l.profile_slug, '') = coalesce(r.profile_slug, '')
       WHERE r.org_id = ${actor.orgId} AND l.deleted_at IS NULL
     ), oauth_ranked AS (
-      SELECT *, row_number() OVER (PARTITION BY email, client_id ORDER BY (status = 'authorized') DESC, created_at DESC, id DESC) AS grant_rank
+      SELECT *, row_number() OVER (PARTITION BY email, client_id, coalesce(profile_slug, '') ORDER BY (status = 'authorized') DESC, created_at DESC, id DESC) AS grant_rank
       FROM oauth_grants
     ), inventory AS (
       SELECT * FROM token_connections
-      UNION ALL SELECT id, kind, name, email, client_id, client_name, scope, harness, source_label, client_names, can_write, created_at, last_authenticated_at, archived_at, status, client_host
+      UNION ALL SELECT id, kind, name, email, client_id, profile_slug, client_name, scope, harness, source_label, client_names, can_write, created_at, last_authenticated_at, archived_at, status, client_host
       FROM oauth_ranked WHERE grant_rank = 1
     )
     SELECT * FROM inventory ORDER BY (archived_at IS NOT NULL), created_at DESC, kind, id DESC LIMIT ${CONNECTION_LIMIT + 1}`;
     const page = inventory.slice(0, CONNECTION_LIMIT);
     // Use the same JS encoder as authentication for every UTF-8/punctuation
     // case. A fixed pair of batched receipt queries avoids N per-row queries.
-    const agents = page.map(row => row.kind === "oauth" ? oauthActorName({ sub: String(row.email), client_id: String(row.client_id) }) : String(row.name));
+    const agents = page.map(row => row.kind === "oauth"
+      ? oauthActorName({ sub: String(row.email), client_id: String(row.client_id), ...(row.profile_slug ? { profile: String(row.profile_slug) } : {}) })
+      : String(row.name));
     if (!agents.length) return inventory;
     const [observed, reported, measured, described] = await Promise.all([
       tx`SELECT token_name AS agent, max(ts) AS contact_at,
@@ -223,19 +227,19 @@ export async function updateConnection(token: TokenRecord, input: unknown, db: p
     const owners = await tx`SELECT id FROM org_members WHERE org_id = ${actor.orgId} AND email = ${actor.email} AND role = 'owner' FOR SHARE`;
     if (!owners.length) throw new ConnectionError("Only a workspace owner can manage connections", 403);
     await lockConnection(tx as unknown as postgres.Sql, actor.orgId, id);
-    let identity: { tokenId: number | null; email: string | null; clientId: string | null };
+    let identity: { tokenId: number | null; email: string | null; clientId: string | null; profileSlug: string | null };
     if (id.startsWith("token:")) {
       const tokenId = Number(id.slice(6));
       const rows = await tx`SELECT id FROM tokens WHERE org_id = ${actor.orgId} AND id = ${tokenId} AND left(name, 25) <> 'operator-candidate-smoke-' FOR UPDATE`;
       if (!rows.length) throw new ConnectionError("Connection not found", 404);
-      identity = { tokenId, email: null, clientId: null };
+      identity = { tokenId, email: null, clientId: null, profileSlug: null };
     } else {
       // The public ID is deliberately opaque. Resolve it only against this
       // workspace's distinct grant identities, never caller-supplied email.
-      const rows = await tx`SELECT DISTINCT email, client_id FROM oauth_refresh_tokens WHERE org_id = ${actor.orgId}`;
-      const row = rows.find(row => oauthConnectionId(actor.orgId, String(row.email), String(row.client_id)) === id);
+      const rows = await tx`SELECT DISTINCT email, client_id, profile_slug FROM oauth_refresh_tokens WHERE org_id = ${actor.orgId}`;
+      const row = rows.find(row => oauthConnectionId(actor.orgId, String(row.email), String(row.client_id), row.profile_slug ? String(row.profile_slug) : null) === id);
       if (!row) throw new ConnectionError("Connection not found", 404);
-      identity = { tokenId: null, email: String(row.email), clientId: String(row.client_id) };
+      identity = { tokenId: null, email: String(row.email), clientId: String(row.client_id), profileSlug: row.profile_slug ? String(row.profile_slug) : null };
     }
     const prior = await tx`SELECT archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${actor.orgId} AND connection_id = ${id} FOR UPDATE`;
     if (prior[0]?.deleted_at && action !== "delete") throw new ConnectionError("Connection not found", 404);
@@ -243,8 +247,8 @@ export async function updateConnection(token: TokenRecord, input: unknown, db: p
       await tx`UPDATE connection_lifecycle SET archived_at = NULL WHERE org_id = ${actor.orgId} AND connection_id = ${id} AND deleted_at IS NULL`;
     } else {
       const deleting = action === "delete";
-      await tx`INSERT INTO connection_lifecycle (org_id, connection_id, kind, token_id, email, client_id, generation, archived_at, deleted_at)
-        VALUES (${actor.orgId}, ${id}, ${identity.tokenId === null ? "oauth" : "token"}, ${identity.tokenId}, ${identity.email}, ${identity.clientId}, 1,
+      await tx`INSERT INTO connection_lifecycle (org_id, connection_id, kind, token_id, email, client_id, profile_slug, generation, archived_at, deleted_at)
+        VALUES (${actor.orgId}, ${id}, ${identity.tokenId === null ? "oauth" : "token"}, ${identity.tokenId}, ${identity.email}, ${identity.clientId}, ${identity.profileSlug}, 1,
           CASE WHEN ${!deleting} THEN now() ELSE NULL END, CASE WHEN ${deleting} THEN now() ELSE NULL END)
         ON CONFLICT (org_id, connection_id) DO UPDATE SET generation = connection_lifecycle.generation + 1,
           archived_at = CASE WHEN ${!deleting} THEN coalesce(connection_lifecycle.archived_at, now()) ELSE connection_lifecycle.archived_at END,
@@ -252,8 +256,8 @@ export async function updateConnection(token: TokenRecord, input: unknown, db: p
       if (identity.tokenId !== null) {
         await tx`UPDATE tokens SET revoked_at = coalesce(revoked_at, now()) WHERE org_id = ${actor.orgId} AND id = ${identity.tokenId}`;
       } else {
-        await tx`UPDATE oauth_refresh_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE org_id = ${actor.orgId} AND email = ${identity.email} AND client_id = ${identity.clientId}`;
-        await tx`UPDATE oauth_codes SET used_at = coalesce(used_at, now()) WHERE org_id = ${actor.orgId} AND email = ${identity.email} AND client_id = ${identity.clientId}`;
+        await tx`UPDATE oauth_refresh_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE org_id = ${actor.orgId} AND email = ${identity.email} AND client_id = ${identity.clientId} AND coalesce(profile_slug, '') = ${identity.profileSlug ?? ""}`;
+        await tx`UPDATE oauth_codes SET used_at = coalesce(used_at, now()) WHERE org_id = ${actor.orgId} AND email = ${identity.email} AND client_id = ${identity.clientId} AND coalesce(profile_slug, '') = ${identity.profileSlug ?? ""}`;
       }
     }
     const [state] = await tx`SELECT archived_at, deleted_at FROM connection_lifecycle WHERE org_id = ${actor.orgId} AND connection_id = ${id}`;

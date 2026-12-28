@@ -380,7 +380,8 @@ function readRoute() {
   }
   const params = new URLSearchParams(query), destination = activityDestination(rawView, params);
   const fallbackView = !rawView && isMobileSurface() ? "inbox" : "activity";
-  state.view = ["inbox", "remote", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destination.view) ? destination.view : fallbackView;
+  const destView = destination.view === "connections" ? "connect" : destination.view;
+  state.view = ["inbox", "remote", "jobs", "workboard", "activity", "usage", "memory", "connect", "spheres", "sharing", "approvals", "analytics", "showcase", "workspace", "billing"].includes(destView) ? destView : fallbackView;
   workRequestId = state.view === "inbox" ? params.get("request") || null : null;
   workVoiceIntent = state.view === "inbox" && params.get("voice") === "1";
   workJobId = state.view === "jobs" ? params.get("job") || null : null;
@@ -397,7 +398,7 @@ function readRoute() {
   }
   state.memoryTab = params.get("tab") === "review" ? "review" : "saved";
   state.reviewState = ["pending", "deferred", "applied", "rejected", "approved"].includes(params.get("state")) ? params.get("state") : "pending";
-  if (rawView === "attention") writeRoute();
+  if (rawView === "attention" || rawView === "connections") writeRoute();
 }
 function setupState() {
   if (!state.session || !["owner", "member"].includes(state.session.role)) return null;

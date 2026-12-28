@@ -402,6 +402,8 @@ pub struct QueuedSteer {
     pub repo_key: Option<String>,
     pub project: Option<String>,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id_hex: Option<String>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
 }
@@ -1137,6 +1139,63 @@ pub(crate) fn enqueue_steer_note_with_taint(
     .map(|r| r.id)
 }
 
+/// Removes a queued steering note matching `command_id_hex` (or same runtime + session
+/// when no command ID was attached) so it cannot double-deliver or fire after cancellation.
+pub(crate) fn cancel_queued_steer(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    command_id_hex: &str,
+) -> Option<String> {
+    drain_failed_claude_steers_into(state);
+    let norm_rt = runtime
+        .map(normalize_runtime_id)
+        .filter(|r| !r.is_empty() && r != "generic");
+    let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut guard = state.pending_steers.lock().ok()?;
+    if let Some(pos) = guard
+        .iter()
+        .position(|s| s.command_id_hex.as_deref() == Some(command_id_hex))
+    {
+        return Some(guard.remove(pos).note);
+    }
+    if let Some(sid) = want_sid {
+        if let Some(pos) = guard.iter().rposition(|s| {
+            s.command_id_hex.is_none()
+                && s.session_id.as_deref() == Some(sid)
+                && (norm_rt.is_none() || s.runtime.as_deref() == norm_rt.as_deref())
+        }) {
+            return Some(guard.remove(pos).note);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn force_deliver_queued_steer(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    has_active_taint: bool,
+    command_id_hex: Option<&str>,
+) -> Option<SteerDispatchResult> {
+    enqueue_steer_note_inner(
+        state,
+        runtime,
+        session_id,
+        repo_key,
+        project,
+        note,
+        false,
+        has_active_taint,
+        command_id_hex,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_steer_note_detailed(
     state: &HubState,
@@ -1148,6 +1207,33 @@ pub(crate) fn enqueue_steer_note_detailed(
     remember_rule: bool,
     has_active_taint: bool,
     command_id_hex: Option<&str>,
+) -> Option<SteerDispatchResult> {
+    enqueue_steer_note_inner(
+        state,
+        runtime,
+        session_id,
+        repo_key,
+        project,
+        note,
+        remember_rule,
+        has_active_taint,
+        command_id_hex,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_steer_note_inner(
+    state: &HubState,
+    runtime: Option<&str>,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    remember_rule: bool,
+    has_active_taint: bool,
+    command_id_hex: Option<&str>,
+    force_immediate: bool,
 ) -> Option<SteerDispatchResult> {
     let clean = redact_secrets(note.trim());
     if clean.is_empty() {
@@ -1236,16 +1322,18 @@ pub(crate) fn enqueue_steer_note_detailed(
             let home = std::path::PathBuf::from(
                 std::env::var("HOME").unwrap_or_else(|_| ".".into()),
             );
-            let effective_state = if sid_ref.is_some_and(|s| {
-                is_claude_session_likely_idle(
-                    &home,
-                    cwd_path,
-                    s,
-                    target_state.as_str(),
-                    target_last_event.as_str(),
-                    now,
-                )
-            }) {
+            let effective_state = if force_immediate
+                || sid_ref.is_some_and(|s| {
+                    is_claude_session_likely_idle(
+                        &home,
+                        cwd_path,
+                        s,
+                        target_state.as_str(),
+                        target_last_event.as_str(),
+                        now,
+                    )
+                })
+            {
                 "idle"
             } else {
                 target_state.as_str()
@@ -1273,6 +1361,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                         repo_key: want_rk.map(str::to_string),
                         project: want_project.map(str::to_string),
                         note: clipped.clone(),
+                        command_id_hex: command_id_hex.map(str::to_string),
                         created_at_ms: now,
                         expires_at_ms: now + STEER_TTL_MS,
                     };
@@ -1395,15 +1484,17 @@ pub(crate) fn enqueue_steer_note_detailed(
             );
             let has_cli_brain =
                 sid_ref.is_some_and(|s| crate::handoff::is_antigravity_cli_session(&home, s));
-            let effective_state = if sid_ref.is_some_and(|s| {
-                is_antigravity_cli_session_likely_idle(
-                    &home,
-                    s,
-                    target_state.as_str(),
-                    target_last_event.as_str(),
-                    now,
-                )
-            }) {
+            let effective_state = if force_immediate
+                || sid_ref.is_some_and(|s| {
+                    is_antigravity_cli_session_likely_idle(
+                        &home,
+                        s,
+                        target_state.as_str(),
+                        target_last_event.as_str(),
+                        now,
+                    )
+                })
+            {
                 "idle"
             } else {
                 target_state.as_str()
@@ -1432,6 +1523,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                         repo_key: want_rk.map(str::to_string),
                         project: want_project.map(str::to_string),
                         note: clipped.clone(),
+                        command_id_hex: command_id_hex.map(str::to_string),
                         created_at_ms: now,
                         expires_at_ms: now + STEER_TTL_MS,
                     };
@@ -1585,6 +1677,7 @@ pub(crate) fn enqueue_steer_note_detailed(
                             repo_key: want_rk.map(str::to_string),
                             project: want_project.map(str::to_string),
                             note: clipped.clone(),
+                            command_id_hex: command_id_hex.map(str::to_string),
                             created_at_ms: now,
                             expires_at_ms: now + STEER_TTL_MS,
                         };
@@ -1690,6 +1783,7 @@ pub(crate) fn enqueue_steer_note_detailed(
         repo_key: repo_key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         project: project.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         note: clipped.clone(),
+        command_id_hex: command_id_hex.map(str::to_string),
         created_at_ms: now,
         expires_at_ms: now + STEER_TTL_MS,
     };
@@ -5858,6 +5952,135 @@ mod tests {
         assert!(!is_codex_session_likely_idle(&tmp, "codex-idle", "working", "LiveProcess", now));
         assert!(is_codex_session_likely_idle(&tmp, "codex-idle", "working", "LiveProcess", now + 6_000));
         assert!(is_codex_session_likely_idle(&tmp, "codex-missing", "working", "LiveProcess", now));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn queued_steer_cancel_and_ide_bridge_cancel_prevent_double_delivery() {
+        let tmp = std::env::temp_dir().join(format!("engramd-queued-steer-cancel-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = EncryptedLocalStore::open(&tmp.join("hub.db"), [13u8; 32]).unwrap();
+        let creds = CredentialStore::new_isolated_for_test(tmp.clone());
+        let state = HubState {
+            store,
+            credentials: creds,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            data_dir: tmp.clone(),
+            local_secret: "tok".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
+        };
+        let cmd_a = "00112233445566778899aabbccddeeff";
+        let cmd_b = "ffeeddccbbaa99887766554433221100";
+
+        let r1 = enqueue_steer_note_detailed(
+            &state,
+            Some("custom-agent"),
+            Some("sess-q1"),
+            None,
+            None,
+            "First queued instruction",
+            false,
+            false,
+            Some(cmd_a),
+        )
+        .expect("enqueue first");
+        assert_eq!(r1.mode, SteerDispatchMode::QueuedForNextHook);
+
+        let r2 = enqueue_steer_note_detailed(
+            &state,
+            Some("custom-agent"),
+            Some("sess-q1"),
+            None,
+            None,
+            "Second queued instruction",
+            false,
+            false,
+            Some(cmd_b),
+        )
+        .expect("enqueue second");
+        assert_eq!(r2.mode, SteerDispatchMode::QueuedForNextHook);
+
+        // Cancel only the first steer by its command_id_hex.
+        let cancelled = cancel_queued_steer(&state, Some("custom-agent"), Some("sess-q1"), cmd_a);
+        assert_eq!(cancelled.as_deref(), Some("First queued instruction"));
+        // Cancelling again is idempotent (returns None).
+        assert_eq!(
+            cancel_queued_steer(&state, Some("custom-agent"), Some("sess-q1"), cmd_a),
+            None
+        );
+
+        // Hook consumption only receives the remaining second steer.
+        let consumed = consume_pending_steer_for_hook(
+            &state,
+            "custom-agent",
+            Some("sess-q1"),
+            None,
+            None,
+            "PreToolUse",
+        )
+        .expect("remaining steer");
+        assert!(consumed.contains("Second queued instruction"));
+        assert!(!consumed.contains("First queued instruction"));
+
+        // Re-enqueue via force_deliver_queued_steer on an unsupported runtime falls back to queue
+        // while preserving command_id_hex so a subsequent cancel still finds it.
+        let forced = force_deliver_queued_steer(
+            &state,
+            Some("custom-agent"),
+            Some("sess-q1"),
+            None,
+            None,
+            "Retryable note",
+            false,
+            Some(cmd_a),
+        )
+        .expect("force deliver fallback");
+        assert_eq!(forced.mode, SteerDispatchMode::QueuedForNextHook);
+        let cancelled_after_force =
+            cancel_queued_steer(&state, Some("custom-agent"), Some("sess-q1"), cmd_a);
+        assert_eq!(cancelled_after_force.as_deref(), Some("Retryable note"));
+
+        // IDE bridge queued steer cancellation also removes only the matching command_id.
+        let mut ide_store = crate::ide_bridge::IdeBridgeStore::new();
+        let now = now_ms();
+        ide_store
+            .register(
+                "cursor",
+                "ide-sess-1",
+                "engram",
+                &tmp.to_string_lossy(),
+                "Cursor",
+                vec!["steer".into()],
+                now,
+            )
+            .expect("register ide");
+        let cmd_id_bytes: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        ide_store
+            .queue_steer("ide-sess-1", [1u8; 16], cmd_id_bytes, "IDE queued note", now)
+            .expect("queue ide steer");
+        assert_eq!(
+            ide_store.cancel_queued_steer("ide-sess-1", cmd_a).as_deref(),
+            Some("IDE queued note")
+        );
+        assert_eq!(ide_store.cancel_queued_steer("ide-sess-1", cmd_a), None);
+        assert!(ide_store.drain_commands("ide-sess-1").expect("drain").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

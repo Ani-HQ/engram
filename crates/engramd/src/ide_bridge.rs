@@ -527,6 +527,17 @@ impl IdeBridgeStore {
         entry.push_command(device_id, command_id, cmd)
     }
 
+    pub fn cancel_queued_steer(&mut self, session_id: &str, command_id_hex: &str) -> Option<String> {
+        let entry = self.sessions.get_mut(session_id)?;
+        let pos = entry.commands.iter().position(|c| {
+            matches!(c, IdeCommand::Steer { command_id, .. } if command_id == command_id_hex)
+        })?;
+        match entry.commands.remove(pos) {
+            Some(IdeCommand::Steer { text, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
     pub fn queue_interrupt(
         &mut self,
         session_id: &str,

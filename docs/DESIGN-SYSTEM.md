@@ -305,6 +305,7 @@ these same label-first actions without reserving a trailing icon slot.
 | Feedback | `.ds-notice[data-tone]` (neutral, success, warning, danger), `.ds-toast` | A flat surface; the state is carried by its text color and words, never a tinted fill or border. Errors should remain until a user can act; avoid disappearing essential instructions |
 | Command with copy | `.ds-command` containing a `code.ds-code-scroll` and the owner's Copy button | One-line value beside its action; the value scrolls, the action never does. At ≤420px the action moves below at full width. The scroll region keeps `tabindex="0"`, `role="region"` and a label naming the value. Gallery: `/design-system#device-approval` |
 | Confirmation code | `.ds-confirm-code` with `.ds-confirm-code-label` and `.ds-confirm-code-value` | A short, non-secret code a person compares with another screen before acting. Mono, tabular and large; steps down at ≤360px. Place it directly above the action it guards. Gallery: `/design-system#device-approval` |
+| Queued steer card | `queuedSteerCard({steerId,body,statusBody,statusTitle,isError,canSteer,onSendNow,onCancel})`; `.ds-queued-steer-card[data-state]` (`queued` / `sending` / `sent` / `cancelled` / `error`) | Pairs outgoing `steer-*` and `steer-status-*` transcript entries into one card with `Cancel` and `Send now` / `Retry now` pill actions. Zero inline styles, emerald/mint Light & Dark tokens, reduced-motion safe, and wraps cleanly below 520px. Gallery: `/design-system#rich-chat` |
 
 ### Content fit and keyboard navigation
 

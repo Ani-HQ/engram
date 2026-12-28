@@ -527,8 +527,19 @@ struct SessionDetailView: View {
                                 TranscriptView(
                                     items: session.transcript,
                                     presentations: model.messagePresentations,
+                                    canSteer: relay.permits(.cancelQueuedSteer(originalCommandID: String(repeating: "0", count: 32)), in: session),
                                     onAppearItem: { item in
                                         model.requestPresentationIfNeeded(for: item, runtime: session.label)
+                                    },
+                                    onSendQueuedNow: { steerID, text in
+                                        Task {
+                                            _ = await model.send(.steerNow(originalCommandID: steerID, text: text), to: session)
+                                        }
+                                    },
+                                    onCancelQueued: { steerID in
+                                        Task {
+                                            _ = await model.send(.cancelQueuedSteer(originalCommandID: steerID), to: session)
+                                        }
                                     }
                                 )
                             }

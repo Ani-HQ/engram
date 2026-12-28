@@ -158,4 +158,88 @@ final class SuperAgentAndFeedTests: XCTestCase {
             }
         }
     }
+
+    func testQueuedSteerStateClassificationAndSnapshots() throws {
+        let queued = TranscriptItem(id: "steer-status-00112233445566778899aabbccddeeff", role: .system, title: nil, body: "Queued for agent’s next tool turn", isError: false, timestampMS: 1001)
+        let sending = TranscriptItem(id: "steer-status-11112233445566778899aabbccddeeff", role: .system, title: nil, body: "Sending now…", isError: false, timestampMS: 1002)
+        let sent = TranscriptItem(id: "steer-status-22112233445566778899aabbccddeeff", role: .system, title: nil, body: "Sent now to Antigravity on your Mac", isError: false, timestampMS: 1003)
+        let cancelled = TranscriptItem(id: "steer-status-33112233445566778899aabbccddeeff", role: .system, title: "cancelled", body: "Cancelled", isError: false, timestampMS: 1004)
+        let failed = TranscriptItem(id: "steer-status-44112233445566778899aabbccddeeff", role: .system, title: nil, body: "Claude Code steering turn timed out — queued for next tool turn", isError: true, timestampMS: 1005)
+
+        XCTAssertEqual(QueuedSteerVisualState.classify(queued), .queued)
+        XCTAssertEqual(QueuedSteerVisualState.classify(sending), .sending)
+        XCTAssertEqual(QueuedSteerVisualState.classify(sent), .sent)
+        XCTAssertEqual(QueuedSteerVisualState.classify(cancelled), .cancelled)
+        XCTAssertEqual(QueuedSteerVisualState.classify(failed), .error)
+
+        // Verify local optimistic status update and relay permits for steerNow / cancelQueuedSteer.
+        var session = LiveSession(id: "s-agy", epoch: 1)
+        session.tier = "NativeRpc"
+        session.status = "Running"
+        let cmdID = "00112233445566778899aabbccddeeff"
+        session.appendLocalSteer("What’s running?", commandID: cmdID, timestampMS: 1_700_000_000_000)
+        session.updateLocalSteerStatus(commandID: cmdID, body: "Sending now…", timestampMS: 1_700_000_000_500)
+        XCTAssertEqual(session.transcript.count, 2)
+        XCTAssertEqual(session.transcript.last?.id, "steer-status-\(cmdID)")
+        XCTAssertEqual(session.transcript.last?.body, "Sending now…")
+
+        let relay = EdithRelaySession()
+        let binding = HostBinding(
+            deviceBytes: Data(repeating: 3, count: 16),
+            hostID: "h1",
+            label: "Mac.lan",
+            routingID: Data(repeating: 4, count: 16),
+            hostEd25519: Data(repeating: 1, count: 32),
+            hostX25519: Data(repeating: 2, count: 32),
+            relayURL: URL(string: "wss://engram.ani.computer/relay"),
+            lanURL: nil,
+            capsMask: 31
+        )
+        relay.installForTesting(binding: binding, state: .connected, sessions: [session])
+        XCTAssertTrue(relay.permits(.steerNow(originalCommandID: cmdID, text: "What’s running?"), in: session))
+        XCTAssertTrue(relay.permits(.cancelQueuedSteer(originalCommandID: cmdID), in: session))
+        XCTAssertFalse(relay.permits(.steerNow(originalCommandID: "bad-id", text: "hi"), in: session))
+        XCTAssertFalse(relay.permits(.cancelQueuedSteer(originalCommandID: "bad-id"), in: session))
+
+        let outDir: URL? = ProcessInfo.processInfo.environment["EDITH_SNAPSHOT_DIR"].flatMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : URL(fileURLWithPath: t, isDirectory: true)
+        }
+        if let outDir {
+            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        }
+
+        let transcriptItems: [TranscriptItem] = [
+            TranscriptItem(id: "steer-00112233445566778899aabbccddeeff", role: .user, title: nil, body: "What’s running?", isError: false, timestampMS: 1000),
+            queued,
+            TranscriptItem(id: "steer-11112233445566778899aabbccddeeff", role: .user, title: nil, body: "Skip the slow integration build and check tests", isError: false, timestampMS: 1010),
+            sending,
+            TranscriptItem(id: "steer-22112233445566778899aabbccddeeff", role: .user, title: nil, body: "Looks good, ship it", isError: false, timestampMS: 1020),
+            sent,
+            TranscriptItem(id: "steer-33112233445566778899aabbccddeeff", role: .user, title: nil, body: "Hold off on deploy", isError: false, timestampMS: 1030),
+            cancelled,
+            TranscriptItem(id: "steer-44112233445566778899aabbccddeeff", role: .user, title: nil, body: "Run the SwiftUI snapshot test", isError: false, timestampMS: 1040),
+            failed,
+        ]
+
+        for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let view = TranscriptView(
+                items: transcriptItems,
+                canSteer: true,
+                onSendQueuedNow: { _, _ in },
+                onCancelQueued: { _ in }
+            )
+            .padding(16)
+            .frame(width: 393)
+            .background(Theme.paper)
+            .environment(\.colorScheme, scheme)
+
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2.0
+            let uiImage = try XCTUnwrap(renderer.uiImage)
+            if let data = uiImage.pngData(), let outDir {
+                try data.write(to: outDir.appendingPathComponent("queued-steer-\(schemeName).png"))
+            }
+        }
+    }
 }

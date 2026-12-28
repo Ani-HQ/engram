@@ -1,7 +1,7 @@
 import {
   resourceChip, loadingState, progressBar, setProgress, observeLoadingMotion, observeSelects, statusBadge, statusText, profileAvatar, highlightArt, profileLayoutPreview, evidenceList, taskRecord, logoList, contributionBands, conflictChoiceCard, policyTogglePreview, voiceSteerControl, mobileSheet, diffView, terminalGrid, autonomySwitch, taintBanner, qrPairCard,
   uiButton, tokenChip, monogram, entityChip, progressRing, segmentedControl, shimmerText, statusPill, streamText, toggleSwitch, textRow, toolLogo, valuePill, busyButtonContent,
-  glideMenu, pixelLoader, activityLoader, liveFeedStrip, superAgentBar, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence, renderRichText,
+  glideMenu, pixelLoader, activityLoader, liveFeedStrip, superAgentBar, queuedSteerCard, thinkingTrace, streamingAnswer, rollingDigits, approvalCard, approvalLapsedCard, agentAskStack, toolChipRun, taskRows, taskPlanCard, chatPanel, promptBar, recommendationCard, contextCards, diffTable, recordsTable, filterTable, sidebarNav, searchList, workflowFlowchart, insightCards, codeBlock, fineTuneCard, agentScreenCard, agentMarbleAvatar, credentialSetupCard, automationSentence, renderRichText,
 } from './design-system.js';
 import { publicAgentCatalog } from './public-agent-catalog.js';
 import { icon } from './icons.js';
@@ -1291,5 +1291,39 @@ if (richChatGallery) {
         confirmedText: 'Sent to Antigravity · engram',
       }),
     ].filter(Boolean)),
+    panelCard('Queued steer cards (Send now & Cancel)', (() => {
+      const slot = document.createElement('div');
+      slot.className = 'ds-stack';
+      const mountInteractive = (statusBody, statusTitle = '') => {
+        slot.replaceChildren(
+          queuedSteerCard({
+            steerId: 'demo-queued-1',
+            body: 'What’s running?',
+            statusBody,
+            statusTitle,
+            canSteer: true,
+            onSendNow: () => mountInteractive('Sent now to Antigravity on your Mac'),
+            onCancel: () => mountInteractive('Cancelled', 'cancelled'),
+          }),
+          queuedSteerCard({
+            steerId: 'demo-sending-2',
+            body: 'Skip the slow integration build and run unit tests',
+            statusBody: 'Sending now…',
+            canSteer: true,
+          }),
+          queuedSteerCard({
+            steerId: 'demo-error-3',
+            body: 'Run the snapshot suite',
+            statusBody: 'Claude Code steering turn timed out — queued for next tool turn',
+            isError: true,
+            canSteer: true,
+            onSendNow: () => mountInteractive('Sent now — delivering to Claude Code…'),
+            onCancel: () => mountInteractive('Cancelled', 'cancelled'),
+          }),
+        );
+      };
+      mountInteractive('Queued for agent’s next tool turn');
+      return slot;
+    })()),
   );
 }

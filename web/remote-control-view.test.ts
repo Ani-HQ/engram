@@ -3570,4 +3570,105 @@ describe('remote session spawn and cross-host handoff', () => {
       doc.removeEventListener = origRemove;
     }
   });
+
+  test('queued steer cards pair steer-* and steer-status-* with zero inline styles and wire Send now + Cancel', () => {
+    const cmdQueued = '00112233445566778899aabbccddeeff';
+    const cmdSent = '11223344556677889900aabbccddeeff';
+    const cmdCancelled = '22334455667788990011aabbccddeeff';
+    const cmdError = '33445566778899001122aabbccddeeff';
+    const sentCalls: Array<[string, string, string]> = [];
+    const cancelCalls: Array<[string, string]> = [];
+
+    const tree = renderTranscript(
+      [
+        { id: `steer-${cmdQueued}`, role: 'User', title: null, body: 'What’s running?', is_error: false, timestamp_ms: 1000 },
+        { id: `steer-status-${cmdQueued}`, role: 'System', title: null, body: 'Queued for agent’s next tool turn', is_error: false, timestamp_ms: 1001 },
+        { id: `steer-${cmdSent}`, role: 'User', title: null, body: 'Looks good, ship it', is_error: false, timestamp_ms: 1010 },
+        { id: `steer-status-${cmdSent}`, role: 'System', title: null, body: 'Sent now to Antigravity on your Mac', is_error: false, timestamp_ms: 1011 },
+        { id: `steer-${cmdCancelled}`, role: 'User', title: null, body: 'Hold off on deploy', is_error: false, timestamp_ms: 1020 },
+        { id: `steer-status-${cmdCancelled}`, role: 'System', title: 'cancelled', body: 'Cancelled', is_error: false, timestamp_ms: 1021 },
+        { id: `steer-${cmdError}`, role: 'User', title: null, body: 'Run snapshot suite', is_error: false, timestamp_ms: 1030 },
+        { id: `steer-status-${cmdError}`, role: 'System', title: null, body: 'Claude Code steering turn timed out — queued for next tool turn', is_error: true, timestamp_ms: 1031 },
+      ],
+      { id: 'sess-agy', label: 'Antigravity' },
+      {
+        canSteer: true,
+        onSendQueuedNow: (sid, steerId, text) => sentCalls.push([sid, steerId, text]),
+        onCancelQueued: (sid, steerId) => cancelCalls.push([sid, steerId]),
+      },
+    ) as unknown as MockElement;
+
+    const nodes = walk(tree);
+    // Paired steer-status-* entries must not render as separate floating system notes.
+    expect(nodes.filter(el => (el.attrs.class || '').includes('ds-rc-transcript-system'))).toHaveLength(0);
+    // Strict CSP: zero inline styles on any rendered queued steer node.
+    expect(nodes.filter(el => typeof el.attrs.style === 'string' && el.attrs.style.length > 0)).toHaveLength(0);
+
+    const cards = nodes.filter(el => (el.attrs.class || '').includes('ds-queued-steer-card'));
+    expect(cards).toHaveLength(4);
+    expect(cards.map(c => c.getAttribute('data-state'))).toEqual(['queued', 'sent', 'cancelled', 'error']);
+
+    // Queued card exposes Cancel + Send now and dispatches with exact steerId + text.
+    const queuedCard = cards[0];
+    const sendBtn = walk(queuedCard).find(el => el.getAttribute('data-action') === 'send-queued-now');
+    const cancelBtn = walk(queuedCard).find(el => el.getAttribute('data-action') === 'cancel-queued-steer');
+    expect(sendBtn?.textContent.trim()).toBe('Send now');
+    expect(cancelBtn?.textContent.trim()).toBe('Cancel');
+    sendBtn!.dispatch('click');
+    cancelBtn!.dispatch('click');
+    expect(sentCalls).toEqual([['sess-agy', cmdQueued, 'What’s running?']]);
+    expect(cancelCalls).toEqual([['sess-agy', cmdQueued]]);
+
+    // Sent and cancelled cards hide action buttons.
+    expect(walk(cards[1]).filter(el => el.tag === 'button')).toHaveLength(0);
+    expect(walk(cards[2]).filter(el => el.tag === 'button')).toHaveLength(0);
+
+    // Error card exposes Retry now + Cancel.
+    const retryBtn = walk(cards[3]).find(el => el.getAttribute('data-action') === 'send-queued-now');
+    expect(retryBtn?.textContent.trim()).toBe('Retry now');
+    retryBtn!.dispatch('click');
+    expect(sentCalls[1]).toEqual(['sess-agy', cmdError, 'Run snapshot suite']);
+  });
+
+  test('client forceSendQueuedSteer and cancelQueuedSteer update status in-place without duplicating user entries', async () => {
+    const client = createRemoteControlClient({
+      apiFetch: async () => ({ ok: false, status: 404 }),
+    });
+    await client.loadDemoSessions();
+    const target = client.getState().sessions.find(s => s.tier === 'NativeRpc' && !s.readOnly);
+    expect(target).toBeDefined();
+    client.selectSession(target!.id);
+
+    // Seed a transcript entry so sendSteer writes into transcript directly.
+    client.applyTranscriptBatch(target!.id, {
+      cursor: 1,
+      entries: [{ id: 'a1', role: 'Assistant', title: null, body: 'Working on build…', is_error: false, timestamp_ms: 1000 }],
+    });
+
+    const steerRes = client.sendSteer(target!.id, 'What’s running?');
+    expect(steerRes.ok).toBe(true);
+    const cmdHex = steerRes.commandIdHex as string;
+    expect(cmdHex).toMatch(/^[0-9a-f]{32}$/);
+
+    let updated = client.getState().sessions.find(s => s.id === target!.id)!;
+    expect(updated.transcript.filter(e => e.id === `steer-${cmdHex}`)).toHaveLength(1);
+    expect(updated.transcript.find(e => e.id === `steer-status-${cmdHex}`)?.body).toBe('Queued…');
+
+    const forceRes = client.forceSendQueuedSteer(target!.id, cmdHex, 'What’s running?');
+    expect(forceRes.ok).toBe(true);
+    updated = client.getState().sessions.find(s => s.id === target!.id)!;
+    // Still exactly one User steer entry, status updated in-place.
+    expect(updated.transcript.filter(e => e.id === `steer-${cmdHex}`)).toHaveLength(1);
+    expect(updated.transcript.find(e => e.id === `steer-status-${cmdHex}`)?.body).toContain('Sent now');
+
+    const cancelRes = client.cancelQueuedSteer(target!.id, cmdHex);
+    expect(cancelRes.ok).toBe(true);
+    updated = client.getState().sessions.find(s => s.id === target!.id)!;
+    expect(updated.transcript.filter(e => e.id === `steer-${cmdHex}`)).toHaveLength(1);
+    const status = updated.transcript.find(e => e.id === `steer-status-${cmdHex}`);
+    expect(status?.title).toBe('cancelled');
+    expect(status?.body).toBe('Cancelled');
+
+    client.dispose();
+  });
 });
