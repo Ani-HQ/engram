@@ -35,6 +35,10 @@ struct DetectedDesktopApp: Equatable, Identifiable, Sendable {
     let pid: pid_t
     let windowTitle: String?
     let hasComposer: Bool
+    var isGenerating: Bool = false
+    var activityPhase: String? = nil
+    var activityDetail: String? = nil
+    var feedLines: [String] = []
 
     var id: String { runtime }
 
@@ -44,11 +48,149 @@ struct DetectedDesktopApp: Equatable, Identifiable, Sendable {
             "bundleId": bundleId,
             "pid": Int(pid),
             "hasComposer": hasComposer,
+            "isGenerating": isGenerating,
         ]
         if let windowTitle, !windowTitle.isEmpty {
             obj["windowTitle"] = windowTitle
         }
+        if let activityPhase, !activityPhase.isEmpty {
+            obj["activityPhase"] = activityPhase
+        }
+        if let activityDetail, !activityDetail.isEmpty {
+            obj["activityDetail"] = activityDetail
+        }
+        if !feedLines.isEmpty {
+            obj["feedLines"] = feedLines
+        }
         return obj
+    }
+}
+
+struct DesktopActivityClassification: Equatable, Sendable {
+    let isGenerating: Bool
+    let activityPhase: String
+    let activityDetail: String?
+    let feedLines: [String]
+}
+
+enum DesktopActivityClassifier {
+    static let maxFeedLines = 5
+    static let maxFeedLineChars = 240
+    static let maxDetailChars = 160
+    static let stopButtonKeywords: [String] = [
+        "stop generating", "stop response", "cancel response", "stop streaming",
+        "abort", "interrupt", "stop",
+    ]
+    static let statusKeywords: [(needle: String, phase: String)] = [
+        ("thinking", "thinking"),
+        ("reasoning", "thinking"),
+        ("analyzing", "thinking"),
+        ("running command", "running_tool"),
+        ("running tool", "running_tool"),
+        ("executing", "running_tool"),
+        ("searching", "running_tool"),
+        ("reading file", "running_tool"),
+        ("editing", "running_tool"),
+        ("writing", "running_tool"),
+        ("generating", "generating"),
+        ("responding", "generating"),
+        ("working", "generating"),
+        ("waiting for approval", "waiting"),
+        ("needs approval", "waiting"),
+        ("permission", "waiting"),
+    ]
+    static let ignoredSnippetExact: Set<String> = [
+        "send", "stop", "cancel", "copy", "retry", "edit", "delete", "new chat",
+        "settings", "search", "close", "minimize", "maximize", "file", "view",
+        "help", "window", "terminal", "explorer", "extensions", "debug",
+        "source control", "problems", "output", "ports", "ok", "yes", "no",
+    ]
+
+    static func classify(
+        stopButtonDetected: Bool,
+        hasBusyIndicator: Bool,
+        rawSnippets: [String],
+        composerValue: String?,
+        appLabel: String
+    ) -> DesktopActivityClassification {
+        let trimmedComposer = composerValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+
+        var cleaned: [String] = []
+        var seen = Set<String>()
+        var detectedPhase: String?
+        var detectedDetail: String?
+
+        for raw in rawSnippets {
+            let line = normalizeLine(raw, maxChars: maxFeedLineChars)
+            guard line.count >= 6 else { continue }
+            let lower = line.lowercased()
+            if ignoredSnippetExact.contains(lower) { continue }
+            // Never leak the user's unsent composer draft into live feeds.
+            if !trimmedComposer.isEmpty {
+                if lower == trimmedComposer { continue }
+                if trimmedComposer.count >= 10 && lower.contains(trimmedComposer) { continue }
+            }
+            if detectedPhase == nil && line.count <= 96 {
+                for entry in statusKeywords where lower.contains(entry.needle) {
+                    detectedPhase = entry.phase
+                    detectedDetail = String(line.prefix(maxDetailChars))
+                    break
+                }
+            }
+            if seen.insert(lower).inserted {
+                cleaned.append(line)
+            }
+        }
+
+        let feedLines = Array(cleaned.suffix(maxFeedLines))
+        let isGenerating = stopButtonDetected || hasBusyIndicator
+        let phase: String
+        let detail: String?
+        if isGenerating {
+            phase = (detectedPhase == "idle" ? nil : detectedPhase) ?? "generating"
+            detail = detectedDetail ?? "Generating in \(appLabel)"
+        } else if detectedPhase == "waiting" {
+            phase = "waiting"
+            detail = detectedDetail ?? "Waiting in \(appLabel)"
+        } else {
+            phase = "idle"
+            detail = feedLines.last.map { String($0.prefix(maxDetailChars)) }
+        }
+        return DesktopActivityClassification(
+            isGenerating: isGenerating,
+            activityPhase: phase,
+            activityDetail: detail,
+            feedLines: feedLines
+        )
+    }
+
+    static func normalizeLine(_ raw: String, maxChars: Int) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxChars else { return collapsed }
+        return String(collapsed.prefix(maxChars - 1)) + "…"
+    }
+
+    static func looksLikeStopButton(title: String?, description: String?) -> Bool {
+        let combined = [title, description]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !combined.isEmpty, combined.count <= 48 else { return false }
+        return stopButtonKeywords.contains { needle in
+            if needle == "stop" {
+                return combined == "stop" || combined.hasPrefix("stop ") || combined.hasSuffix(" stop")
+            }
+            return combined.contains(needle)
+        }
     }
 }
 
@@ -218,13 +360,21 @@ enum DesktopAccessibilityEngine {
             }
             var title: String?
             var hasComposer = false
+            var activity = DesktopActivityClassification(
+                isGenerating: false,
+                activityPhase: "idle",
+                activityDetail: nil,
+                feedLines: []
+            )
             if inspectAccessibility && !isScreenLocked() {
                 let axApp = AXUIElementCreateApplication(app.processIdentifier)
                 enableManualAccessibility(for: axApp)
                 if let win = selectWindow(in: axApp, repoHint: nil, windowHint: nil) {
                     title = stringAttribute(win, attribute: kAXTitleAttribute as String)
                     let frame = frameAttribute(win)
-                    hasComposer = findComposerElement(in: win, windowFrame: frame) != nil
+                    let inspection = inspectWindow(in: win, windowFrame: frame, appLabel: spec.label)
+                    hasComposer = inspection.composer != nil
+                    activity = inspection.activity
                 }
             }
             found.append(
@@ -234,7 +384,11 @@ enum DesktopAccessibilityEngine {
                     bundleId: bundleId,
                     pid: app.processIdentifier,
                     windowTitle: title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                    hasComposer: hasComposer
+                    hasComposer: hasComposer,
+                    isGenerating: activity.isGenerating,
+                    activityPhase: activity.activityPhase,
+                    activityDetail: activity.activityDetail,
+                    feedLines: activity.feedLines
                 )
             )
         }
@@ -470,17 +624,53 @@ enum DesktopAccessibilityEngine {
         return pool.first
     }
 
+    private struct WindowInspection {
+        let composer: AXUIElement?
+        let activity: DesktopActivityClassification
+    }
+
     private static func findComposerElement(in window: AXUIElement, windowFrame: CGRect) -> AXUIElement? {
-        var stack: [(AXUIElement, Int)] = [(window, 0)]
+        inspectWindow(in: window, windowFrame: windowFrame, appLabel: "Desktop App").composer
+    }
+
+    private static func inspectWindow(
+        in window: AXUIElement,
+        windowFrame: CGRect,
+        appLabel: String
+    ) -> WindowInspection {
+        var stack: [(AXUIElement, Int, Bool)] = [(window, 0, false)]
         var visited = 0
         var elements: [AXUIElement] = []
         var candidates: [DesktopComposerCandidate] = []
+        var stopButtonDetected = false
+        var hasBusyIndicator = false
+        var rawSnippets: [String] = []
+        let minChatY = windowFrame.height > 120 ? windowFrame.minY + 48 : windowFrame.minY
 
-        while let (element, depth) = stack.popLast(), visited < maxVisitedNodes {
+        while let (element, depth, insideExcluded) = stack.popLast(), visited < maxVisitedNodes {
             visited += 1
-            if let role = stringAttribute(element, attribute: kAXRoleAttribute as String) {
-                let roleDesc = stringAttribute(element, attribute: kAXRoleDescriptionAttribute as String)?.lowercased() ?? ""
-                let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as String) ?? ""
+            let role = stringAttribute(element, attribute: kAXRoleAttribute as String)
+            if role == "AXSecureTextField" {
+                continue
+            }
+            let roleDesc = stringAttribute(element, attribute: kAXRoleDescriptionAttribute as String)?.lowercased() ?? ""
+            let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as String) ?? ""
+            let title = stringAttribute(element, attribute: kAXTitleAttribute as String)
+            let descAttr = stringAttribute(element, attribute: kAXDescriptionAttribute as String)
+            let lowerMeta = [title, descAttr, roleDesc]
+                .compactMap { $0?.lowercased() }
+                .joined(separator: " ")
+
+            // Skip password/editor/code panes when harvesting visible chat snippets.
+            let isExcludedBranch = insideExcluded
+                || lowerMeta.contains("monaco")
+                || lowerMeta.contains("codemirror")
+                || lowerMeta.contains("source code")
+                || lowerMeta.contains("editor content")
+                || lowerMeta.contains("password")
+                || lowerMeta.contains("file explorer")
+
+            if let role {
                 let isEditableRole = DesktopComposerCandidate.allowedRoles.contains(role)
                     || (role == "AXGroup" && (roleDesc == "text entry area" || subrole == "AXTextEntry"))
                 if isEditableRole {
@@ -490,9 +680,9 @@ enum DesktopAccessibilityEngine {
                     let focSetErr = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &focusedSettable)
                     let isFocused = (boolAttribute(element, attribute: kAXFocusedAttribute as String) == true)
                     let desc = [
-                        stringAttribute(element, attribute: kAXDescriptionAttribute as String),
+                        descAttr,
                         stringAttribute(element, attribute: kAXPlaceholderValueAttribute as String),
-                        stringAttribute(element, attribute: kAXTitleAttribute as String),
+                        title,
                     ]
                     .compactMap { $0 }
                     .joined(separator: " ")
@@ -508,6 +698,25 @@ enum DesktopAccessibilityEngine {
                     )
                     elements.append(element)
                     candidates.append(candidate)
+                } else if !isExcludedBranch && role == "AXButton" {
+                    if boolAttribute(element, attribute: kAXEnabledAttribute as String) != false,
+                       DesktopActivityClassifier.looksLikeStopButton(title: title, description: descAttr) {
+                        stopButtonDetected = true
+                    }
+                } else if !isExcludedBranch && (role == "AXProgressIndicator" || role == "AXBusyIndicator") {
+                    let frame = frameAttribute(element)
+                    if frame.width >= 6 && frame.height >= 6 {
+                        hasBusyIndicator = true
+                    }
+                } else if !isExcludedBranch && rawSnippets.count < 48 && role == "AXStaticText" {
+                    let frame = frameAttribute(element)
+                    if frame.width >= 40 && frame.height >= 10 && frame.minY >= minChatY,
+                       let val = stringAttribute(element, attribute: kAXValueAttribute as String) ?? title {
+                        let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.count >= 6 {
+                            rawSnippets.append(trimmed)
+                        }
+                    }
                 }
             }
 
@@ -516,16 +725,23 @@ enum DesktopAccessibilityEngine {
                 if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
                     for child in children.reversed() {
-                        stack.append((child, depth + 1))
+                        stack.append((child, depth + 1, isExcludedBranch))
                     }
                 }
             }
         }
 
-        guard let best = DesktopComposerCandidate.selectBest(from: candidates, in: windowFrame) else {
-            return nil
-        }
-        return elements[best.index]
+        let bestComposer = DesktopComposerCandidate.selectBest(from: candidates, in: windowFrame)
+            .map { elements[$0.index] }
+        let composerValue = bestComposer.flatMap { stringAttribute($0, attribute: kAXValueAttribute as String) }
+        let activity = DesktopActivityClassifier.classify(
+            stopButtonDetected: stopButtonDetected,
+            hasBusyIndicator: hasBusyIndicator,
+            rawSnippets: rawSnippets,
+            composerValue: composerValue,
+            appLabel: appLabel
+        )
+        return WindowInspection(composer: bestComposer, activity: activity)
     }
 
     private static func stringAttribute(_ element: AXUIElement, attribute: String) -> String? {

@@ -384,6 +384,52 @@ enum SessionPresenceState: Equatable {
     case unverified
 }
 
+struct SessionLiveActivity: Decodable, Equatable {
+    let phase: String
+    let detail: String?
+    let tool: String?
+    let sinceMs: Int64?
+    let latestFeed: String?
+
+    var isWorking: Bool {
+        switch phase.lowercased() {
+        case "working", "running", "generating", "thinking", "running_tool", "responding":
+            return true
+        default:
+            return false
+        }
+    }
+
+    var displayLabel: String {
+        if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return detail
+        }
+        switch phase.lowercased() {
+        case "running_tool":
+            return tool.map { "Running \($0)" } ?? "Running tool…"
+        case "thinking":
+            return "Thinking…"
+        case "generating":
+            return "Generating…"
+        case "responding":
+            return "Responding…"
+        case "waiting":
+            return "Waiting for you"
+        default:
+            return "Idle"
+        }
+    }
+}
+
+struct SessionFeedLine: Decodable, Equatable, Identifiable {
+    let role: String
+    let title: String?
+    let text: String
+    let timestampMs: Int64
+
+    var id: String { "\(timestampMs):\(role):\(text.prefix(24))" }
+}
+
 struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     var id: String {
         if let sid = sessionId, !sid.isEmpty {
@@ -403,6 +449,50 @@ struct ActiveSessionEntry: Decodable, Identifiable, Equatable {
     let sessionState: String?
     let lastSummary: String?
     let subagentCount: Int?
+    let liveActivity: SessionLiveActivity?
+    let recentFeed: [SessionFeedLine]?
+
+    init(
+        repoKey: String,
+        cwd: String,
+        runtime: String,
+        label: String,
+        sessionId: String?,
+        lastEvent: String,
+        lastSeenMs: Int64,
+        recentTools: [String],
+        terminal: TerminalFocusInfo?,
+        sessionState: String?,
+        lastSummary: String?,
+        subagentCount: Int?,
+        liveActivity: SessionLiveActivity? = nil,
+        recentFeed: [SessionFeedLine]? = nil
+    ) {
+        self.repoKey = repoKey
+        self.cwd = cwd
+        self.runtime = runtime
+        self.label = label
+        self.sessionId = sessionId
+        self.lastEvent = lastEvent
+        self.lastSeenMs = lastSeenMs
+        self.recentTools = recentTools
+        self.terminal = terminal
+        self.sessionState = sessionState
+        self.lastSummary = lastSummary
+        self.subagentCount = subagentCount
+        self.liveActivity = liveActivity
+        self.recentFeed = recentFeed
+    }
+
+    var latestFeedText: String? {
+        if let line = recentFeed?.last?.text.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+            return line
+        }
+        if let line = liveActivity?.latestFeed?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+            return line
+        }
+        return nil
+    }
 
     var groupKey: String {
         "\(runtime.lowercased())::\(repoKey)"
@@ -1178,10 +1268,16 @@ final class DaemonController: ObservableObject {
     @Published var approvalSaveRules: Set<String> = []
     @Published var dismissedApprovalIds: Set<String> = []
     @Published var expandedSteerSessionIds: Set<String> = []
+    @Published var expandedFeedSessionIds: Set<String> = []
     @Published var expandedSessionGroups: Set<String> = []
     @Published var sessionSteerNotes: [String: String] = [:]
     @Published var sessionSaveRules: Set<String> = []
     @Published var busySessionSteerIds: Set<String> = []
+    @Published var superAgentPrompt: String = ""
+    @Published var superAgentBusy: Bool = false
+    @Published var superAgentRoute: SuperAgentRoutePayload?
+    @Published var superAgentConfirmed: String?
+    @Published var superAgentError: String?
     @Published var hubBootPhase: HubBootPhase = .idle
     @Published var showRemotePairingCard: Bool = false
     @Published var remoteStatus: RemoteStatusResponse?
@@ -2118,6 +2214,95 @@ final class DaemonController: ObservableObject {
             }
             self.refreshOverview()
         }
+    }
+
+    func submitSuperAgentCommand() {
+        let prompt = superAgentPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !superAgentBusy else { return }
+        superAgentBusy = true
+        superAgentError = nil
+        superAgentConfirmed = nil
+        sendAdmin(
+            method: "POST",
+            path: "/admin/super-agent/route",
+            body: ["prompt": prompt, "confirm": false]
+        ) { [weak self] status, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.superAgentBusy = false
+                guard status == 200, let data,
+                      let decoded = try? JSONDecoder().decode(SuperAgentRouteResponse.self, from: data),
+                      let route = decoded.route else {
+                    self.superAgentError = "Couldn’t route that command. Try again."
+                    return
+                }
+                self.superAgentRoute = route
+            }
+        }
+    }
+
+    func confirmSuperAgentSend(targetSessionId: String?) {
+        let prompt = superAgentPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !superAgentBusy else { return }
+        superAgentBusy = true
+        superAgentError = nil
+        var payload: [String: Any] = ["prompt": prompt, "confirm": true]
+        if let targetSessionId, !targetSessionId.isEmpty {
+            payload["targetSessionId"] = targetSessionId
+        }
+        sendAdmin(
+            method: "POST",
+            path: "/admin/super-agent/route",
+            body: payload
+        ) { [weak self] status, data, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.superAgentBusy = false
+                guard let data,
+                      let decoded = try? JSONDecoder().decode(SuperAgentRouteResponse.self, from: data) else {
+                    self.superAgentError = "Couldn’t deliver command."
+                    return
+                }
+                if status == 200 && decoded.dispatched == true {
+                    let targetName: String
+                    if case .steer(let target, _, _) = decoded.route {
+                        targetName = "\(target.label) · \(target.repoName)"
+                    } else {
+                        targetName = "agent"
+                    }
+                    self.superAgentRoute = nil
+                    self.superAgentPrompt = ""
+                    self.superAgentConfirmed = "Sent to \(targetName)"
+                    self.refreshOverview()
+                } else {
+                    self.superAgentError = decoded.error ?? "Couldn’t deliver command."
+                }
+            }
+        }
+    }
+
+    func confirmSuperAgentGate(ticket: SuperAgentPermissionCandidate, approve: Bool) {
+        guard let matching = overview?.approvals.first(where: { $0.id == ticket.id }) else {
+            superAgentError = "That approval is no longer pending."
+            return
+        }
+        superAgentBusy = true
+        superAgentError = nil
+        resolveApproval(
+            matching,
+            decision: approve ? "approve" : "deny",
+            openedAgent: false
+        )
+        superAgentBusy = false
+        superAgentRoute = nil
+        superAgentPrompt = ""
+        superAgentConfirmed = approve ? "Approved \(ticket.runtime)" : "Denied \(ticket.runtime)"
+    }
+
+    func cancelSuperAgentCommand() {
+        superAgentRoute = nil
+        superAgentConfirmed = nil
+        superAgentError = nil
     }
 
     func dismissActiveSession(_ session: ActiveSessionEntry) {
@@ -3778,6 +3963,28 @@ struct MenuBarPopoverView: View {
                 if !remoteItems.isEmpty {
                     approvalsSection(remoteItems)
                 }
+                if !ov.activeSessions.isEmpty || !remoteItems.isEmpty {
+                    let workingCount = ov.activeSessions.filter {
+                        $0.liveActivity?.isWorking == true || $0.presenceState(now: renderContext.currentDate) == .working
+                    }.count
+                    let waitingCount = remoteItems.count + ov.activeSessions.filter {
+                        let st = $0.presenceState(now: renderContext.currentDate)
+                        return st == .waiting || st == .blocked
+                    }.count
+                    SuperAgentCommandCard(
+                        prompt: $controller.superAgentPrompt,
+                        isLoading: controller.superAgentBusy,
+                        route: controller.superAgentRoute,
+                        confirmedMessage: controller.superAgentConfirmed,
+                        errorMessage: controller.superAgentError,
+                        workingCount: workingCount,
+                        waitingCount: waitingCount,
+                        onSubmit: { controller.submitSuperAgentCommand() },
+                        onConfirmSend: { targetId in controller.confirmSuperAgentSend(targetSessionId: targetId) },
+                        onConfirmGate: { ticket, approve in controller.confirmSuperAgentGate(ticket: ticket, approve: approve) },
+                        onCancel: { controller.cancelSuperAgentCommand() }
+                    )
+                }
                 if !ov.activeSessions.isEmpty {
                     activeSessionsSection(ov.activeSessions)
                 }
@@ -4689,12 +4896,14 @@ struct MenuBarPopoverView: View {
         onToggleGroup: @escaping () -> Void
     ) -> some View {
         let steerOpen = controller.expandedSteerSessionIds.contains(session.id)
+        let feedOpen = controller.expandedFeedSessionIds.contains(session.id)
         let noteText = controller.sessionSteerNotes[session.id] ?? ""
         let saveRule = controller.sessionSaveRules.contains(session.id)
 
         ActiveSessionCard(
             session: session,
             steerOpen: steerOpen,
+            feedOpen: feedOpen,
             noteText: Binding(
                 get: { controller.sessionSteerNotes[session.id] ?? "" },
                 set: { controller.sessionSteerNotes[session.id] = $0 }
@@ -4725,6 +4934,21 @@ struct MenuBarPopoverView: View {
                     terminal: session.terminal,
                     label: session.label
                 )
+            },
+            onToggleFeed: {
+                let anim = EdithTokens.Motion.resolve(
+                    EdithTokens.Motion.transition,
+                    reduceMotion: reduceMotion,
+                    context: renderContext,
+                    pointerOnly: true
+                )
+                withAnimation(anim) {
+                    if feedOpen {
+                        controller.expandedFeedSessionIds.remove(session.id)
+                    } else {
+                        controller.expandedFeedSessionIds.insert(session.id)
+                    }
+                }
             },
             onToggleSteer: {
                 let anim = EdithTokens.Motion.resolve(
@@ -6339,7 +6563,7 @@ private struct LiveSignalBadge: View {
     }
 }
 
-private struct ProviderLogoMark: View {
+struct ProviderLogoMark: View {
     let harness: String?
     let label: String?
     var size: CGFloat = 24
@@ -6443,6 +6667,7 @@ private struct ProviderLogoMark: View {
 struct ActiveSessionCard: View {
     let session: ActiveSessionEntry
     let steerOpen: Bool
+    var feedOpen: Bool = false
     @Binding var noteText: String
     let saveRule: Bool
     let isBusy: Bool
@@ -6451,6 +6676,7 @@ struct ActiveSessionCard: View {
     var onToggleGroup: () -> Void = {}
     var onDismiss: () -> Void = {}
     let onFocus: () -> Void
+    var onToggleFeed: () -> Void = {}
     let onToggleSteer: () -> Void
     let onToggleSaveRule: () -> Void
     let onSendSteer: () -> Void
@@ -6558,6 +6784,12 @@ struct ActiveSessionCard: View {
                 .help("Open in \(focusTarget)")
 
                 HStack(spacing: EdithTokens.Space.xs) {
+                    if let feed = session.recentFeed, !feed.isEmpty {
+                        Button(feedOpen ? "Hide" : "Feed", action: onToggleFeed)
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact, active: feedOpen))
+                            .help(feedOpen ? "Hide live feed" : "Show live feed for \(session.label)")
+                            .accessibilityLabel(feedOpen ? "Hide live feed for \(session.label)" : "Show live feed for \(session.label)")
+                    }
                     if state != .recentContact {
                         Button(steerOpen ? "Close" : "Steer", action: onToggleSteer)
                             .buttonStyle(EdithQuietButtonStyle(size: .compact, active: steerOpen))
@@ -6572,6 +6804,72 @@ struct ActiveSessionCard: View {
                     .help("Dismiss session")
                     .accessibilityLabel("Dismiss \(session.label) session")
                 }
+            }
+
+            if session.liveActivity?.isWorking == true || (state == .working && session.latestFeedText != nil) {
+                HStack(spacing: EdithTokens.Space.xs) {
+                    EdithPixelLoader(
+                        variant: session.liveActivity?.phase == "running_tool" ? .drive : .dots,
+                        size: 12,
+                        label: session.liveActivity?.displayLabel ?? "Working",
+                        fixedPhase: renderContext.frozen ? 0.35 : nil,
+                        tint: EdithBrand.accent
+                    )
+                    Text(session.liveActivity?.displayLabel ?? session.latestFeedText ?? "Working…")
+                        .font(EdithTokens.Typography.metadata)
+                        .foregroundStyle(EdithBrand.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, EdithTokens.Space.sm)
+                .padding(.vertical, 5)
+                .background(
+                    EdithBrand.accentTint,
+                    in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                )
+            } else if let latest = session.latestFeedText, !feedOpen {
+                Text(latest)
+                    .font(EdithTokens.Typography.metadata)
+                    .foregroundStyle(EdithBrand.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if feedOpen, let feed = session.recentFeed, !feed.isEmpty {
+                VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                    ForEach(feed.suffix(5)) { line in
+                        HStack(alignment: .top, spacing: EdithTokens.Space.xs) {
+                            Circle()
+                                .fill(line.role == "tool_use" ? EdithBrand.warning : EdithBrand.accent)
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 5)
+                            VStack(alignment: .leading, spacing: 1) {
+                                if let title = line.title, !title.isEmpty {
+                                    Text(title)
+                                        .font(EdithTokens.Typography.compact)
+                                        .foregroundStyle(EdithBrand.muted)
+                                        .lineLimit(1)
+                                }
+                                Text(line.text)
+                                    .font(EdithTokens.Typography.metadata)
+                                    .foregroundStyle(EdithBrand.ink)
+                                    .lineLimit(2)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .padding(EdithTokens.Space.sm)
+                .background(
+                    EdithBrand.raised,
+                    in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                        .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                )
             }
 
             if !metaLine.isEmpty {

@@ -170,4 +170,161 @@ final class DesktopBridgeTests: XCTestCase {
             try png.write(to: outDir.appendingPathComponent("desktop-bridge-card-\(schemeName).png"))
         }
     }
+
+    func testActivityClassifierDetectsGeneratingAndExcludesComposerDraft() {
+        let result = DesktopActivityClassifier.classify(
+            stopButtonDetected: true,
+            hasBusyIndicator: false,
+            rawSnippets: [
+                "Send",
+                "my secret draft message in progress",
+                "Thinking about Metal shaders",
+                "Running cargo test --workspace",
+                "Thinking about Metal shaders",
+            ],
+            composerValue: "my secret draft message in progress",
+            appLabel: "Antigravity"
+        )
+        XCTAssertTrue(result.isGenerating)
+        XCTAssertEqual(result.activityPhase, "thinking")
+        XCTAssertEqual(result.activityDetail, "Thinking about Metal shaders")
+        XCTAssertEqual(result.feedLines.count, 2)
+        XCTAssertFalse(result.feedLines.contains { $0.contains("secret draft") })
+
+        XCTAssertTrue(DesktopActivityClassifier.looksLikeStopButton(title: "Stop generating", description: nil))
+        XCTAssertFalse(DesktopActivityClassifier.looksLikeStopButton(title: "Nonstop mode", description: nil))
+    }
+
+    func testSuperAgentAndLiveFeedLightAndDarkSnapshots() throws {
+        // Verify JSON decoding for liveActivity + recentFeed and SuperAgentRouteResponse.
+        let sessionJSON = """
+        {
+          "repoKey": "engram",
+          "cwd": "/Users/dev/engram",
+          "runtime": "antigravity",
+          "label": "Antigravity",
+          "sessionId": "agy-1",
+          "lastEvent": "DesktopBridge",
+          "lastSeenMs": 1700000000000,
+          "recentTools": ["cargo test"],
+          "sessionState": "working",
+          "liveActivity": {
+            "phase": "running_tool",
+            "detail": "Running cargo test --workspace",
+            "tool": "cargo test",
+            "sinceMs": 1700000000000,
+            "latestFeed": "Compiling engramd v0.1.0"
+          },
+          "recentFeed": [
+            {"role": "thinking", "title": "Reasoning", "text": "Checking Metal refraction math", "timestampMs": 1700000000000},
+            {"role": "tool_use", "title": "Bash", "text": "cargo test --workspace", "timestampMs": 1700000001000}
+          ]
+        }
+        """
+        let entry = try JSONDecoder().decode(ActiveSessionEntry.self, from: Data(sessionJSON.utf8))
+        XCTAssertEqual(entry.liveActivity?.isWorking, true)
+        XCTAssertEqual(entry.recentFeed?.count, 2)
+
+        let routeJSON = """
+        {
+          "ok": true,
+          "route": {
+            "kind": "steer",
+            "target": {
+              "id": "engram:antigravity:agy-1",
+              "runtime": "antigravity",
+              "label": "Antigravity",
+              "repoKey": "engram",
+              "repoName": "engram",
+              "sessionId": "agy-1",
+              "state": "working",
+              "isDesktopBridge": true
+            },
+            "prompt": "run the iOS snapshot tests",
+            "confidence": "high"
+          }
+        }
+        """
+        let decodedRoute = try JSONDecoder().decode(SuperAgentRouteResponse.self, from: Data(routeJSON.utf8))
+        guard case .steer(let target, let prompt, let conf) = decodedRoute.route else {
+            return XCTFail("Expected steer route")
+        }
+        XCTAssertEqual(target.runtime, "antigravity")
+        XCTAssertEqual(prompt, "run the iOS snapshot tests")
+        XCTAssertEqual(conf, "high")
+
+        guard let dir = ProcessInfo.processInfo.environment["ENGRAM_SNAPSHOT_DIR"], !dir.isEmpty else {
+            return
+        }
+        let outDir = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let gallery = VStack(spacing: EdithTokens.Space.sm) {
+            SuperAgentCommandCard(
+                prompt: .constant("Tell Antigravity to run iOS tests"),
+                isLoading: false,
+                route: decodedRoute.route,
+                confirmedMessage: nil,
+                errorMessage: nil,
+                workingCount: 2,
+                waitingCount: 1,
+                onSubmit: {},
+                onConfirmSend: { _ in },
+                onConfirmGate: { _, _ in },
+                onCancel: {}
+            )
+            SuperAgentCommandCard(
+                prompt: .constant(""),
+                isLoading: false,
+                route: nil,
+                confirmedMessage: "Sent to Antigravity · engram",
+                errorMessage: nil,
+                workingCount: 1,
+                waitingCount: 0,
+                onSubmit: {},
+                onConfirmSend: { _ in },
+                onConfirmGate: { _, _ in },
+                onCancel: {}
+            )
+            ActiveSessionCard(
+                session: entry,
+                steerOpen: false,
+                feedOpen: true,
+                noteText: .constant(""),
+                saveRule: false,
+                isBusy: false,
+                onFocus: {},
+                onToggleFeed: {},
+                onToggleSteer: {},
+                onToggleSaveRule: {},
+                onSendSteer: {}
+            )
+        }
+        .padding(EdithTokens.Space.md)
+        .frame(width: 390)
+        .background(EdithBrand.surface)
+        .environment(
+            \.edithRenderContext,
+            EdithRenderContext(
+                now: Date(timeIntervalSince1970: 1_700_000_005),
+                frozen: true,
+                appearance: nil,
+                opaqueMaterials: true
+            )
+        )
+
+        for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let renderer = ImageRenderer(content: gallery.environment(\.colorScheme, scheme))
+            renderer.scale = 2.0
+            guard let nsImage = renderer.nsImage,
+                  let tiff = nsImage.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:])
+            else {
+                XCTFail("Failed to render \(schemeName) live-feed snapshot")
+                return
+            }
+            try png.write(to: outDir.appendingPathComponent("super-agent-live-feed-\(schemeName).png"))
+        }
+    }
 }
