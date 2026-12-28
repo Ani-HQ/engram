@@ -2587,6 +2587,8 @@ mod hub_mux {
         transcript_watcher: crate::transcript_watch::TranscriptWatcher,
         sent_surfaces: HashMap<(String, String), u64>,
         ide_transcript_cursors: HashMap<String, u64>,
+        desktop_transcript_cursors: HashMap<String, u64>,
+        sent_activity: HashMap<String, String>,
         emitted_steer_failures: HashSet<String>,
         emitted_handoff_notices: HashSet<String>,
     }
@@ -3419,6 +3421,8 @@ mod hub_mux {
                 transcript_watcher: crate::transcript_watch::TranscriptWatcher::new(),
                 sent_surfaces: HashMap::new(),
                 ide_transcript_cursors: HashMap::new(),
+                desktop_transcript_cursors: HashMap::new(),
+                sent_activity: HashMap::new(),
                 emitted_steer_failures: HashSet::new(),
                 emitted_handoff_notices: HashSet::new(),
             }
@@ -3841,11 +3845,16 @@ mod hub_mux {
             let active_ids: HashSet<String> = self.sessions.keys().cloned().collect();
             self.transcript_watcher.retain_sessions(&active_ids);
             if fresh {
-                // Reconnects clear client session state; replay IDE transcripts from seq 0.
+                // Reconnects clear client session state; replay IDE & desktop transcripts from seq 0.
                 self.ide_transcript_cursors.clear();
+                self.desktop_transcript_cursors.clear();
+                self.sent_activity.clear();
             } else {
                 self.ide_transcript_cursors
                     .retain(|k, _| active_ids.contains(k));
+                self.desktop_transcript_cursors
+                    .retain(|k, _| active_ids.contains(k));
+                self.sent_activity.retain(|k, _| active_ids.contains(k));
             }
             let home = self.home.clone();
             for (id, session) in &self.sessions {
@@ -3892,11 +3901,244 @@ mod hub_mux {
                         }
                     }
                 }
+                if crate::desktop_bridge::is_allowed_desktop_runtime(runtime) {
+                    let prev_cursor = self
+                        .desktop_transcript_cursors
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0);
+                    let (new_cursor, desk_entries) = crate::desktop_bridge::global_desktop_bridge()
+                        .lock()
+                        .map(|s| s.transcripts_after(runtime, prev_cursor))
+                        .unwrap_or((prev_cursor, Vec::new()));
+                    if !desk_entries.is_empty() {
+                        self.desktop_transcript_cursors
+                            .insert(id.clone(), new_cursor);
+                        synth_entries.extend(desk_entries.iter().cloned());
+                        for batch in crate::transcript_watch::split_into_batches(
+                            new_cursor,
+                            desk_entries,
+                        ) {
+                            let _ = output.body(
+                                &session.engine,
+                                MessageBody::Transcript(proto::TranscriptExt::Batch(batch)),
+                            );
+                        }
+                    }
+                }
                 if !synth_entries.is_empty()
                     && let Ok(mut store) = crate::surface::global_surface_store().lock()
                 {
                     store.ingest_transcript_entries(id, &synth_entries, now_ms());
                 }
+            }
+        }
+
+        /// Compute and emit `\u{1e}edith-activity:{json}` control records whenever a session's
+        /// live activity phase, detail, tool, or latest feed snippet changes.
+        /// Also publishes into `super_agent::global_live_activity()` for `/admin/overview`.
+        fn emit_live_activity(&mut self, output: &mut Output<'_>, fresh: bool) {
+            if !output.device.caps.contains(DeviceCaps::VIEW) {
+                return;
+            }
+            let now = now_ms();
+            let desk_apps: HashMap<String, crate::desktop_bridge::DesktopAppInfo> =
+                crate::desktop_bridge::global_desktop_bridge()
+                    .lock()
+                    .map(|s| {
+                        s.running_apps(now)
+                            .into_iter()
+                            .map(|a| (a.runtime.clone(), a))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+            for (id, session) in &self.sessions {
+                let (runtime, repo, sid_opt) = match &session.view.source {
+                    Source::Mac {
+                        runtime,
+                        repo,
+                        sid,
+                        ..
+                    } => (runtime.clone(), repo.clone(), sid.clone()),
+                    Source::Pty { .. } => {
+                        ("pty".to_string(), session.view.descriptor.clone(), None)
+                    }
+                };
+                let recent_entries = self.transcript_watcher.recent_entries(id, 8);
+                let mut feed: Vec<crate::super_agent::LiveFeedLine> = Vec::new();
+                let mut phase = match session.view.status {
+                    SessionStatus::WaitingPermission | SessionStatus::WaitingQuestion => {
+                        "waiting".to_string()
+                    }
+                    SessionStatus::Running => "thinking".to_string(),
+                    SessionStatus::Error => "idle".to_string(),
+                    SessionStatus::Exited => "idle".to_string(),
+                    SessionStatus::Idle => "idle".to_string(),
+                };
+                let mut detail: Option<String> = None;
+                let mut tool: Option<String> = None;
+                let mut since_ms = now;
+
+                if let Some(app) = desk_apps.get(&runtime) {
+                    if let Some(ref p) = app.activity_phase {
+                        if app.is_generating || p == "waiting" {
+                            phase = p.clone();
+                        }
+                    } else if app.is_generating {
+                        phase = "generating".to_string();
+                    }
+                    if let Some(ref d) = app.activity_detail {
+                        detail = Some(crate::super_agent::sanitize_activity_text(
+                            d,
+                            crate::super_agent::MAX_ACTIVITY_DETAIL_BYTES,
+                        ));
+                    }
+                    for line in &app.feed_lines {
+                        let text = crate::super_agent::sanitize_activity_text(
+                            line,
+                            crate::super_agent::MAX_ACTIVITY_FEED_TEXT_BYTES,
+                        );
+                        if !text.is_empty() {
+                            feed.push(crate::super_agent::LiveFeedLine {
+                                role: "assistant".to_string(),
+                                title: Some(crate::desktop_bridge::desktop_runtime_label(&runtime).to_string()),
+                                text,
+                                timestamp_ms: now,
+                            });
+                        }
+                    }
+                }
+
+                if feed.is_empty() && !recent_entries.is_empty() {
+                    let start = recent_entries
+                        .len()
+                        .saturating_sub(crate::super_agent::MAX_ACTIVITY_FEED_LINES);
+                    for entry in recent_entries.iter().skip(start) {
+                        let role = match entry.role {
+                            proto::TranscriptRole::User => "user",
+                            proto::TranscriptRole::Assistant => "assistant",
+                            proto::TranscriptRole::ToolUse => "tool_use",
+                            proto::TranscriptRole::ToolResult => "tool_result",
+                            proto::TranscriptRole::Thinking => "thinking",
+                            proto::TranscriptRole::Diff => "diff",
+                            proto::TranscriptRole::System => "system",
+                        };
+                        let raw = if !entry.body.trim().is_empty() {
+                            entry.body.as_str()
+                        } else {
+                            entry.title.as_deref().unwrap_or("")
+                        };
+                        let text = crate::super_agent::sanitize_activity_text(
+                            raw,
+                            crate::super_agent::MAX_ACTIVITY_FEED_TEXT_BYTES,
+                        );
+                        if !text.is_empty() {
+                            feed.push(crate::super_agent::LiveFeedLine {
+                                role: role.to_string(),
+                                title: entry.title.clone(),
+                                text,
+                                timestamp_ms: entry.timestamp_ms,
+                            });
+                        }
+                    }
+                    if let Some(last) = recent_entries.last() {
+                        since_ms = last.timestamp_ms.max(0);
+                        match last.role {
+                            proto::TranscriptRole::ToolUse => {
+                                phase = "running_tool".to_string();
+                                tool = last.title.clone();
+                                detail = Some(
+                                    last.title
+                                        .clone()
+                                        .map(|t| format!("Running {t}"))
+                                        .unwrap_or_else(|| "Running tool…".to_string()),
+                                );
+                            }
+                            proto::TranscriptRole::Thinking => {
+                                if session.view.status == SessionStatus::Running {
+                                    phase = "thinking".to_string();
+                                    detail = Some("Thinking…".to_string());
+                                }
+                            }
+                            proto::TranscriptRole::Assistant => {
+                                let clean = crate::super_agent::sanitize_activity_text(
+                                    &last.body,
+                                    crate::super_agent::MAX_ACTIVITY_DETAIL_BYTES,
+                                );
+                                if !clean.is_empty() {
+                                    if session.view.status == SessionStatus::Running {
+                                        phase = "responding".to_string();
+                                    }
+                                    detail = Some(clean);
+                                }
+                            }
+                            proto::TranscriptRole::ToolResult => {
+                                if session.view.status == SessionStatus::Running {
+                                    phase = "thinking".to_string();
+                                    detail = Some("Analyzing tool output…".to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if detail.is_none()
+                    && matches!(phase.as_str(), "thinking" | "generating" | "running_tool" | "responding")
+                {
+                    detail = Some(match phase.as_str() {
+                        "running_tool" => "Running tool…".to_string(),
+                        "generating" => "Generating…".to_string(),
+                        "responding" => "Responding…".to_string(),
+                        _ => "Thinking…".to_string(),
+                    });
+                }
+
+                let latest_feed = feed.last().map(|f| f.text.clone());
+                let snapshot = crate::super_agent::LiveActivitySnapshot {
+                    phase,
+                    detail,
+                    tool,
+                    since_ms,
+                    latest_feed,
+                };
+
+                if let Ok(mut store) = crate::super_agent::global_live_activity().lock() {
+                    let repo_key = if repo.starts_with('/') {
+                        crate::handoff::canonical_repo_key(Path::new(&repo))
+                    } else {
+                        repo.clone()
+                    };
+                    let key = format!(
+                        "{runtime}::{repo_key}::{}",
+                        sid_opt.as_deref().unwrap_or(id.as_str())
+                    );
+                    store.record(
+                        key,
+                        runtime.clone(),
+                        repo_key,
+                        sid_opt.clone(),
+                        snapshot.clone(),
+                        feed,
+                        now,
+                    );
+                }
+
+                let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
+                let changed = fresh || self.sent_activity.get(id).map(String::as_str) != Some(&encoded);
+                if changed && !encoded.is_empty() {
+                    self.sent_activity.insert(id.clone(), encoded.clone());
+                    let _ = output.event(
+                        &session.engine,
+                        Event::Output(OutputPayload::Text(format!(
+                            "\u{1e}edith-activity:{encoded}"
+                        ))),
+                    );
+                }
+            }
+            if let Ok(mut store) = crate::super_agent::global_live_activity().lock() {
+                store.prune_stale(now, 15 * 60_000);
             }
         }
 
@@ -4166,6 +4408,7 @@ mod hub_mux {
                 store.expire_ticket(&binding);
             }
             self.emit_transcripts(output, fresh, &new_ids);
+            self.emit_live_activity(output, fresh);
             self.emit_steer_failures(output);
             self.emit_handoff_notices(output);
             self.emit_surfaces(output, fresh);

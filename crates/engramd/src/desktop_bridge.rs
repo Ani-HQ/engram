@@ -31,7 +31,33 @@ pub const MAX_WINDOW_TITLE_BYTES: usize = 160;
 pub const MAX_REPO_HINT_BYTES: usize = 256;
 pub const MAX_SESSION_ID_BYTES: usize = 160;
 pub const MAX_APPS: usize = 16;
+pub const MAX_FEED_LINES: usize = 5;
+pub const MAX_FEED_LINE_BYTES: usize = 240;
+pub const MAX_ACTIVITY_DETAIL_BYTES: usize = 160;
+pub const MAX_FEED_RING_PER_RUNTIME: usize = 24;
 const AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
+
+pub const ALLOWED_ACTIVITY_PHASES: &[&str] = &[
+    "generating",
+    "thinking",
+    "running_tool",
+    "responding",
+    "waiting",
+    "idle",
+];
+
+fn normalize_activity_phase(raw: Option<&str>, is_generating: bool) -> String {
+    if let Some(phase) = raw.map(str::trim).map(|s| s.to_ascii_lowercase())
+        && ALLOWED_ACTIVITY_PHASES.contains(&phase.as_str())
+    {
+        return phase;
+    }
+    if is_generating {
+        "generating".to_string()
+    } else {
+        "idle".to_string()
+    }
+}
 
 pub const SCREEN_LOCKED_REASON: &str = "Mac is locked — unlock to control desktop apps.";
 
@@ -226,6 +252,23 @@ pub struct DesktopAppInfo {
     pub pid: u32,
     pub window_title: Option<String>,
     pub has_composer: bool,
+    #[serde(default)]
+    pub is_generating: bool,
+    #[serde(default)]
+    pub activity_phase: Option<String>,
+    #[serde(default)]
+    pub activity_detail: Option<String>,
+    #[serde(default)]
+    pub feed_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopFeedItem {
+    pub seq: u64,
+    pub id: String,
+    pub text: String,
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +298,8 @@ pub struct DesktopBridgeStore {
     pub screen_locked: bool,
     pub last_heartbeat_ms: i64,
     pub apps: Vec<DesktopAppInfo>,
+    feed_seq: u64,
+    feed_rings: HashMap<String, VecDeque<DesktopFeedItem>>,
     commands: VecDeque<DesktopCommand>,
     seen_order: VecDeque<(String, String)>,
     seen_set: HashSet<(String, String)>,
@@ -408,12 +453,67 @@ impl DesktopBridgeStore {
                     .get("hasComposer")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let is_generating = item
+                    .get("isGenerating")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let activity_phase = normalize_activity_phase(
+                    item.get("activityPhase").and_then(Value::as_str),
+                    is_generating,
+                );
+                let activity_detail = item
+                    .get("activityDetail")
+                    .and_then(Value::as_str)
+                    .map(|d| sanitize_single_line(d, MAX_ACTIVITY_DETAIL_BYTES))
+                    .filter(|d| !d.is_empty());
+                let mut feed_lines: Vec<String> = Vec::new();
+                let mut seen_lines: HashSet<String> = HashSet::new();
+                if let Some(raw_lines) = item.get("feedLines").and_then(Value::as_array) {
+                    for line in raw_lines.iter().take(MAX_FEED_LINES * 2) {
+                        if let Some(s) = line.as_str() {
+                            let clean = sanitize_single_line(s, MAX_FEED_LINE_BYTES);
+                            if !clean.is_empty() && seen_lines.insert(clean.to_ascii_lowercase()) {
+                                feed_lines.push(clean);
+                                if feed_lines.len() >= MAX_FEED_LINES {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if enabled && !screen_locked {
+                    let ring = self.feed_rings.entry(rt.to_string()).or_default();
+                    for line in &feed_lines {
+                        let already_recent = ring
+                            .iter()
+                            .rev()
+                            .take(MAX_FEED_LINES * 2)
+                            .any(|existing| existing.text.eq_ignore_ascii_case(line));
+                        if !already_recent {
+                            self.feed_seq = self.feed_seq.saturating_add(1);
+                            let seq = self.feed_seq;
+                            if ring.len() >= MAX_FEED_RING_PER_RUNTIME {
+                                ring.pop_front();
+                            }
+                            ring.push_back(DesktopFeedItem {
+                                seq,
+                                id: format!("desk-{rt}-{seq}"),
+                                text: line.clone(),
+                                timestamp_ms: now,
+                            });
+                        }
+                    }
+                }
                 apps.push(DesktopAppInfo {
                     runtime: rt.to_string(),
                     bundle_id: bundle_id.to_string(),
                     pid,
                     window_title,
                     has_composer,
+                    is_generating,
+                    activity_phase: Some(activity_phase),
+                    activity_detail,
+                    feed_lines,
                 });
             }
         }
@@ -423,11 +523,51 @@ impl DesktopBridgeStore {
         self.screen_locked = screen_locked;
         self.last_heartbeat_ms = now;
         self.apps = apps;
+        let active_rts: HashSet<String> = self.apps.iter().map(|a| a.runtime.clone()).collect();
+        self.feed_rings.retain(|rt, _| active_rts.contains(rt));
         self.prune_expired(now);
         if !enabled || !accessibility_trusted || screen_locked {
             self.commands.clear();
         }
         Ok(())
+    }
+
+    /// Returns new `TranscriptEntry` items observed for `runtime` after `cursor`,
+    /// along with the updated monotonic cursor.
+    pub fn transcripts_after(
+        &self,
+        runtime: &str,
+        cursor: u64,
+    ) -> (u64, Vec<edith_proto::TranscriptEntry>) {
+        let Some(ring) = self.feed_rings.get(runtime) else {
+            return (cursor, Vec::new());
+        };
+        let label = desktop_runtime_label(runtime);
+        let mut max_seq = cursor;
+        let mut entries = Vec::new();
+        for item in ring {
+            if item.seq > cursor {
+                max_seq = max_seq.max(item.seq);
+                entries.push(edith_proto::TranscriptEntry {
+                    id: item.id.clone(),
+                    role: edith_proto::TranscriptRole::Assistant,
+                    title: Some(label.to_string()),
+                    body: item.text.clone(),
+                    is_error: false,
+                    timestamp_ms: item.timestamp_ms,
+                });
+            }
+        }
+        (max_seq, entries)
+    }
+
+    /// Returns the most recent sanitized feed items (newest last) for `runtime`.
+    pub fn recent_feed(&self, runtime: &str, limit: usize) -> Vec<DesktopFeedItem> {
+        let Some(ring) = self.feed_rings.get(runtime) else {
+            return Vec::new();
+        };
+        let start = ring.len().saturating_sub(limit);
+        ring.iter().skip(start).cloned().collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -807,5 +947,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heartbeat_sanitizes_redacts_and_deduplicates_feed_lines() {
+        let mut store = DesktopBridgeStore::new();
+        let t0 = 1_700_000_000_000;
+        let hb = json!({
+            "enabled": true,
+            "accessibilityTrusted": true,
+            "screenLocked": false,
+            "apps": [{
+                "runtime": "antigravity",
+                "bundleId": "com.google.antigravity",
+                "pid": 1234,
+                "windowTitle": "engram",
+                "hasComposer": true,
+                "isGenerating": true,
+                "activityPhase": "thinking",
+                "activityDetail": "Thinking about metal shaders",
+                "feedLines": [
+                    "Running cargo test --workspace",
+                    "token sk-1234567890abcdefghijklmnop",
+                    "Running cargo test --workspace",
+                    "Line 4",
+                    "Line 5",
+                    "Line 6",
+                    "Line 7"
+                ]
+            }]
+        });
+        store.record_heartbeat(&hb, t0).unwrap();
+        let app = &store.apps[0];
+        assert!(app.is_generating);
+        assert_eq!(app.activity_phase.as_deref(), Some("thinking"));
+        assert_eq!(app.feed_lines.len(), MAX_FEED_LINES);
+        assert!(!app.feed_lines.iter().any(|l| l.contains("sk-1234567890abcdefghijklmnop")));
+
+        let (c1, entries1) = store.transcripts_after("antigravity", 0);
+        assert_eq!(entries1.len(), MAX_FEED_LINES);
+        assert!(c1 >= MAX_FEED_LINES as u64);
+
+        // Same heartbeat again does NOT emit duplicate transcript entries.
+        store.record_heartbeat(&hb, t0 + 5_000).unwrap();
+        let (c2, entries2) = store.transcripts_after("antigravity", c1);
+        assert_eq!(c2, c1);
+        assert!(entries2.is_empty());
+
+        // New line advances cursor by 1.
+        let hb2 = json!({
+            "enabled": true,
+            "accessibilityTrusted": true,
+            "screenLocked": false,
+            "apps": [{
+                "runtime": "antigravity",
+                "bundleId": "com.google.antigravity",
+                "pid": 1234,
+                "windowTitle": "engram",
+                "hasComposer": true,
+                "isGenerating": false,
+                "activityPhase": "bogus_phase",
+                "feedLines": ["Finished compiling shaders"]
+            }]
+        });
+        store.record_heartbeat(&hb2, t0 + 10_000).unwrap();
+        assert_eq!(store.apps[0].activity_phase.as_deref(), Some("idle"));
+        let (c3, entries3) = store.transcripts_after("antigravity", c2);
+        assert_eq!(entries3.len(), 1);
+        assert_eq!(entries3[0].body, "Finished compiling shaders");
+        assert!(c3 > c2);
     }
 }

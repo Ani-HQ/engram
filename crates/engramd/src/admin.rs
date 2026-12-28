@@ -351,6 +351,7 @@ pub fn handle_admin_request(
         ("POST", "/admin/desktop-bridge/ack") => {
             crate::desktop_bridge::handle_admin_ack(&state.data_dir, &parsed_body)
         }
+        ("POST", "/admin/super-agent/route") => handle_super_agent_route(state, &parsed_body),
         ("GET", "/admin/handoff/status") => crate::session_handoff::handle_admin_status(state),
         ("GET", "/admin/handoff/settings") => crate::session_handoff::handle_admin_get_settings(state),
         ("POST", "/admin/handoff/settings") => crate::session_handoff::handle_admin_set_settings(state, &parsed_body),
@@ -366,6 +367,7 @@ pub fn handle_admin_request(
         && !path.starts_with("/admin/remote/")
         && !path.starts_with("/admin/ide-bridge/")
         && !path.starts_with("/admin/desktop-bridge/")
+        && !path.starts_with("/admin/super-agent/")
         && !path.starts_with("/admin/handoff/")
     {
         if path == "/admin/auth/unlink" {
@@ -1222,6 +1224,9 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
 
     let mut active_sessions = list_active_sessions_json(state);
     let now_epoch_ms = now_ms();
+    // Enrich active sessions with live activity phase + bounded recent feed lines,
+    // and ensure desktop-bridged apps appear with their live generating/feed state.
+    enrich_sessions_with_live_activity(&mut active_sessions, now_epoch_ms);
     let existing_live_rts: HashSet<String> = active_sessions
         .iter()
         .filter_map(|s| s.get("runtime").and_then(Value::as_str).map(normalize_runtime_id))
@@ -1893,6 +1898,368 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
         }
         _ => (400, json!({ "error": "Unsupported approval kind." })),
     }
+}
+
+fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoch_ms: i64) {
+    let desk_apps: Vec<crate::desktop_bridge::DesktopAppInfo> =
+        crate::desktop_bridge::global_desktop_bridge()
+            .lock()
+            .map(|s| s.running_apps(now_epoch_ms))
+            .unwrap_or_default();
+    let desk_feeds: HashMap<String, Vec<crate::desktop_bridge::DesktopFeedItem>> =
+        crate::desktop_bridge::global_desktop_bridge()
+            .lock()
+            .map(|s| {
+                desk_apps
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.runtime.clone(),
+                            s.recent_feed(&a.runtime, crate::super_agent::MAX_ACTIVITY_FEED_LINES),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let activity_store = crate::super_agent::global_live_activity().lock().ok();
+    for s in active_sessions.iter_mut() {
+        let Some(obj) = s.as_object_mut() else {
+            continue;
+        };
+        let rt = obj
+            .get("runtime")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let rk = obj
+            .get("repoKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let sid = obj.get("sessionId").and_then(Value::as_str);
+
+        if let Some(app) = desk_apps.iter().find(|a| a.runtime == rt) {
+            let phase = app
+                .activity_phase
+                .clone()
+                .unwrap_or_else(|| if app.is_generating { "generating" } else { "idle" }.to_string());
+            let feed_json: Vec<Value> = desk_feeds
+                .get(&app.runtime)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "role": "assistant",
+                                "title": crate::desktop_bridge::desktop_runtime_label(&app.runtime),
+                                "text": f.text,
+                                "timestampMs": f.timestamp_ms,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let latest_feed = feed_json
+                .last()
+                .and_then(|v| v.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            obj.insert(
+                "liveActivity".into(),
+                json!({
+                    "phase": phase,
+                    "detail": app.activity_detail,
+                    "tool": Value::Null,
+                    "sinceMs": now_epoch_ms,
+                    "latestFeed": latest_feed,
+                }),
+            );
+            if !feed_json.is_empty() {
+                obj.insert("recentFeed".into(), json!(feed_json));
+            }
+            if app.is_generating {
+                obj.insert("sessionState".into(), json!("working"));
+            }
+            continue;
+        }
+
+        if let Some(store) = activity_store.as_ref()
+            && let Some(stored) = store.lookup(&rt, &rk, sid)
+        {
+            obj.insert("liveActivity".into(), json!(stored.snapshot));
+            if !stored.feed.is_empty() {
+                obj.insert("recentFeed".into(), json!(stored.feed));
+            }
+            continue;
+        }
+
+        // Honest fallback from recentTools / lastSummary when no transcript feed exists yet.
+        let last_tool = obj
+            .get("recentTools")
+            .and_then(Value::as_array)
+            .and_then(|a| a.last())
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let state_str = obj
+            .get("sessionState")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        let phase = match state_str {
+            "blocked" | "waiting" => "waiting",
+            "working" | "running" | "active" => {
+                if last_tool.is_some() {
+                    "running_tool"
+                } else {
+                    "thinking"
+                }
+            }
+            _ => "idle",
+        };
+        let detail = last_tool
+            .as_deref()
+            .map(|t| format!("Running {t}"))
+            .or_else(|| {
+                obj.get("lastSummary")
+                    .and_then(Value::as_str)
+                    .map(|s| crate::super_agent::sanitize_activity_text(s, 120))
+                    .filter(|s| !s.is_empty())
+            });
+        obj.insert(
+            "liveActivity".into(),
+            json!({
+                "phase": phase,
+                "detail": detail,
+                "tool": last_tool,
+                "sinceMs": obj.get("lastSeenMs").and_then(Value::as_i64).unwrap_or(now_epoch_ms),
+                "latestFeed": detail,
+            }),
+        );
+    }
+    drop(activity_store);
+
+    // Surface desktop-bridged apps that have a live composer or feed even if no hook fired yet.
+    for app in desk_apps {
+        let already = active_sessions.iter().any(|s| {
+            s.get("runtime")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case(&app.runtime))
+        });
+        if already {
+            continue;
+        }
+        let label = crate::desktop_bridge::desktop_runtime_label(&app.runtime);
+        let phase = app
+            .activity_phase
+            .clone()
+            .unwrap_or_else(|| if app.is_generating { "generating" } else { "idle" }.to_string());
+        let feed_json: Vec<Value> = desk_feeds
+            .get(&app.runtime)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "role": "assistant",
+                            "title": label,
+                            "text": f.text,
+                            "timestampMs": f.timestamp_ms,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let latest_feed = feed_json
+            .last()
+            .and_then(|v| v.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        active_sessions.push(json!({
+            "repoKey": format!("desktop::{}", app.runtime),
+            "cwd": app.window_title.clone().unwrap_or_else(|| label.to_string()),
+            "runtime": app.runtime,
+            "label": label,
+            "sessionId": format!("desktop-{}", app.runtime),
+            "lastEvent": "DesktopBridge",
+            "lastSeenMs": now_epoch_ms,
+            "recentTools": [],
+            "sessionState": if app.is_generating { "working" } else { "idle" },
+            "lastSummary": app.activity_detail,
+            "liveActivity": {
+                "phase": phase,
+                "detail": app.activity_detail,
+                "tool": Value::Null,
+                "sinceMs": now_epoch_ms,
+                "latestFeed": latest_feed,
+            },
+            "recentFeed": feed_json,
+        }));
+    }
+}
+
+fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let confirm = body.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    let target_override = body
+        .get("targetSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let now = now_ms();
+
+    let mut sessions_json = list_active_sessions_json(state);
+    enrich_sessions_with_live_activity(&mut sessions_json, now);
+
+    let candidates: Vec<crate::super_agent::RouteSessionCandidate> = sessions_json
+        .iter()
+        .filter_map(|s| {
+            let rt = s.get("runtime").and_then(Value::as_str)?.to_string();
+            let label = s
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&rt)
+                .to_string();
+            let repo_key = s
+                .get("repoKey")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace")
+                .to_string();
+            let cwd = s.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let repo_name = std::path::Path::new(cwd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&repo_key)
+                .to_string();
+            let sid = s.get("sessionId").and_then(Value::as_str).map(str::to_string);
+            let id = sid
+                .as_deref()
+                .map(|id| format!("{repo_key}:{rt}:{id}"))
+                .unwrap_or_else(|| format!("{repo_key}:{rt}"));
+            let is_desktop = crate::desktop_bridge::is_allowed_desktop_runtime(&rt);
+            let state_str = s
+                .get("sessionState")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_string();
+            let live = s.get("liveActivity");
+            Some(crate::super_agent::RouteSessionCandidate {
+                id,
+                runtime: rt,
+                label,
+                repo_key,
+                repo_name,
+                session_id: sid,
+                state: state_str,
+                is_desktop_bridge: is_desktop,
+                activity_detail: live
+                    .and_then(|v| v.get("detail"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                latest_feed: live
+                    .and_then(|v| v.get("latestFeed"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect();
+
+    let pending: Vec<crate::super_agent::RoutePermissionCandidate> = state
+        .pending_permissions
+        .lock()
+        .map(|g| {
+            g.values()
+                .filter(|t| t.status == "pending")
+                .map(|t| crate::super_agent::RoutePermissionCandidate {
+                    id: t.local_id.clone(),
+                    runtime: t.runtime.clone(),
+                    session_id: t.session_id.clone(),
+                    repo_key: t.repo_key.clone(),
+                    summary: t.summary.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let route = if let Some(target_id) = target_override {
+        if let Some(target) = candidates.iter().find(|c| c.id == target_id).cloned() {
+            crate::super_agent::SuperAgentRouteResult::Steer {
+                target,
+                prompt: prompt.to_string(),
+                confidence: crate::super_agent::RouteConfidence::High,
+            }
+        } else {
+            crate::super_agent::route_command(prompt, &candidates, &pending)
+        }
+    } else {
+        crate::super_agent::route_command(prompt, &candidates, &pending)
+    };
+
+    if confirm
+        && let crate::super_agent::SuperAgentRouteResult::Steer {
+            ref target,
+            prompt: ref clean_prompt,
+            ..
+        } = route
+    {
+        if target.is_desktop_bridge {
+            let cmd_id = format!("sa_{}", now_ms());
+            let desk_res = crate::desktop_bridge::global_desktop_bridge()
+                .lock()
+                .map_err(|_| "desktop_bridge_unavailable")
+                .and_then(|mut s| {
+                    s.enqueue_steer(
+                        "menubar-super-agent",
+                        &cmd_id,
+                        &target.runtime,
+                        target.session_id.as_deref().unwrap_or(&target.id),
+                        Some(&target.repo_name),
+                        None,
+                        clean_prompt,
+                        now,
+                    )
+                });
+            match desk_res {
+                Ok(()) => {
+                    return (
+                        200,
+                        json!({ "ok": true, "dispatched": true, "commandId": cmd_id, "route": route }),
+                    );
+                }
+                Err(code) => {
+                    return (
+                        409,
+                        json!({ "ok": false, "dispatched": false, "error": crate::desktop_bridge::desktop_error_message(Some(code)), "route": route }),
+                    );
+                }
+            }
+        }
+        if let Some(steer_id) = enqueue_steer_note(
+            state,
+            Some(&target.runtime),
+            target.session_id.as_deref(),
+            Some(&target.repo_key),
+            Some(&target.repo_name),
+            clean_prompt,
+            false,
+        ) {
+            let _ = state.drain_wal(5);
+            return (
+                200,
+                json!({ "ok": true, "dispatched": true, "steerId": steer_id, "route": route }),
+            );
+        }
+        return (
+            400,
+            json!({ "ok": false, "dispatched": false, "error": "Steering message was empty.", "route": route }),
+        );
+    }
+
+    (200, crate::super_agent::route_result_json(&route))
 }
 
 fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {

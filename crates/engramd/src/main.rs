@@ -16,6 +16,7 @@ mod remote_control;
 mod session_handoff;
 mod store;
 pub mod surface;
+pub mod super_agent;
 mod transcript_watch;
 mod usage;
 pub mod voice;

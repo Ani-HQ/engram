@@ -1310,6 +1310,8 @@ struct SessionTailState {
     tool_names: HashMap<String, String>,
     /// Canonical `response_item` saw user/assistant messages; suppress duplicate `event_msg` echoes.
     saw_response_item_msg: bool,
+    /// Bounded recent entries for live-activity phase inference & feed summaries.
+    recent_entries: std::collections::VecDeque<TranscriptEntry>,
 }
 
 impl SessionTailState {
@@ -1324,7 +1326,15 @@ impl SessionTailState {
             generation: 0,
             tool_names: HashMap::new(),
             saw_response_item_msg: false,
+            recent_entries: std::collections::VecDeque::new(),
         }
+    }
+
+    fn push_recent(&mut self, entry: &TranscriptEntry) {
+        if self.recent_entries.len() >= 12 {
+            self.recent_entries.pop_front();
+        }
+        self.recent_entries.push_back(entry.clone());
     }
 }
 
@@ -1626,8 +1636,21 @@ impl TranscriptWatcher {
             let start = parsed.len() - INITIAL_MAX_ENTRIES;
             parsed = parsed.split_off(start);
         }
+        for (_, entry) in &parsed {
+            state.push_recent(entry);
+        }
 
         split_positioned_into_batches(parsed)
+    }
+
+    /// Returns the most recent sanitized entries (oldest to newest, capped at `limit`)
+    /// observed for `wire_id`, for live-activity phase & feed derivation.
+    pub fn recent_entries(&self, wire_id: &str, limit: usize) -> Vec<TranscriptEntry> {
+        let Some(state) = self.sessions.get(wire_id) else {
+            return Vec::new();
+        };
+        let start = state.recent_entries.len().saturating_sub(limit);
+        state.recent_entries.iter().skip(start).cloned().collect()
     }
 
     #[cfg(test)]
