@@ -129,36 +129,36 @@ struct FleetView: View {
             }) {
                 SpawnSessionSheet(spawner: model.spawner)
             }
-            .overlay(alignment: .bottom) {
-                let workingCount = relay.sessions.filter { $0.status == "Running" || $0.effectiveActivity?.isWorking == true }.count
-                let waitingCount = relay.sessions.reduce(0) { $0 + $1.gates.filter { !$0.submitted && $0.expiresAt > .now }.count }
-                if model.path.isEmpty {
-                    EdithSuperAgentOrb(
-                        workingCount: workingCount,
-                        waitingCount: waitingCount,
-                        onTap: {
-                            superAgentStartVoice = false
-                            showSuperAgent = true
-                        },
-                        onLongPressVoice: {
-                            superAgentStartVoice = true
-                            showSuperAgent = true
-                        }
-                    )
-                    .padding(.bottom, DS.s4)
-                }
-            }
-            .fullScreenCover(isPresented: $showSuperAgent) {
-                EdithSuperAgentOverlay(
-                    startListeningImmediately: superAgentStartVoice,
-                    onOpenSession: { session in
-                        model.path.append(.session(session.id, session.epoch))
+        }
+        .overlay(alignment: .bottom) {
+            let workingCount = relay.sessions.filter { $0.status == "Running" || $0.effectiveActivity?.isWorking == true }.count
+            let waitingCount = relay.sessions.reduce(0) { $0 + $1.gates.filter { !$0.submitted && $0.expiresAt > .now }.count }
+            if model.path.isEmpty {
+                EdithSuperAgentOrb(
+                    workingCount: workingCount,
+                    waitingCount: waitingCount,
+                    onTap: {
+                        superAgentStartVoice = false
+                        showSuperAgent = true
                     },
-                    onDismiss: {
-                        showSuperAgent = false
+                    onLongPressVoice: {
+                        superAgentStartVoice = true
+                        showSuperAgent = true
                     }
                 )
+                .padding(.bottom, DS.s4)
             }
+        }
+        .fullScreenCover(isPresented: $showSuperAgent) {
+            EdithSuperAgentOverlay(
+                startListeningImmediately: superAgentStartVoice,
+                onOpenSession: { session in
+                    model.path.append(.session(session.id, session.epoch))
+                },
+                onDismiss: {
+                    showSuperAgent = false
+                }
+            )
         }
         .onChange(of: notifications.authorizationStatus) { model.syncNotifications() }
         .alert("Check your session", isPresented: Binding(get: { model.problem != nil },

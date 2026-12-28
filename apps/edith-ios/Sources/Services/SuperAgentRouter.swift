@@ -11,11 +11,29 @@ enum SuperAgentIntent: Equatable {
     case decideGate(session: LiveSession, gate: SessionGate, approve: Bool)
     case ambiguous(prompt: String, message: String, candidates: [LiveSession])
     case empty(message: String)
-}
 
-extension LiveSession: Equatable {
-    static func == (lhs: LiveSession, rhs: LiveSession) -> Bool {
-        lhs.id == rhs.id && lhs.epoch == rhs.epoch && lhs.lastSequence == rhs.lastSequence
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        func sameSession(_ a: LiveSession, _ b: LiveSession) -> Bool {
+            a.id == b.id
+                && a.epoch == b.epoch
+                && a.lastSequence == b.lastSequence
+                && a.gates == b.gates
+                && a.liveActivity == b.liveActivity
+        }
+        switch (lhs, rhs) {
+        case (.summary(let lh, let ll, let lw, let lp), .summary(let rh, let rl, let rw, let rp)):
+            return lh == rh && ll == rl && lw == rw && lp == rp
+        case (.steer(let ls, let lp, let lc), .steer(let rs, let rp, let rc)):
+            return sameSession(ls, rs) && lp == rp && lc == rc
+        case (.decideGate(let ls, let lg, let la), .decideGate(let rs, let rg, let ra)):
+            return sameSession(ls, rs) && lg == rg && la == ra
+        case (.ambiguous(let lp, let lm, let lc), .ambiguous(let rp, let rm, let rc)):
+            return lp == rp && lm == rm && lc.count == rc.count && zip(lc, rc).allSatisfy(sameSession)
+        case (.empty(let lm), .empty(let rm)):
+            return lm == rm
+        default:
+            return false
+        }
     }
 }
 

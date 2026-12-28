@@ -9,6 +9,25 @@ enum SuperAgentPhase: Equatable {
     case dispatching(progress: Double)
     case confirmed(message: String, target: LiveSession?)
     case error(String)
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.idle, .idle), (.listening, .listening):
+            return true
+        case (.routed(let l), .routed(let r)):
+            return l == r
+        case (.cancelHold(let l), .cancelHold(let r)):
+            return l == r
+        case (.dispatching(let l), .dispatching(let r)):
+            return l == r
+        case (.confirmed(let lm, let lt), .confirmed(let rm, let rt)):
+            return lm == rm && lt?.id == rt?.id && lt?.epoch == rt?.epoch
+        case (.error(let l), .error(let r)):
+            return l == r
+        default:
+            return false
+        }
+    }
 }
 
 /// Visual palette mode for the liquid-glass perimeter ring.
@@ -35,7 +54,7 @@ struct EdithSuperAgentOrb: View {
 
     private var subtitleText: String {
         switch (workingCount, waitingCount) {
-        case (0, 0): "Ask Edith"
+        case (0, 0): "Ready"
         case (let w, 0): "\(w) working"
         case (0, let p): "\(p) waiting"
         case (let w, let p): "\(w) live · \(p) waiting"

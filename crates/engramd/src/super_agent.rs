@@ -293,6 +293,16 @@ fn strip_leading_verb<'a>(s: &'a str) -> &'a str {
     s
 }
 
+pub(crate) fn extract_prompt(raw: &str) -> String {
+    let cleaned = normalize_text(raw);
+    let (_, extracted) = detect_runtime_and_prompt(&cleaned);
+    if extracted.is_empty() {
+        cleaned
+    } else {
+        extracted
+    }
+}
+
 fn detect_runtime_and_prompt(raw: &str) -> (Option<&'static str>, String) {
     let stripped = strip_leading_verb(raw.trim());
     let without_at = stripped.strip_prefix('@').unwrap_or(stripped);

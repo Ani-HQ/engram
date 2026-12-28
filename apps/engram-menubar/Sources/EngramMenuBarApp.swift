@@ -2286,17 +2286,34 @@ final class DaemonController: ObservableObject {
             superAgentError = "That approval is no longer pending."
             return
         }
+        guard !superAgentBusy else { return }
         superAgentBusy = true
         superAgentError = nil
-        resolveApproval(
-            matching,
-            decision: approve ? "approve" : "deny",
-            openedAgent: false
-        )
-        superAgentBusy = false
-        superAgentRoute = nil
-        superAgentPrompt = ""
-        superAgentConfirmed = approve ? "Approved \(ticket.runtime)" : "Denied \(ticket.runtime)"
+        var payload: [String: Any] = [
+            "kind": matching.kind,
+            "id": matching.rawId,
+            "decision": approve ? "approve" : "deny",
+        ]
+        if let target = matching.targetSphere, !target.isEmpty {
+            payload["targetSphere"] = target
+        }
+        if let digest = matching.operationDigest, !digest.isEmpty {
+            payload["operationDigest"] = digest
+        }
+        sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: payload) { [weak self] status, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.superAgentBusy = false
+                if (200..<300).contains(status) {
+                    self.superAgentRoute = nil
+                    self.superAgentPrompt = ""
+                    self.superAgentConfirmed = approve ? "Approved \(ticket.runtime)" : "Denied \(ticket.runtime)"
+                    self.refreshOverview()
+                } else {
+                    self.superAgentError = "Couldn’t deliver decision to \(ticket.runtime)."
+                }
+            }
+        }
     }
 
     func cancelSuperAgentCommand() {

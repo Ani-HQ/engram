@@ -650,18 +650,18 @@ enum DesktopAccessibilityEngine {
         while let (element, depth, insideExcluded) = stack.popLast(), visited < maxVisitedNodes {
             visited += 1
             let role = stringAttribute(element, attribute: kAXRoleAttribute as String)
-            if role == "AXSecureTextField" {
+            let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as String) ?? ""
+            if role == "AXSecureTextField" || subrole == (kAXSecureTextFieldSubrole as String) {
                 continue
             }
             let roleDesc = stringAttribute(element, attribute: kAXRoleDescriptionAttribute as String)?.lowercased() ?? ""
-            let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as String) ?? ""
             let title = stringAttribute(element, attribute: kAXTitleAttribute as String)
             let descAttr = stringAttribute(element, attribute: kAXDescriptionAttribute as String)
             let lowerMeta = [title, descAttr, roleDesc]
                 .compactMap { $0?.lowercased() }
                 .joined(separator: " ")
 
-            // Skip password/editor/code panes when harvesting visible chat snippets.
+            // Skip password/editor/code/terminal panes when harvesting visible chat snippets.
             let isExcludedBranch = insideExcluded
                 || lowerMeta.contains("monaco")
                 || lowerMeta.contains("codemirror")
@@ -669,6 +669,9 @@ enum DesktopAccessibilityEngine {
                 || lowerMeta.contains("editor content")
                 || lowerMeta.contains("password")
                 || lowerMeta.contains("file explorer")
+                || lowerMeta.contains("terminal")
+                || lowerMeta.contains("xterm")
+                || lowerMeta.contains("console")
 
             if let role {
                 let isEditableRole = DesktopComposerCandidate.allowedRoles.contains(role)

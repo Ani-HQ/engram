@@ -3224,8 +3224,9 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
               onclick: async () => {
                 superAgentState = 'dispatching';
                 render();
-                const res = await client.decideGate(r.session.id, r.gate.gate_id, r.approve ? 'approve' : 'deny');
-                if (res?.ok !== false) {
+                if (typeof client.selectSession === 'function') client.selectSession(r.session.id);
+                const res = await client.decideGate(r.session.id, r.gate.gate_id, r.approve ? 'Approve' : 'Deny');
+                if (res?.ok === true) {
                   superAgentRoute = null;
                   superAgentPrompt = '';
                   draftValues.delete('super-agent-prompt');

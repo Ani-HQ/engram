@@ -3319,7 +3319,7 @@ export function createRemoteControlClient({
       });
       if (pushedEv) {
         commit(prev => {
-          if (prev.liveFeed[0] && prev.liveFeed[0].sessionId === pushedEv.sessionId && prev.liveFeed[0].text === pushedEv.text) {
+          if (prev.liveFeed.slice(0, 8).some(item => item.sessionId === pushedEv.sessionId && item.text === pushedEv.text)) {
             return prev;
           }
           return { ...prev, liveFeed: [pushedEv, ...prev.liveFeed].slice(0, MAX_LIVE_FEED_EVENTS) };
@@ -3394,8 +3394,7 @@ export function createRemoteControlClient({
             if (!target || !feedText || (act.phase === 'idle' && !act.latestFeed)) {
               return { ...prev, sessions };
             }
-            const dedupKey = `${sessionId}:${feedText}`;
-            if (prev.liveFeed[0] && `${prev.liveFeed[0].sessionId}:${prev.liveFeed[0].text}` === dedupKey) {
+            if (prev.liveFeed.slice(0, 8).some(item => item.sessionId === sessionId && item.text === feedText)) {
               return { ...prev, sessions };
             }
             const ev = {

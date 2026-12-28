@@ -1915,7 +1915,11 @@ fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoc
                     .map(|a| {
                         (
                             a.runtime.clone(),
-                            s.recent_feed(&a.runtime, crate::super_agent::MAX_ACTIVITY_FEED_LINES),
+                            s.recent_feed(
+                                &a.runtime,
+                                crate::super_agent::MAX_ACTIVITY_FEED_LINES,
+                                now_epoch_ms,
+                            ),
                         )
                     })
                     .collect()
@@ -1939,7 +1943,11 @@ fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoc
             .to_string();
         let sid = obj.get("sessionId").and_then(Value::as_str);
 
-        if let Some(app) = desk_apps.iter().find(|a| a.runtime == rt) {
+        let last_event = obj.get("lastEvent").and_then(Value::as_str).unwrap_or("");
+        let is_synthetic_desktop = rk.starts_with("desktop::")
+            || last_event == "DesktopBridge"
+            || sid.is_some_and(|s| s.starts_with("desktop-"));
+        if is_synthetic_desktop && let Some(app) = desk_apps.iter().find(|a| a.runtime == rt) {
             let phase = app
                 .activity_phase
                 .clone()
@@ -2140,7 +2148,10 @@ fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
                 .as_deref()
                 .map(|id| format!("{repo_key}:{rt}:{id}"))
                 .unwrap_or_else(|| format!("{repo_key}:{rt}"));
-            let is_desktop = crate::desktop_bridge::is_allowed_desktop_runtime(&rt);
+            let last_event = s.get("lastEvent").and_then(Value::as_str).unwrap_or("");
+            let is_desktop = repo_key.starts_with("desktop::")
+                || last_event == "DesktopBridge"
+                || sid.as_deref().is_some_and(|x| x.starts_with("desktop-"));
             let state_str = s
                 .get("sessionState")
                 .and_then(Value::as_str)
@@ -2187,14 +2198,25 @@ fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
 
     let route = if let Some(target_id) = target_override {
         if let Some(target) = candidates.iter().find(|c| c.id == target_id).cloned() {
+            let cleaned_prompt = crate::super_agent::extract_prompt(prompt);
             crate::super_agent::SuperAgentRouteResult::Steer {
                 target,
-                prompt: prompt.to_string(),
+                prompt: cleaned_prompt,
                 confidence: crate::super_agent::RouteConfidence::High,
             }
+        } else if confirm {
+            return (
+                409,
+                json!({ "ok": false, "dispatched": false, "error": "Target session is no longer running." }),
+            );
         } else {
             crate::super_agent::route_command(prompt, &candidates, &pending)
         }
+    } else if confirm {
+        return (
+            400,
+            json!({ "ok": false, "dispatched": false, "error": "Select a target session before sending." }),
+        );
     } else {
         crate::super_agent::route_command(prompt, &candidates, &pending)
     };

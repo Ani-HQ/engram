@@ -3901,15 +3901,17 @@ mod hub_mux {
                         }
                     }
                 }
-                if crate::desktop_bridge::is_allowed_desktop_runtime(runtime) {
+                let is_synthetic_desktop = repo.starts_with("desktop::") || sid.starts_with("desktop-");
+                if is_synthetic_desktop && crate::desktop_bridge::is_allowed_desktop_runtime(runtime) {
                     let prev_cursor = self
                         .desktop_transcript_cursors
                         .get(id)
                         .copied()
                         .unwrap_or(0);
+                    let now_ts = now_ms();
                     let (new_cursor, desk_entries) = crate::desktop_bridge::global_desktop_bridge()
                         .lock()
-                        .map(|s| s.transcripts_after(runtime, prev_cursor))
+                        .map(|s| s.transcripts_after(runtime, prev_cursor, now_ts))
                         .unwrap_or((prev_cursor, Vec::new()));
                     if !desk_entries.is_empty() {
                         self.desktop_transcript_cursors
@@ -3938,7 +3940,9 @@ mod hub_mux {
         /// live activity phase, detail, tool, or latest feed snippet changes.
         /// Also publishes into `super_agent::global_live_activity()` for `/admin/overview`.
         fn emit_live_activity(&mut self, output: &mut Output<'_>, fresh: bool) {
-            if !output.device.caps.contains(DeviceCaps::VIEW) {
+            if output.device.display_profile != DisplayProfile::RichMobile
+                || !output.device.caps.contains(DeviceCaps::VIEW)
+            {
                 return;
             }
             let now = now_ms();
@@ -3962,7 +3966,20 @@ mod hub_mux {
                         ..
                     } => (runtime.clone(), repo.clone(), sid.clone()),
                     Source::Pty { .. } => {
-                        ("pty".to_string(), session.view.descriptor.clone(), None)
+                        let clean_repo = session
+                            .view
+                            .descriptor
+                            .strip_prefix("\u{1e}edith-session:")
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .and_then(|v| {
+                                v.get("repo")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "terminal".to_string());
+                        ("pty".to_string(), clean_repo, None)
                     }
                 };
                 let recent_entries = self.transcript_watcher.recent_entries(id, 8);
@@ -3980,7 +3997,9 @@ mod hub_mux {
                 let mut tool: Option<String> = None;
                 let mut since_ms = now;
 
-                if let Some(app) = desk_apps.get(&runtime) {
+                let is_synthetic_desktop = repo.starts_with("desktop::")
+                    || sid_opt.as_deref().is_some_and(|s| s.starts_with("desktop-"));
+                if is_synthetic_desktop && let Some(app) = desk_apps.get(&runtime) {
                     if let Some(ref p) = app.activity_phase {
                         if app.is_generating || p == "waiting" {
                             phase = p.clone();
@@ -4096,7 +4115,16 @@ mod hub_mux {
                 }
 
                 let latest_feed = feed.last().map(|f| f.text.clone());
-                let snapshot = crate::super_agent::LiveActivitySnapshot {
+                let repo_key = if repo.starts_with('/') {
+                    crate::handoff::canonical_repo_key(Path::new(&repo))
+                } else {
+                    repo.clone()
+                };
+                let store_key = format!(
+                    "{runtime}::{repo_key}::{}",
+                    sid_opt.as_deref().unwrap_or(id.as_str())
+                );
+                let mut snapshot = crate::super_agent::LiveActivitySnapshot {
                     phase,
                     detail,
                     tool,
@@ -4105,17 +4133,14 @@ mod hub_mux {
                 };
 
                 if let Ok(mut store) = crate::super_agent::global_live_activity().lock() {
-                    let repo_key = if repo.starts_with('/') {
-                        crate::handoff::canonical_repo_key(Path::new(&repo))
-                    } else {
-                        repo.clone()
-                    };
-                    let key = format!(
-                        "{runtime}::{repo_key}::{}",
-                        sid_opt.as_deref().unwrap_or(id.as_str())
-                    );
+                    if let Some(prev) = store.lookup(&runtime, &repo_key, sid_opt.as_deref())
+                        && prev.snapshot.phase == snapshot.phase
+                        && prev.snapshot.since_ms > 0
+                    {
+                        snapshot.since_ms = prev.snapshot.since_ms;
+                    }
                     store.record(
-                        key,
+                        store_key,
                         runtime.clone(),
                         repo_key,
                         sid_opt.clone(),
@@ -4125,16 +4150,27 @@ mod hub_mux {
                     );
                 }
 
-                let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
-                let changed = fresh || self.sent_activity.get(id).map(String::as_str) != Some(&encoded);
-                if changed && !encoded.is_empty() {
-                    self.sent_activity.insert(id.clone(), encoded.clone());
-                    let _ = output.event(
-                        &session.engine,
-                        Event::Output(OutputPayload::Text(format!(
-                            "\u{1e}edith-activity:{encoded}"
-                        ))),
-                    );
+                // Change detection excludes `since_ms` so idle/desktop sessions never spam 2 frames/s.
+                let fingerprint = serde_json::to_string(&json!({
+                    "phase": snapshot.phase,
+                    "detail": snapshot.detail,
+                    "tool": snapshot.tool,
+                    "latestFeed": snapshot.latest_feed,
+                }))
+                .unwrap_or_default();
+                let changed =
+                    fresh || self.sent_activity.get(id).map(String::as_str) != Some(&fingerprint);
+                if changed && !fingerprint.is_empty() {
+                    self.sent_activity.insert(id.clone(), fingerprint);
+                    let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
+                    if !encoded.is_empty() {
+                        let _ = output.event(
+                            &session.engine,
+                            Event::Output(OutputPayload::Text(format!(
+                                "\u{1e}edith-activity:{encoded}"
+                            ))),
+                        );
+                    }
                 }
             }
             if let Ok(mut store) = crate::super_agent::global_live_activity().lock() {

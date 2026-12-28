@@ -518,27 +518,41 @@ impl DesktopBridgeStore {
             }
         }
 
+        let can_expose_feed = enabled && accessibility_trusted && !screen_locked;
+        if !can_expose_feed {
+            for app in &mut apps {
+                app.is_generating = false;
+                app.activity_phase = Some("idle".to_string());
+                app.activity_detail = None;
+                app.feed_lines.clear();
+            }
+            self.feed_rings.clear();
+            self.commands.clear();
+        }
         self.enabled = enabled;
         self.accessibility_trusted = accessibility_trusted;
         self.screen_locked = screen_locked;
         self.last_heartbeat_ms = now;
         self.apps = apps;
         let active_rts: HashSet<String> = self.apps.iter().map(|a| a.runtime.clone()).collect();
-        self.feed_rings.retain(|rt, _| active_rts.contains(rt));
-        self.prune_expired(now);
-        if !enabled || !accessibility_trusted || screen_locked {
-            self.commands.clear();
+        if can_expose_feed {
+            self.feed_rings.retain(|rt, _| active_rts.contains(rt));
         }
+        self.prune_expired(now);
         Ok(())
     }
 
     /// Returns new `TranscriptEntry` items observed for `runtime` after `cursor`,
-    /// along with the updated monotonic cursor.
+    /// along with the updated monotonic cursor. Returns empty unless fresh, enabled & unlocked.
     pub fn transcripts_after(
         &self,
         runtime: &str,
         cursor: u64,
+        now: i64,
     ) -> (u64, Vec<edith_proto::TranscriptEntry>) {
+        if !self.is_fresh(now) || !self.enabled || !self.accessibility_trusted || self.screen_locked {
+            return (cursor, Vec::new());
+        }
         let Some(ring) = self.feed_rings.get(runtime) else {
             return (cursor, Vec::new());
         };
@@ -562,7 +576,11 @@ impl DesktopBridgeStore {
     }
 
     /// Returns the most recent sanitized feed items (newest last) for `runtime`.
-    pub fn recent_feed(&self, runtime: &str, limit: usize) -> Vec<DesktopFeedItem> {
+    /// Returns empty unless fresh, enabled & unlocked.
+    pub fn recent_feed(&self, runtime: &str, limit: usize, now: i64) -> Vec<DesktopFeedItem> {
+        if !self.is_fresh(now) || !self.enabled || !self.accessibility_trusted || self.screen_locked {
+            return Vec::new();
+        }
         let Some(ring) = self.feed_rings.get(runtime) else {
             return Vec::new();
         };
@@ -984,13 +1002,13 @@ mod tests {
         assert_eq!(app.feed_lines.len(), MAX_FEED_LINES);
         assert!(!app.feed_lines.iter().any(|l| l.contains("sk-1234567890abcdefghijklmnop")));
 
-        let (c1, entries1) = store.transcripts_after("antigravity", 0);
+        let (c1, entries1) = store.transcripts_after("antigravity", 0, t0);
         assert_eq!(entries1.len(), MAX_FEED_LINES);
         assert!(c1 >= MAX_FEED_LINES as u64);
 
         // Same heartbeat again does NOT emit duplicate transcript entries.
         store.record_heartbeat(&hb, t0 + 5_000).unwrap();
-        let (c2, entries2) = store.transcripts_after("antigravity", c1);
+        let (c2, entries2) = store.transcripts_after("antigravity", c1, t0 + 5_000);
         assert_eq!(c2, c1);
         assert!(entries2.is_empty());
 
@@ -1012,9 +1030,36 @@ mod tests {
         });
         store.record_heartbeat(&hb2, t0 + 10_000).unwrap();
         assert_eq!(store.apps[0].activity_phase.as_deref(), Some("idle"));
-        let (c3, entries3) = store.transcripts_after("antigravity", c2);
+        let (c3, entries3) = store.transcripts_after("antigravity", c2, t0 + 10_000);
         assert_eq!(entries3.len(), 1);
         assert_eq!(entries3[0].body, "Finished compiling shaders");
         assert!(c3 > c2);
+
+        // Stale heartbeat returns empty feed.
+        assert!(store.recent_feed("antigravity", 5, t0 + 10_000 + HEARTBEAT_TTL_MS + 1).is_empty());
+        assert!(store.transcripts_after("antigravity", 0, t0 + 10_000 + HEARTBEAT_TTL_MS + 1).1.is_empty());
+
+        // Lock clears feed rings & activity fields immediately.
+        let hb_locked = json!({
+            "enabled": true,
+            "accessibilityTrusted": true,
+            "screenLocked": true,
+            "apps": [{
+                "runtime": "antigravity",
+                "bundleId": "com.google.antigravity",
+                "pid": 1234,
+                "hasComposer": true,
+                "isGenerating": true,
+                "activityDetail": "Should be wiped",
+                "feedLines": ["Secret screen text"]
+            }]
+        });
+        store.record_heartbeat(&hb_locked, t0 + 11_000).unwrap();
+        assert!(!store.apps[0].is_generating);
+        assert!(store.apps[0].activity_detail.is_none());
+        assert!(store.apps[0].feed_lines.is_empty());
+        assert!(!store.can_control_runtime("antigravity", t0 + 11_000));
+        assert!(store.recent_feed("antigravity", 5, t0 + 11_000).is_empty());
+        assert!(store.transcripts_after("antigravity", 0, t0 + 11_000).1.is_empty());
     }
 }

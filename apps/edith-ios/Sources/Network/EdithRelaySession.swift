@@ -429,7 +429,7 @@ final class EdithRelaySession: ObservableObject {
             }
         }
         guard let ev = candidate else { return }
-        if let first = liveFeed.first, first.sessionID == ev.sessionID && first.text == ev.text {
+        if liveFeed.prefix(8).contains(where: { $0.sessionID == ev.sessionID && $0.text == ev.text }) {
             return
         }
         liveFeed.insert(ev, at: 0)
