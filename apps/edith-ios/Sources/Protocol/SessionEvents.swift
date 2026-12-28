@@ -254,6 +254,7 @@ struct LiveSession: Identifiable {
     var label: String?
     var repo: String?
     var readOnly = false
+    var readOnlyReason: String?
     var lastSequence: UInt64?
     var output: [Entry] = []
     var transcript: [TranscriptItem] = []
@@ -394,6 +395,12 @@ struct LiveSession: Identifiable {
                     }
                     if let ro = meta["readOnly"] as? Bool {
                         readOnly = ro
+                    }
+                    if let reason = meta["readOnlyReason"] as? String {
+                        let cleaned = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                        readOnlyReason = cleaned.isEmpty ? nil : String(cleaned.prefix(160))
+                    } else if !readOnly {
+                        readOnlyReason = nil
                     }
                     if let caps = meta["caps"] as? NSNumber, CFGetTypeID(caps) != CFBooleanGetTypeID(),
                        let mask = Int(exactly: caps), DeviceCapabilities.isValidReported(mask) {

@@ -1218,6 +1218,7 @@ final class DaemonController: ObservableObject {
 
     private let defaults: UserDefaults
     let powerKeepAwake: PowerKeepAwakeManager
+    let desktopBridge: DesktopBridgeController
     let updateChecker = AppUpdateChecker()
 
     private var actionFeedbackClearTask: Task<Void, Never>?
@@ -1267,6 +1268,7 @@ final class DaemonController: ObservableObject {
     init(remoteAdmin: @escaping RemoteRequest, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.powerKeepAwake = PowerKeepAwakeManager(defaults: defaults)
+        self.desktopBridge = DesktopBridgeController(defaults: defaults)
         self.autoHandoffOnSleep = defaults.bool(forKey: Self.autoHandoffKey)
         self.selectedHandoffTargetId = defaults.string(forKey: Self.handoffTargetKey)
         self.injectedRemoteAdmin = remoteAdmin
@@ -1276,6 +1278,11 @@ final class DaemonController: ObservableObject {
 
     private func bindChildPublishers() {
         powerKeepAwake.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &childCancellables)
+        desktopBridge.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in self?.objectWillChange.send() }
             }
@@ -1317,6 +1324,7 @@ final class DaemonController: ObservableObject {
     init() {
         self.defaults = .standard
         self.powerKeepAwake = PowerKeepAwakeManager(defaults: .standard)
+        self.desktopBridge = DesktopBridgeController(defaults: .standard)
         self.autoHandoffOnSleep = UserDefaults.standard.bool(forKey: Self.autoHandoffKey)
         self.selectedHandoffTargetId = UserDefaults.standard.string(forKey: Self.handoffTargetKey)
         if Self.isRunningInsideAppBundle {
@@ -1446,8 +1454,12 @@ final class DaemonController: ObservableObject {
         probeAndStartIfNeeded(userInitiated: false)
         if NSClassFromString("XCTestCase") == nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.refreshHandoffTargets()
-                self?.refreshHandoffSettings()
+                guard let self else { return }
+                self.refreshHandoffTargets()
+                self.refreshHandoffSettings()
+                self.desktopBridge.start { [weak self] method, path, body, reply in
+                    self?.sendAdmin(method: method, path: path, body: body, completion: reply)
+                }
             }
         }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -3599,6 +3611,7 @@ final class DaemonController: ObservableObject {
 
     func shutdownForQuit() {
         powerKeepAwake.releaseForShutdown()
+        desktopBridge.stop()
         pollTimer?.invalidate()
         remotePollTimer?.invalidate()
         if spawnedDaemon, let proc = daemonProcess, proc.isRunning {
@@ -4134,6 +4147,17 @@ struct MenuBarPopoverView: View {
                 error: controller.ideBridgeError,
                 onInstall: controller.installIdeBridge,
                 onRetry: controller.refreshIdeBridgeStatus
+            )
+
+            RemoteDesktopBridgeCard(
+                enabled: controller.desktopBridge.enabled,
+                accessibilityTrusted: controller.desktopBridge.accessibilityTrusted,
+                screenLocked: controller.desktopBridge.screenLocked,
+                detectedAppLabels: controller.desktopBridge.detectedApps.map(\.label),
+                error: controller.desktopBridge.lastError,
+                onToggle: { controller.desktopBridge.setEnabled($0) },
+                onGrantAccess: { controller.desktopBridge.requestAccessibilityAccess() },
+                onCheckAgain: { controller.desktopBridge.checkPermissionsAgain() }
             )
 
             RemotePowerAndHandoffCard(

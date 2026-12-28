@@ -343,6 +343,14 @@ pub fn handle_admin_request(
             Some(home) => crate::ide_bridge_install::handle_admin_install(&home, &parsed_body),
             None => (500, json!({ "error": "home_unavailable" })),
         },
+        ("GET", "/admin/desktop-bridge/status") => crate::desktop_bridge::handle_admin_status(),
+        ("POST", "/admin/desktop-bridge/heartbeat") => {
+            crate::desktop_bridge::handle_admin_heartbeat(&parsed_body)
+        }
+        ("GET", "/admin/desktop-bridge/commands") => crate::desktop_bridge::handle_admin_commands(),
+        ("POST", "/admin/desktop-bridge/ack") => {
+            crate::desktop_bridge::handle_admin_ack(&state.data_dir, &parsed_body)
+        }
         ("GET", "/admin/handoff/status") => crate::session_handoff::handle_admin_status(state),
         ("GET", "/admin/handoff/settings") => crate::session_handoff::handle_admin_get_settings(state),
         ("POST", "/admin/handoff/settings") => crate::session_handoff::handle_admin_set_settings(state, &parsed_body),
@@ -357,6 +365,7 @@ pub fn handle_admin_request(
         && path != "/admin/sessions/dismiss"
         && !path.starts_with("/admin/remote/")
         && !path.starts_with("/admin/ide-bridge/")
+        && !path.starts_with("/admin/desktop-bridge/")
         && !path.starts_with("/admin/handoff/")
     {
         if path == "/admin/auth/unlink" {

@@ -54,6 +54,15 @@ static STEER_FAILURES: LazyLock<Mutex<VecDeque<PendingSteerFailure>>> =
 pub(crate) static TEST_STEER_FAILURE_LOCK: LazyLock<Mutex<()>> =
     LazyLock::new(|| Mutex::new(()));
 
+pub(crate) fn push_desktop_steer_failure(
+    session_id: String,
+    repo_key: Option<String>,
+    command_id_hex: String,
+    message: &'static str,
+) {
+    push_steer_failure(session_id, repo_key, command_id_hex, message);
+}
+
 fn push_steer_failure(
     session_id: String,
     repo_key: Option<String>,

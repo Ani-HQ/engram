@@ -2,6 +2,7 @@ mod admin;
 mod catalog;
 mod cloud;
 mod config_patch;
+pub mod desktop_bridge;
 mod handoff;
 mod host_catalog;
 mod hub;

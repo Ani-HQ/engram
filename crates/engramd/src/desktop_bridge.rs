@@ -1,0 +1,811 @@
+//! Opt-in macOS Accessibility Desktop Bridge: lets `/Applications/Edith.app`
+//! register running desktop agent apps (`Antigravity`, `Cursor`, `Claude Desktop`,
+//! `ChatGPT`/`Codex`), report real-time Accessibility permission and lock-screen
+//! status over the local-auth admin socket, drain authorized `Steer` commands,
+//! and acknowledge delivery results.
+//!
+//! Security & truthfulness invariants:
+//! - Only allowlisted desktop runtimes and exact bundle IDs are accepted.
+//! - Steering is refused whenever the heartbeat is stale, the user toggle is
+//!   disabled, Accessibility permission is missing, or the Mac screen is locked.
+//! - Audit entries (`remote-audit.jsonl`) are metadata-only (`O_NOFOLLOW`, `0600`)
+//!   and never contain prompt text or secrets.
+
+use crate::remote_control::{self, redact_secrets};
+use crate::store::now_ms;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+
+pub const HEARTBEAT_TTL_MS: i64 = 15_000;
+pub const COMMAND_TTL_MS: i64 = 30_000;
+pub const MAX_COMMANDS: usize = 32;
+pub const MAX_SEEN_IDS: usize = 256;
+pub const MAX_TEXT_BYTES: usize = 2_000;
+pub const MAX_WINDOW_TITLE_BYTES: usize = 160;
+pub const MAX_REPO_HINT_BYTES: usize = 256;
+pub const MAX_SESSION_ID_BYTES: usize = 160;
+pub const MAX_APPS: usize = 16;
+const AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
+
+pub const SCREEN_LOCKED_REASON: &str = "Mac is locked — unlock to control desktop apps.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopRuntimeSpec {
+    pub runtime: &'static str,
+    pub label: &'static str,
+    pub bundle_ids: &'static [&'static str],
+}
+
+pub const ALLOWED_DESKTOP_APPS: &[DesktopRuntimeSpec] = &[
+    DesktopRuntimeSpec {
+        runtime: "antigravity",
+        label: "Antigravity",
+        bundle_ids: &["com.google.antigravity"],
+    },
+    DesktopRuntimeSpec {
+        runtime: "cursor",
+        label: "Cursor",
+        bundle_ids: &["com.todesktop.230313mzl4w4u92"],
+    },
+    DesktopRuntimeSpec {
+        runtime: "claude-desktop",
+        label: "Claude Desktop",
+        bundle_ids: &["com.anthropic.claudefordesktop"],
+    },
+    DesktopRuntimeSpec {
+        runtime: "chatgpt",
+        label: "ChatGPT",
+        bundle_ids: &["com.openai.codex", "com.openai.chat"],
+    },
+];
+
+pub fn desktop_runtime_spec(runtime: &str) -> Option<&'static DesktopRuntimeSpec> {
+    ALLOWED_DESKTOP_APPS.iter().find(|spec| spec.runtime == runtime)
+}
+
+pub fn is_allowed_desktop_runtime(runtime: &str) -> bool {
+    desktop_runtime_spec(runtime).is_some()
+}
+
+pub fn desktop_runtime_label(runtime: &str) -> &'static str {
+    desktop_runtime_spec(runtime).map_or("Desktop App", |s| s.label)
+}
+
+pub fn is_allowed_bundle_for_runtime(runtime: &str, bundle_id: &str) -> bool {
+    desktop_runtime_spec(runtime).is_some_and(|spec| spec.bundle_ids.contains(&bundle_id))
+}
+
+static DESKTOP_BRIDGE_STORE: LazyLock<Mutex<DesktopBridgeStore>> =
+    LazyLock::new(|| Mutex::new(DesktopBridgeStore::new()));
+
+pub fn global_desktop_bridge() -> &'static Mutex<DesktopBridgeStore> {
+    &DESKTOP_BRIDGE_STORE
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DESKTOP_BRIDGE_OVERRIDE: std::cell::RefCell<Option<DesktopBridgeStore>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn with_desktop_bridge<R>(f: impl FnOnce(&DesktopBridgeStore) -> R) -> R {
+    #[cfg(test)]
+    {
+        let mut opt_f = Some(f);
+        let result = TEST_DESKTOP_BRIDGE_OVERRIDE.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some(store) = borrow.as_ref() {
+                let func = opt_f.take().unwrap();
+                Some(func(store))
+            } else {
+                None
+            }
+        });
+        if let Some(res) = result {
+            return res;
+        }
+        let func = opt_f.unwrap();
+        return match global_desktop_bridge().lock() {
+            Ok(guard) => func(&guard),
+            Err(poison) => func(&poison.into_inner()),
+        };
+    }
+    #[cfg(not(test))]
+    match global_desktop_bridge().lock() {
+        Ok(guard) => f(&guard),
+        Err(poison) => f(&poison.into_inner()),
+    }
+}
+
+pub fn with_desktop_bridge_mut<R>(f: impl FnOnce(&mut DesktopBridgeStore) -> R) -> R {
+    #[cfg(test)]
+    {
+        let mut opt_f = Some(f);
+        let result = TEST_DESKTOP_BRIDGE_OVERRIDE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(store) = borrow.as_mut() {
+                let func = opt_f.take().unwrap();
+                Some(func(store))
+            } else {
+                None
+            }
+        });
+        if let Some(res) = result {
+            return res;
+        }
+        let func = opt_f.unwrap();
+        return match global_desktop_bridge().lock() {
+            Ok(mut guard) => func(&mut guard),
+            Err(poison) => func(&mut poison.into_inner()),
+        };
+    }
+    #[cfg(not(test))]
+    match global_desktop_bridge().lock() {
+        Ok(mut guard) => f(&mut guard),
+        Err(poison) => f(&mut poison.into_inner()),
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_override(store: Option<DesktopBridgeStore>) {
+    TEST_DESKTOP_BRIDGE_OVERRIDE.with(|cell| {
+        *cell.borrow_mut() = store;
+    });
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    s[..s.floor_char_boundary(max_bytes)].to_string()
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let redacted = redact_secrets(raw);
+    let mut out = String::with_capacity(redacted.len().min(max_bytes));
+    let mut last_space = false;
+    for ch in redacted.chars() {
+        let cp = ch as u32;
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+            continue;
+        }
+        out.push(ch);
+        last_space = ch == ' ';
+    }
+    let second = redact_secrets(&out);
+    truncate_utf8(second.trim(), max_bytes).trim().to_string()
+}
+
+fn sanitize_steer_text(raw: &str) -> Result<String, &'static str> {
+    if raw.contains('\0') || raw.contains('\x1b') {
+        return Err("invalid_steer_text");
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_TEXT_BYTES));
+    for ch in raw.chars() {
+        let cp = ch as u32;
+        if (cp < 0x20 && !matches!(ch, '\n' | '\r' | '\t')) || (0x7f..=0x9f).contains(&cp) {
+            return Err("invalid_steer_text");
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("empty_steer_text");
+    }
+    if trimmed.len() > MAX_TEXT_BYTES {
+        return Err("steer_text_too_large");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_command_id(raw: &str) -> bool {
+    (1..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAppInfo {
+    pub runtime: String,
+    pub bundle_id: String,
+    pub pid: u32,
+    pub window_title: Option<String>,
+    pub has_composer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCommand {
+    pub command_id: String,
+    pub runtime: String,
+    pub session_id: String,
+    pub repo_hint: Option<String>,
+    pub window_hint: Option<String>,
+    pub text: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct InflightCommandMeta {
+    runtime: String,
+    session_id: String,
+    repo_key: Option<String>,
+    timestamp_ms: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct DesktopBridgeStore {
+    pub enabled: bool,
+    pub accessibility_trusted: bool,
+    pub screen_locked: bool,
+    pub last_heartbeat_ms: i64,
+    pub apps: Vec<DesktopAppInfo>,
+    commands: VecDeque<DesktopCommand>,
+    seen_order: VecDeque<(String, String)>,
+    seen_set: HashSet<(String, String)>,
+    inflight: HashMap<String, InflightCommandMeta>,
+}
+
+/// Map a fixed desktop error code to a safe user-facing notice string.
+/// Untrusted strings from IPC never pass through to mobile/web clients.
+pub fn desktop_error_message(code: Option<&str>) -> &'static str {
+    match code.map(str::trim) {
+        Some("screen_locked") => "Mac is locked — unlock to control desktop apps.",
+        Some("accessibility_denied") => {
+            "Accessibility permission is required in Edith on your Mac."
+        }
+        Some("user_typing") => "Paused while you’re typing on your Mac — try again.",
+        Some("app_not_running") => "The desktop app is no longer open on your Mac.",
+        Some("window_not_focused") => {
+            "Couldn’t focus the desktop app window safely — message was not sent."
+        }
+        Some("composer_not_found") => "Couldn’t locate the chat input in the desktop app window.",
+        _ => "Couldn’t deliver message to the desktop app on your Mac.",
+    }
+}
+
+fn audit_desktop_steer(data_dir: &Path, runtime: &str, result: &str) {
+    let path = data_dir.join(crate::host_catalog::AUDIT_FILE);
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.is_file()
+        && meta.len() > AUDIT_ROTATE_BYTES
+    {
+        let _ = fs::rename(
+            &path,
+            data_dir.join(format!("{}.1", crate::host_catalog::AUDIT_FILE)),
+        );
+    }
+    let line = json!({
+        "ts": now_ms(),
+        "action": "desktop_steer",
+        "runtime": runtime,
+        "result": result,
+    });
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path);
+    if let Ok(mut file) = file
+        && file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.uid() == edith_pty::current_euid())
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+impl DesktopBridgeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_fresh(&self, now: i64) -> bool {
+        self.last_heartbeat_ms > 0 && now.saturating_sub(self.last_heartbeat_ms) <= HEARTBEAT_TTL_MS
+    }
+
+    pub fn can_control_runtime(&self, runtime: &str, now: i64) -> bool {
+        self.is_fresh(now)
+            && self.enabled
+            && self.accessibility_trusted
+            && !self.screen_locked
+            && self
+                .apps
+                .iter()
+                .any(|app| app.runtime == runtime && app.has_composer)
+    }
+
+    pub fn is_screen_locked_fresh(&self, now: i64) -> bool {
+        self.is_fresh(now) && self.enabled && self.accessibility_trusted && self.screen_locked
+    }
+
+    pub fn running_apps(&self, now: i64) -> Vec<DesktopAppInfo> {
+        if !self.is_fresh(now) || !self.enabled {
+            return Vec::new();
+        }
+        self.apps.clone()
+    }
+
+    fn prune_expired(&mut self, now: i64) {
+        self.commands
+            .retain(|cmd| now.saturating_sub(cmd.timestamp_ms) <= COMMAND_TTL_MS);
+        let expired_inflight: Vec<(String, InflightCommandMeta)> = self
+            .inflight
+            .iter()
+            .filter(|(_, meta)| now.saturating_sub(meta.timestamp_ms) > COMMAND_TTL_MS * 4)
+            .map(|(id, meta)| (id.clone(), meta.clone()))
+            .collect();
+        for (cmd_id, meta) in expired_inflight {
+            self.inflight.remove(&cmd_id);
+            remote_control::push_desktop_steer_failure(
+                meta.session_id,
+                meta.repo_key,
+                cmd_id,
+                desktop_error_message(Some("delivery_failed")),
+            );
+        }
+    }
+
+    pub fn record_heartbeat(&mut self, body: &Value, now: i64) -> Result<(), &'static str> {
+        let enabled = body
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or("missing_enabled")?;
+        let accessibility_trusted = body
+            .get("accessibilityTrusted")
+            .and_then(Value::as_bool)
+            .ok_or("missing_accessibility_trusted")?;
+        // Fail closed when `screenLocked` is omitted.
+        let screen_locked = body
+            .get("screenLocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let mut apps: Vec<DesktopAppInfo> = Vec::new();
+        let mut seen_runtimes: HashSet<String> = HashSet::new();
+        if let Some(raw_apps) = body.get("apps").and_then(Value::as_array) {
+            for item in raw_apps.iter().take(MAX_APPS) {
+                let Some(rt) = item.get("runtime").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(bundle_id) = item.get("bundleId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !is_allowed_bundle_for_runtime(rt, bundle_id) {
+                    continue;
+                }
+                if !seen_runtimes.insert(rt.to_string()) {
+                    continue;
+                }
+                let pid = item
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let window_title = item
+                    .get("windowTitle")
+                    .and_then(Value::as_str)
+                    .map(|t| sanitize_single_line(t, MAX_WINDOW_TITLE_BYTES))
+                    .filter(|t| !t.is_empty());
+                // Fail closed when `hasComposer` is omitted.
+                let has_composer = item
+                    .get("hasComposer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                apps.push(DesktopAppInfo {
+                    runtime: rt.to_string(),
+                    bundle_id: bundle_id.to_string(),
+                    pid,
+                    window_title,
+                    has_composer,
+                });
+            }
+        }
+
+        self.enabled = enabled;
+        self.accessibility_trusted = accessibility_trusted;
+        self.screen_locked = screen_locked;
+        self.last_heartbeat_ms = now;
+        self.apps = apps;
+        self.prune_expired(now);
+        if !enabled || !accessibility_trusted || screen_locked {
+            self.commands.clear();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_steer(
+        &mut self,
+        device_id_hex: &str,
+        command_id_hex: &str,
+        runtime: &str,
+        session_id: &str,
+        repo_hint: Option<&str>,
+        window_hint: Option<&str>,
+        text: &str,
+        now: i64,
+    ) -> Result<(), &'static str> {
+        if !is_allowed_desktop_runtime(runtime) {
+            return Err("unsupported_desktop_runtime");
+        }
+        if !validate_command_id(command_id_hex) {
+            return Err("invalid_command_id");
+        }
+        self.prune_expired(now);
+        if !self.is_fresh(now) || !self.enabled || !self.accessibility_trusted {
+            return Err("accessibility_denied");
+        }
+        if self.screen_locked {
+            return Err("screen_locked");
+        }
+        if !self.apps.iter().any(|a| a.runtime == runtime && a.has_composer) {
+            return Err("composer_not_found");
+        }
+
+        let clean_text = sanitize_steer_text(text)?;
+        let dedup_key = (device_id_hex.to_string(), command_id_hex.to_string());
+        if self.seen_set.contains(&dedup_key) {
+            return Ok(());
+        }
+        if self.commands.len() >= MAX_COMMANDS {
+            return Err("queue_full");
+        }
+
+        let clean_sid = truncate_utf8(session_id.trim(), MAX_SESSION_ID_BYTES);
+        let clean_repo = repo_hint
+            .map(|r| sanitize_single_line(r, MAX_REPO_HINT_BYTES))
+            .filter(|r| !r.is_empty());
+        let clean_win = window_hint
+            .map(|w| sanitize_single_line(w, MAX_WINDOW_TITLE_BYTES))
+            .filter(|w| !w.is_empty());
+
+        while self.seen_order.len() >= MAX_SEEN_IDS {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen_set.remove(&oldest);
+            }
+        }
+        self.seen_set.insert(dedup_key.clone());
+        self.seen_order.push_back(dedup_key);
+
+        self.inflight.insert(
+            command_id_hex.to_string(),
+            InflightCommandMeta {
+                runtime: runtime.to_string(),
+                session_id: clean_sid.clone(),
+                repo_key: clean_repo.clone(),
+                timestamp_ms: now,
+            },
+        );
+        self.commands.push_back(DesktopCommand {
+            command_id: command_id_hex.to_string(),
+            runtime: runtime.to_string(),
+            session_id: clean_sid,
+            repo_hint: clean_repo,
+            window_hint: clean_win,
+            text: clean_text,
+            timestamp_ms: now,
+        });
+        Ok(())
+    }
+
+    pub fn drain_commands(&mut self, now: i64) -> Vec<DesktopCommand> {
+        self.prune_expired(now);
+        if !self.enabled || !self.accessibility_trusted || self.screen_locked {
+            self.commands.clear();
+            return Vec::new();
+        }
+        self.commands.drain(..).collect()
+    }
+
+    pub fn record_ack(
+        &mut self,
+        data_dir: &Path,
+        command_id: &str,
+        ok: bool,
+        error_code: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if !validate_command_id(command_id) {
+            return Err("invalid_command_id");
+        }
+        let Some(meta) = self.inflight.remove(command_id) else {
+            return Err("unknown_command_id");
+        };
+        let result_tag = if ok {
+            "ok"
+        } else {
+            match error_code.map(str::trim) {
+                Some("screen_locked") => "screen_locked",
+                Some("accessibility_denied") => "accessibility_denied",
+                Some("user_typing") => "user_typing",
+                Some("app_not_running") => "app_not_running",
+                Some("window_not_focused") => "window_not_focused",
+                Some("composer_not_found") => "composer_not_found",
+                _ => "delivery_failed",
+            }
+        };
+        audit_desktop_steer(data_dir, &meta.runtime, result_tag);
+        if !ok {
+            remote_control::push_desktop_steer_failure(
+                meta.session_id,
+                meta.repo_key,
+                command_id.to_string(),
+                desktop_error_message(error_code),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn status_json(&self, now: i64) -> Value {
+        json!({
+            "ok": true,
+            "fresh": self.is_fresh(now),
+            "enabled": self.enabled,
+            "accessibilityTrusted": self.accessibility_trusted,
+            "screenLocked": self.screen_locked,
+            "lastHeartbeatMs": self.last_heartbeat_ms,
+            "heartbeatTtlMs": HEARTBEAT_TTL_MS,
+            "apps": self.apps,
+            "pendingCommands": self.commands.len(),
+        })
+    }
+}
+
+pub fn handle_admin_status() -> (u16, Value) {
+    let now = now_ms();
+    match global_desktop_bridge().lock() {
+        Ok(store) => (200, store.status_json(now)),
+        Err(_) => (500, json!({ "error": "desktop_bridge_unavailable" })),
+    }
+}
+
+pub fn handle_admin_heartbeat(body: &Value) -> (u16, Value) {
+    let now = now_ms();
+    match global_desktop_bridge().lock() {
+        Ok(mut store) => match store.record_heartbeat(body, now) {
+            Ok(()) => (200, store.status_json(now)),
+            Err(code) => (400, json!({ "error": code })),
+        },
+        Err(_) => (500, json!({ "error": "desktop_bridge_unavailable" })),
+    }
+}
+
+pub fn handle_admin_commands() -> (u16, Value) {
+    let now = now_ms();
+    match global_desktop_bridge().lock() {
+        Ok(mut store) => {
+            let cmds = store.drain_commands(now);
+            (200, json!({ "ok": true, "commands": cmds }))
+        }
+        Err(_) => (500, json!({ "error": "desktop_bridge_unavailable" })),
+    }
+}
+
+pub fn handle_admin_ack(data_dir: &Path, body: &Value) -> (u16, Value) {
+    let Some(cmd_id) = body.get("commandId").and_then(Value::as_str) else {
+        return (400, json!({ "error": "missing_command_id" }));
+    };
+    let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let error_code = body.get("error").and_then(Value::as_str);
+    match global_desktop_bridge().lock() {
+        Ok(mut store) => match store.record_ack(data_dir, cmd_id, ok, error_code) {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(code) if code == "unknown_command_id" => (404, json!({ "error": code })),
+            Err(code) => (400, json!({ "error": code })),
+        },
+        Err(_) => (500, json!({ "error": "desktop_bridge_unavailable" })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hb(enabled: bool, trusted: bool, locked: bool) -> Value {
+        json!({
+            "enabled": enabled,
+            "accessibilityTrusted": trusted,
+            "screenLocked": locked,
+            "apps": [
+                {
+                    "runtime": "antigravity",
+                    "bundleId": "com.google.antigravity",
+                    "pid": 1234,
+                    "windowTitle": "engram — Antigravity",
+                    "hasComposer": true
+                },
+                {
+                    "runtime": "claude-desktop",
+                    "bundleId": "com.anthropic.claudefordesktop",
+                    "pid": 2345,
+                    "windowTitle": "Claude",
+                    "hasComposer": true
+                },
+                {
+                    "runtime": "evil",
+                    "bundleId": "com.apple.Terminal",
+                    "pid": 9999,
+                    "windowTitle": "Terminal"
+                },
+                {
+                    "runtime": "cursor",
+                    "bundleId": "com.spoofed.bundle",
+                    "pid": 8888,
+                    "windowTitle": "Spoofed"
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn heartbeat_enforces_allowlist_bundle_ids_and_freshness() {
+        let mut store = DesktopBridgeStore::new();
+        let t0 = 1_700_000_000_000;
+        store.record_heartbeat(&sample_hb(true, true, false), t0).unwrap();
+
+        assert_eq!(store.apps.len(), 2);
+        assert!(store.can_control_runtime("antigravity", t0));
+        assert!(store.can_control_runtime("claude-desktop", t0));
+        assert!(!store.can_control_runtime("cursor", t0));
+        assert!(!store.can_control_runtime("evil", t0));
+        assert!(!store.is_screen_locked_fresh(t0));
+
+        // Heartbeat expiry degrades immediately.
+        assert!(!store.can_control_runtime("antigravity", t0 + HEARTBEAT_TTL_MS + 1));
+
+        // Fail closed when screenLocked or hasComposer are omitted.
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": true,
+                    "accessibilityTrusted": true,
+                    "apps": [{
+                        "runtime": "antigravity",
+                        "bundleId": "com.google.antigravity",
+                        "pid": 1234
+                    }]
+                }),
+                t0 + 500,
+            )
+            .unwrap();
+        assert!(store.is_screen_locked_fresh(t0 + 500));
+        assert!(!store.can_control_runtime("antigravity", t0 + 500));
+
+        // Even unlocked, missing hasComposer blocks control.
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": true,
+                    "accessibilityTrusted": true,
+                    "screenLocked": false,
+                    "apps": [{
+                        "runtime": "antigravity",
+                        "bundleId": "com.google.antigravity",
+                        "pid": 1234
+                    }]
+                }),
+                t0 + 600,
+            )
+            .unwrap();
+        assert!(!store.can_control_runtime("antigravity", t0 + 600));
+    }
+
+    #[test]
+    fn lock_screen_blocks_control_and_clears_pending_commands() {
+        let mut store = DesktopBridgeStore::new();
+        let t0 = 1_700_000_000_000;
+        store.record_heartbeat(&sample_hb(true, true, false), t0).unwrap();
+        store
+            .enqueue_steer(
+                "dev1",
+                "cmd_001",
+                "antigravity",
+                "conv-1",
+                Some("engram"),
+                None,
+                "Ship it",
+                t0,
+            )
+            .unwrap();
+        assert_eq!(store.commands.len(), 1);
+
+        store.record_heartbeat(&sample_hb(true, true, true), t0 + 1000).unwrap();
+        assert!(store.is_screen_locked_fresh(t0 + 1000));
+        assert!(!store.can_control_runtime("antigravity", t0 + 1000));
+        assert!(store.commands.is_empty());
+        assert_eq!(
+            store.enqueue_steer(
+                "dev1",
+                "cmd_002",
+                "antigravity",
+                "conv-1",
+                Some("engram"),
+                None,
+                "Blocked while locked",
+                t0 + 1000,
+            ),
+            Err("screen_locked")
+        );
+    }
+
+    #[test]
+    fn enqueue_dedups_sanitizes_caps_and_ack_emits_metadata_audit() {
+        let _lock = remote_control::TEST_STEER_FAILURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("engram-desktop-bridge-{}", now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut store = DesktopBridgeStore::new();
+        let t0 = now_ms();
+        store.record_heartbeat(&sample_hb(true, true, false), t0).unwrap();
+
+        // Reject NUL/ESC control chars and empty text.
+        assert_eq!(
+            store.enqueue_steer("d1", "c_bad1", "antigravity", "s1", None, None, "hi\x1b[31m", t0),
+            Err("invalid_steer_text")
+        );
+        assert_eq!(
+            store.enqueue_steer("d1", "c_bad2", "antigravity", "s1", None, None, "   ", t0),
+            Err("empty_steer_text")
+        );
+
+        // Deduplicates by (device_id, command_id).
+        store
+            .enqueue_steer("d1", "c_dup", "antigravity", "s_desk_1", Some("engram"), None, "SECRET_PROMPT_MARKER", t0)
+            .unwrap();
+        store
+            .enqueue_steer("d1", "c_dup", "antigravity", "s_desk_1", Some("engram"), None, "SECRET_PROMPT_MARKER", t0)
+            .unwrap();
+        assert_eq!(store.commands.len(), 1);
+
+        let drained = store.drain_commands(t0);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].text, "SECRET_PROMPT_MARKER");
+
+        // Failure ack emits safe static notice and writes metadata-only audit log.
+        store
+            .record_ack(&tmp, "c_dup", false, Some("composer_not_found"))
+            .unwrap();
+        let audit_text = fs::read_to_string(tmp.join(crate::host_catalog::AUDIT_FILE)).unwrap();
+        assert!(audit_text.contains("\"action\":\"desktop_steer\""));
+        assert!(audit_text.contains("\"result\":\"composer_not_found\""));
+        assert!(!audit_text.contains("SECRET_PROMPT_MARKER"));
+
+        let mut match_set = HashSet::new();
+        match_set.insert("s_desk_1".to_string());
+        let notices = remote_control::take_steer_failures_matching(&match_set);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].message, desktop_error_message(Some("composer_not_found")));
+
+        // Queue cap check.
+        for i in 0..MAX_COMMANDS {
+            store
+                .enqueue_steer("d1", &format!("cap_{i:02}"), "antigravity", "s1", None, None, "msg", t0)
+                .unwrap();
+        }
+        assert_eq!(
+            store.enqueue_steer("d1", "cap_overflow", "antigravity", "s1", None, None, "msg", t0),
+            Err("queue_full")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -3230,7 +3230,12 @@ export function createRemoteControlClient({
           let display;
           try {
             const record = JSON.parse(out.Text.slice(SESSION_RECORD.length));
-            display = { ...sessionDisplay(record), readOnly: record?.readOnly === true };
+            const rawReason = typeof record?.readOnlyReason === 'string' ? record.readOnlyReason.trim().slice(0, 160) : '';
+            display = {
+              ...sessionDisplay(record),
+              readOnly: record?.readOnly === true,
+              readOnlyReason: record?.readOnly === true && rawReason ? rawReason : null,
+            };
           }
           catch { return; }
           updateSession(s => ({ ...s, ...display, hubSession: true, updatedAt: timestamp }));

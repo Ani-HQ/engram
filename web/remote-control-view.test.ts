@@ -3360,6 +3360,13 @@ describe('remote session spawn and cross-host handoff', () => {
     expect(walk(noSpawnStream).some(el => el.getAttribute('data-action') === 'continue-interactively')).toBe(false);
     for (const el of walk(noSpawnStream)) expect(el.getAttribute('style')).toBeNull();
 
+    // When readOnlyReason is set (e.g. Mac is locked), displays it truthfully.
+    const lockedStream = renderCardsStream({
+      ...readOnlySession,
+      readOnlyReason: 'Mac is locked — unlock to control desktop apps.',
+    }, { canSpawn: false }) as unknown as MockElement;
+    expect(lockedStream.textContent).toContain('Mac is locked — unlock to control desktop apps.');
+
     // With spawn capability: renders single-line Continue interactively button that invokes callback.
     let continued: unknown = null;
     const spawnStream = renderCardsStream(readOnlySession, {

@@ -2600,6 +2600,7 @@ mod hub_mux {
         read_only: bool,
         origin: Option<&str>,
         caps: DeviceCaps,
+        read_only_reason: Option<&str>,
     ) -> String {
         let clean = |s: &str| {
             sanitize_summary(&redact_secrets(s))
@@ -2619,6 +2620,12 @@ mod hub_mux {
         let mut data = json!({"label": label, "agent": clean(agent), "repo": clean(repo), "readOnly": read_only, "caps": caps.bits()});
         if let Some(origin) = origin {
             data["origin"] = json!(origin);
+        }
+        if read_only
+            && let Some(reason) = read_only_reason
+            && !reason.trim().is_empty()
+        {
+            data["readOnlyReason"] = json!(clean(reason));
         }
         format!("\u{1e}edith-session:{data}")
     }
@@ -2746,6 +2753,7 @@ mod hub_mux {
                             !device.caps.contains(DeviceCaps::PTY_WRITE),
                             Some(origin),
                             device.caps,
+                            None,
                         ),
                         text: None,
                         holder_proto: meta.holder_proto,
@@ -2770,6 +2778,21 @@ mod hub_mux {
                         .collect()
                 })
                 .unwrap_or_default();
+        let (desktop_apps, desktop_screen_locked, desktop_controllable): (
+            Vec<crate::desktop_bridge::DesktopAppInfo>,
+            bool,
+            HashSet<String>,
+        ) = crate::desktop_bridge::with_desktop_bridge(|db| {
+            let apps = db.running_apps(now);
+            let locked = db.is_screen_locked_fresh(now);
+            let controllable: HashSet<String> = apps
+                .iter()
+                .filter(|a| db.can_control_runtime(&a.runtime, now))
+                .map(|a| a.runtime.clone())
+                .collect();
+            (apps, locked, controllable)
+        });
+        let mut seen_desktop_runtimes: HashSet<String> = HashSet::new();
         let effective_home = home_override
             .map(Path::to_path_buf)
             .or_else(host_catalog::home_dir);
@@ -2778,6 +2801,19 @@ mod hub_mux {
         for (key, info) in active_sessions {
             let sid = info.session_id.as_deref().unwrap_or("");
             let runtime = normalize_runtime_id(&info.runtime);
+            let is_desktop_target = match runtime.as_str() {
+                "claude-desktop" | "chatgpt" => true,
+                "antigravity" => !effective_home
+                    .as_deref()
+                    .is_some_and(|h| remote_control::can_idle_steer_antigravity(h, sid)),
+                // Never redirect `cursor-agent` CLI sessions (which have a session ID) to Cursor.app.
+                "cursor" => sid.is_empty(),
+                _ => false,
+            };
+            if is_desktop_target {
+                seen_desktop_runtimes.insert(runtime.clone());
+            }
+            let can_desktop_steer = is_desktop_target && desktop_controllable.contains(&runtime);
             let id = ids.mac(sid, &runtime, &info.repo_key, &views)?;
             let tier = if !sid.is_empty() && matches!(runtime.as_str(), "claude-code" | "codex") {
                 ControlTier::NativeRpc
@@ -2786,7 +2822,8 @@ mod hub_mux {
                 // Truthfulness invariant: IDE sessions upgrade from ObservedHook to NativeRpc
                 // ONLY while the bridge heartbeat is fresh (<= 30 s TTL) for the canonical
                 // (runtime, repo, session_id) identity, OR for Antigravity CLI sessions that
-                // have a validated local CLI brain dir and installed `agy` binary.
+                // have a validated local CLI brain dir and installed `agy` binary, OR while the
+                // macOS Accessibility Desktop Bridge is enabled, trusted, unlocked, and fresh.
                 if ide_fresh.contains_key(&ide_key) {
                     seen_ide_keys.insert(ide_key);
                     ControlTier::NativeRpc
@@ -2796,9 +2833,13 @@ mod hub_mux {
                         .is_some_and(|h| remote_control::can_idle_steer_antigravity(h, sid))
                 {
                     ControlTier::NativeRpc
+                } else if can_desktop_steer {
+                    ControlTier::NativeRpc
                 } else {
                     ControlTier::ObservedHook
                 }
+            } else if can_desktop_steer {
+                ControlTier::NativeRpc
             } else {
                 ControlTier::ObservedHook
             };
@@ -2819,8 +2860,17 @@ mod hub_mux {
                     proto::max_frame_for_profile(device.display_profile) - 256,
                 ),
             );
-            let read_only =
-                tier != ControlTier::NativeRpc || sid.is_empty() || !device.caps.contains(DeviceCaps::STEER);
+            let read_only = tier != ControlTier::NativeRpc
+                || (sid.is_empty() && !can_desktop_steer)
+                || !device.caps.contains(DeviceCaps::STEER);
+            let read_only_reason = if read_only
+                && desktop_screen_locked
+                && crate::desktop_bridge::is_allowed_desktop_runtime(&runtime)
+            {
+                Some(crate::desktop_bridge::SCREEN_LOCKED_REASON)
+            } else {
+                None
+            };
             views.insert(
                 id,
                 View {
@@ -2833,6 +2883,7 @@ mod hub_mux {
                         read_only,
                         None,
                         device.caps,
+                        read_only_reason,
                     ),
                     text: (!text.is_empty()).then_some(text),
                     holder_proto: 0,
@@ -2851,6 +2902,9 @@ mod hub_mux {
                 continue;
             }
             let (_, repo_key, sid) = ide_key;
+            if crate::desktop_bridge::is_allowed_desktop_runtime(&snap.ide) {
+                seen_desktop_runtimes.insert(snap.ide.clone());
+            }
             let id = ids.mac(&sid, &snap.ide, &repo_key, &views)?;
             let status = match snap.status.as_str() {
                 "blocked" => SessionStatus::WaitingPermission,
@@ -2875,6 +2929,7 @@ mod hub_mux {
                         !device.caps.contains(DeviceCaps::STEER),
                         None,
                         device.caps,
+                        None,
                     ),
                     text: (!snap.title.is_empty()).then_some(snap.title),
                     holder_proto: 0,
@@ -2883,6 +2938,55 @@ mod hub_mux {
                         runtime: snap.ide,
                         repo: repo_key,
                         sid: Some(sid),
+                    },
+                },
+            );
+        }
+        // Surface running Desktop apps reported by the macOS Accessibility Bridge
+        // when no live session row already exists (e.g. Claude Desktop, ChatGPT).
+        // Use a constant repo identity (`label`) in `ids.mac` so window title changes
+        // never churn session IDs or spawn duplicate sessions.
+        for app in desktop_apps {
+            if seen_desktop_runtimes.contains(&app.runtime) {
+                continue;
+            }
+            let syn_sid = format!("desktop:{}", app.runtime);
+            let label = crate::desktop_bridge::desktop_runtime_label(&app.runtime);
+            let id = ids.mac(&syn_sid, &app.runtime, label, &views)?;
+            let can_desktop_steer = desktop_controllable.contains(&app.runtime);
+            let tier = if can_desktop_steer {
+                ControlTier::NativeRpc
+            } else {
+                ControlTier::ObservedHook
+            };
+            let read_only = !can_desktop_steer || !device.caps.contains(DeviceCaps::STEER);
+            let read_only_reason = if read_only && desktop_screen_locked {
+                Some(crate::desktop_bridge::SCREEN_LOCKED_REASON)
+            } else {
+                None
+            };
+            let repo_display = app.window_title.clone().unwrap_or_else(|| label.to_string());
+            views.insert(
+                id,
+                View {
+                    tier,
+                    status: SessionStatus::Idle,
+                    descriptor: descriptor(
+                        label,
+                        &app.runtime,
+                        &repo_display,
+                        read_only,
+                        Some("desktop"),
+                        device.caps,
+                        read_only_reason,
+                    ),
+                    text: app.window_title.clone(),
+                    holder_proto: 0,
+                    source: Source::Mac {
+                        key: None,
+                        runtime: app.runtime,
+                        repo: repo_display,
+                        sid: Some(syn_sid),
                     },
                 },
             );
@@ -2935,6 +3039,7 @@ mod hub_mux {
                     true,
                     None,
                     device.caps,
+                    None,
                 ),
                 text: None,
                 holder_proto: 0,
@@ -3939,7 +4044,10 @@ mod hub_mux {
                     }
                 };
                 if can_view {
-                    if previous.as_ref().is_none_or(|v| v.status != view.status) {
+                    if previous
+                        .as_ref()
+                        .is_none_or(|v| v.status != view.status || v.tier != view.tier)
+                    {
                         output.event(&engine, engine.status(view.status))?;
                     }
                     if caps_changed
@@ -4547,6 +4655,63 @@ mod hub_mux {
                             .queue_steer(sid, device.device_id, command_id, &text, now_ms())
                             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                         "Queued for agent’s next tool turn"
+                    } else if let Source::Mac {
+                        key,
+                        runtime,
+                        repo,
+                        sid,
+                    } = &session.view.source
+                        && crate::desktop_bridge::is_allowed_desktop_runtime(runtime)
+                        && match runtime.as_str() {
+                            "claude-desktop" | "chatgpt" => true,
+                            "antigravity" => key.is_none()
+                                || !sid.as_deref().is_some_and(|s| {
+                                    self.home
+                                        .clone()
+                                        .or_else(host_catalog::home_dir)
+                                        .is_some_and(|h| {
+                                            remote_control::can_idle_steer_antigravity(&h, s)
+                                        })
+                                }),
+                            "cursor" => {
+                                key.is_none()
+                                    || sid.as_deref().is_none_or(|s| s.is_empty() || s.starts_with("desktop:"))
+                            }
+                            _ => false,
+                        }
+                        && crate::desktop_bridge::with_desktop_bridge(|db| {
+                            db.can_control_runtime(runtime, now_ms())
+                        })
+                    {
+                        let dev_hex = hex::encode(device.device_id);
+                        let repo_hint = (!repo.is_empty()).then(|| {
+                            Path::new(repo.as_str())
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(repo.as_str())
+                        });
+                        crate::desktop_bridge::with_desktop_bridge_mut(|db| {
+                            db.enqueue_steer(
+                                &dev_hex,
+                                &cmd_hex,
+                                runtime,
+                                sid.as_deref().unwrap_or(""),
+                                repo_hint,
+                                None,
+                                &text,
+                                now_ms(),
+                            )
+                        })
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                            crate::desktop_bridge::desktop_error_message(Some(e)).into()
+                        })?;
+                        match runtime.as_str() {
+                            "antigravity" => "Sent to Antigravity on your Mac",
+                            "cursor" => "Sent to Cursor on your Mac",
+                            "claude-desktop" => "Sent to Claude Desktop on your Mac",
+                            "chatgpt" => "Sent to ChatGPT on your Mac",
+                            _ => "Sent to desktop app on your Mac",
+                        }
                     } else {
                         match session.steer(&self.hub, &text, Some(&cmd_hex))?.mode {
                             remote_control::SteerDispatchMode::DispatchedClaudeResume => {
@@ -7972,6 +8137,162 @@ mod tests {
         assert!(!*cli_ro);
         assert_eq!(tiers_by_sid.get(desktop_id), Some(&ControlTier::ObservedHook));
         assert!(*desktop_ro);
+    }
+
+    #[test]
+    fn desktop_bridge_upgrades_desktop_apps_and_degrades_on_lock_screen() {
+        use crate::live_relay::RelaySource;
+        let dir = TestDir::new();
+        let home = TestDir::new();
+        let hub = Arc::new(crate::hub::HubState {
+            data_dir: dir.0.clone(),
+            credentials: crate::keychain::CredentialStore::new(dir.0.clone()),
+            store: crate::store::EncryptedLocalStore::open(
+                &dir.0.join("cache.sqlite"),
+                rand::random(),
+            )
+            .unwrap(),
+            socket_path: dir.0.join("engramd.sock"),
+            http_port: None,
+            local_secret: String::new(),
+            shutdown: Default::default(),
+            device_flow: Default::default(),
+            last_catalog_refresh_ms: Default::default(),
+            active_sessions: Mutex::new(HashMap::from([(
+                "ag-desk".to_string(),
+                crate::hub::ActiveSessionInfo {
+                    repo_key: "/tmp/repo-desk".into(),
+                    cwd: "/tmp/repo-desk".into(),
+                    runtime: "antigravity".into(),
+                    label: "Antigravity".into(),
+                    session_id: Some("agy-desk-conv-99".into()),
+                    last_event: "LiveProcess".into(),
+                    last_seen_ms: now_ms(),
+                    recent_tools: vec![],
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: "idle".into(),
+                    last_summary: None,
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                },
+            )])),
+            pending_drains: Default::default(),
+            pending_permissions: Default::default(),
+            pending_steers: Default::default(),
+            cloud_overview: Default::default(),
+            pending_remote_offer: Default::default(),
+            connected_remote_routes: Default::default(),
+        });
+
+        let hb = |locked: bool| {
+            json!({
+                "enabled": true,
+                "accessibilityTrusted": true,
+                "screenLocked": locked,
+                "apps": [
+                    {
+                        "runtime": "antigravity",
+                        "bundleId": "com.google.antigravity",
+                        "pid": 111,
+                        "windowTitle": "repo-desk",
+                        "hasComposer": true
+                    },
+                    {
+                        "runtime": "claude-desktop",
+                        "bundleId": "com.anthropic.claudefordesktop",
+                        "pid": 222,
+                        "windowTitle": "Claude",
+                        "hasComposer": true
+                    }
+                ]
+            })
+        };
+
+        // 1. Unlocked + trusted -> upgrades Antigravity Desktop & surfaces Claude Desktop as NativeRpc.
+        let mut override_store = crate::desktop_bridge::DesktopBridgeStore::new();
+        override_store.record_heartbeat(&hb(false), now_ms()).unwrap();
+        crate::desktop_bridge::set_test_override(Some(override_store));
+
+        let mut store = dir.store();
+        let mut phone = Controller::phone(&mut store);
+        let mut mux = HubMux::new(hub.clone(), Some(phone.device.device_id));
+        mux.set_home(home.0.clone());
+        let ping_env = proto::Envelope {
+            session_id: "control".into(),
+            session_epoch: mux.epoch(),
+            seq: 1,
+            timestamp_ms: now_ms(),
+            body: MessageBody::Ping,
+        };
+        let ping_ct = phone
+            .transport
+            .encrypt(&proto::encode_envelope(&ping_env, DisplayProfile::RichMobile).unwrap())
+            .unwrap();
+        mux.command(&mut store, &mut phone.peer, &ping_ct, None).unwrap();
+        let frames = mux.updates(&mut store, &mut phone.peer).unwrap();
+
+        let mut tiers: HashMap<String, ControlTier> = HashMap::new();
+        let mut meta: HashMap<String, Value> = HashMap::new();
+        for ct in frames {
+            let plain = phone.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile).unwrap().unwrap();
+            match env.body {
+                MessageBody::Event(proto::AgentEvent::Status { tier, .. }) => {
+                    tiers.insert(env.session_id, tier);
+                }
+                MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(text))) => {
+                    if let Some(m) = text.strip_prefix("\u{1e}edith-session:") {
+                        meta.insert(env.session_id, serde_json::from_str(m).unwrap());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ag_id = meta.iter().find(|(_, v)| v["agent"] == "antigravity").unwrap().0.clone();
+        let claude_id = meta.iter().find(|(_, v)| v["agent"] == "claude-desktop").unwrap().0.clone();
+        assert_eq!(tiers.get(&ag_id), Some(&ControlTier::NativeRpc));
+        assert_eq!(meta[&ag_id]["readOnly"], false);
+        assert_eq!(tiers.get(&claude_id), Some(&ControlTier::NativeRpc));
+        assert_eq!(meta[&claude_id]["readOnly"], false);
+
+        // 2. Locked -> both truthfully degrade to ObservedHook with readOnlyReason.
+        crate::desktop_bridge::with_desktop_bridge_mut(|db| {
+            db.record_heartbeat(&hb(true), now_ms()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        let locked_frames = mux.updates(&mut store, &mut phone.peer).unwrap();
+        let mut locked_tiers: HashMap<String, ControlTier> = HashMap::new();
+        let mut locked_meta: HashMap<String, Value> = HashMap::new();
+        for ct in locked_frames {
+            let plain = phone.transport.decrypt(&ct).unwrap();
+            let env = proto::decode_envelope(&plain, DisplayProfile::RichMobile).unwrap().unwrap();
+            match env.body {
+                MessageBody::Event(proto::AgentEvent::Status { tier, .. }) => {
+                    locked_tiers.insert(env.session_id, tier);
+                }
+                MessageBody::Event(proto::AgentEvent::Output(proto::OutputPayload::Text(text))) => {
+                    if let Some(m) = text.strip_prefix("\u{1e}edith-session:") {
+                        locked_meta.insert(env.session_id, serde_json::from_str(m).unwrap());
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(locked_tiers.get(&ag_id), Some(&ControlTier::ObservedHook));
+        assert_eq!(locked_meta[&ag_id]["readOnly"], true);
+        assert_eq!(
+            locked_meta[&ag_id]["readOnlyReason"].as_str(),
+            Some(crate::desktop_bridge::SCREEN_LOCKED_REASON)
+        );
+        assert_eq!(locked_tiers.get(&claude_id), Some(&ControlTier::ObservedHook));
+        assert_eq!(locked_meta[&claude_id]["readOnly"], true);
+        assert_eq!(
+            locked_meta[&claude_id]["readOnlyReason"].as_str(),
+            Some(crate::desktop_bridge::SCREEN_LOCKED_REASON)
+        );
+
+        crate::desktop_bridge::set_test_override(None);
     }
 }
 

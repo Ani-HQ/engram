@@ -2105,6 +2105,11 @@ export function renderCardsStream(session, {
 
   if (tier.id === 'ObservedHook') {
     const canContinue = Boolean(canSpawn && typeof onContinueInteractively === 'function');
+    const customReason = typeof session?.readOnlyReason === 'string' ? session.readOnlyReason.trim() : '';
+    const copy = customReason
+      || (canContinue
+        ? 'Respond in the agent on your Mac, or continue in a live terminal session.'
+        : 'Respond in the agent on your Mac.');
     stream.append(
       h(
         'div',
@@ -2113,13 +2118,7 @@ export function renderCardsStream(session, {
           'div',
           { class: 'ds-rc-readonly-meta' },
           pill('Read-only', { tone: 'neutral' }),
-          h(
-            'span',
-            { class: 'ds-rc-readonly-copy' },
-            canContinue
-              ? 'Respond in the agent on your Mac, or continue in a live terminal session.'
-              : 'Respond in the agent on your Mac.',
-          ),
+          h('span', { class: 'ds-rc-readonly-copy' }, copy),
         ),
         canContinue
           ? h(

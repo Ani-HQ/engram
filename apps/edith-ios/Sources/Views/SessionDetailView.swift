@@ -567,7 +567,7 @@ struct SessionDetailView: View {
                             VStack(alignment: .leading, spacing: DS.s3) {
                                 HStack(alignment: .center, spacing: DS.s2) {
                                     StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                                    Text("Respond in the agent on your Mac.")
+                                    Text(session.readOnlyReason ?? "Respond in the agent on your Mac.")
                                         .font(Theme.secondary)
                                         .foregroundStyle(Theme.muted)
                                         .fixedSize(horizontal: false, vertical: true)
