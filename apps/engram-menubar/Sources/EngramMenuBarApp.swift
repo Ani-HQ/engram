@@ -7953,15 +7953,32 @@ private func shortProjectLabel(_ raw: String?) -> String? {
 }
 
 private final class WindowAppearanceSyncView: NSView {
+    override var isFlipped: Bool { true }
+
     var targetAppearance: NSAppearance? {
         didSet {
-            applyIfNeeded()
+            scheduleApply()
         }
     }
 
+    private var applyScheduled = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        applyIfNeeded()
+        scheduleApply()
+    }
+
+    /// Defer window appearance updates off the active SwiftUI layout/mount transaction
+    /// and never call synchronous `window.displayIfNeeded()` here — forcing a display pass
+    /// mid-mount triggers macOS's `CGDrawingLayer` `isGeometryFlipped` upside-down text bug.
+    func scheduleApply() {
+        guard !applyScheduled else { return }
+        applyScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.applyScheduled = false
+            self.applyIfNeeded()
+        }
     }
 
     func applyIfNeeded() {
@@ -7970,7 +7987,6 @@ private final class WindowAppearanceSyncView: NSView {
             window.appearance = targetAppearance
             window.contentView?.needsDisplay = true
             window.invalidateShadow()
-            window.displayIfNeeded()
         }
     }
 }
@@ -7985,8 +8001,9 @@ private struct WindowAppearanceSync: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: WindowAppearanceSyncView, context: Context) {
-        nsView.targetAppearance = appearance
-        nsView.applyIfNeeded()
+        if nsView.targetAppearance?.name != appearance?.name {
+            nsView.targetAppearance = appearance
+        }
     }
 }
 
@@ -8102,7 +8119,6 @@ final class AlertHUDController: ObservableObject {
             hostingView?.needsDisplay = true
             panel.contentView?.needsDisplay = true
             panel.invalidateShadow()
-            panel.displayIfNeeded()
         }
     }
 

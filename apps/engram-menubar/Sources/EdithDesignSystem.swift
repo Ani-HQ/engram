@@ -433,13 +433,21 @@ struct EdithCard<Content: View>: View {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1 / max(1, scale))
         )
-        .shadow(
-            color: fill == .surface && colorScheme == .light ? Color.black.opacity(0.045) : .clear,
-            radius: 3,
-            x: 0,
-            y: 1
-        )
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .modifier(EdithCardLightShadowModifier(enabled: fill == .surface && colorScheme == .light))
+    }
+}
+
+private struct EdithCardLightShadowModifier: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.shadow(color: Color.black.opacity(0.045), radius: 3, x: 0, y: 1)
+        } else {
+            content
+        }
     }
 }
 
