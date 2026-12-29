@@ -1562,6 +1562,7 @@ mod tests {
                     tool: None,
                     since_ms: now - 6_000,
                     latest_feed: Some("Do you want to proceed?".into()),
+                    mac_focused: false,
                 },
                 vec![
                     crate::super_agent::LiveFeedLine {

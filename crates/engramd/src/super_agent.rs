@@ -41,6 +41,8 @@ pub struct LiveActivitySnapshot {
     pub since_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_feed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mac_focused: bool,
 }
 
 #[derive(Debug, Clone)]

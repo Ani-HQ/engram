@@ -1383,6 +1383,9 @@ final class DaemonController: ObservableObject {
                 Task { @MainActor in self?.objectWillChange.send() }
             }
             .store(in: &childCancellables)
+        desktopBridge.onFocusChanged = { [weak self] focus in
+            self?.dismissFocusedAlerts(using: focus)
+        }
         updateChecker.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in self?.objectWillChange.send() }
@@ -2641,10 +2644,53 @@ final class DaemonController: ObservableObject {
         )
     }
 
+    private func isAlertCurrentlyFocused(_ item: ApprovalEntry, focus: FrontmostFocusSnapshot?) -> Bool {
+        AgentFocusMatcher.isAgentFocused(
+            runtime: item.harness ?? item.agentLabel,
+            project: item.project,
+            cwd: item.cwd,
+            terminalHostPid: item.terminal?.hostPid,
+            terminalHostAppName: item.terminal?.hostAppName,
+            termProgram: item.terminal?.termProgram,
+            focus: focus
+        )
+    }
+
+    private func dismissFocusedAlerts(using focus: FrontmostFocusSnapshot?) {
+        guard let focus else { return }
+        var keysToDismiss: [String] = []
+        if let hudItems = hudController?.items {
+            for item in hudItems where isAlertCurrentlyFocused(item, focus: focus) {
+                keysToDismiss.append(item.stableAlertKey)
+            }
+        }
+        for key in activeNotifiedKeys {
+            if let item = recentRemoteAlertsByKey[key], isAlertCurrentlyFocused(item, focus: focus) {
+                if !keysToDismiss.contains(key) {
+                    keysToDismiss.append(key)
+                }
+            }
+        }
+        guard !keysToDismiss.isEmpty else { return }
+        for key in keysToDismiss {
+            hudController?.dismiss(alertKey: key)
+            seenRemoteAlertKeys.insert(key)
+        }
+        if Self.isRunningInsideAppBundle {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: keysToDismiss)
+            center.removePendingNotificationRequests(withIdentifiers: keysToDismiss)
+            activeNotifiedKeys.subtract(keysToDismiss)
+        }
+    }
+
     private func syncAlertNotifications(for approvals: [ApprovalEntry]) {
         let remoteAlerts = approvals.filter { $0.isRemoteControl && !dismissedApprovalIds.contains($0.id) }
         var liveKeys = Set<String>()
         let now = Date()
+        let currentFocus = DesktopAccessibilityEngine.captureFrontmostFocus(
+            inspectTitle: desktopBridge.accessibilityTrusted && !desktopBridge.screenLocked
+        )
 
         for item in remoteAlerts {
             let key = item.stableAlertKey
@@ -2653,6 +2699,7 @@ final class DaemonController: ObservableObject {
         }
 
         hudController?.reconcile(liveKeys: liveKeys)
+        dismissFocusedAlerts(using: currentFocus)
         let notifStyle = UserDefaults.standard.string(forKey: "edith.notificationStyle") ?? "hud"
         let useHUD = notifStyle != "system"
 
@@ -2682,6 +2729,13 @@ final class DaemonController: ObservableObject {
                         seenRemoteAlertKeys.insert(key)
                         continue
                     }
+                }
+                // Suppress Mac HUD, sound, and Notification Center when the user is actively
+                // looking right at this agent's window.
+                if isAlertCurrentlyFocused(item, focus: currentFocus) {
+                    seenRemoteAlertKeys.insert(key)
+                    hudController?.dismiss(alertKey: key)
+                    continue
                 }
 
                 if useHUD {

@@ -151,6 +151,18 @@ final class SessionEventsTests: XCTestCase {
             "boot_epoch": "1"
         ])
         XCTAssertEqual(redirectBashGate.displayHeadline, "git diff origin/main > /tmp/r14.diff")
+
+        let focusedActivity = LiveSessionActivity.decode([
+            "phase": "waiting",
+            "detail": "Waiting for approval",
+            "macFocused": true
+        ])
+        XCTAssertEqual(focusedActivity?.macFocused, true)
+        let unfocusedActivity = LiveSessionActivity.decode([
+            "phase": "waiting",
+            "detail": "Waiting for approval"
+        ])
+        XCTAssertEqual(unfocusedActivity?.macFocused, false)
     }
 
     // MARK: TranscriptExt (tag 9)

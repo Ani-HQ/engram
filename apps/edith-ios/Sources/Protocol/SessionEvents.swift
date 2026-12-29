@@ -272,6 +272,7 @@ struct LiveSessionActivity: Equatable, Sendable {
     let tool: String?
     let sinceMS: Int64
     let latestFeed: String?
+    var macFocused: Bool = false
 
     var isWorking: Bool {
         switch phase.lowercased() {
@@ -322,7 +323,8 @@ struct LiveSessionActivity: Equatable, Sendable {
             detail: clean(object["detail"] as? String, 160),
             tool: clean(object["tool"] as? String, 64),
             sinceMS: sinceMS,
-            latestFeed: clean(object["latestFeed"] as? String, 240)
+            latestFeed: clean(object["latestFeed"] as? String, 240),
+            macFocused: (object["macFocused"] as? Bool) ?? false
         )
     }
 }

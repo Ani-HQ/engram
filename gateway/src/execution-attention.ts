@@ -460,7 +460,7 @@ async function publishNativeRequest(runtime: any, raw: unknown, db: postgres.Sql
   if (!result.duplicate) {
     publishWorkspaceEvent(Number(runtime.org_id), "attention", { requestId: result.requestId, status: result.status });
   }
-  if (!result.duplicate && (input.kind === "permission" || input.kind === "question")) {
+  if (!result.duplicate && !input.suppressPush && (input.kind === "permission" || input.kind === "question")) {
     const label = PRODUCT_LABELS[runtime.product] || runtime.product;
     const isQuestion = input.kind === "question";
     const formattedPrompt = formatNotificationBody(input.summary || input.title, 200);

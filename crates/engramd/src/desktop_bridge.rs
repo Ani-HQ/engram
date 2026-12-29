@@ -35,7 +35,20 @@ pub const MAX_FEED_LINES: usize = 5;
 pub const MAX_FEED_LINE_BYTES: usize = 240;
 pub const MAX_ACTIVITY_DETAIL_BYTES: usize = 160;
 pub const MAX_FEED_RING_PER_RUNTIME: usize = 24;
+pub const MAX_ACTIVE_FOCUS_IDLE_SECS: u64 = 60;
 const AUDIT_ROTATE_BYTES: u64 = 1024 * 1024;
+
+const KNOWN_TERMINAL_BUNDLE_IDS: &[&str] = &[
+    "dev.warp.Warp-Stable",
+    "dev.warp.Warp-Preview",
+    "com.googlecode.iterm2",
+    "com.apple.Terminal",
+    "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty",
+    "io.alacritty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+];
 
 pub const ALLOWED_ACTIVITY_PHASES: &[&str] = &[
     "generating",
@@ -291,6 +304,18 @@ struct InflightCommandMeta {
     timestamp_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopFocusInfo {
+    pub bundle_id: String,
+    pub app_name: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default)]
+    pub user_idle_seconds: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct DesktopBridgeStore {
     pub enabled: bool,
@@ -298,6 +323,7 @@ pub struct DesktopBridgeStore {
     pub screen_locked: bool,
     pub last_heartbeat_ms: i64,
     pub apps: Vec<DesktopAppInfo>,
+    pub frontmost_focus: Option<DesktopFocusInfo>,
     feed_seq: u64,
     feed_rings: HashMap<String, VecDeque<DesktopFeedItem>>,
     commands: VecDeque<DesktopCommand>,
@@ -385,6 +411,145 @@ impl DesktopBridgeStore {
             return Vec::new();
         }
         self.apps.clone()
+    }
+
+    /// Returns true only when the Mac heartbeat is fresh, screen is unlocked, the user has been
+    /// active within `MAX_ACTIVE_FOCUS_IDLE_SECS` (60s), and the frontmost Mac app/window matches
+    /// the given agent runtime (and project/tab when known).
+    pub fn is_agent_focused(
+        &self,
+        runtime: &str,
+        project: Option<&str>,
+        cwd: Option<&str>,
+        terminal: Option<&crate::hub::TerminalFocusContext>,
+        now: i64,
+    ) -> bool {
+        if !self.is_fresh(now) || self.screen_locked {
+            return false;
+        }
+        let Some(ref focus) = self.frontmost_focus else {
+            return false;
+        };
+        if focus.user_idle_seconds >= MAX_ACTIVE_FOCUS_IDLE_SECS {
+            return false;
+        }
+        let norm = crate::handoff::normalize_runtime_id(runtime);
+        if norm.is_empty() {
+            return false;
+        }
+
+        let proj_basename = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .or_else(|| {
+                cwd.map(str::trim)
+                    .filter(|c| !c.is_empty() && !c.starts_with("desktop::") && !c.starts_with("grok-bot::"))
+                    .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
+            })
+            .map(|s| s.to_ascii_lowercase());
+
+        let title = focus.window_title.as_deref().unwrap_or("").trim();
+        let lower_title = title.to_ascii_lowercase();
+
+        // 1. Direct desktop app match
+        if let Some(spec) = desktop_runtime_spec(&norm)
+            && spec.bundle_ids.contains(&focus.bundle_id.as_str())
+        {
+            if matches!(norm.as_str(), "claude-desktop" | "chatgpt") {
+                return true;
+            }
+            if !lower_title.is_empty()
+                && let Some(ref proj) = proj_basename
+                && proj.len() >= 2
+            {
+                return lower_title.contains(proj.as_str());
+            }
+            return true;
+        }
+
+        // 2. Terminal-hosted CLI agent match
+        if !matches!(
+            norm.as_str(),
+            "claude-code" | "codex" | "gemini-cli" | "antigravity" | "cursor" | "pty"
+        ) {
+            return false;
+        }
+
+        let host_pid = terminal.and_then(|t| t.host_pid).filter(|&p| p > 1);
+        let host_app_name = terminal
+            .and_then(|t| t.host_app_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let term_program = terminal
+            .and_then(|t| t.term_program.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let front_bundle_lower = focus.bundle_id.to_ascii_lowercase();
+        let front_name_lower = focus.app_name.to_ascii_lowercase();
+        let mut term_matches = host_pid.is_some_and(|p| p == focus.pid);
+        if !term_matches && let Some(ref name) = host_app_name {
+            term_matches = front_name_lower == *name
+                || front_name_lower.contains(name.as_str())
+                || name.contains(front_name_lower.as_str());
+        }
+        if !term_matches && let Some(ref tp) = term_program {
+            term_matches = (tp.contains("warp") && front_bundle_lower.contains("warp"))
+                || (tp.contains("iterm") && front_bundle_lower.contains("iterm"))
+                || (tp.contains("apple_terminal") && front_bundle_lower == "com.apple.terminal")
+                || (tp.contains("ghostty") && front_bundle_lower.contains("ghostty"))
+                || (tp.contains("kitty") && front_bundle_lower.contains("kitty"))
+                || (tp.contains("wezterm") && front_bundle_lower.contains("wezterm"))
+                || (tp.contains("alacritty") && front_bundle_lower.contains("alacritty"));
+        }
+        if !term_matches
+            && host_pid.is_none()
+            && host_app_name.is_none()
+            && term_program.is_none()
+            && KNOWN_TERMINAL_BUNDLE_IDS.contains(&focus.bundle_id.as_str())
+        {
+            term_matches = true;
+        }
+        if !term_matches {
+            return false;
+        }
+
+        if !lower_title.is_empty() {
+            let looks_like_claude = title.starts_with('✳')
+                || title.starts_with('⠂')
+                || title.starts_with('⠐')
+                || lower_title.contains("claude");
+            let looks_like_agy = title.contains('⚑')
+                || lower_title.contains("needs you")
+                || lower_title.contains("agy");
+
+            if norm == "antigravity" && looks_like_claude && !looks_like_agy {
+                return false;
+            }
+            if norm == "claude-code" && looks_like_agy && !looks_like_claude {
+                return false;
+            }
+            if let Some(ref proj) = proj_basename
+                && proj.len() >= 2
+                && lower_title.contains(proj.as_str())
+            {
+                return true;
+            }
+            return match norm.as_str() {
+                "antigravity" => looks_like_agy,
+                "claude-code" => looks_like_claude,
+                "codex" => lower_title.contains("codex"),
+                "gemini-cli" => lower_title.contains("gemini"),
+                "cursor" => lower_title.contains("cursor"),
+                "pty" => true,
+                _ => false,
+            };
+        }
+
+        host_pid.is_some_and(|p| p == focus.pid)
     }
 
     fn prune_expired(&mut self, now: i64) {
@@ -521,6 +686,46 @@ impl DesktopBridgeStore {
             }
         }
 
+        let frontmost_focus = if screen_locked {
+            None
+        } else {
+            body.get("focus").and_then(Value::as_object).and_then(|f| {
+                let bundle_id = f
+                    .get("bundleId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 160)?
+                    .to_string();
+                let app_name = f
+                    .get("appName")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_single_line(s, 120))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| bundle_id.clone());
+                let pid = f
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let window_title = f
+                    .get("windowTitle")
+                    .and_then(Value::as_str)
+                    .map(|t| sanitize_single_line(t, MAX_WINDOW_TITLE_BYTES))
+                    .filter(|t| !t.is_empty());
+                let user_idle_seconds = f
+                    .get("userIdleSeconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Some(DesktopFocusInfo {
+                    bundle_id,
+                    app_name,
+                    pid,
+                    window_title,
+                    user_idle_seconds,
+                })
+            })
+        };
+
         let can_expose_feed = enabled && accessibility_trusted && !screen_locked;
         if !can_expose_feed {
             for app in &mut apps {
@@ -537,6 +742,7 @@ impl DesktopBridgeStore {
         self.screen_locked = screen_locked;
         self.last_heartbeat_ms = now;
         self.apps = apps;
+        self.frontmost_focus = frontmost_focus;
         let active_rts: HashSet<String> = self.apps.iter().map(|a| a.runtime.clone()).collect();
         if can_expose_feed {
             self.feed_rings.retain(|rt, _| active_rts.contains(rt));
@@ -1064,5 +1270,107 @@ mod tests {
         assert!(!store.can_control_runtime("antigravity", t0 + 11_000));
         assert!(store.recent_feed("antigravity", 5, t0 + 11_000).is_empty());
         assert!(store.transcripts_after("antigravity", 0, t0 + 11_000).1.is_empty());
+    }
+
+    #[test]
+    fn focus_matcher_suppresses_only_active_matching_agent_and_tab() {
+        let mut store = DesktopBridgeStore::new();
+        let t0 = 5_000_000;
+
+        // Works even when desktop remote typing (`enabled`) is false!
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": false,
+                    "accessibilityTrusted": true,
+                    "screenLocked": false,
+                    "apps": [],
+                    "focus": {
+                        "bundleId": "com.google.antigravity",
+                        "appName": "Antigravity",
+                        "pid": 55840,
+                        "windowTitle": "engram — Antigravity",
+                        "userIdleSeconds": 5
+                    }
+                }),
+                t0,
+            )
+            .unwrap();
+
+        assert!(store.is_agent_focused("antigravity", Some("engram"), Some("/repos/engram"), None, t0));
+        assert!(!store.is_agent_focused("antigravity", Some("inference"), Some("/repos/inference"), None, t0));
+        assert!(!store.is_agent_focused("claude-code", Some("engram"), Some("/repos/engram"), None, t0));
+        // Stale heartbeat never suppresses
+        assert!(!store.is_agent_focused("antigravity", Some("engram"), Some("/repos/engram"), None, t0 + HEARTBEAT_TTL_MS + 1));
+
+        // Idle >= 60s never suppresses
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": false,
+                    "accessibilityTrusted": true,
+                    "screenLocked": false,
+                    "apps": [],
+                    "focus": {
+                        "bundleId": "com.google.antigravity",
+                        "appName": "Antigravity",
+                        "pid": 55840,
+                        "windowTitle": "engram — Antigravity",
+                        "userIdleSeconds": 65
+                    }
+                }),
+                t0 + 1_000,
+            )
+            .unwrap();
+        assert!(!store.is_agent_focused("antigravity", Some("engram"), Some("/repos/engram"), None, t0 + 1_000));
+
+        // Warp Claude tab (✳) suppresses Claude Code, NOT agy!
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": false,
+                    "accessibilityTrusted": true,
+                    "screenLocked": false,
+                    "apps": [],
+                    "focus": {
+                        "bundleId": "dev.warp.Warp-Stable",
+                        "appName": "Warp",
+                        "pid": 718,
+                        "windowTitle": "✳ Agent harness v1 shadow site",
+                        "userIdleSeconds": 2
+                    }
+                }),
+                t0 + 2_000,
+            )
+            .unwrap();
+        let warp_term = crate::hub::TerminalFocusContext {
+            host_pid: Some(718),
+            host_app_name: Some("Warp".into()),
+            term_program: Some("WarpTerminal".into()),
+            ..Default::default()
+        };
+        assert!(store.is_agent_focused("claude-code", Some("commerce"), Some("/repos/commerce"), Some(&warp_term), t0 + 2_000));
+        assert!(!store.is_agent_focused("antigravity", Some("inference"), Some("/repos/inference"), None, t0 + 2_000));
+
+        // Screen lock clears focus immediately
+        store
+            .record_heartbeat(
+                &json!({
+                    "enabled": false,
+                    "accessibilityTrusted": true,
+                    "screenLocked": true,
+                    "apps": [],
+                    "focus": {
+                        "bundleId": "dev.warp.Warp-Stable",
+                        "appName": "Warp",
+                        "pid": 718,
+                        "windowTitle": "✳ Agent harness v1 shadow site",
+                        "userIdleSeconds": 0
+                    }
+                }),
+                t0 + 3_000,
+            )
+            .unwrap();
+        assert!(!store.is_agent_focused("claude-code", Some("commerce"), Some("/repos/commerce"), Some(&warp_term), t0 + 3_000));
     }
 }

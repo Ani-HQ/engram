@@ -386,4 +386,126 @@ final class DesktopBridgeTests: XCTestCase {
             try png.write(to: outDir.appendingPathComponent("super-agent-live-feed-\(schemeName).png"))
         }
     }
+
+    func testAgentFocusMatcherDesktopTerminalTabsAndIdleSafety() {
+        // 1. Antigravity IDE focused on matching project suppresses; different project does not.
+        let agyEngramFocus = FrontmostFocusSnapshot(
+            bundleId: "com.google.antigravity",
+            appName: "Antigravity",
+            pid: 55840,
+            windowTitle: "engram — Antigravity",
+            userIdleSeconds: 4,
+            screenLocked: false
+        )
+        XCTAssertTrue(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "engram",
+            cwd: "/Users/dev/repos/engram",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: agyEngramFocus
+        ))
+        XCTAssertFalse(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "inference",
+            cwd: "/Users/dev/repos/inference",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: agyEngramFocus
+        ))
+
+        // 2. Locked screen or idle >= 60s must NEVER suppress alerts.
+        let idleFocus = FrontmostFocusSnapshot(
+            bundleId: "com.google.antigravity",
+            appName: "Antigravity",
+            pid: 55840,
+            windowTitle: "engram — Antigravity",
+            userIdleSeconds: 75,
+            screenLocked: false
+        )
+        XCTAssertFalse(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "engram",
+            cwd: "/Users/dev/repos/engram",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: idleFocus
+        ))
+        let lockedFocus = FrontmostFocusSnapshot(
+            bundleId: "com.google.antigravity",
+            appName: "Antigravity",
+            pid: 55840,
+            windowTitle: "engram — Antigravity",
+            userIdleSeconds: 1,
+            screenLocked: true
+        )
+        XCTAssertFalse(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "engram",
+            cwd: "/Users/dev/repos/engram",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: lockedFocus
+        ))
+
+        // 3. Warp multi-tab disambiguation: Claude tab (✳) suppresses Claude Code, NOT agy!
+        let warpClaudeFocus = FrontmostFocusSnapshot(
+            bundleId: "dev.warp.Warp-Stable",
+            appName: "Warp",
+            pid: 718,
+            windowTitle: "✳ Agent harness v1 shadow site",
+            userIdleSeconds: 2,
+            screenLocked: false
+        )
+        XCTAssertTrue(AgentFocusMatcher.isAgentFocused(
+            runtime: "claude-code",
+            project: "commerce",
+            cwd: "/Users/dev/repos/commerce",
+            terminalHostPid: 718,
+            terminalHostAppName: "Warp",
+            termProgram: "WarpTerminal",
+            focus: warpClaudeFocus
+        ))
+        XCTAssertFalse(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "inference",
+            cwd: "/Users/dev/repos/inference",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: warpClaudeFocus
+        ))
+
+        // 4. Warp agy tab (⚑ 1 needs you) suppresses agy, NOT Claude Code!
+        let warpAgyFocus = FrontmostFocusSnapshot(
+            bundleId: "dev.warp.Warp-Stable",
+            appName: "Warp",
+            pid: 718,
+            windowTitle: "⚑ 1 needs you · inference",
+            userIdleSeconds: 3,
+            screenLocked: false
+        )
+        XCTAssertTrue(AgentFocusMatcher.isAgentFocused(
+            runtime: "antigravity",
+            project: "inference",
+            cwd: "/Users/dev/repos/inference",
+            terminalHostPid: nil,
+            terminalHostAppName: nil,
+            termProgram: nil,
+            focus: warpAgyFocus
+        ))
+        XCTAssertFalse(AgentFocusMatcher.isAgentFocused(
+            runtime: "claude-code",
+            project: "commerce",
+            cwd: "/Users/dev/repos/commerce",
+            terminalHostPid: 718,
+            terminalHostAppName: "Warp",
+            termProgram: "WarpTerminal",
+            focus: warpAgyFocus
+        ))
+    }
 }

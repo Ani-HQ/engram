@@ -86,7 +86,11 @@ export function hasInteractiveNativeOptions(row: any): boolean {
 }
 export function parseNativeRequest(raw: unknown, now = Date.now()) {
   const input = object(raw);
-  only(input, ["nativeRequestId", "sessionId", "kind", "title", "summary", "reason", "project", "taskId", "runId", "operation", "operationDigest", "expiresAt", "nativeOptions"]);
+  only(input, ["nativeRequestId", "sessionId", "kind", "title", "summary", "reason", "project", "taskId", "runId", "operation", "operationDigest", "expiresAt", "nativeOptions", "suppressPush"]);
+  if (input.suppressPush !== undefined && typeof input.suppressPush !== "boolean") {
+    throw new ExecutionAttentionError("suppressPush must be a boolean");
+  }
+  const suppressPush = input.suppressPush === true;
   const operation = object(input.operation);
   only(operation, ["tool", "command", "arguments", "cwd", "resources"]);
   if (typeof operation.tool !== "string" || !operation.tool.trim() || operation.tool.length > 160) throw new ExecutionAttentionError("operation.tool is required");
@@ -125,7 +129,7 @@ export function parseNativeRequest(raw: unknown, now = Date.now()) {
     title: text(input.title, "title", 300, true)!, summary: text(input.summary, "summary", 1000, true)!, reason: text(input.reason, "reason", 3000),
     project: text(input.project, "project", 160), taskId, runId: input.runId == null ? null : opaque(input.runId, "runId"),
     operation: safeOperation, operationDigest: actualDigest, scopeRedacted: rawOperation !== sanitized, expiresAt };
-  return { ...parsed, nativeOptions, fingerprint: hashSecret(canonicalOperation(parsed)) };
+  return { ...parsed, nativeOptions, suppressPush, fingerprint: hashSecret(canonicalOperation(parsed)) };
 }
 export function runtimeLive(row: any, now = Date.now()) {
   return !row.revoked_at && !!row.secret_hash && row.capable === true && !!row.last_seen_at && now - new Date(row.last_seen_at).getTime() <= LIVE_RUNTIME_MS;

@@ -50,6 +50,10 @@ struct EdithApp: App {
                 .preferredColorScheme(appearance == "system" ? nil : appearance == "dark" ? .dark : .light)
                 .onAppear {
                     EdithAppDelegate.attach(model.notifications)
+                    model.setAppActive(phase == .active)
+                }
+                .onChange(of: phase) { _, newPhase in
+                    model.setAppActive(newPhase == .active)
                 }
                 .task(id: phase == .active ? model.pollingID : nil) {
                     guard phase == .active else { return }

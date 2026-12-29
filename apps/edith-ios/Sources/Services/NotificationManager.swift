@@ -38,6 +38,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     var onAction: (@MainActor @Sendable (String, String?, Action) async -> Void)?
     var onDeviceToken: (@MainActor @Sendable (String, String) async -> Void)?
     var onRemoteAction: (@MainActor @Sendable (String, Kind, Action) async -> Void)?
+    var shouldSuppressPresentation: (@MainActor @Sendable (UNNotification) -> Bool)?
 
     private let center = UNUserNotificationCenter.current()
     private var scheduling: [String: UUID] = [:]
@@ -162,7 +163,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let suppressed = await MainActor.run {
+            self.shouldSuppressPresentation?(notification) ?? false
+        }
+        return suppressed ? [] : [.banner, .list, .sound]
     }
 
     nonisolated func userNotificationCenter(

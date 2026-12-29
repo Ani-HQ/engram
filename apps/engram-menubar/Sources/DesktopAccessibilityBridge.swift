@@ -71,6 +71,198 @@ struct DesktopTextSnippet: Equatable, Sendable {
     let frame: CGRect
 }
 
+struct FrontmostFocusSnapshot: Equatable, Sendable {
+    let bundleId: String
+    let appName: String
+    let pid: pid_t
+    let windowTitle: String?
+    let userIdleSeconds: TimeInterval
+    let screenLocked: Bool
+
+    func toPayload() -> [String: Any] {
+        var obj: [String: Any] = [
+            "bundleId": bundleId,
+            "appName": appName,
+            "pid": Int(pid),
+            "userIdleSeconds": max(0, Int(userIdleSeconds.rounded())),
+        ]
+        if let windowTitle, !windowTitle.isEmpty {
+            obj["windowTitle"] = windowTitle
+        }
+        return obj
+    }
+}
+
+enum AgentFocusMatcher {
+    static let maxActiveIdleSeconds: TimeInterval = 60.0
+
+    static let knownTerminalBundleIds: Set<String> = [
+        "dev.warp.Warp-Stable",
+        "dev.warp.Warp-Preview",
+        "com.googlecode.iterm2",
+        "com.apple.Terminal",
+        "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty",
+        "io.alacritty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+    ]
+
+    static func normalizedRuntime(_ raw: String?) -> String {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "claude", "claude code", "claude-code": return "claude-code"
+        case "claude desktop", "claude-desktop": return "claude-desktop"
+        case "codex", "codex cli": return "codex"
+        case "chatgpt", "openai", "chatgpt desktop": return "chatgpt"
+        case "antigravity", "agy", "antigravity cli", "antigravity-cli": return "antigravity"
+        case "cursor", "cursor-agent", "cursor cli": return "cursor"
+        case "gemini", "gemini cli", "gemini-cli": return "gemini-cli"
+        default: return lower
+        }
+    }
+
+    private static func projectBasename(project: String?, cwd: String?) -> String? {
+        if let p = project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            let last = (p as NSString).lastPathComponent
+            if !last.isEmpty && last != "/" { return last.lowercased() }
+        }
+        if let c = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty,
+           !c.hasPrefix("desktop::"), !c.hasPrefix("grok-bot::") {
+            let last = (c as NSString).lastPathComponent
+            if !last.isEmpty && last != "/" { return last.lowercased() }
+        }
+        return nil
+    }
+
+    private static func terminalAppMatches(
+        focus: FrontmostFocusSnapshot,
+        hostPid: Int?,
+        hostAppName: String?,
+        termProgram: String?
+    ) -> Bool {
+        if let hostPid, hostPid > 1, hostPid == Int(focus.pid) {
+            return true
+        }
+        let frontBundle = focus.bundleId.lowercased()
+        let frontName = focus.appName.lowercased()
+        if let appName = hostAppName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !appName.isEmpty,
+           frontName == appName || frontName.contains(appName) || appName.contains(frontName) {
+            return true
+        }
+        if let tp = termProgram?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !tp.isEmpty {
+            if tp.contains("warp") && frontBundle.contains("warp") { return true }
+            if tp.contains("iterm") && frontBundle.contains("iterm") { return true }
+            if tp.contains("apple_terminal") && frontBundle == "com.apple.terminal" { return true }
+            if tp.contains("ghostty") && frontBundle.contains("ghostty") { return true }
+            if tp.contains("kitty") && frontBundle.contains("kitty") { return true }
+            if tp.contains("wezterm") && frontBundle.contains("wezterm") { return true }
+            if tp.contains("alacritty") && frontBundle.contains("alacritty") { return true }
+        }
+        let hasExplicitTerminalHint = (hostPid ?? 0) > 1
+            || !(hostAppName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(termProgram?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if !hasExplicitTerminalHint && knownTerminalBundleIds.contains(focus.bundleId) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns true only when the user is actively at the Mac (unlocked, idle < 60s)
+    /// and the frontmost app/window matches this alert's respective agent.
+    static func isAgentFocused(
+        runtime: String?,
+        project: String?,
+        cwd: String?,
+        terminalHostPid: Int?,
+        terminalHostAppName: String?,
+        termProgram: String?,
+        focus: FrontmostFocusSnapshot?
+    ) -> Bool {
+        guard let focus else { return false }
+        guard !focus.screenLocked, focus.userIdleSeconds < maxActiveIdleSeconds else { return false }
+        let norm = normalizedRuntime(runtime)
+        guard !norm.isEmpty else { return false }
+
+        let proj = projectBasename(project: project, cwd: cwd)
+        let title = focus.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerTitle = title.lowercased()
+
+        // 1. Direct desktop app match
+        if let spec = DesktopAppSpec.spec(for: norm), spec.bundleIds.contains(focus.bundleId) {
+            if norm == "claude-desktop" || norm == "chatgpt" {
+                return true
+            }
+            // Multi-window IDEs (Antigravity, Cursor): verify project window when both are known.
+            if !lowerTitle.isEmpty, let proj, proj.count >= 2 {
+                return lowerTitle.contains(proj)
+            }
+            return true
+        }
+
+        // 2. Terminal-hosted CLI agent match
+        guard matchesTerminalCapableRuntime(norm) else { return false }
+        guard terminalAppMatches(
+            focus: focus,
+            hostPid: terminalHostPid,
+            hostAppName: terminalHostAppName,
+            termProgram: termProgram
+        ) else {
+            return false
+        }
+
+        // Multi-tab precision when terminal window title is readable
+        if !lowerTitle.isEmpty {
+            let looksLikeClaudeTab = title.hasPrefix("✳") || title.hasPrefix("⠂") || title.hasPrefix("⠐") || lowerTitle.contains("claude")
+            let looksLikeAgyTab = title.contains("⚑") || lowerTitle.contains("needs you") || lowerTitle.contains("agy")
+
+            // Never suppress if the active terminal tab explicitly belongs to another runtime.
+            if norm == "antigravity" && looksLikeClaudeTab && !looksLikeAgyTab {
+                return false
+            }
+            if norm == "claude-code" && looksLikeAgyTab && !looksLikeClaudeTab {
+                return false
+            }
+
+            if let proj, proj.count >= 2, lowerTitle.contains(proj) {
+                return true
+            }
+            switch norm {
+            case "antigravity":
+                return looksLikeAgyTab
+            case "claude-code":
+                return looksLikeClaudeTab
+            case "codex":
+                return lowerTitle.contains("codex")
+            case "gemini-cli":
+                return lowerTitle.contains("gemini")
+            case "cursor":
+                return lowerTitle.contains("cursor")
+            case "pty":
+                return true
+            default:
+                return false
+            }
+        }
+
+        // No AX title available: only suppress when we matched the exact host terminal process.
+        if let hostPid = terminalHostPid, hostPid > 1, hostPid == Int(focus.pid) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesTerminalCapableRuntime(_ norm: String) -> Bool {
+        switch norm {
+        case "claude-code", "codex", "gemini-cli", "antigravity", "cursor", "pty":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 struct DesktopActivityClassification: Equatable, Sendable {
     let isGenerating: Bool
     let activityPhase: String
@@ -414,6 +606,55 @@ enum DesktopAccessibilityEngine {
 
     static func secondsSinceLastUserKeyEvent() -> TimeInterval {
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    }
+
+    static func secondsSinceLastUserActivity() -> TimeInterval {
+        let events: [CGEventType] = [.keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown, .scrollWheel]
+        var best = TimeInterval.greatestFiniteMagnitude
+        for eventType in events {
+            let secs = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
+            if secs >= 0 && secs < best {
+                best = secs
+            }
+        }
+        return best.isFinite ? best : 0
+    }
+
+    static func captureFrontmostFocus(inspectTitle: Bool) -> FrontmostFocusSnapshot? {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              let bundleId = frontmost.bundleIdentifier,
+              !bundleId.isEmpty else {
+            return nil
+        }
+        let locked = isScreenLocked()
+        let idle = secondsSinceLastUserActivity()
+        var windowTitle: String?
+        if inspectTitle && !locked {
+            let axApp = AXUIElementCreateApplication(frontmost.processIdentifier)
+            var focusedWinRef: CFTypeRef?
+            let win: AXUIElement?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+               let fw = focusedWinRef,
+               CFGetTypeID(fw) == AXUIElementGetTypeID() {
+                win = (fw as! AXUIElement)
+            } else {
+                win = selectWindow(in: axApp, repoHint: nil, windowHint: nil)
+            }
+            if let win, let raw = stringAttribute(win, attribute: kAXTitleAttribute as String) {
+                let normalized = DesktopActivityClassifier.normalizeLine(raw, maxChars: 160)
+                if !normalized.isEmpty {
+                    windowTitle = normalized
+                }
+            }
+        }
+        return FrontmostFocusSnapshot(
+            bundleId: bundleId,
+            appName: frontmost.localizedName ?? bundleId,
+            pid: frontmost.processIdentifier,
+            windowTitle: windowTitle,
+            userIdleSeconds: idle,
+            screenLocked: locked
+        )
     }
 
     static func detectRunningApps(inspectAccessibility: Bool) -> [DetectedDesktopApp] {
@@ -905,7 +1146,9 @@ final class DesktopBridgeController: ObservableObject {
     @Published private(set) var accessibilityTrusted: Bool = false
     @Published private(set) var screenLocked: Bool = false
     @Published private(set) var detectedApps: [DetectedDesktopApp] = []
+    @Published private(set) var frontmostFocus: FrontmostFocusSnapshot?
     @Published private(set) var lastError: String?
+    var onFocusChanged: (@MainActor (FrontmostFocusSnapshot?) -> Void)?
 
     private let defaults: UserDefaults
     private var adminCall: AdminCall?
@@ -913,6 +1156,7 @@ final class DesktopBridgeController: ObservableObject {
     private var commandTimer: Timer?
     private var isDelivering = false
     private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -949,6 +1193,11 @@ final class DesktopBridgeController: ObservableObject {
             center.removeObserver(obs)
         }
         observers.removeAll()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
     }
 
     func setEnabled(_ newValue: Bool) {
@@ -982,14 +1231,20 @@ final class DesktopBridgeController: ObservableObject {
         detectedApps = enabled
             ? DesktopAccessibilityEngine.detectRunningApps(inspectAccessibility: shouldInspect)
             : []
+        let focus = DesktopAccessibilityEngine.captureFrontmostFocus(inspectTitle: accessibilityTrusted && !screenLocked)
+        frontmostFocus = focus
+        onFocusChanged?(focus)
 
         guard let adminCall else { return }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "enabled": enabled,
             "accessibilityTrusted": accessibilityTrusted,
             "screenLocked": screenLocked,
             "apps": detectedApps.map { $0.toPayload() },
         ]
+        if let focus {
+            payload["focus"] = focus.toPayload()
+        }
         adminCall("POST", "/admin/desktop-bridge/heartbeat", payload) { [weak self] code, _, err in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1053,5 +1308,16 @@ final class DesktopBridgeController: ObservableObject {
             }
             observers.append(obs)
         }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let actObs = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAndSendHeartbeat()
+            }
+        }
+        workspaceObservers.append(actObs)
     }
 }

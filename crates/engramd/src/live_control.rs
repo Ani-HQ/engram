@@ -4011,14 +4011,25 @@ mod hub_mux {
                     })
                     .unwrap_or_default();
 
+            let active_terminals: HashMap<String, crate::hub::TerminalFocusContext> = self
+                .hub
+                .active_sessions
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .filter_map(|(k, info)| info.terminal.clone().map(|t| (k.clone(), t)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             for (id, session) in &self.sessions {
-                let (runtime, repo, sid_opt) = match &session.view.source {
+                let (runtime, repo, sid_opt, mac_key_opt) = match &session.view.source {
                     Source::Mac {
+                        key,
                         runtime,
                         repo,
                         sid,
-                        ..
-                    } => (runtime.clone(), repo.clone(), sid.clone()),
+                    } => (runtime.clone(), repo.clone(), sid.clone(), key.clone()),
                     Source::Pty { .. } => {
                         let clean_repo = session
                             .view
@@ -4033,7 +4044,7 @@ mod hub_mux {
                                     .map(str::to_string)
                             })
                             .unwrap_or_else(|| "terminal".to_string());
-                        ("pty".to_string(), clean_repo, None)
+                        ("pty".to_string(), clean_repo, None, None)
                     }
                 };
                 let recent_entries = self.transcript_watcher.recent_entries(id, 8);
@@ -4219,12 +4230,19 @@ mod hub_mux {
                     "{runtime}::{repo_key}::{}",
                     sid_opt.as_deref().unwrap_or(id.as_str())
                 );
+                let mac_focused = {
+                    let term_ref = mac_key_opt.as_deref().and_then(|k| active_terminals.get(k));
+                    crate::desktop_bridge::with_desktop_bridge(|db| {
+                        db.is_agent_focused(&runtime, None, Some(repo.as_str()), term_ref, now)
+                    })
+                };
                 let mut snapshot = crate::super_agent::LiveActivitySnapshot {
                     phase,
                     detail,
                     tool,
                     since_ms,
                     latest_feed,
+                    mac_focused,
                 };
 
                 if let Ok(mut store) = crate::super_agent::global_live_activity().lock() {
@@ -4252,6 +4270,7 @@ mod hub_mux {
                     "detail": snapshot.detail,
                     "tool": snapshot.tool,
                     "latestFeed": snapshot.latest_feed,
+                    "macFocused": snapshot.mac_focused,
                 }))
                 .unwrap_or_default();
                 let changed =

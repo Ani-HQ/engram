@@ -70,6 +70,13 @@ describe("native approval scope and authentication", () => {
     const interactiveQ = { ...row, kind: "question", native_options: [{ id: "answer:0", label: "Canary", decision: "approve", interactive: true }] };
     expect(reviewUnavailable(interactiveQ, runtime, person, now)).toBeNull();
     expect(reviewUnavailable({ ...row, kind: "question", native_options: [{ id: "answer:0", label: "Canary", decision: "approve", interactive: false }] }, runtime, person, now)).toContain("native agent");
+
+    const suppressed = parseNativeRequest({ ...request, suppressPush: true }, now);
+    const unsuppressed = parseNativeRequest({ ...request, suppressPush: false }, now);
+    expect(suppressed.suppressPush).toBe(true);
+    expect(unsuppressed.suppressPush).toBe(false);
+    expect(suppressed.fingerprint).toBe(unsuppressed.fingerprint);
+    expect(() => parseNativeRequest({ ...request, suppressPush: "yes" }, now)).toThrow("boolean");
   });
 });
 

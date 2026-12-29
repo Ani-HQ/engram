@@ -2648,7 +2648,37 @@ fn post_runtime_request_with_fallback(
         Some(pub_body),
         timeout_ms,
     );
-    if matches!(&first, Ok(r) if r.status == 400) && pub_body.get("nativeOptions").is_some() {
+    if matches!(&first, Ok(r) if r.status == 400)
+        && (pub_body.get("suppressPush").is_some() || pub_body.get("nativeOptions").is_some())
+    {
+        if pub_body.get("suppressPush").is_some() {
+            let mut stripped = pub_body.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("suppressPush");
+            }
+            let second = runtime_request(
+                host,
+                secret,
+                "POST",
+                "/api/execution-runtime/requests",
+                Some(&stripped),
+                timeout_ms,
+            );
+            if !matches!(&second, Ok(r) if r.status == 400) || stripped.get("nativeOptions").is_none() {
+                return second;
+            }
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("nativeOptions");
+            }
+            return runtime_request(
+                host,
+                secret,
+                "POST",
+                "/api/execution-runtime/requests",
+                Some(&stripped),
+                timeout_ms,
+            );
+        }
         let mut stripped = pub_body.clone();
         if let Some(obj) = stripped.as_object_mut() {
             obj.remove("nativeOptions");
@@ -3614,6 +3644,9 @@ pub fn publish_native_question_alert_with_options(
         let sid_owned = sid;
         let dig_owned = operation_digest;
         let reason_owned = safe_reason;
+        let suppress_push = crate::desktop_bridge::with_desktop_bridge(|db| {
+            db.is_agent_focused(norm_rt, project.as_deref(), cwd, extra.terminal.as_ref(), now)
+        });
         thread::spawn(move || {
             if !remote_approvals_enabled(&arc_state) {
                 return;
@@ -3695,6 +3728,11 @@ pub fn publish_native_question_alert_with_options(
             if !safe_native_options.is_empty() {
                 if let (Some(obj), Ok(nval)) = (pub_body.as_object_mut(), serde_json::to_value(&safe_native_options)) {
                     obj.insert("nativeOptions".into(), nval);
+                }
+            }
+            if suppress_push {
+                if let Some(obj) = pub_body.as_object_mut() {
+                    obj.insert("suppressPush".into(), Value::Bool(true));
                 }
             }
             if let Ok(pub_resp) = post_runtime_request_with_fallback(
@@ -4475,6 +4513,14 @@ pub fn handle_permission_hook_with_probe(
             if !native_options.is_empty() {
                 if let (Some(obj), Ok(nval)) = (pub_body.as_object_mut(), serde_json::to_value(&native_options)) {
                     obj.insert("nativeOptions".into(), nval);
+                }
+            }
+            let suppress_push = crate::desktop_bridge::with_desktop_bridge(|db| {
+                db.is_agent_focused(&norm_rt, project.as_deref(), cwd.as_deref(), ticket.terminal.as_ref(), now)
+            });
+            if suppress_push {
+                if let Some(obj) = pub_body.as_object_mut() {
+                    obj.insert("suppressPush".into(), Value::Bool(true));
                 }
             }
             if let Ok(pub_resp) = post_runtime_request_with_fallback(

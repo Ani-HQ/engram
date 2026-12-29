@@ -47,9 +47,14 @@ final class AppModel: ObservableObject {
     @Published var handoffError: String?
     @Published var handoffInFlight = false
     @Published private(set) var uncertain: Set<String> = []
-    @Published var path: [Destination] = []
+    @Published var path: [Destination] = [] {
+        didSet {
+            clearNotificationsForFocusedDestination()
+        }
+    }
     @Published var problem: String?
     @Published var approval: Approval?
+    private(set) var isAppActive = false
     private var notified = Set<String>()
     private var lastRegisteredAPNsKey: String?
     private var scope = UUID()
@@ -116,6 +121,9 @@ final class AppModel: ObservableObject {
         notifications.onAction = { [weak self] id, requestID, action in await self?.handle(id, requestID: requestID, action) }
         notifications.onDeviceToken = { [weak self] _, _ in await self?.syncAPNsRegistration() }
         notifications.onRemoteAction = { [weak self] id, kind, action in await self?.handleRemote(id, kind, action) }
+        notifications.shouldSuppressPresentation = { [weak self] notification in
+            self?.shouldSuppressNotificationPresentation(notification) ?? false
+        }
         do { try configure(UserDefaults.standard.string(forKey: "gatewayURL") ?? "") }
         catch { problem = "Unlock your device and check the gateway in Settings." }
     }
@@ -869,10 +877,61 @@ final class AppModel: ObservableObject {
         return items
     }
 
+    func setAppActive(_ active: Bool) {
+        isAppActive = active
+        if active {
+            clearNotificationsForFocusedDestination()
+        }
+    }
+
+    private func isDestinationInFocusOnPhone(_ destination: Destination) -> Bool {
+        isAppActive && path.last == destination
+    }
+
+    private func clearNotificationsForFocusedDestination() {
+        guard isAppActive, let focused = path.last else { return }
+        let matchingIDs = alerts.compactMap { id, item in
+            item.destination == focused ? id : nil
+        }
+        if !matchingIDs.isEmpty {
+            notifications.remove(ids: matchingIDs)
+        }
+    }
+
+    private func shouldSuppressNotificationPresentation(_ notification: UNNotification) -> Bool {
+        guard isAppActive, let focused = path.last else { return false }
+        let request = notification.request
+        let userInfo = request.content.userInfo
+        if let edith = userInfo["edith"] as? [AnyHashable: Any],
+           let requestId = edith["requestId"] as? String,
+           !requestId.isEmpty {
+            if focused == .request(requestId) { return true }
+            if case .session(let openSessionID, _) = focused,
+               let req = requests.first(where: { $0.id == requestId }),
+               let reqSession = req.sessionId,
+               !reqSession.isEmpty,
+               relay.sessions.contains(where: { $0.id == openSessionID && ($0.id == reqSession || $0.gates.contains(where: { $0.id == requestId })) }) {
+                return true
+            }
+        }
+        if let requestID = userInfo["requestID"] as? String, !requestID.isEmpty, focused == .request(requestID) {
+            return true
+        }
+        if request.identifier.hasPrefix("edith.pending.") {
+            let alertID = String(request.identifier.dropFirst("edith.pending.".count))
+            if let item = alerts[alertID], item.destination == focused {
+                return true
+            }
+        }
+        return false
+    }
+
     private var relayAlerts: [String: AlertItem] {
         guard let workspace = gateway?.workspaceID, let activeHost else { return [:] }
         var items = [String: AlertItem]()
         for session in relay.sessions {
+            // Skip buzzing the phone when this exact agent is actively focused on the Mac.
+            if session.liveActivity?.macFocused == true { continue }
             for gate in session.gates where relay.permits(.decide(gate, .deny), in: session) {
                 let id = alertIdentifier([activeHost.id, session.id, String(session.epoch), gate.id,
                                           String(gate.bootEpoch), Data(gate.digest).gatewayHex], workspace: workspace)
@@ -899,6 +958,10 @@ final class AppModel: ObservableObject {
         notified.formIntersection(keys)
         guard [.authorized, .provisional, .ephemeral].contains(notifications.authorizationStatus) else { return }
         for (id, item) in current where notified.insert(id).inserted {
+            // Suppress local phone notification when this agent/request is already open in focus.
+            if isDestinationInFocusOnPhone(item.destination) {
+                continue
+            }
             Task { [weak self] in
                 guard let self, self.notified.contains(id) else { return }
                 await self.notifications.schedule(id: id, kind: item.kind, requestID: item.requestID)
