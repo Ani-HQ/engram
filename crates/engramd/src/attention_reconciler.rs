@@ -1259,6 +1259,7 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
     let mut next_active: HashMap<(String, String), ActiveReconciledAlert> = HashMap::new();
     let mut settled_any = false;
     let mut live_pending_sessions: HashSet<(String, String)> = HashSet::new();
+    let mut live_pending_repos: HashSet<String> = HashSet::new();
     let mut tickets_status: HashMap<String, String> = HashMap::new();
 
     if let Ok(guard) = state.pending_permissions.lock() {
@@ -1266,6 +1267,12 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
             tickets_status.insert(t.local_id.clone(), t.status.clone());
             if t.status == "pending" && t.expires_at_ms > now {
                 live_pending_sessions.insert((normalize_runtime_id(&t.runtime), t.session_id.clone()));
+                if let Some(ref rk) = t.repo_key.as_ref().filter(|s| !s.is_empty()) {
+                    live_pending_repos.insert((*rk).clone());
+                }
+                if let Some(ref cwd) = t.cwd.as_ref().filter(|s| !s.is_empty()) {
+                    live_pending_repos.insert(canonical_repo_key(Path::new(cwd)));
+                }
             }
         }
     }
@@ -1307,6 +1314,17 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
     let device_name = computer_name();
     for (key, cand) in candidates {
         if next_active.contains_key(&key) || live_pending_sessions.contains(&key) {
+            continue;
+        }
+        // Avoid double-alerting when a wrapped PTY session (`runtime = "pty"`) already has an
+        // active hook/log/transcript alert for the same repo.
+        if cand.source == "pty_prompt"
+            && cand
+                .cwd
+                .as_deref()
+                .map(|c| canonical_repo_key(Path::new(c)))
+                .is_some_and(|rk| live_pending_repos.contains(&rk))
+        {
             continue;
         }
         if dismissed

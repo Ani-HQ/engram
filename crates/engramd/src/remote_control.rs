@@ -2334,16 +2334,25 @@ pub fn reconcile_or_keep_cloud_attention_item(
             .find(|r| r.runtime_id == runtime_id)
             .cloned();
         if let Some(rtc) = own_rt {
-            let still_active_locally = state
-                .pending_permissions
-                .lock()
-                .ok()
-                .map(|g| {
-                    g.values()
-                        .any(|t| t.status == "pending" && t.native_request_id == native_req_id)
-                })
-                .unwrap_or(false);
-            if !still_active_locally {
+            let mut still_active_locally = false;
+            if let Ok(mut g) = state.pending_permissions.lock() {
+                if let Some(existing) = g
+                    .values_mut()
+                    .find(|t| t.status == "pending" && t.native_request_id == native_req_id)
+                {
+                    still_active_locally = true;
+                    // Backfill cloud_request_id so future overview merges skip immediately.
+                    if existing.cloud_request_id.is_none() {
+                        existing.cloud_request_id = Some(id.to_string());
+                    }
+                }
+            }
+            if still_active_locally {
+                // Already emitted from `list_local_pending_approvals_json`; never duplicate as a
+                // second `ear_*` entry while cloud_request_id is being backfilled.
+                return false;
+            }
+            {
                 let session_id = req_item
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -3558,12 +3567,17 @@ pub fn publish_native_question_alert_with_options(
             }
             if existing.kind == "permission"
                 && event == "Notification"
-                && now.saturating_sub(existing.created_at_ms) <= 95_000
+                && now.saturating_sub(existing.created_at_ms) <= 10 * 60_000
             {
                 return None;
             }
-            if existing.kind == "question" && now.saturating_sub(existing.created_at_ms) <= 20_000 {
-                if existing.summary == summary || is_generic_idle_notif {
+            if existing.kind == "question" && now.saturating_sub(existing.created_at_ms) <= 10 * 60_000 {
+                // Never let a generic/secondary Notification hook supersede and re-buzz an
+                // already-pending question (e.g. PreToolUse/PermissionRequest/Stop/Reconciler).
+                if event == "Notification"
+                    || existing.summary.trim().eq_ignore_ascii_case(summary.trim())
+                    || is_generic_idle_notif
+                {
                     return None;
                 }
             }
@@ -3647,7 +3661,28 @@ pub fn publish_native_question_alert_with_options(
         let suppress_push = crate::desktop_bridge::with_desktop_bridge(|db| {
             db.is_agent_focused(norm_rt, project.as_deref(), cwd, extra.terminal.as_ref(), now)
         });
+        let defer_for_permission_upgrade = norm_rt == "claude-code"
+            && event == "PreToolUse"
+            && matches!(tool_name, "AskUserQuestion" | "ExitPlanMode");
         thread::spawn(move || {
+            if defer_for_permission_upgrade {
+                // Claude Code fires `PermissionRequest` ~50-250ms after `PreToolUse` for
+                // interactive tools. Wait briefly so if `PermissionRequest` upgrades this
+                // ticket in-place we send ONE single cloud push instead of two.
+                thread::sleep(Duration::from_millis(600));
+                let still_same_ticket = arc_state
+                    .pending_permissions
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| {
+                        g.get(&lid_owned).is_some_and(|t| {
+                            t.status == "pending" && t.native_request_id == nat_owned
+                        })
+                    });
+                if !still_same_ticket {
+                    return;
+                }
+            }
             if !remote_approvals_enabled(&arc_state) {
                 return;
             }
@@ -4400,13 +4435,25 @@ pub fn handle_permission_hook_with_probe(
 
     // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!),
     // while settling any older abandoned pending prompt from the exact same session.
+    // If a fresh `PreToolUse` ticket for the exact same tool arrived within 10s, reuse its
+    // `local_id` so the Mac HUD upgrades in-place instead of popping a duplicate alert & sound.
     let mut superseded_acks: Vec<(String, String, String, String)> = Vec::new();
+    let mut effective_local_id = local_id.clone();
     if let Ok(mut guard) = state.pending_permissions.lock() {
-        for old in guard.values_mut() {
+        let mut upgrade_key: Option<String> = None;
+        for (k, old) in guard.iter_mut() {
             if matches!(old.status.as_str(), "pending" | "response_window_ended")
                 && old.runtime == norm_rt
                 && old.session_id == session_id
             {
+                if upgrade_key.is_none()
+                    && old.status == "pending"
+                    && old.event == "PreToolUse"
+                    && old.tool_name == tool_name
+                    && now.saturating_sub(old.created_at_ms) <= 10_000
+                {
+                    upgrade_key = Some(k.clone());
+                }
                 old.status = "answered_elsewhere".into();
                 if let Some(ref prod) = old.cloud_runtime_product {
                     superseded_acks.push((
@@ -4418,8 +4465,13 @@ pub fn handle_permission_hook_with_probe(
                 }
             }
         }
-        guard.insert(local_id.clone(), ticket.clone());
+        if let Some(reuse_id) = upgrade_key {
+            effective_local_id = reuse_id;
+            ticket.local_id = effective_local_id.clone();
+        }
+        guard.insert(effective_local_id.clone(), ticket.clone());
     }
+    let local_id = effective_local_id;
     persist_pending_alerts(state);
     if !superseded_acks.is_empty() {
         if let Ok(Some(cred_snap)) = state.credentials.load() {
@@ -5072,6 +5124,61 @@ mod tests {
             "operationDigest": "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2"
         });
         assert!(reconcile_or_keep_cloud_attention_item(&state, &cred, &local_set, &remote_openclaw));
+
+        // Own pending local ticket matched by `nativeRequestId` (before cloud_request_id backfill)
+        // must backfill cloud_request_id and return false so overview never duplicates it!
+        state.pending_permissions.lock().unwrap().insert(
+            "lqn_active_1".into(),
+            LocalPermissionTicket {
+                local_id: "lqn_active_1".into(),
+                native_request_id: "hook_active1111111111111111".into(),
+                kind: "question".into(),
+                runtime: "claude-code".into(),
+                agent_label: "Claude Code".into(),
+                event: "PreToolUse".into(),
+                session_id: "sess_dup_check".into(),
+                cwd: Some("/work/engram".into()),
+                repo_key: Some("/work/engram".into()),
+                project: Some("engram".into()),
+                title: "Question".into(),
+                summary: "Ship now?".into(),
+                tool_name: "AskUserQuestion".into(),
+                command: None,
+                operation: json!({"tool":"AskUserQuestion"}),
+                operation_digest: "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2".into(),
+                cloud_request_id: None,
+                cloud_decision_id: None,
+                cloud_runtime_product: None,
+                status: "pending".into(),
+                decision: None,
+                steering_note: None,
+                remember_rule: false,
+                created_at_ms: now_ms(),
+                expires_at_ms: now_ms() + 60_000,
+                decided_at_ms: None,
+                reason: None,
+                terminal: None,
+                native_options: Vec::new(),
+                permission_suggestions: Vec::new(),
+                raw_tool_input: None,
+                interactive_question_key: None,
+                selected_option_id: None,
+                custom_answer_text: None,
+                interactive_answer: false,
+            },
+        );
+        let active_cloud_dup = json!({
+            "id": "ear_active1111111111111111111111111",
+            "runtimeId": "ert_own11111111111111111111111111111",
+            "nativeRequestId": "hook_active1111111111111111",
+            "sessionId": "sess_dup_check",
+            "operationDigest": "6a302fe8b864d466482e83aefda7ab0f45587c25d9a04bf95e84d9d7699869e2"
+        });
+        assert!(!reconcile_or_keep_cloud_attention_item(&state, &cred, &local_set, &active_cloud_dup));
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get("lqn_active_1").and_then(|t| t.cloud_request_id.as_deref()),
+            Some("ear_active1111111111111111111111111")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

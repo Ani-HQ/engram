@@ -947,12 +947,77 @@ final class AppModel: ObservableObject {
         return items
     }
 
+    /// Returns true if a live relay gate is already represented by a pending gateway
+    /// `AttentionRequest` (which already delivers via APNs or `gatewayAlerts`), preventing
+    /// duplicate local notifications for the same underlying prompt.
+    func relayGateCoveredByPendingGatewayRequest(session: LiveSession, gate: SessionGate) -> Bool {
+        let gateRepo = gate.shortRepoName?.lowercased()
+        let gateHeadline = gate.displayHeadline.lowercased()
+        for req in pending {
+            if let reqSid = req.sessionId, !reqSid.isEmpty, reqSid == session.id {
+                return true
+            }
+            let sameProduct = req.productDisplayName.caseInsensitiveCompare(session.displayTitle) == .orderedSame
+            if !sameProduct { continue }
+            if let gateRepo, !gateRepo.isEmpty,
+               let reqProj = req.project?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !reqProj.isEmpty,
+               reqProj == gateRepo || reqProj.hasSuffix("/\(gateRepo)") {
+                return true
+            }
+            let reqHeadline = req.displayHeadline.lowercased()
+            if !gateHeadline.isEmpty && !reqHeadline.isEmpty &&
+                (gateHeadline.contains(reqHeadline.prefix(32)) || reqHeadline.contains(gateHeadline.prefix(32))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var localNotificationTargets: [String: AlertItem] {
+        var targets: [String: AlertItem] = [:]
+        // When APNs push is active, the gateway already delivers push alerts for every pending
+        // gateway request — never schedule a second duplicate local notification for them.
+        if !notifications.isPushActive {
+            for (id, item) in gatewayAlerts {
+                targets[id] = item
+            }
+        }
+        guard let workspace = gateway?.workspaceID, let activeHost else { return targets }
+        for session in relay.sessions {
+            if session.liveActivity?.macFocused == true { continue }
+            // When APNs push is active, non-PTY session gates (which originate from engramd's
+            // local/cloud permission tickets) already deliver via APNs before the 15s inbox poll
+            // completes — only schedule local alerts for pure LivePty gates that bypass Gateway.
+            if notifications.isPushActive && session.tier != "LivePty" {
+                continue
+            }
+            for gate in session.gates where relay.permits(.decide(gate, .deny), in: session) {
+                // Skip scheduling a local relay alert when a pending gateway request already
+                // covers this gate (either via APNs push or via `gatewayAlerts` above).
+                if relayGateCoveredByPendingGatewayRequest(session: session, gate: gate) {
+                    continue
+                }
+                let id = alertIdentifier([activeHost.id, session.id, String(session.epoch), gate.id,
+                                          String(gate.bootEpoch), Data(gate.digest).gatewayHex], workspace: workspace)
+                let kind: NotificationManager.Kind = gate.kind == "Question" ? .question :
+                    (gate.kind == "Permission" && gate.taint.isEmpty ? .permission : .review)
+                targets[id] = AlertItem(kind: kind, destination: .session(session.id, session.epoch),
+                                        detail: gate.summary, requestID: nil) { [weak self] choice, updateProblem in
+                    guard let self else { return "This request is no longer available." }
+                    return await self.sendAttempt(.decide(gate, choice), to: session, updateProblem: updateProblem)
+                }
+            }
+        }
+        return targets
+    }
+
     private var alerts: [String: AlertItem] {
         gatewayAlerts.merging(relayAlerts) { _, relay in relay }
     }
 
     func syncNotifications() {
-        let current = alerts
+        let current = localNotificationTargets
         let keys = Set(current.keys)
         notifications.remove(ids: Array(notified.subtracting(keys)))
         notified.formIntersection(keys)

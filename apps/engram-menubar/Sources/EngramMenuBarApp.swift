@@ -2746,9 +2746,11 @@ final class DaemonController: ObservableObject {
                             NSSound(named: NSSound.Name("Pop"))?.play()
                         }
                     }
-                    // Mark seen once presented in the floating HUD so a denied macOS notification
-                    // center permission cannot re-pop and chime on every subsequent refresh.
+                    // When the floating Edith HUD is active, do NOT also submit a macOS
+                    // Notification Center alert — for a background LSUIElement app macOS skips
+                    // `willPresent` and would show a second duplicate system banner on top of the HUD.
                     seenRemoteAlertKeys.insert(key)
+                    continue
                 }
 
                 let content = UNMutableNotificationContent()
