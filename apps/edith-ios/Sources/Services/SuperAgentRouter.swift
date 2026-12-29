@@ -154,7 +154,7 @@ enum SuperAgentRouter {
         var lines: [String] = []
         for s in sessions where !s.gates.isEmpty {
             if let g = s.gates.first(where: { !$0.submitted && $0.expiresAt > .now }) {
-                lines.append("Needs approval · \(s.displayTitle) — \(g.parsedSummary.body)")
+                lines.append("Needs approval · \(s.displayTitle) — \(g.displayHeadline)")
             }
         }
         for s in sessions.prefix(4) {

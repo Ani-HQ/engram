@@ -102,7 +102,9 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
     }
 
     var displayHeadline: String {
-        if isCommandHeadline, let commandPreview { return commandPreview }
+        if isCommandHeadline, let commandPreview {
+            return SessionGate.sanitizeRawSummary(commandPreview)
+        }
         let genericNativeTitles: Set<String> = [
             "Review permission in the native agent",
             "Answer in the native agent"
@@ -111,9 +113,9 @@ struct AttentionRequest: Decodable, Identifiable, Equatable {
         if (isGenericReportedTitle || genericNativeTitles.contains(title)),
            !trimmedSummary.isEmpty,
            trimmedSummary != "Review this request in the native agent." {
-            return trimmedSummary
+            return SessionGate.cleanProseHeadline(trimmedSummary)
         }
-        return title
+        return SessionGate.cleanProseHeadline(title)
     }
 
     static func normalizeProductCopy(_ text: String) -> String {

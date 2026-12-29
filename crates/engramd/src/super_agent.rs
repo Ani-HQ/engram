@@ -50,6 +50,7 @@ pub struct StoredSessionActivity {
     pub sid: Option<String>,
     pub snapshot: LiveActivitySnapshot,
     pub feed: Vec<LiveFeedLine>,
+    pub pty_tail: Vec<String>,
     pub updated_at_ms: i64,
 }
 
@@ -70,6 +71,21 @@ impl LiveActivityStore {
         feed: Vec<LiveFeedLine>,
         now_ms: i64,
     ) {
+        self.record_with_pty_tail(key, runtime, repo_key, sid, snapshot, feed, Vec::new(), now_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_pty_tail(
+        &mut self,
+        key: String,
+        runtime: String,
+        repo_key: String,
+        sid: Option<String>,
+        snapshot: LiveActivitySnapshot,
+        feed: Vec<LiveFeedLine>,
+        pty_tail: Vec<String>,
+        now_ms: i64,
+    ) {
         if !self.by_session.contains_key(&key) {
             while self.by_session.len() >= MAX_LIVE_ACTIVITY_SESSIONS {
                 if let Some(oldest) = self.order.pop_front() {
@@ -88,6 +104,7 @@ impl LiveActivityStore {
                 sid,
                 snapshot,
                 feed: feed.into_iter().take(MAX_ACTIVITY_FEED_LINES).collect(),
+                pty_tail: pty_tail.into_iter().take(16).collect(),
                 updated_at_ms: now_ms,
             },
         );

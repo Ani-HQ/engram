@@ -761,7 +761,7 @@ struct EdithSuperAgentOverlay: View {
                     tone: approve ? .accent : .danger,
                     icon: approve ? "shield-check" : "shield-alert"
                 )
-                Text("\(session.displayTitle): \(gate.parsedSummary.body)")
+                Text("\(session.displayTitle): \(gate.displayHeadline)")
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                     .multilineTextAlignment(.center)

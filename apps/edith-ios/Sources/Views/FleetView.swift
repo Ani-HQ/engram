@@ -91,8 +91,16 @@ struct FleetView: View {
                     }
                 }
                 .padding(.top, DS.s2)
-                .padding(.bottom, 96)
+                .padding(.bottom, 132)
                 .edithContentWidth(DS.maxContentWidth + DS.s10)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Color.clear
+                    .frame(height: 1)
+                    .background {
+                        Theme.paper.opacity(0.96)
+                            .ignoresSafeArea(edges: .top)
+                    }
             }
             .background(Theme.paper)
             .foregroundStyle(Theme.ink)
@@ -452,7 +460,11 @@ struct FleetView: View {
             .padding(.horizontal, DS.s4)
             .padding(.vertical, DS.s3)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.accentTint)
+            .background {
+                // Explicit Rectangle avoids iOS 26 concentric corner rounding inside GroupedListCard,
+                // keeping top corners flush with the outer card clip and bottom corners sharp on the divider.
+                Rectangle().fill(Theme.accentTint)
+            }
 
             InsetDivider(color: Theme.accent.opacity(0.18))
 
@@ -465,7 +477,7 @@ struct FleetView: View {
                     let segments = [gateItem.session.displayTitle, gateItem.gate.shortRepoName].compactMap { $0 }
                     NavigationLink(value: Destination.session(gateItem.session.id, gateItem.session.epoch)) {
                         AttentionRow(
-                            headline: gateItem.gate.parsedSummary.body,
+                            headline: gateItem.gate.displayHeadline,
                             metadata: segments.joined(separator: " · "),
                             metadataSegments: segments,
                             isCommand: gateItem.gate.bodyIsCode,

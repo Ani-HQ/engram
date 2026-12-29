@@ -238,7 +238,7 @@ struct SessionDetailView: View {
             $0.sessionId == id && $0.host == model.activeHost?.hostID && $0.needsReview
         }
         let reviewCount = activeGates.count + sessionRequests.count
-        let firstHeadline = activeGates.first?.parsedSummary.body ?? sessionRequests.first?.displayHeadline ?? "Review request"
+        let firstHeadline = activeGates.first?.displayHeadline ?? sessionRequests.first?.displayHeadline ?? "Review request"
         let hasSurfaces = !session.surfaces.isEmpty
         let pane = activeTerminalPane(for: session)
 
@@ -1454,7 +1454,9 @@ struct HandoffSheet: View {
                             .padding(.horizontal, DS.s4)
                             .padding(.vertical, DS.s3)
                             .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-                            .background(isSelected ? Theme.accentTint.opacity(0.45) : Color.clear)
+                            .background {
+                                Rectangle().fill(isSelected ? Theme.accentTint.opacity(0.45) : Color.clear)
+                            }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactilePressStyle(cornerRadius: 0))

@@ -940,7 +940,7 @@ fn validate_spawn_operation(op: &OperationSpec) -> LiveResult<()> {
 }
 
 fn is_spoofing_char(c: char) -> bool {
-    c.is_control()
+    (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         || matches!(
             c,
             '\u{00AD}'
@@ -956,9 +956,28 @@ fn is_spoofing_char(c: char) -> bool {
 }
 
 pub(crate) fn sanitize_summary(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_spoofing_char(c) { '\u{FFFD}' } else { c })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for c in text.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if is_spoofing_char(c) {
+            out.push('\u{FFFD}');
+            prev_space = false;
+        } else if c == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn resolve_trusted_binary(candidates: &[&'static str], fallback_name: &str) -> LiveResult<&'static str> {
@@ -4138,13 +4157,25 @@ mod hub_mux {
                     }
                 }
 
+                let pty_tail: Vec<String> = if matches!(session.view.source, Source::Pty { .. }) {
+                    self.pty_feed
+                        .get(id)
+                        .map(|(lines, _)| lines.iter().cloned().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 if feed.is_empty()
                     && matches!(session.view.source, Source::Pty { .. })
                     && let Some((lines, last_ts)) = self.pty_feed.get(id)
                     && !lines.is_empty()
                 {
                     since_ms = (*last_ts).max(0);
-                    for line in lines {
+                    let skip = lines
+                        .len()
+                        .saturating_sub(crate::super_agent::MAX_ACTIVITY_FEED_LINES);
+                    for line in lines.iter().skip(skip) {
                         feed.push(crate::super_agent::LiveFeedLine {
                             role: "tool_result".to_string(),
                             title: Some("Terminal".to_string()),
@@ -4203,13 +4234,14 @@ mod hub_mux {
                     {
                         snapshot.since_ms = prev.snapshot.since_ms;
                     }
-                    store.record(
+                    store.record_with_pty_tail(
                         store_key,
                         runtime.clone(),
                         repo_key,
                         sid_opt.clone(),
                         snapshot.clone(),
                         feed,
+                        pty_tail,
                         now,
                     );
                 }
@@ -4619,7 +4651,7 @@ mod hub_mux {
                             if entry.0.back().map(String::as_str) == Some(clean.as_str()) {
                                 continue;
                             }
-                            if entry.0.len() >= crate::super_agent::MAX_ACTIVITY_FEED_LINES {
+                            if entry.0.len() >= 16 {
                                 entry.0.pop_front();
                             }
                             entry.0.push_back(clean);
@@ -7219,6 +7251,14 @@ mod tests {
         assert_eq!(
             sanitize_summary("git \u{202E}status\u{200B} ok"),
             "git \u{FFFD}status\u{FFFD} ok"
+        );
+        assert_eq!(
+            sanitize_summary("Updated message for the thread:\n> since the india switch\r\n\tnow"),
+            "Updated message for the thread: > since the india switch now"
+        );
+        assert_eq!(
+            sanitize_summary("bad\u{0000}ctrl\u{001B}[31m"),
+            "bad\u{FFFD}ctrl\u{FFFD}[31m"
         );
     }
 

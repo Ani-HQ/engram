@@ -271,7 +271,7 @@ struct AttentionInboxView: View {
                             let segments = [item.session.displayTitle, item.gate.shortRepoName].compactMap { $0 }
                             NavigationLink(value: Destination.session(item.session.id, item.session.epoch)) {
                                 AttentionRow(
-                                    headline: item.gate.parsedSummary.body,
+                                    headline: item.gate.displayHeadline,
                                     metadata: segments.joined(separator: " · "),
                                     metadataSegments: segments,
                                     isCommand: item.gate.bodyIsCode,

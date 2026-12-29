@@ -77,13 +77,49 @@ struct SessionGate: Identifiable, Equatable {
     var expiresAt: Date { Date(timeIntervalSince1970: TimeInterval(expiryMS) / 1000) }
 
     var parsedSummary: (prefix: String?, body: String) {
-        guard let range = summary.range(of: " · ") else { return (nil, summary) }
-        let rawPrefix = summary[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawBody = summary[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = summary.replacingOccurrences(of: "\u{FFFD}", with: "\n")
+        guard let range = cleaned.range(of: " · ") else { return (nil, cleaned) }
+        let rawPrefix = cleaned[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBody = cleaned[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawPrefix.isEmpty, rawPrefix.count <= 32, !rawPrefix.contains("\n"), !rawBody.isEmpty else {
-            return (nil, summary)
+            return (nil, cleaned)
         }
         return (rawPrefix, rawBody)
+    }
+
+    /// Clean single/two-line headline for compact cards: preserves literal shell commands
+    /// (never stripping `>` redirections) while removing replacement characters and
+    /// markdown quote/bold artifacts from prose headlines.
+    var displayHeadline: String {
+        let body = parsedSummary.body
+        guard !bodyIsCode else { return Self.sanitizeRawSummary(body) }
+        return Self.cleanProseHeadline(body)
+    }
+
+    static func sanitizeRawSummary(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\u{FFFD}", with: " ")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func cleanProseHeadline(_ raw: String) -> String {
+        var text = sanitizeRawSummary(raw)
+        while text.hasPrefix("> ") {
+            text = String(text.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        text = text.replacingOccurrences(of: ": > ", with: ": ")
+        text = text.replacingOccurrences(of: ":> ", with: ": ")
+        text = text.replacingOccurrences(of: "**", with: "")
+        return text
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var displayKindTitle: String {

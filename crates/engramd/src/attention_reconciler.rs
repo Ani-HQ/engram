@@ -6,6 +6,7 @@
 //! authoritative waiting-state signals across every runtime:
 //!   - Observer A: `active_sessions` waiting/blocked backstop (active wait events only)
 //!   - Observer B: Antigravity SQLite `conversation_summaries` (`has_waiting_steps`)
+//!   - Observer B2: Antigravity CLI confirmation log (`tool_confirmation_manager.go` surfacing/responding)
 //!   - Observer C: Transcript tail unanswered interactive tool calls (`AskUserQuestion`,
 //!     `ask_question`, `ExitPlanMode`, `request_user_input`)
 //!   - Observer D: Desktop AX `activity_phase == "waiting"` & settled PTY terminal prompts
@@ -35,6 +36,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const ACTIVE_WAIT_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 const AGY_DB_MAX_AGE_MS: i64 = 30 * 60 * 1000;
+const AGY_LOG_TAIL_BYTES: u64 = 128 * 1024;
+const AGY_LOG_MAX_FILES: usize = 8;
 const PTY_SETTLE_MIN_MS: i64 = 3_500;
 const PTY_SETTLE_MAX_MS: i64 = 10 * 60 * 1000;
 const DISMISS_TTL_MS: i64 = 8 * 60 * 60 * 1000;
@@ -235,6 +238,9 @@ pub fn looks_like_interactive_terminal_prompt(lines: &[String]) -> bool {
         .join("\n");
     if joined.contains("do you want to proceed")
         || joined.contains("requires confirmation")
+        || joined.contains("requesting permission for:")
+        || joined.contains("run this command?")
+        || joined.contains("yes, run command")
         || joined.contains("allow once")
         || joined.contains("press enter to continue")
         || joined.contains("[y/n]")
@@ -243,8 +249,39 @@ pub fn looks_like_interactive_terminal_prompt(lines: &[String]) -> bool {
         return true;
     }
     let has_yes = joined.contains("1. yes") || joined.contains("> 1. yes");
-    let has_no = joined.contains("2. no") || joined.contains("> 2. no");
-    has_yes && has_no
+    let has_no = joined.contains("2. no")
+        || joined.contains("> 2. no")
+        || joined.contains("3. no")
+        || joined.contains("4. no")
+        || joined.contains("no, cancel");
+    if has_yes && has_no {
+        return true;
+    }
+    let has_needs_you = joined.contains("needs you")
+        && (joined.contains("⚑") || joined.contains("navigate") || joined.contains("esc to cancel"));
+    has_needs_you
+}
+
+fn extract_pty_prompt_options(lines: &[String]) -> Vec<String> {
+    let mut opts = Vec::new();
+    for raw in lines {
+        let trimmed = raw.trim().trim_start_matches(['>', '›', '▸', '•', ' ']).trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0].is_ascii_digit()
+            && bytes[1] == b'.'
+            && bytes[2] == b' '
+        {
+            let label = sanitize_activity_text(trimmed[3..].trim(), 90);
+            if !label.is_empty() && !opts.contains(&label) {
+                opts.push(label);
+                if opts.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    opts
 }
 
 /// Observer A: active_sessions waiting/blocked backstop for active wait events only.
@@ -461,6 +498,393 @@ fn read_tail_lines(path: &Path) -> Vec<String> {
     lines
 }
 
+fn read_tail_lines_with_limit(path: &Path, max_bytes: u64) -> Vec<String> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if len > max_bytes && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_uuid_after(line: &str, marker: &str) -> Option<String> {
+    let rest = line.split_once(marker)?.1;
+    let cand = rest.get(0..36)?;
+    is_uuid_like(cand).then(|| cand.to_string())
+}
+
+fn parse_agy_surfacing_line(line: &str) -> Option<(String, u64)> {
+    let after = line.split_once("Surfacing tool confirmation:")?.1.trim();
+    let (tool, rest) = if let Some(quoted) = after.strip_prefix('"') {
+        let (t, r) = quoted.split_once('"')?;
+        (t.trim().to_string(), r.trim())
+    } else {
+        let (t, r) = after.split_once(" at step ")?;
+        (t.trim().to_string(), r.trim())
+    };
+    let step_str = rest
+        .strip_prefix("at step ")
+        .unwrap_or(rest)
+        .split_whitespace()
+        .next()?;
+    let step: u64 = step_str.parse().ok()?;
+    Some((tool, step))
+}
+
+fn parse_agy_confirmation_resolved_step(line: &str) -> Option<(Option<String>, u64)> {
+    if let Some(after) = line.split_once("Responding to tool confirmation:") {
+        let tail = after.1;
+        let conv_id = extract_uuid_after(tail, "convID=");
+        let step_part = tail.split_once("stepIdx=")?.1;
+        let digits: String = step_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let step: u64 = digits.parse().ok()?;
+        return Some((conv_id, step));
+    }
+    if let Some(after) = line.split_once("Tool confirmation for conversation ") {
+        let tail = after.1;
+        let conv_id = tail.get(0..36).filter(|s| is_uuid_like(s)).map(str::to_string);
+        let step_part = tail.split_once(" step ")?.1;
+        let digits: String = step_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let step: u64 = digits.parse().ok()?;
+        return Some((conv_id, step));
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct AgyDbConversationRow {
+    conv_id: String,
+    parent_id: String,
+    step_count: i64,
+    status: String,
+    killed: i64,
+    cwd: Option<String>,
+}
+
+fn load_agy_cli_db_rows(home: &Path) -> HashMap<String, AgyDbConversationRow> {
+    let mut map = HashMap::new();
+    let db_path = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    if !db_path.is_file() {
+        return map;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return map;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, parent_conversation_id, step_count, status, killed, workspace_uris \
+         FROM conversation_summaries \
+         ORDER BY last_modified_time DESC LIMIT 40",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1).unwrap_or_default(),
+            row.get::<_, i64>(2).unwrap_or(0),
+            row.get::<_, String>(3).unwrap_or_default(),
+            row.get::<_, i64>(4).unwrap_or(0),
+            row.get::<_, String>(5).unwrap_or_default(),
+        ))
+    }) else {
+        return map;
+    };
+    for (conv_id, parent_id, step_count, status, killed, ws_uris) in rows.flatten() {
+        if conv_id.is_empty() {
+            continue;
+        }
+        let cwd = first_workspace_path_from_uris(&ws_uris);
+        map.insert(
+            conv_id.clone(),
+            AgyDbConversationRow {
+                conv_id,
+                parent_id,
+                step_count,
+                status,
+                killed,
+                cwd,
+            },
+        );
+    }
+    map
+}
+
+fn inspect_agy_transcript_for_step(
+    home: &Path,
+    conv_id: &str,
+    step: u64,
+    tool_label: &str,
+) -> (bool, Option<String>) {
+    let tr_path = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conv_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    if !tr_path.is_file() {
+        return (false, None);
+    }
+    let lines = read_tail_lines(&tr_path);
+    let mut step_already_finished = false;
+    let mut extracted_detail: Option<String> = None;
+    let want_bash = tool_label.eq_ignore_ascii_case("bash");
+
+    for raw in lines.into_iter().rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step_idx = obj.get("step_index").and_then(Value::as_u64);
+        let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+        if step_idx == Some(step) && matches!(status, "DONE" | "ERROR" | "CANCELED" | "CANCELLED") {
+            step_already_finished = true;
+            break;
+        }
+        if extracted_detail.is_none() && obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs.iter().rev() {
+                    let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = tc.get("args").or_else(|| tc.get("arguments")).unwrap_or(&Value::Null);
+                    let matches_tool = if want_bash {
+                        name == "run_command" || name.eq_ignore_ascii_case("bash")
+                    } else {
+                        name.eq_ignore_ascii_case(tool_label)
+                            || (tool_label.eq_ignore_ascii_case("edit")
+                                && matches!(name, "edit_file" | "write_file" | "replace_file_content"))
+                    };
+                    if matches_tool {
+                        let raw_detail = args
+                            .get("CommandLine")
+                            .or_else(|| args.get("command"))
+                            .or_else(|| args.get("Path"))
+                            .or_else(|| args.get("TargetFile"))
+                            .or_else(|| args.get("question"))
+                            .or_else(|| args.get("prompt"))
+                            .and_then(Value::as_str);
+                        if let Some(d) = raw_detail.map(str::trim).filter(|s| !s.is_empty()) {
+                            let redacted = crate::remote_control::redact_secrets(d);
+                            extracted_detail = Some(sanitize_activity_text(&redacted, 280));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (step_already_finished, extracted_detail)
+}
+
+/// Observer B2: Antigravity CLI tool confirmation log (`~/.gemini/antigravity-cli/log/cli-*.log`).
+/// Catches `run_command` / `Bash` / `Edit` / `Write` permission prompts surfaced by
+/// `tool_confirmation_manager.go` even in unwrapped `agy` CLI terminal sessions where
+/// `conversation_summaries.db` leaves `has_waiting_steps = 0`.
+fn collect_antigravity_cli_log_waits(
+    home: &Path,
+    now: i64,
+    out: &mut HashMap<(String, String), CandidateAlert>,
+) {
+    let log_dir = home.join(".gemini/antigravity-cli/log");
+    let Ok(entries) = fs::read_dir(&log_dir) else {
+        return;
+    };
+    let mut fresh_logs: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("cli-") || !name_str.ends_with(".log") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(mtime) = file_mtime_ms(&path) else {
+            continue;
+        };
+        if now.saturating_sub(mtime) > AGY_DB_MAX_AGE_MS {
+            continue;
+        }
+        fresh_logs.push((mtime, path));
+    }
+    if fresh_logs.is_empty() {
+        return;
+    }
+    fresh_logs.sort_by(|a, b| b.0.cmp(&a.0));
+    fresh_logs.truncate(AGY_LOG_MAX_FILES);
+
+    let db_rows = load_agy_cli_db_rows(home);
+
+    for (_mtime, log_path) in fresh_logs {
+        let lines = read_tail_lines_with_limit(&log_path, AGY_LOG_TAIL_BYTES);
+        if lines.is_empty() {
+            continue;
+        }
+        let mut pending: Option<(String, u64)> = None;
+        let mut log_conv_id: Option<String> = None;
+
+        for line in &lines {
+            for marker in [
+                "convID=",
+                "Streaming conversation ",
+                "Created conversation ",
+                "Forwarding user message to conversation ",
+                "Sending user message to conversation ",
+                "Tool confirmation for conversation ",
+            ] {
+                if let Some(uid) = extract_uuid_after(line, marker) {
+                    // Prefer top-level conversations so subagent confirmations don't shadow the parent.
+                    let is_child = db_rows
+                        .get(&uid)
+                        .is_some_and(|r| !r.parent_id.is_empty());
+                    if !is_child {
+                        log_conv_id = Some(uid);
+                    } else if log_conv_id.is_none() {
+                        if let Some(parent) = db_rows
+                            .get(&uid)
+                            .map(|r| r.parent_id.clone())
+                            .filter(|p| !p.is_empty())
+                        {
+                            log_conv_id = Some(parent);
+                        }
+                    }
+                }
+            }
+            if line.contains("CLI store manager shutting down")
+                || line.contains("Language server shutting down")
+            {
+                pending = None;
+                continue;
+            }
+            if let Some((tool, step)) = parse_agy_surfacing_line(line) {
+                pending = Some((tool, step));
+                continue;
+            }
+            if let Some((resolved_conv, resolved_step)) = parse_agy_confirmation_resolved_step(line) {
+                if let Some((_, p_step)) = &pending {
+                    if *p_step == resolved_step {
+                        pending = None;
+                    }
+                }
+                if let Some(uid) = resolved_conv {
+                    let is_child = db_rows
+                        .get(&uid)
+                        .is_some_and(|r| !r.parent_id.is_empty());
+                    if !is_child {
+                        log_conv_id = Some(uid);
+                    }
+                }
+            }
+        }
+
+        let Some((tool_label, step)) = pending else {
+            continue;
+        };
+
+        // Fallback: if conv_id wasn't in the tail window, match the top-level DB row closest to `step`.
+        let conv_id = log_conv_id.or_else(|| {
+            db_rows
+                .values()
+                .filter(|r| r.parent_id.is_empty() && r.killed == 0)
+                .min_by_key(|r| (r.step_count - step as i64).abs())
+                .filter(|r| (r.step_count - step as i64).abs() <= 64)
+                .map(|r| r.conv_id.clone())
+        });
+        let Some(conv_id) = conv_id else {
+            continue;
+        };
+
+        // Cross-check DB row: skip killed conversations or ones that moved past `step` and went idle.
+        let db_row = db_rows.get(&conv_id);
+        if let Some(row) = db_row {
+            if row.killed != 0 {
+                continue;
+            }
+            if row.status.contains("IDLE") && row.step_count > (step as i64) + 1 {
+                continue;
+            }
+        }
+
+        // Cross-check transcript: skip if `step` already finished; otherwise enrich command detail.
+        let (step_finished, detail) =
+            inspect_agy_transcript_for_step(home, &conv_id, step, &tool_label);
+        if step_finished {
+            continue;
+        }
+
+        let cwd = db_row.and_then(|r| r.cwd.clone());
+        let project = project_name_from_cwd(cwd.as_deref());
+        let summary = if let Some(d) = detail {
+            sanitize_activity_text(&format!("{tool_label} · {d}"), 340)
+        } else {
+            sanitize_activity_text(
+                &format!("{tool_label} · Waiting for confirmation (step {step})"),
+                340,
+            )
+        };
+        let options = if tool_label.eq_ignore_ascii_case("bash") {
+            vec!["Yes, run command".into(), "No, cancel".into()]
+        } else {
+            vec!["Allow".into(), "Cancel".into()]
+        };
+        let title = if tool_label.eq_ignore_ascii_case("bash") {
+            "Antigravity wants to run a command".to_string()
+        } else {
+            format!("Antigravity needs permission ({tool_label})")
+        };
+        let fp = format!("agy-cli-confirm:{conv_id}:{step}");
+        insert_candidate(
+            out,
+            CandidateAlert {
+                priority: 2,
+                source: "agy_cli_confirm",
+                runtime: "antigravity".into(),
+                session_id: conv_id,
+                project,
+                cwd,
+                title,
+                summary,
+                options,
+                fingerprint: fp,
+                terminal: None,
+            },
+        );
+    }
+}
+
 fn extract_tool_call_summary_and_options(tool_name: &str, input: &Value) -> (String, Vec<String>) {
     let mut opts = Vec::new();
     if let Some(qs) = input.get("questions").and_then(Value::as_array) {
@@ -496,6 +920,7 @@ fn extract_tool_call_summary_and_options(tool_name: &str, input: &Value) -> (Str
 /// unanswered interactive tool call (`AskUserQuestion`, `ask_question`, `ExitPlanMode`, `request_user_input`).
 fn detect_unanswered_transcript_tool(path: &Path) -> Option<UnansweredToolCall> {
     let lines = read_tail_lines(path);
+    let mut trailing_generic_results: usize = 0;
     for raw in lines.into_iter().rev() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -512,6 +937,9 @@ fn detect_unanswered_transcript_tool(path: &Path) -> Option<UnansweredToolCall> 
 
         // Claude Code JSONL
         if kind == "assistant" {
+            if trailing_generic_results > 0 {
+                return None;
+            }
             if let Some(content) = obj
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -535,14 +963,28 @@ fn detect_unanswered_transcript_tool(path: &Path) -> Option<UnansweredToolCall> 
             }
             return None;
         }
-        if kind == "user" || kind == "USER_INPUT" || kind == "GENERIC" {
+        if kind == "user" || kind == "USER_INPUT" {
             return None;
+        }
+        if kind == "GENERIC" {
+            // Antigravity can emit multiple tool_calls in one PLANNER_RESPONSE (e.g.
+            // `[update_steps, ask_question]`) where `update_steps` already wrote a GENERIC
+            // result while `ask_question` is still waiting. Count trailing GENERIC results
+            // and inspect the preceding PLANNER_RESPONSE only if unanswered tool calls remain.
+            trailing_generic_results = trailing_generic_results.saturating_add(1);
+            if trailing_generic_results > 8 {
+                return None;
+            }
+            continue;
         }
 
         // Antigravity JSONL
         if kind == "PLANNER_RESPONSE" {
             if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs.iter().rev() {
+                if trailing_generic_results >= tcs.len() {
+                    return None;
+                }
+                for tc in tcs.iter().skip(trailing_generic_results).rev() {
                     let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
                     if matches!(name, "ask_question" | "AskUserQuestion") {
                         let args = tc
@@ -564,6 +1006,9 @@ fn detect_unanswered_transcript_tool(path: &Path) -> Option<UnansweredToolCall> 
 
         // Codex JSONL
         if kind == "response_item" {
+            if trailing_generic_results > 0 {
+                return None;
+            }
             if let Some(pl) = obj.get("payload") {
                 let ptype = pl.get("type").and_then(Value::as_str).unwrap_or("");
                 if ptype == "function_call" {
@@ -712,7 +1157,7 @@ fn collect_desktop_and_pty_waits(
     // D2. Settled PTY interactive prompts
     if let Ok(store) = crate::super_agent::global_live_activity().lock() {
         for entry in store.snapshot_all() {
-            if entry.runtime != "pty" || entry.feed.is_empty() {
+            if entry.runtime != "pty" || (entry.feed.is_empty() && entry.pty_tail.is_empty()) {
                 continue;
             }
             let last_output_ms = entry
@@ -725,14 +1170,25 @@ fn collect_desktop_and_pty_waits(
             if !(PTY_SETTLE_MIN_MS..=PTY_SETTLE_MAX_MS).contains(&age) {
                 continue;
             }
-            let tail_lines: Vec<String> = entry
-                .feed
-                .iter()
-                .rev()
-                .take(3)
-                .rev()
-                .map(|f| f.text.clone())
-                .collect();
+            let tail_lines: Vec<String> = if !entry.pty_tail.is_empty() {
+                entry
+                    .pty_tail
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .rev()
+                    .cloned()
+                    .collect()
+            } else {
+                entry
+                    .feed
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .rev()
+                    .map(|f| f.text.clone())
+                    .collect()
+            };
             if !looks_like_interactive_terminal_prompt(&tail_lines) {
                 continue;
             }
@@ -740,7 +1196,8 @@ fn collect_desktop_and_pty_waits(
                 .sid
                 .clone()
                 .unwrap_or_else(|| format!("pty-{}", entry.repo_key));
-            let summary = sanitize_activity_text(&tail_lines.join("\n"), 360);
+            let options = extract_pty_prompt_options(&tail_lines);
+            let summary = sanitize_activity_text(&tail_lines.join(" · "), 360);
             let fp = format!("pty-prompt:{sid}:{:x}", stable_hash(&summary));
             insert_candidate(
                 out,
@@ -754,7 +1211,7 @@ fn collect_desktop_and_pty_waits(
                     cwd: entry.repo_key.starts_with('/').then(|| entry.repo_key.clone()),
                     title: "Terminal needs confirmation".into(),
                     summary,
-                    options: Vec::new(),
+                    options,
                     fingerprint: fp,
                     terminal: None,
                 },
@@ -787,6 +1244,7 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
     let mut candidates: HashMap<(String, String), CandidateAlert> = HashMap::new();
     collect_active_session_waits(&sessions, now, &mut candidates);
     collect_antigravity_db_waits(home, now, &mut candidates);
+    collect_antigravity_cli_log_waits(home, now, &mut candidates);
     collect_transcript_tool_waits(home, &sessions, now, &mut prev_mtimes, &prev_active, &mut candidates);
     collect_desktop_and_pty_waits(now, &mut candidates);
 
@@ -1454,6 +1912,156 @@ mod tests {
             .filter(|t| t.status == "pending" && t.session_id == "sess-gstack-2")
             .count();
         assert_eq!(count_s2, 1, "must not double-alert when PermissionRequest ticket is already live");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_cli_log_confirmation_detects_enriches_and_auto_settles() {
+        let (state, dir) = make_test_state("agy-cli-log");
+        let now = now_ms();
+        let conv_id = "568dd87f-577c-47bb-bbcc-84c2a1bfb224";
+        let sub_id = "b4ee365c-55bf-4936-932f-450a6e104bad";
+
+        // 1. Create Antigravity CLI DB with parent + subagent rows
+        let agy_dir = dir.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_dir.join("log")).unwrap();
+        let tr_dir = agy_dir.join("brain").join(conv_id).join(".system_generated/logs");
+        fs::create_dir_all(&tr_dir).unwrap();
+        let db_path = agy_dir.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                killed INTEGER,
+                has_waiting_steps INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Inference', '', 6534, '2026-12-29 05:40:52+00:00', '[\"file:///repos/inference\"]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0)",
+            [conv_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Sub', '', 140, '2026-12-29 05:40:50+00:00', '[\"file:///repos/inference\"]', 'CASCADE_RUN_STATUS_RUNNING', ?2, 1, 0, 0)",
+            [sub_id, conv_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 2. Write transcript with PLANNER_RESPONSE containing update_steps + run_command
+        let tr_path = tr_dir.join("transcript.jsonl");
+        let planner = json!({
+            "step_index": 6532,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {"name": "update_steps", "args": {"steps": "[]"}},
+                {"name": "run_command", "args": {"CommandLine": "cd /repos/inference && git diff origin/main > /tmp/r14.diff"}}
+            ]
+        });
+        let generic_ok = json!({
+            "step_index": 6533,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "OK"
+        });
+        fs::write(&tr_path, format!("{planner}\n{generic_ok}\n")).unwrap();
+
+        // 3. Write cli log with surfaced Bash confirmation at step 6534 (plus unrelated subagent step)
+        let log_path = agy_dir.join("log/cli-20261220_073418.log");
+        let log_open = format!(
+            "I1229 11:05:24.066 server.go:3539] Tool confirmation for conversation {conv_id} step 6506 (approved=true)\n\
+             I1229 11:10:53.605 tool_confirmation_manager.go:299] Surfacing tool confirmation: \"Bash\" at step 6534\n\
+             I1229 11:10:54.100 server.go:3539] Tool confirmation for conversation {sub_id} step 140 (approved=true)\n"
+        );
+        fs::write(&log_path, &log_open).unwrap();
+
+        reconcile_attention_once(&state, &dir, now);
+        {
+            let guard = state.pending_permissions.lock().unwrap();
+            let pending: Vec<_> = guard.values().filter(|t| t.status == "pending").collect();
+            assert_eq!(pending.len(), 1, "expected 1 pending agy confirmation alert");
+            assert_eq!(pending[0].runtime, "antigravity");
+            assert_eq!(pending[0].session_id, conv_id);
+            assert!(
+                pending[0].summary.contains("git diff origin/main"),
+                "expected enriched command in summary, got: {}",
+                pending[0].summary
+            );
+            assert_eq!(pending[0].native_options.len(), 2);
+            assert_eq!(pending[0].native_options[0].label, "Yes, run command");
+        }
+
+        // 4. Append user response for step 6534 -> auto-settles
+        let mut log_closed = log_open;
+        log_closed.push_str(&format!(
+            "I1229 11:12:46.688 input_loop.go:1310] Responding to tool confirmation: convID={conv_id}, stepIdx=6534, approved=true\n"
+        ));
+        fs::write(&log_path, &log_closed).unwrap();
+
+        reconcile_attention_once(&state, &dir, now + 3_000);
+        assert_eq!(
+            state
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|t| t.status == "pending")
+                .count(),
+            0,
+            "confirmation alert must auto-settle once Responding line appears"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_pty_prompt_and_multi_tool_ask_question_are_detected() {
+        assert!(looks_like_interactive_terminal_prompt(&[
+            "Requesting permission for:".into(),
+            "  cd /repos/inference && git diff origin/main".into(),
+            "Run this command?".into(),
+            "> 1. Yes, run command".into(),
+            "  2. Yes, and always allow in this conversation".into(),
+            "  4. No, cancel".into(),
+            "↑/↓ Navigate · tab Amend · esc to cancel".into(),
+            "accept-edits · Gemini Neon · xhigh · ⚑ 1 needs you · alt+[ agents".into(),
+        ]));
+        let opts = extract_pty_prompt_options(&[
+            "> 1. Yes, run command".into(),
+            "  4. No, cancel".into(),
+        ]);
+        assert_eq!(opts, vec!["Yes, run command", "No, cancel"]);
+
+        // Multi-tool PLANNER_RESPONSE where first tool (update_steps) already emitted GENERIC
+        // while second tool (ask_question) is still awaiting user input.
+        let dir = std::env::temp_dir().join(format!("engram-agy-multi-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let tr = dir.join("transcript.jsonl");
+        let p = json!({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"name": "update_steps", "args": {"steps": "[]"}},
+                {"name": "ask_question", "args": {"questions": [{"question": "Ship now?", "options": ["Yes", "Later"]}]}}
+            ]
+        });
+        let g = json!({"type": "GENERIC", "status": "DONE", "content": "OK"});
+        fs::write(&tr, format!("{p}\n{g}\n")).unwrap();
+        let call = detect_unanswered_transcript_tool(&tr).expect("must detect trailing ask_question");
+        assert_eq!(call.tool_name, "ask_question");
+        assert_eq!(call.summary, "Ship now?");
+        assert_eq!(call.options, vec!["Yes", "Later"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

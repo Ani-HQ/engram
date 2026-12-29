@@ -124,6 +124,33 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertEqual(bashGate.displayKindTitle, "Permission request")
         XCTAssertEqual(bashGate.toolBadge, "Bash")
         XCTAssertTrue(bashGate.bodyIsCode)
+
+        // Replacement char + blockquote / bold markdown in prose headlines must clean up cleanly
+        // without corrupting shell redirections in Bash gates.
+        let messyProseGate = try SessionGate([
+            "gate_id": gateID,
+            "kind": "Permission",
+            "summary": "Stop · Updated message for the thread:\u{FFFD}> since the **india** switch",
+            "repo": "/Users/anirudhmadhavan/repos/os/engram",
+            "taint": "",
+            "expires_at_ms": Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            "operation_digest": [UInt8](repeating: 21, count: 32),
+            "boot_epoch": "1"
+        ])
+        XCTAssertFalse(messyProseGate.displayHeadline.contains("\u{FFFD}"))
+        XCTAssertEqual(messyProseGate.displayHeadline, "Updated message for the thread: since the india switch")
+
+        let redirectBashGate = try SessionGate([
+            "gate_id": gateID,
+            "kind": "Permission",
+            "summary": "Bash · git diff origin/main > /tmp/r14.diff",
+            "repo": "/Users/anirudhmadhavan/repos/os/engram",
+            "taint": "",
+            "expires_at_ms": Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            "operation_digest": [UInt8](repeating: 21, count: 32),
+            "boot_epoch": "1"
+        ])
+        XCTAssertEqual(redirectBashGate.displayHeadline, "git diff origin/main > /tmp/r14.diff")
     }
 
     // MARK: TranscriptExt (tag 9)
