@@ -521,6 +521,62 @@ enum EdithSnapshotFixtures {
                 }
             ),
             EdithSnapshotFixture(
+                name: "alert-hud-agy-unwrapped",
+                size: CGSize(width: 432, height: 280),
+                makeView: {
+                    let hud = isolatedHUD()
+                    let unwrapped = decode(ApprovalEntry.self, """
+                    {
+                      "kind": "question",
+                      "id": "lqn_agy_unwrapped",
+                      "localId": "lqn_agy_unwrapped",
+                      "title": "Antigravity · Antigravity wants to run a command",
+                      "subtitle": "Bash · cd /repos/inference && claude -p --model opus --restricted",
+                      "harness": "antigravity",
+                      "agentLabel": "Antigravity",
+                      "project": "inference",
+                      "tool": "agy_cli_confirm",
+                      "command": "cd /Users/ani/repos/inference && claude -p --model opus --tools \\"Read,Grep,Glob\\" < /tmp/prompt.txt",
+                      "reason": "Approve in Warp — restart agy in a new tab to approve directly from Edith.",
+                      "terminal": { "hostAppName": "Warp" },
+                      "nativeOptions": [],
+                      "createdAt": "2026-12-18T04:59:00Z"
+                    }
+                    """)
+                    hud.items = [unwrapped]
+                    return AnyView(EdithSnapshotViews.approval(hud: hud, item: unwrapped))
+                }
+            ),
+            EdithSnapshotFixture(
+                name: "alert-hud-agy-pty-interactive",
+                size: CGSize(width: 432, height: 340),
+                makeView: {
+                    let hud = isolatedHUD()
+                    let wrapped = decode(ApprovalEntry.self, """
+                    {
+                      "kind": "question",
+                      "id": "lqn_agy_pty",
+                      "localId": "lqn_agy_pty",
+                      "title": "Antigravity · Antigravity wants to run a command",
+                      "subtitle": "Bash · cd /repos/inference && claude -p --model opus --restricted",
+                      "harness": "antigravity",
+                      "agentLabel": "Antigravity",
+                      "project": "inference",
+                      "tool": "agy_cli_confirm",
+                      "command": "cd /Users/ani/repos/inference && claude -p --model opus --tools \\"Read,Grep,Glob\\" < /tmp/prompt.txt",
+                      "terminal": { "hostAppName": "Warp" },
+                      "nativeOptions": [
+                        { "id": "pty:approve", "label": "Yes, run command", "description": "Runs in terminal", "decision": "approve", "tone": "primary", "interactive": true },
+                        { "id": "pty:deny", "label": "No, cancel", "description": "Presses Esc", "decision": "deny", "tone": "danger", "interactive": true }
+                      ],
+                      "createdAt": "2026-12-18T04:59:00Z"
+                    }
+                    """)
+                    hud.items = [wrapped]
+                    return AnyView(EdithSnapshotViews.approval(hud: hud, item: wrapped))
+                }
+            ),
+            EdithSnapshotFixture(
                 name: "edith-components",
                 size: CGSize(width: 392, height: 1180),
                 makeView: {

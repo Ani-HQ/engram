@@ -723,7 +723,26 @@ struct ApprovalEntry: Decodable, Identifiable, Equatable {
         isPermission || isQuestion
     }
 
+    var isTerminalConfirmation: Bool {
+        guard isQuestion else { return false }
+        return tool == "agy_cli_confirm" || tool == "pty_prompt"
+    }
+
+    var isReadOnlyTerminalConfirmation: Bool {
+        isTerminalConfirmation && !hasInteractiveQuestionOptions
+    }
+
+    var cleanCommandText: String? {
+        guard let raw = command?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
     var displayNativeOptions: [NativeOptionEntry] {
+        if isReadOnlyTerminalConfirmation {
+            return []
+        }
         if !nativeOptions.isEmpty {
             return nativeOptions
         }
@@ -2140,7 +2159,7 @@ final class DaemonController: ObservableObject {
                 payload["rememberRule"] = true
             }
         }
-        remoteAdmin("POST", "/admin/approvals/resolve", payload) { [weak self] code, _, error in
+        remoteAdmin("POST", "/admin/approvals/resolve", payload) { [weak self] code, data, error in
             guard let self else { return }
             self.busyApprovalIds.remove(item.id)
             if Self.isHTTPSuccess(code, error: error) {
@@ -2161,7 +2180,12 @@ final class DaemonController: ObservableObject {
             } else {
                 self.dismissedApprovalIds.remove(item.id)
                 self.seenRemoteAlertKeys.remove(item.stableAlertKey)
-                let message = "Could not apply decision (HTTP \(code))."
+                let serverError = data
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    .flatMap { $0["error"] as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                let message = serverError ?? "Could not apply decision (HTTP \(code))."
                 self.hudController?.restore(item: item, alertKey: item.stableAlertKey, error: message)
                 self.setActionFeedback(message, tone: .danger)
             }
@@ -7453,10 +7477,10 @@ private struct RemoteAlertCard: View {
                             .foregroundStyle(EdithBrand.ink)
                             .lineLimit(1)
                         EdithPill(
-                            item.isQuestion ? "Waiting" : "Approval",
-                            tone: item.isQuestion ? .accent : .warning,
+                            item.isTerminalConfirmation ? "Approval" : (item.isQuestion ? "Waiting" : "Approval"),
+                            tone: (item.isQuestion && !item.isTerminalConfirmation) ? .accent : .warning,
                             shape: .capsule,
-                            systemImage: item.isQuestion ? "clock" : "exclamationmark.shield"
+                            systemImage: (item.isQuestion && !item.isTerminalConfirmation) ? "clock" : "exclamationmark.shield"
                         )
                     }
                 }
@@ -7498,16 +7522,45 @@ private struct RemoteAlertCard: View {
                     .truncationMode(.tail)
             }
 
-            // Body: Editorial prose for questions; full selectable command for permissions
+            // Body: Editorial prose for questions; full selectable command for permissions and terminal confirmations
             if item.isQuestion {
                 VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
-                    Text(MarkdownFormatter.attributed(item.subtitle))
-                        .font(EdithTokens.Typography.body)
-                        .foregroundStyle(EdithBrand.ink)
-                        .lineSpacing(2.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let cmd = item.cleanCommandText {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("$")
+                                .font(EdithTokens.Typography.codeMedium)
+                                .foregroundStyle(EdithBrand.accentText)
+                            Text(cmd)
+                                .font(EdithTokens.Typography.codeMedium)
+                                .foregroundStyle(EdithBrand.ink)
+                                .lineSpacing(2)
+                                .lineLimit(5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(EdithTokens.Space.sm)
+                        .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.chip, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                        )
+                        if let note = item.cleanedContextNote, !note.isEmpty {
+                            Text(note)
+                                .font(EdithTokens.Typography.metadata)
+                                .foregroundStyle(EdithBrand.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        Text(MarkdownFormatter.attributed(item.subtitle))
+                            .font(EdithTokens.Typography.body)
+                            .foregroundStyle(EdithBrand.ink)
+                            .lineSpacing(2.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
 
                     if !item.displayNativeOptions.isEmpty {
                         VStack(spacing: EdithTokens.Space.xs) {
@@ -7547,7 +7600,7 @@ private struct RemoteAlertCard: View {
                 }
             }
 
-            if (item.cleanedContextNote?.isEmpty == false) || !item.effectiveRecentTools.isEmpty {
+            if ((item.cleanedContextNote?.isEmpty == false && item.cleanCommandText == nil) || !item.effectiveRecentTools.isEmpty) {
                 DisclosureGroup("Recent tools and context", isExpanded: $showContextDisclosure) {
                     VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
                         if let note = item.cleanedContextNote, !note.isEmpty {
@@ -7595,7 +7648,7 @@ private struct RemoteAlertCard: View {
             Group {
                 if item.isQuestion {
                     HStack(spacing: EdithTokens.Space.sm) {
-                        if hasSteer {
+                        if hasSteer && !item.isTerminalConfirmation {
                             Button("Send reply") {
                                 onResolve("steer")
                             }
@@ -7607,12 +7660,14 @@ private struct RemoteAlertCard: View {
 
                         Spacer(minLength: EdithTokens.Space.xs)
 
-                        QuietActionButton(
-                            title: steerOpen ? "Hide" : "Reply",
-                            systemImage: "arrow.triangle.turn.up.right.diamond",
-                            active: steerOpen,
-                            action: onToggleSteer
-                        )
+                        if !item.isTerminalConfirmation {
+                            QuietActionButton(
+                                title: steerOpen ? "Hide" : "Reply",
+                                systemImage: "arrow.triangle.turn.up.right.diamond",
+                                active: steerOpen,
+                                action: onToggleSteer
+                            )
+                        }
                         QuietActionButton(
                             title: "Details",
                             action: onOpenDetails
@@ -8519,6 +8574,7 @@ private struct AlertHUDCardView: View {
     private var shortProject: String? { shortProjectLabel(item.project) }
     private var subtitleLine: String {
         let host = item.hostAppLabel.map { " · \($0)" } ?? ""
+        if item.isTerminalConfirmation { return "Needs approval\(host)" }
         if item.isQuestion { return "Question\(host)" }
         let tool = item.tool?.trimmingCharacters(in: .whitespacesAndNewlines)
         let verb = (tool.flatMap { $0.isEmpty ? nil : "Approve \($0)" }) ?? "Needs approval"
@@ -8552,7 +8608,7 @@ private struct AlertHUDCardView: View {
                             label: item.agentLabel,
                             size: EdithTokens.Size.mark,
                             isLive: false,
-                            fallbackSymbol: item.isQuestion ? "bubble.left.and.text.bubble.right" : "terminal"
+                            fallbackSymbol: (item.isQuestion && !item.isTerminalConfirmation) ? "bubble.left.and.text.bubble.right" : "terminal"
                         )
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
@@ -8588,16 +8644,54 @@ private struct AlertHUDCardView: View {
             }
 
             if item.isQuestion {
-                let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: [], maxChars: 240)
-                if !cleaned.isEmpty {
-                    Text(cleaned)
-                        .font(EdithTokens.Typography.body)
-                        .foregroundStyle(EdithBrand.ink)
-                        .lineSpacing(2.5)
-                        .lineLimit(5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if let cmd = item.cleanCommandText {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("$")
+                            .font(EdithTokens.Typography.codeMedium)
+                            .foregroundStyle(EdithBrand.accentText)
+                        Text(cmd)
+                            .font(EdithTokens.Typography.codeMedium)
+                            .foregroundStyle(EdithBrand.ink)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                    )
+                    if let note = item.cleanedContextNote, !note.isEmpty {
+                        Text(note)
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    let cleaned = MarkdownFormatter.notificationBody(item.subtitle, options: [], maxChars: 240)
+                    if !cleaned.isEmpty {
+                        Text(cleaned)
+                            .font(EdithTokens.Typography.body)
+                            .foregroundStyle(EdithBrand.ink)
+                            .lineSpacing(2.5)
+                            .lineLimit(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if item.isTerminalConfirmation, let note = item.cleanedContextNote, !note.isEmpty {
+                        Text(note)
+                            .font(EdithTokens.Typography.metadata)
+                            .foregroundStyle(EdithBrand.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 if !item.displayNativeOptions.isEmpty {
                     VStack(spacing: 6) {
@@ -8664,20 +8758,38 @@ private struct AlertHUDCardView: View {
             if item.isQuestion {
                 EdithHairline()
                 HStack(spacing: 6) {
-                    Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
-                        hud.dismiss(alertKey: alertKey)
-                        hud.onJump(item)
+                    if item.isTerminalConfirmation && item.hasInteractiveQuestionOptions {
+                        Button {
+                            hud.dismiss(alertKey: alertKey)
+                            hud.onJump(item)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent")
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                        .disabled(isPending)
+                    } else {
+                        Button(item.hostAppLabel.map { "Open \($0)" } ?? "Open agent") {
+                            hud.dismiss(alertKey: alertKey)
+                            hud.onJump(item)
+                        }
+                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(isPending)
                     }
-                    .buttonStyle(EdithPrimaryButtonStyle(size: .compact))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(isPending)
 
-                    Button(inputOpen ? "Hide" : "Reply…") {
-                        hud.toggleInput(for: alertKey)
+                    if !item.isTerminalConfirmation {
+                        Button(inputOpen ? "Hide" : "Reply…") {
+                            hud.toggleInput(for: alertKey)
+                        }
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(isPending)
                     }
-                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(isPending)
 
                     Spacer(minLength: 4)
 

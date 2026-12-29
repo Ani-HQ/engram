@@ -383,6 +383,8 @@ pub struct LocalPermissionTicket {
     pub custom_answer_text: Option<String>,
     #[serde(default)]
     pub interactive_answer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -391,6 +393,8 @@ pub struct QuestionAlertContext {
     pub branch: Option<String>,
     pub recent_tools: Vec<String>,
     pub terminal: Option<TerminalFocusContext>,
+    pub command: Option<String>,
+    pub pty_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2024,11 +2028,20 @@ pub fn load_persisted_alerts(data_dir: &Path) -> std::collections::HashMap<Strin
         if ticket.kind == "permission" {
             ticket.kind = "question".into();
             ticket.interactive_answer = false;
+            for opt in &mut ticket.native_options {
+                opt.interactive = false;
+            }
             if ticket.reason.is_none() {
                 ticket.reason = Some(
                     "Restored after daemon restart — verify in the agent terminal.".into(),
                 );
             }
+        }
+        if matches!(ticket.tool_name.as_str(), "agy_cli_confirm" | "pty_prompt")
+            && ticket.pty_session_id.is_none()
+        {
+            ticket.interactive_answer = false;
+            ticket.native_options.clear();
         }
         out.insert(ticket.local_id.clone(), ticket);
     }
@@ -2828,6 +2841,7 @@ pub fn resolve_local_or_cloud_permission(
 
     let mut choice = if decision == "approve" { "approve" } else { "deny" };
     let mut matched_local: Option<LocalPermissionTicket> = None;
+    let mut pty_dispatch: Option<(String, String, Option<String>)> = None;
     if let Ok(mut guard) = state.pending_permissions.lock() {
         let found_key = guard
             .iter()
@@ -2856,6 +2870,16 @@ pub fn resolve_local_or_cloud_permission(
                             return (400, json!({ "error": "Requested permission option is not available." }));
                         }
                         choice = "approve";
+                    } else if oid == "pty:approve" {
+                        if ticket.pty_session_id.is_none() {
+                            return (400, json!({ "error": "This terminal session is not attached to Edith PTY." }));
+                        }
+                        choice = "approve";
+                    } else if oid == "pty:deny" {
+                        if ticket.pty_session_id.is_none() {
+                            return (400, json!({ "error": "This terminal session is not attached to Edith PTY." }));
+                        }
+                        choice = "deny";
                     } else if oid.starts_with("answer:") {
                         if !ticket.interactive_answer
                             || !ticket.native_options.iter().any(|o| o.id == *oid)
@@ -2864,7 +2888,7 @@ pub fn resolve_local_or_cloud_permission(
                         }
                         choice = "approve";
                     } else if oid == "custom" {
-                        if !ticket.interactive_answer {
+                        if !ticket.interactive_answer || ticket.pty_session_id.is_some() {
                             return (400, json!({ "error": "Custom answers are only valid for interactive questions." }));
                         }
                         if clean_answer.is_none() && clean_steer.is_none() {
@@ -2878,18 +2902,57 @@ pub fn resolve_local_or_cloud_permission(
                     } else {
                         return (400, json!({ "error": "Unknown option ID." }));
                     }
-                } else if ticket.interactive_answer && choice == "approve" && (clean_answer.is_some() || clean_steer.is_some()) {
+                } else if ticket.interactive_answer
+                    && ticket.pty_session_id.is_none()
+                    && choice == "approve"
+                    && (clean_answer.is_some() || clean_steer.is_some())
+                {
                     resolved_option_id = Some("custom".into());
                 }
 
-                ticket.status = "decided".into();
-                ticket.decision = Some(choice.to_string());
-                ticket.steering_note = clean_steer.clone();
-                ticket.remember_rule = remember_rule;
-                ticket.selected_option_id = resolved_option_id;
-                ticket.custom_answer_text = clean_answer.clone();
-                ticket.decided_at_ms = Some(now_ms());
-                matched_local = Some(ticket.clone());
+                if let Some(ref pty_id) = ticket.pty_session_id {
+                    pty_dispatch = Some((key.clone(), pty_id.clone(), resolved_option_id));
+                } else {
+                    ticket.status = "decided".into();
+                    ticket.decision = Some(choice.to_string());
+                    ticket.steering_note = clean_steer.clone();
+                    ticket.remember_rule = remember_rule;
+                    ticket.selected_option_id = resolved_option_id;
+                    ticket.custom_answer_text = clean_answer.clone();
+                    ticket.decided_at_ms = Some(now_ms());
+                    matched_local = Some(ticket.clone());
+                }
+            }
+        }
+    }
+
+    // For live PTY-backed confirmations (`agy_cli_confirm`, `pty_prompt`), deliver the actual
+    // terminal keystroke (`\r` to accept option 1 or `\x1b` to cancel) BEFORE marking decided.
+    if let Some((key, pty_id, resolved_option_id)) = pty_dispatch {
+        let keystroke = if choice == "approve" {
+            vec![b'\r']
+        } else {
+            vec![0x1b]
+        };
+        if let Err(err) = crate::live_control::send_pty_raw_bytes(&state.data_dir, &pty_id, keystroke)
+        {
+            return (
+                409,
+                json!({ "error": format!("Could not send confirmation to terminal: {err}") }),
+            );
+        }
+        if let Ok(mut guard) = state.pending_permissions.lock() {
+            if let Some(ticket) = guard.get_mut(&key) {
+                if ticket.status == "pending" {
+                    ticket.status = "decided".into();
+                    ticket.decision = Some(choice.to_string());
+                    ticket.steering_note = clean_steer.clone();
+                    ticket.remember_rule = remember_rule;
+                    ticket.selected_option_id = resolved_option_id;
+                    ticket.custom_answer_text = clean_answer.clone();
+                    ticket.decided_at_ms = Some(now_ms());
+                    matched_local = Some(ticket.clone());
+                }
             }
         }
     }
@@ -3496,8 +3559,17 @@ pub fn publish_native_question_alert_with_options(
             op_map.insert("cwd".into(), Value::String(dir.chars().take(2000).collect()));
         }
     }
+    let safe_command = extra
+        .command
+        .as_deref()
+        .filter(|c| !scope_contains_secrets(c))
+        .map(|c| sanitize_question_text(c, 600))
+        .filter(|c| !c.is_empty());
     let mut arg_obj = serde_json::Map::new();
     arg_obj.insert("question".into(), Value::String(summary.clone()));
+    if let Some(ref cmd) = safe_command {
+        arg_obj.insert("command".into(), Value::String(cmd.clone()));
+    }
     if !safe_options.is_empty() {
         arg_obj.insert(
             "options".into(),
@@ -3617,7 +3689,7 @@ pub fn publish_native_question_alert_with_options(
             title: title.clone(),
             summary: summary.clone(),
             tool_name: tool_name.to_string(),
-            command: None,
+            command: safe_command,
             operation: operation.clone(),
             operation_digest: operation_digest.clone(),
             cloud_request_id: None,
@@ -3638,7 +3710,9 @@ pub fn publish_native_question_alert_with_options(
             interactive_question_key: None,
             selected_option_id: None,
             custom_answer_text: None,
-            interactive_answer: false,
+            interactive_answer: extra.pty_session_id.is_some()
+                && safe_native_options.iter().any(|o| o.interactive),
+            pty_session_id: extra.pty_session_id.clone(),
         };
         guard.insert(local_id.clone(), ticket);
     }
@@ -3658,6 +3732,7 @@ pub fn publish_native_question_alert_with_options(
         let sid_owned = sid;
         let dig_owned = operation_digest;
         let reason_owned = safe_reason;
+        let pty_id_owned = extra.pty_session_id.clone();
         let suppress_push = crate::desktop_bridge::with_desktop_bridge(|db| {
             db.is_agent_focused(norm_rt, project.as_deref(), cwd, extra.terminal.as_ref(), now)
         });
@@ -3807,6 +3882,134 @@ pub fn publish_native_question_alert_with_options(
                                 })),
                                 2_000,
                             );
+                        } else if let Some(pty_id) = pty_id_owned {
+                            // Poll cloud for remote Approve/Cancel decisions made from iPhone or Web
+                            // and deliver the real keystroke (`\r` / `\x1b`) straight into the wrapped PTY.
+                            let enc = encode_uri_component(&nat_owned);
+                            let enc_sess = encode_uri_component(&sid_owned);
+                            let poll_path = format!(
+                                "/api/execution-runtime/requests/{enc}/decision?sessionId={enc_sess}&operationDigest={dig_owned}"
+                            );
+                            let poll_deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
+                            while std::time::Instant::now() < poll_deadline {
+                                thread::sleep(Duration::from_millis(CLOUD_POLL_INTERVAL_MS as u64));
+                                let still_pending = arc_state
+                                    .pending_permissions
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| {
+                                        g.get(&lid_owned)
+                                            .is_some_and(|t| t.status == "pending")
+                                    });
+                                if !still_pending {
+                                    break;
+                                }
+                                let Ok(resp) = runtime_request(
+                                    &cred.host,
+                                    &rtc.secret,
+                                    "GET",
+                                    &poll_path,
+                                    None,
+                                    2_000,
+                                ) else {
+                                    continue;
+                                };
+                                if resp.status != 200 {
+                                    continue;
+                                }
+                                let Some(dec) = resp.body.get("decision").filter(|d| d.is_object())
+                                else {
+                                    continue;
+                                };
+                                let choice_str = dec
+                                    .get("choice")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("deny");
+                                let dec_id = dec.get("id").and_then(Value::as_str);
+                                let opt_id = dec
+                                    .get("optionId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let bytes = if choice_str == "approve" {
+                                    vec![b'\r']
+                                } else {
+                                    vec![0x1b]
+                                };
+                                let send_res = crate::live_control::send_pty_raw_bytes(
+                                    &arc_state.data_dir,
+                                    &pty_id,
+                                    bytes,
+                                );
+                                match send_res {
+                                    Ok(()) => {
+                                        if let Ok(mut guard) = arc_state.pending_permissions.lock()
+                                        {
+                                            if let Some(stored) = guard.get_mut(&lid_owned) {
+                                                if stored.status == "pending" {
+                                                    stored.status = "decided".into();
+                                                    stored.decision = Some(choice_str.to_string());
+                                                    stored.selected_option_id = opt_id;
+                                                    stored.cloud_decision_id =
+                                                        dec_id.map(str::to_string);
+                                                    stored.decided_at_ms = Some(now_ms());
+                                                }
+                                            }
+                                        }
+                                        persist_pending_alerts(&arc_state);
+                                        let ack_status = if choice_str == "approve" {
+                                            "returned"
+                                        } else {
+                                            "denied"
+                                        };
+                                        let mut ack_body = json!({
+                                            "sessionId": sid_owned,
+                                            "operationDigest": dig_owned,
+                                            "status": ack_status,
+                                        });
+                                        if let (Some(obj), Some(did)) =
+                                            (ack_body.as_object_mut(), dec_id)
+                                        {
+                                            obj.insert(
+                                                "decisionId".into(),
+                                                Value::String(did.to_string()),
+                                            );
+                                        }
+                                        let _ = runtime_request(
+                                            &cred.host,
+                                            &rtc.secret,
+                                            "POST",
+                                            &format!("/api/execution-runtime/requests/{enc}/ack"),
+                                            Some(&ack_body),
+                                            2_000,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut guard) = arc_state.pending_permissions.lock()
+                                        {
+                                            if let Some(stored) = guard.get_mut(&lid_owned) {
+                                                if stored.status == "pending" {
+                                                    stored.status = "answered_elsewhere".into();
+                                                }
+                                            }
+                                        }
+                                        persist_pending_alerts(&arc_state);
+                                        let _ = runtime_request(
+                                            &cred.host,
+                                            &rtc.secret,
+                                            "POST",
+                                            &format!("/api/execution-runtime/requests/{enc}/ack"),
+                                            Some(&json!({
+                                                "sessionId": sid_owned,
+                                                "operationDigest": dig_owned,
+                                                "status": "answered_elsewhere",
+                                                "detail": format!("Terminal confirmation unavailable: {err}"),
+                                            })),
+                                            2_000,
+                                        );
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -4134,6 +4337,7 @@ pub fn handle_permission_hook_with_probe(
                     branch: git_branch,
                     recent_tools: Vec::new(),
                     terminal: terminal_ctx,
+                    ..Default::default()
                 },
                 device_name,
             );
@@ -4243,6 +4447,7 @@ pub fn handle_permission_hook_with_probe(
                     branch: git_branch,
                     recent_tools: Vec::new(),
                     terminal: terminal_ctx,
+                    ..Default::default()
                 },
                 device_name,
             );
@@ -4431,6 +4636,7 @@ pub fn handle_permission_hook_with_probe(
         selected_option_id: None,
         custom_answer_text: None,
         interactive_answer,
+        pty_session_id: None,
     };
 
     // 1. Register locally right away so Mac Menu Bar updates in < 10ms (works offline too!),
@@ -5165,6 +5371,7 @@ mod tests {
                 selected_option_id: None,
                 custom_answer_text: None,
                 interactive_answer: false,
+                pty_session_id: None,
             },
         );
         let active_cloud_dup = json!({
@@ -5254,6 +5461,7 @@ mod tests {
             selected_option_id: None,
             custom_answer_text: None,
             interactive_answer: false,
+            pty_session_id: None,
         };
 
         // 1. Post-window ticket transitions to answered_elsewhere when user resolves in terminal (`PostToolUse` / `PostToolUseFailure` / `Stop`).

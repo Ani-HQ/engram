@@ -552,6 +552,7 @@ impl HubState {
                 branch,
                 recent_tools,
                 terminal: terminal_ctx.clone(),
+                ..Default::default()
             }
         };
 

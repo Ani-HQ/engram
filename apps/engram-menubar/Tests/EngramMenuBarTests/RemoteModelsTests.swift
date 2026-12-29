@@ -102,4 +102,52 @@ final class RemoteModelsTests: XCTestCase {
             XCTAssertFalse(message.contains("_"), code)
         }
     }
+
+    func testUnwrappedTerminalConfirmationHidesFakeOptionsWhileWrappedExposesInteractiveOptions() throws {
+        // Defense-in-depth: even if legacy non-interactive options arrive on an unwrapped agy_cli_confirm,
+        // ApprovalEntry must refuse to render fake clickable option rows.
+        let unwrappedJSON = Data("""
+        {
+          "kind": "question",
+          "id": "lqn_1",
+          "title": "Antigravity wants to run a command",
+          "subtitle": "Bash · cargo test",
+          "harness": "antigravity",
+          "agentLabel": "Antigravity",
+          "tool": "agy_cli_confirm",
+          "command": "cargo test",
+          "options": ["Yes, run command", "No, cancel"],
+          "nativeOptions": [
+            { "id": "answer:0", "label": "Yes, run command", "decision": "approve", "interactive": false }
+          ]
+        }
+        """.utf8)
+        let unwrapped = try JSONDecoder().decode(ApprovalEntry.self, from: unwrappedJSON)
+        XCTAssertTrue(unwrapped.isTerminalConfirmation)
+        XCTAssertTrue(unwrapped.isReadOnlyTerminalConfirmation)
+        XCTAssertTrue(unwrapped.displayNativeOptions.isEmpty)
+        XCTAssertEqual(unwrapped.cleanCommandText, "cargo test")
+
+        let wrappedJSON = Data("""
+        {
+          "kind": "question",
+          "id": "lqn_2",
+          "title": "Antigravity wants to run a command",
+          "subtitle": "Bash · cargo test",
+          "harness": "antigravity",
+          "agentLabel": "Antigravity",
+          "tool": "agy_cli_confirm",
+          "command": "cargo test",
+          "nativeOptions": [
+            { "id": "pty:approve", "label": "Yes, run command", "description": "Runs in terminal", "decision": "approve", "tone": "primary", "interactive": true },
+            { "id": "pty:deny", "label": "No, cancel", "description": "Presses Esc", "decision": "deny", "tone": "danger", "interactive": true }
+          ]
+        }
+        """.utf8)
+        let wrapped = try JSONDecoder().decode(ApprovalEntry.self, from: wrappedJSON)
+        XCTAssertTrue(wrapped.isTerminalConfirmation)
+        XCTAssertFalse(wrapped.isReadOnlyTerminalConfirmation)
+        XCTAssertTrue(wrapped.hasInteractiveQuestionOptions)
+        XCTAssertEqual(wrapped.displayNativeOptions.map(\.id), ["pty:approve", "pty:deny"])
+    }
 }

@@ -21,8 +21,10 @@
 use crate::admin::computer_name;
 use crate::handoff::{canonical_repo_key, normalize_runtime_id};
 use crate::hub::{ActiveSessionInfo, HubState};
+use crate::live_control::LivePtyMeta;
 use crate::remote_control::{
-    persist_pending_alerts, publish_native_question_alert, QuestionAlertContext,
+    persist_pending_alerts, publish_native_question_alert,
+    publish_native_question_alert_with_options, NativeOption, QuestionAlertContext,
 };
 use crate::super_agent::sanitize_activity_text;
 use crate::transcript_watch::discover_transcript;
@@ -62,7 +64,11 @@ struct CandidateAlert {
     project: Option<String>,
     title: String,
     summary: String,
+    command: Option<String>,
+    reason: Option<String>,
     options: Vec<String>,
+    native_options: Vec<NativeOption>,
+    pty_session_id: Option<String>,
     fingerprint: String,
     terminal: Option<crate::hub::TerminalFocusContext>,
 }
@@ -355,12 +361,110 @@ fn collect_active_session_waits(
                 cwd: cwd_opt,
                 title,
                 summary,
+                command: None,
+                reason: None,
                 options: Vec::new(),
+                native_options: Vec::new(),
+                pty_session_id: None,
                 fingerprint: fp,
                 terminal: s.terminal.clone(),
             },
         );
     }
+}
+
+fn lookup_session_terminal(
+    sessions: &[ActiveSessionInfo],
+    runtime: &str,
+    session_id: &str,
+    cwd: Option<&str>,
+) -> Option<crate::hub::TerminalFocusContext> {
+    if let Some(exact) = sessions.iter().find(|s| {
+        normalize_runtime_id(&s.runtime) == runtime
+            && s.session_id.as_deref() == Some(session_id)
+            && s.terminal.is_some()
+    }) {
+        return exact.terminal.clone();
+    }
+    let want_rk = cwd.map(|c| canonical_repo_key(Path::new(c)));
+    sessions
+        .iter()
+        .filter(|s| {
+            let rt = normalize_runtime_id(&s.runtime);
+            (rt == runtime || rt == "pty") && s.terminal.is_some()
+        })
+        .filter(|s| {
+            if let Some(ref rk) = want_rk {
+                let s_rk = if s.repo_key.starts_with('/') {
+                    canonical_repo_key(Path::new(&s.repo_key))
+                } else if !s.cwd.is_empty() {
+                    canonical_repo_key(Path::new(&s.cwd))
+                } else {
+                    s.repo_key.clone()
+                };
+                s_rk == *rk
+            } else {
+                false
+            }
+        })
+        .max_by_key(|s| s.last_seen_ms)
+        .and_then(|s| s.terminal.clone())
+}
+
+fn match_live_pty_for_agy(cwd: Option<&str>, live_ptys: &[LivePtyMeta]) -> Option<String> {
+    let want_rk = cwd.map(|c| canonical_repo_key(Path::new(c)));
+    let candidates: Vec<&LivePtyMeta> = live_ptys
+        .iter()
+        .filter(|m| {
+            let base = Path::new(&m.command)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&m.command)
+                .to_ascii_lowercase();
+            matches!(base.as_str(), "agy" | "antigravity")
+        })
+        .filter(|m| match (cwd, want_rk.as_deref()) {
+            (Some(c), Some(rk)) => m.cwd == c || canonical_repo_key(Path::new(&m.cwd)) == rk,
+            _ => true,
+        })
+        .collect();
+    if candidates.len() == 1 {
+        return Some(candidates[0].session_id.clone());
+    }
+    if candidates.len() > 1 {
+        // Disambiguate multiple wrapped `agy` sessions in the same repo by checking which
+        // PTY screen tail actually shows an active interactive confirmation prompt.
+        let mut prompting: Vec<String> = Vec::new();
+        if let Ok(store) = crate::super_agent::global_live_activity().lock() {
+            let all = store.snapshot_all();
+            for meta in &candidates {
+                if let Some(entry) = all
+                    .iter()
+                    .find(|e| e.runtime == "pty" && e.sid.as_deref() == Some(meta.session_id.as_str()))
+                {
+                    let tail: Vec<String> = if !entry.pty_tail.is_empty() {
+                        entry.pty_tail.iter().rev().take(12).rev().cloned().collect()
+                    } else {
+                        entry
+                            .feed
+                            .iter()
+                            .rev()
+                            .take(12)
+                            .rev()
+                            .map(|f| f.text.clone())
+                            .collect()
+                    };
+                    if looks_like_interactive_terminal_prompt(&tail) {
+                        prompting.push(meta.session_id.clone());
+                    }
+                }
+            }
+        }
+        if prompting.len() == 1 {
+            return prompting.pop();
+        }
+    }
+    None
 }
 
 fn table_has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool {
@@ -382,6 +486,7 @@ fn table_has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool
 /// Observer B: Antigravity CLI & Desktop SQLite `conversation_summaries`.
 fn collect_antigravity_db_waits(
     home: &Path,
+    sessions: &[ActiveSessionInfo],
     now: i64,
     out: &mut HashMap<(String, String), CandidateAlert>,
 ) {
@@ -449,6 +554,7 @@ fn collect_antigravity_db_waits(
             let summary = sanitize_activity_text(summary_src, 320);
             let cwd = first_workspace_path_from_uris(&ws_uris);
             let fp = format!("agy-wait:{conv_id}:{step_count}");
+            let terminal = lookup_session_terminal(sessions, "antigravity", &conv_id, cwd.as_deref());
             insert_candidate(
                 out,
                 CandidateAlert {
@@ -460,9 +566,13 @@ fn collect_antigravity_db_waits(
                     cwd,
                     title: "Antigravity needs input".into(),
                     summary,
+                    command: None,
+                    reason: None,
                     options: Vec::new(),
+                    native_options: Vec::new(),
+                    pty_session_id: None,
                     fingerprint: fp,
-                    terminal: None,
+                    terminal,
                 },
             );
         }
@@ -643,6 +753,65 @@ fn load_agy_cli_db_rows(home: &Path) -> HashMap<String, AgyDbConversationRow> {
     map
 }
 
+fn unescape_agy_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(unescaped) = serde_json::from_str::<String>(trimmed) {
+            let inner = unescaped.trim();
+            if !inner.is_empty() {
+                return inner.to_string();
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix('"') {
+        // Compact transcript.jsonl can truncate long double-encoded JSON strings before the
+        // closing quote, leaving a leading `"` and `\"` escapes behind.
+        let cleaned = rest
+            .replace("\\\"", "\"")
+            .replace("\\n", " ")
+            .replace("\\t", " ")
+            .replace("\\\\", "\\");
+        let inner = cleaned.trim();
+        if !inner.is_empty() {
+            return inner.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn agy_tool_matches_label(name: &str, tool_label: &str) -> bool {
+    if tool_label.eq_ignore_ascii_case("bash") {
+        name == "run_command" || name.eq_ignore_ascii_case("bash")
+    } else {
+        name.eq_ignore_ascii_case(tool_label)
+            || (tool_label.eq_ignore_ascii_case("edit")
+                && matches!(name, "edit_file" | "write_file" | "replace_file_content"))
+    }
+}
+
+fn extract_agy_tool_call_detail(tc: &Value, tool_label: &str, require_label_match: bool) -> Option<String> {
+    let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+    if require_label_match && !agy_tool_matches_label(name, tool_label) {
+        return None;
+    }
+    let args = tc.get("args").or_else(|| tc.get("arguments")).unwrap_or(&Value::Null);
+    let raw_detail = args
+        .get("CommandLine")
+        .or_else(|| args.get("command"))
+        .or_else(|| args.get("Path"))
+        .or_else(|| args.get("TargetFile"))
+        .or_else(|| args.get("question"))
+        .or_else(|| args.get("prompt"))
+        .and_then(Value::as_str)?;
+    let unescaped = unescape_agy_arg(raw_detail);
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::remote_control::redact_secrets(trimmed);
+    let clean = sanitize_activity_text(&redacted, 320);
+    (!clean.is_empty()).then_some(clean)
+}
+
 fn inspect_agy_transcript_for_step(
     home: &Path,
     conv_id: &str,
@@ -656,10 +825,10 @@ fn inspect_agy_transcript_for_step(
     if !tr_path.is_file() {
         return (false, None);
     }
-    let lines = read_tail_lines(&tr_path);
+    let lines = read_tail_lines_with_limit(&tr_path, 64 * 1024);
     let mut step_already_finished = false;
-    let mut extracted_detail: Option<String> = None;
-    let want_bash = tool_label.eq_ignore_ascii_case("bash");
+    let mut exact_detail: Option<String> = None;
+    let mut fallback_detail: Option<String> = None;
 
     for raw in lines.into_iter().rev() {
         let trimmed = raw.trim();
@@ -675,30 +844,37 @@ fn inspect_agy_transcript_for_step(
             step_already_finished = true;
             break;
         }
-        if extracted_detail.is_none() && obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+        if exact_detail.is_none()
+            && obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+        {
             if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs.iter().rev() {
-                    let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
-                    let args = tc.get("args").or_else(|| tc.get("arguments")).unwrap_or(&Value::Null);
-                    let matches_tool = if want_bash {
-                        name == "run_command" || name.eq_ignore_ascii_case("bash")
-                    } else {
-                        name.eq_ignore_ascii_case(tool_label)
-                            || (tool_label.eq_ignore_ascii_case("edit")
-                                && matches!(name, "edit_file" | "write_file" | "replace_file_content"))
-                    };
-                    if matches_tool {
-                        let raw_detail = args
-                            .get("CommandLine")
-                            .or_else(|| args.get("command"))
-                            .or_else(|| args.get("Path"))
-                            .or_else(|| args.get("TargetFile"))
-                            .or_else(|| args.get("question"))
-                            .or_else(|| args.get("prompt"))
-                            .and_then(Value::as_str);
-                        if let Some(d) = raw_detail.map(str::trim).filter(|s| !s.is_empty()) {
-                            let redacted = crate::remote_control::redact_secrets(d);
-                            extracted_detail = Some(sanitize_activity_text(&redacted, 280));
+                if let Some(p) = step_idx {
+                    if p >= step {
+                        continue;
+                    }
+                    // Each tool call in PLANNER_RESPONSE at `step_index = p` executes at
+                    // `p + 1 + idx` (so `tool_calls[0]` is `p + 1`, `tool_calls[1]` is `p + 2`).
+                    let idx = (step - p - 1) as usize;
+                    if let Some(tc) = tcs.get(idx) {
+                        if let Some(d) = extract_agy_tool_call_detail(tc, tool_label, true)
+                            .or_else(|| extract_agy_tool_call_detail(tc, tool_label, false))
+                        {
+                            exact_detail = Some(d);
+                            continue;
+                        }
+                    }
+                    if fallback_detail.is_none() {
+                        for tc in tcs {
+                            if let Some(d) = extract_agy_tool_call_detail(tc, tool_label, true) {
+                                fallback_detail = Some(d);
+                                break;
+                            }
+                        }
+                    }
+                } else if fallback_detail.is_none() {
+                    for tc in tcs.iter().rev() {
+                        if let Some(d) = extract_agy_tool_call_detail(tc, tool_label, true) {
+                            fallback_detail = Some(d);
                             break;
                         }
                     }
@@ -706,7 +882,7 @@ fn inspect_agy_transcript_for_step(
             }
         }
     }
-    (step_already_finished, extracted_detail)
+    (step_already_finished, exact_detail.or(fallback_detail))
 }
 
 /// Observer B2: Antigravity CLI tool confirmation log (`~/.gemini/antigravity-cli/log/cli-*.log`).
@@ -715,6 +891,8 @@ fn inspect_agy_transcript_for_step(
 /// `conversation_summaries.db` leaves `has_waiting_steps = 0`.
 fn collect_antigravity_cli_log_waits(
     home: &Path,
+    sessions: &[ActiveSessionInfo],
+    live_ptys: &[LivePtyMeta],
     now: i64,
     out: &mut HashMap<(String, String), CandidateAlert>,
 ) {
@@ -847,7 +1025,9 @@ fn collect_antigravity_cli_log_waits(
 
         let cwd = db_row.and_then(|r| r.cwd.clone());
         let project = project_name_from_cwd(cwd.as_deref());
-        let summary = if let Some(d) = detail {
+        let is_bash = tool_label.eq_ignore_ascii_case("bash");
+        let command = if is_bash { detail.clone() } else { None };
+        let summary = if let Some(ref d) = detail {
             sanitize_activity_text(&format!("{tool_label} · {d}"), 340)
         } else {
             sanitize_activity_text(
@@ -855,12 +1035,48 @@ fn collect_antigravity_cli_log_waits(
                 340,
             )
         };
-        let options = if tool_label.eq_ignore_ascii_case("bash") {
-            vec!["Yes, run command".into(), "No, cancel".into()]
+        let terminal = lookup_session_terminal(sessions, "antigravity", &conv_id, cwd.as_deref());
+        let pty_session_id = match_live_pty_for_agy(cwd.as_deref(), live_ptys);
+        let (options, native_options, reason) = if pty_session_id.is_some() {
+            let approve_label = if is_bash { "Yes, run command" } else { "Allow" };
+            let deny_label = if is_bash { "No, cancel" } else { "Cancel" };
+            (
+                vec![approve_label.to_string(), deny_label.to_string()],
+                vec![
+                    NativeOption {
+                        id: "pty:approve".into(),
+                        label: approve_label.into(),
+                        description: Some("Runs in terminal".into()),
+                        decision: "approve".into(),
+                        tone: Some("primary".into()),
+                        interactive: true,
+                    },
+                    NativeOption {
+                        id: "pty:deny".into(),
+                        label: deny_label.into(),
+                        description: Some("Presses Esc".into()),
+                        decision: "deny".into(),
+                        tone: Some("danger".into()),
+                        interactive: true,
+                    },
+                ],
+                None,
+            )
         } else {
-            vec!["Allow".into(), "Cancel".into()]
+            let host = terminal
+                .as_ref()
+                .and_then(|t| t.host_app_name.as_deref().or(t.term_program.as_deref()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("your terminal");
+            (
+                Vec::new(),
+                Vec::new(),
+                Some(format!(
+                    "Approve in {host} — restart agy in a new tab to approve directly from Edith."
+                )),
+            )
         };
-        let title = if tool_label.eq_ignore_ascii_case("bash") {
+        let title = if is_bash {
             "Antigravity wants to run a command".to_string()
         } else {
             format!("Antigravity needs permission ({tool_label})")
@@ -877,9 +1093,13 @@ fn collect_antigravity_cli_log_waits(
                 cwd,
                 title,
                 summary,
+                command,
+                reason,
                 options,
+                native_options,
+                pty_session_id,
                 fingerprint: fp,
-                terminal: None,
+                terminal,
             },
         );
     }
@@ -1103,7 +1323,11 @@ fn collect_transcript_tool_waits(
                     cwd: Some(s.cwd.clone()),
                     title: format!("{} asked a question", s.label),
                     summary: call.summary,
+                    command: None,
+                    reason: None,
                     options: call.options,
+                    native_options: Vec::new(),
+                    pty_session_id: None,
                     fingerprint: fp,
                     terminal: s.terminal.clone(),
                 },
@@ -1115,6 +1339,8 @@ fn collect_transcript_tool_waits(
 
 /// Observer D: Desktop AX waiting state & settled PTY terminal prompts.
 fn collect_desktop_and_pty_waits(
+    sessions: &[ActiveSessionInfo],
+    live_ptys: &[LivePtyMeta],
     now: i64,
     out: &mut HashMap<(String, String), CandidateAlert>,
 ) {
@@ -1146,7 +1372,11 @@ fn collect_desktop_and_pty_waits(
                     cwd: None,
                     title: format!("{label} needs input"),
                     summary: clean_detail,
+                    command: None,
+                    reason: None,
                     options: Vec::new(),
+                    native_options: Vec::new(),
+                    pty_session_id: None,
                     fingerprint: fp,
                     terminal: None,
                 },
@@ -1196,9 +1426,57 @@ fn collect_desktop_and_pty_waits(
                 .sid
                 .clone()
                 .unwrap_or_else(|| format!("pty-{}", entry.repo_key));
-            let options = extract_pty_prompt_options(&tail_lines);
+            let parsed_options = extract_pty_prompt_options(&tail_lines);
             let summary = sanitize_activity_text(&tail_lines.join(" · "), 360);
             let fp = format!("pty-prompt:{sid}:{:x}", stable_hash(&summary));
+            let cwd = entry.repo_key.starts_with('/').then(|| entry.repo_key.clone());
+            let terminal = lookup_session_terminal(sessions, "pty", &sid, cwd.as_deref());
+            let is_live_pty = live_ptys.iter().any(|m| m.session_id == sid);
+            let (pty_session_id, options, native_options, reason) = if is_live_pty {
+                let approve_label = parsed_options
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Yes, continue".into());
+                let deny_label = parsed_options
+                    .iter()
+                    .rev()
+                    .find(|o| {
+                        let lower = o.to_ascii_lowercase();
+                        lower.contains("no") || lower.contains("cancel") || lower.contains("deny")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| "No, cancel".into());
+                (
+                    Some(sid.clone()),
+                    vec![approve_label.clone(), deny_label.clone()],
+                    vec![
+                        NativeOption {
+                            id: "pty:approve".into(),
+                            label: approve_label,
+                            description: Some("Runs in terminal".into()),
+                            decision: "approve".into(),
+                            tone: Some("primary".into()),
+                            interactive: true,
+                        },
+                        NativeOption {
+                            id: "pty:deny".into(),
+                            label: deny_label,
+                            description: Some("Presses Esc".into()),
+                            decision: "deny".into(),
+                            tone: Some("danger".into()),
+                            interactive: true,
+                        },
+                    ],
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Some("Review and confirm directly in your terminal.".into()),
+                )
+            };
             insert_candidate(
                 out,
                 CandidateAlert {
@@ -1208,12 +1486,16 @@ fn collect_desktop_and_pty_waits(
                     session_id: sid,
                     project: project_name_from_cwd(Some(entry.repo_key.as_str()))
                         .or_else(|| Some(entry.repo_key.clone())),
-                    cwd: entry.repo_key.starts_with('/').then(|| entry.repo_key.clone()),
+                    cwd,
                     title: "Terminal needs confirmation".into(),
                     summary,
+                    command: None,
+                    reason,
                     options,
+                    native_options,
+                    pty_session_id,
                     fingerprint: fp,
-                    terminal: None,
+                    terminal,
                 },
             );
         }
@@ -1241,12 +1523,13 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
         Err(_) => return,
     };
 
+    let live_ptys = crate::live_control::discover_live_pty_sessions(&state.data_dir);
     let mut candidates: HashMap<(String, String), CandidateAlert> = HashMap::new();
     collect_active_session_waits(&sessions, now, &mut candidates);
-    collect_antigravity_db_waits(home, now, &mut candidates);
-    collect_antigravity_cli_log_waits(home, now, &mut candidates);
+    collect_antigravity_db_waits(home, &sessions, now, &mut candidates);
+    collect_antigravity_cli_log_waits(home, &sessions, &live_ptys, now, &mut candidates);
     collect_transcript_tool_waits(home, &sessions, now, &mut prev_mtimes, &prev_active, &mut candidates);
-    collect_desktop_and_pty_waits(now, &mut candidates);
+    collect_desktop_and_pty_waits(&sessions, &live_ptys, now, &mut candidates);
 
     // Clear dismissal markers when a session leaves waiting state or fingerprint changes.
     dismissed.retain(|key, (fp, _)| {
@@ -1334,26 +1617,50 @@ pub fn reconcile_attention_once(state: &Arc<HubState>, home: &Path, now: i64) {
             continue;
         }
         let ctx = QuestionAlertContext {
-            reason: None,
+            reason: cand.reason.clone(),
             branch: None,
             recent_tools: Vec::new(),
             terminal: cand.terminal.clone(),
+            command: cand.command.clone(),
+            pty_session_id: cand.pty_session_id.clone(),
         };
-        if let Some(ticket_id) = publish_native_question_alert(
-            Some(state),
-            state,
-            &cand.runtime,
-            "AttentionReconciler",
-            Some(&cand.session_id),
-            cand.cwd.as_deref(),
-            cand.project.as_deref(),
-            cand.source,
-            &cand.title,
-            &cand.summary,
-            cand.options,
-            ctx,
-            &device_name,
-        ) {
+        let ticket_id_opt = if !cand.native_options.is_empty()
+            || matches!(cand.source, "agy_cli_confirm" | "pty_prompt")
+        {
+            publish_native_question_alert_with_options(
+                Some(state),
+                state,
+                &cand.runtime,
+                "AttentionReconciler",
+                Some(&cand.session_id),
+                cand.cwd.as_deref(),
+                cand.project.as_deref(),
+                cand.source,
+                &cand.title,
+                &cand.summary,
+                cand.options,
+                cand.native_options,
+                ctx,
+                &device_name,
+            )
+        } else {
+            publish_native_question_alert(
+                Some(state),
+                state,
+                &cand.runtime,
+                "AttentionReconciler",
+                Some(&cand.session_id),
+                cand.cwd.as_deref(),
+                cand.project.as_deref(),
+                cand.source,
+                &cand.title,
+                &cand.summary,
+                cand.options,
+                ctx,
+                &device_name,
+            )
+        };
+        if let Some(ticket_id) = ticket_id_opt {
             next_active.insert(
                 key.clone(),
                 ActiveReconciledAlert {
@@ -1835,6 +2142,7 @@ mod tests {
                 selected_option_id: None,
                 custom_answer_text: None,
                 interactive_answer: true,
+                pty_session_id: None,
             },
         );
         persist_pending_alerts(&state);
@@ -1911,6 +2219,7 @@ mod tests {
                 selected_option_id: None,
                 custom_answer_text: None,
                 interactive_answer: false,
+                pty_session_id: None,
             },
         );
         let body2 = json!({
@@ -2019,8 +2328,24 @@ mod tests {
                 "expected enriched command in summary, got: {}",
                 pending[0].summary
             );
-            assert_eq!(pending[0].native_options.len(), 2);
-            assert_eq!(pending[0].native_options[0].label, "Yes, run command");
+            assert_eq!(
+                pending[0].command.as_deref(),
+                Some("cd /repos/inference && git diff origin/main > /tmp/r14.diff")
+            );
+            // Unwrapped agy session must NEVER show fake clickable confirmation buttons!
+            assert!(
+                pending[0].native_options.is_empty(),
+                "unwrapped agy confirmation must not expose fake option rows"
+            );
+            assert!(!pending[0].interactive_answer);
+            assert!(pending[0].pty_session_id.is_none());
+            assert!(
+                pending[0]
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("restart agy in a new tab")
+            );
         }
 
         // 4. Append user response for step 6534 -> auto-settles
@@ -2042,6 +2367,292 @@ mod tests {
             0,
             "confirmation alert must auto-settle once Responding line appears"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_cli_log_matches_exact_parallel_step_and_unescapes_command() {
+        let dir = std::env::temp_dir().join(format!("engram-agy-par-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv_id = "568dd87f-577c-47bb-bbcc-84c2a1bfb224";
+        let tr_dir = dir
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&tr_dir).unwrap();
+
+        // Real-world Antigravity transcript shape: PLANNER_RESPONSE at step 7700 with TWO parallel
+        // run_command calls (7701 = claude -p, 7702 = codex exec) whose CommandLine strings are
+        // double-JSON-encoded with `\"` escapes inside outer quotes.
+        let planner = json!({
+            "step_index": 7700,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "\"cd /repos/inference && claude -p --tools \\\"Read,Grep,Glob\\\" < /tmp/p.txt > /tmp/opus.md\""
+                    }
+                },
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "\"codex exec --sandbox read-only -o /tmp/codex.md \\\"$(cat /tmp/p.txt)\\\" < /dev/null\""
+                    }
+                }
+            ]
+        });
+        fs::write(tr_dir.join("transcript.jsonl"), format!("{planner}\n")).unwrap();
+
+        // Step 7701 MUST resolve to tool_calls[0] (`claude -p`), NOT tool_calls[1] (`codex exec`)!
+        let (done_1, detail_1) = inspect_agy_transcript_for_step(&dir, conv_id, 7701, "Bash");
+        assert!(!done_1);
+        let cmd_1 = detail_1.expect("step 7701 command extracted");
+        assert!(
+            cmd_1.contains("claude -p --tools \"Read,Grep,Glob\""),
+            "expected cleanly unescaped claude command, got: {cmd_1}"
+        );
+        assert!(
+            !cmd_1.contains("codex exec") && !cmd_1.starts_with('"') && !cmd_1.contains("\\\""),
+            "must not mix sibling tool call or leak JSON escapes: {cmd_1}"
+        );
+
+        // Step 7702 MUST resolve to tool_calls[1] (`codex exec`) cleanly unescaped!
+        let (done_2, detail_2) = inspect_agy_transcript_for_step(&dir, conv_id, 7702, "Bash");
+        assert!(!done_2);
+        let cmd_2 = detail_2.expect("step 7702 command extracted");
+        assert!(
+            cmd_2.contains("codex exec --sandbox read-only") && cmd_2.contains("\"$(cat /tmp/p.txt)\""),
+            "expected cleanly unescaped codex command, got: {cmd_2}"
+        );
+        assert!(!cmd_2.starts_with('"') && !cmd_2.contains("\\\""));
+
+        // Truncated double-encoded CommandLine (compact transcript) must also strip leading quote & escapes.
+        assert_eq!(
+            unescape_agy_arg("\"codex exec \\\"$(cat /tmp/p.txt)\\\" < /dev/null >..."),
+            "codex exec \"$(cat /tmp/p.txt)\" < /dev/null >..."
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_cli_log_wrapped_pty_sends_real_approve_and_cancel_keystrokes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        // Use a short /tmp path to stay well under macOS 104-byte Unix sun_path limit.
+        let dir = PathBuf::from(format!("/tmp/eg-agy-pty-{}-{}", std::process::id(), now_ms() % 100_000));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("d");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let store = EncryptedLocalStore::open(&data_dir.join("cache.sqlite"), [9u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: data_dir.clone(),
+            credentials: CredentialStore::new(data_dir.clone()),
+            store,
+            socket_path: data_dir.join("engramd.sock"),
+            http_port: None,
+            local_secret: crate::load_or_create_hub_token(&data_dir).unwrap(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(HashSet::new()),
+        });
+
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        // Create a live fake `edith-pty` holder socket + sidecar for `agy` in `repo_dir`.
+        let pty_dir = edith_pty::pty_socket_dir(&data_dir);
+        fs::create_dir_all(&pty_dir).unwrap();
+        fs::set_permissions(&pty_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let pty_sid = "0123456789abcdef0123456789abcdef";
+        let sock_path = edith_pty::socket_path(&data_dir, pty_sid).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let meta = LivePtyMeta {
+            session_id: pty_sid.into(),
+            command: "/usr/local/bin/agy".into(),
+            cwd: repo_str.clone(),
+            started_at_ms: now_ms(),
+            origin: Some("wrapped".into()),
+            spawned_by: None,
+            holder_proto: 2,
+        };
+        let meta_path = sock_path.with_extension("meta.json");
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let received_bg = received.clone();
+        let server_handle = std::thread::spawn(move || {
+            // Expect: (1) discover_live_pty_sessions probe, (2) approve Input, (3) probe 2, (4) cancel Input
+            listener.set_nonblocking(false).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for _ in 0..8 {
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(250)));
+                if let Ok(Some(edith_pty::ControlMessage::Input { bytes })) =
+                    edith_pty::read_frame(&mut conn)
+                {
+                    received_bg.lock().unwrap().push(bytes);
+                    if received_bg.lock().unwrap().len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Set up Antigravity CLI DB + transcript + log
+        let conv_id = "11111111-2222-3333-4444-555555555555";
+        let agy_dir = dir.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_dir.join("log")).unwrap();
+        let tr_dir = agy_dir.join("brain").join(conv_id).join(".system_generated/logs");
+        fs::create_dir_all(&tr_dir).unwrap();
+        let db_path = agy_dir.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER,
+                last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+                parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER, has_waiting_steps INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        let ws_uri = format!("[\"file://{repo_str}\"]");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Repo', '', 11, '2026-12-29 12:00:00+00:00', ?2, 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0)",
+            [conv_id, ws_uri.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let planner = json!({
+            "step_index": 10,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "\"cargo test\""}},
+                {"name": "run_command", "args": {"CommandLine": "\"git status\""}}
+            ]
+        });
+        fs::write(tr_dir.join("transcript.jsonl"), format!("{planner}\n")).unwrap();
+
+        let log_path = agy_dir.join("log/cli-20261229_120000.log");
+        fs::write(
+            &log_path,
+            format!(
+                "I1229 12:00:01.000 server.go:1] Streaming conversation {conv_id}\n\
+                 I1229 12:00:02.000 tool_confirmation_manager.go:299] Surfacing tool confirmation: \"Bash\" at step 11\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. Reconcile -> should link pty_session_id and expose 2 interactive pty options!
+        let now = now_ms();
+        reconcile_attention_once(&state, &dir, now);
+        let tid_1 = {
+            let guard = state.pending_permissions.lock().unwrap();
+            let t = guard.values().find(|t| t.status == "pending").expect("ticket 1 created");
+            assert_eq!(t.pty_session_id.as_deref(), Some(pty_sid));
+            assert_eq!(t.command.as_deref(), Some("cargo test"));
+            assert!(t.interactive_answer);
+            assert_eq!(t.native_options.len(), 2);
+            assert_eq!(t.native_options[0].id, "pty:approve");
+            assert!(t.native_options[0].interactive);
+            assert_eq!(t.native_options[1].id, "pty:deny");
+            assert!(t.native_options[1].interactive);
+            t.local_id.clone()
+        };
+
+        // 2. Click "Yes, run command" -> sends `\r` over the live PTY socket and decides ticket!
+        let (code_ok, _) = crate::remote_control::resolve_local_or_cloud_permission(
+            &state,
+            &tid_1,
+            "approve",
+            None,
+            None,
+            false,
+            Some("pty:approve"),
+            None,
+        );
+        assert_eq!(code_ok, 200);
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get(&tid_1).unwrap().status,
+            "decided"
+        );
+
+        // 3. Step 12 surfaces -> click "No, cancel" -> sends `\x1b` over live PTY socket!
+        fs::write(
+            &log_path,
+            format!(
+                "I1229 12:00:01.000 server.go:1] Streaming conversation {conv_id}\n\
+                 I1229 12:00:03.000 tool_confirmation_manager.go:299] Surfacing tool confirmation: \"Bash\" at step 12\n"
+            ),
+        )
+        .unwrap();
+        reconcile_attention_once(&state, &dir, now + 2_000);
+        let tid_2 = {
+            let guard = state.pending_permissions.lock().unwrap();
+            let t = guard.values().find(|t| t.status == "pending").expect("ticket 2 created");
+            assert_eq!(t.command.as_deref(), Some("git status"));
+            t.local_id.clone()
+        };
+        let (code_deny, _) = crate::remote_control::resolve_local_or_cloud_permission(
+            &state,
+            &tid_2,
+            "deny",
+            None,
+            None,
+            false,
+            Some("pty:deny"),
+            None,
+        );
+        assert_eq!(code_deny, 200);
+        let _ = server_handle.join();
+
+        let got = received.lock().unwrap().clone();
+        assert_eq!(got, vec![vec![b'\r'], vec![0x1b]]);
+
+        // 4. If the PTY socket has vanished, resolving must fail honestly (409) and keep ticket pending!
+        let _ = fs::remove_file(&sock_path);
+        state.pending_permissions.lock().unwrap().get_mut(&tid_2).unwrap().status = "pending".into();
+        let (code_gone, body_gone) = crate::remote_control::resolve_local_or_cloud_permission(
+            &state,
+            &tid_2,
+            "approve",
+            None,
+            None,
+            false,
+            Some("pty:approve"),
+            None,
+        );
+        assert_eq!(code_gone, 409);
+        assert!(body_gone["error"].as_str().unwrap_or("").contains("terminal"));
+        assert_eq!(
+            state.pending_permissions.lock().unwrap().get(&tid_2).unwrap().status,
+            "pending"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

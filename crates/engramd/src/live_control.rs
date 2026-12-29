@@ -1413,6 +1413,55 @@ pub(crate) fn send_pty_prompt(data_dir: &Path, session_id: &str, text: &str) -> 
     Ok(())
 }
 
+/// Deliver raw confirmation keystrokes (e.g. `\r` to accept option 1 or `\x1b` to cancel)
+/// directly to a live `edith-pty` holder socket without subscribing or disturbing screen diffs.
+/// Waits briefly for an immediate `Exited` or `Error` frame so callers never falsely report success.
+pub(crate) fn send_pty_raw_bytes(
+    data_dir: &Path,
+    session_id: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("invalid terminal keystroke payload".into());
+    }
+    validate_pty_session_id(session_id).map_err(|e| e.to_string())?;
+    pty::ensure_secure_dir(&pty::pty_socket_dir(data_dir)).map_err(|e| e.to_string())?;
+    let sock_path = pty::socket_path(data_dir, session_id).map_err(|e| e.to_string())?;
+    let mut socket = UnixStream::connect(&sock_path)
+        .map_err(|e| format!("terminal session is no longer reachable ({e})"))?;
+    pty::verify_peer_uid(&socket, pty::current_euid()).map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .map_err(|e| e.to_string())?;
+    pty::write_frame(&mut socket, &pty::ControlMessage::Input { bytes })
+        .map_err(|e| format!("failed to write keystroke to terminal ({e})"))?;
+    match pty::read_frame(&mut socket) {
+        Ok(Some(pty::ControlMessage::Exited { .. })) => {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            return Err("terminal session has already exited".into());
+        }
+        Ok(Some(pty::ControlMessage::Error { message })) => {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            return Err(message);
+        }
+        Ok(_) => {}
+        Err(pty::PtyError::Io(ref io_err))
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        Err(e) => {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            return Err(e.to_string());
+        }
+    }
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    Ok(())
+}
+
 /// Style overlay for one `TerminalPatch`. Sent only to RichMobile devices as
 /// `MessageBody::Terminal(TerminalExt::Style)`; e-paper never receives it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
