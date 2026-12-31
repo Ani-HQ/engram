@@ -1249,7 +1249,7 @@ final class DesktopBridgeController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let err {
-                    self.lastError = "Couldn’t reach daemon: \(err.localizedDescription)"
+                    self.lastError = "Couldn’t reach Edith on this Mac: \(err.localizedDescription)"
                 } else if code >= 400 {
                     self.lastError = "Desktop bridge sync failed (HTTP \(code))."
                 } else {

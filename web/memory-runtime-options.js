@@ -7,8 +7,9 @@ const profiles = [
   { target: 'gemini', aliases: ['gemini', 'gemini-cli'], note: 'Gemini CLI hooks retrieve context before the agent turn. Task completion still needs an explicit known outcome.' },
   { target: 'copilot', aliases: ['copilot', 'github-copilot', 'vscode'], note: 'Use a compatible local Copilot runtime. Hook support varies by session type and version; review the generated configuration.' },
   { target: 'opencode', aliases: ['opencode'], note: 'Review and enable the generated OpenCode plugin. An idle session does not count as a completed task.' },
-  { target: 'openclaw', aliases: ['openclaw'], note: 'Install on the OpenClaw Gateway computer. The documented plugin permissions still control context injection and hook access.' },
+  { target: 'openclaw', aliases: ['openclaw'], note: 'Install on your OpenClaw computer. The documented plugin permissions still control context injection and hook access.' },
   { target: 'windsurf', aliases: ['windsurf'], note: 'This adapter reports factual lifecycle events. Retrieved context still needs the portable skill or a runtime with supported context injection.' },
+  { target: 't3-code', aliases: ['t3-code', 't3', 't3code'], note: 'Connects T3 Code through Edith’s MCP server so threads stay in sync across your Mac, phone, and browser.' },
 ];
 export const memoryRuntimeProfiles = Object.freeze(profiles.map(profile => Object.freeze(profile)));
 export const memoryRuntimeProfile = harness => profiles.find(profile => profile.aliases.includes(harness)) || null;

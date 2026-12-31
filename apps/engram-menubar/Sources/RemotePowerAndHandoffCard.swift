@@ -238,9 +238,9 @@ struct RemotePowerAndHandoffCard: View {
     private var handoffSubtitle: String {
         if isDispatching { return "Dispatching active sessions…" }
         if isLoadingTargets { return "Checking paired hosts…" }
-        if handoffUnavailable { return "Update daemon or pair another host to enable handoff." }
+        if handoffUnavailable { return "Update Edith or pair another computer to enable handoff." }
         if handoffError != nil { return "Couldn’t verify handoff targets" }
-        if targets.isEmpty { return "Update daemon or pair another host to enable handoff." }
+        if targets.isEmpty { return "Update Edith or pair another computer to enable handoff." }
         if autoHandoffOnSleep { return "Armed for sleep · 3s dispatch budget" }
         return "Transfer live sessions when Mac sleeps"
     }
@@ -502,8 +502,8 @@ struct RemotePowerAndHandoffCard: View {
     }
 
     private var acceptHandoffsSubtitle: String {
-        if handoffSettingsUnavailable { return "Update daemon to allow incoming handoffs." }
-        if isUpdatingAcceptHandoffs { return "Updating daemon setting…" }
+        if handoffSettingsUnavailable { return "Update Edith to allow incoming handoffs." }
+        if isUpdatingAcceptHandoffs { return "Updating setting…" }
         if acceptIncomingHandoffs { return "On · paired devices with Spawn can hand off here" }
         return "Off · ignores incoming handoffs"
     }

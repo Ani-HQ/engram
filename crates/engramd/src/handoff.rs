@@ -814,10 +814,11 @@ fn active_session_key(repo_key: &str, norm_rt: &str, session_id: Option<&str>) -
 
 /// Run only on a worker. Drain while waiting so a full pipe cannot deadlock
 /// the child, and bound both memory and time even if a descendant holds stdout.
-pub(crate) fn bounded_command_output(
+fn bounded_command_output_inner(
     command: &mut Command,
     timeout: Duration,
     max_bytes: usize,
+    allow_nonzero: bool,
 ) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -838,7 +839,9 @@ pub(crate) fn bounded_command_output(
     while nonblocking == 0 && Instant::now() < deadline {
         match stdout.read(&mut buf) {
             Ok(0) => match child.try_wait() {
-                Ok(Some(status)) => return status.success().then_some(output),
+                Ok(Some(status)) => {
+                    return (allow_nonzero || status.success()).then_some(output);
+                }
                 Ok(None) => {}
                 Err(_) => break,
             },
@@ -857,6 +860,22 @@ pub(crate) fn bounded_command_output(
     let _ = child.kill();
     let _ = child.wait();
     None
+}
+
+pub(crate) fn bounded_command_output(
+    command: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    bounded_command_output_inner(command, timeout, max_bytes, false)
+}
+
+fn bounded_command_output_allowing_nonzero(
+    command: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    bounded_command_output_inner(command, timeout, max_bytes, true)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3675,10 +3694,9 @@ fn lookup_recent_claude_sid_for_cwd(home: &Path, cwd: &str, now: i64) -> Option<
 // A hook or MCP call may identify itself as T3. Only a recent, successful
 // local CLI listing can make that exact thread and workspace steerable.
 struct T3Snapshot {
-    observed: Instant,
     data_dir: PathBuf,
     binary: PathBuf,
-    threads: HashMap<String, String>,
+    threads: HashMap<String, (String, Instant)>,
 }
 
 static T3_SNAPSHOT: std::sync::Mutex<Option<T3Snapshot>> = std::sync::Mutex::new(None);
@@ -3687,8 +3705,10 @@ pub(crate) fn t3_thread_binary(state: &HubState, sid: &str, repo: &str) -> Optio
     let guard = T3_SNAPSHOT.lock().ok()?;
     let scan = guard.as_ref()?;
     (scan.data_dir == state.data_dir
-        && scan.observed.elapsed() <= Duration::from_secs(45)
-        && scan.threads.get(sid).is_some_and(|rk| rk == repo))
+        && scan
+            .threads
+            .get(sid)
+            .is_some_and(|(rk, observed)| rk == repo && observed.elapsed() <= Duration::from_secs(45)))
     .then(|| scan.binary.clone())
 }
 
@@ -3733,93 +3753,91 @@ fn parse_t3_threads(
     home: &Path,
     data_dir: &Path,
     now: i64,
-) -> Vec<ActiveSessionInfo> {
-    let Ok(value) = serde_json::from_slice::<Value>(output) else {
-        return Vec::new();
-    };
-    let Some(rows) = value.as_array().or_else(|| value["threads"].as_array()) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter_map(|row| {
-            let sid = row["threadId"].as_str().or_else(|| row["id"].as_str())?;
-            if !crate::remote_control::is_valid_session_id(sid)
-                || row["readOnly"] == true
-                || row["settled"] == true
-                || row["snoozed"] == true
-                || row["archived"] == true
-                || !row["archivedAt"].is_null()
-                || !row["movedTo"].is_null()
-                || row["relationshipToParent"] == "subagent"
-            {
-                return None;
-            }
-            let status = row["status"].as_str()?;
-            let state = match status {
-                "waiting" => "waiting",
-                "running" | "preparing" | "starting" | "queued" | "working" | "active" => {
-                    if row["waitingForInput"] == true {
-                        "waiting"
-                    } else {
-                        "working"
-                    }
+) -> Option<Vec<ActiveSessionInfo>> {
+    let value = serde_json::from_slice::<Value>(output).ok()?;
+    let rows = value.as_array().or_else(|| value["threads"].as_array())?;
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                let sid = row["threadId"].as_str().or_else(|| row["id"].as_str())?;
+                if !crate::remote_control::is_valid_session_id(sid)
+                    || row["readOnly"] == true
+                    || row["settled"] == true
+                    || row["snoozed"] == true
+                    || row["archived"] == true
+                    || !row["archivedAt"].is_null()
+                    || !row["movedTo"].is_null()
+                    || row["relationshipToParent"] == "subagent"
+                {
+                    return None;
                 }
-                "idle" => "idle",
-                _ => return None,
-            };
-            let seen = match row.get("updatedAtMs").or_else(|| row.get("updatedAt")) {
-                Some(t) => t
-                    .as_i64()
-                    .or_else(|| crate::admin::parse_utc_iso_ms(t.as_str()?))?,
-                None if state != "idle" => now,
-                None => return None,
-            };
-            if now.saturating_sub(seen) > ACTIVE_SESSION_WINDOW_MS || seen > now + 60_000 {
-                return None;
-            }
-            let root = match project {
-                Some((id, path)) => {
-                    if row["projectId"].as_str() != Some(id) {
-                        return None;
+                let status = row["status"].as_str()?;
+                let state = match status {
+                    "waiting" => "waiting",
+                    "running" | "preparing" | "starting" | "queued" | "working" | "active" => {
+                        if row["waitingForInput"] == true {
+                            "waiting"
+                        } else {
+                            "working"
+                        }
                     }
-                    path.to_path_buf()
+                    "idle" => "idle",
+                    _ => return None,
+                };
+                let seen = match row.get("updatedAtMs").or_else(|| row.get("updatedAt")) {
+                    Some(t) => t
+                        .as_i64()
+                        .or_else(|| crate::admin::parse_utc_iso_ms(t.as_str()?))?,
+                    None if state != "idle" => now,
+                    None => return None,
+                };
+                if now.saturating_sub(seen) > ACTIVE_SESSION_WINDOW_MS || seen > now + 60_000 {
+                    return None;
                 }
-                None => {
-                    // Some CLI versions supply a workspace directly.
-                    let cwd = row["cwd"]
-                        .as_str()
-                        .or_else(|| row["workspaceRoot"].as_str())?;
-                    if !Path::new(cwd).is_absolute() || cwd.chars().any(char::is_control) {
-                        return None;
+                let root = match project {
+                    Some((id, path)) => {
+                        if row["projectId"].as_str() != Some(id) {
+                            return None;
+                        }
+                        path.to_path_buf()
                     }
-                    crate::host_catalog::check_dir(Path::new(cwd), home, data_dir)?
-                }
-            };
-            let cwd = root.to_str()?.to_owned();
-            let title = row["title"]
-                .as_str()
-                .map(|s| crate::live_control::sanitize_summary(&redact_secrets(s)))
-                .filter(|s| !s.is_empty())
-                .map(|s| clip_chars(&s, 180));
-            Some(ActiveSessionInfo {
-                repo_key: cwd.clone(),
-                cwd,
-                runtime: "t3-code".into(),
-                label: runtime_display_label("t3-code"),
-                session_id: Some(sid.to_string()),
-                last_event: "LiveProcess".into(),
-                last_seen_ms: seen.min(now),
-                recent_tools: Vec::new(),
-                last_head_sha: None,
-                terminal: None,
-                session_state: state.into(),
-                last_summary: title,
-                subagent_count: 0,
-                dismissed_at_ms: None,
+                    None => {
+                        // Some CLI versions supply a workspace directly.
+                        let cwd = row["cwd"]
+                            .as_str()
+                            .or_else(|| row["workspaceRoot"].as_str())?;
+                        if !Path::new(cwd).is_absolute() || cwd.chars().any(char::is_control) {
+                            return None;
+                        }
+                        crate::host_catalog::check_dir(Path::new(cwd), home, data_dir)?
+                    }
+                };
+                let cwd = root.to_str()?.to_owned();
+                let title = row["title"]
+                    .as_str()
+                    .map(|s| crate::live_control::sanitize_summary(&redact_secrets(s)))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(&s, 180));
+                Some(ActiveSessionInfo {
+                    repo_key: cwd.clone(),
+                    cwd,
+                    runtime: "t3-code".into(),
+                    label: runtime_display_label("t3-code"),
+                    session_id: Some(sid.to_string()),
+                    last_event: "LiveProcess".into(),
+                    last_seen_ms: seen.min(now),
+                    recent_tools: Vec::new(),
+                    last_head_sha: None,
+                    terminal: None,
+                    session_state: state.into(),
+                    last_summary: title,
+                    subagent_count: 0,
+                    dismissed_at_ms: None,
+                })
             })
-        })
-        .take(64)
-        .collect()
+            .take(64)
+            .collect(),
+    )
 }
 
 fn scan_t3_sessions(state: &HubState) {
@@ -3831,30 +3849,41 @@ fn scan_t3_sessions(state: &HubState) {
     };
     let projects = t3_projects(&home, &state.data_dir).unwrap_or_default();
     let mut sessions = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(1_450);
+    let mut succeeded_repos: HashSet<String> = HashSet::new();
+    let mut scan_succeeded_global = false;
+    let total_deadline = Instant::now() + Duration::from_millis(4_500);
     let mut list = |project: Option<(&str, &Path)>| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return;
         }
+        let budget = remaining.min(Duration::from_millis(1_450));
         let Some(output) = bounded_command_output(
             Command::new(&binary)
                 .args(["thread", "list", "--json"])
                 .current_dir(project.map_or(home.as_path(), |(_, path)| path))
                 .env("T3CODE_HOME", home.join(".t3"))
                 .env("EDITH_NO_WRAP", "1"),
-            remaining,
+            budget,
             2 * 1024 * 1024,
         ) else {
             return;
         };
-        sessions.extend(parse_t3_threads(
-            &output,
-            project,
-            &home,
-            &state.data_dir,
-            now_ms(),
-        ));
+        let Some(parsed) = parse_t3_threads(&output, project, &home, &state.data_dir, now_ms())
+        else {
+            return;
+        };
+        match project {
+            Some((_, path)) => {
+                if let Some(rk) = path.to_str() {
+                    succeeded_repos.insert(rk.to_owned());
+                }
+            }
+            None => {
+                scan_succeeded_global = true;
+            }
+        }
+        sessions.extend(parsed);
     };
     if projects.is_empty() {
         list(None);
@@ -3863,7 +3892,11 @@ fn scan_t3_sessions(state: &HubState) {
             list(Some((id, path)));
         }
     }
-    let mut threads = HashMap::new();
+    if !scan_succeeded_global && succeeded_repos.is_empty() {
+        return;
+    }
+    let observed_now = Instant::now();
+    let mut fresh_threads: HashMap<String, String> = HashMap::new();
     let Ok(mut active) = state.active_sessions.lock() else {
         return;
     };
@@ -3883,7 +3916,7 @@ fn scan_t3_sessions(state: &HubState) {
         }
         // A bare thread ID is all the send command accepts. Fail closed if
         // the listing associates it with multiple workspaces.
-        let repo = threads
+        let repo = fresh_threads
             .entry(sid.to_string())
             .or_insert_with(|| info.repo_key.clone());
         if *repo != info.repo_key {
@@ -3894,24 +3927,66 @@ fn scan_t3_sessions(state: &HubState) {
         active.insert(key, info);
     }
     active.retain(|_, s| {
-        s.runtime != "t3-code"
-            || s.last_event != "LiveProcess"
-            || s.session_id
-                .as_ref()
-                .is_some_and(|sid| threads.get(sid) == Some(&s.repo_key))
+        if s.runtime != "t3-code" || s.last_event != "LiveProcess" {
+            return true;
+        }
+        // Only prune sessions belonging to projects whose listing succeeded.
+        if !scan_succeeded_global && !succeeded_repos.contains(&s.repo_key) {
+            return true;
+        }
+        s.session_id
+            .as_ref()
+            .is_some_and(|sid| fresh_threads.get(sid) == Some(&s.repo_key))
     });
     if let Ok(mut guard) = T3_SNAPSHOT.lock() {
+        let mut merged: HashMap<String, (String, Instant)> = HashMap::new();
+        if !scan_succeeded_global
+            && let Some(prev) = guard.as_ref()
+            && prev.data_dir == state.data_dir
+            && prev.binary == binary
+        {
+            for (sid, (rk, obs)) in &prev.threads {
+                if !succeeded_repos.contains(rk)
+                    && !rk.is_empty()
+                    && obs.elapsed() <= Duration::from_secs(45)
+                {
+                    merged.insert(sid.clone(), (rk.clone(), *obs));
+                }
+            }
+        }
+        for (sid, rk) in fresh_threads {
+            if rk.is_empty() {
+                merged.remove(&sid);
+                continue;
+            }
+            if let Some((existing_rk, _)) = merged.get(&sid)
+                && existing_rk != &rk
+            {
+                merged.remove(&sid);
+                continue;
+            }
+            merged.insert(sid, (rk, observed_now));
+        }
         *guard = Some(T3Snapshot {
-            observed: Instant::now(),
             data_dir: state.data_dir.clone(),
             binary,
-            threads,
+            threads: merged,
         });
     }
 }
 
 pub(crate) fn sync_live_os_sessions_if_due(state: &Arc<HubState>) {
     use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct ScheduleResetGuard {
+        next: &'static AtomicI64,
+        interval: i64,
+    }
+    impl Drop for ScheduleResetGuard {
+        fn drop(&mut self) {
+            self.next.store(now_ms() + self.interval, Ordering::Relaxed);
+        }
+    }
 
     // Keep isolated unit tests (`http_port: None`) strictly hermetic.
     if state.http_port.is_none() {
@@ -3932,8 +4007,8 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &Arc<HubState>) {
         }
         let state = Arc::clone(state);
         let worker = thread::Builder::new().spawn(move || {
+            let _reset = ScheduleResetGuard { next, interval };
             scan(&state);
-            next.store(now + interval, Ordering::Relaxed);
         });
         if worker.is_err() {
             next.store(now + interval, Ordering::Relaxed);
@@ -4013,8 +4088,12 @@ fn scan_live_os_sessions(state: &HubState) {
 
     if !pid_to_rt.is_empty() {
         let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
-        if let Some(lsof_out) = probe(
+        // `lsof` exits 1 whenever any single requested PID exited between `ps` and `lsof`,
+        // while still emitting valid records for every surviving PID.
+        if let Some(lsof_out) = bounded_command_output_allowing_nonzero(
             Command::new("/usr/sbin/lsof").args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv]),
+            Duration::from_millis(1_450),
+            8 * 1024 * 1024,
         ) {
             let lsof_text = String::from_utf8_lossy(&lsof_out);
             let codex_threads = if pid_to_rt.values().any(|r| *r == "codex") {
@@ -7019,7 +7098,7 @@ mod tests {
                 now,
             )
         };
-        assert!(parse(b"not json").is_empty());
+        assert!(parse(b"not json").is_none());
         let rows = json!({"threads": [
             {"projectId":"p", "threadId":"--help", "status":"running"},
             {"projectId":"p", "threadId":"t1", "status":"running", "readOnly":true},
@@ -7030,7 +7109,7 @@ mod tests {
             {"projectId":"p", "threadId":"t6", "status":"running", "waitingForInput":true,
              "updatedAt":crate::remote_control::format_utc_iso_ms(now), "title":"Bearer abcdefghijklmnopqrstuvwxyz"}
         ]});
-        let sessions = parse(&serde_json::to_vec(&rows).unwrap());
+        let sessions = parse(&serde_json::to_vec(&rows).unwrap()).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id.as_deref(), Some("t6"));
         assert_eq!(sessions[0].session_state, "waiting");
@@ -7061,6 +7140,14 @@ mod tests {
             )
             .is_none()
         );
+        // Nonzero exit (such as `lsof` when one PID vanishes) preserves valid partial stdout.
+        let partial = bounded_command_output_allowing_nonzero(
+            Command::new("/bin/sh").args(["-c", "printf 'p123\\nn/tmp\\n'; exit 1"]),
+            Duration::from_secs(1),
+            256,
+        )
+        .expect("partial stdout preserved");
+        assert_eq!(String::from_utf8_lossy(&partial), "p123\nn/tmp\n");
     }
 
     #[test]
@@ -7096,6 +7183,7 @@ echo '{"id":2,"result":{}}'
 set -eu
 [ "$EDITH_NO_WRAP" = 1 ] && [ "$PWD" = "$HOME/project" ] || exit 1
 if [ "$*" = "thread list --json" ]; then
+  [ ! -e "$HOME/fail-t3-list" ] || exit 1
   echo '[{"projectId":"p","threadId":"id-1","title":"Implement feature","status":"running"}]'
 elif [ "$#" = 4 ] && [ "$1 $2 $3" = "thread send id-1" ]; then
   printf '%s' "$4" > "$HOME/delivered"
@@ -7187,6 +7275,20 @@ fi
         );
         assert!(!fs::read_to_string(audit).unwrap().contains("continue"));
         assert!(state.pending_steers.lock().unwrap().is_empty());
+
+        // A transient `t3 thread list` failure must not wipe previously discovered
+        // live sessions or break steering for that project.
+        fs::write(home.join("fail-t3-list"), "").unwrap();
+        scan_t3_sessions(&state);
+        assert!(
+            state
+                .active_sessions
+                .lock()
+                .unwrap()
+                .values()
+                .any(|s| s.runtime == "t3-code" && s.session_id.as_deref() == Some("id-1"))
+        );
+        assert!(t3_thread_binary(&state, "id-1", repo).is_some());
     }
 
     #[test]

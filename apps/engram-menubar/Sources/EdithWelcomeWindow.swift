@@ -236,7 +236,7 @@ final class EdithWelcomeWindowController: NSObject, ObservableObject, NSWindowDe
         case setup
     }
 
-    static let defaultSize = CGSize(width: 560, height: 620)
+    static let defaultSize = CGSize(width: 560, height: 684)
     static let completedKey = "edith.welcome.completed"
     static let skippedSignInKey = "edith.welcome.skippedSignIn"
 
@@ -318,7 +318,7 @@ final class EdithWelcomeWindowController: NSObject, ObservableObject, NSWindowDe
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
-        win.minSize = NSSize(width: 520, height: 560)
+        win.minSize = Self.defaultSize
         win.delegate = self
 
         let root = EdithWelcomeRootView(controller: controller, welcome: self)
@@ -374,7 +374,9 @@ final class EdithWelcomeWindowController: NSObject, ObservableObject, NSWindowDe
 
     nonisolated func windowWillClose(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            self?.isPresented = false
+            guard let self else { return }
+            self.hasCompletedWelcome = true
+            self.isPresented = false
         }
     }
 }
@@ -562,7 +564,27 @@ struct WelcomeSignInView: View {
                         }
                         .frame(maxWidth: 340)
 
-                        if controller.overview == nil && controller.hubBootPhase.isActive {
+                        if let signInErr = controller.signInError {
+                            EdithNotice(
+                                tone: .danger,
+                                title: "Couldn’t start sign-in",
+                                message: signInErr,
+                                onDismiss: { controller.signInError = nil }
+                            ) {
+                                HStack {
+                                    Spacer()
+                                    Button("Retry") {
+                                        if let host = controller.signInHost {
+                                            controller.startDeviceSignIn(host: host, connectAll: true)
+                                        }
+                                    }
+                                    .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                                    .disabled(controller.isBusy || controller.signInHost == nil)
+                                }
+                            }
+                            .frame(maxWidth: 356)
+                            .padding(.top, 14)
+                        } else if controller.overview == nil && controller.hubBootPhase.isActive {
                             HStack(spacing: EdithTokens.Space.sm) {
                                 EdithPixelLoader(variant: .dots, size: 12, label: "Starting Edith on this Mac")
                                 Text("Starting Edith on this Mac…")
@@ -895,6 +917,40 @@ struct WelcomeSetupView: View {
             .lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
 
+            if let feedback = controller.actionFeedback {
+                let tone: EdithNotice<EmptyView>.Tone = switch feedback.tone {
+                case .accent: .accent
+                case .warning: .warning
+                case .danger: .danger
+                case .neutral: .neutral
+                }
+                EdithNotice(
+                    tone: tone,
+                    title: feedback.message,
+                    onDismiss: { controller.dismissActionFeedback() }
+                )
+            }
+
+            if let remoteErr = controller.remoteActionError {
+                EdithNotice(
+                    tone: .danger,
+                    title: remoteErr.title,
+                    message: remoteErr.message,
+                    onDismiss: { controller.remoteActionError = nil }
+                ) {
+                    if remoteErr.action == .pair && controller.overview?.daemon.companionLinked == true {
+                        HStack {
+                            Spacer()
+                            Button("Retry") {
+                                controller.startRemotePairing()
+                            }
+                            .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                            .disabled(controller.isRemoteBusy)
+                        }
+                    }
+                }
+            }
+
             // Card 1 — Your AI apps & agents
             agentsCard(hairline: hairline)
 
@@ -1124,37 +1180,72 @@ struct WelcomeSetupView: View {
             if phoneExpanded {
                 EdithHairline()
 
-                if let pending {
-                    HStack(spacing: 10) {
+                let isSignedIn = controller.overview?.daemon.companionLinked == true
+                if !isSignedIn {
+                    HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(pending.label) wants to connect")
+                            Text("Sign in first to connect your phone")
                                 .font(EdithTokens.Typography.bodyMedium)
                                 .foregroundStyle(EdithBrand.ink)
-                            Text("Confirm to approve requests from this device.")
+                            Text("Once signed in, scan a QR code from this Mac to pair your iPhone.")
                                 .font(EdithTokens.Typography.metadata)
                                 .foregroundStyle(EdithBrand.muted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 8)
-                        Button("Cancel") {
-                            controller.cancelRemotePairing()
+                        Button("Sign in to connect your phone") {
+                            let anim = EdithTokens.Motion.resolve(
+                                EdithTokens.Motion.transition,
+                                reduceMotion: reduceMotion,
+                                context: renderContext,
+                                pointerOnly: true
+                            )
+                            withAnimation(anim) {
+                                welcome.step = .signIn
+                            }
                         }
-                        .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                        .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
                         .fixedSize(horizontal: true, vertical: false)
-                        .disabled(controller.isRemoteBusy)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                } else if let pending {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(pending.label) wants to connect")
+                                    .font(EdithTokens.Typography.bodyMedium)
+                                    .foregroundStyle(EdithBrand.ink)
+                                Text("Confirm pairing to approve requests from this device.")
+                                    .font(EdithTokens.Typography.metadata)
+                                    .foregroundStyle(EdithBrand.muted)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Cancel") {
+                                controller.cancelRemotePairing()
+                            }
+                            .buttonStyle(EdithQuietButtonStyle(size: .compact))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(controller.isRemoteBusy)
 
-                        Button(controller.isRemoteBusy ? "Confirming…" : "Confirm") {
-                            controller.confirmRemotePairing()
+                            Button(controller.isRemoteBusy ? "Confirming…" : "Confirm pairing") {
+                                controller.confirmRemotePairing()
+                            }
+                            .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .drive))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(controller.isRemoteBusy)
                         }
-                        .buttonStyle(EdithPrimaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .drive))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(controller.isRemoteBusy)
+
+                        if let pairErr = controller.pendingPairPermissions.error {
+                            EdithNotice(tone: .danger, title: pairErr)
+                        }
                     }
                     .padding(10)
                 } else {
                     HStack(alignment: .center, spacing: 14) {
                         VStack(alignment: .leading, spacing: 5) {
-                            numberedStep(1, "Open Edith on your iPhone")
-                            numberedStep(2, "Sign in with the same email, or scan this QR code")
+                            numberedStep(1, "Open Edith on your iPhone and sign in")
+                            numberedStep(2, "Scan this QR code to connect this Mac")
 
                             HStack(spacing: 8) {
                                 if let offer {
@@ -1195,26 +1286,26 @@ struct WelcomeSetupView: View {
                                     .disabled(controller.isRemoteBusy)
                                 }
                             }
-                            .padding(.top, 1)
+                            .padding(.top, 2)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                         if let offer {
-                            PairingQRCodeView(payload: offer.pairingCode, size: 60)
+                            PairingQRCodeView(payload: offer.pairingCode, size: 108)
                         } else {
                             Button {
                                 controller.startRemotePairing()
                             } label: {
-                                VStack(spacing: 4) {
+                                VStack(spacing: 5) {
                                     Image(systemName: "qrcode")
-                                        .font(.system(size: 20, weight: .regular))
+                                        .font(.system(size: 24, weight: .regular))
                                         .foregroundStyle(EdithBrand.muted)
                                     Text("Show QR")
                                         .font(EdithTokens.Typography.compact)
                                         .foregroundStyle(EdithBrand.muted)
                                         .lineLimit(1)
                                 }
-                                .frame(width: 72, height: 72)
+                                .frame(width: 96, height: 96)
                                 .background(EdithBrand.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1287,11 +1378,10 @@ struct WelcomeSetupView: View {
 
     private var footerBar: some View {
         HStack(spacing: EdithTokens.Space.sm) {
-            Button("Keep in menu bar") {
-                welcome.completeAndClose()
-            }
-            .buttonStyle(EdithQuietButtonStyle(size: .regular))
-            .fixedSize(horizontal: true, vertical: false)
+            Text("Edith stays ready in your menu bar")
+                .font(EdithTokens.Typography.metadata)
+                .foregroundStyle(EdithBrand.muted)
+                .lineLimit(1)
 
             Spacer(minLength: EdithTokens.Space.sm)
 

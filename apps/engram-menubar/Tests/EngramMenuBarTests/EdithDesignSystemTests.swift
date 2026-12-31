@@ -1002,7 +1002,7 @@ final class EdithDesignSystemTests: XCTestCase {
     }
 
     @MainActor
-    func testWelcomeWindowControllerTransitionsPersistenceAndTestGuard() {
+    func testWelcomeWindowControllerTransitionsPersistenceAndTestGuard() async {
         let suite = "computer.ani.engram.welcome.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1043,6 +1043,18 @@ final class EdithDesignSystemTests: XCTestCase {
         XCTAssertEqual(freshWelcome.step, .signIn)
         freshWelcome.handleSignedInTransition(isSignedIn: true)
         XCTAssertEqual(freshWelcome.step, .setup)
+
+        // Closing the window via windowWillClose marks welcome completed so it won't reopen every launch.
+        let closeSuite = "computer.ani.engram.welcome.close.\(UUID().uuidString)"
+        let closeDefaults = UserDefaults(suiteName: closeSuite)!
+        defer { closeDefaults.removePersistentDomain(forName: closeSuite) }
+        let closable = EdithWelcomeWindowController(defaults: closeDefaults)
+        closable.open(controller: controller)
+        XCTAssertFalse(closable.hasCompletedWelcome)
+        closable.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(closable.hasCompletedWelcome)
+        XCTAssertFalse(closable.isPresented)
     }
 
     func testWelcomeHeadlinesAndBootPhaseAreZeroJargon() {

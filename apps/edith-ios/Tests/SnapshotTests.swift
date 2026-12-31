@@ -1036,8 +1036,8 @@ final class SnapshotTests: XCTestCase {
             NavigationStack {
                 PairingStatusCard(
                     title: "Confirm on your Mac",
-                    subtitle: "Choose Confirm & Connect in Edith.",
-                    metadata: [("Mac", "Mac Studio")],
+                    subtitle: "Choose Confirm pairing in Edith.",
+                    metadata: [("Computer", "Mac Studio")],
                     icon: "link",
                     tone: .accent,
                     showSpinner: true,
@@ -1052,8 +1052,8 @@ final class SnapshotTests: XCTestCase {
             NavigationStack {
                 PairingStatusCard(
                     title: "Confirm on your Mac",
-                    subtitle: "Check the name, then choose Confirm & Connect.",
-                    metadata: [("Mac", "Mac Studio"), ("This iPhone", "Ani’s iPhone")],
+                    subtitle: "Check the name, then choose Confirm pairing.",
+                    metadata: [("Computer", "Mac Studio"), ("This iPhone", "Ani’s iPhone")],
                     statusLabel: "Code accepted",
                     icon: "link",
                     tone: .success

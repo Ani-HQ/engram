@@ -98,7 +98,7 @@ struct PendingPairControls: View {
                     isEpaper: permissions.isEpaper
                 )
             } else {
-                Text("Update the local daemon for extra permissions.")
+                Text("Update Edith on this Mac for extra permissions.")
                     .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .fixedSize(horizontal: false, vertical: true)

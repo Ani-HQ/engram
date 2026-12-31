@@ -1418,7 +1418,7 @@ struct EdithDesignSystemShowcase: View {
                 EdithSectionHeader("Notices and empty states", systemImage: "bell.badge")
                 EdithNotice(tone: .accent, title: "Connected on this Mac", message: "Permissions synced to your workspace.")
                 EdithNotice(tone: .warning, title: "Account sync pending", message: "Permissions were saved on this Mac.")
-                EdithNotice(tone: .danger, title: "Permission save failed", message: "Check the local daemon and retry.")
+                EdithNotice(tone: .danger, title: "Permission save failed", message: "Check Edith on this Mac and retry.")
                 EdithEmptyState(
                     systemImage: "desktopcomputer",
                     title: "No local tools detected",

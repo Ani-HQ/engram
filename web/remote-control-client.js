@@ -14,13 +14,13 @@ export const CONTROL_TIERS = Object.freeze({
   }),
   LivePty: Object.freeze({
     id: 'LivePty',
-    label: 'Live PTY',
-    shortLabel: 'Live PTY',
+    label: 'Terminal',
+    shortLabel: 'Terminal',
     tone: 'neutral',
     canPtyWrite: true,
     canSteer: false,
     canDecide: false,
-    description: 'Attached to a supervised terminal session with live screen patches and key input.',
+    description: 'Interactive terminal session with live screen updates and keyboard input.',
   }),
   ObservedHook: Object.freeze({
     id: 'ObservedHook',

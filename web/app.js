@@ -1314,7 +1314,7 @@ const isMacClient = () => typeof navigator !== "undefined" && /Mac/i.test(naviga
 const hasActiveLocalAgent = () => {
   const list = state.connections?.connections;
   if (!Array.isArray(list)) return false;
-  return list.some(c => !c.archivedAt && c.status === "authorized" && ["claude", "claude-code", "codex", "cursor", "gemini", "gemini-cli", "antigravity", "opencode", "openclaw", "hermesagent", "amp", "devin", "windsurf", "vscode", "github-copilot", "muse-code"].includes(String(c.harness || "").toLowerCase()));
+  return list.some(c => !c.archivedAt && c.status === "authorized" && ["claude", "claude-code", "codex", "cursor", "gemini", "gemini-cli", "antigravity", "opencode", "openclaw", "hermesagent", "amp", "devin", "windsurf", "vscode", "github-copilot", "muse-code", "t3-code", "t3"].includes(String(c.harness || "").toLowerCase()));
 };
 function macMenuBarNudgeBanner(setupSlotNode) {
   if (!["inbox", "activity"].includes(state.view)) return null;

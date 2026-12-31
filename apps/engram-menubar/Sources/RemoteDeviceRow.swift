@@ -124,7 +124,7 @@ struct RemoteDeviceRow: View {
                     isEpaper: device.isEpaper
                 )
             } else {
-                Text("Update the local daemon to manage permissions.")
+                Text("Update Edith on this Mac to manage permissions.")
                     .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .fixedSize(horizontal: false, vertical: true)

@@ -124,7 +124,7 @@ struct RemoteIdeBridgeCard: View {
     private var subtitle: String {
         if isBusy { return "Installing bridge extension…" }
         if isLoadingStatus { return "Checking IDE extensions…" }
-        if unavailable { return "Requires updated daemon" }
+        if unavailable { return "Requires an updated Edith app" }
         if error != nil { return "Couldn’t verify IDE bridge" }
         if let status, status.hasAnyInstalled {
             let connected = status.entries.filter(\.connected).count

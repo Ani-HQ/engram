@@ -1807,18 +1807,32 @@ struct FourDigitCodeField: View {
 
 // MARK: - Plain-English Error Formatting
 
-/// Rewrites internal transport terms (`gateway`, `relay`) in view-layer error notices
-/// into calm plain English without altering underlying protocol/test helpers.
+/// Rewrites standalone transport terms (`gateway`, `relay`) in view-layer error notices
+/// into calm plain English without altering hostnames, URLs, or underlying protocol helpers.
 func friendlyUserError(_ error: Error) -> String {
     friendlyUserCopy(gatewayProblem(error))
 }
 
 func friendlyUserCopy(_ raw: String) -> String {
-    raw
-        .replacingOccurrences(of: "The gateway is", with: "Edith is")
-        .replacingOccurrences(of: "the gateway", with: "Edith", options: .caseInsensitive)
-        .replacingOccurrences(of: "gateway", with: "server", options: .caseInsensitive)
-        .replacingOccurrences(of: "relay", with: "connection", options: .caseInsensitive)
+    let replacements: [(pattern: String, template: String)] = [
+        (#"(?<![A-Za-z0-9_.-])The gateway(?![A-Za-z0-9_.-])"#, "Edith"),
+        (#"(?<![A-Za-z0-9_.-])the gateway(?![A-Za-z0-9_.-])"#, "Edith"),
+        (#"(?<![A-Za-z0-9_.-])Gateway(?![A-Za-z0-9_.-])"#, "Server"),
+        (#"(?<![A-Za-z0-9_.-])gateway(?![A-Za-z0-9_.-])"#, "server"),
+        (#"(?<![A-Za-z0-9_.-])The relay(?![A-Za-z0-9_.-])"#, "The connection"),
+        (#"(?<![A-Za-z0-9_.-])the relay(?![A-Za-z0-9_.-])"#, "the connection"),
+        (#"(?<![A-Za-z0-9_.-])Relay(?![A-Za-z0-9_.-])"#, "Connection"),
+        (#"(?<![A-Za-z0-9_.-])relay(?![A-Za-z0-9_.-])"#, "connection"),
+    ]
+    var text = raw
+    for entry in replacements {
+        text = text.replacingOccurrences(
+            of: entry.pattern,
+            with: entry.template,
+            options: .regularExpression
+        )
+    }
+    return text
 }
 
 // MARK: - LiveSession Presentation Helpers

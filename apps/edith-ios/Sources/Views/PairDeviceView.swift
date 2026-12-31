@@ -22,7 +22,7 @@ struct PairDeviceView: View {
                 if let claim = pendingClaim {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Choose Confirm & Connect in Edith.",
+                        subtitle: "Choose Confirm pairing in Edith.",
                         metadata: [("Computer", claim.binding.friendlyDisplayName)],
                         icon: "link",
                         tone: .accent,
@@ -32,7 +32,7 @@ struct PairDeviceView: View {
                 } else if let paired {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Check the name, then choose Confirm & Connect.",
+                        subtitle: "Check the name, then choose Confirm pairing.",
                         detail: paired.relayURL == nil
                             ? "Check your connection settings in Edith on your Mac."
                             : nil,
@@ -133,7 +133,7 @@ struct PairDeviceView: View {
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("On your Mac: Edith menu bar › Remote devices › + Pair")
+                Text("On your Mac: Edith menu bar › Phone & devices › Show QR code")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -266,7 +266,7 @@ struct PairDeviceView: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    problem = "Code expired. Open Remote devices › + Pair for a new one."
+                    problem = "Code expired. On your Mac, open Phone & devices › Show QR code for a new one."
                 }
                 return
             } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {

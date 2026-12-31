@@ -1338,6 +1338,7 @@ final class DaemonController: ObservableObject {
     @Published var remoteError: String?
     @Published var remoteActionError: RemoteActionError?
     @Published private(set) var remotePollError: String?
+    @Published var signInError: String?
     let pendingPairPermissions = PendingPairPermissions()
     let remoteCapsStore = RemoteCapsStore()
     @Published var remoteWrapStatus: RemoteWrapStatus?
@@ -1448,6 +1449,17 @@ final class DaemonController: ObservableObject {
                 Task { @MainActor in self?.objectWillChange.send() }
             }
             .store(in: &childCancellables)
+        pendingPairPermissions.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &childCancellables)
+    }
+
+    private func evaluateInitialWelcomeIfNeeded(isSignedIn: Bool) {
+        guard !hasEvaluatedInitialWelcome else { return }
+        hasEvaluatedInitialWelcome = true
+        welcomeWindow.showIfNeeded(controller: self, isSignedIn: isSignedIn)
     }
 
     func attachHUDControllerForTesting(_ hud: AlertHUDController) {
@@ -1728,6 +1740,7 @@ final class DaemonController: ObservableObject {
                             self.hubBootPhase = .failed(launchErr)
                         }
                         self.lastMessage = launchErr
+                        self.evaluateInitialWelcomeIfNeeded(isSignedIn: false)
                         return
                     }
                     self.waitForDaemonReady(attempt: 1, generation: gen)
@@ -1743,6 +1756,7 @@ final class DaemonController: ObservableObject {
             let reason = "Edith on this Mac took too long to start."
             hubBootPhase = .failed(reason)
             lastMessage = "Startup timed out"
+            evaluateInitialWelcomeIfNeeded(isSignedIn: false)
             return
         }
         if spawnedDaemon, let proc = daemonProcess, !proc.isRunning {
@@ -1750,6 +1764,7 @@ final class DaemonController: ObservableObject {
             let reason = "Edith on this Mac stopped unexpectedly (code \(status))."
             hubBootPhase = .failed(reason)
             lastMessage = "Edith on this Mac stopped"
+            evaluateInitialWelcomeIfNeeded(isSignedIn: false)
             return
         }
         hubBootPhase = .waitingForSocket(attempt: attempt)
@@ -1824,7 +1839,7 @@ final class DaemonController: ObservableObject {
             let err = NSError(
                 domain: "computer.ani.engram.hub",
                 code: 401,
-                userInfo: [NSLocalizedDescriptionKey: "Waiting for ~/.local/share/engram/hub.token"]
+                userInfo: [NSLocalizedDescriptionKey: "Waiting for Edith on this Mac to finish starting."]
             )
             completion(0, nil, err)
             return
@@ -1902,11 +1917,11 @@ final class DaemonController: ObservableObject {
                     } else {
                         self.lastMessage = "Sign in to sync your workspace"
                     }
-                    self.welcomeWindow.handleSignedInTransition(isSignedIn: decoded.daemon.companionLinked)
-                    if !self.hasEvaluatedInitialWelcome {
-                        self.hasEvaluatedInitialWelcome = true
-                        self.welcomeWindow.showIfNeeded(controller: self, isSignedIn: decoded.daemon.companionLinked)
+                    if decoded.daemon.companionLinked {
+                        self.signInError = nil
                     }
+                    self.welcomeWindow.handleSignedInTransition(isSignedIn: decoded.daemon.companionLinked)
+                    self.evaluateInitialWelcomeIfNeeded(isSignedIn: decoded.daemon.companionLinked)
                 } else {
                     self.consecutiveOverviewFailures += 1
                     let detail = error?.localizedDescription ?? (code > 0 ? "HTTP \(code)" : "Edith on this Mac isn’t responding")
@@ -1915,6 +1930,7 @@ final class DaemonController: ObservableObject {
                             self.hubBootPhase = .failed(detail)
                         }
                         self.lastMessage = "Startup failed: \(detail)"
+                        self.evaluateInitialWelcomeIfNeeded(isSignedIn: false)
                     } else if self.overview == nil || self.consecutiveOverviewFailures >= 3 {
                         withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.overview = nil
@@ -1934,11 +1950,12 @@ final class DaemonController: ObservableObject {
 
     func startDeviceSignIn(host: String, connectAll: Bool = true) {
         isBusy = true
+        signInError = nil
         lastMessage = "Starting browser sign-in..."
         sendAdmin(method: "POST", path: "/admin/device/start", body: [
             "host": host,
             "connectAll": connectAll,
-        ]) { [weak self] code, data, _ in
+        ]) { [weak self] code, data, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isBusy = false
@@ -1948,10 +1965,19 @@ final class DaemonController: ObservableObject {
                    let flow = json["deviceAuth"] as? [String: Any],
                    let uriStr = flow["verificationUriComplete"] as? String,
                    let uri = URL(string: uriStr) {
+                    self.signInError = nil
                     NSWorkspace.shared.open(uri)
                     self.refreshOverview()
                 } else {
-                    self.lastMessage = "Could not start sign-in (HTTP \(code))"
+                    let message = self.remoteFailure(
+                        error,
+                        data,
+                        fallback: code > 0
+                            ? "Could not start sign-in (HTTP \(code))."
+                            : "Could not reach Edith on this Mac. Make sure Edith is running and try again."
+                    )
+                    self.signInError = message
+                    self.lastMessage = message
                 }
             }
         }
@@ -2482,7 +2508,10 @@ final class DaemonController: ObservableObject {
             case "grok bot", "grokbot": candidatePath = "/Applications/Grok Bot.app"
             case "claude", "claude desktop": candidatePath = "/Applications/Claude.app"
             case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
-            case "t3 code", "t3-code", "t3code": candidatePath = "/Applications/T3 Code.app"
+            case "t3 code", "t3-code", "t3code", "t3 code (beta)":
+                candidatePath = FileManager.default.fileExists(atPath: "/Applications/T3 Code.app")
+                    ? "/Applications/T3 Code.app"
+                    : "/Applications/T3 Code (Beta).app"
             default: break
             }
         }
@@ -2498,7 +2527,10 @@ final class DaemonController: ObservableObject {
             case "grok-bot", "grokbot", "grok": candidatePath = "/Applications/Grok Bot.app"
             case "claude-desktop": candidatePath = "/Applications/Claude.app"
             case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
-            case "t3-code", "t3code", "t3": candidatePath = "/Applications/T3 Code.app"
+            case "t3-code", "t3code", "t3":
+                candidatePath = FileManager.default.fileExists(atPath: "/Applications/T3 Code.app")
+                    ? "/Applications/T3 Code.app"
+                    : "/Applications/T3 Code (Beta).app"
             default: break
             }
         }

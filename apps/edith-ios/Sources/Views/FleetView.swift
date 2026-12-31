@@ -114,7 +114,7 @@ struct FleetView: View {
         .alert("Check your session", isPresented: Binding(get: { model.problem != nil },
                                                          set: { if !$0 { model.problem = nil } })) {
             Button("OK", role: .cancel) {}
-        } message: { Text(model.problem ?? "") }
+        } message: { Text(friendlyUserCopy(model.problem ?? "")) }
         .sheet(item: $model.approval) { approval in
             NavigationStack {
                 ScrollView {
@@ -450,7 +450,7 @@ struct FleetView: View {
                             Text("Link your computer")
                                 .font(Theme.cardTitle)
                                 .foregroundStyle(Theme.ink)
-                            Text("Open Edith on your Mac and sign in with the same email, or scan its QR code.")
+                            Text("Open Edith on your Mac, then scan its QR code to connect.")
                                 .font(Theme.secondary)
                                 .foregroundStyle(Theme.muted)
                                 .lineSpacing(2)
@@ -459,8 +459,8 @@ struct FleetView: View {
                     }
 
                     VStack(alignment: .leading, spacing: DS.s2) {
-                        onboardingStepRow(number: "1", text: "Computers signed in with the same email appear here automatically.")
-                        onboardingStepRow(number: "2", text: "To connect right away, open Edith’s menu bar on your Mac › Remote devices › + Pair.")
+                        onboardingStepRow(number: "1", text: "On your Mac, open Edith › Phone & devices › Show QR code.")
+                        onboardingStepRow(number: "2", text: "Scan the QR code below, then choose Confirm pairing on your Mac.")
                     }
 
                     Button {

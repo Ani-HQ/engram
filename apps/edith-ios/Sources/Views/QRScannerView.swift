@@ -95,7 +95,7 @@ struct QRPairFlowSheet: View {
     private enum Stage: Equatable {
         case scanning
         case connecting
-        case confirming(offerId: String, hostID: String)
+        case confirming(offerId: String, hostName: String)
         case confirmedSignedIn(HostBinding)
         case manual
         case failed(String)
@@ -143,11 +143,11 @@ struct QRPairFlowSheet: View {
                         subtitle: "Securing connection…",
                         showSpinner: true
                     )
-                case .confirming(_, let hostID):
+                case .confirming(_, let hostName):
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Choose Confirm & Connect in Edith.",
-                        metadata: [("Mac", hostID)],
+                        subtitle: "Choose Confirm pairing in Edith.",
+                        metadata: [("Computer", hostName)],
                         icon: "link",
                         tone: .accent,
                         showSpinner: true,
@@ -156,8 +156,8 @@ struct QRPairFlowSheet: View {
                 case .confirmedSignedIn(let binding):
                     PairingStatusCard(
                         title: "Confirm on your Mac",
-                        subtitle: "Check the name, then choose Confirm & Connect.",
-                        metadata: [("Mac", binding.hostID), ("This iPhone", binding.label)],
+                        subtitle: "Check the name, then choose Confirm pairing.",
+                        metadata: [("Computer", binding.friendlyDisplayName), ("This iPhone", binding.label)],
                         statusLabel: "Code accepted",
                         icon: "link",
                         tone: .success
@@ -271,16 +271,16 @@ struct QRPairFlowSheet: View {
                     let claim = try await model.claimPairing(trimmed)
                     code = ""
                     pendingClaim = claim
-                    stage = .confirming(offerId: claim.offerId, hostID: claim.binding.hostID)
+                    stage = .confirming(offerId: claim.offerId, hostName: claim.binding.friendlyDisplayName)
                 }
             } catch GatewayError.status(401) {
                 var signOutIssue: String?
-                do { try model.signOut() } catch { signOutIssue = gatewayProblem(error) }
+                do { try model.signOut() } catch { signOutIssue = friendlyUserError(error) }
                 stage = .failed(signOutIssue ?? "Session expired. Scan a new code or sign in.")
             } catch GatewayError.status(409) {
-                stage = .failed("Code expired or used. Open Remote devices › + Pair for a new one.")
+                stage = .failed("Code expired or used. On your Mac, open Phone & devices › Show QR code for a new one.")
             } catch {
-                stage = .failed(gatewayProblem(error))
+                stage = .failed(friendlyUserError(error))
             }
         }
     }
@@ -302,7 +302,7 @@ struct QRPairFlowSheet: View {
             } catch GatewayError.status(409), GatewayError.status(401) {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    stage = .failed("Code expired or used. Open Remote devices › + Pair for a new one.")
+                    stage = .failed("Code expired or used. On your Mac, open Phone & devices › Show QR code for a new one.")
                 }
                 return
             } catch let error as URLError where error.code != .cancelled && transientFailures < 5 {
@@ -312,7 +312,7 @@ struct QRPairFlowSheet: View {
             } catch {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    stage = .failed(gatewayProblem(error))
+                    stage = .failed(friendlyUserError(error))
                 }
                 return
             }
@@ -384,7 +384,7 @@ struct QRManualEntryView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s5) {
-                Text("On your Mac: Edith menu bar › Remote devices › + Pair")
+                Text("On your Mac: Edith menu bar › Phone & devices › Show QR code")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
