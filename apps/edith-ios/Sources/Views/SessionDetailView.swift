@@ -116,7 +116,7 @@ struct SessionDetailView: View {
 
     private func sessionSubtitle(for session: LiveSession) -> String? {
         let repo = session.repo ?? session.gates.compactMap(\.shortRepoName).first
-        let parts = [model.activeHost?.hostID, repo]
+        let parts = [model.activeHost?.friendlyDisplayName(catalog: relay.hostCatalog), repo]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
                     return nil
@@ -200,7 +200,7 @@ struct SessionDetailView: View {
                                 } else if showSteerBar {
                                     let draftKey = model.composerDraftKey(sessionID: session.id, epoch: session.epoch)
                                     SteerBar(
-                                        title: "Send instructions",
+                                        title: "Send a message…",
                                         enabled: relay.permits(.steer(""), in: session),
                                         externalDraft: Binding(
                                             get: { model.composerDraft(for: draftKey) },
@@ -368,15 +368,14 @@ struct SessionDetailView: View {
         let tone = session.statusTone
         let isRunning = tone == .accent && session.statusText == "Running"
         let isReadOnly = !relay.permits(.pty(Data()), in: session)
+        let modeLabel = isReadOnly ? "View only" : session.tierName
+        let modeIcon = isReadOnly ? "eye" : "terminal"
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: DS.s1) {
                     StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
-                    StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
-                    if isReadOnly {
-                        StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                    }
+                    StatusPill(label: modeLabel, tone: .neutral, icon: modeIcon, dot: false, compact: true)
                     if let subtitle = sessionSubtitle(for: session) {
                         Text(subtitle)
                             .font(Theme.meta)
@@ -389,10 +388,7 @@ struct SessionDetailView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: DS.s2) {
                         StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
-                        StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
-                        if isReadOnly {
-                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                        }
+                        StatusPill(label: modeLabel, tone: .neutral, icon: modeIcon, dot: false, compact: true)
                         Spacer(minLength: DS.s1)
                         if let subtitle = sessionSubtitle(for: session) {
                             Text(subtitle)
@@ -405,19 +401,14 @@ struct SessionDetailView: View {
                     VStack(alignment: .leading, spacing: DS.s1) {
                         HStack(spacing: DS.s2) {
                             StatusPill(label: session.statusText, tone: tone, dot: true, pulsing: isRunning, compact: true)
-                            StatusPill(label: session.tierName, tone: .neutral, icon: "terminal", dot: false, compact: true)
+                            StatusPill(label: modeLabel, tone: .neutral, icon: modeIcon, dot: false, compact: true)
                         }
-                        HStack(spacing: DS.s2) {
-                            if isReadOnly {
-                                StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                            }
-                            if let subtitle = sessionSubtitle(for: session) {
-                                Text(subtitle)
-                                    .font(Theme.meta)
-                                    .foregroundStyle(Theme.muted)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
+                        if let subtitle = sessionSubtitle(for: session) {
+                            Text(subtitle)
+                                .font(Theme.meta)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
                 }
@@ -506,8 +497,8 @@ struct SessionDetailView: View {
                             session.screen.revision == nil && session.tier != "LivePty" {
                             EmptyStateCard(
                                 glyph: "terminal",
-                                title: "No output yet",
-                                message: "Output, diffs and approvals appear here.",
+                                title: "No activity yet",
+                                message: "Messages, updates, and approval requests appear here.",
                                 centered: true
                             )
                         }
@@ -577,8 +568,8 @@ struct SessionDetailView: View {
                         if session.tier == "ObservedHook" {
                             VStack(alignment: .leading, spacing: DS.s3) {
                                 HStack(alignment: .center, spacing: DS.s2) {
-                                    StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                                    Text(session.readOnlyReason ?? "Respond in the agent on your Mac.")
+                                    StatusPill(label: "View only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                                    Text(session.readOnlyReason ?? "Reply directly in the app on your Mac.")
                                         .font(Theme.secondary)
                                         .foregroundStyle(Theme.muted)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -620,9 +611,9 @@ struct SessionDetailView: View {
                     } else {
                         EmptyStateCard(
                             glyph: "terminal",
-                            title: "Session disconnected",
-                            message: "Return to Sessions for the latest activity.",
-                            actionTitle: "Back to Sessions",
+                            title: "Disconnected",
+                            message: "Return to Your agents for the latest activity.",
+                            actionTitle: "Back to Your agents",
                             action: { model.path.removeAll() },
                             centered: true
                         )
@@ -703,8 +694,9 @@ struct SessionDetailView: View {
     private func identityHeader(_ session: LiveSession) -> some View {
         let tone = session.statusTone
         let isRunning = tone == .accent && session.statusText == "Running"
-        let provenanceIcon = session.tier == "ObservedHook" ? "eye" : "terminal"
-        let showReadOnly = session.tier == "LivePty" && !relay.permits(.pty(Data()), in: session)
+        let isReadOnly = session.tier == "ObservedHook" || (session.tier == "LivePty" && !relay.permits(.pty(Data()), in: session))
+        let modeLabel = isReadOnly ? "View only" : session.tierName
+        let modeIcon = isReadOnly ? "eye" : "terminal"
 
         return SurfaceCard(
             background: Theme.surface,
@@ -717,7 +709,7 @@ struct SessionDetailView: View {
                     BrandMark(
                         name: session.displayTitle,
                         size: 32,
-                        fallbackGlyph: provenanceIcon
+                        fallbackGlyph: modeIcon
                     )
                     VStack(alignment: .leading, spacing: DS.s0_5) {
                         Text(session.displayTitle)
@@ -744,15 +736,12 @@ struct SessionDetailView: View {
                             compact: true
                         )
                         StatusPill(
-                            label: session.tierName,
+                            label: modeLabel,
                             tone: .neutral,
-                            icon: provenanceIcon,
+                            icon: modeIcon,
                             dot: false,
                             compact: true
                         )
-                        if showReadOnly {
-                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                        }
                     }
                     VStack(alignment: .leading, spacing: DS.s2) {
                         StatusPill(
@@ -763,15 +752,12 @@ struct SessionDetailView: View {
                             compact: true
                         )
                         StatusPill(
-                            label: session.tierName,
+                            label: modeLabel,
                             tone: .neutral,
-                            icon: provenanceIcon,
+                            icon: modeIcon,
                             dot: false,
                             compact: true
                         )
-                        if showReadOnly {
-                            StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
-                        }
                     }
                 }
             }
@@ -1060,7 +1046,9 @@ struct ActiveHandoffBanner: View {
     }
 
     private var destinationLabel: String {
-        matchedCloudHost?.label ?? destinationBinding?.hostID ?? handoff.targetHostId
+        matchedCloudHost?.label
+            ?? destinationBinding?.friendlyDisplayName
+            ?? HostCatalog.friendlyHostName(handoff.targetHostId)
     }
 
     private var destinationKind: HostKind {
@@ -1201,9 +1189,9 @@ struct HandoffSheet: View {
             ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             result.append(DestinationOption(
                 hostID: canonicalID,
-                label: matchedCloud?.label ?? binding.hostID,
+                label: matchedCloud?.label ?? binding.friendlyDisplayName,
                 kind: kind,
-                detail: detailParts.isEmpty ? "Paired host" : detailParts.joined(separator: " · "),
+                detail: detailParts.isEmpty ? "Connected computer" : detailParts.joined(separator: " · "),
                 statusLabel: kind.label,
                 statusTone: kind == .cloud ? .accent : .neutral
             ))
@@ -1268,18 +1256,18 @@ struct HandoffSheet: View {
                     sessionSummaryCard
 
                     if let error = model.handoffError {
-                        Notice(text: error, icon: "circle-alert", tone: .danger)
+                        Notice(text: friendlyUserCopy(error), icon: "circle-alert", tone: .danger)
                     }
 
                     Notice(
-                        text: "Transfers session context and instructions. Uncommitted local edits stay on the source Mac unless pushed or dispatched from the Mac menu bar.",
+                        text: "Transfers conversation context and instructions. Unsaved local files stay on your source computer unless synced.",
                         icon: "info",
                         tone: .neutral
                     )
 
                     if canonicalHarness == nil {
                         Notice(
-                            text: "Handoff is supported for Claude Code, Codex, and Gemini CLI sessions only.",
+                            text: "Hand off is currently supported for Claude Code, Codex, and Gemini CLI.",
                             icon: "info",
                             tone: .warning
                         )
@@ -1365,7 +1353,7 @@ struct HandoffSheet: View {
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
                     let parts: [String] = [
-                        model.activeHost.map { "From \($0.hostID)" },
+                        model.activeHost.map { "From \($0.friendlyDisplayName(catalog: relay.hostCatalog))" },
                         sourceRepoLabel
                     ].compactMap { $0 }
                     if !parts.isEmpty {
@@ -1388,7 +1376,7 @@ struct HandoffSheet: View {
     private var destinationSection: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader(
-                "Destination host",
+                "Destination",
                 count: destinationOptions.isEmpty ? nil : destinationOptions.count,
                 uppercase: true
             )
@@ -1397,8 +1385,8 @@ struct HandoffSheet: View {
             if destinationOptions.isEmpty {
                 EmptyStateCard(
                     glyph: "cloud",
-                    title: "No other hosts available",
-                    message: "Pair another Mac, Linux host, or cloud computer in Fleet to hand off sessions."
+                    title: "No other computers available",
+                    message: "Connect another Mac, Linux computer, or cloud computer to move agents between them."
                 )
             } else {
                 GroupedListCard {
@@ -1505,10 +1493,10 @@ struct HandoffSheet: View {
 private extension HostBinding {
     var capabilitySummaryText: String? {
         let caps = DeviceCapabilities(mask: capsMask)
-        if caps.contains(.ptyWrite) || caps.contains(.spawn) { return "Live control" }
-        if caps.contains(.decide) && caps.contains(.steer) { return "Approve & steer" }
+        if caps.contains(.ptyWrite) || caps.contains(.spawn) { return "Full control" }
+        if caps.contains(.decide) && caps.contains(.steer) { return "Approve & message" }
         if caps.contains(.decide) { return "View & approve" }
-        if caps.contains(.steer) { return "View & steer" }
+        if caps.contains(.steer) { return "View & message" }
         return "View only"
     }
 }

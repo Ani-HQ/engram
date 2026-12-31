@@ -80,7 +80,7 @@ struct SettingsView: View {
                 Button("Revoke device", role: .destructive) { revoke(device) }
                 Button("Cancel", role: .cancel) {}
             } message: { device in
-                Text("\(device.label) on \(device.hostId) will need a new pairing code.")
+                Text("\(device.label) on \(HostCatalog.friendlyHostName(device.hostId)) will need to be reconnected.")
             }
             .alert("Device access", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
                 Button("OK") { notice = nil }
@@ -138,7 +138,7 @@ struct SettingsView: View {
                 }
             }
             if model.gateway?.workspaceName == nil {
-                Text("Away from your Mac? Use a 4-digit email code.")
+                Text("Sign in once to reach all your computers and agents.")
                     .font(Theme.meta)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -150,11 +150,11 @@ struct SettingsView: View {
 
     private var macs: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("Connected hosts", count: model.hosts.isEmpty ? nil : model.hosts.count, uppercase: true)
+            SectionHeader("Computers", count: model.hosts.isEmpty ? nil : model.hosts.count, uppercase: true)
                 .padding(.horizontal, DS.s1)
             GroupedListCard {
                 if model.hosts.isEmpty {
-                    Text("No hosts paired")
+                    Text("No computers connected")
                         .font(Theme.secondary)
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, DS.s4)
@@ -216,7 +216,7 @@ struct SettingsView: View {
                 Button { pairing = true } label: {
                     HStack(spacing: DS.s3) {
                         IconTile("plus", size: 32, tone: .accent, iconSize: DS.iconMD)
-                        Text("Pair Mac / Linux")
+                        Text("Connect a computer")
                             .font(Theme.rowTitle)
                             .foregroundStyle(Theme.accent)
                         Spacer(minLength: DS.s2)
@@ -235,7 +235,7 @@ struct SettingsView: View {
 
     private var deviceList: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("Workspace devices", count: devices.isEmpty ? nil : devices.count, uppercase: true) {
+            SectionHeader("Devices", count: devices.isEmpty ? nil : devices.count, uppercase: true) {
                 if revoking || loadID != nil {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
                         .accessibilityHidden(false)
@@ -268,7 +268,16 @@ struct SettingsView: View {
                         if index > 0 { InsetDivider(inset: DS.s4) }
                         let isThisDevice = localIDs.contains(device.id.lowercased())
                         let hasDuplicate = (keyCounts["\(device.label)|\(device.hostId)"] ?? 0) > 1
-                        let segments = device.metadataSegments(includeShortID: hasDuplicate)
+                        let segments = device.metadataSegments(includeShortID: hasDuplicate).map { segment in
+                            switch segment {
+                            case "Live control": return "Full control"
+                            case "Approve & steer": return "Approve & message"
+                            case "View & steer": return "View & message"
+                            default:
+                                let cleaned = HostCatalog.friendlyHostName(segment)
+                                return cleaned.isEmpty ? segment : cleaned
+                            }
+                        }
                         HStack(alignment: .center, spacing: DS.s3) {
                             VStack(alignment: .leading, spacing: DS.s1) {
                                 HStack(spacing: DS.s2) {
@@ -424,7 +433,7 @@ struct SettingsView: View {
                                     ? "Test alert sent to \(sent) device\(sent == 1 ? "" : "s")."
                                     : "No push devices received the test alert."
                             } catch {
-                                notice = gatewayProblem(error)
+                                notice = friendlyUserError(error)
                             }
                         }
                     } label: {
@@ -491,7 +500,7 @@ struct SettingsView: View {
             GroupedListCard {
                 Button {
                     do { try model.signOut() }
-                    catch { notice = gatewayProblem(error) }
+                    catch { notice = friendlyUserError(error) }
                 } label: {
                     Text("Sign out on this device")
                         .font(Theme.rowTitle)
@@ -501,7 +510,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(TactilePressStyle(pressedBackground: Theme.dangerTint, cornerRadius: DS.rPanel))
             }
-            Text("Signed in to \(workspaceName). Connected hosts are kept.")
+            Text("Signed in to \(workspaceName). Connected computers are kept.")
                 .font(Theme.meta)
                 .foregroundStyle(Theme.muted)
                 .lineSpacing(2)
@@ -529,7 +538,7 @@ struct SettingsView: View {
             return "Active on this iPhone"
         }
         if notifications.authorizationStatus == .notDetermined {
-            return "Get alerts for decisions and questions."
+            return "Get alerts when an agent needs your input."
         }
         if notifications.authorizationStatus == .denied && notifications.pushRegistered {
             return "Notifications are turned off in iOS Settings."
@@ -562,7 +571,7 @@ struct SettingsView: View {
             hasLoadedDevices = true
         } catch {
             guard !Task.isCancelled, ticket == loadID, gateway === model.gateway, gateway.workspaceID == id else { return }
-            issue = gatewayProblem(error)
+            issue = friendlyUserError(error)
         }
     }
 
@@ -574,10 +583,10 @@ struct SettingsView: View {
             do {
                 let outcome = try await model.revoke(device.id)
                 notice = outcome.relayRevoked
-                    ? "Access revoked in the workspace and on the relay."
-                    : "Access revoked in the workspace. The relay hasn’t confirmed revocation."
-                if outcome.hostRevocationPending { notice?.append(" The Mac still needs to sync.") }
-            } catch { notice = gatewayProblem(error) }
+                    ? "Access removed for this device."
+                    : "Access removed. Waiting for your Mac to confirm."
+                if outcome.hostRevocationPending { notice?.append(" Open Edith on your Mac to finish syncing.") }
+            } catch { notice = friendlyUserError(error) }
             await reload()
         }
     }
@@ -597,13 +606,17 @@ private struct PairedHostRow: View {
 
     private var hostKind: HostKind? { catalog?.hostKind }
 
+    private var displayName: String {
+        host.friendlyDisplayName(catalog: catalog)
+    }
+
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: DS.s3) {
                 HostKindTile(kind: kind, size: 32, tone: active && !revoked ? .accent : .neutral, iconSize: DS.iconMD)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     HStack(spacing: DS.s2) {
-                        Text(host.hostID)
+                        Text(displayName)
                             .font(Theme.rowTitle)
                             .foregroundStyle(revoked ? Theme.muted : Theme.ink)
                             .lineLimit(1)
@@ -639,7 +652,7 @@ private struct PairedHostRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressStyle(cornerRadius: 0))
-        .accessibilityValue(revoked ? "Revoked" : active ? "Selected" : "Select this host")
+        .accessibilityValue(revoked ? "Revoked" : active ? "Selected" : "Switch to this computer")
         .disabled(active || revoked)
     }
 }

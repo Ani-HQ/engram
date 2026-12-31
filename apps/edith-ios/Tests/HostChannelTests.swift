@@ -103,7 +103,7 @@ final class HostChannelTests: XCTestCase {
         XCTAssertNil(legacy.formattedUptime)
         XCTAssertNil(legacy.metadataCaption)
 
-        // Mac, Linux, and Cloud kinds decode with exact allowlist + captions.
+        // Mac, Linux, and Cloud kinds decode with exact allowlist + zero-jargon captions.
         let cloud = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
             ",\"hostKind\":\"cloud\",\"hostOs\":\"linux\",\"hostArch\":\"aarch64\",\"uptimeSec\":187200"
         ).utf8)))
@@ -114,7 +114,8 @@ final class HostChannelTests: XCTestCase {
         XCTAssertEqual(cloud.hostArch, "aarch64")
         XCTAssertEqual(cloud.uptimeSec, 187_200)
         XCTAssertEqual(cloud.formattedUptime, "2d 4h")
-        XCTAssertEqual(cloud.metadataCaption, "aarch64 · 2d 4h")
+        XCTAssertEqual(cloud.metadataCaption, "Active 2d 4h")
+        XCTAssertFalse(cloud.metadataCaption?.contains("aarch64") ?? false)
 
         let mac = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
             ",\"hostKind\":\"mac\",\"hostOs\":\"macos\",\"hostArch\":\"arm64\",\"uptimeSec\":10800"
@@ -123,7 +124,8 @@ final class HostChannelTests: XCTestCase {
         XCTAssertEqual(mac.hostKindLabel, "Mac")
         XCTAssertEqual(mac.hostKind?.glyph, "command")
         XCTAssertEqual(mac.formattedUptime, "3h")
-        XCTAssertEqual(mac.metadataCaption, "arm64 · 3h")
+        XCTAssertEqual(mac.metadataCaption, "Active 3h")
+        XCTAssertFalse(mac.metadataCaption?.contains("arm64") ?? false)
 
         let linux = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
             ",\"hostKind\":\"linux\",\"hostArch\":\"x86_64\""
@@ -131,7 +133,8 @@ final class HostChannelTests: XCTestCase {
         XCTAssertEqual(linux.hostKind, .linux)
         XCTAssertEqual(linux.hostKindLabel, "Linux")
         XCTAssertEqual(linux.hostKind?.glyph, "terminal")
-        XCTAssertEqual(linux.metadataCaption, "x86_64")
+        XCTAssertEqual(linux.metadataCaption, "Online")
+        XCTAssertFalse(linux.metadataCaption?.contains("x86_64") ?? false)
 
         // Unknown hostKind and invalid uptimeSec values are ignored safely.
         let unknown = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(
@@ -151,7 +154,7 @@ final class HostChannelTests: XCTestCase {
 
         let uptimeOnly = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON(",\"uptimeSec\":720").utf8)))
         XCTAssertEqual(uptimeOnly.formattedUptime, "12m")
-        XCTAssertEqual(uptimeOnly.metadataCaption, "12m")
+        XCTAssertEqual(uptimeOnly.metadataCaption, "Active 12m")
 
         // Uptime formatting boundaries.
         XCTAssertNil(HostCatalog.formatUptime(nil))
@@ -163,6 +166,45 @@ final class HostChannelTests: XCTestCase {
         XCTAssertEqual(HostCatalog.formatUptime(10_800), "3h")
         XCTAssertEqual(HostCatalog.formatUptime(86_400), "1d")
         XCTAssertEqual(HostCatalog.formatUptime(187_200), "2d 4h")
+    }
+
+    func testFriendlyHostDisplayNamesStripLanAndLocalSuffixes() throws {
+        XCTAssertEqual(HostCatalog.friendlyHostName("Mac.lan"), "Mac")
+        XCTAssertEqual(HostCatalog.friendlyHostName("Anis-MacBook-Pro.local"), "Anis-MacBook-Pro")
+        XCTAssertEqual(HostCatalog.friendlyHostName("Studio.LAN."), "Studio")
+        XCTAssertEqual(HostCatalog.friendlyHostName("Mac Studio"), "Mac Studio")
+        XCTAssertEqual(HostCatalog.friendlyHostName(".lan"), ".lan")
+        XCTAssertEqual(HostCatalog.friendlyHostName("   "), "")
+
+        let binding = HostBinding(
+            deviceBytes: Data(repeating: 1, count: 16),
+            hostID: "Mac.lan",
+            label: "iPhone",
+            routingID: Data(repeating: 2, count: 32),
+            hostEd25519: Data(repeating: 3, count: 32),
+            hostX25519: Data(repeating: 4, count: 32),
+            relayURL: nil,
+            lanURL: nil,
+            capsMask: 31
+        )
+        XCTAssertEqual(binding.friendlyDisplayName, "Mac")
+        XCTAssertEqual(binding.friendlyDisplayName(catalog: nil), "Mac")
+
+        let cleanCatalog = HostCatalog(
+            host: "Ani’s MacBook Pro.local",
+            hostKind: .mac,
+            caps: 31,
+            features: [],
+            maxRemoteSessions: 8,
+            agents: [],
+            repos: []
+        )
+        XCTAssertEqual(cleanCatalog.displayName, "Ani’s MacBook Pro")
+        XCTAssertEqual(binding.friendlyDisplayName(catalog: cleanCatalog), "Ani’s MacBook Pro")
+
+        // Tainted or empty catalog names fall back safely to HostBinding.friendlyDisplayName.
+        let taintedCatalog = try XCTUnwrap(HostCatalog.decode(Data(catalogJSON().utf8)))
+        XCTAssertEqual(binding.friendlyDisplayName(catalog: taintedCatalog), "Mac")
     }
 
     func testSpawnResultDecodingUsesFixedCodes() {

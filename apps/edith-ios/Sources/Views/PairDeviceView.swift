@@ -23,20 +23,20 @@ struct PairDeviceView: View {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
                         subtitle: "Choose Confirm & Connect in Edith.",
-                        metadata: [("Mac", claim.binding.hostID)],
+                        metadata: [("Computer", claim.binding.friendlyDisplayName)],
                         icon: "link",
                         tone: .accent,
                         showSpinner: true,
-                        loaderText: "Waiting for Mac confirmation…"
+                        loaderText: "Waiting for confirmation…"
                     )
                 } else if let paired {
                     PairingStatusCard(
                         title: "Confirm on your Mac",
                         subtitle: "Check the name, then choose Confirm & Connect.",
                         detail: paired.relayURL == nil
-                            ? "No relay address. Check relay settings on your Mac."
+                            ? "Check your connection settings in Edith on your Mac."
                             : nil,
-                        metadata: [("Mac", paired.hostID), ("This iPhone", paired.label)],
+                        metadata: [("Computer", paired.friendlyDisplayName), ("This iPhone", paired.label)],
                         statusLabel: "Code accepted",
                         icon: "link",
                         tone: .success
@@ -123,13 +123,13 @@ struct PairDeviceView: View {
     private var navigationTitle: String {
         if pendingClaim != nil || paired != nil { return "Code accepted" }
         if initialCode != nil, problem == nil { return "Connecting…" }
-        return model.gateway?.workspaceName == nil ? "Pair from your Mac" : "Pair a Mac"
+        return "Connect a computer"
     }
 
     private var codeSection: some View {
         VStack(alignment: .leading, spacing: DS.s4) {
             VStack(alignment: .leading, spacing: DS.s1) {
-                Text(model.gateway?.workspaceName ?? "Pair from your Mac")
+                Text(model.gateway?.workspaceName ?? "Connect your Mac")
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
@@ -193,8 +193,8 @@ struct PairDeviceView: View {
 
             Button { submitPair(with: code) } label: {
                 LoadingLabel(
-                    title: "Pair Mac",
-                    loadingTitle: "Pairing…",
+                    title: "Connect",
+                    loadingTitle: "Connecting…",
                     isLoading: busy
                 )
             }
@@ -239,13 +239,13 @@ struct PairDeviceView: View {
                 }
             } catch GatewayError.status(401) {
                 var signOutIssue: String?
-                do { try model.signOut() } catch { signOutIssue = gatewayProblem(error) }
+                do { try model.signOut() } catch { signOutIssue = friendlyUserError(error) }
                 clearFields()
                 problem = signOutIssue ?? "Session expired. Scan a new code or sign in."
             } catch GatewayError.status(409) {
-                problem = "Use a fresh pairing QR code from your Mac."
+                problem = "Use a fresh QR code from your Mac."
             } catch {
-                problem = gatewayProblem(error)
+                problem = friendlyUserError(error)
             }
         }
     }
@@ -276,7 +276,7 @@ struct PairDeviceView: View {
             } catch {
                 if pendingClaim?.offerId == claim.offerId {
                     pendingClaim = nil
-                    problem = gatewayProblem(error)
+                    problem = friendlyUserError(error)
                 }
                 return
             }
@@ -291,8 +291,10 @@ struct PairDeviceView: View {
 
 /// Keep drafts separate from the active origin. A credential must never be
 /// submitted while an edited address is still waiting for confirmation.
+/// Tucked inside a collapsed "Advanced" disclosure so normal users never see server URLs.
 struct GatewaySection: View {
     @EnvironmentObject private var model: AppModel
+    @State private var expanded = false
     @State private var draft = ""
     @State private var editing = false
     @State private var problem: String?
@@ -300,41 +302,56 @@ struct GatewaySection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("Gateway", uppercase: true)
-                .padding(.horizontal, DS.s1)
-            GroupedListCard {
-                Button {
-                    draft = model.gatewayURL
-                    problem = nil
-                    editing = true
-                } label: {
-                    HStack(spacing: DS.s3) {
-                        IconTile("link", size: 32, tone: .neutral, iconSize: DS.iconMD)
+        GroupedListCard {
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(spacing: 0) {
+                    InsetDivider()
+                        .padding(.top, DS.s1)
+                    Button {
+                        draft = model.gatewayURL
+                        problem = nil
+                        editing = true
+                    } label: {
+                        HStack(spacing: DS.s3) {
+                            IconTile("link", size: 32, tone: .neutral, iconSize: DS.iconMD)
 
-                        Text(model.gatewayURL)
-                            .font(Theme.secondary)
-                            .foregroundStyle(Theme.ink)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(2)
+                            VStack(alignment: .leading, spacing: DS.s0_5) {
+                                Text("Server address")
+                                    .font(Theme.rowTitle)
+                                    .foregroundStyle(Theme.ink)
+                                Text(model.gatewayURL)
+                                    .font(Theme.meta)
+                                    .foregroundStyle(Theme.muted)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                            }
 
-                        Spacer(minLength: DS.s2)
+                            Spacer(minLength: DS.s2)
 
-                        HStack(spacing: DS.s1) {
-                            Text("Edit")
-                                .font(Theme.meta)
-                                .foregroundStyle(Theme.muted)
-                            Glyph("chevron-right", size: DS.iconSM)
-                                .foregroundStyle(Theme.muted)
+                            HStack(spacing: DS.s1) {
+                                Text("Edit")
+                                    .font(Theme.meta)
+                                    .foregroundStyle(Theme.muted)
+                                Glyph("chevron-right", size: DS.iconSM)
+                                    .foregroundStyle(Theme.muted)
+                            }
                         }
+                        .padding(.vertical, DS.s3)
+                        .frame(minHeight: DS.minTap + 8)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, DS.s4)
-                    .padding(.vertical, DS.s3)
-                    .frame(minHeight: DS.minTap + 8)
-                    .contentShape(Rectangle())
+                    .buttonStyle(TactilePressStyle(cornerRadius: DS.rControl))
                 }
-                .buttonStyle(TactilePressStyle(cornerRadius: DS.rPanel))
+            } label: {
+                Text("Advanced")
+                    .font(Theme.secondary.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity, minHeight: DS.minTap, alignment: .leading)
+                    .contentShape(Rectangle())
             }
+            .tint(Theme.muted)
+            .padding(.horizontal, DS.s4)
+            .padding(.vertical, DS.s1)
         }
         .sheet(isPresented: $editing) {
             NavigationStack {
@@ -343,7 +360,7 @@ struct GatewaySection: View {
                         SurfaceCard(padding: DS.s4) {
                             VStack(alignment: .leading, spacing: DS.s3) {
                                 VStack(alignment: .leading, spacing: DS.s2) {
-                                    Text("Host URL")
+                                    Text("Server address")
                                         .font(Theme.micro)
                                         .foregroundStyle(Theme.muted)
                                     TextField("https://...", text: $draft)
@@ -354,7 +371,7 @@ struct GatewaySection: View {
                                         .autocorrectionDisabled()
                                         .focused($hostFocused)
                                         .onSubmit(save)
-                                        .accessibilityLabel("Gateway URL")
+                                        .accessibilityLabel("Server address")
                                         .recessedField(focused: hostFocused)
                                         .onTapGesture { hostFocused = true }
                                 }
@@ -362,7 +379,7 @@ struct GatewaySection: View {
                                 if !isDefaultGateway {
                                     InsetDivider()
 
-                                    Button("Use default gateway") {
+                                    Button("Use default server") {
                                         draft = GatewayClient.defaultBaseURL.absoluteString
                                     }
                                     .buttonStyle(QuietAction())
@@ -371,7 +388,7 @@ struct GatewaySection: View {
                             }
                         }
 
-                        Text("Only use a gateway you trust.")
+                        Text("Only connect to a server you trust.")
                             .font(Theme.meta)
                             .foregroundStyle(Theme.muted)
                             .lineSpacing(2)
@@ -388,7 +405,7 @@ struct GatewaySection: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(Theme.paper.ignoresSafeArea())
-                .navigationTitle("Gateway")
+                .navigationTitle("Server address")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = false } }
@@ -418,6 +435,6 @@ struct GatewaySection: View {
         do {
             try model.configure(draft)
             editing = false
-        } catch { problem = gatewayProblem(error) }
+        } catch { problem = friendlyUserError(error) }
     }
 }
