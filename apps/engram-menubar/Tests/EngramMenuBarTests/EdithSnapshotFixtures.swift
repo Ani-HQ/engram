@@ -425,6 +425,186 @@ enum EdithSnapshotFixtures {
         return (hud, device)
     }
 
+    static func makeWelcomeSignInController(pendingCode: String? = nil) -> DaemonController {
+        let controller = isolatedController()
+        let deviceAuthBlock: String
+        if let code = pendingCode {
+            deviceAuthBlock = """
+            "deviceAuth": {
+              "host": "https://engram.ani.computer",
+              "userCode": "\(code)",
+              "verificationUriComplete": "https://engram.ani.computer/device?code=\(code)",
+              "connectAll": true,
+              "status": "pending"
+            },
+            """
+        } else {
+            deviceAuthBlock = ""
+        }
+        let json = """
+        {
+          "ok": true,
+          "daemon": {
+            "version": "fixture-1.0",
+            "pid": 42,
+            "backend": "local",
+            "cloudConfigured": false,
+            "companionLinked": false,
+            "host": "https://engram.ani.computer",
+            "computerName": "Studio MacBook Pro",
+            "cacheEntries": 0,
+            "walPending": 0,
+            "walFailed": 0,
+            "catalogVersion": 1
+          },
+          \(deviceAuthBlock)
+          "localAgents": [
+            {
+              "harness": "claude-desktop",
+              "label": "Claude",
+              "category": "desktop_chat",
+              "group": "personal",
+              "iconSymbol": "sparkles",
+              "installed": true,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/Library/Application Support/Claude/claude_desktop_config.json"
+            },
+            {
+              "harness": "claude-code",
+              "label": "Claude Code",
+              "category": "cli",
+              "group": "coding",
+              "iconSymbol": "terminal",
+              "installed": true,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/.claude.json"
+            }
+          ]
+        }
+        """
+        controller.overview = decode(AdminOverview.self, json)
+        controller.lastMessage = pendingCode == nil ? "Sign in to sync your workspace" : "Waiting for browser approval."
+        return controller
+    }
+
+    static func makeWelcomeSetupController() -> DaemonController {
+        let controller = isolatedController()
+        let json = """
+        {
+          "ok": true,
+          "daemon": {
+            "version": "fixture-1.0",
+            "pid": 42,
+            "backend": "cloud",
+            "cloudConfigured": true,
+            "companionLinked": true,
+            "host": "https://engram.ani.computer",
+            "computerName": "Studio MacBook Pro",
+            "cacheEntries": 12,
+            "walPending": 0,
+            "walFailed": 0,
+            "catalogVersion": 1
+          },
+          "workspace": {
+            "id": 7,
+            "name": "Example workspace",
+            "role": "owner"
+          },
+          "localAgents": [
+            {
+              "harness": "claude-desktop",
+              "label": "Claude",
+              "category": "desktop_chat",
+              "group": "personal",
+              "iconSymbol": "sparkles",
+              "installed": true,
+              "connected": true,
+              "connectionMode": "hub",
+              "configPath": "~/Library/Application Support/Claude/claude_desktop_config.json"
+            },
+            {
+              "harness": "chatgpt",
+              "label": "ChatGPT",
+              "category": "desktop_chat",
+              "group": "personal",
+              "iconSymbol": "sparkles",
+              "installed": true,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/Library/Application Support/ChatGPT/config.json"
+            },
+            {
+              "harness": "claude-code",
+              "label": "Claude Code",
+              "category": "cli",
+              "group": "coding",
+              "iconSymbol": "terminal",
+              "installed": true,
+              "connected": true,
+              "connectionMode": "hub",
+              "configPath": "~/.claude.json"
+            },
+            {
+              "harness": "codex",
+              "label": "Codex",
+              "category": "cli",
+              "group": "coding",
+              "iconSymbol": "terminal",
+              "installed": true,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/.codex/config.toml"
+            },
+            {
+              "harness": "t3-code",
+              "label": "T3 Code",
+              "category": "ide",
+              "group": "coding",
+              "iconSymbol": "curlybraces",
+              "installed": true,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/Library/Application Support/T3 Code/mcp.json"
+            },
+            {
+              "harness": "cursor",
+              "label": "Cursor",
+              "category": "ide",
+              "group": "coding",
+              "iconSymbol": "curlybraces",
+              "installed": false,
+              "connected": false,
+              "connectionMode": "none",
+              "configPath": "~/.cursor/mcp.json"
+            }
+          ],
+          "spheres": [
+            { "slug": "work", "label": "Work" },
+            { "slug": "personal", "label": "Personal" }
+          ]
+        }
+        """
+        controller.overview = decode(AdminOverview.self, json)
+        controller.remoteStatus = decode(RemoteStatusResponse.self, """
+        {
+          "relayUrl": "wss://relay.example.test",
+          "hasCredentials": true,
+          "supportsDeviceCaps": true,
+          "activeOffer": {
+            "offerId": "offer_welcome",
+            "pairingCode": "EDITH-4928-K7",
+            "relayUrl": "wss://relay.example.test",
+            "hostId": "mac_studio",
+            "expiresAt": "2026-12-18T05:15:00Z"
+          },
+          "devices": []
+        }
+        """)
+        return controller
+    }
+
     static func makeAlertHUD() -> AlertHUDController {
         let hud = isolatedHUD()
         let overview = populatedOverview()
@@ -583,6 +763,22 @@ enum EdithSnapshotFixtures {
                     AnyView(EdithSnapshotViews.components())
                 }
             ),
+            EdithSnapshotFixture(
+                name: "welcome-signin",
+                size: EdithWelcomeWindowController.defaultSize,
+                makeView: {
+                    let controller = makeWelcomeSignInController()
+                    return AnyView(EdithSnapshotViews.welcomeSignIn(controller: controller))
+                }
+            ),
+            EdithSnapshotFixture(
+                name: "welcome-setup",
+                size: EdithWelcomeWindowController.defaultSize,
+                makeView: {
+                    let controller = makeWelcomeSetupController()
+                    return AnyView(EdithSnapshotViews.welcomeSetup(controller: controller, phoneExpanded: true))
+                }
+            ),
         ]
     }
 
@@ -644,7 +840,7 @@ enum EdithSnapshotFixtures {
                     let controller = isolatedController()
                     controller.overview = nil
                     controller.hubBootPhase = .loadingWorkspace
-                    controller.lastMessage = "Loading agents and workspace…"
+                    controller.lastMessage = "Loading your AI apps and workspace…"
                     return AnyView(EdithSnapshotViews.popover(controller: controller))
                 }
             ),
@@ -654,8 +850,24 @@ enum EdithSnapshotFixtures {
                 makeView: {
                     let controller = isolatedController()
                     controller.overview = nil
-                    controller.hubBootPhase = .failed("Hub timed out on port 41937.")
+                    controller.hubBootPhase = .failed("Edith on this Mac took too long to start.")
                     controller.lastMessage = "Startup timed out"
+                    return AnyView(EdithSnapshotViews.popover(controller: controller))
+                }
+            ),
+            EdithSnapshotFixture(
+                name: "welcome-signin-pending",
+                size: EdithWelcomeWindowController.defaultSize,
+                makeView: {
+                    let controller = makeWelcomeSignInController(pendingCode: "K7M4-92QX")
+                    return AnyView(EdithSnapshotViews.welcomeSignIn(controller: controller))
+                }
+            ),
+            EdithSnapshotFixture(
+                name: "popover-signed-out",
+                size: CGSize(width: 392, height: 636),
+                makeView: {
+                    let controller = makeWelcomeSignInController()
                     return AnyView(EdithSnapshotViews.popover(controller: controller))
                 }
             ),
