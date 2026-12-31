@@ -125,18 +125,13 @@ struct EdithSuperAgentOrb: View {
             .padding(.leading, DS.s2)
             .padding(.trailing, DS.s3)
             .frame(minHeight: 48)
-            .background(
-                colorScheme == .dark
-                    ? Color(red: 0.055, green: 0.075, blue: 0.068).opacity(0.94)
-                    : Theme.surface.opacity(0.96),
-                in: Capsule()
-            )
+            .background(Theme.surface.opacity(0.96), in: Capsule())
             .overlay {
                 Capsule()
                     .strokeBorder(accentColor.opacity(colorScheme == .dark ? 0.55 : 0.35), lineWidth: 1.2)
             }
             .shadow(color: accentColor.opacity(colorScheme == .dark ? 0.28 : 0.16), radius: 14, x: 0, y: 6)
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.10), radius: 8, x: 0, y: 3)
+            .shadow(color: Theme.shadowColor, radius: 8, x: 0, y: 3)
         }
         .buttonStyle(TactilePressStyle(cornerRadius: 24))
         .simultaneousGesture(
@@ -146,7 +141,7 @@ struct EdithSuperAgentOrb: View {
             }
         )
         .accessibilityLabel("Ask Edith, \(subtitleText)")
-        .accessibilityHint("Tap to open the Edith super agent overlay, or hold to speak immediately.")
+        .accessibilityHint("Tap to ask Edith, or hold to speak immediately.")
     }
 }
 
@@ -160,22 +155,20 @@ private struct EdithGlassPerimeterRing: View {
     private var palette: [Color] {
         switch mode {
         case .emerald:
-            let e = isDark ? Color(red: 0.063, green: 0.725, blue: 0.506) : Color(red: 0.059, green: 0.478, blue: 0.325)
-            let m = isDark ? Color(red: 0.431, green: 0.906, blue: 0.718) : Color(red: 0.118, green: 0.678, blue: 0.478)
-            let t = isDark ? Color(red: 0.176, green: 0.831, blue: 0.749) : Color(red: 0.078, green: 0.565, blue: 0.522)
-            return [e, m, t, .white.opacity(isDark ? 0.88 : 0.65), m, e]
+            return [
+                Theme.accent,
+                Theme.accentHover,
+                Theme.success,
+                .white.opacity(isDark ? 0.88 : 0.65),
+                Theme.accentHover,
+                Theme.accent
+            ]
         case .gateAmber:
-            let a = Color(red: 0.961, green: 0.620, blue: 0.043)
-            let b = Color(red: 0.985, green: 0.785, blue: 0.320)
-            return [a, b, .white.opacity(0.72), a, b, a]
+            return [Theme.warning, Theme.warning.opacity(0.75), .white.opacity(0.72), Theme.warning, Theme.warning.opacity(0.75), Theme.warning]
         case .cancelCoral:
-            let c = Color(red: 0.937, green: 0.267, blue: 0.267)
-            let d = Color(red: 0.980, green: 0.480, blue: 0.320)
-            return [c, d, .white.opacity(0.60), c, d, c]
+            return [Theme.danger, Theme.danger.opacity(0.72), .white.opacity(0.60), Theme.danger, Theme.danger.opacity(0.72), Theme.danger]
         case .confirmBloom:
-            let e = Color(red: 0.063, green: 0.725, blue: 0.506)
-            let m = Color(red: 0.431, green: 0.906, blue: 0.718)
-            return [m, .white.opacity(0.92), e, m, .white.opacity(0.85), m]
+            return [Theme.accentHover, .white.opacity(0.92), Theme.accent, Theme.accentHover, .white.opacity(0.85), Theme.accentHover]
         }
     }
 
@@ -187,8 +180,8 @@ private struct EdithGlassPerimeterRing: View {
             if mode == .confirmBloom {
                 RadialGradient(
                     colors: [
-                        Color(red: 0.063, green: 0.725, blue: 0.506).opacity(isDark ? 0.34 : 0.20),
-                        Color(red: 0.431, green: 0.906, blue: 0.718).opacity(isDark ? 0.14 : 0.08),
+                        Theme.accent.opacity(isDark ? 0.34 : 0.20),
+                        Theme.accentHover.opacity(isDark ? 0.14 : 0.08),
                         .clear,
                     ],
                     center: .center,
@@ -201,7 +194,7 @@ private struct EdithGlassPerimeterRing: View {
                 .strokeBorder(grad, lineWidth: 18)
                 .blur(radius: 22)
                 .opacity(min(0.88, 0.55 * intensity))
-            // Offset chromatic teal/mint dispersion ring.
+            // Offset chromatic dispersion ring.
             shape
                 .strokeBorder(grad, lineWidth: 6)
                 .blur(radius: 5)
@@ -217,7 +210,7 @@ private struct EdithGlassPerimeterRing: View {
     }
 }
 
-/// Fluid multi-harmonic Siri-style liquid-silk voice wave ribbon in emerald/mint.
+/// Fluid multi-harmonic Siri-style liquid-silk voice wave ribbon in Edith's emerald/mint palette.
 private struct EdithSilkVoiceRibbon: View {
     let time: Double
     let level: Double
@@ -231,16 +224,16 @@ private struct EdithSilkVoiceRibbon: View {
             let midY = h * 0.5
             let clampedLevel = max(0.08, min(1.0, level))
 
-            let emerald = isDark ? Color(red: 0.063, green: 0.725, blue: 0.506) : Color(red: 0.059, green: 0.478, blue: 0.325)
-            let mint = isDark ? Color(red: 0.431, green: 0.906, blue: 0.718) : Color(red: 0.118, green: 0.678, blue: 0.478)
-            let teal = isDark ? Color(red: 0.176, green: 0.831, blue: 0.749) : Color(red: 0.078, green: 0.565, blue: 0.522)
+            let emerald = Theme.accent
+            let mint = Theme.accentHover
+            let deep = Theme.accentPress
 
             let waves: [(freq: Double, speed: Double, phase: Double, ampScale: Double, width: Double, color: Color, opacity: Double)] = [
                 (2.4, 3.6, 0.0, 0.42, 12.0, emerald, 0.24),
-                (3.6, -2.7, 1.1, 0.30, 8.5, teal, 0.28),
+                (3.6, -2.7, 1.1, 0.30, 8.5, deep, 0.28),
                 (2.4, 3.6, 0.0, 0.42, 3.6, emerald, 0.92),
                 (3.6, -2.7, 1.1, 0.30, 2.8, mint, 0.86),
-                (1.9, 2.1, 2.2, 0.24, 2.0, teal, 0.80),
+                (1.9, 2.1, 2.2, 0.24, 2.0, Theme.success, 0.80),
                 (2.4, 3.6, 0.0, 0.42, 1.1, .white, isDark ? 0.85 : 0.65),
             ]
 
@@ -292,16 +285,14 @@ private struct EdithRefractionShockwave: View {
             let maxDim = max(geo.size.width, geo.size.height) * 1.15
             let diameter = max(24, maxDim * progress)
             let fade = max(0, 1.0 - progress)
-            let mint = isDark ? Color(red: 0.431, green: 0.906, blue: 0.718) : Color(red: 0.118, green: 0.678, blue: 0.478)
-            let teal = Color(red: 0.176, green: 0.831, blue: 0.749)
 
             ZStack {
                 Circle()
-                    .stroke(mint.opacity(0.42 * fade), lineWidth: 22 * fade + 4)
+                    .stroke(Theme.accentHover.opacity(0.42 * fade), lineWidth: 22 * fade + 4)
                     .blur(radius: 10)
                     .frame(width: diameter, height: diameter)
                 Circle()
-                    .stroke(teal.opacity(0.55 * fade), lineWidth: 4.5 * fade + 1)
+                    .stroke(Theme.accent.opacity(0.55 * fade), lineWidth: 4.5 * fade + 1)
                     .frame(width: diameter + 6, height: diameter + 6)
                 Circle()
                     .stroke(Color.white.opacity(0.75 * fade), lineWidth: 2.0 * fade + 0.5)
@@ -320,13 +311,11 @@ private struct EdithCancelEdgeWave: View {
 
     var body: some View {
         let clamped = max(0, min(1, tension))
-        let coral = Color(red: 0.937, green: 0.267, blue: 0.267)
-        let warm = Color(red: 0.980, green: 0.480, blue: 0.300)
         ZStack {
             RadialGradient(
                 colors: [
-                    coral.opacity(0.58 * clamped),
-                    warm.opacity(0.32 * clamped),
+                    Theme.danger.opacity(0.58 * clamped),
+                    Theme.warning.opacity(0.32 * clamped),
                     .clear,
                 ],
                 center: UnitPoint(x: 0.88, y: 0.90),
@@ -335,7 +324,7 @@ private struct EdithCancelEdgeWave: View {
             )
             Circle()
                 .stroke(
-                    LinearGradient(colors: [warm.opacity(0.8 * clamped), coral.opacity(0.2 * clamped)], startPoint: .bottomTrailing, endPoint: .topLeading),
+                    LinearGradient(colors: [Theme.danger.opacity(0.8 * clamped), Theme.danger.opacity(0.2 * clamped)], startPoint: .bottomTrailing, endPoint: .topLeading),
                     lineWidth: 3 + CGFloat(sin(time * 5.0)) * 1.2
                 )
                 .frame(width: 140 + CGFloat(clamped) * 240, height: 140 + CGFloat(clamped) * 240)
@@ -433,9 +422,7 @@ struct EdithSuperAgentOverlay: View {
     }
 
     private var coreBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.028, green: 0.039, blue: 0.035)
-            : Color(red: 0.968, green: 0.980, blue: 0.974)
+        Theme.paper
     }
 
     private var workingCount: Int {
@@ -579,7 +566,7 @@ struct EdithSuperAgentOverlay: View {
                         .multilineTextAlignment(.center)
                     StatusPill(label: "Cancel", tone: .danger, icon: "x", dot: false)
                 case .dispatching:
-                    Text(displayTranscript.isEmpty ? "Routing to agent…" : displayTranscript)
+                    Text(displayTranscript.isEmpty ? "Sending to agent…" : displayTranscript)
                         .font(.system(size: 26, weight: .semibold, design: .default))
                         .foregroundStyle(Theme.ink)
                         .multilineTextAlignment(.center)
@@ -622,7 +609,7 @@ struct EdithSuperAgentOverlay: View {
                 .multilineTextAlignment(.center)
 
             if keyboardMode {
-                TextField("Tell Antigravity, ask Claude, or “status”…", text: $draft, axis: .vertical)
+                TextField("Ask Claude, check an agent, or say “status”…", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
                     .font(Theme.body)
                     .padding(DS.s4)
@@ -752,7 +739,7 @@ struct EdithSuperAgentOverlay: View {
                     .multilineTextAlignment(.center)
 
                 if session.tier == "ObservedHook" && session.readOnly {
-                    StatusPill(label: session.readOnlyReason ?? "Read-only session", tone: .warning, compact: true)
+                    StatusPill(label: session.readOnlyReason ?? "View only", tone: .warning, compact: true)
                 }
 
             case .decideGate(let session, let gate, let approve):
@@ -851,7 +838,7 @@ struct EdithSuperAgentOverlay: View {
                 .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.center)
             if let target {
-                Button("Open session") {
+                Button("Open agent") {
                     onDismiss()
                     onOpenSession(target)
                 }
@@ -915,7 +902,7 @@ struct EdithSuperAgentOverlay: View {
                         .background(Theme.accent, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Finish speaking and route command")
+                .accessibilityLabel("Finish speaking")
             }
         default:
             HStack(spacing: DS.s5) {
@@ -942,7 +929,7 @@ struct EdithSuperAgentOverlay: View {
                 Spacer()
 
                 if keyboardMode {
-                    sendCircleButton(icon: "arrow-up", label: "Route command") {
+                    sendCircleButton(icon: "arrow-up", label: "Send") {
                         routeCurrentPrompt()
                     }
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -988,7 +975,7 @@ struct EdithSuperAgentOverlay: View {
                     }
             )
             .accessibilityLabel("Cancel")
-            .accessibilityHint("Tap or hold to cancel the current command.")
+            .accessibilityHint("Tap or hold to cancel.")
     }
 
     private func sendCircleButton(

@@ -73,7 +73,7 @@ struct AttentionRow: View {
                 if statusLabel == nil && (isReadOnly || !actionable) {
                     Glyph("eye", size: 13)
                         .foregroundStyle(Theme.muted)
-                        .accessibilityLabel("Read-only")
+                        .accessibilityLabel("View only")
                 }
                 Glyph("chevron-right", size: DS.iconSM)
                     .foregroundStyle(Theme.muted)
@@ -189,7 +189,7 @@ struct AttentionInboxView: View {
                 EdithSegmented(
                     selection: $filter,
                     options: [
-                        EdithSegmentedOption(value: .actionable, label: "Actionable (\(actionableCount)\(suffix))"),
+                        EdithSegmentedOption(value: .actionable, label: "Needs action (\(actionableCount)\(suffix))"),
                         EdithSegmentedOption(value: .all, label: "All (\(totalAllCount)\(suffix))")
                     ]
                 )
@@ -204,7 +204,7 @@ struct AttentionInboxView: View {
 
                 if let error = model.refreshError {
                     Notice(
-                        text: error,
+                        text: friendlyUserCopy(error),
                         icon: "circle-alert",
                         tone: model.refreshErrorTone,
                         actionTitle: "Retry",
@@ -217,14 +217,14 @@ struct AttentionInboxView: View {
                 if filteredGates.isEmpty && filteredRequests.isEmpty {
                     if !model.hasLoadedRequests && model.refreshError == nil {
                         SurfaceCard(padding: DS.s5) {
-                            InlineLoader("Checking for requests…", centered: true)
+                            InlineLoader("Checking for updates…", centered: true)
                         }
                     } else if model.hasLoadedRequests && model.refreshError == nil {
                         if !trimmedQuery.isEmpty {
                             EmptyStateCard(
                                 glyph: "terminal",
-                                title: "No matching requests",
-                                message: "Try another command, agent or project.",
+                                title: "No matching updates",
+                                message: "Try another agent, project, or keyword.",
                                 actionTitle: "Clear search",
                                 action: { query = "" },
                                 centered: true
@@ -234,9 +234,9 @@ struct AttentionInboxView: View {
                             let itemWord = totalAllCount == 1 ? "item" : "items"
                             EmptyStateCard(
                                 glyph: "inbox",
-                                title: "No actionable requests",
+                                title: "Nothing needs action",
                                 message: allReadOnly
-                                    ? "\(totalAllCount) read-only \(itemWord) in All"
+                                    ? "\(totalAllCount) view-only \(itemWord) in All"
                                     : "\(totalAllCount) \(itemWord) in All",
                                 actionTitle: "View All",
                                 action: { filter = .all },
@@ -245,7 +245,7 @@ struct AttentionInboxView: View {
                         } else if model.isPartialInbox {
                             EmptyStateCard(
                                 glyph: "inbox",
-                                title: model.moreRequests ? "Nothing on this page" : "No requests listed",
+                                title: model.moreRequests ? "Nothing on this page" : "No updates listed",
                                 message: "Pull down to check again.",
                                 actionTitle: "Refresh",
                                 action: { Task { await model.refresh() } },
@@ -256,8 +256,8 @@ struct AttentionInboxView: View {
                                 glyph: "inbox",
                                 title: "All caught up",
                                 message: filter == .actionable
-                                    ? "Nothing needs a response."
-                                    : "Your inbox is empty.",
+                                    ? "Nothing needs your response right now."
+                                    : "No recent updates.",
                                 centered: true
                             )
                         }
@@ -316,12 +316,12 @@ struct AttentionInboxView: View {
         }
         .background(Theme.paper)
         .foregroundStyle(Theme.ink)
-        .navigationTitle("Requests")
+        .navigationTitle("Activity")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(ConditionalSearchable(
             isEnabled: !filteredGates.isEmpty || !filteredRequests.isEmpty || !trimmedQuery.isEmpty,
             text: $query,
-            prompt: "Search requests, agents, repos"
+            prompt: "Search agents, projects, or updates"
         ))
         .refreshable { await model.refresh() }
     }
@@ -343,7 +343,7 @@ struct AttentionDetailView: View {
             VStack(alignment: .leading, spacing: DS.s4) {
                 if let error = lookupError ?? model.refreshError {
                     Notice(
-                        text: error,
+                        text: friendlyUserCopy(error),
                         icon: "circle-alert",
                         tone: lookupError != nil ? .danger : model.refreshErrorTone,
                         actionTitle: "Retry",
@@ -475,7 +475,7 @@ struct NativeReview: View {
                             color: Theme.muted
                         )
                         if let host = request.host, !host.isEmpty {
-                            Text(host)
+                            Text(HostCatalog.friendlyHostName(host))
                                 .font(Theme.monoSmall)
                                 .foregroundStyle(Theme.ink3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -552,7 +552,7 @@ struct NativeReview: View {
                     StatusPill(label: info.text, tone: info.tone, dot: true, pulsing: info.pulsing)
                 } else if !request.canDecide {
                     VStack(alignment: .leading, spacing: DS.s2) {
-                        StatusPill(label: "Read-only", tone: .neutral, icon: "eye", dot: false, compact: true)
+                        StatusPill(label: "View only", tone: .neutral, icon: "eye", dot: false, compact: true)
                         Text(request.displayUnavailableReason)
                             .font(Theme.secondary)
                             .foregroundStyle(Theme.muted)
@@ -605,7 +605,7 @@ struct NativeReview: View {
                 } else if request.status == "pending" && request.canDecide {
                     if request.kind == "permission" {
                         RecessedTextInput(
-                            placeholder: "Optional instructions",
+                            placeholder: "Add a note (optional)",
                             text: $note,
                             focused: $noteFocused,
                             lineLimit: 1...6
@@ -893,7 +893,7 @@ struct GateReview: View {
                             text: message,
                             icon: "triangle-alert",
                             tone: .warning,
-                            actionTitle: checkingHost ? "Checking…" : "Check host"
+                            actionTitle: checkingHost ? "Checking…" : "Check connection"
                         ) {
                             checkHost()
                         }
@@ -921,7 +921,7 @@ struct GateReview: View {
                                 text: message,
                                 icon: "circle-alert",
                                 tone: .danger,
-                                actionTitle: checkingHost ? "Checking…" : "Check host"
+                                actionTitle: checkingHost ? "Checking…" : "Check connection"
                             ) {
                                 checkHost()
                             }
@@ -1089,10 +1089,10 @@ struct GateReview: View {
             defer { checkingHost = false }
             do {
                 try await relay.refreshHostCatalog()
-                checkHostMessage = "Checked host connection. Confirm status on your Mac if this request stays open."
+                checkHostMessage = "Checked connection. Confirm status on your Mac if this request stays open."
             } catch {
                 checkHostIsError = true
-                checkHostMessage = "Couldn’t reach your Mac to refresh session state. Check the session on your Mac."
+                checkHostMessage = "Couldn’t reach your Mac to refresh status. Check the agent on your Mac."
             }
         }
     }

@@ -78,11 +78,38 @@ struct HostCatalog: Equatable, Sendable {
 
     var hostKindLabel: String? { hostKind?.label }
 
+    /// Clean computer name with `.lan` / `.local` network suffixes stripped.
+    var displayName: String? {
+        let cleaned = Self.friendlyHostName(host)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
     var formattedUptime: String? { Self.formatUptime(uptimeSec) }
 
+    /// Plain-English host status without raw CPU architecture labels (`aarch64`, `x86_64`).
     var metadataCaption: String? {
-        let parts = [hostArch, formattedUptime].compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        if let uptime = formattedUptime, !uptime.isEmpty {
+            return "Active \(uptime)"
+        }
+        if hostKind != nil || hostOs != nil {
+            return "Online"
+        }
+        return nil
+    }
+
+    /// Strips trailing `.lan` / `.local` network suffixes and surrounding whitespace.
+    static func friendlyHostName(_ raw: String) -> String {
+        var cleaned = TerminalSanitizer.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix(".") {
+            cleaned.removeLast()
+        }
+        let lower = cleaned.lowercased()
+        if lower.hasSuffix(".local"), cleaned.count > 6 {
+            cleaned = String(cleaned.dropLast(6))
+        } else if lower.hasSuffix(".lan"), cleaned.count > 4 {
+            cleaned = String(cleaned.dropLast(4))
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func formatUptime(_ seconds: UInt64?) -> String? {
@@ -178,5 +205,24 @@ struct HostCatalog: Equatable, Sendable {
     private static func isBool(_ value: Any?) -> Bool {
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+}
+
+extension HostBinding {
+    /// Human-friendly computer name with `.lan` / `.local` network suffixes stripped.
+    var friendlyDisplayName: String {
+        let cleaned = HostCatalog.friendlyHostName(hostID)
+        return cleaned.isEmpty ? hostID : cleaned
+    }
+
+    /// Prefers the live host catalog's cleaned display name when available and clean,
+    /// falling back to `friendlyDisplayName`.
+    func friendlyDisplayName(catalog: HostCatalog?) -> String {
+        if let catalogName = catalog?.displayName,
+           !catalogName.isEmpty,
+           !catalogName.contains("\u{FFFD}") {
+            return catalogName
+        }
+        return friendlyDisplayName
     }
 }

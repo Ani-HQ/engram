@@ -531,7 +531,7 @@ final class SnapshotTests: XCTestCase {
     func testRenderFleetStates() async throws {
         let host = CapabilityTests.binding(caps: 31)
 
-        // Onboarding
+        // Onboarding (signed-out T3/Pi/Claude Welcome)
         let onboardingModel = AppModel()
         onboardingModel.installForTesting(gateway: try makeSignedOutGateway(), hosts: [], activeHost: nil, hasLoadedRequests: true)
         try await renderPair(
@@ -540,6 +540,35 @@ final class SnapshotTests: XCTestCase {
                 .environmentObject(onboardingModel.relay)
                 .environmentObject(onboardingModel.notifications),
             baseName: "fleet-onboarding"
+        )
+
+        // Signed-in without a connected Mac yet
+        let signedInUnpairedModel = AppModel()
+        signedInUnpairedModel.installForTesting(gateway: try await makeSignedInGateway(), hosts: [], activeHost: nil, hasLoadedRequests: true)
+        try await renderPair(
+            FleetView()
+                .environmentObject(signedInUnpairedModel)
+                .environmentObject(signedInUnpairedModel.relay)
+                .environmentObject(signedInUnpairedModel.notifications),
+            baseName: "fleet-signed-in-unpaired"
+        )
+
+        // Unreachable Mac (formerly "Relay unavailable")
+        let unavailableModel = AppModel()
+        unavailableModel.installForTesting(gateway: try await makeSignedInGateway(), hosts: [host], activeHost: host, hasLoadedRequests: true)
+        unavailableModel.relay.installForTesting(binding: host, state: .unavailable, sessions: [])
+        try await renderPair(
+            FleetView()
+                .environmentObject(unavailableModel)
+                .environmentObject(unavailableModel.relay)
+                .environmentObject(unavailableModel.notifications),
+            baseName: "fleet-unavailable"
+        )
+
+        // Universal Preview screen
+        try await renderPair(
+            NavigationStack { ExampleView() },
+            baseName: "example-preview"
         )
 
         // Empty (connected, canSpawn)

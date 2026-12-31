@@ -398,10 +398,9 @@ struct LiveSession: Identifiable {
 
     var tierName: String {
         switch tier {
-        case "NativeRpc": "Live control"
-        case "LivePty": "Live terminal"
-        case "ObservedHook": "Observed + hook"
-        default: "Session"
+        case "NativeRpc", "LivePty": "Interactive"
+        case "ObservedHook": "View only"
+        default: "Agent"
         }
     }
 
@@ -640,7 +639,7 @@ struct LiveSession: Identifiable {
                   let gateID = resolved["gate_id"] as? String {
             gates.removeAll { $0.id == gateID }
             let choice = (resolved["decision"] as? String) ?? "Reply"
-            append("Host confirmed · \(choice)", kind: .resolution, sequence: seq)
+            append("Confirmed · \(choice)", kind: .resolution, sequence: seq)
         } else if let flags = event["TaintChanged"] as? String {
             taint = flags
         }

@@ -114,12 +114,12 @@ struct CloudHostSheet: View {
                         EmptyStateCard(
                             glyph: "lock",
                             title: "Sign in required",
-                            message: "Sign in to your gateway in Settings to manage cloud computers and SSH hosts."
+                            message: "Sign in to your Edith account in Settings to add cloud computers."
                         )
                     } else {
                         if let error = model.cloudHostsError {
                             Notice(
-                                text: error,
+                                text: friendlyUserCopy(error),
                                 icon: "circle-alert",
                                 tone: .danger,
                                 actionTitle: "Retry",
@@ -131,7 +131,7 @@ struct CloudHostSheet: View {
 
                         if !model.cloudHostsRunnerConfigured && !model.cloudHostsLoading {
                             Notice(
-                                text: "No cloud runner is configured on this gateway yet. Creating a host generates manual Docker or SSH setup instructions.",
+                                text: "Automatic cloud setup isn’t enabled yet. Adding a computer below gives you a setup command to run on your server.",
                                 icon: "info",
                                 tone: .warning
                             )
@@ -174,17 +174,17 @@ struct CloudHostSheet: View {
                 if !Task.isCancelled { copiedHostID = nil }
             }
             .confirmationDialog(
-                "Terminate this host?",
+                "Remove this computer?",
                 isPresented: $confirmingTerminate,
                 titleVisibility: .visible,
                 presenting: terminatingHost
             ) { host in
-                Button("Terminate host", role: .destructive) {
+                Button("Remove computer", role: .destructive) {
                     terminate(host)
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { host in
-                Text("Remove \(host.label) from this workspace.")
+                Text("Remove \(host.label) from your Edith account.")
             }
         }
         .tint(Theme.accent)
@@ -197,27 +197,27 @@ struct CloudHostSheet: View {
     private var hostsListSection: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
             SectionHeader(
-                "Registered hosts",
+                "Your cloud computers",
                 count: model.cloudHosts.isEmpty ? nil : model.cloudHosts.count,
                 uppercase: true
             ) {
                 if model.cloudHostsLoading && !model.cloudHosts.isEmpty {
                     EdithPixelLoader(variant: .dots, size: .sm, tint: Theme.accent)
-                        .accessibilityLabel("Refreshing hosts")
+                        .accessibilityLabel("Refreshing cloud computers")
                 }
             }
             .padding(.horizontal, DS.s1)
 
             if model.cloudHostsLoading && model.cloudHosts.isEmpty {
                 SurfaceCard(padding: DS.s5) {
-                    InlineLoader("Checking cloud hosts…", variant: .orbit)
+                    InlineLoader("Checking cloud computers…", variant: .orbit)
                         .padding(.vertical, DS.s1)
                 }
             } else if model.cloudHosts.isEmpty {
                 EmptyStateCard(
                     glyph: "cloud",
-                    title: "No cloud or SSH hosts",
-                    message: "Create a cloud computer or SSH host below to connect another environment."
+                    title: "No cloud computers yet",
+                    message: "Add a cloud or remote computer below to keep agents running even when your Mac is asleep."
                 )
             } else {
                 GroupedListCard {
@@ -237,7 +237,7 @@ struct CloudHostSheet: View {
         let metadataParts = [
             host.providerLabel,
             host.region,
-            host.hostId
+            host.hostId.map { HostCatalog.friendlyHostName($0) }
         ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
 
         return VStack(alignment: .leading, spacing: DS.s3) {
@@ -301,7 +301,7 @@ struct CloudHostSheet: View {
                     terminatingHost = host
                     confirmingTerminate = true
                 } label: {
-                    Text("Terminate")
+                    Text("Remove")
                         .font(Theme.meta.weight(.semibold))
                         .foregroundStyle(Theme.danger)
                         .lineLimit(1)
@@ -326,9 +326,9 @@ struct CloudHostSheet: View {
     private func manualProvisionNotice(_ host: CloudHostRecord) -> some View {
         let modeText: String = {
             if host.provisioningMode == "manual_ssh" {
-                return "Manual SSH setup — run this bootstrap command on your host."
+                return "Manual setup — run this command on your computer to connect it."
             }
-            return "No cloud runner is configured yet. Run this Docker command on a host to connect it."
+            return "Automatic cloud setup isn’t enabled yet. Run this command on your server to connect it."
         }()
         let command = host.instructions?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isCopied = copiedHostID == host.id
@@ -338,7 +338,7 @@ struct CloudHostSheet: View {
             if !command.isEmpty {
                 CodeBlock(
                     text: command,
-                    label: host.provisioningMode == "manual_ssh" ? "ssh bootstrap" : "docker",
+                    label: host.provisioningMode == "manual_ssh" ? "setup command" : "docker",
                     copyable: false,
                     inset: true,
                     wrap: true
@@ -376,14 +376,14 @@ struct CloudHostSheet: View {
             VStack(alignment: .leading, spacing: DS.s3) {
                 Notice(
                     text: created.mode == "manual_ssh"
-                        ? "Created \(created.label). Run the SSH bootstrap command below to connect."
-                        : "Created \(created.label). No cloud runner is configured yet, so run this command manually.",
+                        ? "Added \(created.label). Run this command on your computer to connect it."
+                        : "Added \(created.label). Run this setup command on your server to connect it.",
                     icon: "info",
                     tone: .warning
                 )
                 CodeBlock(
                     text: created.command,
-                    label: created.mode == "manual_ssh" ? "ssh bootstrap" : "docker",
+                    label: created.mode == "manual_ssh" ? "setup command" : "docker",
                     copyable: false,
                     inset: true,
                     wrap: true
@@ -406,36 +406,36 @@ struct CloudHostSheet: View {
 
     private var newHostSection: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            SectionHeader("New host", uppercase: true)
+            SectionHeader("Add a computer", uppercase: true)
                 .padding(.horizontal, DS.s1)
 
             SurfaceCard(padding: DS.s4) {
                 VStack(alignment: .leading, spacing: DS.s4) {
                     VStack(alignment: .leading, spacing: DS.s1) {
-                        Text("Provider")
+                        Text("Type")
                             .font(Theme.meta.weight(.semibold))
                             .foregroundStyle(Theme.muted)
                         EdithSegmented(
                             selection: $newProvider,
                             options: [
                                 EdithSegmentedOption(value: "cloudrun", label: "Cloud"),
-                                EdithSegmentedOption(value: "linux", label: "SSH Linux"),
-                                EdithSegmentedOption(value: "mac", label: "SSH Mac")
+                                EdithSegmentedOption(value: "linux", label: "Linux"),
+                                EdithSegmentedOption(value: "mac", label: "Mac")
                             ]
                         )
                     }
 
                     VStack(alignment: .leading, spacing: DS.s1) {
-                        Text("Label")
+                        Text("Name")
                             .font(Theme.meta.weight(.semibold))
                             .foregroundStyle(Theme.muted)
                         RecessedTextInput(
-                            placeholder: newProvider == "cloudrun" ? "e.g. dev-cloud-1" : "e.g. office-linux",
+                            placeholder: newProvider == "cloudrun" ? "e.g. Cloud workspace" : "e.g. Office computer",
                             text: $newLabel,
                             focused: $labelFocused,
                             lineLimit: 1...1
                         )
-                        .accessibilityLabel("Host label")
+                        .accessibilityLabel("Computer name")
                     }
 
                     if newProvider == "cloudrun" {
@@ -455,7 +455,7 @@ struct CloudHostSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: DS.s1) {
-                        Text("Repository URL (optional)")
+                        Text("Project repository (optional)")
                             .font(Theme.meta.weight(.semibold))
                             .foregroundStyle(Theme.muted)
                         RecessedTextInput(
@@ -466,7 +466,7 @@ struct CloudHostSheet: View {
                             monospaced: true,
                             invalid: repoURLError != nil
                         )
-                        .accessibilityLabel("Repository URL")
+                        .accessibilityLabel("Project repository URL")
                         if let repoURLError {
                             Text(repoURLError)
                                 .font(Theme.meta)
@@ -479,8 +479,8 @@ struct CloudHostSheet: View {
                         createHost()
                     } label: {
                         LoadingLabel(
-                            title: model.cloudHostsRunnerConfigured ? "Create host" : "Generate setup command",
-                            loadingTitle: "Creating host…",
+                            title: model.cloudHostsRunnerConfigured ? "Add computer" : "Get setup command",
+                            loadingTitle: "Adding…",
                             glyph: "plus",
                             isLoading: creating
                         )

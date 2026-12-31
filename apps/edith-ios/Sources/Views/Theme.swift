@@ -31,6 +31,8 @@ enum DS {
     static let rPanel: CGFloat = 16
     /// Large full-width CTA pill/rounded buttons (52pt height).
     static let rCTA: CGFloat = 14
+    /// Welcome hero pill CTA corner radius (18pt continuous).
+    static let rHeroCTA: CGFloat = 18
     /// Floating composer bars (`SteerBar`).
     static let rBar: CGFloat = 24
     /// Capsules and pills.
@@ -45,6 +47,7 @@ enum DS {
     // MARK: Sizing & Touch Targets
     static let minTap: CGFloat = 44
     static let ctaHeight: CGFloat = 52
+    static let ctaHeroHeight: CGFloat = 54
     static let maxContentWidth: CGFloat = 720
     static let markXS: CGFloat = 20
     static let markSM: CGFloat = 28
@@ -454,7 +457,20 @@ enum BrandCatalog {
     struct Match: Equatable {
         let assetName: String
         let isMono: Bool
+        let systemImage: String?
+
+        init(assetName: String, isMono: Bool, systemImage: String? = nil) {
+            self.assetName = assetName
+            self.isMono = isMono
+            self.systemImage = systemImage
+        }
     }
+
+    private static let t3Match = Match(
+        assetName: "brand-t3",
+        isMono: true,
+        systemImage: "rectangle.split.2x1"
+    )
 
     private static let rules: [(tokens: [String], match: Match)] = [
         (["grok-bot", "grokbot", "grok bot"], Match(assetName: "brand-grok-bot", isMono: true)),
@@ -465,6 +481,7 @@ enum BrandCatalog {
         (["cursor"], Match(assetName: "brand-cursor", isMono: true)),
         (["gemini-cli", "gemini cli", "gemini"], Match(assetName: "brand-gemini", isMono: false)),
         (["openclaw", "open-claw", "openclaw-gateway"], Match(assetName: "brand-openclaw", isMono: false)),
+        (["t3-code", "t3 code"], t3Match),
         (["devin"], Match(assetName: "brand-devin", isMono: false)),
         (["windsurf"], Match(assetName: "brand-windsurf", isMono: true)),
         (["muse"], Match(assetName: "brand-muse", isMono: false)),
@@ -499,6 +516,12 @@ enum BrandCatalog {
                 return match
             }
         }
+        if normalized == "t3"
+            || normalized.hasPrefix("t3 ")
+            || normalized.hasPrefix("t3-")
+            || normalized.hasPrefix("t3_") {
+            return t3Match
+        }
         return nil
     }
 }
@@ -515,12 +538,18 @@ struct BrandMark: View {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(Theme.surfaceRaised)
             if let match = BrandCatalog.resolve(name) {
-                Image(match.assetName)
-                    .renderingMode(match.isMono ? .template : .original)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: inner, height: inner)
+                if let systemImage = match.systemImage, UIImage(named: match.assetName) == nil {
+                    Image(systemName: systemImage)
+                        .font(.system(size: size * 0.45, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                } else {
+                    Image(match.assetName)
+                        .renderingMode(match.isMono ? .template : .original)
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: inner, height: inner)
+                }
             } else {
                 Glyph(fallbackGlyph, size: size * 0.45)
                     .foregroundStyle(Theme.muted)
@@ -897,7 +926,11 @@ struct ConnectionPill: View {
     }
 
     private var label: String {
-        paired ? state.rawValue : "Not paired"
+        guard paired else { return "Not connected" }
+        switch state {
+        case .unavailable: return "Offline"
+        default: return state.rawValue
+        }
     }
 
     private var isConnecting: Bool {
@@ -921,6 +954,8 @@ struct ConnectionPill: View {
 
 struct PrimaryAction: ButtonStyle {
     var isLoading: Bool = false
+    var height: CGFloat = DS.ctaHeight
+    var cornerRadius: CGFloat = DS.rCTA
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -930,15 +965,15 @@ struct PrimaryAction: ButtonStyle {
         configuration.label
             .font(.headline)
             .foregroundStyle(active ? Theme.accentInk : Theme.muted)
-            .frame(maxWidth: .infinity, minHeight: DS.ctaHeight)
+            .frame(maxWidth: .infinity, minHeight: height)
             .padding(.horizontal, DS.s4)
             .background(
                 active ? (pressed ? Theme.accentPress : Theme.accent) : Theme.surfaceField,
-                in: RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay {
                 if !active {
-                    RoundedRectangle(cornerRadius: DS.rCTA, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(Theme.line, lineWidth: DS.hairline)
                 }
             }
@@ -1768,6 +1803,22 @@ struct FourDigitCodeField: View {
             cursorVisible = true
         }
     }
+}
+
+// MARK: - Plain-English Error Formatting
+
+/// Rewrites internal transport terms (`gateway`, `relay`) in view-layer error notices
+/// into calm plain English without altering underlying protocol/test helpers.
+func friendlyUserError(_ error: Error) -> String {
+    friendlyUserCopy(gatewayProblem(error))
+}
+
+func friendlyUserCopy(_ raw: String) -> String {
+    raw
+        .replacingOccurrences(of: "The gateway is", with: "Edith is")
+        .replacingOccurrences(of: "the gateway", with: "Edith", options: .caseInsensitive)
+        .replacingOccurrences(of: "gateway", with: "server", options: .caseInsensitive)
+        .replacingOccurrences(of: "relay", with: "connection", options: .caseInsensitive)
 }
 
 // MARK: - LiveSession Presentation Helpers

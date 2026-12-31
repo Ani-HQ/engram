@@ -434,4 +434,21 @@ final class SessionEventsTests: XCTestCase {
         XCTAssertEqual(session.transcript.map(\.id), ["cc-1-10-0"])
         XCTAssertEqual(session.transcriptCursor, 5)
     }
+
+    func testTierNamesUseZeroJargonPlainEnglishLabels() {
+        var pty = LiveSession(id: "s-pty", epoch: epoch)
+        pty.tier = "LivePty"
+        XCTAssertEqual(pty.tierName, "Interactive")
+
+        var rpc = LiveSession(id: "s-rpc", epoch: epoch)
+        rpc.tier = "NativeRpc"
+        XCTAssertEqual(rpc.tierName, "Interactive")
+
+        var observed = LiveSession(id: "s-obs", epoch: epoch)
+        observed.tier = "ObservedHook"
+        XCTAssertEqual(observed.tierName, "View only")
+
+        let fallback = LiveSession(id: "s-none", epoch: epoch)
+        XCTAssertEqual(fallback.tierName, "Agent")
+    }
 }

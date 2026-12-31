@@ -83,7 +83,22 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(BrandCatalog.resolve("codex"), .init(assetName: "brand-codex", isMono: false))
         XCTAssertEqual(BrandCatalog.resolve("Cursor"), .init(assetName: "brand-cursor", isMono: true))
         XCTAssertEqual(BrandCatalog.resolve("Gemini CLI"), .init(assetName: "brand-gemini", isMono: false))
+        XCTAssertEqual(BrandCatalog.resolve("T3 Code"), .init(assetName: "brand-t3", isMono: true, systemImage: "rectangle.split.2x1"))
+        XCTAssertEqual(BrandCatalog.resolve("t3-code"), .init(assetName: "brand-t3", isMono: true, systemImage: "rectangle.split.2x1"))
+        XCTAssertEqual(BrandCatalog.resolve("t3"), .init(assetName: "brand-t3", isMono: true, systemImage: "rectangle.split.2x1"))
+        XCTAssertNil(BrandCatalog.resolve("gpt3"))
         XCTAssertNil(BrandCatalog.resolve("unknown-agent-xyz"))
+    }
+
+    func testFriendlyUserCopyScrubsTransportJargon() {
+        let timedOut = friendlyUserCopy(gatewayProblem(URLError(.timedOut)))
+        XCTAssertFalse(timedOut.localizedCaseInsensitiveContains("gateway"))
+        XCTAssertFalse(timedOut.localizedCaseInsensitiveContains("relay"))
+        XCTAssertEqual(timedOut, "Edith is taking longer than usual.")
+
+        let relayErr = friendlyUserCopy("Relay unavailable on gateway")
+        XCTAssertFalse(relayErr.localizedCaseInsensitiveContains("gateway"))
+        XCTAssertFalse(relayErr.localizedCaseInsensitiveContains("relay"))
     }
 
     func testGenericReportedHeadlinesMetadataAndEdithCopyNormalization() throws {

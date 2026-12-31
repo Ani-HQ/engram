@@ -106,10 +106,10 @@ struct TerminalLockStrip: View {
                 .buttonStyle(QuietAction())
                 .disabled(refreshing)
                 .accessibilityLabel(refreshing ? "Refreshing permissions" : "Refresh")
-                .accessibilityHint("Checks the gateway for updated permission status.")
+                .accessibilityHint("Checks for updated permission status.")
             }
             if let errorMessage {
-                Text(errorMessage)
+                Text(friendlyUserCopy(errorMessage))
                     .font(Theme.micro)
                     .foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)

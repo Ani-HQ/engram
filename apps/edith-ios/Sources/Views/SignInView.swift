@@ -59,11 +59,11 @@ struct SignInForm: View {
     private var emailStep: some View {
         VStack(alignment: .leading, spacing: DS.s4) {
             VStack(alignment: .leading, spacing: DS.s1) {
-                Text("Workspace account")
+                Text("Sign in to Edith")
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text("Use the same account as on your Mac.")
+                Text("Sign in once to reach all your computers and agents.")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -75,7 +75,7 @@ struct SignInForm: View {
                     Text("Email address")
                         .font(Theme.micro)
                         .foregroundStyle(Theme.muted)
-                    TextField("", text: $email, prompt: Text(verbatim: "name@company.com").foregroundStyle(Theme.muted))
+                    TextField("", text: $email, prompt: Text(verbatim: "you@example.com").foregroundStyle(Theme.muted))
                         .font(Theme.body)
                         .foregroundStyle(Theme.ink)
                         .textContentType(.emailAddress)
@@ -101,7 +101,7 @@ struct SignInForm: View {
                 .buttonStyle(PrimaryAction(isLoading: busy == .sendingCode))
                 .disabled(busy != nil || trimmedEmail.isEmpty)
 
-                Button("I have a code", action: onHaveCode)
+                Button("I already have a code", action: onHaveCode)
                     .buttonStyle(QuietAction())
                     .frame(maxWidth: .infinity)
                     .disabled(busy != nil || trimmedEmail.isEmpty)
@@ -112,11 +112,11 @@ struct SignInForm: View {
     private var codeStep: some View {
         VStack(alignment: .leading, spacing: DS.s4) {
             VStack(alignment: .leading, spacing: DS.s1) {
-                Text("Enter verification code")
+                Text("Check your email")
                     .font(Theme.screenTitle)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
-                Text(sentToEmail.map { "Code sent to \($0)" } ?? "Enter the 4-digit code from your email.")
+                Text(sentToEmail.map { "We sent a 4-digit code to \($0)." } ?? "Enter the 4-digit code from your email.")
                     .font(Theme.secondary)
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
@@ -287,7 +287,7 @@ struct SignInSection: View {
                 problem = "No Edith account found for this email."
             } catch {
                 guard !Task.isCancelled, attemptID == id else { return }
-                problem = gatewayProblem(error)
+                problem = friendlyUserError(error)
             }
         }
     }
@@ -322,7 +322,7 @@ struct SignInSection: View {
                 problem = "Code invalid or expired. Resend for a new one."
             } catch {
                 guard !Task.isCancelled, attemptID == id else { return }
-                problem = gatewayProblem(error)
+                problem = friendlyUserError(error)
             }
         }
     }
@@ -339,7 +339,6 @@ struct SignInSheetView: View {
                     SignInSection(problem: $problem) {
                         dismiss()
                     }
-                    GatewaySection()
                 }
                 .padding(.horizontal, DS.s5)
                 .padding(.vertical, DS.s4)
