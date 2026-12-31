@@ -150,4 +150,90 @@ final class RemoteModelsTests: XCTestCase {
         XCTAssertTrue(wrapped.hasInteractiveQuestionOptions)
         XCTAssertEqual(wrapped.displayNativeOptions.map(\.id), ["pty:approve", "pty:deny"])
     }
+
+    func testT3CodeFriendlyLabelAndUniversalAgentGrouping() throws {
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "t3-code"), "T3 Code")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "t3code"), "T3 Code")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "t3"), "T3 Code")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "claude-desktop"), "Claude")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "claude-code"), "Claude Code")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "openclaw"), "OpenClaw")
+        XCTAssertEqual(EdithAgentCatalog.friendlyLabel(for: "hermes-agent"), "Hermes")
+
+        XCTAssertEqual(EdithAgentCatalog.group(for: "claude-desktop"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "chatgpt"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "grok-bot"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "openclaw"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "hermes"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "t3-code"), .coding)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "claude-code"), .coding)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "codex"), .coding)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "antigravity"), .coding)
+        // Explicit JSON group overrides heuristic when provided.
+        XCTAssertEqual(EdithAgentCatalog.group(for: "custom-bot", explicitGroup: "personal"), .personal)
+        XCTAssertEqual(EdithAgentCatalog.group(for: "claude-desktop", explicitGroup: "coding"), .coding)
+
+        let overviewJSON = Data("""
+        {
+          "ok": true,
+          "daemon": {
+            "version": "1.0.0", "pid": 1, "backend": "cloud",
+            "cloudConfigured": true, "companionLinked": true,
+            "computerName": "Ani’s MacBook Pro",
+            "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+          },
+          "localAgents": [
+            {
+              "harness": "t3-code", "label": "t3-code", "category": "ide", "group": "coding",
+              "iconSymbol": "curlybraces", "installed": true, "connected": false,
+              "connectionMode": "none", "configPath": "~/.t3code/mcp.json"
+            },
+            {
+              "harness": "openclaw", "label": "OpenClaw", "category": "assistant", "group": "personal",
+              "iconSymbol": "sparkles", "installed": true, "connected": true,
+              "connectionMode": "hub", "configPath": "~/.openclaw/config.json"
+            }
+          ]
+        }
+        """.utf8)
+        let overview = try JSONDecoder().decode(AdminOverview.self, from: overviewJSON)
+        XCTAssertEqual(overview.daemon.computerName, "Ani’s MacBook Pro")
+
+        let partitioned = WelcomeAgentItem.partitioned(from: overview)
+        XCTAssertEqual(partitioned.personal.map(\.label), ["OpenClaw"])
+        XCTAssertEqual(partitioned.personal.map(\.statusLine), ["Connected"])
+        XCTAssertEqual(partitioned.coding.map(\.label), ["T3 Code"])
+        XCTAssertEqual(partitioned.coding.map(\.statusLine), ["Installed on this Mac"])
+    }
+
+    func testDaemonInfoDecodesOptionalComputerNameCamelSnakeAndMissing() throws {
+        let camel = try JSONDecoder().decode(DaemonInfo.self, from: Data("""
+        {
+          "version": "1.0", "pid": 1, "backend": "local",
+          "cloudConfigured": false, "companionLinked": false,
+          "computerName": "Studio Mac",
+          "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+        }
+        """.utf8))
+        XCTAssertEqual(camel.computerName, "Studio Mac")
+
+        let snake = try JSONDecoder().decode(DaemonInfo.self, from: Data("""
+        {
+          "version": "1.0", "pid": 1, "backend": "local",
+          "cloudConfigured": false, "companionLinked": false,
+          "computer_name": "Work Mac Mini",
+          "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+        }
+        """.utf8))
+        XCTAssertEqual(snake.computerName, "Work Mac Mini")
+
+        let missing = try JSONDecoder().decode(DaemonInfo.self, from: Data("""
+        {
+          "version": "1.0", "pid": 1, "backend": "local",
+          "cloudConfigured": false, "companionLinked": false,
+          "cacheEntries": 0, "walPending": 0, "walFailed": 0, "catalogVersion": 1
+        }
+        """.utf8))
+        XCTAssertNil(missing.computerName)
+    }
 }

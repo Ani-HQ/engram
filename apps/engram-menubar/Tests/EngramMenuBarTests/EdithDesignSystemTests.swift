@@ -131,7 +131,7 @@ final class EdithDesignSystemTests: XCTestCase {
             toggling: "work"
         )
         XCTAssertTrue(admin.isEmpty, "Removing final compartment must not silently broaden to all")
-        XCTAssertEqual(controller.scopeHints["conn_1"], "Choose another compartment or select All.")
+        XCTAssertEqual(controller.scopeHints["conn_1"], "Choose another space or select All.")
 
         // Removing one of two compartments is allowed and clears the hint.
         controller.toggleCompartmentScope(
@@ -457,7 +457,7 @@ final class EdithDesignSystemTests: XCTestCase {
         try await Task.sleep(nanoseconds: 20_000_000)
 
         XCTAssertEqual(controller.actionFeedback?.tone, .accent)
-        XCTAssertEqual(controller.actionFeedback?.message, "Scoping rule enabled")
+        XCTAssertEqual(controller.actionFeedback?.message, "Privacy rule enabled")
         XCTAssertNil(controller.compiledRule)
         XCTAssertEqual(controller.ruleInput, "")
         let ovReply = try admin.take("GET", "/admin/overview")
@@ -474,7 +474,7 @@ final class EdithDesignSystemTests: XCTestCase {
         """.utf8), nil)
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(controller.lastMessage, "Edith Studio · Linked")
-        XCTAssertEqual(controller.actionFeedback?.message, "Scoping rule enabled")
+        XCTAssertEqual(controller.actionFeedback?.message, "Privacy rule enabled")
     }
 
     @MainActor
@@ -912,8 +912,8 @@ final class EdithDesignSystemTests: XCTestCase {
     func testScopeSummaryAndSphereBadgeFormatting() {
         XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read_write", spheres: ["all"]), "Read & write · All")
         XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read", spheres: []), "Read-only · All")
-        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read_write", spheres: ["work", "projects"]), "Read & write · 2 spheres")
-        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read", spheres: ["work"]), "Read-only · 1 sphere")
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read_write", spheres: ["work", "projects"]), "Read & write · 2 spaces")
+        XCTAssertEqual(MenuBarPopoverView.formatScopeSummary(accessMode: "read", spheres: ["work"]), "Read-only · 1 space")
 
         XCTAssertEqual(MenuBarPopoverView.displaySphereLabel("project:vibecheck"), "vibecheck")
         XCTAssertEqual(MenuBarPopoverView.displaySphereLabel("PROJECT:core"), "core")
@@ -999,5 +999,99 @@ final class EdithDesignSystemTests: XCTestCase {
     func testFriendlyAgentLabelSupportsAntigravityAliases() {
         XCTAssertEqual(RemoteWrapStatus.friendlyAgentLabel(for: "agy"), "Antigravity")
         XCTAssertEqual(RemoteWrapStatus.friendlyAgentLabel(for: "antigravity"), "Antigravity")
+    }
+
+    @MainActor
+    func testWelcomeWindowControllerTransitionsPersistenceAndTestGuard() {
+        let suite = "computer.ani.engram.welcome.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send, defaults: defaults)
+        let welcome = controller.welcomeWindow
+
+        XCTAssertEqual(welcome.step, .signIn)
+        XCTAssertFalse(welcome.hasCompletedWelcome)
+        XCTAssertFalse(welcome.hasSkippedSignIn)
+        XCTAssertFalse(welcome.shouldAutoShow(isSignedIn: false), "XCTest must never auto-open real NSWindow")
+        XCTAssertTrue(welcome.shouldAutoShow(isSignedIn: false, ignoreTestEnvironment: true))
+        XCTAssertFalse(welcome.shouldAutoShow(isSignedIn: true, ignoreTestEnvironment: true))
+
+        // Opening in XCTest updates state cleanly without materializing an NSWindow.
+        welcome.open(controller: controller)
+        XCTAssertTrue(welcome.isPresented)
+        XCTAssertFalse(welcome.hasOpenWindowForTesting)
+        XCTAssertEqual(welcome.step, .signIn)
+
+        // Skipping sign-in advances to setup and persists.
+        welcome.skipSignIn()
+        XCTAssertEqual(welcome.step, .setup)
+        XCTAssertTrue(welcome.hasSkippedSignIn)
+        XCTAssertTrue(defaults.bool(forKey: EdithWelcomeWindowController.skippedSignInKey))
+
+        // Completing welcome persists completed flag and dismisses.
+        welcome.completeAndClose()
+        XCTAssertTrue(welcome.hasCompletedWelcome)
+        XCTAssertTrue(defaults.bool(forKey: EdithWelcomeWindowController.completedKey))
+        XCTAssertFalse(welcome.isPresented)
+        XCTAssertFalse(welcome.shouldAutoShow(isSignedIn: false, ignoreTestEnvironment: true))
+
+        // Signing in while on step 1 advances automatically to step 2.
+        let freshWelcome = EdithWelcomeWindowController(defaults: defaults, initialStep: .signIn)
+        freshWelcome.handleSignedInTransition(isSignedIn: false)
+        XCTAssertEqual(freshWelcome.step, .signIn)
+        freshWelcome.handleSignedInTransition(isSignedIn: true)
+        XCTAssertEqual(freshWelcome.step, .setup)
+    }
+
+    func testWelcomeHeadlinesAndBootPhaseAreZeroJargon() {
+        let zero = WelcomeSetupView.headlineParts(connectedCount: 0)
+        XCTAssertEqual(zero.lead, "Connect your AI apps.")
+        XCTAssertEqual(zero.detail, "Personal assistants and coding tools, together.")
+
+        let one = WelcomeSetupView.headlineParts(connectedCount: 1)
+        XCTAssertEqual(one.lead, "You’re set.")
+        XCTAssertEqual(one.detail, "1 agent ready.")
+
+        let three = WelcomeSetupView.headlineParts(connectedCount: 3)
+        XCTAssertEqual(three.lead, "You’re set.")
+        XCTAssertEqual(three.detail, "3 agents ready.")
+
+        let forbidden = ["daemon", "engramd", "relay", "gateway", "harness", "quarantine", "pty", "caps", "shim", "loopback", ":8787"]
+        let phases: [HubBootPhase] = [
+            .idle,
+            .checking,
+            .launching,
+            .waitingForSocket(attempt: 1),
+            .loadingWorkspace,
+            .failed("Timed out"),
+        ]
+        for phase in phases {
+            let lower = phase.headline.lowercased()
+            for term in forbidden {
+                XCTAssertFalse(lower.contains(term), "Boot phase headline '\(phase.headline)' leaked jargon '\(term)'")
+            }
+        }
+    }
+
+    @MainActor
+    func testConnectAndDisconnectUseFriendlyAgentLabels() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+
+        controller.connectAgent("t3-code")
+        try admin.take("POST", "/admin/agents/connect", ["harness": "t3-code"])(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.actionFeedback?.message, "Connected T3 Code")
+        let ov1 = try admin.take("GET", "/admin/overview")
+        ov1(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        controller.disconnectAgent("claude-code")
+        try admin.take("POST", "/admin/agents/disconnect", ["harness": "claude-code", "revokeToken": true])(200, Data(#"{"ok":true}"#.utf8), nil)
+        XCTAssertEqual(controller.actionFeedback?.message, "Disconnected Claude Code")
+        let ov2 = try admin.take("GET", "/admin/overview")
+        ov2(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
     }
 }

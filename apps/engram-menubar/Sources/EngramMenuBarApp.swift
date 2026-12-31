@@ -222,10 +222,34 @@ struct DaemonInfo: Decodable {
     let cloudConfigured: Bool
     let companionLinked: Bool
     let host: String?
+    let computerName: String?
     let cacheEntries: Int
     let walPending: Int
     let walFailed: Int
     let catalogVersion: Int
+
+    enum CodingKeys: String, CodingKey {
+        case version, pid, backend, cloudConfigured, companionLinked, host
+        case computerName
+        case computerNameSnake = "computer_name"
+        case cacheEntries, walPending, walFailed, catalogVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(String.self, forKey: .version)
+        pid = try c.decode(Int.self, forKey: .pid)
+        backend = try c.decode(String.self, forKey: .backend)
+        cloudConfigured = try c.decode(Bool.self, forKey: .cloudConfigured)
+        companionLinked = try c.decode(Bool.self, forKey: .companionLinked)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        computerName = try c.decodeIfPresent(String.self, forKey: .computerName)
+            ?? c.decodeIfPresent(String.self, forKey: .computerNameSnake)
+        cacheEntries = try c.decode(Int.self, forKey: .cacheEntries)
+        walPending = try c.decode(Int.self, forKey: .walPending)
+        walFailed = try c.decode(Int.self, forKey: .walFailed)
+        catalogVersion = try c.decode(Int.self, forKey: .catalogVersion)
+    }
 }
 
 struct WorkspaceInfo: Decodable {
@@ -249,6 +273,7 @@ struct LocalAgentEntry: Decodable, Identifiable, Equatable {
     let harness: String
     let label: String
     let category: String
+    let group: String?
     let iconSymbol: String
     let installed: Bool
     let connected: Bool
@@ -263,8 +288,16 @@ struct LocalAgentEntry: Decodable, Identifiable, Equatable {
     let launchMode: String
     let promptAutoInjected: Bool
 
+    var agentGroup: EdithAgentGroup {
+        EdithAgentCatalog.group(for: harness, explicitGroup: group, category: category)
+    }
+
+    var friendlyLabel: String {
+        EdithAgentCatalog.friendlyLabel(for: harness, fallback: label)
+    }
+
     enum CodingKeys: String, CodingKey {
-        case harness, label, category, iconSymbol, installed, connected
+        case harness, label, category, group, iconSymbol, installed, connected
         case connectionMode, configPath, detectedVia, connectionId, tokenName
         case accessMode, spheres, canManageScope, launchMode, promptAutoInjected
     }
@@ -274,6 +307,7 @@ struct LocalAgentEntry: Decodable, Identifiable, Equatable {
         harness = try c.decode(String.self, forKey: .harness)
         label = try c.decode(String.self, forKey: .label)
         category = try c.decode(String.self, forKey: .category)
+        group = try c.decodeIfPresent(String.self, forKey: .group)
         iconSymbol = try c.decode(String.self, forKey: .iconSymbol)
         installed = try c.decode(Bool.self, forKey: .installed)
         connected = try c.decode(Bool.self, forKey: .connected)
@@ -984,7 +1018,7 @@ enum AppAppearance: String, CaseIterable {
 }
 
 /// Canonical Edith sculptural spiral monogram `e` mark, matching `web/brand/engram-mark.svg`.
-private struct EdithMarkShape: Shape {
+struct EdithMarkShape: Shape {
     private static func point(_ x: CGFloat, _ y: CGFloat, in rect: CGRect) -> CGPoint {
         // Normalize glyph bounds (x: 12.22..51.65, y: 11.57..52.31) into a centered 40.74×40.74 square.
         let side: CGFloat = 40.74
@@ -1073,17 +1107,17 @@ enum HubBootPhase: Equatable {
     var headline: String {
         switch self {
         case .idle:
-            return "Local hub is paused"
+            return "Edith on this Mac is paused"
         case .checking:
-            return "Checking local hub…"
+            return "Checking Edith on this Mac…"
         case .launching:
-            return "Starting local hub…"
+            return "Starting Edith on this Mac…"
         case .waitingForSocket:
-            return "Binding local socket…"
+            return "Finishing startup…"
         case .loadingWorkspace:
-            return "Loading agents and workspace…"
+            return "Loading your AI apps and workspace…"
         case .failed:
-            return "Couldn’t start local hub"
+            return "Couldn’t start Edith on this Mac"
         }
     }
 }
@@ -1255,7 +1289,7 @@ final class DaemonController: ObservableObject {
     }
 
     @Published var overview: AdminOverview?
-    @Published var lastMessage: String = "Checking local hub..."
+    @Published var lastMessage: String = "Checking Edith on this Mac…"
     @Published var actionFeedback: ActionFeedback?
     @Published var isBusy: Bool = false
     @Published var busyHarnesses: Set<String> = []
@@ -1334,7 +1368,10 @@ final class DaemonController: ObservableObject {
     private let defaults: UserDefaults
     let powerKeepAwake: PowerKeepAwakeManager
     let desktopBridge: DesktopBridgeController
+    let welcomeWindow: EdithWelcomeWindowController
     let updateChecker = AppUpdateChecker()
+
+    private var hasEvaluatedInitialWelcome = false
 
     private var actionFeedbackClearTask: Task<Void, Never>?
     private var remotePollID: UUID?
@@ -1384,6 +1421,7 @@ final class DaemonController: ObservableObject {
         self.defaults = defaults
         self.powerKeepAwake = PowerKeepAwakeManager(defaults: defaults)
         self.desktopBridge = DesktopBridgeController(defaults: defaults)
+        self.welcomeWindow = EdithWelcomeWindowController(defaults: defaults)
         self.autoHandoffOnSleep = defaults.bool(forKey: Self.autoHandoffKey)
         self.selectedHandoffTargetId = defaults.string(forKey: Self.handoffTargetKey)
         self.injectedRemoteAdmin = remoteAdmin
@@ -1418,6 +1456,11 @@ final class DaemonController: ObservableObject {
 
     func applyAppearance(_ appearance: AppAppearance) {
         hudController?.applyAppearance(appearance)
+        welcomeWindow.applyAppearance(appearance)
+    }
+
+    func openWelcomeWindow(preferredStep: EdithWelcomeWindowController.Step? = nil) {
+        welcomeWindow.open(controller: self, preferredStep: preferredStep)
     }
 
     func setActionFeedback(_ message: String, tone: ActionFeedback.Tone = .neutral, ttl: TimeInterval? = nil) {
@@ -1443,6 +1486,7 @@ final class DaemonController: ObservableObject {
         self.defaults = .standard
         self.powerKeepAwake = PowerKeepAwakeManager(defaults: .standard)
         self.desktopBridge = DesktopBridgeController(defaults: .standard)
+        self.welcomeWindow = EdithWelcomeWindowController(defaults: .standard)
         self.autoHandoffOnSleep = UserDefaults.standard.bool(forKey: Self.autoHandoffKey)
         self.selectedHandoffTargetId = UserDefaults.standard.string(forKey: Self.handoffTargetKey)
         if Self.isRunningInsideAppBundle {
@@ -1646,7 +1690,7 @@ final class DaemonController: ObservableObject {
         withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
             hubBootPhase = .idle
         }
-        lastMessage = "Local hub paused"
+        lastMessage = "Edith on this Mac is paused"
     }
 
     func probeAndStartIfNeeded(userInitiated: Bool = true) {
@@ -1656,10 +1700,10 @@ final class DaemonController: ObservableObject {
         withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.32, dampingFraction: 0.82))) {
             hubBootPhase = .checking
         }
-        lastMessage = "Checking local hub…"
+        lastMessage = "Checking Edith on this Mac…"
 
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else {
-            hubBootPhase = .failed("Invalid local hub URL.")
+            hubBootPhase = .failed("Invalid local connection address.")
             return
         }
         var req = URLRequest(url: url, timeoutInterval: 1.5)
@@ -1672,13 +1716,13 @@ final class DaemonController: ObservableObject {
                     withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                         self.hubBootPhase = .loadingWorkspace
                     }
-                    self.lastMessage = "Loading agents & workspace…"
+                    self.lastMessage = "Loading your AI apps and workspace…"
                     self.refreshOverview(force: true, bootGen: gen)
                 } else {
                     withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                         self.hubBootPhase = .launching
                     }
-                    self.lastMessage = "Starting local hub…"
+                    self.lastMessage = "Starting Edith on this Mac…"
                     if let launchErr = self.startDaemonIfNeeded() {
                         withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.hubBootPhase = .failed(launchErr)
@@ -1696,16 +1740,16 @@ final class DaemonController: ObservableObject {
         guard bootGeneration == generation else { return }
         let maxAttempts = 24
         if attempt > maxAttempts {
-            let reason = "Hub timed out on port \(port)."
+            let reason = "Edith on this Mac took too long to start."
             hubBootPhase = .failed(reason)
             lastMessage = "Startup timed out"
             return
         }
         if spawnedDaemon, let proc = daemonProcess, !proc.isRunning {
             let status = proc.terminationStatus
-            let reason = "engramd exited with code \(status)."
+            let reason = "Edith on this Mac stopped unexpectedly (code \(status))."
             hubBootPhase = .failed(reason)
-            lastMessage = "Local hub exited"
+            lastMessage = "Edith on this Mac stopped"
             return
         }
         hubBootPhase = .waitingForSocket(attempt: attempt)
@@ -1722,7 +1766,7 @@ final class DaemonController: ObservableObject {
                         withAnimation(EdithTokens.Motion.resolveSystem(.spring(response: 0.3, dampingFraction: 0.85))) {
                             self.hubBootPhase = .loadingWorkspace
                         }
-                        self.lastMessage = "Loading agents & workspace…"
+                        self.lastMessage = "Loading your AI apps and workspace…"
                         self.refreshOverview(force: true, bootGen: generation)
                     } else {
                         self.waitForDaemonReady(attempt: attempt + 1, generation: generation)
@@ -1736,7 +1780,7 @@ final class DaemonController: ObservableObject {
     func startDaemonIfNeeded() -> String? {
         if let proc = daemonProcess, proc.isRunning { return nil }
         guard let bin = locateBinary("engramd") else {
-            let msg = "engramd binary not found in bundle or ~/.local/bin."
+            let msg = "Edith on this Mac isn’t installed yet. Reinstall Edith to fix this."
             lastMessage = msg
             return msg
         }
@@ -1749,10 +1793,10 @@ final class DaemonController: ObservableObject {
             try proc.run()
             daemonProcess = proc
             spawnedDaemon = true
-            lastMessage = "Starting local hub…"
+            lastMessage = "Starting Edith on this Mac…"
             return nil
         } catch {
-            let msg = "Could not start engramd: \(error.localizedDescription)"
+            let msg = "Couldn’t start Edith on this Mac: \(error.localizedDescription)"
             lastMessage = msg
             return msg
         }
@@ -1854,13 +1898,18 @@ final class DaemonController: ObservableObject {
                     } else if decoded.deviceAuth?.status == "pending" {
                         self.lastMessage = "Waiting for browser approval."
                     } else if decoded.daemon.cloudConfigured {
-                        self.lastMessage = "Link Mac for permissions and Spheres"
+                        self.lastMessage = "Sign in to sync permissions and Spaces"
                     } else {
                         self.lastMessage = "Sign in to sync your workspace"
                     }
+                    self.welcomeWindow.handleSignedInTransition(isSignedIn: decoded.daemon.companionLinked)
+                    if !self.hasEvaluatedInitialWelcome {
+                        self.hasEvaluatedInitialWelcome = true
+                        self.welcomeWindow.showIfNeeded(controller: self, isSignedIn: decoded.daemon.companionLinked)
+                    }
                 } else {
                     self.consecutiveOverviewFailures += 1
-                    let detail = error?.localizedDescription ?? (code > 0 ? "HTTP \(code)" : "Local hub unreachable")
+                    let detail = error?.localizedDescription ?? (code > 0 ? "HTTP \(code)" : "Edith on this Mac isn’t responding")
                     if let bootGen, bootGen == self.bootGeneration {
                         withAnimation(EdithTokens.Motion.resolveSystem(.easeOut(duration: 0.2))) {
                             self.hubBootPhase = .failed(detail)
@@ -1871,7 +1920,7 @@ final class DaemonController: ObservableObject {
                             self.overview = nil
                         }
                         self.powerKeepAwake.updateActiveSessionCount(0)
-                        self.lastMessage = "Hub offline: \(detail)"
+                        self.lastMessage = "Edith offline: \(detail)"
                     }
                 }
                 let completions = self.pendingOverviewCompletions
@@ -1910,13 +1959,15 @@ final class DaemonController: ObservableObject {
 
     func connectAgent(_ harness: String) {
         guard busyHarnesses.insert(harness).inserted else { return }
+        let displayName = overview?.localAgents.first(where: { $0.harness == harness })?.friendlyLabel
+            ?? EdithAgentCatalog.friendlyLabel(for: harness)
         remoteAdmin("POST", "/admin/agents/connect", ["harness": harness]) { [weak self] code, _, error in
             guard let self else { return }
             self.busyHarnesses.remove(harness)
             if Self.isHTTPSuccess(code, error: error) {
-                self.setActionFeedback("Connected \(harness)", tone: .accent, ttl: 4)
+                self.setActionFeedback("Connected \(displayName)", tone: .accent, ttl: 4)
             } else {
-                self.setActionFeedback("Could not connect \(harness)", tone: .danger)
+                self.setActionFeedback("Could not connect \(displayName)", tone: .danger)
             }
             self.refreshOverview()
         }
@@ -1929,9 +1980,9 @@ final class DaemonController: ObservableObject {
                 guard let self else { return }
                 self.isBusy = false
                 if Self.isHTTPSuccess(code, error: error) {
-                    self.setActionFeedback("Connected detected agents", tone: .accent, ttl: 4)
+                    self.setActionFeedback("Connected detected AI apps", tone: .accent, ttl: 4)
                 } else {
-                    self.setActionFeedback("Failed connecting agents", tone: .danger)
+                    self.setActionFeedback("Could not connect AI apps", tone: .danger)
                 }
                 self.refreshOverview()
             }
@@ -1940,13 +1991,15 @@ final class DaemonController: ObservableObject {
 
     func disconnectAgent(_ harness: String) {
         guard busyHarnesses.insert(harness).inserted else { return }
+        let displayName = overview?.localAgents.first(where: { $0.harness == harness })?.friendlyLabel
+            ?? EdithAgentCatalog.friendlyLabel(for: harness)
         remoteAdmin("POST", "/admin/agents/disconnect", ["harness": harness, "revokeToken": true]) { [weak self] code, _, error in
             guard let self else { return }
             self.busyHarnesses.remove(harness)
             if Self.isHTTPSuccess(code, error: error) {
-                self.setActionFeedback("Disconnected \(harness)", tone: .neutral, ttl: 4)
+                self.setActionFeedback("Disconnected \(displayName)", tone: .neutral, ttl: 4)
             } else {
-                self.setActionFeedback("Could not disconnect \(harness)", tone: .danger)
+                self.setActionFeedback("Could not disconnect \(displayName)", tone: .danger)
             }
             self.refreshOverview()
         }
@@ -2001,7 +2054,7 @@ final class DaemonController: ObservableObject {
         if activeSpheres.contains(slug) {
             let remaining = activeSpheres.filter { $0 != slug }
             guard !remaining.isEmpty else {
-                scopeHints[connectionId] = "Choose another compartment or select All."
+                scopeHints[connectionId] = "Choose another space or select All."
                 return
             }
             scopeHints.removeValue(forKey: connectionId)
@@ -2111,7 +2164,7 @@ final class DaemonController: ObservableObject {
                 if Self.isHTTPSuccess(code, error: error) {
                     self.compiledRule = nil
                     self.ruleInput = ""
-                    self.setActionFeedback("Scoping rule enabled", tone: .accent, ttl: 4)
+                    self.setActionFeedback("Privacy rule enabled", tone: .accent, ttl: 4)
                     self.refreshOverview()
                 } else {
                     self.ruleError = "Could not enable rule (HTTP \(code))"
@@ -2429,6 +2482,7 @@ final class DaemonController: ObservableObject {
             case "grok bot", "grokbot": candidatePath = "/Applications/Grok Bot.app"
             case "claude", "claude desktop": candidatePath = "/Applications/Claude.app"
             case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
+            case "t3 code", "t3-code", "t3code": candidatePath = "/Applications/T3 Code.app"
             default: break
             }
         }
@@ -2444,6 +2498,7 @@ final class DaemonController: ObservableObject {
             case "grok-bot", "grokbot", "grok": candidatePath = "/Applications/Grok Bot.app"
             case "claude-desktop": candidatePath = "/Applications/Claude.app"
             case "chatgpt": candidatePath = "/Applications/ChatGPT.app"
+            case "t3-code", "t3code", "t3": candidatePath = "/Applications/T3 Code.app"
             default: break
             }
         }
@@ -3313,7 +3368,7 @@ final class DaemonController: ObservableObject {
             self.remotePollID = nil
             guard code == 200, let data,
                   var decoded = try? JSONDecoder().decode(RemoteStatusResponse.self, from: data) else {
-                self.remotePollError = self.remoteFailure(err, data, fallback: "Couldn’t check remote devices (HTTP \(code)).")
+                self.remotePollError = self.remoteFailure(err, data, fallback: "Couldn’t check your phone & devices (HTTP \(code)).")
                 return
             }
             // A temporary gateway error doesn't expire the current invitation.
@@ -3353,7 +3408,7 @@ final class DaemonController: ObservableObject {
         if let error { return error.localizedDescription }
         guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let message = object["error"] as? String, !message.isEmpty else { return fallback }
-        if message == "not_found" { return "Update the local daemon to use this feature." }
+        if message == "not_found" { return "Update Edith on this Mac to use this feature." }
         return RemoteCapabilities.friendlyErrorMessage(for: message)
     }
 
@@ -3605,13 +3660,13 @@ final class DaemonController: ObservableObject {
                     completion?(true)
                 } else {
                     self.handoffStatusMessage = nil
-                    self.handoffError = "Daemon did not report how many sessions were dispatched."
+                    self.handoffError = "Edith on this Mac didn’t report how many sessions were handed off."
                     completion?(false)
                 }
                 return
             }
             if code == 0 || error != nil {
-                self.handoffError = "Update daemon or pair another host to enable handoff."
+                self.handoffError = "Update Edith or connect another computer to enable handoff."
             } else {
                 self.handoffError = self.remoteFailure(
                     error,
@@ -3679,7 +3734,7 @@ final class DaemonController: ObservableObject {
                     self.ideBridgeError = nil
                 }
             } else if error != nil || code == 0 {
-                self.ideBridgeError = "Daemon offline. Start Edith and retry."
+                self.ideBridgeError = "Edith on this Mac is offline. Start Edith and retry."
             } else {
                 self.ideBridgeError = self.remoteFailure(
                     error,
@@ -3709,7 +3764,7 @@ final class DaemonController: ObservableObject {
         if let error = status.error, !error.isEmpty {
             wrapError = RemoteCapabilities.friendlyErrorMessage(for: error)
         } else if status.ok == false || (status.agents == nil && status.enabled == nil) {
-            wrapError = "Couldn’t verify auto-wrap settings."
+            wrapError = "Couldn’t check phone control settings."
         } else {
             remoteWrapStatus = status
             if wrapRetryTarget == nil { wrapError = nil }
@@ -3730,7 +3785,7 @@ final class DaemonController: ObservableObject {
             if code == 200, let data, let status = try? JSONDecoder().decode(RemoteWrapStatus.self, from: data) {
                 self.applyWrapStatus(status)
             } else {
-                self.wrapError = self.remoteFailure(error, data, fallback: "Couldn’t check auto-wrap settings (HTTP \(code)).")
+                self.wrapError = self.remoteFailure(error, data, fallback: "Couldn’t check phone control settings (HTTP \(code)).")
             }
             if self.wrapError != nil { self.wrapRetryTarget = target }
         }
@@ -3820,7 +3875,7 @@ final class DaemonController: ObservableObject {
                 if self.remoteSyncNotice == nil, mask != RemoteCapabilities.baseline, response.capsMask == nil {
                     self.remoteSyncNotice = "Paired on this Mac · Extra permissions Unverified."
                 }
-                self.lastMessage = self.remoteSyncNotice ?? "Device paired — connecting relay"
+                self.lastMessage = self.remoteSyncNotice ?? "Device paired — connecting your phone"
                 if sameDraft { self.clearPendingPair() }
                 self.refreshRemoteStatus()
             } else {
@@ -3930,6 +3985,7 @@ struct MenuBarPopoverView: View {
     @State private var showMemoryReview: Bool = false
     @State private var showAllAgentUsage: Bool = false
     @State private var showAllLocalAgents: Bool = false
+    @State private var showSignInAdvanced: Bool = false
     @State private var confirmDiscardFailedSync: Bool = false
     private let unscrolled: Bool
     private let appearanceOverride: ColorScheme?
@@ -4013,9 +4069,14 @@ struct MenuBarPopoverView: View {
                 popoverSections
                     .padding(EdithTokens.Space.lg)
             } else if renderContext.frozen {
-                popoverSections
-                    .padding(EdithTokens.Space.lg)
-                    .frame(width: EdithTokens.Size.popover, height: 490, alignment: .topLeading)
+                Color.clear
+                    .frame(width: EdithTokens.Size.popover)
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        popoverSections
+                            .padding(EdithTokens.Space.lg)
+                            .frame(width: EdithTokens.Size.popover, alignment: .topLeading)
+                    }
                     .clipped()
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
@@ -4154,8 +4215,8 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 13, weight: .medium))
                     }
                     .buttonStyle(EdithIconButtonStyle(active: controller.showRemotePairingCard || anyConnected))
-                    .help("Pair phone or browser for remote control")
-                    .accessibilityLabel("Pair phone or browser")
+                    .help("Connect your phone or browser")
+                    .accessibilityLabel("Connect your phone or browser")
 
                     Button {
                         notificationStyle = activeNotificationStyle == "hud" ? "system" : "hud"
@@ -4241,7 +4302,7 @@ struct MenuBarPopoverView: View {
         let hairline = 1 / max(1, scale)
 
         return EdithCard(fill: .surface, tone: .neutral, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.md) {
-            EdithSectionHeader("Remote devices", systemImage: "iphone") {
+            EdithSectionHeader("Phone & devices", systemImage: "iphone") {
                 HStack(spacing: EdithTokens.Space.xs) {
                     if connectedCount > 0 {
                         EdithPill("\(connectedCount) connected", tone: .success, shape: .capsule, showDot: true, numeric: true)
@@ -4256,14 +4317,15 @@ struct MenuBarPopoverView: View {
                                         .font(.system(size: 10, weight: .semibold))
                                         .accessibilityHidden(true)
                                 }
-                                Text(controller.isRemoteBusy ? "Pairing…" : "Pair")
+                                Text(controller.isRemoteBusy ? "Pairing…" : "Add")
                                     .lineLimit(1)
                             }
                         }
                         .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.isRemoteBusy, loadingVariant: .dots))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(controller.isRemoteBusy || (status?.hasCredentials == false))
-                        .help("Pair phone or browser")
-                        .accessibilityLabel(controller.isRemoteBusy ? "Pairing device" : "Pair device")
+                        .help("Connect your phone or browser")
+                        .accessibilityLabel(controller.isRemoteBusy ? "Connecting device" : "Connect device")
                     }
                     Button {
                         let anim = EdithTokens.Motion.resolve(
@@ -4280,8 +4342,8 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip, quiet: true))
-                    .help("Close remote devices")
-                    .accessibilityLabel("Close remote devices")
+                    .help("Close phone & devices")
+                    .accessibilityLabel("Close phone & devices")
                 }
             }
 
@@ -4296,12 +4358,12 @@ struct MenuBarPopoverView: View {
             if let pending = status?.pendingDevice {
                 EdithCard(fill: .raised, tone: .accent, padding: EdithTokens.Space.md, spacing: EdithTokens.Space.sm) {
                     VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
-                        Text("\(pending.label) wants to pair")
+                        Text("\(pending.label) wants to connect")
                             .font(EdithTokens.Typography.section)
                             .foregroundStyle(EdithBrand.ink)
                             .fixedSize(horizontal: false, vertical: true)
                             .help(pending.label)
-                        Text("Confirm to grant this device remote access.")
+                        Text("Confirm to let this device view and approve requests.")
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -4374,8 +4436,8 @@ struct MenuBarPopoverView: View {
                 }
             } else if status == nil && controller.remotePollError == nil && controller.remoteError == nil {
                 HStack(spacing: EdithTokens.Space.sm) {
-                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Checking remote devices")
-                    Text("Checking remote devices…")
+                    EdithPixelLoader(variant: .dots, size: EdithTokens.Size.loader, label: "Checking your phone and devices")
+                    Text("Checking your phone & devices…")
                         .font(EdithTokens.Typography.metadata)
                         .foregroundStyle(EdithBrand.muted)
                 }
@@ -4383,8 +4445,8 @@ struct MenuBarPopoverView: View {
             } else if devices.isEmpty {
                 EdithEmptyState(
                     systemImage: "iphone.and.arrow.forward",
-                    title: "No paired devices yet",
-                    description: "Pair a phone or browser to review approvals remotely."
+                    title: "No connected devices yet",
+                    description: "Connect your phone or browser to review approvals from anywhere."
                 ) {
                     Button {
                         controller.startRemotePairing()
@@ -4394,7 +4456,7 @@ struct MenuBarPopoverView: View {
                                 Image(systemName: "qrcode")
                                     .font(.system(size: 12, weight: .medium))
                             }
-                            Text(controller.isRemoteBusy ? "Generating code…" : "Pair device")
+                            Text(controller.isRemoteBusy ? "Preparing QR…" : "Show QR code")
                                 .lineLimit(1)
                         }
                     }
@@ -4597,63 +4659,71 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
                 }
             } else {
-                Text("Link this Mac")
+                Text("Sign in to Edith")
                     .font(EdithTokens.Typography.section)
                     .foregroundStyle(EdithBrand.ink)
-                Text("\(detectedAgents.count) \(detectedAgents.count == 1 ? "tool" : "tools") detected. Sign in to connect them.")
+                Text("\(detectedAgents.count) AI \(detectedAgents.count == 1 ? "app" : "apps") detected. Sign in to connect them.")
                     .font(EdithTokens.Typography.metadata)
                     .foregroundStyle(EdithBrand.muted)
                     .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: EdithTokens.Space.xxs) {
-                    HostPill(title: "Edith Cloud", selected: controller.selectedHostPreset == .cloud) {
-                        controller.selectedHostPreset = .cloud
-                    }
-                    HostPill(title: "Local :8787", selected: controller.selectedHostPreset == .local) {
-                        controller.selectedHostPreset = .local
-                    }
-                    HostPill(title: "Custom", selected: controller.selectedHostPreset == .custom) {
-                        controller.selectedHostPreset = .custom
-                    }
-                }
-                .padding(3)
-                .background(EdithBrand.sunken, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
-                        .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
-                )
-                .disabled(controller.isBusy)
-
-                if controller.selectedHostPreset == .custom {
-                    VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
-                        EdithTextField(placeholder: "https://host.example.com", text: $controller.customHost)
-                            .accessibilityLabel("Custom host URL")
-                            .autocorrectionDisabled()
-                            .disabled(controller.isBusy)
-
-                        Text("Use an HTTPS host only. HTTP is allowed on loopback.")
-                            .font(EdithTokens.Typography.metadata)
-                            .foregroundStyle(EdithBrand.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !controller.customHost.isEmpty && controller.signInHost == nil {
-                            Text("Remove credentials, path, query and fragment.")
-                                .font(EdithTokens.Typography.metadata)
-                                .foregroundStyle(EdithBrand.danger)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
 
                 Button {
                     if let host = controller.signInHost {
                         controller.startDeviceSignIn(host: host, connectAll: true)
                     }
                 } label: {
-                    Text(controller.isBusy ? "Starting sign-in…" : "Sign in and connect Mac")
+                    Text(controller.isBusy ? "Starting sign-in…" : "Sign in to Edith")
+                        .lineLimit(1)
                 }
                 .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true, isLoading: controller.isBusy, loadingVariant: .dots))
                 .disabled(controller.isBusy || controller.signInHost == nil)
+
+                DisclosureGroup("Advanced", isExpanded: $showSignInAdvanced) {
+                    VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
+                        HStack(spacing: EdithTokens.Space.xxs) {
+                            HostPill(title: "Edith Cloud", selected: controller.selectedHostPreset == .cloud) {
+                                controller.selectedHostPreset = .cloud
+                            }
+                            HostPill(title: "Local dev", selected: controller.selectedHostPreset == .local) {
+                                controller.selectedHostPreset = .local
+                            }
+                            HostPill(title: "Custom", selected: controller.selectedHostPreset == .custom) {
+                                controller.selectedHostPreset = .custom
+                            }
+                        }
+                        .padding(3)
+                        .background(EdithBrand.sunken, in: RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
+                                .strokeBorder(EdithBrand.hairline, lineWidth: hairline)
+                        )
+                        .disabled(controller.isBusy)
+
+                        if controller.selectedHostPreset == .custom {
+                            VStack(alignment: .leading, spacing: EdithTokens.Space.xs) {
+                                EdithTextField(placeholder: "https://your-server.example.com", text: $controller.customHost)
+                                    .accessibilityLabel("Custom server URL")
+                                    .autocorrectionDisabled()
+                                    .disabled(controller.isBusy)
+
+                                Text("Use an HTTPS address, or http://localhost for local development.")
+                                    .font(EdithTokens.Typography.metadata)
+                                    .foregroundStyle(EdithBrand.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if !controller.customHost.isEmpty && controller.signInHost == nil {
+                                    Text("Enter a clean server address without a path or credentials.")
+                                        .font(EdithTokens.Typography.metadata)
+                                        .foregroundStyle(EdithBrand.danger)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, EdithTokens.Space.xs)
+                }
+                .font(EdithTokens.Typography.metadata)
+                .foregroundStyle(EdithBrand.muted)
             }
         }
     }
@@ -4796,7 +4866,7 @@ struct MenuBarPopoverView: View {
                         EdithPill("\(proposalCount) \(proposalCount == 1 ? "proposal" : "proposals")", tone: .neutral, shape: .chip, numeric: true)
                     }
                     if quarantineCount > 0 {
-                        EdithPill("\(quarantineCount) quarantined", tone: .warning, shape: .chip, numeric: true)
+                        EdithPill("\(quarantineCount) held for review", tone: .warning, shape: .chip, numeric: true)
                     }
                     Spacer(minLength: EdithTokens.Space.xs)
                     Image(systemName: showMemoryReview ? "chevron.up" : "chevron.down")
@@ -4845,7 +4915,7 @@ struct MenuBarPopoverView: View {
                                         shape: .chip
                                     )
                                     if isQuarantine {
-                                        EdithPill("Quarantine", tone: .warning, shape: .chip)
+                                        EdithPill("Held for review", tone: .warning, shape: .chip)
                                     } else {
                                         EdithPill("Proposal", tone: .neutral, shape: .chip)
                                     }
@@ -5217,7 +5287,7 @@ struct MenuBarPopoverView: View {
                         } + [
                             .divider,
                             .item(
-                                title: "Remote permission prompts",
+                                title: "Phone permission prompts",
                                 checked: ov.remoteApprovalsEnabled,
                                 action: { controller.setRemoteApprovalsEnabled(!ov.remoteApprovalsEnabled) }
                             ),
@@ -5488,7 +5558,7 @@ struct MenuBarPopoverView: View {
 
             Text(
                 drain.promptInjected
-                    ? "Hook sent · Awaiting checkpoint_task"
+                    ? "Sent · Waiting for checkpoint"
                     : "Queued for \(drain.sourceLabel)’s next step."
             )
             .font(EdithTokens.Typography.metadata)
@@ -5641,7 +5711,7 @@ struct MenuBarPopoverView: View {
                                 for target in blockedTargets {
                                     let title = target.canManageScope
                                         ? "Grant \(task.sphere) and launch \(target.label)"
-                                        : "\(target.label) (unscoped for \(task.sphere))"
+                                        : "\(target.label) (no access to \(task.sphere))"
                                     items.append(.item(title: title) {
                                         controller.launchTaskHandoff(
                                             task: task,
@@ -5681,17 +5751,19 @@ struct MenuBarPopoverView: View {
         let visibleAgents = showAllLocalAgents ? ordered : Array(ordered.prefix(5))
         let connectedCount = ordered.filter(\.connected).count
         return VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
-            EdithSectionHeader("On this Mac", systemImage: "desktopcomputer") {
+            EdithSectionHeader("AI apps & agents", systemImage: "desktopcomputer") {
                 if unconnectedDetectedCount > 0 {
                     Button {
                         controller.connectAllInstalled()
                     } label: {
                         HStack(spacing: EdithTokens.Space.xs) {
                             Text("Connect all")
+                                .lineLimit(1)
                             EdithPill("\(unconnectedDetectedCount)", tone: .accent, shape: .chip, numeric: true)
                         }
                     }
                     .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
+                    .fixedSize(horizontal: true, vertical: false)
                 } else if !ordered.isEmpty {
                     Text("\(connectedCount)/\(ordered.count) connected")
                         .font(EdithTokens.Typography.count)
@@ -5702,8 +5774,8 @@ struct MenuBarPopoverView: View {
             if ordered.isEmpty {
                 EdithEmptyState(
                     systemImage: "desktopcomputer",
-                    title: "No local tools detected",
-                    description: "Install a supported app or CLI."
+                    title: "No AI apps detected yet",
+                    description: "Install an AI assistant or coding app on this Mac."
                 )
             } else {
                 EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
@@ -5753,14 +5825,16 @@ struct MenuBarPopoverView: View {
                                     isMuted: true,
                                     fallbackSymbol: tool.iconSymbol
                                 )
-                                Text(tool.label)
+                                Text(tool.friendlyLabel)
                                     .font(EdithTokens.Typography.body)
                                     .foregroundStyle(EdithBrand.muted)
+                                    .lineLimit(1)
                                 Spacer()
                                 Button("Connect") {
                                     controller.connectAgent(tool.harness)
                                 }
                                 .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: controller.busyHarnesses.contains(tool.harness), loadingVariant: .dots))
+                                .fixedSize(horizontal: true, vertical: false)
                                 .disabled(controller.busyHarnesses.contains(tool.harness))
                             }
                             .padding(.horizontal, EdithTokens.Space.md)
@@ -5770,7 +5844,7 @@ struct MenuBarPopoverView: View {
                     .padding(.top, EdithTokens.Space.xs)
                 } label: {
                     HStack(spacing: EdithTokens.Space.xs) {
-                        Text("Other supported tools")
+                        Text("Other supported apps")
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
                         EdithPill("\(undetectedAgents.count)", tone: .neutral, shape: .chip, numeric: true)
@@ -5796,7 +5870,7 @@ struct MenuBarPopoverView: View {
                 )
 
                 VStack(alignment: .leading, spacing: EdithTokens.Space.xxs) {
-                    Text(agent.label)
+                    Text(agent.friendlyLabel)
                         .font(EdithTokens.Typography.bodyMedium)
                         .foregroundStyle(EdithBrand.ink)
                         .lineLimit(1)
@@ -5825,8 +5899,8 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(EdithIconButtonStyle(size: EdithTokens.Size.compactControl, radius: EdithTokens.Radius.chip))
-                    .help("Delegate task to \(agent.label)")
-                    .accessibilityLabel("Delegate task to \(agent.label)")
+                    .help("Delegate task to \(agent.friendlyLabel)")
+                    .accessibilityLabel("Delegate task to \(agent.friendlyLabel)")
                     .disabled(isBusy)
 
                     Button {
@@ -5843,18 +5917,21 @@ struct MenuBarPopoverView: View {
                         let scope = controller.effectiveScope(connectionId: agent.connectionId, accessMode: agent.accessMode, spheres: agent.spheres)
                         HStack(spacing: EdithTokens.Space.xs) {
                             Text(scope.accessMode == "read" ? "Read-only" : "Permissions")
+                                .lineLimit(1)
                             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 8.5, weight: .semibold))
                         }
                     }
                     .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true, isLoading: isBusy, loadingVariant: .dots))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isBusy)
                     .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
                 } else {
-                    Button(agent.connected ? "Switch to Hub" : "Connect") {
+                    Button(agent.connected ? "Reconnect" : "Connect") {
                         controller.connectAgent(agent.harness)
                     }
                     .buttonStyle(EdithSecondaryButtonStyle(size: .compact, isLoading: isBusy, loadingVariant: .dots))
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(isBusy)
                 }
             }
@@ -5874,11 +5951,11 @@ struct MenuBarPopoverView: View {
                             availableSpheres: spheres
                         )
                     } else if companionLinked {
-                        Text("Reconnect for a dedicated scoped token.")
+                        Text("Reconnect to manage space permissions.")
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
                     } else {
-                        Text("Link this Mac to edit permissions.")
+                        Text("Sign in on this Mac to edit permissions.")
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
                     }
@@ -5888,15 +5965,17 @@ struct MenuBarPopoverView: View {
                             controller.disconnectAgent(agent.harness)
                         }
                         .buttonStyle(EdithDangerButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(isBusy)
 
                         Spacer()
 
                         if !agent.connected || agent.connectionId == nil {
-                            Button("Rebind token") {
+                            Button("Reconnect") {
                                 controller.connectAgent(agent.harness)
                             }
                             .buttonStyle(EdithQuietButtonStyle(size: .compact, active: true))
+                            .fixedSize(horizontal: true, vertical: false)
                             .disabled(isBusy)
                         }
                     }
@@ -5909,7 +5988,7 @@ struct MenuBarPopoverView: View {
 
     private func cloudConnectionsSection(_ ov: AdminOverview) -> some View {
         VStack(alignment: .leading, spacing: EdithTokens.Space.sm) {
-            EdithSectionHeader("Cloud and workspace agents", systemImage: "globe", count: ov.cloudConnections.count)
+            EdithSectionHeader("Cloud AI apps", systemImage: "globe", count: ov.cloudConnections.count)
 
             EdithCard(fill: .surface, tone: .neutral, padding: 0, spacing: 0) {
                 ForEach(Array(ov.cloudConnections.enumerated()), id: \.element.id) { index, conn in
@@ -6012,7 +6091,7 @@ struct MenuBarPopoverView: View {
             .opacity(isSaving ? 0.55 : 1)
 
             WrapChipFlow(spacing: EdithTokens.Space.xs) {
-                SphereToggleChip(label: "All compartments", selected: allSelected) {
+                SphereToggleChip(label: "All spaces", selected: allSelected) {
                     controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
                 }
                 ForEach(availableSpheres) { sp in
@@ -6044,10 +6123,11 @@ struct MenuBarPopoverView: View {
                 EdithNotice(tone: .warning, title: hint) {
                     HStack {
                         Spacer()
-                        Button("All compartments") {
+                        Button("All spaces") {
                             controller.updateScope(connectionId: connectionId, tokenName: tokenName, accessMode: currentMode, spheres: ["all"])
                         }
                         .buttonStyle(EdithSecondaryButtonStyle(size: .compact))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(isSaving)
                     }
                 }
@@ -6146,7 +6226,7 @@ struct MenuBarPopoverView: View {
                 QuickLinkButton(title: "Memory", systemImage: "brain") {
                     controller.openConsole(hash: "memory")
                 }
-                QuickLinkButton(title: "Spheres", systemImage: "shield.lefthalf.filled") {
+                QuickLinkButton(title: "Spaces", systemImage: "shield.lefthalf.filled") {
                     controller.openConsole(hash: "spheres")
                 }
             }
@@ -6224,6 +6304,14 @@ struct MenuBarPopoverView: View {
             .help("Open Console")
             .accessibilityLabel("Open Console")
 
+            Button("Setup guide") {
+                controller.openWelcomeWindow()
+            }
+            .buttonStyle(EdithSecondaryButtonStyle(size: .regular))
+            .fixedSize(horizontal: true, vertical: false)
+            .help("Open welcome and setup guide")
+            .accessibilityLabel("Setup guide")
+
             if controller.overview?.daemon.companionLinked == true {
                 Button {
                     controller.unlinkMac()
@@ -6232,8 +6320,8 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 13, weight: .medium))
                 }
                 .buttonStyle(EdithIconButtonStyle(quiet: true))
-                .help("Unlink Mac")
-                .accessibilityLabel("Unlink Mac")
+                .help("Sign out on this Mac")
+                .accessibilityLabel("Sign out on this Mac")
             }
 
             Button {
@@ -6250,10 +6338,10 @@ struct MenuBarPopoverView: View {
 
     private func agentSubtitle(_ agent: LocalAgentEntry) -> String {
         if !agent.connected {
-            return "Detected on Mac"
+            return "Installed on this Mac"
         }
         if agent.connectionMode != "hub" {
-            return "Direct configuration"
+            return "Connected directly"
         }
         let scope = controller.effectiveScope(connectionId: agent.connectionId, accessMode: agent.accessMode, spheres: agent.spheres)
         return Self.formatScopeSummary(accessMode: scope.accessMode, spheres: scope.spheres)
@@ -6269,7 +6357,7 @@ struct MenuBarPopoverView: View {
         if cleaned.isEmpty || cleaned.contains("all") {
             return "All"
         }
-        return cleaned.count == 1 ? "1 sphere" : "\(cleaned.count) spheres"
+        return cleaned.count == 1 ? "1 space" : "\(cleaned.count) spaces"
     }
 
     static func formatHeaderSubtitle(lastMessage: String, workspaceTitle: String) -> String {
@@ -6392,6 +6480,9 @@ private final class BrandLogoStore {
         "warp": "warp",
         "junie": "junie",
         "trae": "trae",
+        "t3-code": "t3code",
+        "t3code": "t3code",
+        "t3": "t3code",
         "muse": "muse",
         "instinct": "instinct",
     ]
@@ -6452,6 +6543,7 @@ private final class BrandLogoStore {
             if slug.hasPrefix("roo") { return "roo" }
             if slug.hasPrefix("goose") { return "goose" }
             if slug.hasPrefix("zed") { return "zed" }
+            if slug.hasPrefix("t3-code") || slug.hasPrefix("t3code") || slug == "t3" { return "t3code" }
             if slug.hasPrefix("amp") { return "amp" }
         }
         return nil
@@ -6683,13 +6775,19 @@ struct ProviderLogoMark: View {
     private var resolvedFallbackSymbol: String {
         if fallbackSymbol != "cpu" { return fallbackSymbol }
         let key = (harness ?? label ?? "").lowercased()
+        if key.contains("t3-code") || key.contains("t3code") || key == "t3" || key.contains("t3 code") {
+            return "curlybraces"
+        }
+        if key.contains("claude-desktop") || key.contains("chatgpt") || key.contains("openai") || key.contains("grok") || key.contains("openclaw") || key.contains("hermes") {
+            return "sparkles"
+        }
         if key.contains("claude") || key.contains("codex") || key.contains("opencode") || key.contains("aider") {
             return "terminal"
         }
         if key.contains("cursor") || key.contains("vscode") || key.contains("windsurf") || key.contains("zed") {
             return "curlybraces"
         }
-        if key.contains("chatgpt") || key.contains("openai") || key.contains("grok") || key.contains("web") {
+        if key.contains("web") {
             return "globe"
         }
         return fallbackSymbol
@@ -7691,7 +7789,7 @@ private struct RemoteAlertCard: View {
                             )
                             Spacer(minLength: EdithTokens.Space.xs)
                             QuietActionButton(
-                                title: steerOpen ? "Hide" : "Queue guidance",
+                                title: steerOpen ? "Hide" : "Add a note",
                                 systemImage: "arrow.triangle.turn.up.right.diamond",
                                 active: steerOpen,
                                 action: onToggleSteer
@@ -7727,7 +7825,7 @@ private struct RemoteAlertCard: View {
     }
 }
 
-private struct HostPill: View {
+struct HostPill: View {
     let title: String
     let selected: Bool
     let action: () -> Void
@@ -7966,7 +8064,7 @@ private struct HubStartupCard: View {
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     } else if !phase.isActive {
-                        Text("Start the hub to use local hooks and detect agents.")
+                        Text("Start Edith on this Mac to detect AI apps and live sessions.")
                             .font(EdithTokens.Typography.metadata)
                             .foregroundStyle(EdithBrand.muted)
                             .multilineTextAlignment(.center)
@@ -7977,7 +8075,7 @@ private struct HubStartupCard: View {
 
                 if case .failed = phase {
                     DisclosureGroup("Diagnostic details", isExpanded: $showDiagnostics) {
-                        Text("Log file: ~/.local/share/engram/engramd.log")
+                        Text("Support logs folder: ~/.local/share/engram/")
                             .font(EdithTokens.Typography.code)
                             .foregroundStyle(EdithBrand.muted)
                             .textSelection(.enabled)
@@ -7992,7 +8090,7 @@ private struct HubStartupCard: View {
                     Button("Cancel", action: onCancel)
                         .buttonStyle(EdithQuietButtonStyle(size: .regular))
                 } else {
-                    Button(isFailed ? "Retry local hub" : "Start local hub", action: onStart)
+                    Button(isFailed ? "Retry starting Edith" : "Start Edith", action: onStart)
                         .buttonStyle(EdithPrimaryButtonStyle(fullWidth: true))
                 }
             }
@@ -8009,7 +8107,7 @@ private func shortProjectLabel(_ raw: String?) -> String? {
     return parts.last ?? trimmed
 }
 
-private final class WindowAppearanceSyncView: NSView {
+final class WindowAppearanceSyncView: NSView {
     override var isFlipped: Bool { true }
 
     var targetAppearance: NSAppearance? {
@@ -8048,7 +8146,7 @@ private final class WindowAppearanceSyncView: NSView {
     }
 }
 
-private struct WindowAppearanceSync: NSViewRepresentable {
+struct WindowAppearanceSync: NSViewRepresentable {
     let appearance: NSAppearance?
 
     func makeNSView(context: Context) -> WindowAppearanceSyncView {
@@ -8064,7 +8162,7 @@ private struct WindowAppearanceSync: NSViewRepresentable {
     }
 }
 
-private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -8519,7 +8617,7 @@ private struct PairingHUDCardView: View {
                 .accessibilityLabel("Cancel pairing")
             }
 
-            Text("Confirm to sign in and grant remote access.")
+            Text("Confirm to connect this device to your Edith account.")
                 .font(EdithTokens.Typography.body)
                 .foregroundStyle(EdithBrand.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -9006,11 +9104,39 @@ enum EdithSnapshotViews {
     static func components() -> some View {
         EdithDesignSystemShowcase()
     }
+
+    static func welcomeSignIn(
+        controller: DaemonController,
+        welcome: EdithWelcomeWindowController? = nil
+    ) -> some View {
+        let state = welcome ?? EdithWelcomeWindowController(initialStep: .signIn)
+        return WelcomeSignInView(controller: controller, welcome: state)
+            .frame(
+                width: EdithWelcomeWindowController.defaultSize.width,
+                height: EdithWelcomeWindowController.defaultSize.height
+            )
+            .background(EdithBrand.canvas)
+    }
+
+    static func welcomeSetup(
+        controller: DaemonController,
+        welcome: EdithWelcomeWindowController? = nil,
+        phoneExpanded: Bool = true
+    ) -> some View {
+        let state = welcome ?? EdithWelcomeWindowController(initialStep: .setup)
+        return WelcomeSetupView(controller: controller, welcome: state, initialPhoneExpanded: phoneExpanded)
+            .frame(
+                width: EdithWelcomeWindowController.defaultSize.width,
+                height: EdithWelcomeWindowController.defaultSize.height
+            )
+            .background(EdithBrand.canvas)
+    }
 }
 #endif
 
-private struct PairingQRCodeView: View {
+struct PairingQRCodeView: View {
     let payload: String
+    var size: CGFloat = 120
     @Environment(\.displayScale) private var scale
     private static let context = CIContext()
 
@@ -9033,8 +9159,8 @@ private struct PairingQRCodeView: View {
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 120, height: 120)
-                    .padding(EdithTokens.Space.sm)
+                    .frame(width: size, height: size)
+                    .padding(size < 80 ? 5 : EdithTokens.Space.sm)
                     .background(Color.white)
                     .overlay(
                         RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
@@ -9048,7 +9174,7 @@ private struct PairingQRCodeView: View {
                     .foregroundStyle(EdithBrand.muted)
                     .multilineTextAlignment(.center)
                     .padding(EdithTokens.Space.md)
-                    .frame(width: 136, height: 136)
+                    .frame(width: size + 16, height: size + 16)
                     .background(EdithBrand.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: EdithTokens.Radius.control, style: .continuous)
