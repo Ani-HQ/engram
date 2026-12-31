@@ -107,18 +107,18 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
     if (!current() || !runtime || typeof api.steerExecutionRuntime !== 'function') return;
     activeSteerSheet?.dispose?.();
     const label = productName(runtime);
-    const noteInput = h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: `Tell ${label} what to do next…`, 'aria-label': `Quick steering note for ${label}` });
-    const voice = voiceSteerControl({ input: noteInput, label: `Speak steering note for ${label}` });
-    const rememberBox = h('input', { type: 'checkbox', 'aria-label': 'Save steering note to memory' });
+    const noteInput = h('input', { type: 'text', maxlength: 1000, autocomplete: 'off', placeholder: `Tell ${label} what to do next…`, 'aria-label': `Message for ${label}` });
+    const voice = voiceSteerControl({ input: noteInput, label: `Speak a message for ${label}` });
+    const rememberBox = h('input', { type: 'checkbox', 'aria-label': 'Save note to memory' });
     const statusBox = h('div', {});
-    const sendBtn = button('Send steering note', () => submit(), { class: 'primary' });
-    const chips = ['Run tests first', 'Pause and summarize progress', 'Skip unrelated edits'].map(text =>
+    const sendBtn = button('Send message', () => submit(), { class: 'primary' });
+    const chips = ['Summarize progress so far', 'Pause and check with me', 'Keep going as planned'].map(text =>
       h('button', { type: 'button', class: 'ds-quick-chip', onclick: () => { voice.stop(); noteInput.value = text; noteInput.focus?.({ preventScroll: true }); } }, text));
     const body = h('div', { class: 'ds-stack' },
       voice.element,
-      h('div', { class: 'ds-quick-chips', role: 'group', 'aria-label': 'Quick steering suggestions' }, ...chips),
-      h('label', { class: 'ds-option' }, rememberBox, h('span', {}, h('strong', {}, 'Save as workspace convention'), h('small', {}, 'Request a memory save for future sessions.'))),
-      h('p', { class: 'field-hint' }, 'Queued for the next check-in. Voice uses browser speech recognition.'),
+      h('div', { class: 'ds-quick-chips', role: 'group', 'aria-label': 'Quick message suggestions' }, ...chips),
+      h('label', { class: 'ds-option' }, rememberBox, h('span', {}, h('strong', {}, 'Remember for future sessions'), h('small', {}, 'Save this preference to your workspace memory.'))),
+      h('p', { class: 'field-hint' }, 'Delivered on the next check-in. Voice uses browser speech recognition.'),
       statusBox);
     let busy = false;
     async function submit() {
@@ -126,7 +126,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
       if (voice.isListening()) voice.stop();
       const noteText = String(noteInput.value || '').trim();
       if (!noteText) {
-        statusBox.replaceChildren(workNotice('Type or speak a steering instruction first.', { tone: 'warning' }));
+        statusBox.replaceChildren(workNotice('Type or speak a message first.', { tone: 'warning' }));
         noteInput.focus?.({ preventScroll: true });
         return;
       }
@@ -141,7 +141,7 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
         let captureFailed = false;
         if (rememberRule && typeof api.capture === 'function') {
           try {
-            await api.capture({ title: `${label} steering rule`, text: `Operator steering rule: ${noteText}` });
+            await api.capture({ title: `${label} preference`, text: `Preference for ${label}: ${noteText}` });
             captureNote = ' Memory saved.';
           } catch {
             captureFailed = true;
@@ -151,22 +151,22 @@ export function executionAttentionView({ api, isCurrent = () => true, fail = () 
           captureNote = ' Memory save unconfirmed.';
         }
         if (current()) {
-          announce.textContent = `Steering note queued for ${label}.${captureNote}`;
+          announce.textContent = `Message queued for ${label}.${captureNote}`;
           statusBox.replaceChildren(workNotice(`Queued for ${label}’s next check-in.${captureNote}`, captureFailed ? { tone: 'warning' } : undefined));
           noteInput.value = '';
           rememberBox.checked = false;
           if (!captureFailed) setTimeout(() => { if (activeSteerSheet === sheet) sheet.close(); }, 650);
         }
       } catch (err) {
-        if (current()) { fail(err); statusBox.replaceChildren(workNotice(err.message || 'Could not queue steering note.', { tone: 'danger' })); }
+        if (current()) { fail(err); statusBox.replaceChildren(workNotice(err.message || 'Could not send message.', { tone: 'danger' })); }
       } finally {
         busy = false;
         sendBtn.removeAttribute('aria-disabled');
-        sendBtn.textContent = 'Send steering note';
+        sendBtn.textContent = 'Send message';
       }
     }
     const sheet = mobileSheet({
-      title: `Steer ${label}`,
+      title: `Message ${label}`,
       subtitle: [runtime.host, runtime.profile, 'Online'].filter(Boolean).join(' · '),
       body,
       footer: sendBtn,

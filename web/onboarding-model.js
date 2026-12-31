@@ -2,23 +2,25 @@ import { managedSetupCommand } from './memory-runtime-options.js';
 
 // Progress comes only from successful server receipts. UI actions never complete a check.
 export const onboardingAgents = [
-  { id: "claude-code", label: "Claude Code", harness: "claude" },
-  { id: "codex", label: "Codex", harness: "codex" },
-  { id: "cursor", label: "Cursor", harness: "cursor" },
-  { id: "gemini-cli", label: "Gemini CLI", harness: "gemini" },
-  { id: "github-copilot", label: "GitHub Copilot CLI", harness: "copilot" },
-  { id: "opencode", label: "OpenCode", harness: "opencode" },
-  { id: "openclaw", label: "OpenClaw Gateway", harness: "openclaw" },
-  { id: "muse-code", label: "Muse Code", harness: "muse-code" },
-  { id: "windsurf", label: "Windsurf", harness: "windsurf" },
   { id: "claude", label: "Claude", oauth: true },
   { id: "chatgpt", label: "ChatGPT", oauth: true },
   { id: "grok", label: "Grok", oauth: true },
   { id: "muse", label: "Muse", oauth: true, personal: true },
   { id: "instinct", label: "Instinct", personal: true },
   { id: "grok-bot", label: "Grok Bot", providerManaged: true },
+  { id: "openclaw", label: "OpenClaw", harness: "openclaw" },
+  { id: "claude-code", label: "Claude Code", harness: "claude" },
+  { id: "codex", label: "Codex", harness: "codex" },
+  { id: "antigravity", label: "Antigravity", harness: "antigravity" },
+  { id: "cursor", label: "Cursor", harness: "cursor" },
+  { id: "t3-code", label: "T3 Code", harness: "t3-code" },
+  { id: "gemini-cli", label: "Gemini CLI", harness: "gemini" },
+  { id: "github-copilot", label: "GitHub Copilot CLI", harness: "copilot" },
+  { id: "opencode", label: "OpenCode", harness: "opencode" },
+  { id: "muse-code", label: "Muse Code", harness: "muse-code" },
+  { id: "windsurf", label: "Windsurf", harness: "windsurf" },
   { id: "vscode", label: "VS Code", harness: "vscode" },
-  { id: "other", label: "Another MCP client" },
+  { id: "other", label: "Another app or agent" },
 ];
 const coreChecks = ["agentConnected", "memorySaved", "memoryRecalled"];
 

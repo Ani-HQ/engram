@@ -493,7 +493,7 @@ describe('live fleet quick-steer strip and pending badge callback', () => {
       const remember = nodes(backdrop).find(n => n.tag === 'input' && n.attrs.type === 'checkbox')! as any;
       input.value = 'Run focused tests';
       remember.checked = true;
-      await find(backdrop, 'Send steering note').fire('click');
+      await find(backdrop, 'Send message').fire('click');
       await new Promise(resolve => setTimeout(resolve, 750));
 
       expect(backdrop.hidden).toBe(false);

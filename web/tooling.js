@@ -36,11 +36,13 @@ const extraAgents = Object.freeze([
   [/^kilo(?:[-_ ]?code)?(?:$|[-_ .:/])/, 'Kilo Code', 'kilocode'], [/^qwen(?:[-_ ]code)?(?:$|[-_ .:/])/, 'Qwen Code', 'qwen'],
   [/^kiro(?:$|[-_ .:/])/, 'Kiro', 'kiro'], [/^zed(?:$|[-_ .:/])/, 'Zed', 'zed'], [/^warp(?:$|[-_ .:/])/, 'Warp', 'warp'],
   [/^junie(?:$|[-_ .:/])/, 'Junie', 'junie'], [/^trae(?:$|[-_ .:/])/, 'Trae', 'trae'],
+  [/^t3(?:[-_ ]?code)?(?:$|[-_ .:/])/, 'T3 Code', null],
 ].map(rule => Object.freeze(rule)));
 const sourceLabels = Object.freeze({
   'claude-desktop': 'Claude Desktop', 'hermes-agent': 'Hermes Agent', devin: 'Devin CLI', 'devin-cli': 'Devin CLI',
   vscode: 'Visual Studio Code', copilot: 'GitHub Copilot', zed: 'Zed', aider: 'Aider', 'roo-code': 'Roo Code', roo: 'Roo Code',
   kilocode: 'Kilo Code', 'kilo-code': 'Kilo Code', augment: 'Augment Code', qwen: 'Qwen Code', kiro: 'Kiro', warp: 'Warp', junie: 'Junie', trae: 'TRAE',
+  't3-code': 'T3 Code', t3code: 'T3 Code',
 });
 
 /** Safe, local catalog for known tool namespaces. Labels and marks are display hints. */

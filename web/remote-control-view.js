@@ -482,7 +482,7 @@ export function renderAddHostDialog({
       h('label', { class: 'ds-field', for: 'rc-ssh-target' }, 'SSH target (user@host)', sshTargetInput),
       h('label', { class: 'ds-field', for: 'rc-ssh-label' }, 'Label (optional)', sshLabelInput),
     ),
-    h('label', { class: 'ds-field', for: 'rc-ssh-relay' }, 'Relay URL (optional, wss://)', sshRelayInput),
+    h('label', { class: 'ds-field', for: 'rc-ssh-relay' }, 'Connection URL (optional, wss://)', sshRelayInput),
     sshErrorEl,
     sshOutputEl,
   );
@@ -1300,7 +1300,7 @@ export function renderHandoffDialog({
   );
 
   const descriptionText = isDemo
-    ? `Preview moving ${session?.label || 'this example session'} locally without calling the gateway.`
+    ? `Preview moving ${session?.label || 'this example session'} locally without changing your account.`
     : isMetadataOnly
       ? `Queue a metadata-only handoff record for ${session?.label || 'this session'}.`
       : session
@@ -1674,8 +1674,8 @@ export function renderTerminalPanel(session, { onSendInput } = {}) {
         description: session.status === 'Exited'
           ? 'Session ended.'
           : session.readOnly
-          ? 'PTY input disabled for this session.'
-          : 'Input and quick keys require writable Live PTY.',
+          ? 'Direct typing is off for this session.'
+          : 'Direct typing and quick keys require an interactive session.',
       }),
     );
   }
@@ -2448,11 +2448,11 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                 onclick: async () => {
                   if (isActiveLive) {
                     client.disconnectLive();
-                    safeToast('Disconnected from relay.');
+                    safeToast('Disconnected from your computer.');
                   } else {
                     const res = await client.connectLive(binding);
-                    if (res.ok) safeToast('Connected to paired host.');
-                    else safeToast(res.error || 'Could not connect to relay.', 'danger');
+                    if (res.ok) safeToast('Connected to your computer.');
+                    else safeToast(res.error || 'Could not connect to your computer.', 'danger');
                   }
                   if (pairingDialog?.open) openPairingDialog();
                 },
@@ -2484,7 +2484,7 @@ export function remoteControlView({ client: externalClient, ownsClient = !extern
                       }
                       safeToast(
                         res.relayRevoked === true
-                          ? 'Revoked in account · Relay disconnected.'
+                          ? 'Access removed and disconnected.'
                           : 'Removed from account.',
                       );
                     } else {
