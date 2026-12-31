@@ -1,11 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use toml_edit::DocumentMut;
 
 use crate::keychain::write_private_bytes;
+
+const T3_APPS: [&str; 2] = [
+    "/Applications/T3 Code.app",
+    "/Applications/T3 Code (Beta).app",
+];
+const T3_SETTINGS: &str = ".t3/userdata/settings.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -115,6 +122,13 @@ pub fn default_launch_for_harness(harness: &str) -> AgentLaunchSpec {
             prompt_flag: None,
             apps: vec!["/Applications/Cursor.app".into()],
         },
+        "t3-code" => AgentLaunchSpec {
+            mode: "ide_workspace".into(),
+            binary: Some("t3".into()),
+            prompt_delivery: Some("clipboard".into()),
+            prompt_flag: None,
+            apps: T3_APPS.into_iter().map(String::from).collect(),
+        },
         "vscode" => AgentLaunchSpec {
             mode: "ide_workspace".into(),
             binary: Some("code".into()),
@@ -216,6 +230,21 @@ pub struct DiscoveredLocalAgent {
     pub connection_mode: String,
     pub config_path: String,
     pub detected_via: Option<String>,
+}
+
+/// Group by purpose before considering the launch category. Use the catalog
+/// harness directly because runtime normalization treats "claude" as Claude Code.
+pub(crate) fn agent_group(harness: &str, category: &str) -> &'static str {
+    match harness.strip_prefix("mcp-").unwrap_or(harness) {
+        "claude-desktop" | "claude" | "chatgpt" | "grok-bot" | "openclaw" | "hermes"
+        | "perplexity" | "pi" | "muse" => "personal",
+        "claude-code" | "codex" | "antigravity" | "cursor" | "t3-code" | "t3" | "t3code"
+        | "windsurf" | "vscode" | "zed" | "gemini-cli" | "opencode" | "devin" | "amp"
+        | "copilot" | "github-copilot" | "muse-code" | "goose" | "cline" | "roo-code"
+        | "continue" | "aider" | "cagent" | "capy" => "coding",
+        _ if matches!(category, "coding" | "ide" | "cli" | "terminal") => "coding",
+        _ => "personal",
+    }
 }
 
 pub fn default_catalog() -> AgentCatalogPayload {
@@ -339,6 +368,25 @@ pub fn default_catalog() -> AgentCatalogPayload {
                     "promptDelivery": "clipboard",
                     "apps": ["/Applications/Cursor.app"]
                 }
+            },
+            {
+                "harness": "t3-code",
+                "label": "T3 Code",
+                "category": "ide",
+                "iconSymbol": "rectangle.split.2x1",
+                "detect": {
+                    "apps": T3_APPS,
+                    "binaries": ["t3"],
+                    "homePaths": [".t3"]
+                },
+                "patch": {
+                    "configRelPath": T3_SETTINGS,
+                    "format": "mcp-json",
+                    "transport": "http",
+                    "serversKey": "mcpServers",
+                    "urlField": "url"
+                },
+                "launch": default_launch_for_harness("t3-code")
             },
             {
                 "harness": "vscode",
@@ -834,6 +882,22 @@ pub fn resolve_home_rel_path(home: &Path, rel: &str) -> Result<PathBuf, String> 
         }
     }
     let candidate = home.join(rel_path);
+    if rel_path.starts_with(".t3") {
+        // T3 reads this directory when invoked by the daemon. Check each
+        // existing component even if settings.json has not been created yet.
+        let mut path = home.to_path_buf();
+        for component in rel_path {
+            path.push(component);
+            match path.symlink_metadata() {
+                Ok(meta)
+                    if (meta.is_dir() || (path == candidate && meta.is_file()))
+                        && meta.uid() == edith_pty::current_euid()
+                        && meta.mode() & 0o022 == 0 => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                _ => return Err(format!("Unsafe T3 Code path: '{rel}'.")),
+            }
+        }
+    }
     if let Ok(home_canon) = fs::canonicalize(home) {
         if let Ok(cand_canon) = fs::canonicalize(&candidate) {
             if !cand_canon.starts_with(&home_canon) {
@@ -980,9 +1044,25 @@ fn push_versioned_bins(dirs: &mut Vec<PathBuf>, root: PathBuf, suffix: &[&str]) 
     }
 }
 
+/// Only poll or steer an existing, locally owned T3 environment. The desktop
+/// app installs a command under ~/.t3/bin and may link to it from ~/.local/bin.
+pub(crate) fn t3_binary(home: &Path) -> Option<PathBuf> {
+    if !home.is_absolute() || !home.join(".t3").symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    find_binary("t3", home)
+}
+
 pub fn find_binary(name: &str, home: &Path) -> Option<PathBuf> {
     if !valid_launch_binary(name) {
         return None;
+    }
+    if name == "t3" {
+        resolve_home_rel_path(home, T3_SETTINGS).ok()?;
+        let mut dirs = binary_search_dirs(home);
+        dirs.push(home.join(".t3/bin"));
+        dirs.retain(|dir| dir.join("t3").is_file());
+        return crate::host_catalog::find_trusted_agent_binary_in(name, home, &dirs);
     }
     let edith_bin = home.join(".edith/bin");
     let edith_bin_canon = fs::canonicalize(&edith_bin).ok();
@@ -1395,10 +1475,11 @@ pub fn discover_local_agents(home: &Path, catalog: &[AgentCatalogEntry]) -> Vec<
                 }
             }
 
-            let primary_path = resolve_home_rel_path(home, &entry.patch.config_rel_path)
-                .unwrap_or_else(|_| home.join(&entry.patch.config_rel_path));
-
-            let mut candidate_paths = vec![primary_path.clone()];
+            let primary_path = home.join(entry.patch.config_rel_path.trim());
+            let mut candidate_paths = Vec::new();
+            if let Ok(path) = resolve_home_rel_path(home, &entry.patch.config_rel_path) {
+                candidate_paths.push(path);
+            }
             for extra in &entry.patch.extra_config_rel_paths {
                 if let Ok(p) = resolve_home_rel_path(home, extra) {
                     candidate_paths.push(p);
@@ -1450,6 +1531,102 @@ pub fn discover_local_agents(home: &Path, catalog: &[AgentCatalogEntry]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_code_is_discovered_even_with_an_older_host_catalog() {
+        let home =
+            std::env::temp_dir().join(format!("engram-catalog-t3-{}", rand::random::<u64>()));
+        fs::create_dir_all(home.join(".t3")).unwrap();
+        let mut cached = default_catalog();
+        cached.harnesses.retain(|h| h.harness != "t3-code");
+        fs::write(
+            home.join("agent-catalog.json"),
+            serde_json::to_vec(&cached).unwrap(),
+        )
+        .unwrap();
+
+        let catalog = load_catalog(&home);
+        assert!(validate_catalog(&catalog));
+        let mut entry = catalog
+            .harnesses
+            .into_iter()
+            .find(|e| e.harness == "t3-code")
+            .unwrap();
+        assert_eq!(entry.label, "T3 Code");
+        assert_eq!(entry.category, "ide");
+        assert_eq!(entry.icon_symbol, "rectangle.split.2x1");
+        assert_eq!(entry.detect.apps, T3_APPS);
+        assert_eq!(entry.detect.binaries, ["t3"]);
+        assert_eq!(entry.detect.home_paths, [".t3"]);
+        let launch = entry.effective_launch();
+        assert_eq!(launch.mode, "ide_workspace");
+        assert_eq!(launch.binary.as_deref(), Some("t3"));
+        assert_eq!(launch.apps, T3_APPS);
+
+        // Exercise the home-only path even on Macs with T3 Code installed.
+        entry.detect.apps.clear();
+        entry.detect.binaries.clear();
+        let agents = discover_local_agents(&home, &[entry]);
+        assert_eq!(agents.len(), 1);
+        assert!(agents[0].installed && !agents[0].connected);
+        assert_eq!(
+            agents[0].detected_via.as_deref().map(Path::new),
+            Some(home.join(".t3").as_path())
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn t3_rejects_symlinked_home_and_config_ancestors() {
+        use std::os::unix::fs::symlink;
+        let home = std::env::temp_dir().join(format!("engram-t3-path-{}", rand::random::<u64>()));
+        let data = home.join("other");
+        fs::create_dir_all(&data).unwrap();
+        symlink(&data, home.join(".t3")).unwrap();
+        assert!(t3_binary(&home).is_none());
+        fs::remove_file(home.join(".t3")).unwrap();
+        fs::create_dir(home.join(".t3")).unwrap();
+        symlink(&data, home.join(".t3/userdata")).unwrap();
+        assert!(resolve_home_rel_path(&home, ".t3/userdata/settings.json").is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn agent_groups_follow_purpose_before_launch_category() {
+        for harness in [
+            "claude-desktop",
+            "chatgpt",
+            "grok-bot",
+            "openclaw",
+            "hermes",
+            "claude",
+            "perplexity",
+            "pi",
+        ] {
+            assert_eq!(agent_group(harness, "cli"), "personal", "{harness}");
+        }
+        for harness in [
+            "claude-code",
+            "codex",
+            "antigravity",
+            "cursor",
+            "t3-code",
+            "windsurf",
+            "vscode",
+            "zed",
+            "gemini-cli",
+            "opencode",
+            "devin",
+            "amp",
+            "copilot",
+            "github-copilot",
+            "capy",
+        ] {
+            assert_eq!(agent_group(harness, "app"), "coding", "{harness}");
+        }
+        assert_eq!(agent_group("new-chat", "desktop"), "personal");
+        assert_eq!(agent_group("new-editor", "ide"), "coding");
+    }
 
     #[test]
     fn find_binary_skips_edith_wrapper_shim_dir() {

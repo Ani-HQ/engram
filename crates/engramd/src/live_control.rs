@@ -2769,7 +2769,7 @@ mod hub_mux {
     }
 
     fn snapshot(
-        hub: &HubState,
+        hub: &Arc<HubState>,
         device: &DeviceEnrollment,
         ids: &mut WireIds,
         home_override: Option<&Path>,
@@ -2886,7 +2886,11 @@ mod hub_mux {
             }
             let can_desktop_steer = is_desktop_target && desktop_controllable.contains(&runtime);
             let id = ids.mac(sid, &runtime, &info.repo_key, &views)?;
-            let tier = if !sid.is_empty() && matches!(runtime.as_str(), "claude-code" | "codex") {
+            let tier = if !sid.is_empty()
+                && (matches!(runtime.as_str(), "claude-code" | "codex")
+                    || (runtime == "t3-code"
+                        && crate::handoff::t3_thread_binary(hub, sid, &info.repo_key).is_some()))
+            {
                 ControlTier::NativeRpc
             } else if !sid.is_empty() && crate::ide_bridge::is_allowed_ide(&runtime) {
                 let ide_key = (runtime.clone(), info.repo_key.clone(), sid.to_owned());
@@ -3356,7 +3360,13 @@ mod hub_mux {
                     command_id_hex,
                 )
             }
-            .ok_or_else(|| "empty steering note".into())
+            .ok_or_else(|| {
+                if runtime == "t3-code" {
+                    crate::admin::T3_UNAVAILABLE.into()
+                } else {
+                    "empty steering note".into()
+                }
+            })
         }
     }
 
@@ -3583,7 +3593,7 @@ mod hub_mux {
             self.catalog_checked = Some(Instant::now());
             if !catalog_eligible(output.device) {
                 let record = host_catalog::catalog_record(
-                    &crate::admin::computer_name(),
+                    &crate::admin::friendly_computer_name(),
                     output.device.caps.bits(),
                     &[],
                     Vec::new(),
@@ -3608,7 +3618,7 @@ mod hub_mux {
             let repos = host_catalog::collect_repos(&home, data_dir, cwds.iter().cloned());
             let agents = host_catalog::catalog_agents(&home);
             let record = host_catalog::catalog_record(
-                &crate::admin::computer_name(),
+                &crate::admin::friendly_computer_name(),
                 output.device.caps.bits(),
                 &agents,
                 repos,
@@ -5222,6 +5232,9 @@ mod hub_mux {
                                 remote_control::SteerDispatchMode::DispatchedCodexQueue => {
                                     "Sent now to Codex"
                                 }
+                                remote_control::SteerDispatchMode::DispatchedT3Send => {
+                                    "Delivering to T3 Code…"
+                                }
                                 remote_control::SteerDispatchMode::QueuedForNextHook => {
                                     "Still queued — waiting for active turn or approval"
                                 }
@@ -5342,6 +5355,9 @@ mod hub_mux {
                             }
                             remote_control::SteerDispatchMode::DispatchedCodexQueue => {
                                 "Sent to Codex"
+                            }
+                            remote_control::SteerDispatchMode::DispatchedT3Send => {
+                                "Delivering to T3 Code…"
                             }
                             remote_control::SteerDispatchMode::QueuedForNextHook => {
                                 "Queued for agent’s next tool turn"

@@ -12,11 +12,12 @@ use engram_core::{git_verify::inspect_git_fast, redact::redact_secrets};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const STALE_LAUNCH_SCRIPT_MS: i64 = 10 * 60 * 1000;
 const ACTIVE_SESSION_WINDOW_MS: i64 = 10 * 60 * 1000;
@@ -757,6 +758,7 @@ pub fn normalize_runtime_id(raw: &str) -> String {
         "claude" | "claude-code" => "claude-code".to_string(),
         "gemini" | "gemini-cli" => "gemini-cli".to_string(),
         "agy" | "antigravity" => "antigravity".to_string(),
+        "t3" | "t3code" | "t3-code" => "t3-code".to_string(),
         "grokbot" | "grok-bot" | "grok_bot" | "grok" => "grok-bot".to_string(),
         "meta-muse" | "meta muse" | "muse" => "muse".to_string(),
         "muse-code" | "muse_code" | "muse code" => "muse-code".to_string(),
@@ -775,6 +777,7 @@ pub fn runtime_display_label(rt: &str) -> String {
         "claude-desktop" => "Claude Desktop".to_string(),
         "codex" => "Codex".to_string(),
         "cursor" => "Cursor".to_string(),
+        "t3-code" => "T3 Code".to_string(),
         "antigravity" => "Antigravity".to_string(),
         "grok-bot" => "Grok Bot".to_string(),
         "muse" => "Muse".to_string(),
@@ -807,6 +810,53 @@ fn active_session_key(repo_key: &str, norm_rt: &str, session_id: Option<&str>) -
         Some(sid) => format!("{repo_key}::{norm_rt}::{sid}"),
         None => format!("{repo_key}::{norm_rt}"),
     }
+}
+
+/// Run only on a worker. Drain while waiting so a full pipe cannot deadlock
+/// the child, and bound both memory and time even if a descendant holds stdout.
+pub(crate) fn bounded_command_output(
+    command: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut output = Vec::new();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    // SAFETY: stdout owns this newly created pipe's read descriptor.
+    let nonblocking = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut buf = [0; 8192];
+    while nonblocking == 0 && Instant::now() < deadline {
+        match stdout.read(&mut buf) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) => return status.success().then_some(output),
+                Ok(None) => {}
+                Err(_) => break,
+            },
+            Ok(n) if output.len() + n <= max_bytes => {
+                output.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            _ => break,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+    // SAFETY: the unreaped child is the leader of its own process group.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2242,6 +2292,40 @@ end tell"#
 
     // 9. IDE & desktop agents (focus exact workspace window where supported).
     match norm_rt.as_str() {
+        "t3-code" => {
+            let Some(home) = crate::host_catalog::home_dir() else {
+                return (404, json!({ "error": "T3 Code is unavailable." }));
+            };
+            let launch = default_launch_for_harness(&norm_rt);
+            let app = launch
+                .apps
+                .iter()
+                .find_map(|a| resolve_installed_app(a, &home));
+            let dir = cwd
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+                .and_then(|p| crate::host_catalog::check_dir(p, &home, &state.data_dir));
+            if let Some(app) = app {
+                let mut open = Command::new("/usr/bin/open");
+                open.arg("-a").arg(&app);
+                if let Some(path) = &dir {
+                    open.arg(path);
+                }
+                if open.status().is_ok_and(|s| s.success()) {
+                    let method = if dir.is_some() {
+                        "ide_workspace"
+                    } else {
+                        "desktop_app"
+                    };
+                    return (
+                        200,
+                        json!({ "ok": true, "method": method, "target": "T3 Code", "appPath": app }),
+                    );
+                }
+            }
+            return (404, json!({ "error": "Could not open T3 Code." }));
+        }
         "cursor" => {
             if let Some(ref dir) = cwd {
                 if Path::new(dir).is_dir() {
@@ -3588,29 +3672,294 @@ fn lookup_recent_claude_sid_for_cwd(home: &Path, cwd: &str, now: i64) -> Option<
     best.map(|(_, sid)| sid)
 }
 
-pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
-    // Keep isolated unit tests (`http_port: None`) strictly hermetic.
-    if state.http_port.is_none() || !cfg!(target_os = "macos") {
-        return;
-    }
-    static LAST_OS_SCAN_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let now = now_ms();
-    let prev = LAST_OS_SCAN_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(prev) < OS_SCAN_CACHE_TTL_MS {
-        return;
-    }
-    LAST_OS_SCAN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+// A hook or MCP call may identify itself as T3. Only a recent, successful
+// local CLI listing can make that exact thread and workspace steerable.
+struct T3Snapshot {
+    observed: Instant,
+    data_dir: PathBuf,
+    binary: PathBuf,
+    threads: HashMap<String, String>,
+}
 
-    let Ok(ps_out) = Command::new("/bin/ps")
-        .args(["-Ao", "pid=,comm=,args="])
-        .output()
-    else {
+static T3_SNAPSHOT: std::sync::Mutex<Option<T3Snapshot>> = std::sync::Mutex::new(None);
+
+pub(crate) fn t3_thread_binary(state: &HubState, sid: &str, repo: &str) -> Option<PathBuf> {
+    let guard = T3_SNAPSHOT.lock().ok()?;
+    let scan = guard.as_ref()?;
+    (scan.data_dir == state.data_dir
+        && scan.observed.elapsed() <= Duration::from_secs(45)
+        && scan.threads.get(sid).is_some_and(|rk| rk == repo))
+    .then(|| scan.binary.clone())
+}
+
+/// The CLI lists a single project, defaulting to its working directory.
+/// Use T3's local index only for locating recent projects, never as evidence
+/// that a thread is live. No messages or credentials are read from the DB.
+fn t3_projects(home: &Path, data_dir: &Path) -> Option<Vec<(String, PathBuf)>> {
+    use crate::catalog::resolve_home_rel_path;
+    let db = ".t3/userdata/statev2.sqlite";
+    for suffix in ["-wal", "-shm", "-journal"] {
+        resolve_home_rel_path(home, &format!("{db}{suffix}")).ok()?;
+    }
+    let conn = open_sqlite_readonly(&resolve_home_rel_path(home, db).ok()?)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.project_id, p.workspace_root FROM projection_projects p
+         LEFT JOIN orchestration_v2_projection_threads t ON t.project_id = p.project_id
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL
+         WHERE p.deleted_at IS NULL AND p.archived_at IS NULL
+         GROUP BY p.project_id ORDER BY MAX(t.updated_at) DESC LIMIT 4",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    Some(
+        rows.flatten()
+            .filter_map(|(id, path)| {
+                let root = Path::new(&path);
+                if !root.is_absolute() || path.chars().any(char::is_control) {
+                    return None;
+                }
+                Some((id, crate::host_catalog::check_dir(root, home, data_dir)?))
+            })
+            .collect(),
+    )
+}
+
+fn parse_t3_threads(
+    output: &[u8],
+    project: Option<(&str, &Path)>,
+    home: &Path,
+    data_dir: &Path,
+    now: i64,
+) -> Vec<ActiveSessionInfo> {
+    let Ok(value) = serde_json::from_slice::<Value>(output) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.as_array().or_else(|| value["threads"].as_array()) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let sid = row["threadId"].as_str().or_else(|| row["id"].as_str())?;
+            if !crate::remote_control::is_valid_session_id(sid)
+                || row["readOnly"] == true
+                || row["settled"] == true
+                || row["snoozed"] == true
+                || row["archived"] == true
+                || !row["archivedAt"].is_null()
+                || !row["movedTo"].is_null()
+                || row["relationshipToParent"] == "subagent"
+            {
+                return None;
+            }
+            let status = row["status"].as_str()?;
+            let state = match status {
+                "waiting" => "waiting",
+                "running" | "preparing" | "starting" | "queued" | "working" | "active" => {
+                    if row["waitingForInput"] == true {
+                        "waiting"
+                    } else {
+                        "working"
+                    }
+                }
+                "idle" => "idle",
+                _ => return None,
+            };
+            let seen = match row.get("updatedAtMs").or_else(|| row.get("updatedAt")) {
+                Some(t) => t
+                    .as_i64()
+                    .or_else(|| crate::admin::parse_utc_iso_ms(t.as_str()?))?,
+                None if state != "idle" => now,
+                None => return None,
+            };
+            if now.saturating_sub(seen) > ACTIVE_SESSION_WINDOW_MS || seen > now + 60_000 {
+                return None;
+            }
+            let root = match project {
+                Some((id, path)) => {
+                    if row["projectId"].as_str() != Some(id) {
+                        return None;
+                    }
+                    path.to_path_buf()
+                }
+                None => {
+                    // Some CLI versions supply a workspace directly.
+                    let cwd = row["cwd"]
+                        .as_str()
+                        .or_else(|| row["workspaceRoot"].as_str())?;
+                    if !Path::new(cwd).is_absolute() || cwd.chars().any(char::is_control) {
+                        return None;
+                    }
+                    crate::host_catalog::check_dir(Path::new(cwd), home, data_dir)?
+                }
+            };
+            let cwd = root.to_str()?.to_owned();
+            let title = row["title"]
+                .as_str()
+                .map(|s| crate::live_control::sanitize_summary(&redact_secrets(s)))
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_chars(&s, 180));
+            Some(ActiveSessionInfo {
+                repo_key: cwd.clone(),
+                cwd,
+                runtime: "t3-code".into(),
+                label: runtime_display_label("t3-code"),
+                session_id: Some(sid.to_string()),
+                last_event: "LiveProcess".into(),
+                last_seen_ms: seen.min(now),
+                recent_tools: Vec::new(),
+                last_head_sha: None,
+                terminal: None,
+                session_state: state.into(),
+                last_summary: title,
+                subagent_count: 0,
+                dismissed_at_ms: None,
+            })
+        })
+        .take(64)
+        .collect()
+}
+
+fn scan_t3_sessions(state: &HubState) {
+    let Some(home) = crate::host_catalog::home_dir() else {
         return;
     };
-    if !ps_out.status.success() {
+    let Some(binary) = crate::catalog::t3_binary(&home) else {
+        return;
+    };
+    let projects = t3_projects(&home, &state.data_dir).unwrap_or_default();
+    let mut sessions = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(1_450);
+    let mut list = |project: Option<(&str, &Path)>| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let Some(output) = bounded_command_output(
+            Command::new(&binary)
+                .args(["thread", "list", "--json"])
+                .current_dir(project.map_or(home.as_path(), |(_, path)| path))
+                .env("T3CODE_HOME", home.join(".t3"))
+                .env("EDITH_NO_WRAP", "1"),
+            remaining,
+            2 * 1024 * 1024,
+        ) else {
+            return;
+        };
+        sessions.extend(parse_t3_threads(
+            &output,
+            project,
+            &home,
+            &state.data_dir,
+            now_ms(),
+        ));
+    };
+    if projects.is_empty() {
+        list(None);
+    } else {
+        for (id, path) in &projects {
+            list(Some((id, path)));
+        }
+    }
+    let mut threads = HashMap::new();
+    let Ok(mut active) = state.active_sessions.lock() else {
+        return;
+    };
+    for mut info in sessions {
+        let Some(sid) = info.session_id.as_deref() else {
+            continue;
+        };
+        let key = active_session_key(&info.repo_key, "t3-code", Some(sid));
+        if let Some(previous) = active.get(&key) {
+            if previous.last_event == "SessionEnd" && previous.last_seen_ms >= info.last_seen_ms {
+                continue;
+            }
+            info.dismissed_at_ms = previous.dismissed_at_ms.filter(|&t| t >= info.last_seen_ms);
+            if previous.session_state == "blocked" {
+                info.session_state = "blocked".into();
+            }
+        }
+        // A bare thread ID is all the send command accepts. Fail closed if
+        // the listing associates it with multiple workspaces.
+        let repo = threads
+            .entry(sid.to_string())
+            .or_insert_with(|| info.repo_key.clone());
+        if *repo != info.repo_key {
+            repo.clear();
+            continue;
+        }
+        active.remove(&active_session_key(&info.repo_key, "t3-code", None));
+        active.insert(key, info);
+    }
+    active.retain(|_, s| {
+        s.runtime != "t3-code"
+            || s.last_event != "LiveProcess"
+            || s.session_id
+                .as_ref()
+                .is_some_and(|sid| threads.get(sid) == Some(&s.repo_key))
+    });
+    if let Ok(mut guard) = T3_SNAPSHOT.lock() {
+        *guard = Some(T3Snapshot {
+            observed: Instant::now(),
+            data_dir: state.data_dir.clone(),
+            binary,
+            threads,
+        });
+    }
+}
+
+pub(crate) fn sync_live_os_sessions_if_due(state: &Arc<HubState>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // Keep isolated unit tests (`http_port: None`) strictly hermetic.
+    if state.http_port.is_none() {
         return;
     }
-    let ps_text = String::from_utf8_lossy(&ps_out.stdout);
+    static NEXT_OS_SCAN: AtomicI64 = AtomicI64::new(0);
+    static NEXT_T3_SCAN: AtomicI64 = AtomicI64::new(0);
+    let now = now_ms();
+    // Overview and live clients share the previous snapshot while scanning.
+    let schedule = |next: &'static AtomicI64, interval: i64, scan: fn(&HubState)| {
+        let due = next.load(Ordering::Relaxed);
+        if now < due
+            || next
+                .compare_exchange(due, i64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let state = Arc::clone(state);
+        let worker = thread::Builder::new().spawn(move || {
+            scan(&state);
+            next.store(now + interval, Ordering::Relaxed);
+        });
+        if worker.is_err() {
+            next.store(now + interval, Ordering::Relaxed);
+        }
+    };
+    if cfg!(target_os = "macos") {
+        schedule(&NEXT_OS_SCAN, OS_SCAN_CACHE_TTL_MS, scan_live_os_sessions);
+    }
+    if now >= NEXT_T3_SCAN.load(Ordering::Relaxed) {
+        if crate::host_catalog::home_dir().is_some_and(|home| home.join(".t3").is_dir()) {
+            schedule(&NEXT_T3_SCAN, 15_000, scan_t3_sessions);
+        } else {
+            NEXT_T3_SCAN.store(now + 15_000, Ordering::Relaxed);
+        }
+    }
+}
+
+fn scan_live_os_sessions(state: &HubState) {
+    let now = now_ms();
+    let probe = |cmd: &mut Command| {
+        bounded_command_output(cmd, Duration::from_millis(1_450), 8 * 1024 * 1024)
+    };
+    let Some(ps_out) = probe(Command::new("/bin/ps").args(["-Ao", "pid=,comm=,args="])) else {
+        return;
+    };
+    let ps_text = String::from_utf8_lossy(&ps_out);
     let antigravity_running = is_antigravity_ide_running(&ps_text);
     let grok_bot_running = is_grok_bot_running(&ps_text);
     let cursor_ide_running = is_cursor_ide_running(&ps_text);
@@ -3664,11 +4013,10 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
 
     if !pid_to_rt.is_empty() {
         let pid_csv: String = pid_to_rt.keys().cloned().collect::<Vec<_>>().join(",");
-        if let Ok(lsof_out) = Command::new("/usr/sbin/lsof")
-            .args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv])
-            .output()
-        {
-            let lsof_text = String::from_utf8_lossy(&lsof_out.stdout);
+        if let Some(lsof_out) = probe(
+            Command::new("/usr/sbin/lsof").args(["-a", "-d", "cwd", "-Fn", "-p", &pid_csv]),
+        ) {
+            let lsof_text = String::from_utf8_lossy(&lsof_out);
             let codex_threads = if pid_to_rt.values().any(|r| *r == "codex") {
                 lookup_codex_threads_by_cwd(&home)
             } else {
@@ -3882,19 +4230,14 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         if cache.is_none() {
             let mut proc_table: HashMap<u32, (u32, String)> = HashMap::new();
             let mut pid_tty: HashMap<u32, String> = HashMap::new();
-            if let Ok(out) = Command::new("/bin/ps")
-                .args(["-Ao", "pid=,ppid=,tty=,comm="])
-                .output()
-            {
-                if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if let Some((p, ppid, tty_opt, comm)) =
-                            engram_core::host_app::parse_ps_pid_ppid_tty_comm(line)
-                        {
-                            proc_table.insert(p, (ppid, comm));
-                            if let Some(tty) = tty_opt {
-                                pid_tty.insert(p, tty);
-                            }
+            if let Some(out) = probe(Command::new("/bin/ps").args(["-Ao", "pid=,ppid=,tty=,comm="])) {
+                for line in String::from_utf8_lossy(&out).lines() {
+                    if let Some((p, ppid, tty_opt, comm)) =
+                        engram_core::host_app::parse_ps_pid_ppid_tty_comm(line)
+                    {
+                        proc_table.insert(p, (ppid, comm));
+                        if let Some(tty) = tty_opt {
+                            pid_tty.insert(p, tty);
                         }
                     }
                 }
@@ -3905,25 +4248,10 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         let tty = pid_tty.get(&pid).cloned().unwrap_or_default();
         let mut host_app =
             engram_core::host_app::resolve_host_app_in_process_table(proc_table, pid);
-        let mut ctx = if let Ok(env_out) = Command::new("/bin/ps")
-            .args(["eww", "-p", &pid.to_string()])
-            .output()
+        let mut ctx = if let Some(env_out) =
+            probe(Command::new("/bin/ps").args(["eww", "-p", &pid.to_string()]))
         {
-            if env_out.status.success() {
-                parse_ps_env_terminal(
-                    &String::from_utf8_lossy(&env_out.stdout),
-                    tty.clone(),
-                    host_app.clone(),
-                )
-            } else {
-                TerminalFocusContext {
-                    host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
-                    host_app_name: host_app.as_ref().map(|h| h.app_name.clone()),
-                    host_pid: host_app.as_ref().map(|h| h.host_pid),
-                    tty: (!tty.is_empty()).then_some(tty),
-                    ..Default::default()
-                }
-            }
+            parse_ps_env_terminal(&String::from_utf8_lossy(&env_out), tty, host_app.clone())
         } else {
             TerminalFocusContext {
                 host_app_path: host_app.as_ref().map(|h| h.app_path.clone()),
@@ -3960,6 +4288,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
         }
     };
 
+    let mut pending_terminals = Vec::new();
     if let Ok(mut guard) = state.active_sessions.lock() {
         for item in discovered {
             let repo_key = item.repo_key;
@@ -3993,11 +4322,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                 }
                 if refreshed_existing {
                     if let (Some(k), Some(pid)) = (needs_term_idx, os_pid) {
-                        if let Some(resolved_term) = resolve_cli_terminal(pid, &mut cached_proc_table) {
-                            if let Some(entry) = guard.get_mut(&k) {
-                                entry.terminal = Some(resolved_term);
-                            }
-                        }
+                        pending_terminals.push((k, pid));
                     }
                     continue;
                 }
@@ -4037,7 +4362,7 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
                 _ if claude_stale_idle => "idle".to_string(),
                 _ => "working".to_string(),
             };
-            let entry = guard.entry(session_key).or_insert_with(|| ActiveSessionInfo {
+            let entry = guard.entry(session_key.clone()).or_insert_with(|| ActiveSessionInfo {
                 repo_key,
                 cwd: ws_root.clone(),
                 runtime: rt.to_string(),
@@ -4104,13 +4429,24 @@ pub(crate) fn sync_live_os_sessions_if_due(state: &HubState) {
             }
             if entry.terminal.is_none() {
                 if let Some(pid) = os_pid {
-                    entry.terminal = resolve_cli_terminal(pid, &mut cached_proc_table);
+                    pending_terminals.push((session_key, pid));
                 }
             }
             if entry.dismissed_at_ms.is_some_and(|d| seen_ms > d) {
                 entry.dismissed_at_ms = None;
             }
             entry.last_seen_ms = entry.last_seen_ms.max(seen_ms);
+        }
+    }
+    // ps and tmux can stall. Never hold the overview's session lock across them.
+    for (key, pid) in pending_terminals {
+        if let Some(terminal) = resolve_cli_terminal(pid, &mut cached_proc_table)
+            && let Ok(mut guard) = state.active_sessions.lock()
+            && let Some(entry) = guard.get_mut(&key)
+            && entry.terminal.is_none()
+            && entry.last_event != "SessionEnd"
+        {
+            entry.terminal = Some(terminal);
         }
     }
 }
@@ -4124,7 +4460,6 @@ fn session_state_priority(state: &str) -> u8 {
 }
 
 pub fn list_active_sessions_json(state: &HubState) -> Vec<Value> {
-    sync_live_os_sessions_if_due(state);
     let now = now_ms();
 
     // Lock pending_permissions first (never nesting active_sessions inside it) to reflect blocked sessions accurately.
@@ -5117,7 +5452,11 @@ pub fn execute_handoff_launch_immediate(state: &HubState, body: &Value) -> (u16,
             } else if let Some(bin) = bin_path.as_ref() {
                 launched_app = Some(display_label.to_string());
                 if !dry_run {
-                    let _ = Command::new(bin).arg(&cwd).spawn();
+                    let mut cmd = Command::new(bin);
+                    if launch.binary.as_deref() == Some("t3") {
+                        cmd.arg("app").env("EDITH_NO_WRAP", "1");
+                    }
+                    let _ = cmd.arg(&cwd).spawn();
                 }
             }
         }
@@ -5325,15 +5664,10 @@ mod tests {
         assert!(gemini_script.contains("'/opt/homebrew/bin/gemini' '-i' 'Pick up my engram task"));
     }
 
-    #[test]
-    fn handle_handoff_launch_dry_run_works_cleanly() {
-        let tmp = std::env::temp_dir().join(format!("engram-handoff-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
+    fn isolated_handoff_state(tmp: PathBuf) -> Arc<HubState> {
         let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
         let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [7u8; 32]).unwrap();
-        let state = Arc::new(HubState {
+        Arc::new(HubState {
             data_dir: tmp.clone(),
             credentials,
             store,
@@ -5351,7 +5685,15 @@ mod tests {
             cloud_overview: Mutex::new(Default::default()),
             pending_remote_offer: Mutex::new(None),
             connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
-        });
+        })
+    }
+
+    #[test]
+    fn handle_handoff_launch_dry_run_works_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("engram-handoff-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = isolated_handoff_state(tmp.clone());
 
         let (code, body) = handle_handoff_launch(
             &state,
@@ -6654,6 +6996,197 @@ mod tests {
         assert_eq!(revived[0]["sessionId"], "parent_conv");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn t3_code_runtime_aliases_share_the_same_label() {
+        for alias in ["t3", "t3code", "t3-code", " T3Code "] {
+            assert_eq!(normalize_runtime_id(alias), "t3-code");
+            assert_eq!(runtime_display_label(alias), "T3 Code");
+        }
+    }
+
+    #[test]
+    fn t3_discovery_rejects_stale_untrusted_and_inactive_threads() {
+        let now = now_ms();
+        let project = Path::new("/test/workspace");
+        let parse = |raw: &[u8]| {
+            parse_t3_threads(
+                raw,
+                Some(("p", project)),
+                Path::new("/test"),
+                Path::new("/data"),
+                now,
+            )
+        };
+        assert!(parse(b"not json").is_empty());
+        let rows = json!({"threads": [
+            {"projectId":"p", "threadId":"--help", "status":"running"},
+            {"projectId":"p", "threadId":"t1", "status":"running", "readOnly":true},
+            {"projectId":"p", "threadId":"t2", "status":"completed"},
+            {"projectId":"p", "threadId":"t3", "status":"running", "archivedAt":"2026-01-01"},
+            {"projectId":"p", "threadId":"t4", "status":"idle", "updatedAtMs":now - ACTIVE_SESSION_WINDOW_MS - 1},
+            {"projectId":"q", "threadId":"t5", "status":"running"},
+            {"projectId":"p", "threadId":"t6", "status":"running", "waitingForInput":true,
+             "updatedAt":crate::remote_control::format_utc_iso_ms(now), "title":"Bearer abcdefghijklmnopqrstuvwxyz"}
+        ]});
+        let sessions = parse(&serde_json::to_vec(&rows).unwrap());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id.as_deref(), Some("t6"));
+        assert_eq!(sessions[0].session_state, "waiting");
+        assert_eq!(sessions[0].last_seen_ms, now);
+        assert_eq!(
+            sessions[0].last_summary.as_deref(),
+            Some("Bearer REDACTED_TOKEN")
+        );
+    }
+
+    #[test]
+    fn discovery_child_timeout_and_output_limit_are_enforced() {
+        let start = Instant::now();
+        assert!(
+            bounded_command_output(
+                Command::new("/bin/sh").args(["-c", "sleep 5 & wait"]),
+                Duration::from_millis(80),
+                256,
+            )
+            .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(
+            bounded_command_output(
+                Command::new("/bin/echo").arg("oversized"),
+                Duration::from_secs(1),
+                4,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn t3_cli_discovery_and_steering_are_bound_to_the_listed_workspace() {
+        use crate::remote_control::{SteerDispatchMode, enqueue_steer_note_detailed};
+        use std::os::unix::fs::PermissionsExt;
+
+        // Re-exec with a private HOME and PATH so no installed CLI or real
+        // conversation can be used, even when tests run in parallel.
+        const CHILD: &str = "ENGRAMD_TEST_T3_HOME";
+        let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let tmp = std::env::temp_dir().join(format!("engram-t3-{}", rand::random::<u64>()));
+            fs::create_dir(&tmp).unwrap();
+            let home = tmp.canonicalize().unwrap();
+            let bin = home.join(".t3/bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+            fs::create_dir(home.join("project")).unwrap();
+            fs::create_dir(home.join(".codex")).unwrap();
+            fs::write(home.join(".codex/auth.json"), "{}").unwrap();
+            fs::write(
+                bin.join("codex"),
+                r#"#!/bin/sh
+while [ ! -e "$HOME/overview-returned" ]; do /bin/sleep 0.02; done
+echo '{"id":2,"result":{}}'
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(
+                bin.join("t3"),
+                r#"#!/bin/sh
+set -eu
+[ "$EDITH_NO_WRAP" = 1 ] && [ "$PWD" = "$HOME/project" ] || exit 1
+if [ "$*" = "thread list --json" ]; then
+  echo '[{"projectId":"p","threadId":"id-1","title":"Implement feature","status":"running"}]'
+elif [ "$#" = 4 ] && [ "$1 $2 $3" = "thread send id-1" ]; then
+  printf '%s' "$4" > "$HOME/delivered"
+else
+  exit 1
+fi
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(bin.join("t3"), fs::Permissions::from_mode(0o700)).unwrap();
+            let conn =
+                rusqlite::Connection::open(home.join(".t3/userdata/statev2.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projection_projects(project_id, workspace_root, archived_at, deleted_at);
+                 CREATE TABLE orchestration_v2_projection_threads(project_id, updated_at, archived_at, deleted_at);",
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects VALUES ('p', ?1, NULL, NULL)",
+                [home.join("project").to_str().unwrap()],
+            )
+            .unwrap();
+            drop(conn);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "handoff::tests::t3_cli_discovery_and_steering_are_bound_to_the_listed_workspace"])
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("ENGRAM_DEVICE_NAME", "Studio.lan")
+                .env("PATH", bin)
+                .status().unwrap();
+            fs::remove_dir_all(tmp).unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert_eq!(crate::host_catalog::home_dir().as_ref(), Some(&home));
+        assert_eq!(
+            crate::catalog::t3_binary(&home),
+            Some(home.join(".t3/bin/t3"))
+        );
+        let state = isolated_handoff_state(home.join("daemon"));
+        scan_t3_sessions(&state);
+        // A slow quota CLI must not delay the first overview. It cannot
+        // return any usage until the HTTP handler has returned to this test.
+        let start = Instant::now();
+        let (status, body) =
+            crate::admin::handle_admin_request(&state, "GET", "/admin/overview", &[]);
+        fs::write(home.join("overview-returned"), "").unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(status, 200);
+        assert_eq!(body["daemon"]["computerName"], "Studio");
+        let agents = body["localAgents"].as_array().unwrap();
+        let t3 = agents.iter().find(|a| a["harness"] == "t3-code").unwrap();
+        assert_eq!(t3["group"], "coding");
+        assert_eq!(t3["launchMode"], "ide_workspace");
+        let rows = body["activeSessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["label"], "T3 Code");
+        let repo = rows[0]["repoKey"].as_str().unwrap();
+        let send = |sid, rk, tainted| {
+            enqueue_steer_note_detailed(
+                &state,
+                Some("t3"),
+                Some(sid),
+                Some(rk),
+                None,
+                "Check '$HOME' & continue",
+                false,
+                tainted,
+                None,
+            )
+        };
+        assert!(send("id-1", repo, true).is_none());
+        assert!(send("id-1", "/another/project", false).is_none());
+        assert!(send("--help", repo, false).is_none());
+        assert!(send("unlisted", repo, false).is_none());
+        assert_eq!(
+            send("id-1", repo, false).unwrap().mode,
+            SteerDispatchMode::DispatchedT3Send
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let audit = state.data_dir.join(crate::host_catalog::AUDIT_FILE);
+        while !audit.exists() || state.cloud_overview.lock().unwrap().agent_usage.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fs::read_to_string(home.join("delivered"))
+                .unwrap()
+                .ends_with("Check '$HOME' & continue")
+        );
+        assert!(!fs::read_to_string(audit).unwrap().contains("continue"));
+        assert!(state.pending_steers.lock().unwrap().is_empty());
     }
 
     #[test]
