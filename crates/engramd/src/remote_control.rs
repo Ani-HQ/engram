@@ -930,6 +930,7 @@ pub(crate) enum SteerDispatchMode {
     DispatchedClaudeResume,
     DispatchedAgyResume,
     DispatchedCodexQueue,
+    DispatchedT3Send,
     QueuedForNextHook,
 }
 
@@ -1226,6 +1227,101 @@ pub(crate) fn enqueue_steer_note_detailed(
     )
 }
 
+fn dispatch_t3_steer(
+    state: &HubState,
+    session_id: Option<&str>,
+    repo_key: Option<&str>,
+    project: Option<&str>,
+    note: &str,
+    command_id_hex: Option<&str>,
+) -> Option<()> {
+    use std::process::Stdio;
+    let now = now_ms();
+    let sid = session_id.filter(|s| is_valid_session_id(s))?;
+    let repo = {
+        let sessions = state.active_sessions.lock().ok()?;
+        let candidates = sessions.values().filter(|s| {
+            s.runtime == "t3-code"
+                && s.session_state != "blocked"
+                && is_active_steer_session(s.last_seen_ms, &s.last_event, s.dismissed_at_ms, now)
+        });
+        select_claude_steer_target(
+            candidates.map(|s| {
+                let slug = Path::new(&s.repo_key).file_name().and_then(|n| n.to_str());
+                (
+                    &s.repo_key,
+                    s.session_id.as_deref(),
+                    s.repo_key.as_str(),
+                    slug,
+                )
+            }),
+            Some(sid),
+            repo_key.filter(|r| !r.is_empty()),
+            project.filter(|p| !p.is_empty()),
+        )?
+        .clone()
+    };
+    let listed_binary = crate::handoff::t3_thread_binary(state, sid, &repo)?;
+    let home = crate::host_catalog::home_dir()?;
+    let binary = crate::catalog::t3_binary(&home)?;
+    let cwd = crate::host_catalog::check_dir(Path::new(&repo), &home, &state.data_dir)?;
+    if binary != listed_binary || cwd != Path::new(&repo) || note.contains('\0') {
+        return None;
+    }
+    let guard = try_reserve_idle_steer("t3-code", sid)?;
+    if state
+        .pending_permissions
+        .lock()
+        .ok()?
+        .values()
+        .any(|ticket| {
+            ticket.status == "pending"
+                && ticket.expires_at_ms > now
+                && normalize_runtime_id(&ticket.runtime) == "t3-code"
+                && (ticket.session_id == sid
+                    || (matches!(ticket.session_id.as_str(), "" | "local-session")
+                        && ticket.repo_key.as_deref() == Some(&repo)))
+        })
+    {
+        return None;
+    }
+
+    let mut cmd = Command::new(binary);
+    cmd.args(["thread", "send", sid])
+        .arg(format!("[Operator steering via Engram]: {note}"))
+        .current_dir(cwd)
+        .env("T3CODE_HOME", home.join(".t3"))
+        .env("EDITH_NO_WRAP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let sid = sid.to_owned();
+    let data_dir = state.data_dir.clone();
+    let command_id = command_id_hex.map(str::to_owned);
+    thread::Builder::new()
+        .spawn(move || {
+            let _guard = guard;
+            let result = match cmd.spawn() {
+                Ok(mut child) => wait_child_with_timeout(&mut child, Duration::from_secs(10)),
+                Err(_) => "spawn_error",
+            };
+            audit_steer(&data_dir, "t3-code", &sid, result);
+            // Never retry an uncertain send via the generic MCP queue.
+            if result != "ok"
+                && let Some(id) = command_id
+            {
+                let message = if result == "timeout" {
+                    "T3 Code timed out. Check the thread before resending."
+                } else {
+                    "T3 Code could not deliver the message. Check the thread."
+                };
+                push_steer_failure(sid, Some(repo), id, message);
+            }
+        })
+        .ok()?;
+    Some(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_steer_note_inner(
     state: &HubState,
@@ -1247,6 +1343,20 @@ fn enqueue_steer_note_inner(
     let norm_rt = runtime
         .map(normalize_runtime_id)
         .filter(|r| !r.is_empty() && r != "generic");
+
+    if norm_rt.as_deref() == Some("t3-code") {
+        if has_active_taint {
+            return None;
+        }
+        dispatch_t3_steer(state, session_id, repo_key, project, &clipped, command_id_hex)?;
+        if remember_rule {
+            save_steering_rule_to_memory(state, norm_rt.as_deref(), project, &clipped);
+        }
+        return Some(SteerDispatchResult {
+            id: random_hex_id("steer"),
+            mode: SteerDispatchMode::DispatchedT3Send,
+        });
+    }
 
     if remember_rule {
         save_steering_rule_to_memory(state, norm_rt.as_deref(), project, &clipped);

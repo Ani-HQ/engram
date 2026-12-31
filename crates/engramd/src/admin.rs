@@ -51,38 +51,56 @@ pub struct CloudOverviewCache {
     pub cloud_error: Option<String>,
     pub agent_usage: Vec<Value>,
     pub agent_usage_updated_ms: i64,
+    usage_refresh_started_ms: i64,
     pub last_usage_sync_ms: i64,
 }
 
 fn cached_agent_usage_json(
-    state: &HubState,
+    state: &Arc<HubState>,
     home: &std::path::Path,
     discovered: &[crate::catalog::DiscoveredLocalAgent],
     remote_connections: &[Value],
 ) -> Vec<Value> {
     let now = now_ms();
     let agy_updated_ms = crate::usage::antigravity_quota_updated_ms();
-    if let Ok(guard) = state.cloud_overview.lock() {
-        if !guard.agent_usage.is_empty()
-            && now.saturating_sub(guard.agent_usage_updated_ms) < 20_000
-            && agy_updated_ms <= guard.agent_usage_updated_ms
+    let Ok(mut guard) = state.cloud_overview.lock() else {
+        return Vec::new();
+    };
+    let cached = guard.agent_usage.clone();
+    if (now.saturating_sub(guard.agent_usage_updated_ms) < 20_000
+        && agy_updated_ms <= guard.agent_usage_updated_ms)
+        || now.saturating_sub(guard.usage_refresh_started_ms) < 20_000
+    {
+        return cached;
+    }
+    // Usage can probe the Codex CLI. Keep even the first overview independent
+    // of subprocess latency and discard results after cache invalidation.
+    guard.usage_refresh_started_ms = now;
+    drop(guard);
+    let state = Arc::clone(state);
+    let home = home.to_owned();
+    let discovered = discovered.to_vec();
+    let connections = remote_connections.to_vec();
+    thread::spawn(move || {
+        let items = crate::usage::collect_agent_usage_json(
+            &home,
+            &state.data_dir,
+            &computer_name(),
+            &discovered,
+            &connections,
+            now,
+        );
+        if let Ok(mut guard) = state.cloud_overview.lock()
+            && guard.usage_refresh_started_ms == now
         {
-            return guard.agent_usage.clone();
+            guard.usage_refresh_started_ms = 0;
+            if guard.agent_usage_updated_ms <= now {
+                guard.agent_usage = items;
+                guard.agent_usage_updated_ms = now;
+            }
         }
-    }
-    let items = crate::usage::collect_agent_usage_json(
-        home,
-        &state.data_dir,
-        &computer_name(),
-        discovered,
-        remote_connections,
-        now,
-    );
-    if let Ok(mut guard) = state.cloud_overview.lock() {
-        guard.agent_usage = items.clone();
-        guard.agent_usage_updated_ms = now;
-    }
-    items
+    });
+    cached
 }
 
 pub fn invalidate_cloud_overview(state: &HubState, clear: bool) {
@@ -96,6 +114,9 @@ pub fn invalidate_cloud_overview(state: &HubState, clear: bool) {
 }
 
 pub fn trigger_cloud_overview_refresh(state: &Arc<HubState>) {
+    // This also runs at hub startup, before the first overview or live catalog.
+    #[cfg(target_os = "macos")]
+    let _ = friendly_computer_name();
     let Some(cred) = state.credentials.load().ok().flatten() else {
         invalidate_cloud_overview(state, true);
         return;
@@ -154,26 +175,42 @@ fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
+fn local_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname writes at most buf.len() bytes. Check for
+        // termination explicitly in case the OS truncated the name.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0
+            && let Some(end) = buf.iter().position(|&byte| byte == 0)
+        {
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    String::new()
+}
+
+/// Keep the original hostname normalization for pairing, routing and connection matching.
 pub(crate) fn computer_name() -> String {
     if let Ok(explicit) = std::env::var("ENGRAM_DEVICE_NAME") {
-        let clean = sanitize_computer_name(&explicit);
+        let clean = sanitize_host_id(&explicit);
         if !clean.is_empty() {
             return clean;
         }
     }
-    if let Ok(out) = std::process::Command::new("/bin/hostname").output() {
-        if out.status.success() {
-            let clean = sanitize_computer_name(&String::from_utf8_lossy(&out.stdout));
-            if !clean.is_empty() {
-                return clean;
-            }
-        }
+    let clean = sanitize_host_id(&local_hostname());
+    if clean.is_empty() {
+        "This Mac".into()
+    } else {
+        clean
     }
-    "This Mac".into()
 }
 
-fn sanitize_computer_name(raw: &str) -> String {
-    let stripped = raw.trim().trim_end_matches(".local").trim_end_matches(".LOCAL");
+fn sanitize_host_id(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .trim_end_matches(".local")
+        .trim_end_matches(".LOCAL");
     let clean: String = stripped
         .chars()
         .filter(|c| c.is_ascii() && !c.is_control())
@@ -183,6 +220,71 @@ fn sanitize_computer_name(raw: &str) -> String {
         .take(80)
         .collect();
     clean
+}
+
+fn sanitize_computer_name(raw: &str) -> String {
+    let clean = crate::live_control::sanitize_summary(&engram_core::redact::redact_secrets(raw));
+    let mut name = clean.trim_end_matches('.');
+    // Drop architecture decorations from display labels only.
+    for suffix in [" · aarch64", " (aarch64)", " aarch64"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            name = base.trim_end();
+            break;
+        }
+    }
+    while let Some((base, suffix)) = name.rsplit_once('.') {
+        if !suffix.eq_ignore_ascii_case("local") && !suffix.eq_ignore_ascii_case("lan") {
+            break;
+        }
+        name = base.trim_end();
+    }
+    name.chars().take(80).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn cached_mac_computer_name() -> Option<String> {
+    static START: std::sync::Once = std::sync::Once::new();
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    // Never wait on scutil from overview or relay threads. Use the hostname
+    // while the single lookup is in flight, or permanently if it fails.
+    START.call_once(|| {
+        let _ = thread::Builder::new()
+            .name("edith-computer-name".into())
+            .spawn(|| {
+                let Some(bytes) = crate::handoff::bounded_command_output(
+                    std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]),
+                    Duration::from_millis(500),
+                    4096,
+                ) else {
+                    return;
+                };
+                let name = sanitize_computer_name(&String::from_utf8_lossy(&bytes));
+                if !name.is_empty() {
+                    let _ = NAME.set(name);
+                }
+            });
+    });
+    NAME.get().cloned()
+}
+
+/// A display label only. The pairing host_id must continue using computer_name().
+pub(crate) fn friendly_computer_name() -> String {
+    if let Ok(explicit) = std::env::var("ENGRAM_DEVICE_NAME") {
+        let clean = sanitize_computer_name(&explicit);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(name) = cached_mac_computer_name() {
+        return name;
+    }
+    let clean = sanitize_computer_name(&local_hostname());
+    if clean.is_empty() {
+        "This computer".into()
+    } else {
+        clean
+    }
 }
 
 pub(crate) fn encode_uri_component(input: &str) -> String {
@@ -393,7 +495,7 @@ pub fn handle_admin_request(
     result
 }
 
-fn parse_utc_iso_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_utc_iso_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 20 || !s.ends_with('Z') {
         return None;
@@ -461,6 +563,7 @@ fn conn_matches_local_agent(conn: &Value, agent: &DiscoveredLocalAgent, local_de
     !conn_harness.is_empty()
         && (conn_harness == agent_harness
             || (agent_harness == "claude-code" && conn_harness == "claude")
+            || (agent_harness == "t3-code" && matches!(conn_harness.as_str(), "t3" | "t3code"))
             || (agent_harness == "grok-bot" && matches!(conn_harness.as_str(), "grok" | "grokbot")))
 }
 
@@ -624,6 +727,7 @@ fn build_local_entry_json(
         "harness": agent.harness,
         "label": agent.label,
         "category": agent.category,
+        "group": crate::catalog::agent_group(&agent.harness, &agent.category),
         "iconSymbol": agent.icon_symbol,
         "installed": agent.installed,
         "connected": effective_connected,
@@ -1043,6 +1147,7 @@ fn refresh_cloud_overview_worker(state: &Arc<HubState>, mut c: RootCredential) {
 }
 
 fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
+    crate::handoff::sync_live_os_sessions_if_due(state);
     let cred = state.credentials.load().ok().flatten();
     let catalog = current_catalog(state, cred.as_ref());
     let home = home_dir();
@@ -1070,8 +1175,11 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
     // Kick off non-blocking single-flight cloud sync when linked; never block the menu bar HTTP response.
     if cred.as_ref().and_then(|c| c.companion_session.as_ref()).is_some() {
         trigger_cloud_overview_refresh(state);
-    } else {
-        invalidate_cloud_overview(state, true);
+    } else if let Ok(mut guard) = state.cloud_overview.lock()
+        && guard.host.is_some()
+    {
+        // Clear the previous account once. Preserve subsequent local-only usage refreshes.
+        *guard = CloudOverviewCache::default();
     }
 
     let snapshot = state
@@ -1303,6 +1411,7 @@ fn handle_overview(state: &Arc<HubState>) -> (u16, Value) {
             "ok": true,
             "daemon": {
                 "version": env!("CARGO_PKG_VERSION"),
+                "computerName": friendly_computer_name(),
                 "pid": std::process::id(),
                 "backend": state.credentials.backend().as_str(),
                 "cloudConfigured": cred_after.is_some(),
@@ -2134,7 +2243,7 @@ fn enrich_sessions_with_live_activity(active_sessions: &mut Vec<Value>, now_epoc
     }
 }
 
-fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
+fn handle_super_agent_route(state: &Arc<HubState>, body: &Value) -> (u16, Value) {
     let prompt = body
         .get("prompt")
         .and_then(Value::as_str)
@@ -2148,6 +2257,7 @@ fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
         .filter(|s| !s.is_empty());
     let now = now_ms();
 
+    crate::handoff::sync_live_os_sessions_if_due(state);
     let mut sessions_json = list_active_sessions_json(state);
     enrich_sessions_with_live_activity(&mut sessions_json, now);
 
@@ -2304,6 +2414,12 @@ fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
                 json!({ "ok": true, "dispatched": true, "steerId": steer_id, "route": route }),
             );
         }
+        if target.runtime == "t3-code" {
+            return (
+                409,
+                json!({ "ok": false, "dispatched": false, "error": T3_UNAVAILABLE, "route": route }),
+            );
+        }
         return (
             400,
             json!({ "ok": false, "dispatched": false, "error": "Steering message was empty.", "route": route }),
@@ -2312,6 +2428,8 @@ fn handle_super_agent_route(state: &HubState, body: &Value) -> (u16, Value) {
 
     (200, crate::super_agent::route_result_json(&route))
 }
+
+pub(crate) const T3_UNAVAILABLE: &str = "T3 Code thread unavailable or busy. Refresh and try again.";
 
 fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {
     let Some(note) = body
@@ -2343,6 +2461,9 @@ fn handle_session_steer(state: &HubState, body: &Value) -> (u16, Value) {
                     "rememberRule": remember_rule,
                 }),
             )
+        }
+        None if runtime.is_some_and(|rt| normalize_runtime_id(rt) == "t3-code") => {
+            (409, json!({ "error": T3_UNAVAILABLE }))
         }
         None => (400, json!({ "error": "Steering message was empty." })),
     }
@@ -2405,6 +2526,9 @@ fn handle_session_voice_steer(state: &HubState, body: &Value) -> (u16, Value) {
     let repo_key = body.get("repoKey").and_then(Value::as_str);
     let project = body.get("project").and_then(Value::as_str);
     let steer_id = enqueue_steer_note(state, runtime, Some(session_id), repo_key, project, &text, false);
+    if steer_id.is_none() && runtime.is_some_and(|rt| normalize_runtime_id(rt) == "t3-code") {
+        return (409, json!({ "error": T3_UNAVAILABLE }));
+    }
     (
         200,
         json!({
@@ -2662,7 +2786,7 @@ fn handle_remote_pair(state: &HubState, body: &Value) -> (u16, Value) {
         Ok(s) => s,
         Err(e) => return (500, json!({ "error": format!("Trust store unavailable: {e}") })),
     };
-    let invitation = match store.create_pairing_offer(&host_id, Some(relay_url.clone()), None, 300_000) {
+    let invitation = match store.create_pairing_offer(&friendly_computer_name(), Some(relay_url.clone()), None, 300_000) {
         Ok(i) => i,
         Err(e) => return (500, json!({ "error": format!("Could not create pairing offer: {e}") })),
     };
@@ -3079,6 +3203,37 @@ fn handle_remote_revoke(state: &HubState, body: &Value) -> (u16, Value) {
 }
 
 #[cfg(test)]
+mod computer_name_tests {
+    use super::*;
+
+    #[test]
+    fn friendly_computer_name_strips_only_local_dns_suffixes() {
+        for raw in ["Mac.lan", " Mac.LOCAL\n", "Mac.LaN.", "Mac.local.lan"] {
+            assert_eq!(sanitize_computer_name(raw), "Mac");
+        }
+        assert_eq!(
+            sanitize_computer_name("Mac.local.example"),
+            "Mac.local.example"
+        );
+        assert_eq!(sanitize_computer_name("Mac.lan · aarch64"), "Mac");
+        assert_eq!(
+            sanitize_computer_name("José’s MacBook Pro"),
+            "José’s MacBook Pro"
+        );
+        assert_eq!(sanitize_computer_name(".lan"), "");
+        assert_eq!(sanitize_computer_name(&"é".repeat(90)).chars().count(), 80);
+    }
+
+    #[test]
+    fn friendly_computer_name_does_not_rename_paired_hosts() {
+        assert_eq!(sanitize_host_id("Mac.lan"), "Mac.lan");
+        assert_eq!(sanitize_host_id("Mac.local"), "Mac");
+        assert_eq!(sanitize_host_id("Mac.LoCaL"), "Mac.LoCaL");
+        assert_eq!(sanitize_computer_name("Mac.LoCaL"), "Mac");
+    }
+}
+
+#[cfg(test)]
 mod voice_admin_tests {
     use super::*;
 
@@ -3334,6 +3489,33 @@ mod voice_admin_tests {
         assert_eq!(DeviceCaps::from_bits(31), Some(crate::live_control::REMOTE_GRANTABLE));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_local_agent_group_preserves_category_and_launch_mode() {
+        for (harness, category, group, mode) in [
+            ("claude", "desktop", "personal", "clipboard_only"),
+            ("openclaw", "cli", "personal", "terminal_cli"),
+            ("claude-code", "cli", "coding", "terminal_cli"),
+            ("t3-code", "ide", "coding", "ide_workspace"),
+        ] {
+            let agent = DiscoveredLocalAgent {
+                harness: harness.into(),
+                label: harness.into(),
+                category: category.into(),
+                icon_symbol: "terminal".into(),
+                installed: true,
+                connected: false,
+                connection_mode: "none".into(),
+                config_path: String::new(),
+                detected_via: None,
+            };
+            let launch = crate::catalog::default_launch_for_harness(harness);
+            let row = build_local_entry_json(&agent, Some(&launch), None, &HashMap::new());
+            assert_eq!(row["group"], group);
+            assert_eq!(row["category"], category);
+            assert_eq!(row["launchMode"], mode);
+        }
     }
 
     #[test]

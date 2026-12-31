@@ -30,6 +30,7 @@ pub fn find_catalog_entry<'a>(catalog: &'a [AgentCatalogEntry], harness: &str) -
     catalog.iter().find(|entry| {
         entry.harness == normalized
             || (normalized == "claude" && entry.harness == "claude-code")
+            || (matches!(normalized.as_str(), "t3" | "t3code") && entry.harness == "t3-code")
     })
 }
 
@@ -802,7 +803,13 @@ pub fn patch_harness_with_entry(
         format: canonical_format_label(entry.patch.format.as_str()).to_string(),
         changed,
         applied: apply && changed,
-        preview: updated,
+        // T3 stores unrelated account settings in the same file. Only return
+        // the MCP entry we control to the admin client.
+        preview: if entry.harness == "t3-code" {
+            render_patched(entry, "", hub_mcp_url, hook_bin)?
+        } else {
+            updated
+        },
     })
 }
 
@@ -833,7 +840,7 @@ pub fn unpatch_harness_with_entry(
             _ => unpatch_mcp_json(&existing, entry)?,
         };
         let changed = updated != existing;
-        if idx == 0 {
+        if idx == 0 && entry.harness != "t3-code" {
             primary_preview = updated.clone();
         }
         if changed {
@@ -1116,6 +1123,42 @@ mod tests {
         assert!(after.contains("other.example"));
         assert!(!after.contains("engram"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t3_code_patches_only_the_engram_mcp_entry() {
+        let home = std::env::temp_dir().join(format!("engram-t3-patch-{}", rand::random::<u64>()));
+        fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+        let cfg = home.join(".t3/userdata/settings.json");
+        let original = json!({
+            "theme": "dark",
+            "mcpServers": { "other": { "command": "private-command" } }
+        });
+        fs::write(&cfg, serde_json::to_vec(&original).unwrap()).unwrap();
+        let url = "http://127.0.0.1:41937/mcp/t3-code";
+        let applied = patch_harness(&home, "t3", url, None, true).unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.harness, "t3-code");
+        assert!(applied.preview.contains(url));
+        assert!(!applied.preview.contains("private-command"));
+        let disk: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        assert_eq!(disk["mcpServers"]["engram"], json!({ "url": url }));
+        assert!(
+            !patch_harness(&home, "t3code", url, None, true)
+                .unwrap()
+                .changed
+        );
+
+        let catalog = default_catalog();
+        let entry = find_catalog_entry(&catalog.harnesses, "t3-code").unwrap();
+        let agents = discover_local_agents(&home, std::slice::from_ref(entry));
+        assert!(agents[0].installed && agents[0].connected);
+        assert_eq!(agents[0].connection_mode, "hub");
+        let removed = unpatch_harness_with_entry(&home, entry, true).unwrap();
+        assert!(removed.applied && removed.preview.is_empty());
+        let after: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        assert_eq!(after, original);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
