@@ -1106,4 +1106,45 @@ final class EdithDesignSystemTests: XCTestCase {
         ov2(500, nil, nil)
         try await Task.sleep(nanoseconds: 20_000_000)
     }
+
+    @MainActor
+    func testOpenAgentOnPermissionSendsPassthroughToReleaseBlockingHook() async throws {
+        let admin = RemoteAdminStub()
+        let controller = DaemonController(remoteAdmin: admin.send)
+        let permissionJSON = """
+        {
+          "kind": "permission",
+          "id": "lpr_codex_1",
+          "localId": "lpr_codex_1",
+          "title": "Codex · Run command",
+          "subtitle": "May I check the updated workspace menu?",
+          "harness": "codex",
+          "agentLabel": "Codex",
+          "project": "commerce",
+          "tool": "Bash",
+          "command": "node /private/tmp/aero-wsmenu-review-0101.cjs",
+          "createdAt": "2027-01-01T05:10:07Z"
+        }
+        """
+        let item = try JSONDecoder().decode(ApprovalEntry.self, from: Data(permissionJSON.utf8))
+        controller.openAgentAndResolve(item, fromNotification: true)
+
+        // Must immediately send `passthrough` with `openedAgent: true` so Codex/Claude renders its native prompt!
+        try admin.take("POST", "/admin/approvals/resolve", [
+            "kind": "permission",
+            "id": "lpr_codex_1",
+            "decision": "passthrough",
+            "openedAgent": true,
+        ])(200, Data(#"{"ok":true,"passthrough":true}"#.utf8), nil)
+        XCTAssertNil(controller.actionFeedback, "Opening Warp via passthrough should stay quiet without a 'Decision saved' toast")
+
+        // Verify follow-up focus-agent and overview refresh also fired cleanly.
+        try admin.take("POST", "/admin/focus-agent", [
+            "harness": "codex",
+            "id": "lpr_codex_1",
+            "project": "commerce",
+        ])(200, Data(#"{"ok":true}"#.utf8), nil)
+        try admin.take("GET", "/admin/overview")(500, nil, nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
 }

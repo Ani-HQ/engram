@@ -1583,26 +1583,17 @@ final class DaemonController: ObservableObject {
             },
             onJump: { [weak self] item in
                 guard let self else { return }
-                if item.isQuestion {
-                    self.openAgentAndResolve(item, fromNotification: true)
-                } else {
-                    self.focusAgent(
-                        harness: item.harness,
-                        cwd: item.cwd,
-                        project: item.project,
-                        sessionId: item.sessionId,
-                        requestId: item.rawId,
-                        terminal: item.terminal,
-                        label: item.agentLabel,
-                        fromNotification: true
-                    )
-                }
+                self.openAgentAndResolve(item, fromNotification: true)
             },
             onDismiss: { [weak self] item in
                 guard let self else { return }
                 self.dismissedApprovalIds.insert(item.id)
                 if item.isQuestion {
                     self.resolveApproval(item, decision: "dismiss")
+                } else if item.isRemoteControl {
+                    // Release any blocking PermissionRequest hook so dismissing a HUD card
+                    // hands control back to the agent terminal instead of freezing it.
+                    self.resolveApproval(item, decision: "passthrough")
                 } else {
                     self.hudController?.dismiss(alertKey: item.stableAlertKey)
                 }
@@ -1669,6 +1660,18 @@ final class DaemonController: ObservableObject {
             || (overview?.cloudSyncing ?? false)
         if pendingFlow || draining || hasLiveActivity || tickCount % 2 == 0 {
             refreshOverview()
+        }
+        // While a live HUD card is visible, run one extra mid-tick refresh (~0.6s later)
+        // so auto-approved or terminal-settled prompts vanish promptly.
+        if !(hudController?.items.isEmpty ?? true) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self,
+                      !self.hubBootPhase.isActive,
+                      !self.isRefreshingOverview,
+                      !(self.hudController?.items.isEmpty ?? true)
+                else { return }
+                self.refreshOverview()
+            }
         }
     }
 
@@ -2207,7 +2210,8 @@ final class DaemonController: ObservableObject {
         answerText: String? = nil
     ) {
         guard busyApprovalIds.insert(item.id).inserted else { return }
-        if item.isQuestion && decision == "dismiss" {
+        let isPassiveHandoff = decision == "passthrough" || (item.isQuestion && decision == "dismiss")
+        if isPassiveHandoff {
             dismissedApprovalIds.insert(item.id)
         }
         hudController?.markPending(alertKey: item.stableAlertKey)
@@ -2241,7 +2245,7 @@ final class DaemonController: ObservableObject {
         remoteAdmin("POST", "/admin/approvals/resolve", payload) { [weak self] code, data, error in
             guard let self else { return }
             self.busyApprovalIds.remove(item.id)
-            if Self.isHTTPSuccess(code, error: error) {
+            if Self.isHTTPSuccess(code, error: error) || decision == "passthrough" {
                 if Self.isRunningInsideAppBundle {
                     let center = UNUserNotificationCenter.current()
                     center.removeDeliveredNotifications(withIdentifiers: [item.stableAlertKey])
@@ -2253,7 +2257,7 @@ final class DaemonController: ObservableObject {
                 self.approvalSteerNotes.removeValue(forKey: item.id)
                 self.approvalSaveRules.remove(item.id)
                 self.expandedSteerApprovalIds.remove(item.id)
-                if !openedAgent {
+                if !openedAgent && decision != "passthrough" && decision != "dismiss" {
                     self.setActionFeedback(!steer.isEmpty ? "Decision and note sent" : "Decision saved", tone: .accent, ttl: 4)
                 }
             } else {
@@ -2275,6 +2279,10 @@ final class DaemonController: ObservableObject {
     func openAgentAndResolve(_ item: ApprovalEntry, fromNotification: Bool = false) {
         if item.isQuestion {
             resolveApproval(item, decision: "dismiss", openedAgent: true)
+        } else if item.isRemoteControl {
+            // Release any blocking PermissionRequest hook immediately so the native
+            // terminal prompt renders in Warp / Claude / Codex as soon as it focuses.
+            resolveApproval(item, decision: "passthrough", openedAgent: true)
         }
         focusAgent(
             harness: item.harness,
@@ -2286,9 +2294,9 @@ final class DaemonController: ObservableObject {
             label: item.agentLabel,
             fromNotification: fromNotification
         )
-        if NSApp.keyWindow != nil {
+        if !AlertHUDController.isRunningUnderXCTest, NSApp?.keyWindow != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                NSApp.keyWindow?.close()
+                NSApp?.keyWindow?.close()
             }
         }
     }
@@ -2708,33 +2716,15 @@ final class DaemonController: ObservableObject {
     private func handleNotificationClick(payload: NotificationFocusPayload) {
         if let item = overview?.approvals.first(where: { $0.stableAlertKey == payload.alertKey })
             ?? recentRemoteAlertsByKey[payload.alertKey] {
-            if item.isQuestion {
-                openAgentAndResolve(item, fromNotification: true)
-            } else {
-                focusAgent(
-                    harness: item.harness,
-                    cwd: item.cwd,
-                    project: item.project,
-                    sessionId: item.sessionId,
-                    requestId: item.rawId,
-                    terminal: item.terminal,
-                    label: item.agentLabel,
-                    fromNotification: true
-                )
-                if NSApp.keyWindow != nil {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        NSApp.keyWindow?.close()
-                    }
-                }
-            }
+            openAgentAndResolve(item, fromNotification: true)
             return
         }
 
-        if payload.isQuestion && !payload.rawId.isEmpty {
+        if !payload.rawId.isEmpty && (payload.isQuestion || payload.kind == "permission" || payload.kind == "attention") {
             let resolvePayload: [String: Any] = [
                 "kind": payload.kind,
                 "id": payload.rawId,
-                "decision": "dismiss",
+                "decision": payload.isQuestion ? "dismiss" : "passthrough",
                 "openedAgent": true,
             ]
             sendAdmin(method: "POST", path: "/admin/approvals/resolve", body: resolvePayload) { [weak self] _, _, _ in
@@ -2770,9 +2760,13 @@ final class DaemonController: ObservableObject {
     private func dismissFocusedAlerts(using focus: FrontmostFocusSnapshot?) {
         guard let focus else { return }
         var keysToDismiss: [String] = []
+        var itemsToPassthrough: [ApprovalEntry] = []
         if let hudItems = hudController?.items {
             for item in hudItems where isAlertCurrentlyFocused(item, focus: focus) {
                 keysToDismiss.append(item.stableAlertKey)
+                if item.isRemoteControl && !item.isQuestion {
+                    itemsToPassthrough.append(item)
+                }
             }
         }
         for key in activeNotifiedKeys {
@@ -2780,12 +2774,21 @@ final class DaemonController: ObservableObject {
                 if !keysToDismiss.contains(key) {
                     keysToDismiss.append(key)
                 }
+                if item.isRemoteControl && !item.isQuestion
+                    && !itemsToPassthrough.contains(where: { $0.id == item.id }) {
+                    itemsToPassthrough.append(item)
+                }
             }
         }
         guard !keysToDismiss.isEmpty else { return }
         for key in keysToDismiss {
             hudController?.dismiss(alertKey: key)
             seenRemoteAlertKeys.insert(key)
+        }
+        // Release any blocking PermissionRequest hooks whose agent window the user just
+        // focused so the native terminal prompt appears immediately instead of staying held.
+        for item in itemsToPassthrough {
+            resolveApproval(item, decision: "passthrough", openedAgent: true)
         }
         if Self.isRunningInsideAppBundle {
             let center = UNUserNotificationCenter.current()
@@ -4797,15 +4800,7 @@ struct MenuBarPopoverView: View {
                         controller.openAgentAndResolve(item)
                     },
                     onFocusOnly: {
-                        controller.focusAgent(
-                            harness: item.harness,
-                            cwd: item.cwd,
-                            project: item.project,
-                            sessionId: item.sessionId,
-                            requestId: item.rawId,
-                            terminal: item.terminal,
-                            label: item.agentLabel
-                        )
+                        controller.openAgentAndResolve(item)
                     },
                     onOpenDetails: {
                         let hash = item.rawId.hasPrefix("ear_") ? "inbox?request=\(item.rawId)" : "inbox"

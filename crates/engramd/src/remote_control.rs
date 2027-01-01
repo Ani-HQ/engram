@@ -311,7 +311,7 @@ const MAX_PERSISTED_ALERTS: usize = 32;
 const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
-const COMMAND_PROBE_INTERVAL_MS: i64 = 1_500;
+const COMMAND_PROBE_INTERVAL_MS: i64 = 400;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
 const TICKET_RETENTION_MS: i64 = 8 * 60 * 60 * 1000;
 const CLAUDE_STEER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2005,18 +2005,48 @@ pub fn consume_pending_steer_for_mcp(
 }
 
 fn command_probe_needle(command_str: Option<&str>) -> Option<String> {
-    let raw = command_str?;
-    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let needle: String = collapsed.chars().take(120).collect();
-    if needle.chars().filter(|c| !c.is_whitespace()).count() < 10 {
-        return None;
-    }
-    Some(needle)
+    command_probe_needles(command_str).into_iter().next()
 }
 
-fn snapshot_matching_pids(needle: &str) -> std::collections::HashSet<u32> {
+fn command_probe_needles(command_str: Option<&str>) -> Vec<String> {
+    let Some(raw) = command_str else {
+        return Vec::new();
+    };
+    let Some(first_line) = raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Vec::new();
+    };
+    let tokens: Vec<&str> = first_line.split_whitespace().collect();
+    let collapsed = tokens.join(" ");
+    let mut needles: Vec<String> = Vec::new();
+    let primary: String = collapsed.chars().take(120).collect();
+    if primary.chars().filter(|c| !c.is_whitespace()).count() >= 10 {
+        needles.push(primary);
+    }
+    // For long binary+script invocations (e.g. `/Users/.../node /private/tmp/script.cjs`),
+    // also match the specific script/file argument so truncated `ps` lines or JSONL entries match.
+    for tok in tokens.iter().skip(1) {
+        let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ')' | '('));
+        if cleaned.len() >= 16
+            && cleaned.contains('/')
+            && !cleaned.starts_with("http://")
+            && !cleaned.starts_with("https://")
+            && let Some(base) = Path::new(cleaned).file_name().and_then(|n| n.to_str())
+            && base.len() >= 8
+            && (base.contains('.') || base.contains('-') || base.contains('_'))
+            && !needles.iter().any(|existing| existing == cleaned)
+        {
+            needles.push(cleaned.chars().take(120).collect());
+            break;
+        }
+    }
+    needles
+}
+
+fn snapshot_matching_pids(needles: &[String]) -> std::collections::HashSet<u32> {
     let mut pids = std::collections::HashSet::new();
+    if needles.is_empty() {
+        return pids;
+    }
     let Ok(out) = Command::new("/bin/ps")
         .args(["-axo", "pid=,command="])
         .output()
@@ -2043,11 +2073,90 @@ fn snapshot_matching_pids(needle: &str) -> std::collections::HashSet<u32> {
             continue;
         }
         let norm_cmd: String = cmd_part.split_whitespace().collect::<Vec<_>>().join(" ");
-        if norm_cmd.contains(needle) {
+        if needles.iter().any(|needle| norm_cmd.contains(needle.as_str())) {
             pids.insert(pid);
         }
     }
     pids
+}
+
+struct TranscriptCommandProbe {
+    path: std::path::PathBuf,
+    offset: u64,
+}
+
+fn init_transcript_probe(raw_path: Option<&str>) -> Option<TranscriptCommandProbe> {
+    let p_str = raw_path?.trim();
+    if p_str.is_empty() || p_str.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = std::path::PathBuf::from(p_str);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let home = crate::host_catalog::home_dir()?;
+    let allowed_roots = [home.join(".codex"), home.join(".claude")];
+    if !allowed_roots.iter().any(|root| candidate.starts_with(root)) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(TranscriptCommandProbe {
+        path: candidate,
+        offset: meta.len(),
+    })
+}
+
+fn transcript_shows_command_completed(
+    probe: &mut TranscriptCommandProbe,
+    needles: &[String],
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if needles.is_empty() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&probe.path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let len = meta.len();
+    if len <= probe.offset {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(&probe.path) else {
+        return false;
+    };
+    let to_read = (len - probe.offset).min(64 * 1024) as usize;
+    if file.seek(SeekFrom::Start(probe.offset)).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    probe.offset = probe.offset.saturating_add(n as u64);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    for line in text.lines() {
+        let is_completion = line.contains("\"CommandExecution\"")
+            || line.contains("\"tool_result\"")
+            || line.contains("\"function_call_output\"");
+        if is_completion && needles.iter().any(|needle| line.contains(needle.as_str())) {
+            return true;
+        }
+    }
+    false
 }
 
 fn spawn_native_ack_batch(
@@ -4279,6 +4388,86 @@ pub fn dismiss_local_or_cloud_question(
     )
 }
 
+/// Immediately releases a blocking local `PermissionRequest` / `PreToolUse` hook with
+/// `passthrough` (`{}`) so the native agent terminal renders its own prompt right away
+/// when the user clicks "Open Warp / Open agent", switches focus to the terminal, or dismisses.
+pub fn handoff_or_dismiss_local_permission(
+    state: &HubState,
+    id: &str,
+    steering_note: Option<&str>,
+    remember_rule: bool,
+    opened_agent: bool,
+) -> (u16, Value) {
+    let clean_steer = steering_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_secrets(s).chars().take(1000).collect::<String>());
+    let detail_msg: &'static str = if opened_agent {
+        "Operator switched to the native agent terminal."
+    } else {
+        "Dismissed in Engram; handed off to the native agent terminal."
+    };
+
+    let mut matched: Option<LocalPermissionTicket> = None;
+    if let Ok(mut guard) = state.pending_permissions.lock() {
+        let found_key = guard
+            .iter()
+            .find(|(_, t)| {
+                matches!(t.status.as_str(), "pending" | "response_window_ended")
+                    && (t.local_id == id || t.cloud_request_id.as_deref() == Some(id))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(key) = found_key {
+            if let Some(ticket) = guard.get_mut(&key) {
+                ticket.status = "answered_elsewhere".into();
+                ticket.decided_at_ms = Some(now_ms());
+                matched = Some(ticket.clone());
+            }
+        }
+    }
+
+    if let Some(ref ticket) = matched {
+        persist_pending_alerts(state);
+        if let Some(ref note) = clean_steer {
+            enqueue_steer_note(
+                state,
+                Some(&ticket.runtime),
+                Some(&ticket.session_id),
+                ticket.repo_key.as_deref(),
+                ticket.project.as_deref(),
+                note,
+                remember_rule,
+            );
+        }
+        if let Some(ref prod) = ticket.cloud_runtime_product {
+            if let Ok(Some(cred)) = state.credentials.load() {
+                spawn_native_ack_batch(
+                    cred,
+                    vec![(
+                        prod.clone(),
+                        ticket.native_request_id.clone(),
+                        ticket.session_id.clone(),
+                        ticket.operation_digest.clone(),
+                        None,
+                        "answered_elsewhere",
+                        detail_msg,
+                    )],
+                );
+            }
+        }
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "passthrough": true,
+            "id": id,
+            "steeringNote": clean_steer,
+        }),
+    )
+}
+
 pub fn handle_permission_hook(
     state: &Arc<HubState>,
     body_bytes: &[u8],
@@ -4310,6 +4499,16 @@ pub fn handle_permission_hook_with_probe(
         .get("event")
         .and_then(Value::as_str)
         .unwrap_or("PermissionRequest");
+
+    // Never hold or notify when the runtime itself is in a non-interactive permission mode
+    // (Codex/Claude `bypassPermissions` or `dontAsk`) — let the agent continue immediately.
+    let permission_mode = payload
+        .get("permission_mode")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if matches!(permission_mode, Some("bypassPermissions" | "dontAsk")) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
 
     let tool_name = payload
         .get("tool_name")
@@ -4705,6 +4904,33 @@ pub fn handle_permission_hook_with_probe(
     let operation_digest = compute_operation_digest(&operation);
 
     let now = now_ms();
+    // If the user is already actively looking right at this agent window/tab on an unlocked Mac,
+    // fail open immediately so the native prompt appears right in front of them instead of
+    // holding `engram-hook` blocked while Edith suppresses its own HUD.
+    let already_focused = crate::desktop_bridge::with_desktop_bridge(|db| {
+        db.is_agent_focused(
+            &norm_rt,
+            project.as_deref(),
+            cwd.as_deref(),
+            terminal_ctx.as_ref(),
+            now,
+        )
+    });
+    if already_focused {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+    if peer_disconnected.as_mut().map(|probe| probe()).unwrap_or(false) {
+        return (200, json!({ "decision": "passthrough" }));
+    }
+
+    // Snapshot matching running PIDs and transcript offset at t = 0ms BEFORE any network I/O
+    // so auto-approved commands (e.g. Codex Guardian / `codex-auto-review`) are detected cleanly.
+    let cmd_needles = command_probe_needles(command_str.as_deref());
+    let initial_cmd_pids = snapshot_matching_pids(&cmd_needles);
+    let mut transcript_probe = init_transcript_probe(
+        payload.get("transcript_path").and_then(Value::as_str),
+    );
+
     let local_id = random_hex_id(if ticket_kind == "question" { "lqn" } else { "lpr" });
     let native_request_id = random_hex_id("hook");
     let agent_label = runtime_display_label(&norm_rt).to_string();
@@ -4813,23 +5039,59 @@ pub fn handle_permission_hook_with_probe(
         }
     }
 
-    // 2. Simultaneously publish to cloud `/api/execution-runtime/requests` for remote Web/Mobile review.
-    let mut cloud_rt: Option<(String, RuntimeApprovalCredential)> = None;
+    // 2. Publish to cloud `/api/execution-runtime/requests` asynchronously so we NEVER block
+    // the 80ms local resolution / peer-disconnect / command-probe loop on Cloud Run HTTP latency.
+    let (cloud_tx, cloud_rx) = std::sync::mpsc::channel::<(String, RuntimeApprovalCredential)>();
     if let Ok(Some(mut cred)) = state.credentials.load() {
-        let rt_cred = if let Some((prod, _)) = approval_mode_for_harness(&norm_rt) {
-            if let Some(existing) = cred.runtime_approvals.get(prod).cloned() {
-                Some(existing)
-            } else if let Some(session) = cred.companion_session.clone() {
-                let ws = cred.workspace_id;
-                ensure_runtime_approval_paired(&mut cred, &session, ws, &norm_rt, device_name, state, false)
+        let state_bg = Arc::clone(state);
+        let local_id_bg = local_id.clone();
+        let norm_rt_bg = norm_rt.clone();
+        let dev_bg = device_name.to_string();
+        let native_id_bg = native_request_id.clone();
+        let sess_bg = session_id.clone();
+        let kind_bg = ticket_kind.clone();
+        let title_bg = title.clone();
+        let summary_bg = summary.clone();
+        let op_bg = operation.clone();
+        let digest_bg = operation_digest.clone();
+        let proj_bg = project.clone();
+        let reason_bg = ticket_reason.clone();
+        let opts_bg = native_options.clone();
+        let cwd_bg = cwd.clone();
+        let term_bg = ticket.terminal.clone();
+        thread::spawn(move || {
+            let still_pending = state_bg
+                .pending_permissions
+                .lock()
+                .ok()
+                .is_some_and(|g| g.get(&local_id_bg).is_some_and(|t| t.status == "pending"));
+            if !still_pending {
+                return;
+            }
+            let rt_cred = if let Some((prod, _)) = approval_mode_for_harness(&norm_rt_bg) {
+                if let Some(existing) = cred.runtime_approvals.get(prod).cloned() {
+                    Some(existing)
+                } else if let Some(session) = cred.companion_session.clone() {
+                    let ws = cred.workspace_id;
+                    ensure_runtime_approval_paired(
+                        &mut cred,
+                        &session,
+                        ws,
+                        &norm_rt_bg,
+                        &dev_bg,
+                        &state_bg,
+                        false,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        if let Some(mut rtc) = rt_cred {
+            let Some(mut rtc) = rt_cred else {
+                return;
+            };
             let hb_res = runtime_request(
                 &cred.host,
                 &rtc.secret,
@@ -4851,9 +5113,9 @@ pub fn handle_permission_hook_with_probe(
                         &mut cred,
                         &session,
                         ws,
-                        &norm_rt,
-                        device_name,
-                        state,
+                        &norm_rt_bg,
+                        &dev_bg,
+                        &state_bg,
                         true,
                     ) {
                         rtc = fresh_rtc;
@@ -4861,30 +5123,47 @@ pub fn handle_permission_hook_with_probe(
                 }
             }
 
+            let still_pending_before_post = state_bg
+                .pending_permissions
+                .lock()
+                .ok()
+                .is_some_and(|g| g.get(&local_id_bg).is_some_and(|t| t.status == "pending"));
+            if !still_pending_before_post {
+                return;
+            }
+
             let cloud_expires_at = format_utc_iso_ms(now + PERMISSION_WAIT_MS + 10_000);
             let mut pub_body = json!({
-                "nativeRequestId": native_request_id,
-                "sessionId": session_id,
-                "kind": ticket_kind,
-                "title": title,
-                "summary": summary,
-                "operation": operation,
-                "operationDigest": operation_digest,
+                "nativeRequestId": native_id_bg,
+                "sessionId": sess_bg,
+                "kind": kind_bg,
+                "title": title_bg,
+                "summary": summary_bg,
+                "operation": op_bg,
+                "operationDigest": digest_bg,
                 "expiresAt": cloud_expires_at,
             });
-            if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &project) {
+            if let (Some(obj), Some(p)) = (pub_body.as_object_mut(), &proj_bg) {
                 obj.insert("project".into(), Value::String(p.clone()));
             }
-            if let (Some(obj), Some(r)) = (pub_body.as_object_mut(), &ticket_reason) {
+            if let (Some(obj), Some(r)) = (pub_body.as_object_mut(), &reason_bg) {
                 obj.insert("reason".into(), Value::String(r.clone()));
             }
-            if !native_options.is_empty() {
-                if let (Some(obj), Ok(nval)) = (pub_body.as_object_mut(), serde_json::to_value(&native_options)) {
+            if !opts_bg.is_empty() {
+                if let (Some(obj), Ok(nval)) =
+                    (pub_body.as_object_mut(), serde_json::to_value(&opts_bg))
+                {
                     obj.insert("nativeOptions".into(), nval);
                 }
             }
             let suppress_push = crate::desktop_bridge::with_desktop_bridge(|db| {
-                db.is_agent_focused(&norm_rt, project.as_deref(), cwd.as_deref(), ticket.terminal.as_ref(), now)
+                db.is_agent_focused(
+                    &norm_rt_bg,
+                    proj_bg.as_deref(),
+                    cwd_bg.as_deref(),
+                    term_bg.as_ref(),
+                    now_ms(),
+                )
             });
             if suppress_push {
                 if let Some(obj) = pub_body.as_object_mut() {
@@ -4899,42 +5178,65 @@ pub fn handle_permission_hook_with_probe(
             ) {
                 if pub_resp.status == 200 || pub_resp.status == 201 {
                     if let Some(req_id) = pub_resp.body.get("requestId").and_then(Value::as_str) {
-                        ticket.cloud_request_id = Some(req_id.to_string());
-                        ticket.cloud_runtime_product = Some(rtc.product.clone());
-                        if let Ok(mut guard) = state.pending_permissions.lock() {
-                            if let Some(stored) = guard.get_mut(&local_id) {
+                        let mut already_settled = false;
+                        if let Ok(mut guard) = state_bg.pending_permissions.lock() {
+                            if let Some(stored) = guard.get_mut(&local_id_bg) {
                                 stored.cloud_request_id = Some(req_id.to_string());
                                 stored.cloud_runtime_product = Some(rtc.product.clone());
+                                if stored.status != "pending" {
+                                    already_settled = true;
+                                }
+                            } else {
+                                already_settled = true;
                             }
                         }
-                        cloud_rt = Some((cred.host.clone(), rtc));
+                        if already_settled {
+                            let enc_native = encode_uri_component(&native_id_bg);
+                            let _ = runtime_request(
+                                &cred.host,
+                                &rtc.secret,
+                                "POST",
+                                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                                Some(&json!({
+                                    "sessionId": sess_bg,
+                                    "operationDigest": digest_bg,
+                                    "status": "answered_elsewhere",
+                                    "detail": "Resolved directly in the terminal or native agent.",
+                                })),
+                                1_500,
+                            );
+                        } else {
+                            let _ = cloud_tx.send((cred.host.clone(), rtc));
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     // 3. First-answer-wins wait loop across Mac Menu Bar, Mobile/Web Console, and native terminal.
+    let mut cloud_rt: Option<(String, RuntimeApprovalCredential)> = None;
     let deadline_ms = now + PERMISSION_WAIT_MS;
     let mut last_cloud_poll_ms = now;
     let mut last_cmd_probe_ms = now;
-    let cmd_needle = command_probe_needle(command_str.as_deref());
-    let initial_cmd_pids = cmd_needle
-        .as_deref()
-        .map(snapshot_matching_pids)
-        .unwrap_or_default();
 
     while now_ms() < deadline_ms {
         if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        if cloud_rt.is_none() {
+            if let Ok(ready) = cloud_rx.try_recv() {
+                cloud_rt = Some(ready);
+            }
+        }
 
-        // If the CLI killed/closed `engram-hook` (e.g. user pressed y/n/Esc in terminal),
-        // dismiss the pending ticket within <80ms without waiting for PostToolUse!
+        // If the CLI killed/closed `engram-hook` (e.g. user pressed y/n/Esc in terminal
+        // or Codex Guardian auto-approved), dismiss within <= 80ms!
         if peer_disconnected.as_mut().map(|probe| probe()).unwrap_or(false) {
             if let Ok(mut guard) = state.pending_permissions.lock() {
                 guard.remove(&local_id);
             }
+            persist_pending_alerts(state);
             if let Some((host, rtc)) = cloud_rt {
                 let enc_native = encode_uri_component(&native_request_id);
                 thread::spawn(move || {
@@ -4975,37 +5277,41 @@ pub fn handle_permission_hook_with_probe(
             }
         }
 
-        // If the user approved a long-running command directly in the terminal while the CLI left
-        // the background hook open, detect the newly spawned command PID within <= 1.5s!
+        // If Codex Guardian or the user approved the command directly while the CLI left
+        // the background hook open, detect the spawned command PID or completed transcript entry
+        // within <= 400ms!
         let cur_now = now_ms();
-        if let Some(ref needle) = cmd_needle {
-            if cur_now.saturating_sub(last_cmd_probe_ms) >= COMMAND_PROBE_INTERVAL_MS {
-                last_cmd_probe_ms = cur_now;
-                let live_pids = snapshot_matching_pids(needle);
-                if live_pids.iter().any(|pid| !initial_cmd_pids.contains(pid)) {
-                    if let Ok(mut guard) = state.pending_permissions.lock() {
-                        guard.remove(&local_id);
-                    }
-                    if let Some((host, rtc)) = cloud_rt {
-                        let enc_native = encode_uri_component(&native_request_id);
-                        thread::spawn(move || {
-                            let _ = runtime_request(
-                                &host,
-                                &rtc.secret,
-                                "POST",
-                                &format!("/api/execution-runtime/requests/{enc_native}/ack"),
-                                Some(&json!({
-                                    "sessionId": session_id,
-                                    "operationDigest": operation_digest,
-                                    "status": "answered_elsewhere",
-                                    "detail": "Resolved directly in the terminal or native agent; command execution was observed.",
-                                })),
-                                1_500,
-                            );
-                        });
-                    }
-                    return (200, json!({ "decision": "passthrough" }));
+        if !cmd_needles.is_empty() && cur_now.saturating_sub(last_cmd_probe_ms) >= COMMAND_PROBE_INTERVAL_MS {
+            last_cmd_probe_ms = cur_now;
+            let live_pids = snapshot_matching_pids(&cmd_needles);
+            let started_now = live_pids.iter().any(|pid| !initial_cmd_pids.contains(pid));
+            let completed_in_transcript = transcript_probe
+                .as_mut()
+                .is_some_and(|probe| transcript_shows_command_completed(probe, &cmd_needles));
+            if started_now || completed_in_transcript {
+                if let Ok(mut guard) = state.pending_permissions.lock() {
+                    guard.remove(&local_id);
                 }
+                persist_pending_alerts(state);
+                if let Some((host, rtc)) = cloud_rt {
+                    let enc_native = encode_uri_component(&native_request_id);
+                    thread::spawn(move || {
+                        let _ = runtime_request(
+                            &host,
+                            &rtc.secret,
+                            "POST",
+                            &format!("/api/execution-runtime/requests/{enc_native}/ack"),
+                            Some(&json!({
+                                "sessionId": session_id,
+                                "operationDigest": operation_digest,
+                                "status": "answered_elsewhere",
+                                "detail": "Resolved directly in the terminal or native agent; command execution was observed.",
+                            })),
+                            1_500,
+                        );
+                    });
+                }
+                return (200, json!({ "decision": "passthrough" }));
             }
         }
 
@@ -6552,6 +6858,163 @@ mod tests {
         );
         assert_eq!(ide_store.cancel_queued_steer("ide-sess-1", cmd_a), None);
         assert!(ide_store.drain_commands("ide-sess-1").expect("drain").is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn permission_hook_passes_through_non_interactive_modes_and_terminal_handoff() {
+        let tmp = std::env::temp_dir().join(format!(
+            "engram-rc-handoff-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [17u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: "secret".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
+        });
+
+        // 1. Non-interactive permission modes must pass through immediately without creating a ticket.
+        for mode in ["bypassPermissions", "dontAsk"] {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": mode,
+                "session_id": "codex-bypass",
+                "tool_name": "Bash",
+                "command": "node /private/tmp/aero-wsmenu-review-0101.cjs",
+                "cwd": tmp.to_string_lossy(),
+            }))
+            .unwrap();
+            let (code, resp) = handle_permission_hook(&state, &body, "Test Mac");
+            assert_eq!(code, 200);
+            assert_eq!(resp["decision"], "passthrough");
+            assert!(state.pending_permissions.lock().unwrap().is_empty());
+        }
+
+        // 2. Clicking "Open Warp" / sending `decision: "passthrough"` releases a blocking
+        // Codex PermissionRequest hook with `passthrough` (NEVER `deny`!).
+        let hook_state = Arc::clone(&state);
+        let hook_cwd = tmp.to_string_lossy().to_string();
+        let hook_handle = thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": "default",
+                "session_id": "codex-handoff-1",
+                "tool_name": "Bash",
+                "command": "/Users/dev/.local/share/fnm/node-versions/v22.23.2/installation/bin/node /private/tmp/aero-wsmenu-review-0101.cjs",
+                "cwd": hook_cwd,
+            }))
+            .unwrap();
+            handle_permission_hook(&hook_state, &body, "Test Mac")
+        });
+
+        let mut local_id = None;
+        for _ in 0..40 {
+            if let Some(t) = state
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|t| t.status == "pending" && t.session_id == "codex-handoff-1")
+            {
+                local_id = Some(t.local_id.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let lid = local_id.expect("pending codex ticket registered");
+
+        let resolve_body = serde_json::to_vec(&json!({
+            "kind": "permission",
+            "id": lid,
+            "decision": "passthrough",
+            "openedAgent": true,
+        }))
+        .unwrap();
+        let (r_code, r_json) = crate::admin::handle_admin_request(
+            &state,
+            "POST",
+            "/admin/approvals/resolve",
+            &resolve_body,
+        );
+        assert_eq!(r_code, 200);
+        assert_eq!(r_json["passthrough"], true);
+
+        let (hook_code, hook_resp) = hook_handle.join().unwrap();
+        assert_eq!(hook_code, 200);
+        assert_eq!(
+            hook_resp["decision"], "passthrough",
+            "opening Warp must passthrough to native prompt, never deny"
+        );
+        assert!(state.pending_permissions.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn command_probe_needles_extracts_long_script_path_and_transcript_detects_completion() {
+        use std::io::Write;
+        let cmd = "/Users/anirudhmadhavan/.local/share/fnm/node-versions/v22.23.2/installation/bin/node /private/tmp/aero-wsmenu-review-0101.cjs";
+        let needles = command_probe_needles(Some(cmd));
+        assert!(needles.len() >= 2, "expected both prefix and script path needles: {needles:?}");
+        assert!(needles.iter().any(|n| n == "/private/tmp/aero-wsmenu-review-0101.cjs"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "engram-transcript-probe-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join("rollout.jsonl");
+        fs::write(&log, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"started\"}}\n").unwrap();
+        let initial_len = fs::metadata(&log).unwrap().len();
+        let mut probe = TranscriptCommandProbe {
+            path: log.clone(),
+            offset: initial_len,
+        };
+        assert!(!transcript_shows_command_completed(&mut probe, &needles));
+
+        // Append unrelated reasoning line — must NOT falsely settle.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"Reasoning\"}}\n")
+            .unwrap();
+        assert!(!transcript_shows_command_completed(&mut probe, &needles));
+
+        // Append matching Codex CommandExecution completion — MUST settle immediately.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"/bin/zsh\",\"-lc\",\"/Users/anirudhmadhavan/.local/share/fnm/node-versions/v22.23.2/installation/bin/node /private/tmp/aero-wsmenu-review-0101.cjs\"]}}}\n",
+            )
+            .unwrap();
+        assert!(transcript_shows_command_completed(&mut probe, &needles));
 
         let _ = fs::remove_dir_all(&tmp);
     }

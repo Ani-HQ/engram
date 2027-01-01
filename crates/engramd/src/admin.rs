@@ -16,6 +16,7 @@ use crate::hub::HubState;
 use crate::keychain::RootCredential;
 use crate::remote_control::{
     approval_mode_for_harness, dismiss_local_or_cloud_question, enqueue_steer_note,
+    handoff_or_dismiss_local_permission,
     ensure_runtime_approval_paired, list_local_pending_approvals_json,
     reconcile_or_keep_cloud_attention_item, remote_approvals_enabled,
     resolve_local_or_cloud_permission, revoke_runtime_approval_if_paired,
@@ -1894,7 +1895,12 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
     let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
     let id = body.get("id").and_then(Value::as_str).unwrap_or("");
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty() || !matches!(decision, "approve" | "reject" | "deny" | "dismiss" | "steer") {
+    if id.is_empty()
+        || !matches!(
+            decision,
+            "approve" | "reject" | "deny" | "dismiss" | "steer" | "passthrough"
+        )
+    {
         return (400, json!({ "error": "Invalid approval decision." }));
     }
 
@@ -1952,6 +1958,19 @@ fn handle_approvals_resolve(state: &HubState, body: &Value) -> (u16, Value) {
             .get("rememberRule")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let opened_agent = body
+            .get("openedAgent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if matches!(decision, "passthrough" | "dismiss") {
+            return handoff_or_dismiss_local_permission(
+                state,
+                id,
+                steering_note,
+                remember_rule,
+                opened_agent,
+            );
+        }
         let option_id = body.get("optionId").and_then(Value::as_str);
         let answer_text = body.get("answerText").and_then(Value::as_str);
         return resolve_local_or_cloud_permission(

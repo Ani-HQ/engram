@@ -763,6 +763,9 @@ fn main() {
             if let Some(mode) = parsed.get("permission_mode").and_then(Value::as_str) {
                 obj.insert("permission_mode".into(), Value::String(mode.to_string()));
             }
+            if let Some(tp) = parsed.get("transcript_path").and_then(Value::as_str) {
+                obj.insert("transcript_path".into(), Value::String(tp.to_string()));
+            }
         }
         let tool_name = tool_name_val.unwrap_or("");
         let is_fast_question_tool = matches!(tool_name, "AskUserQuestion" | "ask_question" | "ExitPlanMode")
